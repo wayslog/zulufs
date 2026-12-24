@@ -4,7 +4,7 @@ status: accepted
 
 # Home-shard-encoded `InodeId`s with `xxh3` hash-range `Directory Partition`s
 
-We encode each 64-bit `InodeId` as `[16-bit HomeShardId | 48-bit LocalSeq]` so an inode's attributes, inline payload, stripe mappings, locks, and orphan state stay permanently pinned to its birth `Namespace Group`, while a directory's entries are organized into one or more mutually exclusive 16-bit `xxh3(filename)` hash-range `Directory Partition`s. Directories start as a single co-located partition (`[0x0000..0xFFFF]`) by default, support explicit pre-sharding policies (`zulufs.dir_shards = 2^k`), and automatically split any partition exceeding the dentry threshold (`65,536` entries) in half across `Namespace Group`s by migrating only the lightweight `DirEntry` records (`~1.34 MiB`) while leaving existing inodes in place.
+We encode each 64-bit `InodeId` as `[16-bit HomeShardId | 48-bit LocalSeq]` so an inode's attributes, stripe mappings, locks, and orphan/graveyard state stay permanently pinned to its birth `Namespace Group`, while a directory's entries are organized into one or more mutually exclusive 16-bit `xxh3(filename)` hash-range `Directory Partition`s. Directories start as a single co-located partition (`[0x0000..0xFFFF]`) by default, support explicit pre-sharding policies (`zulufs.dir_shards = 2^k`), and automatically split any partition exceeding the dentry threshold (`65,536` entries) in half across `Namespace Group`s by migrating only the lightweight `DirEntry` records (`~1.34 MiB`) while leaving existing inodes in place.
 
 ## Considered Options
 
