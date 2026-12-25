@@ -594,11 +594,8 @@ impl SliceAllocator {
         new_segments: &mut Vec<NewlyCreatedSegment>,
     ) -> Result<(u16, u16)> {
         // Layer 1: most-full-first packing (`partial_slabs[31..=1]`).
-        for pop in (1..=31).rev() {
-            if let Some(&slab) = self.partial_slabs[pop]
-                .iter()
-                .find(|&&s| Some(s) != exclude_slab)
-            {
+        for bucket in self.partial_slabs[1..32].iter().rev() {
+            if let Some(&slab) = bucket.iter().find(|&&s| Some(s) != exclude_slab) {
                 return Ok(slab);
             }
         }
@@ -803,8 +800,8 @@ impl SliceAllocator {
             if let Some(seg) = self.segments.remove(&ns.segment_id) {
                 for slab in 0..seg.usable_slabs {
                     self.free_slabs.remove(&(ns.segment_id, slab as u16));
-                    for pop in 1..32 {
-                        self.partial_slabs[pop].remove(&(ns.segment_id, slab as u16));
+                    for bucket in &mut self.partial_slabs[1..32] {
+                        bucket.remove(&(ns.segment_id, slab as u16));
                     }
                 }
                 self.created_slabs = self.created_slabs.saturating_sub(seg.usable_slabs);
@@ -902,8 +899,8 @@ impl SliceAllocator {
     /// ordered lowest-occupancy first (`popcount = 1, 2, 3`) to maximize slabs reclaimed per byte copied.
     pub fn sparse_evacuation_candidates(&self) -> Vec<(u16, u16)> {
         let mut out = Vec::new();
-        for pop in 1..=3 {
-            out.extend(self.partial_slabs[pop].iter().copied());
+        for bucket in &self.partial_slabs[1..=3] {
+            out.extend(bucket.iter().copied());
         }
         out
     }
