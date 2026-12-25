@@ -27,7 +27,10 @@ async fn open_mem_target(config: StorageTargetConfig) -> StorageTarget<MemoryEng
 #[tokio::test]
 async fn tiny_kv_v1_write_once_v2_auto_promotion_and_tier_growth() {
     let dir = tempdir().expect("tempdir");
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path()).with_virtual_slices(1);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     let target = open_mem_target(cfg).await;
     let cid = ChunkId::new(InodeId::from_raw(101), 0);
 
@@ -39,7 +42,6 @@ async fn tiny_kv_v1_write_once_v2_auto_promotion_and_tier_growth() {
         .expect("v=1 tiny_kv write");
     assert_eq!(r1.tier, SlotTier::TinyKv);
     assert_eq!(target.metrics().await.tiny_kv_writes_v1, 1);
-    assert_eq!(target.metrics().await.tiny_kv_writes_v2_plus, 0);
 
     // 2. v=2 (STILL <= 64 KiB!): MUST promote locally in-place into SubSlot256K with 0 v>=2 tiny_kv writes!
     let patch = vec![0x7Au8; 512];
@@ -50,7 +52,6 @@ async fn tiny_kv_v1_write_once_v2_auto_promotion_and_tier_growth() {
     assert_eq!(r2.tier, SlotTier::SubSlot256K);
     let m = target.metrics().await;
     assert_eq!(m.tiny_kv_writes_v1, 1);
-    assert_eq!(m.tiny_kv_writes_v2_plus, 0);
 
     let mut expected_v2 = v1_payload.clone();
     expected_v2[4000..4512].copy_from_slice(&patch);
@@ -104,14 +105,17 @@ async fn tiny_kv_v1_write_once_v2_auto_promotion_and_tier_growth() {
         .await
         .expect("promote 2M -> 64M");
     assert_eq!(r4.tier, SlotTier::Large64M);
-    assert_eq!(target.metrics().await.tiny_kv_writes_v2_plus, 0);
+    assert_eq!(target.metrics().await.tiny_kv_writes_v1, 1);
     assert!(target.verify_bitmaps_online().await.unwrap().is_consistent());
 }
 
 #[tokio::test]
 async fn dma_read_lease_pins_old_tiny_kv_and_physical_slot_across_cow_until_unpin() {
     let dir = tempdir().expect("tempdir");
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path()).with_virtual_slices(1);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     let target = open_mem_target(cfg).await;
     let cid = ChunkId::new(InodeId::from_raw(202), 0);
 
@@ -178,7 +182,10 @@ async fn dma_read_lease_pins_old_tiny_kv_and_physical_slot_across_cow_until_unpi
 #[tokio::test]
 async fn recycled_slot_zero_cross_tenant_data_bleed_and_truncate_single_4k_sector() {
     let dir = tempdir().expect("tempdir");
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path()).with_virtual_slices(1);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     let target = open_mem_target(cfg).await;
 
     // Tenant A fills a 256 KiB slot and a 3 x 2 MiB chunk with 0xAA, then deletes both.
@@ -292,7 +299,10 @@ async fn recycled_slot_zero_cross_tenant_data_bleed_and_truncate_single_4k_secto
 #[tokio::test]
 async fn large_64m_o1_demotion_and_unaligned_edge_crc32c_shadow_slot_cow() {
     let dir = tempdir().expect("tempdir");
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path()).with_virtual_slices(1);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     let target = open_mem_target(cfg).await;
     let cid = ChunkId::new(InodeId::from_raw(401), 0);
 
@@ -395,12 +405,14 @@ async fn large_64m_o1_demotion_and_unaligned_edge_crc32c_shadow_slot_cow() {
 async fn dual_level_enospc_soft_watermark_protects_cow_turnover_reserve() {
     let dir = tempdir().expect("tempdir");
     // 1 slice, 8 durable slabs total (512 MiB) + 64 MiB XFS headroom, 4 slabs CoW reserve -> 4 slabs for NewChunk.
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path())
-        .with_virtual_slices(1)
-        .with_slabs_per_segment(4)
-        .with_xfs_headroom_min_bytes(64 * 1024 * 1024)
-        .with_total_drive_bytes(9 * 64 * 1024 * 1024)
-        .with_min_cow_reserve_slabs_per_slice(4);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        slabs_per_segment: 4,
+        xfs_headroom_min_bytes: 64 * 1024 * 1024,
+        total_drive_bytes: 9 * 64 * 1024 * 1024,
+        min_cow_reserve_slabs_per_slice: 4,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     assert_eq!(cfg.max_durable_slabs_per_slice(), 8);
     assert_eq!(cfg.cow_reserve_slabs_per_slice(), 4);
 

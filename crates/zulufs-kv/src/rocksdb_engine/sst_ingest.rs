@@ -1,6 +1,6 @@
 //! CF-scoped consistent snapshot export and `SstFileWriter` + `IngestExternalFile` import.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,7 +9,7 @@ use rocksdb::{IngestExternalFileOptions, IteratorMode, SstFileWriter};
 use zulufs_common::{CfId, Result, ZulufsError};
 
 use crate::rocksdb_engine::RocksDbEngine;
-use crate::snapshot::SnapshotRecord;
+use crate::snapshot::{SnapshotRecord, stage_import_snapshot_stream};
 
 static STAGING_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,10 +55,7 @@ pub(crate) fn export_cfs_snapshot_impl(
     let snapshot = engine.db.snapshot();
     let mut records = Vec::new();
     for (cf_id, cf_name) in targets {
-        let handle = engine
-            .db
-            .cf_handle(&cf_name)
-            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(cf_name.clone()))?;
+        let (_, handle) = engine.cf_meta_and_handle(cf_id)?;
         for item in snapshot.iterator_cf(&handle, IteratorMode::Start) {
             let (k, v) = item.map_err(|e| ZulufsError::Kv(format!("snapshot iter failed: {e}")))?;
             records.push(SnapshotRecord {
@@ -84,43 +81,11 @@ pub(crate) fn import_cfs_snapshot_impl(
     cfs: &[CfId],
     stream: &mut dyn Iterator<Item = Result<SnapshotRecord>>,
 ) -> Result<()> {
-    let mut targets_by_id = HashMap::<CfId, String>::with_capacity(cfs.len());
     let mut targets_by_name = HashMap::<String, CfId>::with_capacity(cfs.len());
     for &cf_id in cfs {
-        let meta = engine.cf_meta(cf_id)?;
-        targets_by_name.insert(meta.name.clone(), cf_id);
-        targets_by_id.insert(cf_id, meta.name);
+        targets_by_name.insert(engine.cf_meta(cf_id)?.name, cf_id);
     }
-
-    // Validate and group all incoming records per target CF in strictly sorted key order.
-    let mut staged: HashMap<CfId, BTreeMap<Vec<u8>, Bytes>> = cfs
-        .iter()
-        .copied()
-        .map(|id| (id, BTreeMap::new()))
-        .collect();
-
-    for item in stream {
-        let rec = item?;
-        let target_id = if !rec.cf_name.is_empty() {
-            *targets_by_name.get(&rec.cf_name).ok_or_else(|| {
-                ZulufsError::InvalidArgument(format!(
-                    "snapshot record targets CF '{}' ({:?}) which is outside the import target set",
-                    rec.cf_name, rec.cf_id
-                ))
-            })?
-        } else if targets_by_id.contains_key(&rec.cf_id) {
-            rec.cf_id
-        } else {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "snapshot record targets unknown CF {:?}",
-                rec.cf_id
-            )));
-        };
-        staged
-            .get_mut(&target_id)
-            .expect("target CF pre-populated")
-            .insert(rec.key.to_vec(), rec.value);
-    }
+    let mut staged = stage_import_snapshot_stream(cfs, &targets_by_name, stream)?;
 
     // Stage SST files inside the DB directory so `set_move_files(true)` can hardlink/rename
     // on the same filesystem without cross-mount copies.
@@ -153,11 +118,7 @@ pub(crate) fn import_cfs_snapshot_impl(
             .finish()
             .map_err(|e| ZulufsError::Kv(format!("SstFileWriter::finish failed: {e}")))?;
 
-        let cf_meta = engine.cf_meta(cf_id)?;
-        let handle = engine
-            .db
-            .cf_handle(&cf_meta.name)
-            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(cf_meta.name.clone()))?;
+        let (_, handle) = engine.cf_meta_and_handle(cf_id)?;
         let mut ingest_opts = IngestExternalFileOptions::default();
         ingest_opts.set_move_files(true);
         engine

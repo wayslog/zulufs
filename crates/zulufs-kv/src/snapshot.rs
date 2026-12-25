@@ -1,5 +1,6 @@
 //! CF-scoped snapshot record type and `lz4_flex` + Castagnoli `CRC32C` streaming framing.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 
 use bytes::Bytes;
@@ -15,7 +16,7 @@ pub const DEFAULT_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024;
 const FRAME_TYPE_EOF: u8 = 0;
 const FRAME_TYPE_DATA: u8 = 1;
 const STREAM_HEADER_LEN: usize = 8;
-const DATA_FRAME_HEADER_LEN: usize = 16;
+const DATA_FRAME_HEADER_LEN: usize = 12;
 const EOF_FRAME_BODY_LEN: usize = 12;
 
 /// Single key-value record exported from or imported into a target [`CfId`].
@@ -162,7 +163,6 @@ impl<W: Write> SnapshotStreamEncoder<W> {
         let uncompressed_len = u32::try_from(self.raw_buf.len()).map_err(|_| {
             ZulufsError::Codec("snapshot frame uncompressed length overflows u32".to_owned())
         })?;
-        let uncompressed_crc = crc32c::crc32c(&self.raw_buf);
         let compressed = lz4_flex::block::compress(&self.raw_buf);
         let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
             ZulufsError::Codec("snapshot frame compressed length overflows u32".to_owned())
@@ -173,14 +173,12 @@ impl<W: Write> SnapshotStreamEncoder<W> {
         frame_hdr[0] = FRAME_TYPE_DATA;
         frame_hdr[1..5].copy_from_slice(&uncompressed_len.to_le_bytes());
         frame_hdr[5..9].copy_from_slice(&compressed_len.to_le_bytes());
-        frame_hdr[9..13].copy_from_slice(&uncompressed_crc.to_le_bytes());
-        frame_hdr[13..17].copy_from_slice(&compressed_crc.to_le_bytes());
+        frame_hdr[9..13].copy_from_slice(&compressed_crc.to_le_bytes());
 
         self.writer.write_all(&frame_hdr)?;
         self.writer.write_all(&compressed)?;
 
         self.stream_crc = crc32c::crc32c_append(self.stream_crc, &frame_hdr);
-        self.stream_crc = crc32c::crc32c_append(self.stream_crc, &compressed_crc.to_le_bytes());
         self.raw_buf.clear();
         Ok(())
     }
@@ -260,10 +258,8 @@ impl<R: Read> SnapshotStreamDecoder<R> {
                     u32::from_le_bytes(hdr[0..4].try_into().expect("len 4")) as usize;
                 let compressed_len =
                     u32::from_le_bytes(hdr[4..8].try_into().expect("len 4")) as usize;
-                let expected_uncompressed_crc =
-                    u32::from_le_bytes(hdr[8..12].try_into().expect("len 4"));
                 let expected_compressed_crc =
-                    u32::from_le_bytes(hdr[12..16].try_into().expect("len 4"));
+                    u32::from_le_bytes(hdr[8..12].try_into().expect("len 4"));
 
                 let mut compressed = vec![0u8; compressed_len];
                 self.reader.read_exact(&mut compressed).map_err(|e| {
@@ -290,21 +286,8 @@ impl<R: Read> SnapshotStreamDecoder<R> {
                     )));
                 }
 
-                let actual_uncompressed_crc = crc32c::crc32c(&uncompressed);
-                if actual_uncompressed_crc != expected_uncompressed_crc {
-                    return Err(ZulufsError::ChecksumMismatch {
-                        expected: expected_uncompressed_crc,
-                        actual: actual_uncompressed_crc,
-                        block_index: self.frame_index,
-                    });
-                }
-
                 self.stream_crc = crc32c::crc32c_append(self.stream_crc, &frame_type);
                 self.stream_crc = crc32c::crc32c_append(self.stream_crc, &hdr);
-                self.stream_crc = crc32c::crc32c_append(
-                    self.stream_crc,
-                    &expected_compressed_crc.to_le_bytes(),
-                );
                 self.frame_index = self.frame_index.saturating_add(1);
                 self.decoded_buf = uncompressed;
                 self.decoded_pos = 0;
@@ -392,7 +375,40 @@ where
     encoder.finish()
 }
 
-/// Opens a streaming decoder over a compressed, CRC32C-verified snapshot stream.
-pub fn decode_snapshot_stream<R: Read>(reader: R) -> Result<SnapshotStreamDecoder<R>> {
-    SnapshotStreamDecoder::new(reader)
+/// Validates and stages a snapshot stream strictly into `cfs`, grouped in sorted key order per CF.
+pub(crate) fn stage_import_snapshot_stream(
+    cfs: &[CfId],
+    targets_by_name: &HashMap<String, CfId>,
+    stream: &mut dyn Iterator<Item = Result<SnapshotRecord>>,
+) -> Result<HashMap<CfId, BTreeMap<Vec<u8>, Bytes>>> {
+    let mut staged: HashMap<CfId, BTreeMap<Vec<u8>, Bytes>> = cfs
+        .iter()
+        .copied()
+        .map(|id| (id, BTreeMap::new()))
+        .collect();
+
+    for item in stream {
+        let rec = item?;
+        let target_id = if !rec.cf_name.is_empty() {
+            *targets_by_name.get(&rec.cf_name).ok_or_else(|| {
+                ZulufsError::InvalidArgument(format!(
+                    "snapshot record targets CF '{}' ({:?}) which is outside the import target set",
+                    rec.cf_name, rec.cf_id
+                ))
+            })?
+        } else if staged.contains_key(&rec.cf_id) {
+            rec.cf_id
+        } else {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "snapshot record targets unknown CF {:?}",
+                rec.cf_id
+            )));
+        };
+        staged
+            .get_mut(&target_id)
+            .expect("target CF pre-populated")
+            .insert(rec.key.to_vec(), rec.value);
+    }
+
+    Ok(staged)
 }

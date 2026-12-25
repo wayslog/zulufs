@@ -21,12 +21,20 @@ use zulufs_common::{
 use zulufs_kv::{
     CHUNK_STRIPE_KEY_TAG, CfOptions, DEFAULT_MERGE_CHECKPOINT_INTERVAL, DirIndexStore, KvEngine,
     KvWriteBatch, MemoryEngine, PurgedInodeCompactionFilter, PurgedInodeDelta, RmwOp,
-    RocksDbConfig, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta, decode_purged_inode_bitmap,
-    decode_snapshot_stream, encode_chunk_stripe_key, encode_snapshot_stream,
+    RocksDbConfig, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta, SnapshotStreamDecoder,
+    decode_purged_inode_bitmap, encode_chunk_stripe_key, encode_snapshot_stream,
 };
 
 fn noop_context() -> Context<'static> {
     Context::from_waker(Waker::noop())
+}
+
+fn make_dentry(shard: u16, seq: u64, file_type: FileType, name: impl Into<Bytes>) -> DirEntry {
+    DirEntry {
+        inode_id: InodeId::new(HomeShardId(shard), seq).expect("ino"),
+        file_type,
+        name: name.into(),
+    }
 }
 
 // ============================================================================
@@ -340,12 +348,7 @@ async fn contract_cross_cf_atomic_batch<E: KvEngine + DirIndexStore>(engine: &E)
         .expect("create g0_dir");
 
     let parent = InodeId::ROOT_INODE;
-    let child_ino = InodeId::new(HomeShardId(0), 100).expect("child_ino");
-    let dentry = DirEntry {
-        inode_id: child_ino,
-        file_type: FileType::Regular,
-        name: Bytes::from_static(b"checkpoint_0001.pt"),
-    };
+    let dentry = make_dentry(0, 100, FileType::Regular, Bytes::from_static(b"checkpoint_0001.pt"));
     let hash16 = dir_name_hash16(&dentry.name);
 
     let mut batch = engine.write_batch();
@@ -478,16 +481,16 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
 
     let mut batch = engine.write_batch();
     for (idx, name) in names.iter().enumerate() {
-        let ino = InodeId::new(HomeShardId(0), 1000 + idx as u64).expect("ino");
-        let entry = DirEntry {
-            inode_id: ino,
-            file_type: if idx % 10 == 0 {
+        let entry = make_dentry(
+            0,
+            1000 + idx as u64,
+            if idx % 10 == 0 {
                 FileType::Directory
             } else {
                 FileType::Regular
             },
-            name: Bytes::from(name.clone()),
-        };
+            name.clone(),
+        );
         let hash16 = dir_name_hash16(name.as_bytes());
         batch.put_dentry(dir_cf, parent, hash16, name.as_bytes(), &entry);
         expected.insert((hash16, name.as_bytes().to_vec()), entry);
@@ -496,11 +499,7 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
     // Add entries under `other_parent` to verify strict prefix isolation.
     for i in 0..40 {
         let name = format!("other_{i:03}");
-        let entry = DirEntry {
-            inode_id: InodeId::new(HomeShardId(1), i as u64 + 1).expect("other ino"),
-            file_type: FileType::Regular,
-            name: Bytes::from(name.clone()),
-        };
+        let entry = make_dentry(1, i as u64 + 1, FileType::Regular, name.clone());
         batch.put_dentry(
             dir_cf,
             other_parent,
@@ -522,27 +521,8 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
     // 2. Simulated narrow-range half-split: [0x0000..=0x7FFF] + [0x8000..=0xFFFF].
     let left = list_all_in_range(engine, dir_cf, parent, 0x0000..=0x7FFF, 9).await;
     let right = list_all_in_range(engine, dir_cf, parent, 0x8000..=0xFFFF, 11).await;
-
-    let mut left_names = BTreeSet::new();
-    for e in &left {
-        let h = dir_name_hash16(&e.name);
-        assert!(h <= 0x7FFF);
-        assert!(left_names.insert(e.name.clone()), "duplicate in left half");
-    }
-    let mut right_names = BTreeSet::new();
-    for e in &right {
-        let h = dir_name_hash16(&e.name);
-        assert!(h >= 0x8000);
-        assert!(
-            !left_names.contains(&e.name),
-            "overlap between left and right halves"
-        );
-        assert!(
-            right_names.insert(e.name.clone()),
-            "duplicate in right half"
-        );
-    }
-    assert_eq!(left.len() + right.len(), full.len());
+    assert!(left.iter().all(|e| dir_name_hash16(&e.name) <= 0x7FFF));
+    assert!(right.iter().all(|e| dir_name_hash16(&e.name) >= 0x8000));
     let mut combined = left;
     combined.extend(right);
     assert_eq!(combined, full);
@@ -561,11 +541,7 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
     let mut mut_batch = engine.write_batch();
     for i in 0..120 {
         let name = format!("surv_{i:04}");
-        let entry = DirEntry {
-            inode_id: InodeId::new(HomeShardId(0), 5000 + i as u64).expect("surv ino"),
-            file_type: FileType::Regular,
-            name: Bytes::from(name.clone()),
-        };
+        let entry = make_dentry(0, 5000 + i as u64, FileType::Regular, name.clone());
         mut_batch.put_dentry(
             dir_cf,
             surviving_parent,
@@ -577,11 +553,7 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
     }
     for i in 0..60 {
         let name = format!("temp_{i:04}");
-        let entry = DirEntry {
-            inode_id: InodeId::new(HomeShardId(0), 6000 + i as u64).expect("temp ino"),
-            file_type: FileType::Regular,
-            name: Bytes::from(name.clone()),
-        };
+        let entry = make_dentry(0, 6000 + i as u64, FileType::Regular, name.clone());
         mut_batch.put_dentry(
             dir_cf,
             surviving_parent,
@@ -728,6 +700,13 @@ async fn contract_purged_inode_compaction_filter<E: KvEngine>(engine: &E) {
             .expect("get sibling raft"),
         Some(Bytes::from_static(b"raft_sibling_intact"))
     );
+
+    // Truncate CF (drop + recreate) and verify the registered compaction filter still runs.
+    engine.truncate_cf(cf_state).await.expect("truncate");
+    let k = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, 0));
+    engine.put(cf_state, &k, b"should_drop").await.expect("put");
+    engine.compact_cf(cf_state).await.expect("compact");
+    assert_eq!(engine.get(cf_state, &k).await.expect("get"), None);
 }
 
 async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
@@ -766,11 +745,7 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
     let parent = InodeId::ROOT_INODE;
     for i in 0..50u32 {
         let name = format!("snap_file_{i:03}");
-        let entry = DirEntry {
-            inode_id: InodeId::new(HomeShardId(0), 200 + u64::from(i)).expect("ino"),
-            file_type: FileType::Regular,
-            name: Bytes::from(name.clone()),
-        };
+        let entry = make_dentry(0, 200 + u64::from(i), FileType::Regular, name.clone());
         src_batch.put_dentry(
             src_dir,
             parent,
@@ -842,7 +817,7 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
     let mid = corrupted.len() / 2;
     corrupted[mid] ^= 0xFF;
     let mut bad_decoder =
-        decode_snapshot_stream(Cursor::new(corrupted)).expect("open bad decoder");
+        SnapshotStreamDecoder::new(Cursor::new(corrupted)).expect("open bad decoder");
     let bad_res = dst.import_cfs_snapshot(&[dst_state, dst_dir, dst_empty], &mut bad_decoder);
     assert!(
         matches!(bad_res, Err(ZulufsError::ChecksumMismatch { .. })),
@@ -858,7 +833,7 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
 
     // Now import the valid snapshot stream into &[dst_state, dst_dir, dst_empty].
     let mut decoder =
-        decode_snapshot_stream(Cursor::new(wire_buf)).expect("open valid decoder");
+        SnapshotStreamDecoder::new(Cursor::new(wire_buf)).expect("open valid decoder");
     dst.import_cfs_snapshot(&[dst_state, dst_dir, dst_empty], &mut decoder)
         .expect("import valid snapshot");
 
@@ -901,56 +876,36 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
     assert_eq!(listed.len(), 50);
 }
 
-// ============================================================================
-// Parametric test instantiations: MemoryEngine
-// ============================================================================
+macro_rules! dual_engine_tests {
+    ($($mem:ident, $rdb:ident => $fn:ident;)*) => {
+        $(
+            #[tokio::test]
+            async fn $mem() {
+                let engine = MemoryEngine::new();
+                $fn(&engine).await;
+            }
 
-#[tokio::test]
-async fn memory_dynamic_cf_lifecycle() {
-    let engine = MemoryEngine::new();
-    contract_dynamic_cf_lifecycle(&engine).await;
+            #[tokio::test]
+            async fn $rdb() {
+                let dir = TempDir::new().expect("tempdir");
+                let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
+                $fn(&engine).await;
+            }
+        )*
+    };
+}
+
+dual_engine_tests! {
+    memory_dynamic_cf_lifecycle, rocksdb_dynamic_cf_lifecycle => contract_dynamic_cf_lifecycle;
+    memory_cross_cf_atomic_batch, rocksdb_cross_cf_atomic_batch => contract_cross_cf_atomic_batch;
+    memory_dir_index_hash_range_and_concurrent_mutations, rocksdb_dir_index_hash_range_and_concurrent_mutations => contract_dir_index_hash_range_and_concurrent_mutations;
+    memory_purged_inode_compaction_filter, rocksdb_purged_inode_compaction_filter => contract_purged_inode_compaction_filter;
 }
 
 #[tokio::test]
 async fn memory_slice_seg_meta_rmw_and_prefix_recovery() {
     let engine = Arc::new(MemoryEngine::new());
     contract_slice_seg_meta_rmw_and_prefix_recovery(engine, |e| e.merge_checkpoint_count()).await;
-}
-
-#[tokio::test]
-async fn memory_cross_cf_atomic_batch() {
-    let engine = MemoryEngine::new();
-    contract_cross_cf_atomic_batch(&engine).await;
-}
-
-#[tokio::test]
-async fn memory_dir_index_hash_range_and_concurrent_mutations() {
-    let engine = MemoryEngine::new();
-    contract_dir_index_hash_range_and_concurrent_mutations(&engine).await;
-}
-
-#[tokio::test]
-async fn memory_purged_inode_compaction_filter() {
-    let engine = MemoryEngine::new();
-    contract_purged_inode_compaction_filter(&engine).await;
-}
-
-#[tokio::test]
-async fn memory_cf_scoped_snapshot_export_import() {
-    let src = MemoryEngine::new();
-    let dst = MemoryEngine::new();
-    contract_cf_scoped_snapshot_export_import(&src, &dst).await;
-}
-
-// ============================================================================
-// Parametric test instantiations: RocksDbEngine
-// ============================================================================
-
-#[tokio::test]
-async fn rocksdb_dynamic_cf_lifecycle() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
-    contract_dynamic_cf_lifecycle(&engine).await;
 }
 
 #[tokio::test]
@@ -961,24 +916,10 @@ async fn rocksdb_slice_seg_meta_rmw_and_prefix_recovery() {
 }
 
 #[tokio::test]
-async fn rocksdb_cross_cf_atomic_batch() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
-    contract_cross_cf_atomic_batch(&engine).await;
-}
-
-#[tokio::test]
-async fn rocksdb_dir_index_hash_range_and_concurrent_mutations() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
-    contract_dir_index_hash_range_and_concurrent_mutations(&engine).await;
-}
-
-#[tokio::test]
-async fn rocksdb_purged_inode_compaction_filter() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
-    contract_purged_inode_compaction_filter(&engine).await;
+async fn memory_cf_scoped_snapshot_export_import() {
+    let src = MemoryEngine::new();
+    let dst = MemoryEngine::new();
+    contract_cf_scoped_snapshot_export_import(&src, &dst).await;
 }
 
 #[tokio::test]
@@ -1087,11 +1028,7 @@ async fn rocksdb_sync_poll_ready_fast_path_and_cold_sst_pool_fallback() {
 async fn rocksdb_cross_cf_batch_reopen_crash_recovery() {
     let dir = TempDir::new().expect("tempdir");
     let parent = InodeId::new(HomeShardId(0), 42).expect("parent");
-    let dentry = DirEntry {
-        inode_id: InodeId::new(HomeShardId(0), 9001).expect("child"),
-        file_type: FileType::Regular,
-        name: Bytes::from_static(b"durable_model.safetensors"),
-    };
+    let dentry = make_dentry(0, 9001, FileType::Regular, Bytes::from_static(b"durable_model.safetensors"));
     let hash16 = dir_name_hash16(&dentry.name);
 
     {
@@ -1166,7 +1103,7 @@ async fn snapshot_stream_multiframe_empty_and_truncation_guards() {
     let encoder = SnapshotStreamEncoder::new(Vec::new()).expect("empty encoder");
     let (empty_wire, count) = encoder.finish().expect("finish empty");
     assert_eq!(count, 0);
-    let decoded: Vec<_> = decode_snapshot_stream(Cursor::new(empty_wire))
+    let decoded: Vec<_> = SnapshotStreamDecoder::new(Cursor::new(empty_wire))
         .expect("decode empty")
         .collect::<Result<Vec<_>, _>>()
         .expect("collect empty");
@@ -1189,7 +1126,7 @@ async fn snapshot_stream_multiframe_empty_and_truncation_guards() {
     let (wire, total) = encoder.finish().expect("finish multiframe");
     assert_eq!(total, 80);
 
-    let decoded: Vec<_> = decode_snapshot_stream(Cursor::new(wire.clone()))
+    let decoded: Vec<_> = SnapshotStreamDecoder::new(Cursor::new(wire.clone()))
         .expect("open multiframe decoder")
         .collect::<Result<Vec<_>, _>>()
         .expect("decode multiframe");
@@ -1197,36 +1134,9 @@ async fn snapshot_stream_multiframe_empty_and_truncation_guards() {
 
     // 3. Truncated stream (missing EOF trailer) MUST yield an error.
     let truncated = &wire[..wire.len() - 6];
-    let res: Result<Vec<_>, _> = decode_snapshot_stream(Cursor::new(truncated))
+    let res: Result<Vec<_>, _> = SnapshotStreamDecoder::new(Cursor::new(truncated))
         .expect("open truncated decoder")
         .collect();
     assert!(matches!(res, Err(ZulufsError::Codec(_))));
-}
-
-#[tokio::test]
-async fn rocksdb_compaction_filter_survives_truncate_cf() {
-    let dir = TempDir::new().expect("tempdir");
-    let engine = RocksDbEngine::open_default(dir.path()).expect("open rocksdb");
-    let cf_state = engine
-        .create_cf("g0_state", CfOptions::point_meta())
-        .await
-        .expect("create g0_state");
-
-    let purged_bitmap = Arc::new(RwLock::new(RoaringTreemap::new()));
-    let purged_ino = InodeId::new(HomeShardId(3), 77).expect("ino");
-    purged_bitmap.write().insert(purged_ino.as_raw());
-    engine.register_compaction_filter(
-        cf_state,
-        Arc::new(PurgedInodeCompactionFilter::with_default_tag(Arc::clone(
-            &purged_bitmap,
-        ))),
-    );
-
-    // Truncate CF (drop + recreate) and verify the registered compaction filter still runs!
-    engine.truncate_cf(cf_state).await.expect("truncate");
-    let k = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, 0));
-    engine.put(cf_state, &k, b"should_drop").await.expect("put");
-    engine.compact_cf(cf_state).await.expect("compact");
-    assert_eq!(engine.get(cf_state, &k).await.expect("get"), None);
 }
 

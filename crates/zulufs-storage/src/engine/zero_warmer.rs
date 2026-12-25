@@ -3,7 +3,7 @@
 //! delta persistence (eliminating XFS unwritten-extent `XFS_ILOCK_EXCL` conversion stalls).
 
 use zulufs_common::{CRC_BLOCK_SIZE_BYTES, Result, SUBBLOCK_SIZE_BYTES, crc32c_block_4k};
-use zulufs_io::{AlignedBufferPool, BufClass, HopChannel};
+use zulufs_io::{AlignedBufferPool, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 
 use crate::engine::meta_store::ChunkMetaStore;
@@ -103,8 +103,7 @@ impl ProgressiveZeroWarmer {
             let chunk_len = ((aligned_target - warmed) as usize)
                 .min(self.step_granularity_bytes)
                 .min((unit_end - cursor) as usize);
-            let buf_class = BufClass::for_len(chunk_len)?;
-            let mut zbuf = pool.alloc(HopChannel::AdminBg, buf_class)?;
+            let mut zbuf = pool.alloc_for_len(HopChannel::AdminBg, chunk_len)?;
             zbuf[..chunk_len].fill(0);
             let zslice = zbuf.freeze_len(chunk_len)?;
             let crcs = vec![zero_crc; chunk_len / CRC_BLOCK_SIZE_BYTES];

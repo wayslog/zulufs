@@ -204,72 +204,6 @@ impl StorageTargetConfig {
         }
     }
 
-    /// Builder: overrides `virtual_slices`.
-    pub fn with_virtual_slices(mut self, virtual_slices: u8) -> Self {
-        self.virtual_slices = virtual_slices;
-        self
-    }
-
-    /// Builder: overrides runtime worker count (`M:1` mapping over `virtual_slices`).
-    pub fn with_workers(mut self, workers: usize) -> Self {
-        self.workers = workers;
-        self
-    }
-
-    /// Builder: overrides `slabs_per_segment` (`1..=256`).
-    pub fn with_slabs_per_segment(mut self, slabs_per_segment: u32) -> Self {
-        self.slabs_per_segment = slabs_per_segment;
-        self
-    }
-
-    /// Builder: overrides `total_drive_bytes`.
-    pub fn with_total_drive_bytes(mut self, total_drive_bytes: u64) -> Self {
-        self.total_drive_bytes = total_drive_bytes;
-        self
-    }
-
-    /// Builder: overrides `xfs_headroom_min_bytes`.
-    pub fn with_xfs_headroom_min_bytes(mut self, bytes: u64) -> Self {
-        self.xfs_headroom_min_bytes = bytes;
-        self
-    }
-
-    /// Builder: overrides `cow_reserve_pct`.
-    pub fn with_cow_reserve_pct(mut self, pct: f64) -> Self {
-        self.cow_reserve_pct = pct;
-        self
-    }
-
-    /// Builder: overrides `min_cow_reserve_slabs_per_slice`.
-    pub fn with_min_cow_reserve_slabs_per_slice(mut self, slabs: u32) -> Self {
-        self.min_cow_reserve_slabs_per_slice = slabs;
-        self
-    }
-
-    /// Builder: overrides `ephemeral_segment_bytes`.
-    pub fn with_ephemeral_segment_bytes(mut self, bytes: u64) -> Self {
-        self.ephemeral_segment_bytes = bytes;
-        self
-    }
-
-    /// Builder: overrides `direct_io`.
-    pub fn with_direct_io(mut self, direct_io: bool) -> Self {
-        self.direct_io = direct_io;
-        self
-    }
-
-    /// Builder: overrides `sync_wal`.
-    pub fn with_sync_wal(mut self, sync_wal: bool) -> Self {
-        self.sync_wal = sync_wal;
-        self
-    }
-
-    /// Builder: overrides `sync_data_on_write`.
-    pub fn with_sync_data_on_write(mut self, sync_data_on_write: bool) -> Self {
-        self.sync_data_on_write = sync_data_on_write;
-        self
-    }
-
     /// Validates all configuration invariants.
     pub fn validate(&self) -> Result<()> {
         if self.virtual_slices == 0 {
@@ -466,28 +400,10 @@ impl SegmentFile {
         self.layout
     }
 
-    /// Returns the underlying [`DirectFile`].
-    #[inline]
-    pub fn file(&self) -> &DirectFile {
-        &self.file
-    }
-
     /// Returns shared I/O counters for this segment.
     #[inline]
     pub fn counters(&self) -> &Arc<SegmentIoCounters> {
         &self.counters
-    }
-
-    /// Returns the stored in-RAM `CRC32C` for `block_idx` (`0..blocks_4k_per_segment`).
-    #[inline]
-    pub fn cached_block_crc(&self, block_idx: u32) -> Result<u32> {
-        let mirror = self.crc_mirror.read();
-        mirror.get(block_idx as usize).copied().ok_or_else(|| {
-            ZulufsError::InvalidArgument(format!(
-                "block_idx {block_idx} out of bounds for segment {}",
-                self.segment_id
-            ))
-        })
     }
 
     /// Reads a `4 KiB`-aligned data region directly into `buf` in a **single `1.0x` disk read**
@@ -502,12 +418,6 @@ impl SegmentFile {
             return Ok(());
         }
         self.validate_aligned_data_range(data_offset, len)?;
-        if len > buf.capacity() {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "read_blocks_verified len {len} exceeds buffer capacity {}",
-                buf.capacity()
-            )));
-        }
 
         let file_off = self.layout.data_file_offset(data_offset);
         let n = self.file.read_fixed(file_off, buf, len).await?;
@@ -583,8 +493,7 @@ impl SegmentFile {
         let header_write_len = sector_count * CRC_BLOCK_SIZE_BYTES;
         let header_file_off = (first_sector * CRC_BLOCK_SIZE_BYTES) as u64;
 
-        let buf_class = BufClass::for_len(header_write_len)?;
-        let mut crc_buf = pool.alloc(channel, buf_class)?;
+        let mut crc_buf = pool.alloc_for_len(channel, header_write_len)?;
         {
             let mut mirror = self.crc_mirror.write();
             mirror[first_block..last_block_excl].copy_from_slice(block_crcs);
@@ -610,11 +519,6 @@ impl SegmentFile {
             self.file.sync_data().await?;
         }
         Ok(())
-    }
-
-    /// Flushes segment file data and CRC header sectors to durable media.
-    pub async fn sync_data(&self) -> Result<()> {
-        self.file.sync_data().await
     }
 
     fn validate_aligned_data_range(&self, data_offset: u64, len: usize) -> Result<()> {

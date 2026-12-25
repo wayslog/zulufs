@@ -9,6 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use roaring::RoaringTreemap;
+use serde::{Deserialize, Serialize};
 pub use zulufs_common::CfId;
 use zulufs_common::{
     ChunkId, DirCursor, DirEntry, InodeId, Result, SegmentRole, ZulufsError,
@@ -35,7 +36,7 @@ pub(crate) const PURGED_INODE_LIST_TAG: u8 = 0x50;
 pub(crate) const PURGED_INODE_TREEMAP_TAG: u8 = 0x51;
 
 /// Logical column family access pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CfKind {
     /// Fixed-length deterministic point lookups (`chunk_meta`, `tiny_kv`, `g{gid}_raft`, `g{gid}_state`).
     #[default]
@@ -45,7 +46,7 @@ pub enum CfKind {
 }
 
 /// Write-ahead-log durability policy for a column family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum WalPolicy {
     /// Persists writes into the drive's shared RocksDB WAL.
     #[default]
@@ -55,7 +56,7 @@ pub enum WalPolicy {
 }
 
 /// Block-cache isolation and pinning tier for a column family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CachePrio {
     /// High-priority metadata cache with L0 filter/index pinning (`chunk_meta`, `g{gid}_state`, `g{gid}_dir`).
     #[default]
@@ -65,7 +66,7 @@ pub enum CachePrio {
 }
 
 /// Per-column-family storage policy passed to [`KvEngine::create_cf`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct CfOptions {
     pub kind: CfKind,
     pub wal_policy: WalPolicy,
@@ -476,13 +477,6 @@ impl PurgedInodeDelta {
         Ok(out)
     }
 
-    /// Decodes a [`PurgedInodeDelta`] operand (list or treemap form) into a [`RoaringTreemap`].
-    pub fn decode_to_treemap(bytes: &[u8]) -> Result<RoaringTreemap> {
-        let mut map = RoaringTreemap::new();
-        Self::apply_operand_to_treemap(bytes, &mut map)?;
-        Ok(map)
-    }
-
     /// Unions an encoded [`PurgedInodeDelta`] operand into `target`.
     pub fn apply_operand_to_treemap(bytes: &[u8], target: &mut RoaringTreemap) -> Result<()> {
         let (&tag, rest) = bytes.split_first().ok_or_else(|| {
@@ -559,16 +553,25 @@ pub fn validate_rmw_operand(op: RmwOp, operand: &[u8]) -> Result<u32> {
     }
 }
 
-/// Applies a single `(op, operand)` mutation onto `existing` (used by both `MemoryEngine` and `RocksDbEngine`).
-pub fn apply_rmw_to_value(existing: Option<&[u8]>, op: RmwOp, operand: &[u8]) -> Result<Vec<u8>> {
+/// Applies a sequence of `(op, operand)` mutations onto `existing`, decoding and re-encoding once.
+pub fn apply_rmw_operands<'a>(
+    existing: Option<&[u8]>,
+    op: RmwOp,
+    operands: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Vec<u8>> {
     match op {
         RmwOp::SliceSegMetaDelta => {
             let mut meta = match existing {
                 Some(bytes) => SliceSegMeta::decode(bytes)?,
                 None => SliceSegMeta::default(),
             };
-            for delta in SliceSegMetaDelta::decode_packed(operand)? {
-                meta.apply_delta(delta)?;
+            for operand in operands {
+                if operand.is_empty() {
+                    continue;
+                }
+                for delta in SliceSegMetaDelta::decode_packed(operand)? {
+                    meta.apply_delta(delta)?;
+                }
             }
             Ok(meta.encode())
         }
@@ -577,10 +580,20 @@ pub fn apply_rmw_to_value(existing: Option<&[u8]>, op: RmwOp, operand: &[u8]) ->
                 Some(bytes) => decode_purged_inode_bitmap(bytes)?,
                 None => RoaringTreemap::new(),
             };
-            PurgedInodeDelta::apply_operand_to_treemap(operand, &mut map)?;
+            for operand in operands {
+                if operand.is_empty() {
+                    continue;
+                }
+                PurgedInodeDelta::apply_operand_to_treemap(operand, &mut map)?;
+            }
             encode_purged_inode_bitmap(&map)
         }
     }
+}
+
+/// Applies a single `(op, operand)` mutation onto `existing` (used by both `MemoryEngine` and `RocksDbEngine`).
+pub fn apply_rmw_to_value(existing: Option<&[u8]>, op: RmwOp, operand: &[u8]) -> Result<Vec<u8>> {
+    apply_rmw_operands(existing, op, [operand])
 }
 
 /// Encodes a sparse `ChunkStripe` key as `[tag_1b][inode_id_be8][chunk_idx_be4]`.
@@ -633,11 +646,6 @@ impl PurgedInodeCompactionFilter {
     /// Creates a compaction filter using the default [`CHUNK_STRIPE_KEY_TAG`] (`b'S'`).
     pub fn with_default_tag(purged_inodes: Arc<RwLock<RoaringTreemap>>) -> Self {
         Self::new(purged_inodes, CHUNK_STRIPE_KEY_TAG)
-    }
-
-    /// Returns a handle to the shared `PurgedInodeBitmap`.
-    pub fn purged_inodes(&self) -> &Arc<RwLock<RoaringTreemap>> {
-        &self.purged_inodes
     }
 }
 
@@ -724,6 +732,61 @@ pub trait KvWriteBatch: Send {
     }
 }
 
+pub(crate) enum StagedBatchOp {
+    Put {
+        cf: CfId,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        cf: CfId,
+        key: Vec<u8>,
+    },
+    Rmw {
+        cf: CfId,
+        key: Vec<u8>,
+        op: RmwOp,
+        operand: Vec<u8>,
+    },
+}
+
+/// Unified staged cross-CF atomic write batch shared by `MemoryEngine` and `RocksDbEngine`.
+#[derive(Default)]
+pub struct StagedWriteBatch {
+    pub(crate) ops: Vec<StagedBatchOp>,
+}
+
+impl KvWriteBatch for StagedWriteBatch {
+    fn put(&mut self, cf: CfId, key: &[u8], value: &[u8]) {
+        self.ops.push(StagedBatchOp::Put {
+            cf,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+    }
+
+    fn delete(&mut self, cf: CfId, key: &[u8]) {
+        self.ops.push(StagedBatchOp::Delete {
+            cf,
+            key: key.to_vec(),
+        });
+    }
+
+    fn rmw(&mut self, cf: CfId, key: &[u8], op: RmwOp, operand: &[u8]) {
+        self.ops.push(StagedBatchOp::Rmw {
+            cf,
+            key: key.to_vec(),
+            op,
+            operand: operand.to_vec(),
+        });
+    }
+}
+
+/// Backward-compatible alias for [`StagedWriteBatch`] on `MemoryEngine`.
+pub type MemoryWriteBatch = StagedWriteBatch;
+/// Backward-compatible alias for [`StagedWriteBatch`] on `RocksDbEngine`.
+pub type RocksDbWriteBatch = StagedWriteBatch;
+
 /// Paginated response returned by [`DirIndexStore::list_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirPage {
@@ -731,13 +794,6 @@ pub struct DirPage {
     pub entries: Vec<DirEntry>,
     /// Stateless `63-bit` signed-safe resume cursor (`bit 63 == 0`), or `None` at end of range.
     pub next_cursor: Option<u64>,
-}
-
-impl DirPage {
-    /// Returns [`Self::next_cursor`] wrapped as a validated [`DirCursor`].
-    pub fn next_dir_cursor(&self) -> Result<Option<DirCursor>> {
-        self.next_cursor.map(DirCursor::from_raw).transpose()
-    }
 }
 
 /// Layer 1 asynchronous dynamic-column-family KV storage engine (`RocksDbEngine` + `MemoryEngine`).
@@ -856,6 +912,7 @@ pub trait DirIndexStore: Send + Sync + 'static {
 /// `(hash16, name, encoded_entry)` sequences under a single `parent` with exact `63-bit` [`DirCursor`]
 /// semantics.
 pub(crate) struct DirPageCollector {
+    parent: InodeId,
     hash_end: u16,
     resume_pos: Option<(u16, u32, u16)>,
     limit: usize,
@@ -866,25 +923,35 @@ pub(crate) struct DirPageCollector {
 }
 
 impl DirPageCollector {
+    /// Returns `Ok(None)` when `hash_range` is empty, `limit == 0`, or `cursor` lies past `hash_end`.
     pub(crate) fn new(
+        parent: InodeId,
         hash_range: &RangeInclusive<u16>,
         cursor: u64,
         limit: usize,
-    ) -> Result<(u16, Self)> {
+    ) -> Result<Option<(u16, Self)>> {
+        if hash_range.is_empty() || limit == 0 {
+            return Ok(None);
+        }
         let dir_cursor = DirCursor::from_raw(cursor)?;
         let resume_pos = if cursor == 0 {
             None
         } else {
             Some(dir_cursor.decode()?)
         };
+        let hash_end = *hash_range.end();
         let seek_hash = match resume_pos {
             Some((c_hash, _, _)) => (*hash_range.start()).max(c_hash),
             None => *hash_range.start(),
         };
-        Ok((
+        if seek_hash > hash_end {
+            return Ok(None);
+        }
+        Ok(Some((
             seek_hash,
             Self {
-                hash_end: *hash_range.end(),
+                parent,
+                hash_end,
                 resume_pos,
                 limit,
                 prev_group: None,
@@ -892,13 +959,23 @@ impl DirPageCollector {
                 entries: Vec::with_capacity(limit.min(1024)),
                 next_cursor: None,
             },
-        ))
+        )))
     }
 
-    /// Feeds the next `(hash16, name, encoded_value)` entry in canonical order.
+    pub(crate) fn empty_page() -> DirPage {
+        DirPage {
+            entries: Vec::new(),
+            next_cursor: None,
+        }
+    }
+
+    /// Decodes a raw `(key, value)` pair, checking parent prefix and `hash_end` before collecting.
     /// Returns `Ok(true)` to continue scanning or `Ok(false)` to stop early.
-    pub(crate) fn push(&mut self, hash16: u16, name: &[u8], value: &[u8]) -> Result<bool> {
-        if hash16 > self.hash_end || self.limit == 0 {
+    pub(crate) fn push_raw(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        let Some((key_parent, hash16, name)) = decode_dentry_key(key) else {
+            return Ok(false);
+        };
+        if key_parent != self.parent || hash16 > self.hash_end {
             return Ok(false);
         }
 

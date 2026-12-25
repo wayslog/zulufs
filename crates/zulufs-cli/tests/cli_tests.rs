@@ -5,8 +5,7 @@ use std::process::Command;
 use tempfile::tempdir;
 use zulufs_cli::{
     EngineBenchConfig, LatencyHistogramUs, StorageInspectReport, format_engine_bench_table,
-    format_storage_inspect_table, init_storage_target, inspect_storage_target,
-    run_engine_micro_bench,
+    format_storage_inspect_table, inspect_storage_target, run_engine_micro_bench,
 };
 
 fn assert_valid_histogram(h: &LatencyHistogramUs, expected_samples: usize) {
@@ -101,32 +100,10 @@ async fn engine_micro_bench_passes_all_invariants_and_produces_valid_histograms(
 
 #[tokio::test]
 async fn zulufs_storage_init_and_inspect_library_and_cli_flow() {
-    let dir = tempdir().expect("tempdir");
-
-    // 1. Initialize via library helper.
-    let init_rep = init_storage_target(dir.path(), 2)
-        .await
-        .expect("init_storage_target");
-    assert!(init_rep.bitmap_consistent);
-    assert_eq!(init_rep.virtual_slices, 16);
-    assert_eq!(init_rep.workers, 2);
-    assert_eq!(init_rep.slices.len(), 16);
-    assert_eq!(init_rep.slices[3].worker_id, 1);
-
-    // 2. Inspect via library helper.
-    let insp_rep = inspect_storage_target(dir.path())
-        .await
-        .expect("inspect_storage_target");
-    assert!(insp_rep.bitmap_consistent);
-    assert_eq!(insp_rep.workers, 2);
-    assert_eq!(insp_rep.slices.len(), 16);
-    let table = format_storage_inspect_table(&insp_rep);
-    assert!(table.contains("Online Bitmap Verify : [PASS]"));
-
-    // 3. End-to-end binary invocation: `zulufs-storage init` + `zulufs-storage inspect --json`.
     let cli_dir = tempdir().expect("cli tempdir");
     let bin = env!("CARGO_BIN_EXE_zulufs-storage");
 
+    // 1. End-to-end binary invocation: `zulufs-storage init` + `zulufs-storage inspect --json`.
     let out_init = Command::new(bin)
         .args(["init", "--data-dir"])
         .arg(cli_dir.path())
@@ -159,4 +136,16 @@ async fn zulufs_storage_init_and_inspect_library_and_cli_flow() {
     assert_eq!(parsed.workers, 3);
     assert_eq!(parsed.virtual_slices, 16);
     assert_eq!(parsed.slices.len(), 16);
+
+    // 2. Verify library inspect helper + table formatting against the same initialized target.
+    let insp_rep = inspect_storage_target(cli_dir.path())
+        .await
+        .expect("inspect_storage_target");
+    assert!(insp_rep.bitmap_consistent);
+    assert_eq!(insp_rep.workers, 3);
+    assert_eq!(insp_rep.slices.len(), 16);
+    assert_eq!(insp_rep.slices[3].worker_id, 0);
+    assert_eq!(insp_rep.slices[4].worker_id, 1);
+    let table = format_storage_inspect_table(&insp_rep);
+    assert!(table.contains("Online Bitmap Verify : [PASS]"));
 }

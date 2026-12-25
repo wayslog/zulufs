@@ -9,9 +9,8 @@
 //! - Monotonic per-slice `SliceSeq` persistence (`b"slice_seq/" + slice_id`).
 //! - `< 2 ms` `O(1)` `truncate_cf(ephemeral_meta)` reset on startup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use bytes::Bytes;
 use zulufs_common::{
     CfId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError,
 };
@@ -189,46 +188,6 @@ pub struct StorageCfHandles {
     pub chunk_meta: CfId,
     pub tiny_kv: CfId,
     pub ephemeral_meta: CfId,
-}
-
-/// Slice-local in-RAM table tracking currently `Dirty` (uncommitted) chunks so full-value `Put`s
-/// preserve `MemTable` `O(1)` short-circuiting without read-modify-write merge operators on chunk rows.
-#[derive(Debug, Default)]
-pub struct ActiveDirtyChunkTable {
-    entries: HashMap<ChunkId, LocalChunkMeta>,
-}
-
-impl ActiveDirtyChunkTable {
-    pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-
-    #[inline]
-    pub fn get(&self, chunk_id: ChunkId) -> Option<&LocalChunkMeta> {
-        self.entries.get(&chunk_id)
-    }
-
-    #[inline]
-    pub fn insert(&mut self, chunk_id: ChunkId, meta: LocalChunkMeta) {
-        self.entries.insert(chunk_id, meta);
-    }
-
-    #[inline]
-    pub fn remove(&mut self, chunk_id: ChunkId) -> Option<LocalChunkMeta> {
-        self.entries.remove(&chunk_id)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// Drive-local metadata accessor wrapping `chunk_meta` + `ephemeral_meta` CFs.
@@ -434,15 +393,5 @@ impl ChunkMetaStore {
         key: &EphemeralKey,
     ) -> Result<()> {
         kv.delete(self.cfs.ephemeral_meta, &key.encode()).await
-    }
-
-    /// Returns a raw `chunk_meta` value for diagnostics/testing.
-    pub async fn get_raw_chunk_meta<K: KvEngine>(
-        &self,
-        kv: &K,
-        chunk_id: ChunkId,
-    ) -> Result<Option<Bytes>> {
-        let key = encode_chunk_meta_key(chunk_id);
-        kv.get(self.cfs.chunk_meta, &key).await
     }
 }

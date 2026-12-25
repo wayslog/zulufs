@@ -439,12 +439,9 @@ struct PageMeta {
     owner_core: AtomicU16,
     buf_class: AtomicU8,
 
-    /// Lock-free 128-bit bitmask for `BufClass::Size16K` (128 slots).
-    mask_16k: [AtomicU64; 2],
-    /// Lock-free 32-bit bitmask for `BufClass::Size64K` (32 slots).
-    mask_64k: AtomicU32,
-    /// Lock-free 8-bit bitmask for `BufClass::Size256K` (8 slots).
-    mask_256k: AtomicU8,
+    /// Unified lock-free 128-bit slot bitmask across all size classes; bits above
+    /// `class.slots_per_page()` are pre-set to `1` during `init_for_allocation`.
+    slot_mask: [AtomicU64; 2],
 }
 
 // SAFETY: `PageMeta::base_ptr` points into an owned `SuperRegion` that lives as long as
@@ -472,9 +469,7 @@ impl PageMeta {
             owner_channel: AtomicU8::new(0),
             owner_core: AtomicU16::new(home_core),
             buf_class: AtomicU8::new(BufClass::Size2M as u8),
-            mask_16k: [AtomicU64::new(0), AtomicU64::new(0)],
-            mask_64k: AtomicU32::new(0),
-            mask_256k: AtomicU8::new(0),
+            slot_mask: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 
@@ -484,20 +479,15 @@ impl PageMeta {
         owner_core: u16,
         class: BufClass,
     ) -> u32 {
-        // Reset all masks and claim slot 0 for sub-sliced classes before publishing `live_slots = 1`.
-        match class {
-            BufClass::Size16K => {
-                self.mask_16k[0].store(1, Ordering::Relaxed);
-                self.mask_16k[1].store(0, Ordering::Relaxed);
-            }
-            BufClass::Size64K => {
-                self.mask_64k.store(1, Ordering::Relaxed);
-            }
-            BufClass::Size256K => {
-                self.mask_256k.store(1, Ordering::Relaxed);
-            }
-            BufClass::Size2M => {}
-        }
+        // Claim slot 0 and pre-set out-of-range bits to `1` before publishing `live_slots = 1`.
+        let [w0, w1] = match class {
+            BufClass::Size16K => [1, 0],
+            BufClass::Size64K => [(!0u64 << 32) | 1, u64::MAX],
+            BufClass::Size256K => [(!0u64 << 8) | 1, u64::MAX],
+            BufClass::Size2M => [u64::MAX, u64::MAX],
+        };
+        self.slot_mask[0].store(w0, Ordering::Relaxed);
+        self.slot_mask[1].store(w1, Ordering::Relaxed);
         self.owner_channel.store(channel as u8, Ordering::Relaxed);
         self.owner_core.store(owner_core, Ordering::Relaxed);
         self.buf_class.store(class as u8, Ordering::Relaxed);
@@ -508,91 +498,30 @@ impl PageMeta {
         new_gen
     }
 
-    fn try_alloc_bit(&self, class: BufClass) -> Option<u8> {
-        match class {
-            BufClass::Size16K => {
-                for (word_idx, word) in self.mask_16k.iter().enumerate() {
-                    let mut cur = word.load(Ordering::Acquire);
-                    while cur != u64::MAX {
-                        let bit = (!cur).trailing_zeros();
-                        let next = cur | (1u64 << bit);
-                        match word.compare_exchange_weak(
-                            cur,
-                            next,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => return Some((word_idx * 64 + bit as usize) as u8),
-                            Err(actual) => cur = actual,
-                        }
-                    }
+    fn try_alloc_bit(&self, _class: BufClass) -> Option<u8> {
+        for (word_idx, word) in self.slot_mask.iter().enumerate() {
+            let mut cur = word.load(Ordering::Acquire);
+            while cur != u64::MAX {
+                let bit = (!cur).trailing_zeros();
+                let next = cur | (1u64 << bit);
+                match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some((word_idx * 64 + bit as usize) as u8),
+                    Err(actual) => cur = actual,
                 }
-                None
             }
-            BufClass::Size64K => {
-                let mut cur = self.mask_64k.load(Ordering::Acquire);
-                while cur != u32::MAX {
-                    let bit = (!cur).trailing_zeros();
-                    let next = cur | (1u32 << bit);
-                    match self.mask_64k.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return Some(bit as u8),
-                        Err(actual) => cur = actual,
-                    }
-                }
-                None
-            }
-            BufClass::Size256K => {
-                let mut cur = self.mask_256k.load(Ordering::Acquire);
-                while cur != u8::MAX {
-                    let bit = (!cur).trailing_zeros();
-                    let next = cur | (1u8 << bit);
-                    match self.mask_256k.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return Some(bit as u8),
-                        Err(actual) => cur = actual,
-                    }
-                }
-                None
-            }
-            BufClass::Size2M => None,
         }
+        None
     }
 
     fn clear_bit(&self, class: BufClass, sub_idx: u8) {
-        match class {
-            BufClass::Size16K => {
-                let idx = sub_idx as usize;
-                debug_assert!(idx < 128);
-                let word_idx = idx / 64;
-                let bit = idx % 64;
-                let prev = self.mask_16k[word_idx].fetch_and(!(1u64 << bit), Ordering::Release);
-                debug_assert_ne!(prev & (1u64 << bit), 0, "double free of 16K sub-slot");
-            }
-            BufClass::Size64K => {
-                debug_assert!(sub_idx < 32);
-                let prev = self
-                    .mask_64k
-                    .fetch_and(!(1u32 << sub_idx), Ordering::Release);
-                debug_assert_ne!(prev & (1u32 << sub_idx), 0, "double free of 64K sub-slot");
-            }
-            BufClass::Size256K => {
-                debug_assert!(sub_idx < 8);
-                let prev = self
-                    .mask_256k
-                    .fetch_and(!(1u8 << sub_idx), Ordering::Release);
-                debug_assert_ne!(prev & (1u8 << sub_idx), 0, "double free of 256K sub-slot");
-            }
-            BufClass::Size2M => {}
+        if class == BufClass::Size2M {
+            return;
         }
+        let idx = sub_idx as usize;
+        debug_assert!(idx < 128);
+        let bit_mask = 1u64 << (idx % 64);
+        let prev = self.slot_mask[idx / 64].fetch_and(!bit_mask, Ordering::Release);
+        debug_assert_ne!(prev & bit_mask, 0, "double free of sub-slot");
     }
 }
 
@@ -698,11 +627,6 @@ impl BufferPoolInner {
 
     fn try_reserve_channel_page(&self, channel: HopChannel) -> Result<()> {
         let limit = self.quotas.quota_for(channel);
-        if limit == 0 {
-            return Err(ZulufsError::BufferPoolExhausted {
-                channel: channel.as_str(),
-            });
-        }
         let counter = &self.channel_pages_in_use[channel.index()];
         counter
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -1032,15 +956,10 @@ impl AlignedBufferPool {
             )));
         }
 
+        // Safe without overflow checks: `pages_per_region <= 2047` and `super_region_count <= 65535`,
+        // so `total_pages <= 134,150,145 << NONE_PAGE_IDX (u32::MAX)`.
         let pages_per_region = config.super_region_bytes / BASE_PAGE_BYTES;
-        let total_pages = pages_per_region
-            .checked_mul(config.super_region_count)
-            .ok_or_else(|| ZulufsError::InvalidArgument("total base pages overflow".into()))?;
-        if total_pages >= NONE_PAGE_IDX as usize {
-            return Err(ZulufsError::InvalidArgument(
-                "total base pages exceed u32::MAX - 1".into(),
-            ));
-        }
+        let total_pages = pages_per_region * config.super_region_count;
 
         let quotas = match config.quotas {
             Some(q) => {
@@ -1141,14 +1060,6 @@ impl AlignedBufferPool {
         self.inner.regions.iter().map(SuperRegion::as_iovec).collect()
     }
 
-    /// Returns the `(base_ptr, byte_len)` of a registered Super-Region by ID.
-    pub fn super_region_range(&self, super_region_id: u16) -> Option<(NonNull<u8>, usize)> {
-        self.inner
-            .regions
-            .get(super_region_id as usize)
-            .map(|r| (r.base_ptr, r.len))
-    }
-
     /// Number of allocated Super-Regions (`== super_region_iovecs().len()`).
     #[inline]
     pub fn super_region_count(&self) -> usize {
@@ -1167,12 +1078,6 @@ impl AlignedBufferPool {
         self.inner.pages.len()
     }
 
-    /// Number of per-core lock-free shards configured for this pool.
-    #[inline]
-    pub fn num_cores(&self) -> usize {
-        self.inner.cores.len()
-    }
-
     /// Configured hard per-channel `2 MiB` base-page quotas.
     #[inline]
     pub fn quotas(&self) -> ChannelQuotas {
@@ -1183,12 +1088,6 @@ impl AlignedBufferPool {
     #[inline]
     pub fn channel_pages_in_use(&self, channel: HopChannel) -> usize {
         self.inner.channel_pages_in_use[channel.index()].load(Ordering::Acquire)
-    }
-
-    /// Hard `2 MiB` base-page quota for `channel`.
-    #[inline]
-    pub fn channel_quota_pages(&self, channel: HopChannel) -> usize {
-        self.inner.quotas.quota_for(channel)
     }
 
     /// Returns a snapshot of current pool usage and recycling statistics.
@@ -1225,12 +1124,6 @@ pub struct FixedBufMut {
     len: u32,
 }
 
-// SAFETY: `FixedBufMut` has exclusive mutable ownership of a disjoint aligned buffer slot backed
-// by `Arc<BufferPoolInner>`.
-unsafe impl Send for FixedBufMut {}
-// SAFETY: `&FixedBufMut` only permits shared read access (`Deref<Target = [u8]>`).
-unsafe impl Sync for FixedBufMut {}
-
 impl FixedBufMut {
     /// Owning pool ID (matches [`AlignedBufferPool::pool_id`]).
     #[inline]
@@ -1256,18 +1149,6 @@ impl FixedBufMut {
         self.capacity as usize
     }
 
-    /// Active logical byte length (`<= capacity`).
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    /// Returns `true` if `len() == 0`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Size class of this buffer slot.
     #[inline]
     pub fn buf_class(&self) -> BufClass {
@@ -1280,19 +1161,7 @@ impl FixedBufMut {
         self.lease.channel
     }
 
-    /// Non-null aligned pointer to the start of this buffer.
-    #[inline]
-    pub fn ptr(&self) -> NonNull<u8> {
-        self.lease.ptr
-    }
-
-    /// Immutable raw pointer to the start of this buffer.
-    #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.lease.ptr.as_ptr()
-    }
-
-    /// Mutable raw pointer to the start of this buffer.
+    /// Mutable raw pointer to the full-capacity start of this buffer.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.lease.ptr.as_ptr()
@@ -1319,7 +1188,6 @@ impl FixedBufMut {
             lease: self.lease,
             capacity,
             len,
-            dma_pins: AtomicU32::new(1),
         });
         FixedBufSlice { shared }
     }
@@ -1368,60 +1236,18 @@ struct FixedBufShared {
     lease: SlotLease,
     capacity: u32,
     len: u32,
-    dma_pins: AtomicU32,
 }
-
-// SAFETY: `FixedBufShared` only allows immutable shared access to its disjoint aligned memory
-// slot; `dma_pins` is atomic and `SlotLease` drops only after the final `Arc` reference drops.
-unsafe impl Send for FixedBufShared {}
-// SAFETY: Shared immutable memory + atomic `dma_pins` counter.
-unsafe impl Sync for FixedBufShared {}
 
 /// Explicit DMA pin lease guard keeping a [`FixedBufSlice`]'s underlying physical slot pinned
 /// in its registered `SuperRegion` until outbound DMA / disk I/O completes.
-pub struct FixedBufDmaGuard {
-    shared: Arc<FixedBufShared>,
-}
-
-impl FixedBufDmaGuard {
-    /// Current total active DMA pin count on the underlying buffer.
-    #[inline]
-    pub fn dma_pins(&self) -> u32 {
-        self.shared.dma_pins.load(Ordering::Acquire)
-    }
-
-    /// Super-Region index (`buf_index` for `io_uring` `FixedBuffers`).
-    #[inline]
-    pub fn super_region_id(&self) -> u16 {
-        self.shared.lease.super_region_id
-    }
-
-    /// Byte offset inside the Super-Region.
-    #[inline]
-    pub fn region_offset(&self) -> u32 {
-        self.shared.lease.region_offset
-    }
-
-    /// Immutable raw pointer to the pinned memory.
-    #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.shared.lease.ptr.as_ptr()
-    }
-}
-
-impl Drop for FixedBufDmaGuard {
-    fn drop(&mut self) {
-        let prev = self.shared.dma_pins.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0, "FixedBufDmaGuard dma_pins underflow");
-    }
-}
+pub type FixedBufDmaGuard = FixedBufSlice;
 
 /// Immutable, cheaply cloneable, DMA-pinned zero-copy slice into an [`AlignedBufferPool`]
 /// `SuperRegion`.
 ///
-/// Cloning increments the atomic `dma_pins` refcount lease guard; the underlying buffer slot is
-/// returned to its originating core and [`HopChannel`] quota only when the final `FixedBufSlice`
-/// and all [`FixedBufDmaGuard`]s drop.
+/// Cloning increments the underlying `Arc` strong count (`dma_pins`); the buffer slot is returned
+/// to its originating core and [`HopChannel`] quota only when the final clone drops.
+#[derive(Clone)]
 pub struct FixedBufSlice {
     shared: Arc<FixedBufShared>,
 }
@@ -1451,18 +1277,6 @@ impl FixedBufSlice {
         self.shared.capacity as usize
     }
 
-    /// Active logical byte length (`<= capacity`).
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.shared.len as usize
-    }
-
-    /// Returns `true` if `len() == 0`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.shared.len == 0
-    }
-
     /// Size class of this buffer slot.
     #[inline]
     pub fn buf_class(&self) -> BufClass {
@@ -1475,48 +1289,16 @@ impl FixedBufSlice {
         self.shared.lease.channel
     }
 
-    /// Non-null aligned pointer to the start of this buffer.
-    #[inline]
-    pub fn ptr(&self) -> NonNull<u8> {
-        self.shared.lease.ptr
-    }
-
-    /// Immutable raw pointer to the start of this buffer.
-    #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.shared.lease.ptr.as_ptr()
-    }
-
-    /// Current atomic `dma_pins` refcount (`>= 1`).
+    /// Current `dma_pins` reference count (`>= 1`).
     #[inline]
     pub fn dma_pins(&self) -> u32 {
-        self.shared.dma_pins.load(Ordering::Acquire)
+        Arc::strong_count(&self.shared) as u32
     }
 
-    /// Acquires an explicit [`FixedBufDmaGuard`] lease incrementing `dma_pins` until dropped.
+    /// Acquires an explicit [`FixedBufDmaGuard`] lease pinning the buffer until dropped.
+    #[inline]
     pub fn pin_dma(&self) -> FixedBufDmaGuard {
-        let prev = self.shared.dma_pins.fetch_add(1, Ordering::Relaxed);
-        assert!(prev < u32::MAX, "FixedBufSlice dma_pins overflow");
-        FixedBufDmaGuard {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-}
-
-impl Clone for FixedBufSlice {
-    fn clone(&self) -> Self {
-        let prev = self.shared.dma_pins.fetch_add(1, Ordering::Relaxed);
-        assert!(prev < u32::MAX, "FixedBufSlice dma_pins overflow");
-        Self {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-}
-
-impl Drop for FixedBufSlice {
-    fn drop(&mut self) {
-        let prev = self.shared.dma_pins.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0, "FixedBufSlice dma_pins underflow");
+        self.clone()
     }
 }
 
@@ -1672,118 +1454,79 @@ mod tests {
         .expect("create isolated pool");
 
         let barrier = Arc::new(Barrier::new(6));
-
-        // 2 threads driving 4x ClientHop1 overload (16 pages attempted vs 4-page cap).
         let mut handles = Vec::new();
-        for _ in 0..2 {
+
+        // Drive 4x overload on ClientHop1 and ReadStaging (incl. 16K attempts for ReadStaging).
+        for (channel, limit, try_small) in [
+            (HopChannel::ClientHop1, quotas.client_hop1_pages, false),
+            (HopChannel::ReadStaging, quotas.read_staging_pages, true),
+        ] {
+            for _ in 0..2 {
+                let p = pool.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut held = Vec::new();
+                    let mut exhausted = 0usize;
+                    let extra = if try_small { 16 } else { 0 };
+                    for i in 0..(limit * 2 + extra) {
+                        let cls = if i < limit * 2 {
+                            BufClass::Size2M
+                        } else {
+                            BufClass::Size16K
+                        };
+                        match p.alloc(channel, cls) {
+                            Ok(buf) => held.push(buf),
+                            Err(ZulufsError::BufferPoolExhausted { channel: c })
+                                if c == channel.as_str() =>
+                            {
+                                exhausted += 1
+                            }
+                            Err(other) => panic!("unexpected {channel:?} error: {other:?}"),
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    (held.len(), exhausted)
+                }));
+            }
+        }
+
+        // ChainHop2 and TailHop3 MUST succeed 100% up to their dedicated reserves.
+        let reserved_handles: Vec<_> = [
+            (HopChannel::ChainHop2, quotas.chain_hop2_pages),
+            (HopChannel::TailHop3, quotas.tail_hop3_pages),
+        ]
+        .into_iter()
+        .map(|(channel, limit)| {
             let p = pool.clone();
             let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 b.wait();
-                let mut held = Vec::new();
-                let mut exhausted = 0usize;
-                for _ in 0..(quotas.client_hop1_pages * 2) {
-                    match p.alloc(HopChannel::ClientHop1, BufClass::Size2M) {
-                        Ok(buf) => held.push(buf),
-                        Err(ZulufsError::BufferPoolExhausted {
-                            channel: "client_hop1",
-                        }) => exhausted += 1,
-                        Err(other) => panic!("unexpected ClientHop1 error: {other:?}"),
-                    }
+                for _round in 0..20 {
+                    let round_bufs: Vec<_> = (0..limit)
+                        .map(|_| {
+                            p.alloc(channel, BufClass::Size2M)
+                                .unwrap_or_else(|e| panic!("{channel:?} starved: {e:?}"))
+                        })
+                        .collect();
+                    drop(round_bufs);
                 }
-                // Hold buffers briefly while Hop-2 / Hop-3 allocate concurrently.
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                (held.len(), exhausted)
-            }));
+            })
+        })
+        .collect();
+
+        for h in reserved_handles {
+            h.join().expect("reserved channel join");
         }
 
-        // 2 threads driving 4x ReadStaging small-read overload (16K & 2M attempts vs 2-page cap).
-        for _ in 0..2 {
-            let p = pool.clone();
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                let mut held = Vec::new();
-                let mut exhausted = 0usize;
-                for _ in 0..(quotas.read_staging_pages * 2) {
-                    match p.alloc(HopChannel::ReadStaging, BufClass::Size2M) {
-                        Ok(buf) => held.push(buf),
-                        Err(ZulufsError::BufferPoolExhausted {
-                            channel: "read_staging",
-                        }) => exhausted += 1,
-                        Err(other) => panic!("unexpected ReadStaging error: {other:?}"),
-                    }
-                }
-                // Also try small 16K read-staging allocations while full: must stay strictly capped.
-                for _ in 0..16 {
-                    if let Err(ZulufsError::BufferPoolExhausted {
-                        channel: "read_staging",
-                    }) = p.alloc(HopChannel::ReadStaging, BufClass::Size16K)
-                    {
-                        exhausted += 1;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                (held.len(), exhausted)
-            }));
-        }
-
-        // ChainHop2 thread: MUST succeed 100% up to its dedicated reserve across repeated rounds!
-        let p_hop2 = pool.clone();
-        let b_hop2 = Arc::clone(&barrier);
-        let hop2_handle = std::thread::spawn(move || {
-            b_hop2.wait();
-            for _round in 0..20 {
-                let mut round_bufs = Vec::with_capacity(quotas.chain_hop2_pages);
-                for _ in 0..quotas.chain_hop2_pages {
-                    let b = p_hop2
-                        .alloc(HopChannel::ChainHop2, BufClass::Size2M)
-                        .expect("ChainHop2 must NEVER starve under ClientHop1+ReadStaging overload");
-                    round_bufs.push(b);
-                }
-                drop(round_bufs);
-            }
-        });
-
-        // TailHop3 thread: MUST succeed 100% up to its dedicated reserve across repeated rounds!
-        let p_hop3 = pool.clone();
-        let b_hop3 = Arc::clone(&barrier);
-        let hop3_handle = std::thread::spawn(move || {
-            b_hop3.wait();
-            for _round in 0..20 {
-                let mut round_bufs = Vec::with_capacity(quotas.tail_hop3_pages);
-                for _ in 0..quotas.tail_hop3_pages {
-                    let b = p_hop3
-                        .alloc(HopChannel::TailHop3, BufClass::Size2M)
-                        .expect("TailHop3 must NEVER starve under ClientHop1+ReadStaging overload");
-                    round_bufs.push(b);
-                }
-                drop(round_bufs);
-            }
-        });
-
-        hop2_handle.join().expect("hop2 join");
-        hop3_handle.join().expect("hop3 join");
-
-        let mut total_hop1_ok = 0usize;
-        let mut total_hop1_err = 0usize;
-        let mut total_read_ok = 0usize;
-        let mut total_read_err = 0usize;
-        for (idx, h) in handles.into_iter().enumerate() {
-            let (ok, err) = h.join().expect("overload worker join");
-            if idx < 2 {
-                total_hop1_ok += ok;
-                total_hop1_err += err;
-            } else {
-                total_read_ok += ok;
-                total_read_err += err;
-            }
-        }
-
-        assert_eq!(total_hop1_ok, quotas.client_hop1_pages);
-        assert!(total_hop1_err > 0);
-        assert_eq!(total_read_ok, quotas.read_staging_pages);
-        assert!(total_read_err > 0);
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("overload worker join"))
+            .collect();
+        assert_eq!(results[0].0 + results[1].0, quotas.client_hop1_pages);
+        assert!(results[0].1 + results[1].1 > 0);
+        assert_eq!(results[2].0 + results[3].0, quotas.read_staging_pages);
+        assert!(results[2].1 + results[3].1 > 0);
 
         for ch in HopChannel::ALL {
             assert_eq!(pool.channel_pages_in_use(ch), 0);
@@ -1847,13 +1590,9 @@ mod tests {
         assert_eq!(pool.stats().active_buffers, 0);
 
         // Re-allocate across multiple threads and drop remotely to guarantee cross-core return path.
-        let mut cross_handles = Vec::new();
         for _ in 0..8 {
             let b = pool.alloc(HopChannel::ChainHop2, BufClass::Size2M).unwrap();
-            cross_handles.push(std::thread::spawn(move || {
-                drop(b);
-            }));
-            cross_handles.pop().unwrap().join().unwrap();
+            std::thread::spawn(move || drop(b)).join().unwrap();
         }
         assert_eq!(pool.channel_pages_in_use(HopChannel::ChainHop2), 0);
     }

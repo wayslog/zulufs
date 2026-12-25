@@ -1,7 +1,7 @@
 //! Per-slice lock-free epoch/pin tables, segment handle cache, deferred DMA-pin reclaim queue,
 //! and shared target context used by `slice_write` and `slice_read`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -15,7 +15,7 @@ use zulufs_common::{
 use zulufs_io::{AlignedBufferPool, DirectFile, IoDriver};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 
-use crate::engine::meta_store::{ActiveDirtyChunkTable, ChunkMetaStore};
+use crate::engine::meta_store::ChunkMetaStore;
 use crate::engine::segment::{SegmentFile, SegmentLayout, StorageTargetConfig};
 use crate::engine::slot_allocator::{
     EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator, UNITS_2M_PER_SLAB,
@@ -46,14 +46,13 @@ pub(crate) enum PendingReclaim {
 
 /// Synchronous, never-held-across-`.await` per-slice coordination table (`ADR-0001`, `ADR-0010`).
 ///
-/// Mutations register `in_flight_chunk_ops` and bump `chunk_mutation_epochs` synchronously BEFORE
-/// their first `.await`. Reads snapshot `epoch_before`, `.await` `kv.get(...)`, then re-verify
-/// `epoch == epoch_before` synchronously BEFORE incrementing `active_dma_pins`.
+/// Mutations bump `chunk_mutation_epochs` synchronously BEFORE their first `.await`. Reads snapshot
+/// `epoch_before`, `.await` `kv.get(...)`, then re-verify `epoch == epoch_before` synchronously
+/// BEFORE incrementing `active_dma_pins`.
 #[derive(Debug, Default)]
 pub(crate) struct SliceEpochTable {
     pub(crate) epochs: HashMap<ChunkId, u64>,
-    pub(crate) in_flight_ops: HashSet<ChunkId>,
-    pub(crate) active_dirty: ActiveDirtyChunkTable,
+    pub(crate) active_dirty: HashMap<ChunkId, LocalChunkMeta>,
     pub(crate) pins: HashMap<ChunkId, Arc<ChunkDmaPinCounter>>,
 }
 
@@ -68,17 +67,6 @@ impl SliceEpochTable {
         let ep = self.epochs.entry(chunk_id).or_insert(0);
         *ep = ep.saturating_add(1);
         *ep
-    }
-
-    /// Synchronously bumps `chunk_mutation_epoch` and marks `chunk_id` in-flight before `.await`.
-    pub(crate) fn begin_mutation(&mut self, chunk_id: ChunkId) -> u64 {
-        let ep = self.bump_epoch(chunk_id);
-        self.in_flight_ops.insert(chunk_id);
-        ep
-    }
-
-    pub(crate) fn end_mutation(&mut self, chunk_id: ChunkId) {
-        self.in_flight_ops.remove(&chunk_id);
     }
 
     pub(crate) fn pin_counter(&mut self, chunk_id: ChunkId) -> Arc<ChunkDmaPinCounter> {
@@ -383,27 +371,24 @@ pub(crate) const fn align_up_4k(len: usize) -> usize {
     }
 }
 
-/// Collects all durable slot coordinates owned by `meta` into `PendingReclaim` items.
-pub(crate) fn collect_meta_reclaims(
-    chunk_id: ChunkId,
-    meta: &LocalChunkMeta,
-) -> Vec<PendingReclaim> {
-    match meta.tier {
-        SlotTier::TinyKv => vec![PendingReclaim::TinyKvVersion {
-            chunk_id,
-            version: meta.committed_version,
-        }],
-        SlotTier::SubSlot256K => meta
-            .single_slot_addr
-            .map(|a| PendingReclaim::SubSlot256K {
-                segment_id: a.segment_id,
-                subslot_256k: a.unit_index,
-            })
-            .into_iter()
-            .collect(),
+/// Appends all durable physical slot coordinates from `(tier, single_addr, extent_runs)` into `out`.
+pub(crate) fn collect_slot_reclaims(
+    tier: SlotTier,
+    single_addr: Option<PhysicalSlotAddr>,
+    extent_runs: &[ExtentRun],
+    out: &mut Vec<PendingReclaim>,
+) {
+    match tier {
+        SlotTier::SubSlot256K => {
+            if let Some(a) = single_addr {
+                out.push(PendingReclaim::SubSlot256K {
+                    segment_id: a.segment_id,
+                    subslot_256k: a.unit_index,
+                });
+            }
+        }
         SlotTier::Medium2M => {
-            let mut out = Vec::new();
-            for run in &meta.extent_runs {
+            for run in extent_runs {
                 for i in 0..run.subblock_count {
                     out.push(PendingReclaim::Unit2M {
                         segment_id: run.segment_id,
@@ -411,18 +396,33 @@ pub(crate) fn collect_meta_reclaims(
                     });
                 }
             }
-            out
         }
-        SlotTier::Large64M => meta
-            .single_slot_addr
-            .map(|a| PendingReclaim::Large64M {
-                segment_id: a.segment_id,
-                slab_idx: a.unit_index as u16,
-            })
-            .into_iter()
-            .collect(),
-        SlotTier::Empty | SlotTier::EphemeralFifo4K => Vec::new(),
+        SlotTier::Large64M => {
+            if let Some(a) = single_addr {
+                out.push(PendingReclaim::Large64M {
+                    segment_id: a.segment_id,
+                    slab_idx: a.unit_index as u16,
+                });
+            }
+        }
+        SlotTier::TinyKv | SlotTier::Empty | SlotTier::EphemeralFifo4K => {}
     }
+}
+
+/// Collects all primary durable slot coordinates (or `TinyKv` version) owned by `meta`.
+pub(crate) fn collect_meta_reclaims(
+    chunk_id: ChunkId,
+    meta: &LocalChunkMeta,
+) -> Vec<PendingReclaim> {
+    if meta.tier == SlotTier::TinyKv {
+        return vec![PendingReclaim::TinyKvVersion {
+            chunk_id,
+            version: meta.committed_version,
+        }];
+    }
+    let mut out = Vec::new();
+    collect_slot_reclaims(meta.tier, meta.single_slot_addr, &meta.extent_runs, &mut out);
+    out
 }
 
 /// Resolves the `(seg_id, unit_2m)` backing sub-block `sb` for a `Medium2M` or `Large64M` chunk.

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use zulufs_common::{
     CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChunkDmaPinCounter, ChunkId, ChunkVersion, Result, SliceId,
     SlotTier, ZulufsError, crc32c_block_4k, crc32c_exact,
@@ -154,12 +155,6 @@ impl DurableWriteReq {
             checksums,
             commit_immediately: true,
         }
-    }
-
-    /// Sets `truncate_seq` carried from `InodeAttr.truncate_seq`.
-    pub fn with_truncate_seq(mut self, truncate_seq: u32) -> Self {
-        self.truncate_seq = truncate_seq;
-        self
     }
 
     /// Controls whether the write stays `Dirty(v)` (`false`) or commits immediately (`true`).
@@ -324,7 +319,7 @@ pub struct RecoveryStats {
 }
 
 /// Per-slice status snapshot including its owning worker index (`M:1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceStats {
     pub slice_id: SliceId,
     pub worker_id: usize,
@@ -338,7 +333,6 @@ pub struct SliceStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TargetMetrics {
     pub tiny_kv_writes_v1: u64,
-    pub tiny_kv_writes_v2_plus: u64,
     pub tiny_kv_reads: u64,
     pub tiny_kv_deletes: u64,
     pub durable_writes: u64,

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZulufsError};
 use crate::ids::{
-    ChainEpoch, ChunkId, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq,
+    ChainEpoch, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq,
 };
 
 /// Wire frame magic bytes (`"ZULU"` = `0x5A55_4C55`).
@@ -612,66 +612,15 @@ impl ChunkDmaPinCounter {
         }
     }
 
-    /// Acquires a CQE-bounded RAII pin guard incrementing `active_dma_pins`.
-    #[inline]
-    pub fn pin(&self) -> ChunkDmaPinGuard<'_> {
-        ChunkDmaPinGuard::acquire(&self.active_dma_pins)
-    }
-
     /// Returns the current number of active in-flight DMA pins.
     #[inline]
     pub fn active_pins(&self) -> u32 {
         self.active_dma_pins.load(Ordering::Acquire)
     }
 
-    /// Returns `Ok(())` if unpinned, or [`ZulufsError::DmaPinActive`] if recycling must wait.
-    #[inline]
-    pub fn ensure_unpinned(&self, chunk_id: ChunkId) -> Result<()> {
-        let active_pins = self.active_pins();
-        if active_pins > 0 {
-            return Err(ZulufsError::DmaPinActive {
-                chunk_id,
-                active_pins,
-            });
-        }
-        Ok(())
-    }
-
     /// Exposes the raw atomic reference for callers sharing pin counters directly.
     #[inline]
     pub const fn as_atomic(&self) -> &AtomicU32 {
         &self.active_dma_pins
-    }
-}
-
-/// RAII guard for a single in-flight hardware DMA read pin (`active_dma_pins`).
-#[derive(Debug)]
-pub struct ChunkDmaPinGuard<'a> {
-    counter: &'a AtomicU32,
-}
-
-impl<'a> ChunkDmaPinGuard<'a> {
-    /// Increments `active_dma_pins` and returns a guard that decrements it on `Drop`.
-    #[inline]
-    pub fn acquire(active_dma_pins: &'a AtomicU32) -> Self {
-        let prev = active_dma_pins.fetch_add(1, Ordering::AcqRel);
-        assert!(prev != u32::MAX, "active_dma_pins overflow");
-        Self {
-            counter: active_dma_pins,
-        }
-    }
-
-    /// Returns the current pin count on the guarded counter.
-    #[inline]
-    pub fn active_pins(&self) -> u32 {
-        self.counter.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for ChunkDmaPinGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0, "active_dma_pins underflow");
     }
 }

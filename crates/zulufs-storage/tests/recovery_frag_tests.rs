@@ -23,11 +23,13 @@ use zulufs_storage::{
 #[tokio::test]
 async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
     let dir = tempdir().expect("tempdir");
-    let cfg_w4 = StorageTargetConfig::miniaturized_for_test(dir.path())
-        .with_virtual_slices(16)
-        .with_workers(4)
-        .with_sync_wal(true)
-        .with_sync_data_on_write(true);
+    let cfg_w4 = StorageTargetConfig {
+        virtual_slices: 16,
+        workers: 4,
+        sync_wal: true,
+        sync_data_on_write: true,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
 
     let cid_tiny = ChunkId::new(InodeId::from_raw(10), 0);
     let cid_256k = ChunkId::new(InodeId::from_raw(11), 0);
@@ -83,10 +85,12 @@ async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
     }
 
     // Restart with `--workers 4 -> 2` (0 data migration!) on the same drive directory.
-    let cfg_w2 = StorageTargetConfig::miniaturized_for_test(dir.path())
-        .with_virtual_slices(16)
-        .with_workers(2)
-        .with_sync_wal(true);
+    let cfg_w2 = StorageTargetConfig {
+        virtual_slices: 16,
+        workers: 2,
+        sync_wal: true,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     let reopened = StorageTarget::open_rocksdb(cfg_w2)
         .await
         .expect("reopen rocksdb w=2");
@@ -178,9 +182,11 @@ async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
 #[tokio::test]
 async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
     let dir = tempdir().expect("tempdir");
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path())
-        .with_virtual_slices(4)
-        .with_ephemeral_segment_bytes(4 * 1024 * 1024);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 4,
+        ephemeral_segment_bytes: 4 * 1024 * 1024,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
 
     let kv_key = EphemeralKey::ChunkKv(ChunkKvKey::new(
         KvNamespaceId(42),
@@ -297,13 +303,15 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
     let dir = tempdir().expect("tempdir");
     // 1 slice, 8 durable slabs total (2 segments x 4 slabs = 256 x 2 MiB units), 0 reserve so we
     // can fill ALL 8 slabs to 100% and pin every single 64 MiB slab before 90% random deletion!
-    let cfg = StorageTargetConfig::miniaturized_for_test(dir.path())
-        .with_virtual_slices(1)
-        .with_slabs_per_segment(4)
-        .with_xfs_headroom_min_bytes(64 * 1024 * 1024)
-        .with_total_drive_bytes(9 * 64 * 1024 * 1024)
-        .with_cow_reserve_pct(0.0)
-        .with_min_cow_reserve_slabs_per_slice(0);
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        slabs_per_segment: 4,
+        xfs_headroom_min_bytes: 64 * 1024 * 1024,
+        total_drive_bytes: 9 * 64 * 1024 * 1024,
+        cow_reserve_pct: 0.0,
+        min_cow_reserve_slabs_per_slice: 0,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
     assert_eq!(cfg.max_durable_slabs_per_slice(), 8);
 
     let kv = Arc::new(MemoryEngine::new());
@@ -326,28 +334,13 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
     assert_eq!(st_full.allocator.free_contiguous_64m_slabs, 0);
     assert_eq!(st_full.allocator.used_2m_units, 256);
 
-    // 2. Deterministically shuffle and randomly delete 90% (230 / 256) of the 2 MiB chunks.
-    //    Guarantee at least 1 survivor per slab so ALL 8 slabs remain pinned (0 contiguous 64 MiB slabs!).
-    let mut survivors = Vec::new();
-    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
-    for slab in 0..8u32 {
-        let base = slab * 32;
-        // Keep 3 deterministic pseudo-random units per slab -> 24 survivors (~9.4% alive, 90.6% deleted!).
-        let mut kept = [0u32; 3];
-        for slot in &mut kept {
-            loop {
-                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let idx = base + ((rng_state >> 32) as u32 % 32);
-                if !survivors.contains(&idx) {
-                    *slot = idx;
-                    survivors.push(idx);
-                    break;
-                }
-            }
-        }
-    }
+    // 2. Delete 90.6% (232 / 256) of the 2 MiB chunks, keeping 3 deterministic survivors per slab
+    //    so ALL 8 slabs remain pinned (0 contiguous 64 MiB slabs!).
+    let survivors: Vec<u32> = (0..total_chunks)
+        .filter(|&i| matches!(i % 32, 1 | 13 | 27))
+        .collect();
     for i in 0..total_chunks {
-        if !survivors.contains(&i) {
+        if !matches!(i % 32, 1 | 13 | 27) {
             target
                 .delete_chunk(ChunkId::new(InodeId::from_raw(900), i))
                 .await

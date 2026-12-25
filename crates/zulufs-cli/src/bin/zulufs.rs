@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use zulufs_cli::{EngineBenchConfig, format_engine_bench_table, run_engine_micro_bench};
+use zulufs_cli::{
+    EngineBenchConfig, emit_cli_report, format_engine_bench_table, init_cli_tracing,
+    run_engine_micro_bench,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "zulufs", about = "ZuluFS CLI and M1 engine micro-benchmark suite")]
@@ -49,13 +52,7 @@ struct EngineBenchArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    init_cli_tracing();
 
     let cli = Cli::parse();
     match cli.command {
@@ -69,32 +66,14 @@ async fn main() -> ExitCode {
                 workers: args.workers,
                 ..EngineBenchConfig::default()
             };
-            match run_engine_micro_bench(&cfg).await {
-                Ok(report) => {
-                    if args.json {
-                        match serde_json::to_string_pretty(&report) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error: failed to serialize benchmark JSON: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        }
-                    } else {
-                        print!("{}", format_engine_bench_table(&report));
-                    }
-
-                    if report.all_invariants_passed {
-                        ExitCode::SUCCESS
-                    } else {
-                        eprintln!("error: one or more M1 invariant self-checks FAILED");
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(err) => {
-                    eprintln!("error: engine benchmark failed: {err}");
-                    ExitCode::FAILURE
-                }
-            }
+            emit_cli_report(
+                run_engine_micro_bench(&cfg).await,
+                args.json,
+                format_engine_bench_table,
+                |r| r.all_invariants_passed,
+                "engine benchmark failed",
+                "one or more M1 invariant self-checks FAILED",
+            )
         }
     }
 }

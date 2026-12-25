@@ -8,26 +8,24 @@ use rocksdb::MergeOperands;
 use zulufs_common::SegmentRole;
 
 use crate::traits::{
-    PURGED_INODE_LIST_TAG, PURGED_INODE_TREEMAP_TAG, PurgedInodeDelta, SliceSegMeta,
-    SliceSegMetaDelta, decode_purged_inode_bitmap, encode_purged_inode_bitmap,
+    PURGED_INODE_LIST_TAG, PURGED_INODE_TREEMAP_TAG, PurgedInodeDelta, RmwOp, SliceSegMetaDelta,
+    apply_rmw_operands,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MergeDomain {
-    SliceSegMeta,
-    PurgedInode,
+fn detect_tag_domain(tag: u8) -> Option<RmwOp> {
+    if SliceSegMetaDelta::is_valid_tag(tag) {
+        Some(RmwOp::SliceSegMetaDelta)
+    } else if tag == PURGED_INODE_LIST_TAG || tag == PURGED_INODE_TREEMAP_TAG {
+        Some(RmwOp::PurgedInodeDelta)
+    } else {
+        None
+    }
 }
 
-fn detect_domain(operands: &MergeOperands) -> Option<MergeDomain> {
+fn detect_domain(operands: &MergeOperands) -> Option<RmwOp> {
     for op in operands {
         if let Some(&tag) = op.first() {
-            if SliceSegMetaDelta::is_valid_tag(tag) {
-                return Some(MergeDomain::SliceSegMeta);
-            }
-            if tag == PURGED_INODE_LIST_TAG || tag == PURGED_INODE_TREEMAP_TAG {
-                return Some(MergeDomain::PurgedInode);
-            }
-            return None;
+            return detect_tag_domain(tag);
         }
     }
     None
@@ -40,9 +38,8 @@ pub fn collapse_slice_seg_deltas<'a, I>(operands: I) -> Option<Vec<u8>>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
-    let mut bits_256k = BTreeMap::<u32, bool>::new();
-    let mut bits_2m = BTreeMap::<u32, bool>::new();
-    let mut bits_64m = BTreeMap::<u32, bool>::new();
+    // Keyed by `(tier_order, bit_idx)`: 0 = 64M, 1 = 2M, 2 = 256K.
+    let mut bits = BTreeMap::<(u8, u32), bool>::new();
     let mut max_frontier: Option<u64> = None;
     let mut last_role: Option<SegmentRole> = None;
     let mut saw_any = false;
@@ -51,27 +48,26 @@ where
         if operand.is_empty() {
             continue;
         }
-        let deltas = SliceSegMetaDelta::decode_packed(operand).ok()?;
-        for delta in deltas {
+        for delta in SliceSegMetaDelta::decode_packed(operand).ok()? {
             saw_any = true;
             match delta {
-                SliceSegMetaDelta::SetBit256K(b) => {
-                    bits_256k.insert(b, true);
-                }
-                SliceSegMetaDelta::ClearBit256K(b) => {
-                    bits_256k.insert(b, false);
-                }
-                SliceSegMetaDelta::SetBit2M(b) => {
-                    bits_2m.insert(b, true);
-                }
-                SliceSegMetaDelta::ClearBit2M(b) => {
-                    bits_2m.insert(b, false);
-                }
                 SliceSegMetaDelta::SetBit64M(b) => {
-                    bits_64m.insert(b, true);
+                    bits.insert((0, b), true);
                 }
                 SliceSegMetaDelta::ClearBit64M(b) => {
-                    bits_64m.insert(b, false);
+                    bits.insert((0, b), false);
+                }
+                SliceSegMetaDelta::SetBit2M(b) => {
+                    bits.insert((1, b), true);
+                }
+                SliceSegMetaDelta::ClearBit2M(b) => {
+                    bits.insert((1, b), false);
+                }
+                SliceSegMetaDelta::SetBit256K(b) => {
+                    bits.insert((2, b), true);
+                }
+                SliceSegMetaDelta::ClearBit256K(b) => {
+                    bits.insert((2, b), false);
                 }
                 SliceSegMetaDelta::AdvanceZeroFrontier(f) => {
                     max_frontier = Some(max_frontier.map_or(f, |cur| cur.max(f)));
@@ -87,11 +83,8 @@ where
         return None;
     }
 
-    let count = bits_64m.len()
-        + bits_2m.len()
-        + bits_256k.len()
-        + usize::from(max_frontier.is_some())
-        + usize::from(last_role.is_some());
+    let count =
+        bits.len() + usize::from(max_frontier.is_some()) + usize::from(last_role.is_some());
     let mut out = Vec::with_capacity(count * SliceSegMetaDelta::ENCODED_LEN);
 
     if let Some(role) = last_role {
@@ -100,27 +93,14 @@ where
     if let Some(frontier) = max_frontier {
         out.extend_from_slice(&SliceSegMetaDelta::AdvanceZeroFrontier(frontier).encode());
     }
-    for (bit, is_set) in bits_64m {
-        let delta = if is_set {
-            SliceSegMetaDelta::SetBit64M(bit)
-        } else {
-            SliceSegMetaDelta::ClearBit64M(bit)
-        };
-        out.extend_from_slice(&delta.encode());
-    }
-    for (bit, is_set) in bits_2m {
-        let delta = if is_set {
-            SliceSegMetaDelta::SetBit2M(bit)
-        } else {
-            SliceSegMetaDelta::ClearBit2M(bit)
-        };
-        out.extend_from_slice(&delta.encode());
-    }
-    for (bit, is_set) in bits_256k {
-        let delta = if is_set {
-            SliceSegMetaDelta::SetBit256K(bit)
-        } else {
-            SliceSegMetaDelta::ClearBit256K(bit)
+    for ((tier, bit), is_set) in bits {
+        let delta = match (tier, is_set) {
+            (0, true) => SliceSegMetaDelta::SetBit64M(bit),
+            (0, false) => SliceSegMetaDelta::ClearBit64M(bit),
+            (1, true) => SliceSegMetaDelta::SetBit2M(bit),
+            (1, false) => SliceSegMetaDelta::ClearBit2M(bit),
+            (_, true) => SliceSegMetaDelta::SetBit256K(bit),
+            (_, false) => SliceSegMetaDelta::ClearBit256K(bit),
         };
         out.extend_from_slice(&delta.encode());
     }
@@ -137,37 +117,7 @@ pub(crate) fn full_merge(
     let Some(domain) = detect_domain(operands) else {
         return existing_val.map(|v| v.to_vec());
     };
-
-    match domain {
-        MergeDomain::SliceSegMeta => {
-            let mut meta = match existing_val {
-                Some(bytes) => SliceSegMeta::decode(bytes).ok()?,
-                None => SliceSegMeta::default(),
-            };
-            for operand in operands {
-                if operand.is_empty() {
-                    continue;
-                }
-                for delta in SliceSegMetaDelta::decode_packed(operand).ok()? {
-                    meta.apply_delta(delta).ok()?;
-                }
-            }
-            Some(meta.encode())
-        }
-        MergeDomain::PurgedInode => {
-            let mut map = match existing_val {
-                Some(bytes) => decode_purged_inode_bitmap(bytes).ok()?,
-                None => RoaringTreemap::new(),
-            };
-            for operand in operands {
-                if operand.is_empty() {
-                    continue;
-                }
-                PurgedInodeDelta::apply_operand_to_treemap(operand, &mut map).ok()?;
-            }
-            encode_purged_inode_bitmap(&map).ok()
-        }
-    }
+    apply_rmw_operands(existing_val, domain, operands).ok()
 }
 
 /// RocksDB `PartialMergeMulti` callback associatively collapsing consecutive bitmap deltas.
@@ -178,34 +128,18 @@ pub(crate) fn partial_merge(
 ) -> Option<Vec<u8>> {
     let domain = existing_val
         .and_then(|v| v.first().copied())
-        .and_then(|tag| {
-            if SliceSegMetaDelta::is_valid_tag(tag) {
-                Some(MergeDomain::SliceSegMeta)
-            } else if tag == PURGED_INODE_LIST_TAG || tag == PURGED_INODE_TREEMAP_TAG {
-                Some(MergeDomain::PurgedInode)
-            } else {
-                None
-            }
-        })
+        .and_then(detect_tag_domain)
         .or_else(|| detect_domain(operands))?;
 
     match domain {
-        MergeDomain::SliceSegMeta => {
-            let mut slices: Vec<&[u8]> = Vec::new();
-            if let Some(ev) = existing_val {
-                slices.push(ev);
-            }
-            for op in operands {
-                slices.push(op);
-            }
+        RmwOp::SliceSegMetaDelta => {
+            let mut slices: Vec<&[u8]> = existing_val.into_iter().collect();
+            slices.extend(operands);
             collapse_slice_seg_deltas(slices)
         }
-        MergeDomain::PurgedInode => {
+        RmwOp::PurgedInodeDelta => {
             let mut map = RoaringTreemap::new();
-            if let Some(ev) = existing_val {
-                PurgedInodeDelta::apply_operand_to_treemap(ev, &mut map).ok()?;
-            }
-            for op in operands {
+            for op in existing_val.into_iter().chain(operands) {
                 if !op.is_empty() {
                     PurgedInodeDelta::apply_operand_to_treemap(op, &mut map).ok()?;
                 }
@@ -218,6 +152,7 @@ pub(crate) fn partial_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::SliceSegMeta;
     use zulufs_common::InodeId;
 
     #[test]
@@ -266,7 +201,8 @@ mod tests {
     fn purged_inode_delta_treemap_roundtrip() {
         let d1 = PurgedInodeDelta::from_inodes([InodeId::from_raw(10), InodeId::from_raw(1 << 48 | 5)])
             .encode();
-        let map = PurgedInodeDelta::decode_to_treemap(&d1).expect("decode");
+        let mut map = RoaringTreemap::new();
+        PurgedInodeDelta::apply_operand_to_treemap(&d1, &mut map).expect("decode");
         assert!(map.contains(10));
         assert!(map.contains((1 << 48) | 5));
 

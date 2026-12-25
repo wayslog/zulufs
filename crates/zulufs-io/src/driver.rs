@@ -85,30 +85,71 @@ impl<T> IoCompletion<T> {
     }
 }
 
+struct IoOpState<T> {
+    completion: Option<Arc<IoCompletion<T>>>,
+    immediate: Option<Result<T>>,
+}
+
+impl<T> IoOpState<T> {
+    fn ready(res: Result<T>) -> Self {
+        Self {
+            completion: None,
+            immediate: Some(res),
+        }
+    }
+
+    fn pending(completion: Arc<IoCompletion<T>>) -> Self {
+        Self {
+            completion: Some(completion),
+            immediate: None,
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T>> {
+        if let Some(res) = self.immediate.take() {
+            return Poll::Ready(res);
+        }
+        let comp = self
+            .completion
+            .as_ref()
+            .expect("I/O future polled after completion");
+        match comp.poll(cx) {
+            Poll::Ready(res) => {
+                self.completion = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn wait_and_clear(&mut self) {
+        if let Some(comp) = self.completion.take() {
+            comp.wait_until_done();
+        }
+    }
+}
+
 /// Cancellation-safe zero-copy read future returned by [`DirectFile::read_fixed`].
 ///
 /// If dropped before completion, waits synchronously for the in-flight kernel/worker write to
 /// finish before releasing `&'a mut FixedBufMut`, preventing DMA/worker use-after-free.
 pub struct ReadFixedFuture<'a> {
     _buf: &'a mut FixedBufMut,
-    completion: Option<Arc<IoCompletion<usize>>>,
-    immediate: Option<Result<usize>>,
+    state: IoOpState<usize>,
 }
 
 impl<'a> ReadFixedFuture<'a> {
     pub(crate) fn ready(buf: &'a mut FixedBufMut, res: Result<usize>) -> Self {
         Self {
             _buf: buf,
-            completion: None,
-            immediate: Some(res),
+            state: IoOpState::ready(res),
         }
     }
 
     pub(crate) fn pending(buf: &'a mut FixedBufMut, completion: Arc<IoCompletion<usize>>) -> Self {
         Self {
             _buf: buf,
-            completion: Some(completion),
-            immediate: None,
+            state: IoOpState::pending(completion),
         }
     }
 }
@@ -117,29 +158,13 @@ impl Future for ReadFixedFuture<'_> {
     type Output = Result<usize>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(res) = this.immediate.take() {
-            return Poll::Ready(res);
-        }
-        let comp = this
-            .completion
-            .as_ref()
-            .expect("ReadFixedFuture polled after completion");
-        match comp.poll(cx) {
-            Poll::Ready(res) => {
-                this.completion = None;
-                Poll::Ready(res)
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        self.get_mut().state.poll(cx)
     }
 }
 
 impl Drop for ReadFixedFuture<'_> {
     fn drop(&mut self) {
-        if let Some(comp) = self.completion.take() {
-            comp.wait_until_done();
-        }
+        self.state.wait_and_clear();
     }
 }
 
@@ -148,22 +173,19 @@ impl Drop for ReadFixedFuture<'_> {
 /// The underlying [`FixedBufSlice`] is cloned (incrementing `dma_pins`) into the I/O backend so
 /// the buffer remains pinned until the write finishes even if this future is dropped early.
 pub struct WriteFixedFuture {
-    completion: Option<Arc<IoCompletion<()>>>,
-    immediate: Option<Result<()>>,
+    state: IoOpState<()>,
 }
 
 impl WriteFixedFuture {
     pub(crate) fn ready(res: Result<()>) -> Self {
         Self {
-            completion: None,
-            immediate: Some(res),
+            state: IoOpState::ready(res),
         }
     }
 
     pub(crate) fn pending(completion: Arc<IoCompletion<()>>) -> Self {
         Self {
-            completion: Some(completion),
-            immediate: None,
+            state: IoOpState::pending(completion),
         }
     }
 }
@@ -172,67 +194,12 @@ impl Future for WriteFixedFuture {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(res) = this.immediate.take() {
-            return Poll::Ready(res);
-        }
-        let comp = this
-            .completion
-            .as_ref()
-            .expect("WriteFixedFuture polled after completion");
-        match comp.poll(cx) {
-            Poll::Ready(res) => {
-                this.completion = None;
-                Poll::Ready(res)
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        self.get_mut().state.poll(cx)
     }
 }
 
 /// Async data-sync future returned by [`DirectFile::sync_data`].
-pub struct SyncDataFuture {
-    completion: Option<Arc<IoCompletion<()>>>,
-    immediate: Option<Result<()>>,
-}
-
-impl SyncDataFuture {
-    pub(crate) fn ready(res: Result<()>) -> Self {
-        Self {
-            completion: None,
-            immediate: Some(res),
-        }
-    }
-
-    pub(crate) fn pending(completion: Arc<IoCompletion<()>>) -> Self {
-        Self {
-            completion: Some(completion),
-            immediate: None,
-        }
-    }
-}
-
-impl Future for SyncDataFuture {
-    type Output = Result<()>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(res) = this.immediate.take() {
-            return Poll::Ready(res);
-        }
-        let comp = this
-            .completion
-            .as_ref()
-            .expect("SyncDataFuture polled after completion");
-        match comp.poll(cx) {
-            Poll::Ready(res) => {
-                this.completion = None;
-                Poll::Ready(res)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
+pub type SyncDataFuture = WriteFixedFuture;
 
 /// Unified async I/O driver dispatching to either the portable bounded-pool backend or Linux
 /// `io_uring` `FixedBuffers` backend.
@@ -532,41 +499,21 @@ mod tests {
         assert_eq!(n2m, 2 * 1024 * 1024);
         assert_eq!(&rbuf_2m[..], &wslice_2m[..]);
 
+        // Zero-length operations succeed immediately; out-of-bounds lengths fail fast.
+        assert_eq!(file.read_fixed(0, &mut rbuf_4k, 0).await.unwrap(), 0);
+        assert!(matches!(
+            file.read_fixed(0, &mut rbuf_4k, 32 * 1024).await,
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+        file.write_fixed(0, &wslice_4k, 0).await.unwrap();
+        assert!(matches!(
+            file.write_fixed(0, &wslice_4k, 8192).await,
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
         // Re-opening existing segment with smaller requested size preserves existing length.
         let reopened = DirectFile::open_segment(&seg_path, 0, true).expect("reopen segment");
         assert_eq!(reopened.file_len().unwrap(), seg_size);
-    }
-
-    #[tokio::test]
-    async fn direct_file_validates_buffer_bounds_and_handles_zero_len() {
-        let dir = tempdir().expect("tempdir");
-        let seg_path = dir.path().join("seg_bounds.dat");
-
-        let pool = AlignedBufferPool::new(BufferPoolConfig {
-            super_region_bytes: 10 * 1024 * 1024,
-            super_region_count: 1,
-            num_cores: 1,
-            quotas: None,
-        })
-        .unwrap();
-
-        let file = DirectFile::open_segment(&seg_path, 65536, false).unwrap();
-        let mut rbuf = pool.alloc(HopChannel::ReadStaging, BufClass::Size16K).unwrap();
-
-        assert_eq!(file.read_fixed(0, &mut rbuf, 0).await.unwrap(), 0);
-        let err = file
-            .read_fixed(0, &mut rbuf, 32 * 1024)
-            .await
-            .expect_err("read beyond capacity must error");
-        assert!(matches!(err, ZulufsError::InvalidArgument(_)));
-
-        let wslice = rbuf.freeze_len(4096).unwrap();
-        file.write_fixed(0, &wslice, 0).await.unwrap();
-        let err = file
-            .write_fixed(0, &wslice, 8192)
-            .await
-            .expect_err("write beyond slice len must error");
-        assert!(matches!(err, ZulufsError::InvalidArgument(_)));
     }
 
     #[tokio::test]

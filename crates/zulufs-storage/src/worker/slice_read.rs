@@ -167,7 +167,7 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
             let sync = slice.sync_state.lock();
             (
                 sync.chunk_epoch(chunk_id),
-                sync.active_dirty.get(chunk_id).cloned(),
+                sync.active_dirty.get(&chunk_id).cloned(),
             )
         };
 

@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use zulufs_common::{
-    CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CRC_BLOCK_SIZE_BYTES, ChunkId, ChunkVersion, Result,
-    SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SliceSeq, SlotTier, ZulufsError,
-    compute_subblock_crc_vec, crc32c_block_4k,
+    CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CRC_BLOCK_SIZE_BYTES, ChunkId, ChunkVersion,
+    LocalChunkMeta, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SliceSeq, SlotTier,
+    ZulufsError, compute_subblock_crc_vec, crc32c_block_4k,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
@@ -16,22 +16,11 @@ use crate::engine::slot_allocator::{
     AllocIntent, UNITS_2M_PER_SLAB, coalesce_extent_runs, expand_extent_runs,
 };
 use crate::worker::slice_state::{
-    PendingReclaim, SliceRuntime, TargetShared, align_up_4k, collect_meta_reclaims,
-    register_meta_owners, replace_unit_in_extent_runs, resolve_subblock_unit, subblock_valid_len,
-    subslot_256k_data_offset, unit_2m_data_offset,
+    PendingReclaim, SliceRuntime, SliceState, TargetShared, align_up_4k, collect_meta_reclaims,
+    collect_slot_reclaims, register_meta_owners, replace_unit_in_extent_runs,
+    resolve_subblock_unit, subblock_valid_len, subslot_256k_data_offset, unit_2m_data_offset,
 };
 use crate::worker::types::{EvacuationReport, TruncateChunkReq, TruncateChunkResp};
-
-struct OpsMutationGuard<'a> {
-    slice: &'a SliceRuntime,
-    chunk_id: ChunkId,
-}
-
-impl Drop for OpsMutationGuard<'_> {
-    fn drop(&mut self) {
-        self.slice.sync_state.lock().end_mutation(self.chunk_id);
-    }
-}
 
 /// Deletes a durable chunk, freeing its `TinyKV` version or `Physical Slot`(s) once `active_dma_pins == 0`.
 pub(crate) async fn delete_chunk<K: KvEngine>(
@@ -39,15 +28,12 @@ pub(crate) async fn delete_chunk<K: KvEngine>(
     slice: &SliceRuntime,
     chunk_id: ChunkId,
 ) -> Result<bool> {
-    {
-        slice.sync_state.lock().begin_mutation(chunk_id);
-    }
-    let _guard = OpsMutationGuard { slice, chunk_id };
+    slice.sync_state.lock().bump_epoch(chunk_id);
 
     let mut state = slice.state.lock().await;
     shared.reap_unpinned_in_slice(slice, &mut state).await?;
 
-    let cached_dirty = slice.sync_state.lock().active_dirty.remove(chunk_id);
+    let cached_dirty = slice.sync_state.lock().active_dirty.remove(&chunk_id);
     let meta = match cached_dirty {
         Some(m) => Some(m),
         None => shared
@@ -62,35 +48,12 @@ pub(crate) async fn delete_chunk<K: KvEngine>(
 
     let mut reclaims = collect_meta_reclaims(chunk_id, &meta);
     if let Some(shadow) = &meta.shadow_desc {
-        match shadow.shadow_tier {
-            SlotTier::SubSlot256K => {
-                if let Some(a) = shadow.shadow_single_addr {
-                    reclaims.push(PendingReclaim::SubSlot256K {
-                        segment_id: a.segment_id,
-                        subslot_256k: a.unit_index,
-                    });
-                }
-            }
-            SlotTier::Medium2M => {
-                for run in &shadow.shadow_extent_runs {
-                    for i in 0..run.subblock_count {
-                        reclaims.push(PendingReclaim::Unit2M {
-                            segment_id: run.segment_id,
-                            unit_2m: run.start_2m_unit + u16::from(i),
-                        });
-                    }
-                }
-            }
-            SlotTier::Large64M => {
-                if let Some(a) = shadow.shadow_single_addr {
-                    reclaims.push(PendingReclaim::Large64M {
-                        segment_id: a.segment_id,
-                        slab_idx: a.unit_index as u16,
-                    });
-                }
-            }
-            _ => {}
-        }
+        collect_slot_reclaims(
+            shadow.shadow_tier,
+            shadow.shadow_single_addr,
+            &shadow.shadow_extent_runs,
+            &mut reclaims,
+        );
     }
 
     let mut batch = shared.kv.write_batch();
@@ -122,13 +85,7 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
     slice: &SliceRuntime,
     req: TruncateChunkReq,
 ) -> Result<TruncateChunkResp> {
-    {
-        slice.sync_state.lock().begin_mutation(req.chunk_id);
-    }
-    let _guard = OpsMutationGuard {
-        slice,
-        chunk_id: req.chunk_id,
-    };
+    slice.sync_state.lock().bump_epoch(req.chunk_id);
 
     let mut state = slice.state.lock().await;
     shared.reap_unpinned_in_slice(slice, &mut state).await?;
@@ -509,7 +466,7 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
             let sync = slice.sync_state.lock();
             owner_chunks
                 .iter()
-                .any(|&cid| sync.active_pins(cid) > 0 || sync.active_dirty.get(cid).is_some())
+                .any(|&cid| sync.active_pins(cid) > 0 || sync.active_dirty.contains_key(&cid))
         };
         if pinned_or_dirty {
             report.slabs_skipped_pinned += 1;
@@ -532,7 +489,6 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                     slab_completely_moved = false;
                     break;
                 }
-
                 let Some(((dst_seg_id, dst_unit_2m), set_delta)) = state
                     .allocator
                     .alloc_evacuation_dest_2m((src_seg_id, src_slab_idx))?
@@ -540,37 +496,6 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                     slab_completely_moved = false;
                     break;
                 };
-
-                // Find which sub-block of `cid` lives in `(src_seg_id, src_unit_2m)` to copy exact valid bytes.
-                let map = expand_extent_runs(&meta.extent_runs);
-                let sb_idx = map
-                    .iter()
-                    .position(|s| *s == Some((src_seg_id, src_unit_2m)))
-                    .unwrap_or(0);
-                let copy_len = align_up_4k(subblock_valid_len(meta.logical_byte_len, sb_idx))
-                    .max(CRC_BLOCK_SIZE_BYTES);
-
-                let src_seg = shared.get_or_open_segment(&mut state, src_seg_id).await?;
-                let dst_seg = shared.get_or_open_segment(&mut state, dst_seg_id).await?;
-                let mut buf = shared
-                    .pool
-                    .alloc(HopChannel::AdminBg, BufClass::for_len(copy_len)?)?;
-                src_seg
-                    .read_blocks_verified(unit_2m_data_offset(src_unit_2m), &mut buf, copy_len)
-                    .await?;
-                let crcs = compute_subblock_crc_vec(&buf[..copy_len]);
-                let wslice = buf.freeze_len(copy_len)?;
-                dst_seg
-                    .write_blocks_with_crcs(
-                        &shared.pool,
-                        HopChannel::AdminBg,
-                        unit_2m_data_offset(dst_unit_2m),
-                        wslice,
-                        &crcs,
-                        shared.config.sync_data_on_write,
-                    )
-                    .await?;
-
                 let Some(new_runs) = replace_unit_in_extent_runs(
                     &meta.extent_runs,
                     src_seg_id,
@@ -581,46 +506,38 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                     slab_completely_moved = false;
                     break;
                 };
+                let sb_idx = expand_extent_runs(&meta.extent_runs)
+                    .iter()
+                    .position(|s| *s == Some((src_seg_id, src_unit_2m)))
+                    .unwrap_or(0);
+                let copy_len = align_up_4k(subblock_valid_len(meta.logical_byte_len, sb_idx))
+                    .max(CRC_BLOCK_SIZE_BYTES);
                 meta.extent_runs = new_runs;
                 meta.state_flags = CHUNK_STATE_CLEAN;
 
-                {
-                    slice.sync_state.lock().begin_mutation(cid);
-                }
-                let _guard = OpsMutationGuard {
+                let pinned = relocate_slot_and_commit(
+                    shared,
                     slice,
-                    chunk_id: cid,
-                };
-                let mut batch = shared.kv.write_batch();
-                shared
-                    .meta_store
-                    .stage_put_chunk_meta(&mut batch, cid, &meta)?;
-                shared
-                    .meta_store
-                    .stage_seg_meta_deltas(&mut batch, state.slice_id, &[set_delta]);
-                shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
-                {
-                    slice.sync_state.lock().bump_epoch(cid);
-                }
-                drop(_guard);
-
-                state.unit_owner_2m.insert((dst_seg_id, dst_unit_2m), cid);
-                state
-                    .pending_reclaims
-                    .entry(cid)
-                    .or_default()
-                    .push(PendingReclaim::Unit2M {
+                    &mut state,
+                    cid,
+                    &meta,
+                    (src_seg_id, unit_2m_data_offset(src_unit_2m)),
+                    (dst_seg_id, unit_2m_data_offset(dst_unit_2m)),
+                    copy_len,
+                    &[set_delta],
+                    PendingReclaim::Unit2M {
                         segment_id: src_seg_id,
                         unit_2m: src_unit_2m,
-                    });
-                shared.reap_unpinned_in_slice(slice, &mut state).await?;
-                if state.pending_reclaims.contains_key(&cid) {
+                    },
+                )
+                .await?;
+                state.unit_owner_2m.insert((dst_seg_id, dst_unit_2m), cid);
+                if pinned {
                     slab_completely_moved = false;
                     report.slabs_skipped_pinned += 1;
                 }
                 report.units_relocated += 1;
             } else {
-                // Evacuate each 256 KiB sub-slot in this carrier unit.
                 for sub_256k in subslots {
                     let cid = *state
                         .unit_owner_256k
@@ -638,65 +555,31 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                         slab_completely_moved = false;
                         break;
                     };
-                    let copy_len = align_up_4k(meta.logical_byte_len as usize).max(CRC_BLOCK_SIZE_BYTES);
                     let src_addr = meta.single_slot_addr.expect("SubSlot256K addr");
-                    let src_seg = shared.get_or_open_segment(&mut state, src_seg_id).await?;
-                    let dst_seg = shared
-                        .get_or_open_segment(&mut state, dst_addr.segment_id)
-                        .await?;
-                    let mut buf = shared
-                        .pool
-                        .alloc(HopChannel::AdminBg, BufClass::for_len(copy_len)?)?;
-                    src_seg
-                        .read_blocks_verified(subslot_256k_data_offset(src_addr), &mut buf, copy_len)
-                        .await?;
-                    let crcs = compute_subblock_crc_vec(&buf[..copy_len]);
-                    let wslice = buf.freeze_len(copy_len)?;
-                    dst_seg
-                        .write_blocks_with_crcs(
-                            &shared.pool,
-                            HopChannel::AdminBg,
-                            subslot_256k_data_offset(dst_addr),
-                            wslice,
-                            &crcs,
-                            shared.config.sync_data_on_write,
-                        )
-                        .await?;
-
+                    let copy_len =
+                        align_up_4k(meta.logical_byte_len as usize).max(CRC_BLOCK_SIZE_BYTES);
                     meta.single_slot_addr = Some(dst_addr);
-                    {
-                        slice.sync_state.lock().begin_mutation(cid);
-                    }
-                    let _guard = OpsMutationGuard {
-                        slice,
-                        chunk_id: cid,
-                    };
-                    let mut batch = shared.kv.write_batch();
-                    shared
-                        .meta_store
-                        .stage_put_chunk_meta(&mut batch, cid, &meta)?;
-                    shared
-                        .meta_store
-                        .stage_seg_meta_deltas(&mut batch, state.slice_id, &set_deltas);
-                    shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
-                    {
-                        slice.sync_state.lock().bump_epoch(cid);
-                    }
-                    drop(_guard);
 
+                    let pinned = relocate_slot_and_commit(
+                        shared,
+                        slice,
+                        &mut state,
+                        cid,
+                        &meta,
+                        (src_seg_id, subslot_256k_data_offset(src_addr)),
+                        (dst_addr.segment_id, subslot_256k_data_offset(dst_addr)),
+                        copy_len,
+                        &set_deltas,
+                        PendingReclaim::SubSlot256K {
+                            segment_id: src_seg_id,
+                            subslot_256k: sub_256k,
+                        },
+                    )
+                    .await?;
                     state
                         .unit_owner_256k
                         .insert((dst_addr.segment_id, dst_addr.unit_index), cid);
-                    state
-                        .pending_reclaims
-                        .entry(cid)
-                        .or_default()
-                        .push(PendingReclaim::SubSlot256K {
-                            segment_id: src_seg_id,
-                            subslot_256k: sub_256k,
-                        });
-                    shared.reap_unpinned_in_slice(slice, &mut state).await?;
-                    if state.pending_reclaims.contains_key(&cid) {
+                    if pinned {
                         slab_completely_moved = false;
                         report.slabs_skipped_pinned += 1;
                     }
@@ -711,4 +594,52 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
     }
 
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relocate_slot_and_commit<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    state: &mut SliceState,
+    cid: ChunkId,
+    meta: &LocalChunkMeta,
+    (src_seg_id, src_off): (u16, u64),
+    (dst_seg_id, dst_off): (u16, u64),
+    copy_len: usize,
+    set_deltas: &[(u16, SliceSegMetaDelta)],
+    reclaim: PendingReclaim,
+) -> Result<bool> {
+    let src_seg = shared.get_or_open_segment(state, src_seg_id).await?;
+    let dst_seg = shared.get_or_open_segment(state, dst_seg_id).await?;
+    let mut buf = shared.pool.alloc_for_len(HopChannel::AdminBg, copy_len)?;
+    src_seg
+        .read_blocks_verified(src_off, &mut buf, copy_len)
+        .await?;
+    let crcs = compute_subblock_crc_vec(&buf[..copy_len]);
+    let wslice = buf.freeze_len(copy_len)?;
+    dst_seg
+        .write_blocks_with_crcs(
+            &shared.pool,
+            HopChannel::AdminBg,
+            dst_off,
+            wslice,
+            &crcs,
+            shared.config.sync_data_on_write,
+        )
+        .await?;
+
+    slice.sync_state.lock().bump_epoch(cid);
+    let mut batch = shared.kv.write_batch();
+    shared
+        .meta_store
+        .stage_put_chunk_meta(&mut batch, cid, meta)?;
+    shared
+        .meta_store
+        .stage_seg_meta_deltas(&mut batch, state.slice_id, set_deltas);
+    shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
+    slice.sync_state.lock().bump_epoch(cid);
+
+    state.pending_reclaims.entry(cid).or_default().push(reclaim);
+    shared.reap_unpinned_in_slice(slice, state).await?;
+    Ok(state.pending_reclaims.contains_key(&cid))
 }

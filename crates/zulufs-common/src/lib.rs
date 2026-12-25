@@ -25,9 +25,8 @@ pub use ids::{
 pub use inode::{ChunkAllocMap, DirEntry, DurabilityPolicy, FileType, InodeAttr, StripeSeed};
 pub use protocol::{
     CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE, ChunkDmaPinCounter,
-    ChunkDmaPinGuard, ExtentRun, LOCAL_CHUNK_META_FAST_PATH_LEN, LocalChunkMeta,
-    PhysicalSlotAddr, RmaWindowDesc, SegmentRole, ShadowSlotDesc, SlotTier, WIRE_FRAME_MAGIC,
-    WIRE_FRAME_VERSION, WireFrameHeader,
+    ExtentRun, LOCAL_CHUNK_META_FAST_PATH_LEN, LocalChunkMeta, PhysicalSlotAddr, RmaWindowDesc,
+    SegmentRole, ShadowSlotDesc, SlotTier, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION, WireFrameHeader,
 };
 pub use topology::{
     ALLOC_VIEW_SLOTS, AllocView, ChainEntry, ChainTable, ClientSessionLeaseAnchor,

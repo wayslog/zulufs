@@ -277,16 +277,6 @@ impl DirCursor {
         Ok(Self(raw))
     }
 
-    /// Encodes a [`DirCursor`] directly from a filename and collision `tie_idx`.
-    pub fn from_name(name: &[u8], tie_idx: u16) -> Result<Self> {
-        let hash16 = dir_name_hash16(name);
-        let mut prefix = [0u8; 4];
-        let copy_len = name.len().min(4);
-        prefix[..copy_len].copy_from_slice(&name[..copy_len]);
-        let name_prefix_be4 = u32::from_be_bytes(prefix);
-        Self::encode(hash16, name_prefix_be4, tie_idx)
-    }
-
     /// Wraps a raw `u64`, rejecting negative/64-bit values with bit 63 set.
     pub fn from_raw(raw: u64) -> Result<Self> {
         if (raw >> 63) != 0 {

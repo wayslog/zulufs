@@ -1218,13 +1218,12 @@ dependencies = [
  "dashmap",
  "lz4_flex",
  "parking_lot",
- "proptest",
  "roaring",
  "rocksdb",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
- "tracing",
- "xxhash-rust",
  "zulufs-common",
 ]
 
@@ -1246,6 +1245,7 @@ dependencies = [
  "crc32c",
  "parking_lot",
  "proptest",
+ "serde",
  "tempfile",
  "tokio",
  "tracing",

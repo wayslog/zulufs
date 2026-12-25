@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use zulufs_cli::{format_storage_inspect_table, init_storage_target, inspect_storage_target};
+use zulufs_cli::{
+    emit_cli_report, format_storage_inspect_table, init_cli_tracing, init_storage_target,
+    inspect_storage_target,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,13 +49,7 @@ struct InspectArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    init_cli_tracing();
 
     let cli = Cli::parse();
     let (res, as_json) = match cli.command {
@@ -65,30 +62,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    match res {
-        Ok(report) => {
-            if as_json {
-                match serde_json::to_string_pretty(&report) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("error: failed to serialize storage inspect JSON: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                print!("{}", format_storage_inspect_table(&report));
-            }
-
-            if report.bitmap_consistent {
-                ExitCode::SUCCESS
-            } else {
-                eprintln!("error: online bitmap verification reported mismatches");
-                ExitCode::FAILURE
-            }
-        }
-        Err(err) => {
-            eprintln!("error: zulufs-storage failed: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    emit_cli_report(
+        res,
+        as_json,
+        format_storage_inspect_table,
+        |r| r.bitmap_consistent,
+        "zulufs-storage failed",
+        "online bitmap verification reported mismatches",
+    )
 }

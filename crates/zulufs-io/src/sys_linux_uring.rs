@@ -47,29 +47,6 @@ impl Default for UringDriverConfig {
     }
 }
 
-enum UringSubmission {
-    Read {
-        file: Arc<File>,
-        file_offset: u64,
-        ptr: SendMutPtr,
-        len: usize,
-        buf_index: u16,
-        completion: Arc<IoCompletion<usize>>,
-    },
-    Write {
-        file: Arc<File>,
-        file_offset: u64,
-        buf: FixedBufSlice,
-        len: usize,
-        buf_index: u16,
-        completion: Arc<IoCompletion<()>>,
-    },
-    SyncData {
-        file: Arc<File>,
-        completion: Arc<IoCompletion<()>>,
-    },
-}
-
 enum InflightOp {
     Read {
         file: Arc<File>,
@@ -96,7 +73,7 @@ enum InflightOp {
 }
 
 struct SubmitQueue {
-    ops: VecDeque<UringSubmission>,
+    ops: VecDeque<InflightOp>,
     shutdown: bool,
 }
 
@@ -110,18 +87,14 @@ struct UringShared {
 }
 
 impl UringShared {
-    fn enqueue(&self, op: UringSubmission) -> std::result::Result<(), UringSubmission> {
+    fn enqueue(&self, op: InflightOp) {
         let mut q = self.queue.lock();
-        while q.ops.len() >= self.capacity && !q.shutdown {
+        while q.ops.len() >= self.capacity {
             self.not_full.wait(&mut q);
-        }
-        if q.shutdown {
-            return Err(op);
         }
         q.ops.push_back(op);
         drop(q);
         self.waker.wake();
-        Ok(())
     }
 }
 
@@ -131,7 +104,7 @@ impl UringShared {
 /// calls `unregister_buffers()`, and drops `IoUring` BEFORE `pool` (`AlignedBufferPool`) drops.
 struct UringDriverHandle {
     shared: Arc<UringShared>,
-    reactor: Mutex<Option<JoinHandle<()>>>,
+    reactor: Option<JoinHandle<()>>,
     pool: AlignedBufferPool,
 }
 
@@ -146,7 +119,7 @@ impl Drop for UringDriverHandle {
         // Join the reactor thread BEFORE `self.pool` is dropped so the `IoUring` instance
         // drains all in-flight CQEs, unregisters buffers, and closes while `SuperRegion`
         // mappings remain live.
-        if let Some(handle) = self.reactor.lock().take() {
+        if let Some(handle) = self.reactor.take() {
             let _ = handle.join();
         }
     }
@@ -211,7 +184,7 @@ impl UringIoDriver {
         Ok(Self {
             handle: Arc::new(UringDriverHandle {
                 shared,
-                reactor: Mutex::new(Some(reactor_handle)),
+                reactor: Some(reactor_handle),
                 pool: pool.clone(),
             }),
         })
@@ -242,23 +215,15 @@ impl UringIoDriver {
         let buf_index = buf.super_region_id();
         let ptr = SendMutPtr(buf.as_mut_ptr());
         let completion = IoCompletion::new();
-        let op = UringSubmission::Read {
+        self.handle.shared.enqueue(InflightOp::Read {
             file,
             file_offset,
             ptr,
-            len,
+            total_len: len,
+            done: 0,
             buf_index,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(op).is_err() {
-            return ReadFixedFuture::ready(
-                buf,
-                Err(ZulufsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "io_uring driver shut down",
-                ))),
-            );
-        }
+        });
         ReadFixedFuture::pending(buf, completion)
     }
 
@@ -277,35 +242,24 @@ impl UringIoDriver {
         }
         let buf_index = buf.super_region_id();
         let completion = IoCompletion::new();
-        let op = UringSubmission::Write {
+        self.handle.shared.enqueue(InflightOp::Write {
             file,
             file_offset,
             buf,
-            len,
+            total_len: len,
+            done: 0,
             buf_index,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(op).is_err() {
-            return WriteFixedFuture::ready(Err(ZulufsError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "io_uring driver shut down",
-            ))));
-        }
+        });
         WriteFixedFuture::pending(completion)
     }
 
     pub(crate) fn submit_sync(&self, file: Arc<File>) -> SyncDataFuture {
         let completion = IoCompletion::new();
-        let op = UringSubmission::SyncData {
+        self.handle.shared.enqueue(InflightOp::SyncData {
             file,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(op).is_err() {
-            return SyncDataFuture::ready(Err(ZulufsError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "io_uring driver shut down",
-            ))));
-        }
+        });
         SyncDataFuture::pending(completion)
     }
 }
@@ -401,55 +355,10 @@ fn uring_reactor_loop(
         };
 
         let mut submitted_any = false;
-        for req in batch {
+        for inflight_op in batch {
             let op_id = next_op_id;
             next_op_id = next_op_id.wrapping_add(1).max(1);
-            let inflight_op = match req {
-                UringSubmission::Read {
-                    file,
-                    file_offset,
-                    ptr,
-                    len,
-                    buf_index,
-                    completion,
-                } => InflightOp::Read {
-                    file,
-                    file_offset,
-                    ptr,
-                    total_len: len,
-                    done: 0,
-                    buf_index,
-                    completion,
-                },
-                UringSubmission::Write {
-                    file,
-                    file_offset,
-                    buf,
-                    len,
-                    buf_index,
-                    completion,
-                } => InflightOp::Write {
-                    file,
-                    file_offset,
-                    buf,
-                    total_len: len,
-                    done: 0,
-                    buf_index,
-                    completion,
-                },
-                UringSubmission::SyncData { file, completion } => {
-                    InflightOp::SyncData { file, completion }
-                }
-            };
-
-            let sqe = build_sqe(op_id, &inflight_op);
-            match push_sqe(&mut ring, &sqe) {
-                Ok(()) => {
-                    inflight.insert(op_id, inflight_op);
-                    submitted_any = true;
-                }
-                Err(err) => complete_with_error(inflight_op, err),
-            }
+            submitted_any |= submit_or_fail(&mut ring, &mut inflight, op_id, inflight_op);
         }
 
         if submitted_any {
@@ -530,14 +439,7 @@ fn reap_completions(ring: &mut IoUring, inflight: &mut HashMap<u64, InflightOp>)
                 if n == 0 || *done >= *total_len {
                     completion.complete(Ok(*done));
                 } else {
-                    let sqe = build_sqe(op_id, &op);
-                    match push_sqe(ring, &sqe) {
-                        Ok(()) => {
-                            inflight.insert(op_id, op);
-                            need_submit = true;
-                        }
-                        Err(err) => complete_with_error(op, err),
-                    }
+                    need_submit |= submit_or_fail(ring, inflight, op_id, op);
                 }
             }
             InflightOp::Write {
@@ -557,14 +459,7 @@ fn reap_completions(ring: &mut IoUring, inflight: &mut HashMap<u64, InflightOp>)
                     if *done >= *total_len {
                         completion.complete(Ok(()));
                     } else {
-                        let sqe = build_sqe(op_id, &op);
-                        match push_sqe(ring, &sqe) {
-                            Ok(()) => {
-                                inflight.insert(op_id, op);
-                                need_submit = true;
-                            }
-                            Err(err) => complete_with_error(op, err),
-                        }
+                        need_submit |= submit_or_fail(ring, inflight, op_id, op);
                     }
                 }
             }
@@ -578,6 +473,25 @@ fn reap_completions(ring: &mut IoUring, inflight: &mut HashMap<u64, InflightOp>)
         let _ = ring.submit();
     }
     count
+}
+
+fn submit_or_fail(
+    ring: &mut IoUring,
+    inflight: &mut HashMap<u64, InflightOp>,
+    op_id: u64,
+    op: InflightOp,
+) -> bool {
+    let sqe = build_sqe(op_id, &op);
+    match push_sqe(ring, &sqe) {
+        Ok(()) => {
+            inflight.insert(op_id, op);
+            true
+        }
+        Err(err) => {
+            complete_with_error(op, err);
+            false
+        }
+    }
 }
 
 fn complete_with_error(op: InflightOp, err: ZulufsError) {

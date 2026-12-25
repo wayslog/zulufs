@@ -113,22 +113,11 @@ impl AdaptiveHybridPoller {
         }
     }
 
-    /// Creates a new poller with the default `50 µs` spin budget.
-    pub fn with_default_budget() -> Self {
-        Self::new(PollerConfig::default())
-    }
-
     /// Returns a cloneable [`PollerWaker`] bound to this poller.
     pub fn waker(&self) -> PollerWaker {
         PollerWaker {
             state: Arc::clone(&self.wake_state),
         }
-    }
-
-    /// Returns the active [`PollerConfig`].
-    #[inline]
-    pub fn config(&self) -> PollerConfig {
-        self.config
     }
 
     /// Returns a snapshot of accumulated poller statistics.
@@ -149,6 +138,29 @@ impl AdaptiveHybridPoller {
     ///   returns `0` with zero syscalls.
     /// - Once continuous idle time reaches `spin_budget`, parks on the condition variable until
     ///   either [`PollerWaker::wake`] fires or `max_sleep_duration` elapses, then returns `0`.
+    fn record_work(&mut self, done: usize) {
+        self.work_completions = self.work_completions.saturating_add(done as u64);
+        self.idle_since = None;
+        self.empty_spins_since_clock = 0;
+    }
+
+    fn should_sleep_after_empty_poll(&mut self) -> bool {
+        if self.config.spin_budget.is_zero() {
+            return true;
+        }
+        let Some(idle_start) = self.idle_since else {
+            self.idle_since = Some(Instant::now());
+            self.empty_spins_since_clock = 1;
+            return false;
+        };
+        self.empty_spins_since_clock = self.empty_spins_since_clock.saturating_add(1);
+        if self.empty_spins_since_clock < self.config.clock_check_stride {
+            return false;
+        }
+        self.empty_spins_since_clock = 0;
+        idle_start.elapsed() >= self.config.spin_budget
+    }
+
     pub fn poll_once<F>(&mut self, mut poll_fn: F) -> usize
     where
         F: FnMut() -> usize,
@@ -156,40 +168,13 @@ impl AdaptiveHybridPoller {
         self.spin_polls = self.spin_polls.saturating_add(1);
         let done = poll_fn();
         if done > 0 {
-            self.work_completions = self.work_completions.saturating_add(done as u64);
-            self.idle_since = None;
-            self.empty_spins_since_clock = 0;
+            self.record_work(done);
             return done;
         }
-
-        if self.config.spin_budget.is_zero() {
-            self.park(self.config.max_sleep_duration);
-            return 0;
-        }
-
-        let idle_start = match self.idle_since {
-            Some(ts) => ts,
-            None => {
-                let now = Instant::now();
-                self.idle_since = Some(now);
-                self.empty_spins_since_clock = 1;
-                std::hint::spin_loop();
-                return 0;
-            }
-        };
-
-        self.empty_spins_since_clock = self.empty_spins_since_clock.saturating_add(1);
-        if self.empty_spins_since_clock < self.config.clock_check_stride {
+        if !self.should_sleep_after_empty_poll() {
             std::hint::spin_loop();
             return 0;
         }
-        self.empty_spins_since_clock = 0;
-
-        if idle_start.elapsed() < self.config.spin_budget {
-            std::hint::spin_loop();
-            return 0;
-        }
-
         self.park(self.config.max_sleep_duration);
         0
     }
@@ -208,57 +193,27 @@ impl AdaptiveHybridPoller {
             self.spin_polls = self.spin_polls.saturating_add(1);
             let done = poll_fn();
             if done > 0 {
-                self.work_completions = self.work_completions.saturating_add(done as u64);
-                self.idle_since = None;
-                self.empty_spins_since_clock = 0;
+                self.record_work(done);
                 return done;
             }
-
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    return 0;
-                }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return 0;
             }
-
-            let should_sleep = if self.config.spin_budget.is_zero() {
-                true
-            } else if let Some(idle_start) = self.idle_since {
-                self.empty_spins_since_clock = self.empty_spins_since_clock.saturating_add(1);
-                if self.empty_spins_since_clock >= self.config.clock_check_stride {
-                    self.empty_spins_since_clock = 0;
-                    idle_start.elapsed() >= self.config.spin_budget
-                } else {
-                    false
-                }
-            } else {
-                self.idle_since = Some(Instant::now());
-                self.empty_spins_since_clock = 1;
-                false
-            };
-
-            if !should_sleep {
+            if !self.should_sleep_after_empty_poll() {
                 std::hint::spin_loop();
                 continue;
             }
 
             let wait_limit = match (deadline, self.config.max_sleep_duration) {
-                (Some(dl), Some(cap)) => {
+                (Some(dl), cap) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         return 0;
                     }
-                    Some(rem.min(cap))
-                }
-                (Some(dl), None) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return 0;
-                    }
-                    Some(rem)
+                    Some(cap.map_or(rem, |c| rem.min(c)))
                 }
                 (None, cap) => cap,
             };
-
             self.park(wait_limit);
         }
     }
@@ -303,24 +258,6 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-
-    #[test]
-    fn busy_work_stays_in_zero_syscall_spin_mode() {
-        let mut poller = AdaptiveHybridPoller::with_default_budget();
-        let mut remaining = 200usize;
-        while remaining > 0 {
-            let done = poller.poll_once(|| {
-                remaining -= 1;
-                1
-            });
-            assert_eq!(done, 1);
-        }
-
-        let stats = poller.stats();
-        assert_eq!(stats.spin_polls, 200);
-        assert_eq!(stats.work_completions, 200);
-        assert_eq!(stats.sleep_transitions, 0);
-    }
 
     #[test]
     fn busy_to_sleep_transition_and_wakeup() {

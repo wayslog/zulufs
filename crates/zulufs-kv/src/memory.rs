@@ -8,18 +8,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, ready};
 use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use zulufs_common::{CfId, DirEntry, InodeId, Result, ZulufsError};
 
-use crate::snapshot::SnapshotRecord;
+use crate::snapshot::{SnapshotRecord, stage_import_snapshot_stream};
 use crate::traits::{
     CfOptions, DEFAULT_MERGE_CHECKPOINT_INTERVAL, DirIndexStore, DirPage, DirPageCollector,
-    KvCompactionFilter, KvEngine, KvWriteBatch, RmwOp, apply_rmw_to_value, decode_dentry_key,
-    encode_dentry_hash_prefix, encode_dentry_key, validate_rmw_operand,
+    KvCompactionFilter, KvEngine, KvWriteBatch, RmwOp, StagedBatchOp, StagedWriteBatch,
+    apply_rmw_to_value, encode_dentry_hash_prefix, encode_dentry_key, validate_rmw_operand,
 };
 
 struct MemoryCf {
@@ -31,56 +31,6 @@ struct MemoryCf {
     rmw_deltas: DashMap<Vec<u8>, u32>,
 }
 
-enum BatchOp {
-    Put {
-        cf: CfId,
-        key: Vec<u8>,
-        value: Vec<u8>,
-    },
-    Delete {
-        cf: CfId,
-        key: Vec<u8>,
-    },
-    Rmw {
-        cf: CfId,
-        key: Vec<u8>,
-        op: RmwOp,
-        operand: Vec<u8>,
-    },
-}
-
-/// Atomic cross-CF write batch for [`MemoryEngine`].
-#[derive(Default)]
-pub struct MemoryWriteBatch {
-    ops: Vec<BatchOp>,
-}
-
-impl KvWriteBatch for MemoryWriteBatch {
-    fn put(&mut self, cf: CfId, key: &[u8], value: &[u8]) {
-        self.ops.push(BatchOp::Put {
-            cf,
-            key: key.to_vec(),
-            value: value.to_vec(),
-        });
-    }
-
-    fn delete(&mut self, cf: CfId, key: &[u8]) {
-        self.ops.push(BatchOp::Delete {
-            cf,
-            key: key.to_vec(),
-        });
-    }
-
-    fn rmw(&mut self, cf: CfId, key: &[u8], op: RmwOp, operand: &[u8]) {
-        self.ops.push(BatchOp::Rmw {
-            cf,
-            key: key.to_vec(),
-            op,
-            operand: operand.to_vec(),
-        });
-    }
-}
-
 /// Deterministic in-memory `KvEngine + DirIndexStore` for unit, contract, and chaos testing.
 pub struct MemoryEngine {
     cfs_by_id: DashMap<CfId, Arc<MemoryCf>>,
@@ -88,7 +38,6 @@ pub struct MemoryEngine {
     next_cf_id: AtomicU32,
     seq: AtomicU64,
     commit_lock: Mutex<()>,
-    compaction_rate_limit: AtomicI64,
     merge_checkpoint_interval: u32,
     merge_checkpoints_executed: AtomicU64,
 }
@@ -113,7 +62,6 @@ impl MemoryEngine {
             next_cf_id: AtomicU32::new(1),
             seq: AtomicU64::new(0),
             commit_lock: Mutex::new(()),
-            compaction_rate_limit: AtomicI64::new(0),
             merge_checkpoint_interval: interval.max(1),
             merge_checkpoints_executed: AtomicU64::new(0),
         }
@@ -122,11 +70,6 @@ impl MemoryEngine {
     /// Returns how many automatic `rmw` base-checkpoint cycles have triggered.
     pub fn merge_checkpoint_count(&self) -> u64 {
         self.merge_checkpoints_executed.load(Ordering::Relaxed)
-    }
-
-    /// Returns the configured compaction rate limit in bytes/sec.
-    pub fn compaction_rate_limit_bytes_per_sec(&self) -> i64 {
-        self.compaction_rate_limit.load(Ordering::Relaxed)
     }
 
     fn get_cf(&self, cf: CfId) -> Result<Arc<MemoryCf>> {
@@ -148,7 +91,7 @@ impl MemoryEngine {
 }
 
 impl KvEngine for MemoryEngine {
-    type Batch = MemoryWriteBatch;
+    type Batch = StagedWriteBatch;
 
     fn create_cf(
         &self,
@@ -226,30 +169,15 @@ impl KvEngine for MemoryEngine {
     }
 
     fn put(&self, cf: CfId, key: &[u8], value: &[u8]) -> impl Future<Output = Result<()>> + Send {
-        let res = (|| {
-            let _guard = self.commit_lock.lock();
-            let cf_ref = self.get_cf(cf)?;
-            cf_ref
-                .data
-                .write()
-                .insert(key.to_vec(), Bytes::copy_from_slice(value));
-            cf_ref.rmw_deltas.remove(key);
-            self.seq.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        })();
-        ready(res)
+        let mut batch = self.write_batch();
+        batch.put(cf, key, value);
+        self.commit_batch(batch, false)
     }
 
     fn delete(&self, cf: CfId, key: &[u8]) -> impl Future<Output = Result<()>> + Send {
-        let res = (|| {
-            let _guard = self.commit_lock.lock();
-            let cf_ref = self.get_cf(cf)?;
-            cf_ref.data.write().remove(key);
-            cf_ref.rmw_deltas.remove(key);
-            self.seq.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        })();
-        ready(res)
+        let mut batch = self.write_batch();
+        batch.delete(cf, key);
+        self.commit_batch(batch, false)
     }
 
     fn rmw(
@@ -259,23 +187,13 @@ impl KvEngine for MemoryEngine {
         op: RmwOp,
         operand: &[u8],
     ) -> impl Future<Output = Result<()>> + Send {
-        let res = (|| {
-            let delta_count = validate_rmw_operand(op, operand)?;
-            let _guard = self.commit_lock.lock();
-            let cf_ref = self.get_cf(cf)?;
-            let mut map = cf_ref.data.write();
-            let merged = apply_rmw_to_value(map.get(key).map(|b| b.as_ref()), op, operand)?;
-            map.insert(key.to_vec(), Bytes::from(merged));
-            drop(map);
-            self.record_rmw_checkpoint(&cf_ref, key, delta_count);
-            self.seq.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        })();
-        ready(res)
+        let mut batch = self.write_batch();
+        batch.rmw(cf, key, op, operand);
+        self.commit_batch(batch, false)
     }
 
     fn write_batch(&self) -> Self::Batch {
-        MemoryWriteBatch::default()
+        StagedWriteBatch::default()
     }
 
     fn commit_batch(
@@ -294,14 +212,14 @@ impl KvEngine for MemoryEngine {
             let mut validated_counts = Vec::with_capacity(batch.ops.len());
             for op in &batch.ops {
                 let cf_id = match op {
-                    BatchOp::Put { cf, .. }
-                    | BatchOp::Delete { cf, .. }
-                    | BatchOp::Rmw { cf, .. } => *cf,
+                    StagedBatchOp::Put { cf, .. }
+                    | StagedBatchOp::Delete { cf, .. }
+                    | StagedBatchOp::Rmw { cf, .. } => *cf,
                 };
                 if let std::collections::hash_map::Entry::Vacant(e) = cf_handles.entry(cf_id) {
                     e.insert(self.get_cf(cf_id)?);
                 }
-                if let BatchOp::Rmw {
+                if let StagedBatchOp::Rmw {
                     op: rmw_op,
                     operand,
                     ..
@@ -316,17 +234,17 @@ impl KvEngine for MemoryEngine {
             // Apply all mutations atomically under `commit_lock`.
             for (op, delta_count) in batch.ops.into_iter().zip(validated_counts) {
                 match op {
-                    BatchOp::Put { cf, key, value } => {
+                    StagedBatchOp::Put { cf, key, value } => {
                         let cf_ref = &cf_handles[&cf];
                         cf_ref.rmw_deltas.remove(&key);
                         cf_ref.data.write().insert(key, Bytes::from(value));
                     }
-                    BatchOp::Delete { cf, key } => {
+                    StagedBatchOp::Delete { cf, key } => {
                         let cf_ref = &cf_handles[&cf];
                         cf_ref.rmw_deltas.remove(&key);
                         cf_ref.data.write().remove(&key);
                     }
-                    BatchOp::Rmw {
+                    StagedBatchOp::Rmw {
                         cf,
                         key,
                         op: rmw_op,
@@ -389,8 +307,6 @@ impl KvEngine for MemoryEngine {
                 "compaction rate limit must be non-negative, got {bytes_per_sec}"
             )));
         }
-        self.compaction_rate_limit
-            .store(bytes_per_sec, Ordering::Relaxed);
         Ok(())
     }
 
@@ -447,43 +363,11 @@ impl KvEngine for MemoryEngine {
         stream: &mut dyn Iterator<Item = Result<SnapshotRecord>>,
     ) -> Result<()> {
         // Resolve and validate target CFs first.
-        let mut targets_by_id = HashMap::<CfId, Arc<MemoryCf>>::with_capacity(cfs.len());
         let mut targets_by_name = HashMap::<String, CfId>::with_capacity(cfs.len());
         for &cf_id in cfs {
-            let cf_ref = self.get_cf(cf_id)?;
-            targets_by_name.insert(cf_ref.name.clone(), cf_id);
-            targets_by_id.insert(cf_id, cf_ref);
+            targets_by_name.insert(self.get_cf(cf_id)?.name.clone(), cf_id);
         }
-
-        // Consume and validate entire snapshot stream before mutating any target CF.
-        let mut staged: HashMap<CfId, BTreeMap<Vec<u8>, Bytes>> = cfs
-            .iter()
-            .copied()
-            .map(|id| (id, BTreeMap::new()))
-            .collect();
-
-        for item in stream {
-            let rec = item?;
-            let target_id = if !rec.cf_name.is_empty() {
-                *targets_by_name.get(&rec.cf_name).ok_or_else(|| {
-                    ZulufsError::InvalidArgument(format!(
-                        "snapshot record targets CF '{}' ({:?}) which is not in import target set",
-                        rec.cf_name, rec.cf_id
-                    ))
-                })?
-            } else if targets_by_id.contains_key(&rec.cf_id) {
-                rec.cf_id
-            } else {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "snapshot record targets unknown CF {:?}",
-                    rec.cf_id
-                )));
-            };
-            staged
-                .get_mut(&target_id)
-                .expect("target CF pre-populated")
-                .insert(rec.key.to_vec(), rec.value);
-        }
+        let staged = stage_import_snapshot_stream(cfs, &targets_by_name, stream)?;
 
         // Atomically replace ONLY target CFs under `commit_lock`.
         let _guard = self.commit_lock.lock();
@@ -527,30 +411,16 @@ impl DirIndexStore for MemoryEngine {
     ) -> impl Future<Output = Result<DirPage>> + Send {
         let res = (|| {
             let cf_ref = self.get_cf(dir_cf)?;
-            if hash_range.is_empty() || limit == 0 {
-                return Ok(DirPage {
-                    entries: Vec::new(),
-                    next_cursor: None,
-                });
-            }
-            let (seek_hash, mut collector) = DirPageCollector::new(&hash_range, cursor, limit)?;
-            if seek_hash > *hash_range.end() {
-                return Ok(DirPage {
-                    entries: Vec::new(),
-                    next_cursor: None,
-                });
-            }
+            let Some((seek_hash, mut collector)) =
+                DirPageCollector::new(parent, &hash_range, cursor, limit)?
+            else {
+                return Ok(DirPageCollector::empty_page());
+            };
 
             let start_key = encode_dentry_hash_prefix(parent, seek_hash);
             let map = cf_ref.data.read();
             for (k, v) in map.range::<[u8], _>((Bound::Included(&start_key[..]), Bound::Unbounded)) {
-                let Some((key_parent, key_hash, key_name)) = decode_dentry_key(k) else {
-                    break;
-                };
-                if key_parent != parent || key_hash > *hash_range.end() {
-                    break;
-                }
-                if !collector.push(key_hash, key_name, v)? {
+                if !collector.push_raw(k, v)? {
                     break;
                 }
             }

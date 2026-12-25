@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{CHUNK_SIZE_BYTES, Result, SliceId, ZulufsError};
-use zulufs_storage::{StorageTarget, StorageTargetConfig};
+use zulufs_storage::{SliceStats, StorageTarget, StorageTargetConfig};
 
 const TARGET_MANIFEST_FILE: &str = "zulufs_target_manifest.json";
 
@@ -16,24 +16,6 @@ struct TargetManifest {
     virtual_slices: u8,
     workers: usize,
     slabs_per_segment: u32,
-}
-
-/// Serializable per-slice telemetry included in [`StorageInspectReport`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SliceTelemetry {
-    pub slice_id: u8,
-    pub worker_id: usize,
-    pub next_seq: u64,
-    pub active_dirty_chunks: usize,
-    pub pending_reclaims: usize,
-    pub max_durable_slabs: u32,
-    pub cow_reserve_slabs: u32,
-    pub created_segments: usize,
-    pub created_slabs: u32,
-    pub free_contiguous_64m_slabs: u32,
-    pub used_2m_units: u32,
-    pub free_2m_units: u32,
-    pub sparse_evacuation_candidates: u32,
 }
 
 /// Serializable report returned by [`init_storage_target`] and [`inspect_storage_target`].
@@ -56,19 +38,18 @@ pub struct StorageInspectReport {
     pub bitmap_chunks_checked: usize,
     pub bitmap_segments_checked: usize,
     pub bitmap_mismatches: Vec<String>,
-    pub slices: Vec<SliceTelemetry>,
+    pub slices: Vec<SliceStats>,
 }
 
 /// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, verifies bitmaps, and
 /// returns its structured telemetry report.
 pub async fn init_storage_target(data_dir: &Path, workers: usize) -> Result<StorageInspectReport> {
-    if workers == 0 {
-        return Err(ZulufsError::InvalidArgument(
-            "workers must be >= 1".to_owned(),
-        ));
-    }
+    let cfg = StorageTargetConfig {
+        workers,
+        ..StorageTargetConfig::production(data_dir)
+    };
+    cfg.validate()?;
     std::fs::create_dir_all(data_dir)?;
-    let cfg = StorageTargetConfig::production(data_dir).with_workers(workers);
     let manifest = TargetManifest {
         virtual_slices: cfg.virtual_slices,
         workers: cfg.workers,
@@ -97,10 +78,9 @@ pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectRep
         let raw = std::fs::read(&manifest_path)?;
         let manifest: TargetManifest = serde_json::from_slice(&raw)
             .map_err(|e| ZulufsError::Codec(format!("decode target manifest: {e}")))?;
-        cfg = cfg
-            .with_virtual_slices(manifest.virtual_slices)
-            .with_workers(manifest.workers)
-            .with_slabs_per_segment(manifest.slabs_per_segment);
+        cfg.virtual_slices = manifest.virtual_slices;
+        cfg.workers = manifest.workers;
+        cfg.slabs_per_segment = manifest.slabs_per_segment;
     }
 
     let target = StorageTarget::open_rocksdb(cfg).await?;
@@ -114,22 +94,7 @@ async fn collect_inspect_report(target: &StorageTarget) -> Result<StorageInspect
 
     let mut slices = Vec::with_capacity(usize::from(cfg.virtual_slices));
     for idx in 0..cfg.virtual_slices {
-        let st = target.slice_stats(SliceId(idx)).await?;
-        slices.push(SliceTelemetry {
-            slice_id: st.slice_id.0,
-            worker_id: st.worker_id,
-            next_seq: st.next_seq,
-            active_dirty_chunks: st.active_dirty_chunks,
-            pending_reclaims: st.pending_reclaims,
-            max_durable_slabs: st.allocator.max_durable_slabs,
-            cow_reserve_slabs: st.allocator.cow_reserve_slabs,
-            created_segments: st.allocator.created_segments,
-            created_slabs: st.allocator.created_slabs,
-            free_contiguous_64m_slabs: st.allocator.free_contiguous_64m_slabs,
-            used_2m_units: st.allocator.used_2m_units,
-            free_2m_units: st.allocator.free_2m_units,
-            sparse_evacuation_candidates: st.allocator.sparse_evacuation_candidates,
-        });
+        slices.push(target.slice_stats(SliceId(idx)).await?);
     }
 
     Ok(StorageInspectReport {
@@ -203,13 +168,13 @@ pub fn format_storage_inspect_table(r: &StorageInspectReport) -> String {
         let _ = writeln!(
             out,
             "{:<6} {:<7} {:<8} {:<5} {:<8} {:<8} {:<8} {:<6}",
-            s.slice_id,
+            s.slice_id.0,
             s.worker_id,
             s.next_seq,
-            s.created_segments,
-            s.used_2m_units,
-            s.free_contiguous_64m_slabs,
-            s.sparse_evacuation_candidates,
+            s.allocator.created_segments,
+            s.allocator.used_2m_units,
+            s.allocator.free_contiguous_64m_slabs,
+            s.allocator.sparse_evacuation_candidates,
             s.pending_reclaims
         );
     }

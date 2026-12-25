@@ -22,7 +22,7 @@ use zulufs_io::{AlignedBufferPool, IoDriver};
 use zulufs_kv::{KvEngine, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{ChunkMetaStore, EphemeralKey};
-use crate::engine::segment::{SegmentLayout, StorageTargetConfig};
+use crate::engine::segment::StorageTargetConfig;
 use crate::engine::slot_allocator::{
     EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator,
 };
@@ -314,16 +314,6 @@ impl<K: KvEngine> StorageTarget<K> {
         Ok(total)
     }
 
-    /// Runs Layer-4 sparse-slab evacuation on a specific virtual slice.
-    pub async fn evacuate_sparse_slabs_in_slice(
-        &self,
-        slice_id: SliceId,
-        max_slabs: usize,
-    ) -> Result<EvacuationReport> {
-        let slice = self.slice_runtime(slice_id)?;
-        slice_ops::evacuate_sparse_slabs_in_slice(&self.shared, slice, max_slabs).await
-    }
-
     /// Online bitmap verification cross-checking every slice's recovered `SliceSegMeta` bitmaps
     /// against all persisted `LocalChunkMeta` records (and any currently pinned pending reclaims).
     pub async fn verify_bitmaps_online(&self) -> Result<BitmapVerifyReport> {
@@ -350,31 +340,42 @@ impl<K: KvEngine> StorageTarget<K> {
                             segment_id,
                             subslot_256k,
                         } => {
-                            let seg = expected.entry((slice.slice_id, segment_id)).or_insert_with(
-                                || SliceSegMeta::new(u32::from(segment_id), zulufs_common::SegmentRole::Durable),
-                            );
-                            seg.apply_delta(SliceSegMetaDelta::SetBit256K(subslot_256k))?;
-                            seg.apply_delta(SliceSegMetaDelta::SetBit2M(u32::from(
-                                carrier_unit_2m_of_256k(subslot_256k),
-                            )))?;
+                            mark_seg_delta(
+                                &mut expected,
+                                slice.slice_id,
+                                segment_id,
+                                SliceSegMetaDelta::SetBit256K(subslot_256k),
+                            )?;
+                            mark_seg_delta(
+                                &mut expected,
+                                slice.slice_id,
+                                segment_id,
+                                SliceSegMetaDelta::SetBit2M(u32::from(carrier_unit_2m_of_256k(
+                                    subslot_256k,
+                                ))),
+                            )?;
                         }
                         PendingReclaim::Unit2M {
                             segment_id,
                             unit_2m,
                         } => {
-                            let seg = expected.entry((slice.slice_id, segment_id)).or_insert_with(
-                                || SliceSegMeta::new(u32::from(segment_id), zulufs_common::SegmentRole::Durable),
-                            );
-                            seg.apply_delta(SliceSegMetaDelta::SetBit2M(u32::from(unit_2m)))?;
+                            mark_seg_delta(
+                                &mut expected,
+                                slice.slice_id,
+                                segment_id,
+                                SliceSegMetaDelta::SetBit2M(u32::from(unit_2m)),
+                            )?;
                         }
                         PendingReclaim::Large64M {
                             segment_id,
                             slab_idx,
                         } => {
-                            let seg = expected.entry((slice.slice_id, segment_id)).or_insert_with(
-                                || SliceSegMeta::new(u32::from(segment_id), zulufs_common::SegmentRole::Durable),
-                            );
-                            seg.apply_delta(SliceSegMetaDelta::SetBit64M(u32::from(slab_idx)))?;
+                            mark_seg_delta(
+                                &mut expected,
+                                slice.slice_id,
+                                segment_id,
+                                SliceSegMetaDelta::SetBit64M(u32::from(slab_idx)),
+                            )?;
                         }
                         PendingReclaim::TinyKvVersion { .. } => {}
                     }
@@ -422,14 +423,6 @@ impl<K: KvEngine> StorageTarget<K> {
         Ok(report)
     }
 
-    /// Reads the current `LocalChunkMeta` for `chunk_id` directly from `chunk_meta`.
-    pub async fn get_chunk_meta(&self, chunk_id: ChunkId) -> Result<Option<LocalChunkMeta>> {
-        self.shared
-            .meta_store
-            .get_chunk_meta(&*self.shared.kv, chunk_id)
-            .await
-    }
-
     /// Returns startup recovery stats.
     #[inline]
     pub const fn recovery_stats(&self) -> RecoveryStats {
@@ -474,7 +467,6 @@ impl<K: KvEngine> StorageTarget<K> {
 
         TargetMetrics {
             tiny_kv_writes_v1: self.shared.tiny_kv.writes_v1(),
-            tiny_kv_writes_v2_plus: self.shared.tiny_kv.writes_v2_plus(),
             tiny_kv_reads: self.shared.tiny_kv.reads(),
             tiny_kv_deletes: self.shared.tiny_kv.deletes(),
             durable_writes: self.shared.counters.durable_writes.load(Ordering::Relaxed),
@@ -510,11 +502,6 @@ impl<K: KvEngine> StorageTarget<K> {
     }
 
     #[inline]
-    pub fn layout(&self) -> SegmentLayout {
-        self.shared.layout
-    }
-
-    #[inline]
     pub fn kv(&self) -> &Arc<K> {
         &self.shared.kv
     }
@@ -530,6 +517,18 @@ impl<K: KvEngine> StorageTarget<K> {
     }
 }
 
+fn mark_seg_delta(
+    expected: &mut BTreeMap<(SliceId, u16), SliceSegMeta>,
+    sid: SliceId,
+    seg_id: u16,
+    delta: SliceSegMetaDelta,
+) -> Result<()> {
+    let seg = expected
+        .entry((sid, seg_id))
+        .or_insert_with(|| SliceSegMeta::new(u32::from(seg_id), zulufs_common::SegmentRole::Durable));
+    seg.apply_delta(delta)
+}
+
 fn apply_chunk_bits(
     expected: &mut BTreeMap<(SliceId, u16), SliceSegMeta>,
     sid: SliceId,
@@ -542,36 +541,30 @@ fn apply_chunk_bits(
         match tier {
             SlotTier::SubSlot256K => {
                 if let Some(a) = single {
-                    let seg = expected.entry((sid, a.segment_id)).or_insert_with(|| {
-                        SliceSegMeta::new(u32::from(a.segment_id), zulufs_common::SegmentRole::Durable)
-                    });
-                    seg.apply_delta(SliceSegMetaDelta::SetBit256K(a.unit_index))?;
-                    seg.apply_delta(SliceSegMetaDelta::SetBit2M(
-                        a.unit_index / SUBSLOTS_256K_PER_UNIT,
-                    ))?;
+                    mark_seg_delta(expected, sid, a.segment_id, SliceSegMetaDelta::SetBit256K(a.unit_index))?;
+                    mark_seg_delta(
+                        expected,
+                        sid,
+                        a.segment_id,
+                        SliceSegMetaDelta::SetBit2M(a.unit_index / SUBSLOTS_256K_PER_UNIT),
+                    )?;
                 }
             }
             SlotTier::Medium2M => {
                 for run in runs {
-                    let seg = expected.entry((sid, run.segment_id)).or_insert_with(|| {
-                        SliceSegMeta::new(
-                            u32::from(run.segment_id),
-                            zulufs_common::SegmentRole::Durable,
-                        )
-                    });
                     for i in 0..run.subblock_count {
-                        seg.apply_delta(SliceSegMetaDelta::SetBit2M(
-                            u32::from(run.start_2m_unit) + u32::from(i),
-                        ))?;
+                        mark_seg_delta(
+                            expected,
+                            sid,
+                            run.segment_id,
+                            SliceSegMetaDelta::SetBit2M(u32::from(run.start_2m_unit) + u32::from(i)),
+                        )?;
                     }
                 }
             }
             SlotTier::Large64M => {
                 if let Some(a) = single {
-                    let seg = expected.entry((sid, a.segment_id)).or_insert_with(|| {
-                        SliceSegMeta::new(u32::from(a.segment_id), zulufs_common::SegmentRole::Durable)
-                    });
-                    seg.apply_delta(SliceSegMetaDelta::SetBit64M(a.unit_index))?;
+                    mark_seg_delta(expected, sid, a.segment_id, SliceSegMetaDelta::SetBit64M(a.unit_index))?;
                 }
             }
             _ => {}

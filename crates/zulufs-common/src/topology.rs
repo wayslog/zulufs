@@ -249,24 +249,42 @@ pub struct ChainTable {
 }
 
 impl ChainTable {
-    /// Looks up a virtual chain by [`ChainId`].
-    #[inline]
-    pub fn get_chain(&self, chain_id: ChainId) -> Option<&ChainEntry> {
-        self.chains.get(&chain_id)
-    }
-
-    /// Looks up a target by [`TargetId`].
-    #[inline]
-    pub fn get_target(&self, target_id: TargetId) -> Option<&TargetInfo> {
-        self.targets.get(&target_id)
-    }
-
     /// Validates cross-host placement across every chain in the table.
     pub fn validate(&self) -> Result<()> {
         for entry in self.chains.values() {
             entry.validate_distinct_hosts(&self.targets)?;
         }
         Ok(())
+    }
+}
+
+/// Shared non-overlapping monotonic lease window invariant (`0 < local < coordinator_grace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LeaseWindow {
+    send_monotonic_ms: u64,
+    local_duration_ms: u64,
+    coordinator_grace_ms: u64,
+}
+
+impl LeaseWindow {
+    fn validate(name: &str, local_duration_ms: u64, coordinator_grace_ms: u64) -> Result<()> {
+        if local_duration_ms == 0 || local_duration_ms >= coordinator_grace_ms {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{name} requires 0 < local_duration_ms ({local_duration_ms}) < coordinator_grace_ms ({coordinator_grace_ms})"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    const fn local_deadline_ms(self) -> u64 {
+        self.send_monotonic_ms.saturating_add(self.local_duration_ms)
+    }
+
+    #[inline]
+    const fn coordinator_expiry_ms(self) -> u64 {
+        self.send_monotonic_ms
+            .saturating_add(self.coordinator_grace_ms)
     }
 }
 
@@ -292,11 +310,7 @@ impl TargetLeaseAnchor {
         local_read_duration_ms: u64,
         coordinator_grace_ms: u64,
     ) -> Result<Self> {
-        if local_read_duration_ms == 0 || local_read_duration_ms >= coordinator_grace_ms {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "TargetLeaseAnchor requires 0 < local_read_duration_ms ({local_read_duration_ms}) < coordinator_grace_ms ({coordinator_grace_ms})"
-            )));
-        }
+        LeaseWindow::validate("TargetLeaseAnchor", local_read_duration_ms, coordinator_grace_ms)?;
         Ok(Self {
             target_id,
             boot_instance_id,
@@ -318,6 +332,15 @@ impl TargetLeaseAnchor {
             send_monotonic_ms,
             local_read_duration_ms: DEFAULT_TARGET_LEASE_LOCAL_MS,
             coordinator_grace_ms: DEFAULT_TARGET_LEASE_COORDINATOR_GRACE_MS,
+        }
+    }
+
+    #[inline]
+    const fn window(&self) -> LeaseWindow {
+        LeaseWindow {
+            send_monotonic_ms: self.send_monotonic_ms,
+            local_duration_ms: self.local_read_duration_ms,
+            coordinator_grace_ms: self.coordinator_grace_ms,
         }
     }
 
@@ -349,15 +372,13 @@ impl TargetLeaseAnchor {
     /// Local monotonic deadline after which Read-Any must be refused.
     #[inline]
     pub const fn local_read_deadline_ms(&self) -> u64 {
-        self.send_monotonic_ms
-            .saturating_add(self.local_read_duration_ms)
+        self.window().local_deadline_ms()
     }
 
     /// Coordinator monotonic deadline after which chain reconfiguration is safe.
     #[inline]
     pub const fn coordinator_expiry_ms(&self) -> u64 {
-        self.send_monotonic_ms
-            .saturating_add(self.coordinator_grace_ms)
+        self.window().coordinator_expiry_ms()
     }
 
     /// Returns `true` if local Read-Any serving is still permitted at `now_monotonic_ms`.
@@ -392,11 +413,11 @@ impl ClientSessionLeaseAnchor {
         local_write_duration_ms: u64,
         coordinator_grace_ms: u64,
     ) -> Result<Self> {
-        if local_write_duration_ms == 0 || local_write_duration_ms >= coordinator_grace_ms {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "ClientSessionLeaseAnchor requires 0 < local_write_duration_ms ({local_write_duration_ms}) < coordinator_grace_ms ({coordinator_grace_ms})"
-            )));
-        }
+        LeaseWindow::validate(
+            "ClientSessionLeaseAnchor",
+            local_write_duration_ms,
+            coordinator_grace_ms,
+        )?;
         Ok(Self {
             session_id,
             send_monotonic_ms,
@@ -412,6 +433,15 @@ impl ClientSessionLeaseAnchor {
             send_monotonic_ms,
             local_write_duration_ms: DEFAULT_CLIENT_SESSION_LOCAL_MS,
             coordinator_grace_ms: DEFAULT_CLIENT_SESSION_COORDINATOR_GRACE_MS,
+        }
+    }
+
+    #[inline]
+    const fn window(&self) -> LeaseWindow {
+        LeaseWindow {
+            send_monotonic_ms: self.send_monotonic_ms,
+            local_duration_ms: self.local_write_duration_ms,
+            coordinator_grace_ms: self.coordinator_grace_ms,
         }
     }
 
@@ -438,15 +468,13 @@ impl ClientSessionLeaseAnchor {
     /// Local monotonic deadline after which buffered writes must self-lock.
     #[inline]
     pub const fn local_write_deadline_ms(&self) -> u64 {
-        self.send_monotonic_ms
-            .saturating_add(self.local_write_duration_ms)
+        self.window().local_deadline_ms()
     }
 
     /// Coordinator monotonic deadline after which session handles/locks may be revoked.
     #[inline]
     pub const fn coordinator_expiry_ms(&self) -> u64 {
-        self.send_monotonic_ms
-            .saturating_add(self.coordinator_grace_ms)
+        self.window().coordinator_expiry_ms()
     }
 
     /// Returns `true` if local buffered writing is still permitted at `now_monotonic_ms`.

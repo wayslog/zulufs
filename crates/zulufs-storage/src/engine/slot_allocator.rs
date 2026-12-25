@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
+
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, ExtentRun, PhysicalSlotAddr, Result,
     SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, SegmentRole, SliceId,
@@ -165,7 +167,7 @@ impl DurableSegmentState {
 }
 
 /// Snapshot of capacity and fragmentation metrics for one virtual allocator slice.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceAllocatorStats {
     pub slice_id: SliceId,
     pub max_durable_slabs: u32,
@@ -415,10 +417,53 @@ impl SliceAllocator {
         true
     }
 
+    fn claim_256k_from_carrier(&mut self, seg_id: u16, unit_2m: u32) -> Result<(PhysicalSlotAddr, SegDelta)> {
+        let seg = self.segments.get_mut(&seg_id).expect("carrier segment exists");
+        let old_pop = seg.unit_256k_popcount[unit_2m as usize];
+        let bit_256k = seg
+            .first_free_256k_in_unit(unit_2m)
+            .expect("partial 256K carrier must have a free sub-slot");
+        let delta = SliceSegMetaDelta::SetBit256K(bit_256k);
+        seg.meta.apply_delta(delta)?;
+        let new_pop = old_pop + 1;
+        seg.unit_256k_popcount[unit_2m as usize] = new_pop;
+        self.partial_256k_carriers[old_pop as usize].remove(&(seg_id, unit_2m));
+        if new_pop < SUBSLOTS_256K_PER_UNIT as u8 {
+            self.partial_256k_carriers[new_pop as usize].insert((seg_id, unit_2m));
+        }
+        Ok((
+            PhysicalSlotAddr {
+                slice_id: self.slice_id,
+                segment_id: seg_id,
+                unit_index: bit_256k,
+                byte_offset_in_unit: 0,
+            },
+            (seg_id, delta),
+        ))
+    }
+
+    fn init_new_256k_carrier(&mut self, seg_id: u16, unit_2m_u16: u16) -> Result<(PhysicalSlotAddr, SegDelta)> {
+        let unit_2m = u32::from(unit_2m_u16);
+        let bit_256k = unit_2m * SUBSLOTS_256K_PER_UNIT;
+        let delta_256k = SliceSegMetaDelta::SetBit256K(bit_256k);
+        let seg = self.segments.get_mut(&seg_id).expect("segment exists");
+        seg.meta.apply_delta(delta_256k)?;
+        seg.unit_256k_popcount[unit_2m as usize] = 1;
+        self.partial_256k_carriers[1].insert((seg_id, unit_2m));
+        Ok((
+            PhysicalSlotAddr {
+                slice_id: self.slice_id,
+                segment_id: seg_id,
+                unit_index: bit_256k,
+                byte_offset_in_unit: 0,
+            },
+            (seg_id, delta_256k),
+        ))
+    }
+
     /// Allocates a single `256 KiB` sub-slot (packing into existing `256 KiB` carrier units
     /// most-full-first `popcount 7 -> 1`, or carving a new `2 MiB` carrier unit via Layer 1).
     pub fn alloc_subslot_256k(&mut self, intent: AllocIntent) -> Result<SubSlot256KAlloc> {
-        // First try an existing partially filled 256 KiB carrier unit (most-full-first: 7 down to 1).
         let existing_carrier = (1..=7)
             .rev()
             .find_map(|pop| self.partial_256k_carriers[pop].first().copied());
@@ -427,58 +472,20 @@ impl SliceAllocator {
             // Even though reusing a carrier consumes 0 new 2 MiB units, NewChunk is still
             // fenced if the slice has already crossed the soft watermark.
             self.check_capacity(intent, 0, SUBSLOT_256K_BYTES as u64)?;
-
-            let seg = self
-                .segments
-                .get_mut(&seg_id)
-                .expect("carrier segment exists");
-            let old_pop = seg.unit_256k_popcount[unit_2m as usize];
-            let bit_256k = seg
-                .first_free_256k_in_unit(unit_2m)
-                .expect("partial 256K carrier must have a free sub-slot");
-            let delta = SliceSegMetaDelta::SetBit256K(bit_256k);
-            seg.meta.apply_delta(delta)?;
-            let new_pop = old_pop + 1;
-            seg.unit_256k_popcount[unit_2m as usize] = new_pop;
-
-            self.partial_256k_carriers[old_pop as usize].remove(&(seg_id, unit_2m));
-            if new_pop < SUBSLOTS_256K_PER_UNIT as u8 {
-                self.partial_256k_carriers[new_pop as usize].insert((seg_id, unit_2m));
-            }
-
-            let addr = PhysicalSlotAddr {
-                slice_id: self.slice_id,
-                segment_id: seg_id,
-                unit_index: bit_256k,
-                byte_offset_in_unit: 0,
-            };
+            let (addr, delta) = self.claim_256k_from_carrier(seg_id, unit_2m)?;
             return Ok(SubSlot256KAlloc {
                 addr,
-                deltas: vec![(seg_id, delta)],
+                deltas: vec![delta],
                 new_segments: Vec::new(),
             });
         }
 
-        // No partial 256K carrier available: allocate a new 2 MiB carrier unit using Layer 1.
         let mut medium = self.alloc_medium_2m_units(1, intent, None)?;
         let (seg_id, unit_2m_u16) = medium.units[0];
-        let unit_2m = u32::from(unit_2m_u16);
-        let bit_256k = unit_2m * SUBSLOTS_256K_PER_UNIT;
-        let delta_256k = SliceSegMetaDelta::SetBit256K(bit_256k);
-
-        let seg = self.segments.get_mut(&seg_id).expect("segment exists");
-        seg.meta.apply_delta(delta_256k)?;
-        seg.unit_256k_popcount[unit_2m as usize] = 1;
-        self.partial_256k_carriers[1].insert((seg_id, unit_2m));
-
-        medium.deltas.push((seg_id, delta_256k));
+        let (addr, delta_256k) = self.init_new_256k_carrier(seg_id, unit_2m_u16)?;
+        medium.deltas.push(delta_256k);
         Ok(SubSlot256KAlloc {
-            addr: PhysicalSlotAddr {
-                slice_id: self.slice_id,
-                segment_id: seg_id,
-                unit_index: bit_256k,
-                byte_offset_in_unit: 0,
-            },
+            addr,
             deltas: medium.deltas,
             new_segments: medium.new_segments,
         })
@@ -553,7 +560,6 @@ impl SliceAllocator {
         &mut self,
         exclude_slab: (u16, u16),
     ) -> Result<Option<EvacDest256K>> {
-        // First try an existing partial 256K carrier outside `exclude_slab`.
         let carrier = (1..=7).rev().find_map(|pop| {
             self.partial_256k_carriers[pop].iter().copied().find(|&(s, u)| {
                 let slab = (u / UNITS_2M_PER_SLAB) as u16;
@@ -562,52 +568,16 @@ impl SliceAllocator {
         });
 
         if let Some((seg_id, unit_2m)) = carrier {
-            let seg = self.segments.get_mut(&seg_id).expect("segment exists");
-            let old_pop = seg.unit_256k_popcount[unit_2m as usize];
-            let bit_256k = seg
-                .first_free_256k_in_unit(unit_2m)
-                .expect("partial 256K carrier has free slot");
-            let delta = SliceSegMetaDelta::SetBit256K(bit_256k);
-            seg.meta.apply_delta(delta)?;
-            let new_pop = old_pop + 1;
-            seg.unit_256k_popcount[unit_2m as usize] = new_pop;
-            self.partial_256k_carriers[old_pop as usize].remove(&(seg_id, unit_2m));
-            if new_pop < SUBSLOTS_256K_PER_UNIT as u8 {
-                self.partial_256k_carriers[new_pop as usize].insert((seg_id, unit_2m));
-            }
-            return Ok(Some((
-                PhysicalSlotAddr {
-                    slice_id: self.slice_id,
-                    segment_id: seg_id,
-                    unit_index: bit_256k,
-                    byte_offset_in_unit: 0,
-                },
-                vec![(seg_id, delta)],
-            )));
+            let (addr, delta) = self.claim_256k_from_carrier(seg_id, unit_2m)?;
+            return Ok(Some((addr, vec![delta])));
         }
 
-        // Otherwise carve a new carrier from a non-excluded partial slab.
         let Some(((seg_id, unit_2m_u16), delta_2m)) = self.alloc_evacuation_dest_2m(exclude_slab)?
         else {
             return Ok(None);
         };
-        let unit_2m = u32::from(unit_2m_u16);
-        let bit_256k = unit_2m * SUBSLOTS_256K_PER_UNIT;
-        let delta_256k = SliceSegMetaDelta::SetBit256K(bit_256k);
-        let seg = self.segments.get_mut(&seg_id).expect("segment exists");
-        seg.meta.apply_delta(delta_256k)?;
-        seg.unit_256k_popcount[unit_2m as usize] = 1;
-        self.partial_256k_carriers[1].insert((seg_id, unit_2m));
-
-        Ok(Some((
-            PhysicalSlotAddr {
-                slice_id: self.slice_id,
-                segment_id: seg_id,
-                unit_index: bit_256k,
-                byte_offset_in_unit: 0,
-            },
-            vec![delta_2m, (seg_id, delta_256k)],
-        )))
+        let (addr, delta_256k) = self.init_new_256k_carrier(seg_id, unit_2m_u16)?;
+        Ok(Some((addr, vec![delta_2m, delta_256k])))
     }
 
     fn pick_slab_for_2m(
@@ -942,8 +912,6 @@ pub struct EphemeralFifoRing {
     total_4k_blocks: u64,
     write_cursor_block: u64,
     entries: HashMap<EphemeralKey, EphemeralEntryMeta>,
-    writes: u64,
-    evictions: u64,
 }
 
 impl EphemeralFifoRing {
@@ -956,15 +924,7 @@ impl EphemeralFifoRing {
             total_4k_blocks,
             write_cursor_block: 0,
             entries: HashMap::new(),
-            writes: 0,
-            evictions: 0,
         }
-    }
-
-    /// Resets cursors and RAM entries in `O(1)` on startup (`ADR-0005`).
-    pub fn reset(&mut self) {
-        self.write_cursor_block = 0;
-        self.entries.clear();
     }
 
     /// Total byte capacity of this slice's ephemeral ring segment.
@@ -992,14 +952,11 @@ impl EphemeralFifoRing {
         let start_gen = self.write_cursor_block;
         let physical_offset = (start_gen % self.total_4k_blocks) * CRC_BLOCK_SIZE_BYTES as u64;
         self.write_cursor_block += block_count;
-        self.writes += 1;
 
         // Lazily prune evicted entries from the RAM map when cursor advances past ring capacity.
         let min_live = self.write_cursor_block.saturating_sub(self.total_4k_blocks);
         if min_live > 0 && self.entries.len() > 64 {
-            let before = self.entries.len();
             self.entries.retain(|_, v| v.ring_generation_block >= min_live);
-            self.evictions += before.saturating_sub(self.entries.len()) as u64;
         }
 
         Ok(EphemeralRingSlot {
@@ -1036,23 +993,5 @@ impl EphemeralFifoRing {
         self.write_cursor_block
             .saturating_sub(meta.ring_generation_block)
             < self.total_4k_blocks
-    }
-
-    /// Current monotonic `4 KiB` write cursor.
-    #[inline]
-    pub const fn write_cursor_block(&self) -> u64 {
-        self.write_cursor_block
-    }
-
-    /// Total ephemeral ring writes served.
-    #[inline]
-    pub const fn writes(&self) -> u64 {
-        self.writes
-    }
-
-    /// Total FIFO evictions tracked.
-    #[inline]
-    pub const fn evictions(&self) -> u64 {
-        self.evictions
     }
 }

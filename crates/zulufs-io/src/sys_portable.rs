@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use parking_lot::{Condvar, Mutex};
@@ -68,21 +67,16 @@ struct PortableQueueShared {
     not_empty: Condvar,
     not_full: Condvar,
     capacity: usize,
-    live_workers: AtomicUsize,
 }
 
 impl PortableQueueShared {
-    fn enqueue(&self, task: IoTask) -> std::result::Result<(), IoTask> {
+    fn enqueue(&self, task: IoTask) {
         let mut q = self.queue.lock();
-        while q.tasks.len() >= self.capacity && !q.shutdown {
+        while q.tasks.len() >= self.capacity {
             self.not_full.wait(&mut q);
-        }
-        if q.shutdown {
-            return Err(task);
         }
         q.tasks.push_back(task);
         self.not_empty.notify_one();
-        Ok(())
     }
 }
 
@@ -92,7 +86,7 @@ impl PortableQueueShared {
 /// and synchronously joins every worker thread.
 struct PortableDriverHandle {
     shared: Arc<PortableQueueShared>,
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Drop for PortableDriverHandle {
@@ -103,8 +97,7 @@ impl Drop for PortableDriverHandle {
             self.shared.not_empty.notify_all();
             self.shared.not_full.notify_all();
         }
-        let handles = std::mem::take(&mut *self.workers.lock());
-        for handle in handles {
+        for handle in std::mem::take(&mut self.workers) {
             let _ = handle.join();
         }
     }
@@ -141,20 +134,17 @@ impl PortableIoDriver {
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
             capacity: config.queue_capacity,
-            live_workers: AtomicUsize::new(0),
         });
 
         let mut workers = Vec::with_capacity(config.num_threads);
         for worker_idx in 0..config.num_threads {
             let worker_shared = Arc::clone(&shared);
-            worker_shared.live_workers.fetch_add(1, Ordering::AcqRel);
             let spawn_res = std::thread::Builder::new()
                 .name(format!("zulufs-io-{worker_idx}"))
                 .spawn(move || worker_loop(worker_shared));
             match spawn_res {
                 Ok(handle) => workers.push(handle),
                 Err(err) => {
-                    shared.live_workers.fetch_sub(1, Ordering::AcqRel);
                     // Shut down and join any workers already spawned before returning error.
                     {
                         let mut q = shared.queue.lock();
@@ -170,17 +160,8 @@ impl PortableIoDriver {
         }
 
         Ok(Self {
-            handle: Arc::new(PortableDriverHandle {
-                shared,
-                workers: Mutex::new(workers),
-            }),
+            handle: Arc::new(PortableDriverHandle { shared, workers }),
         })
-    }
-
-    /// Returns the number of currently active worker threads in this driver pool.
-    #[inline]
-    pub fn live_workers(&self) -> usize {
-        self.handle.shared.live_workers.load(Ordering::Acquire)
     }
 
     pub(crate) fn submit_read<'a>(
@@ -192,22 +173,13 @@ impl PortableIoDriver {
     ) -> ReadFixedFuture<'a> {
         let completion = IoCompletion::new();
         let ptr = SendMutPtr(buf.as_mut_ptr());
-        let task = IoTask::Read {
+        self.handle.shared.enqueue(IoTask::Read {
             file,
             file_offset,
             ptr,
             len,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(task).is_err() {
-            return ReadFixedFuture::ready(
-                buf,
-                Err(ZulufsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "portable I/O driver shut down",
-                ))),
-            );
-        }
+        });
         ReadFixedFuture::pending(buf, completion)
     }
 
@@ -219,52 +191,27 @@ impl PortableIoDriver {
         len: usize,
     ) -> WriteFixedFuture {
         let completion = IoCompletion::new();
-        let task = IoTask::Write {
+        self.handle.shared.enqueue(IoTask::Write {
             file,
             file_offset,
             buf,
             len,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(task).is_err() {
-            return WriteFixedFuture::ready(Err(ZulufsError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "portable I/O driver shut down",
-            ))));
-        }
+        });
         WriteFixedFuture::pending(completion)
     }
 
     pub(crate) fn submit_sync(&self, file: Arc<File>) -> SyncDataFuture {
         let completion = IoCompletion::new();
-        let task = IoTask::SyncData {
+        self.handle.shared.enqueue(IoTask::SyncData {
             file,
             completion: Arc::clone(&completion),
-        };
-        if self.handle.shared.enqueue(task).is_err() {
-            return SyncDataFuture::ready(Err(ZulufsError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "portable I/O driver shut down",
-            ))));
-        }
+        });
         SyncDataFuture::pending(completion)
     }
 }
 
-struct WorkerExitGuard {
-    shared: Arc<PortableQueueShared>,
-}
-
-impl Drop for WorkerExitGuard {
-    fn drop(&mut self) {
-        self.shared.live_workers.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn worker_loop(shared: Arc<PortableQueueShared>) {
-    let _exit_guard = WorkerExitGuard {
-        shared: Arc::clone(&shared),
-    };
     loop {
         let task = {
             let mut q = shared.queue.lock();
@@ -427,7 +374,6 @@ mod tests {
             queue_capacity: 16,
         })
         .expect("spawn portable driver");
-        assert_eq!(portable.live_workers(), 3);
 
         let shared_weak = Arc::downgrade(&portable.handle.shared);
         let handle_weak = Arc::downgrade(&portable.handle);

@@ -23,17 +23,6 @@ use crate::worker::slice_state::{
 };
 use crate::worker::types::{DurableWriteReq, DurableWriteResp};
 
-struct MutationScopeGuard<'a> {
-    slice: &'a SliceRuntime,
-    chunk_id: ChunkId,
-}
-
-impl Drop for MutationScopeGuard<'_> {
-    fn drop(&mut self) {
-        self.slice.sync_state.lock().end_mutation(self.chunk_id);
-    }
-}
-
 /// Persists a durable write (and commits immediately when `req.commit_immediately == true`).
 pub(crate) async fn write_durable<K: KvEngine>(
     shared: &TargetShared<K>,
@@ -43,15 +32,8 @@ pub(crate) async fn write_durable<K: KvEngine>(
     let write_end = validate_chunk_range(req.offset, req.data.len())?;
     req.checksums.verify(req.offset, &req.data)?;
 
-    // ADR-0001 / ADR-0010: register in-flight op & bump mutation epoch synchronously BEFORE `.await`.
-    {
-        let mut sync = slice.sync_state.lock();
-        sync.begin_mutation(req.chunk_id);
-    }
-    let _guard = MutationScopeGuard {
-        slice,
-        chunk_id: req.chunk_id,
-    };
+    // ADR-0001 / ADR-0010: bump mutation epoch synchronously BEFORE the first `.await`.
+    slice.sync_state.lock().bump_epoch(req.chunk_id);
 
     let mut state = slice.state.lock().await;
     shared.reap_unpinned_in_slice(slice, &mut state).await?;
@@ -60,7 +42,7 @@ pub(crate) async fn write_durable<K: KvEngine>(
         .sync_state
         .lock()
         .active_dirty
-        .get(req.chunk_id)
+        .get(&req.chunk_id)
         .cloned();
     let prior_meta = match cached_dirty {
         Some(m) => Some(m),
@@ -553,10 +535,7 @@ pub(crate) async fn commit_clean_chunk<K: KvEngine>(
     chunk_id: ChunkId,
     version: ChunkVersion,
 ) -> Result<LocalChunkMeta> {
-    {
-        slice.sync_state.lock().begin_mutation(chunk_id);
-    }
-    let _guard = MutationScopeGuard { slice, chunk_id };
+    slice.sync_state.lock().bump_epoch(chunk_id);
     let mut state = slice.state.lock().await;
     commit_clean_locked(shared, slice, &mut state, chunk_id, version).await
 }
@@ -568,7 +547,7 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
     chunk_id: ChunkId,
     version: ChunkVersion,
 ) -> Result<LocalChunkMeta> {
-    let cached_dirty = slice.sync_state.lock().active_dirty.get(chunk_id).cloned();
+    let cached_dirty = slice.sync_state.lock().active_dirty.get(&chunk_id).cloned();
     let dirty_meta = match cached_dirty {
         Some(m) => m,
         None => shared
@@ -602,7 +581,7 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
         shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
         {
             let mut sync = slice.sync_state.lock();
-            sync.active_dirty.remove(chunk_id);
+            sync.active_dirty.remove(&chunk_id);
             sync.bump_epoch(chunk_id);
         }
         return Ok(clean);
@@ -732,7 +711,7 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
     // in `reap_unpinned_in_slice`, closing any reader-vs-reclaim window.
     {
         let mut sync = slice.sync_state.lock();
-        sync.active_dirty.remove(chunk_id);
+        sync.active_dirty.remove(&chunk_id);
         sync.bump_epoch(chunk_id);
     }
 

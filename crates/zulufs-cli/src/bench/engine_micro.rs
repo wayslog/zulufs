@@ -341,20 +341,21 @@ async fn bench_chunk_engine(dir: &Path, cfg: &EngineBenchConfig) -> Result<Chunk
 
 fn bench_target_config(dir: &Path, slabs_per_slice: u32, workers: usize) -> StorageTargetConfig {
     let virtual_slices = DEFAULT_VIRTUAL_SLICES;
-    let slabs_per_seg = slabs_per_slice.clamp(1, 256);
     let max_slabs_per_slice = slabs_per_slice.max(4);
     let chunk_pool_bytes =
         u64::from(virtual_slices) * u64::from(max_slabs_per_slice) * CHUNK_SIZE_BYTES as u64;
     let headroom = ((chunk_pool_bytes as f64 * 0.08).ceil() as u64).max(512 * 1024 * 1024);
     let cow_reserve = (max_slabs_per_slice / 4).min(4);
 
-    StorageTargetConfig::miniaturized_for_test(dir)
-        .with_virtual_slices(virtual_slices)
-        .with_workers(workers.max(1))
-        .with_slabs_per_segment(slabs_per_seg)
-        .with_xfs_headroom_min_bytes(headroom)
-        .with_total_drive_bytes(chunk_pool_bytes + headroom)
-        .with_min_cow_reserve_slabs_per_slice(cow_reserve)
+    StorageTargetConfig {
+        virtual_slices,
+        workers,
+        slabs_per_segment: slabs_per_slice,
+        xfs_headroom_min_bytes: headroom,
+        total_drive_bytes: chunk_pool_bytes + headroom,
+        min_cow_reserve_slabs_per_slice: cow_reserve,
+        ..StorageTargetConfig::miniaturized_for_test(dir)
+    }
 }
 
 fn pick_one_chunk_per_slice(virtual_slices: u8) -> Vec<ChunkId> {

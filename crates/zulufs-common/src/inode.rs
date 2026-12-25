@@ -240,31 +240,18 @@ impl ChunkAllocMap {
 
     /// Decodes from a byte slice, verifying all bytes are consumed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (map, consumed) = Self::decode_prefix(bytes)?;
-        if consumed != bytes.len() {
-            return Err(ZulufsError::Codec(format!(
-                "ChunkAllocMap trailing bytes: consumed {consumed}, total {}",
-                bytes.len()
-            )));
-        }
-        Ok(map)
-    }
-
-    /// Decodes a [`ChunkAllocMap`] from the front of `bytes`, returning `(map, bytes_consumed)`.
-    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize)> {
         let (&tag, rest) = bytes
             .split_first()
             .ok_or_else(|| ZulufsError::Codec("empty ChunkAllocMap buffer".to_owned()))?;
-        match tag {
+        let (map, consumed) = match tag {
             0 => {
                 if rest.len() < 4 {
                     return Err(ZulufsError::Codec(
                         "truncated Dense ChunkAllocMap".to_owned(),
                     ));
                 }
-                let chunk_count =
-                    u32::from_be_bytes(rest[0..4].try_into().expect("len 4"));
-                Ok((Self::Dense { chunk_count }, 5))
+                let chunk_count = u32::from_be_bytes(rest[0..4].try_into().expect("len 4"));
+                (Self::Dense { chunk_count }, 5)
             }
             1 => {
                 if rest.len() < 4 {
@@ -279,12 +266,21 @@ impl ChunkAllocMap {
                 let bm = RoaringBitmap::deserialize_from(payload).map_err(|e| {
                     ZulufsError::Codec(format!("invalid RoaringBitmap in ChunkAllocMap: {e}"))
                 })?;
-                Ok((Self::Sparse(bm), 5 + len))
+                (Self::Sparse(bm), 5 + len)
             }
-            other => Err(ZulufsError::Codec(format!(
-                "unknown ChunkAllocMap tag {other}"
-            ))),
+            other => {
+                return Err(ZulufsError::Codec(format!(
+                    "unknown ChunkAllocMap tag {other}"
+                )));
+            }
+        };
+        if consumed != bytes.len() {
+            return Err(ZulufsError::Codec(format!(
+                "ChunkAllocMap trailing bytes: consumed {consumed}, total {}",
+                bytes.len()
+            )));
         }
+        Ok(map)
     }
 }
 

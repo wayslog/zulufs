@@ -19,8 +19,8 @@ pub use engine::slot_allocator::{
     coalesce_extent_runs, expand_extent_runs,
 };
 pub use engine::tiny_kv_store::{
-    TINY_KV_KEY_LEN, TinyKvStore, decode_and_verify_tiny_kv_value, decode_tiny_kv_key,
-    encode_tiny_kv_key, encode_tiny_kv_value,
+    TINY_KV_KEY_LEN, TinyKvStore, decode_and_verify_tiny_kv_value, encode_tiny_kv_key,
+    encode_tiny_kv_value,
 };
 pub use engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
 pub use worker::{
