@@ -1,0 +1,24 @@
+[package]
+name = "zulufs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zulufs-common.workspace = true
+zulufs-kv.workspace = true
+zulufs-io.workspace = true
+zulufs-meta.workspace = true
+zulufs-storage.workspace = true
+zulufs-fuse.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tempfile.workspace = true

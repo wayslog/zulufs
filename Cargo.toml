@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zulufs-common",
+    "crates/zulufs-kv",
+    "crates/zulufs-io",
+    "crates/zulufs-transport",
+    "crates/zulufs-usrbio",
+    "crates/zulufs-meta",
+    "crates/zulufs-storage",
+    "crates/zulufs-client",
+    "crates/zulufs-fuse",
+    "crates/zulufs-cli",
+]
+exclude = [
+    "bindings/zulufs-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates (L0 -> L4 DAG)
+zulufs-common = { path = "crates/zulufs-common" }
+zulufs-kv = { path = "crates/zulufs-kv" }
+zulufs-io = { path = "crates/zulufs-io" }
+zulufs-transport = { path = "crates/zulufs-transport" }
+zulufs-usrbio = { path = "crates/zulufs-usrbio" }
+zulufs-meta = { path = "crates/zulufs-meta" }
+zulufs-storage = { path = "crates/zulufs-storage" }
+zulufs-client = { path = "crates/zulufs-client" }
+zulufs-fuse = { path = "crates/zulufs-fuse" }
+
+# External M1 dependencies
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "fs", "macros", "io-util", "net", "signal"] }
+bytes = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32c = "0.6"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+roaring = "0.10"
+dashmap = "6"
+parking_lot = "0.12"
+rocksdb = { version = "0.23", default-features = false, features = ["multi-threaded-cf", "lz4", "bindgen-runtime"] }
+lz4_flex = "0.11"
+libc = "0.2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+proptest = "1"
+io-uring = "0.7"

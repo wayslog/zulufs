@@ -1,0 +1,31 @@
+//! Layer 3 per-drive `Storage Target` chunk engine, write-once `tiny_kv` CF, composable 3-tier
+//! `ChunkEngine` (`256 KiB / 2 MiB / 64 MiB`), and `4 KiB` Ephemeral FIFO spill ring.
+
+pub mod engine;
+pub mod worker;
+
+pub use engine::meta_store::{
+    CF_CHUNK_META, CF_EPHEMERAL_META, CF_TINY_KV, ChunkMetaStore, EphemeralEntryMeta,
+    EphemeralKey, StorageCfHandles,
+};
+pub use engine::segment::{
+    DEFAULT_COW_RESERVE_PCT, DEFAULT_DRIVE_BYTES, DEFAULT_MIN_COW_RESERVE_SLABS_PER_SLICE,
+    DEFAULT_SEGMENT_CRC_HEADER_BYTES, DEFAULT_SEGMENT_DATA_BYTES, DEFAULT_SLABS_PER_SEGMENT,
+    DEFAULT_XFS_HEADROOM_MIN_BYTES, DEFAULT_XFS_HEADROOM_PCT, SegmentFile, SegmentIoCounters,
+    SegmentLayout, StorageTargetConfig,
+};
+pub use engine::slot_allocator::{
+    AllocIntent, EphemeralFifoRing, Large64MAlloc, SliceAllocator, SliceAllocatorStats,
+    coalesce_extent_runs, expand_extent_runs,
+};
+pub use engine::tiny_kv_store::{
+    TINY_KV_KEY_LEN, TinyKvStore, decode_and_verify_tiny_kv_value, decode_tiny_kv_key,
+    encode_tiny_kv_key, encode_tiny_kv_value,
+};
+pub use engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
+pub use worker::{
+    BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp, EphemeralCaller,
+    EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,
+    EvacuationReport, ReadRangeReq, ReadRangeResp, RecoveryStats, SliceStats, StorageTarget,
+    TargetMetrics, TruncateChunkReq, TruncateChunkResp, WriteChecksums,
+};

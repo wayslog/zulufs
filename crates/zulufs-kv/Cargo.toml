@@ -1,0 +1,26 @@
+[package]
+name = "zulufs-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zulufs-common.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+rocksdb.workspace = true
+roaring.workspace = true
+lz4_flex.workspace = true
+crc32c.workspace = true
+xxhash-rust.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

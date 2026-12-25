@@ -1,0 +1,677 @@
+//! Zero-copy network frame header (`64 B`), RMA descriptors (`16 B`), physical slot tiers,
+//! compact `LocalChunkMeta` (`64 B` fast-path + optional inline trailers), and DMA pin guards.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, ZulufsError};
+use crate::ids::{
+    ChainEpoch, ChunkId, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq,
+};
+
+/// Wire frame magic bytes (`"ZULU"` = `0x5A55_4C55`).
+pub const WIRE_FRAME_MAGIC: u32 = 0x5A55_4C55;
+/// Current protocol wire frame version.
+pub const WIRE_FRAME_VERSION: u16 = 1;
+
+/// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
+pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;
+
+/// State flag: chunk is committed and clean.
+pub const CHUNK_STATE_CLEAN: u8 = 0;
+/// State flag: chunk currently has uncommitted `Dirty` sub-blocks.
+pub const CHUNK_STATE_DIRTY: u8 = 1 << 0;
+/// State flag: chunk has been redirected to another chain (`RedirectedTombstone`).
+pub const CHUNK_STATE_REDIRECTED_TOMBSTONE: u8 = 1 << 1;
+
+/// Exact `64 B`, `8 B`-aligned zero-copy RPC/data-plane wire frame header.
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFrameHeader {
+    pub magic: u32,
+    pub header_crc32c: u32,
+    pub version: u16,
+    pub op_code: u16,
+    pub flags: u32,
+    pub request_id: u64,
+    pub chain_epoch: u64,
+    pub prev_chunk_epoch: u64,
+    pub prev_chunk_seq: u64,
+    pub payload_len: u32,
+    pub trailer_len: u32,
+    pub reserved: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<WireFrameHeader>() == 64);
+const _: () = assert!(std::mem::align_of::<WireFrameHeader>() == 8);
+
+impl WireFrameHeader {
+    /// Exact wire size in bytes (`64 B`).
+    pub const ENCODED_LEN: usize = 64;
+
+    /// Constructs a new [`WireFrameHeader`] with `WIRE_FRAME_MAGIC` and `WIRE_FRAME_VERSION`.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        op_code: u16,
+        flags: u32,
+        request_id: u64,
+        chain_epoch: ChainEpoch,
+        prev_chunk_version: ChunkVersion,
+        payload_len: u32,
+        trailer_len: u32,
+    ) -> Self {
+        Self {
+            magic: WIRE_FRAME_MAGIC,
+            header_crc32c: 0,
+            version: WIRE_FRAME_VERSION,
+            op_code,
+            flags,
+            request_id,
+            chain_epoch: chain_epoch.0,
+            prev_chunk_epoch: prev_chunk_version.epoch.0,
+            prev_chunk_seq: prev_chunk_version.seq.0,
+            payload_len,
+            trailer_len,
+            reserved: 0,
+        }
+    }
+
+    /// Returns the fencing [`ChainEpoch`] carried in this frame header.
+    #[inline]
+    pub const fn chain_epoch(&self) -> ChainEpoch {
+        ChainEpoch(self.chain_epoch)
+    }
+
+    /// Returns the prior issued [`ChunkVersion`] (`prev_chunk_v`) carried in this frame header.
+    #[inline]
+    pub const fn prev_chunk_version(&self) -> ChunkVersion {
+        ChunkVersion {
+            epoch: ChainEpoch(self.prev_chunk_epoch),
+            seq: SliceSeq(self.prev_chunk_seq),
+        }
+    }
+
+    /// Zero-allocation encode into a `64 B` array, stamping the Castagnoli `CRC32C`.
+    pub fn encode_into(&self, out: &mut [u8; Self::ENCODED_LEN]) {
+        out[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        out[4..8].fill(0);
+        out[8..10].copy_from_slice(&self.version.to_le_bytes());
+        out[10..12].copy_from_slice(&self.op_code.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.request_id.to_le_bytes());
+        out[24..32].copy_from_slice(&self.chain_epoch.to_le_bytes());
+        out[32..40].copy_from_slice(&self.prev_chunk_epoch.to_le_bytes());
+        out[40..48].copy_from_slice(&self.prev_chunk_seq.to_le_bytes());
+        out[48..52].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[52..56].copy_from_slice(&self.trailer_len.to_le_bytes());
+        out[56..64].copy_from_slice(&self.reserved.to_le_bytes());
+        let crc = crc32c::crc32c(out);
+        out[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Zero-allocation decode from a `64 B` array, verifying magic, version, and `CRC32C`.
+    pub fn decode_from(raw: &[u8; Self::ENCODED_LEN]) -> Result<Self> {
+        let magic = u32::from_le_bytes(raw[0..4].try_into().expect("len 4"));
+        if magic != WIRE_FRAME_MAGIC {
+            return Err(ZulufsError::Codec(format!(
+                "invalid WireFrameHeader magic: expected {WIRE_FRAME_MAGIC:#010x}, got {magic:#010x}"
+            )));
+        }
+        let expected_crc = u32::from_le_bytes(raw[4..8].try_into().expect("len 4"));
+        let mut scratch = *raw;
+        scratch[4..8].fill(0);
+        let actual_crc = crc32c::crc32c(&scratch);
+        if actual_crc != expected_crc {
+            return Err(ZulufsError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+                block_index: u32::MAX,
+            });
+        }
+        let version = u16::from_le_bytes(raw[8..10].try_into().expect("len 2"));
+        if version != WIRE_FRAME_VERSION {
+            return Err(ZulufsError::Codec(format!(
+                "unsupported WireFrameHeader version {version}"
+            )));
+        }
+        Ok(Self {
+            magic,
+            header_crc32c: expected_crc,
+            version,
+            op_code: u16::from_le_bytes(raw[10..12].try_into().expect("len 2")),
+            flags: u32::from_le_bytes(raw[12..16].try_into().expect("len 4")),
+            request_id: u64::from_le_bytes(raw[16..24].try_into().expect("len 8")),
+            chain_epoch: u64::from_le_bytes(raw[24..32].try_into().expect("len 8")),
+            prev_chunk_epoch: u64::from_le_bytes(raw[32..40].try_into().expect("len 8")),
+            prev_chunk_seq: u64::from_le_bytes(raw[40..48].try_into().expect("len 8")),
+            payload_len: u32::from_le_bytes(raw[48..52].try_into().expect("len 4")),
+            trailer_len: u32::from_le_bytes(raw[52..56].try_into().expect("len 4")),
+            reserved: u64::from_le_bytes(raw[56..64].try_into().expect("len 8")),
+        })
+    }
+}
+
+/// Exact `16 B` one-sided RDMA memory window descriptor issued by a client or upstream chain peer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct RmaWindowDesc {
+    pub iova: u64,
+    pub rkey: u32,
+    pub len: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RmaWindowDesc>() == 16);
+
+impl RmaWindowDesc {
+    /// Exact encoded byte length (`16 B`).
+    pub const ENCODED_LEN: usize = 16;
+
+    /// Encodes into a 16-byte little-endian array.
+    #[inline]
+    pub fn encode_into(&self, out: &mut [u8; Self::ENCODED_LEN]) {
+        out[0..8].copy_from_slice(&self.iova.to_le_bytes());
+        out[8..12].copy_from_slice(&self.rkey.to_le_bytes());
+        out[12..16].copy_from_slice(&self.len.to_le_bytes());
+    }
+
+    /// Decodes from a 16-byte little-endian array.
+    #[inline]
+    pub fn decode_from(raw: &[u8; Self::ENCODED_LEN]) -> Self {
+        Self {
+            iova: u64::from_le_bytes(raw[0..8].try_into().expect("len 8")),
+            rkey: u32::from_le_bytes(raw[8..12].try_into().expect("len 4")),
+            len: u32::from_le_bytes(raw[12..16].try_into().expect("len 4")),
+        }
+    }
+}
+
+/// Physical storage tier of a local chunk or KVCache entry.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SlotTier {
+    #[default]
+    Empty = 0,
+    TinyKv = 1,
+    SubSlot256K = 2,
+    Medium2M = 3,
+    Large64M = 4,
+    EphemeralFifo4K = 5,
+}
+
+impl TryFrom<u8> for SlotTier {
+    type Error = ZulufsError;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::TinyKv),
+            2 => Ok(Self::SubSlot256K),
+            3 => Ok(Self::Medium2M),
+            4 => Ok(Self::Large64M),
+            5 => Ok(Self::EphemeralFifo4K),
+            other => Err(ZulufsError::Codec(format!("unknown SlotTier tag {other}"))),
+        }
+    }
+}
+
+/// Durability segregation role of a `16 GiB` `ChunkEngine` segment.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SegmentRole {
+    #[default]
+    Durable = 0,
+    Ephemeral = 1,
+}
+
+impl TryFrom<u8> for SegmentRole {
+    type Error = ZulufsError;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Durable),
+            1 => Ok(Self::Ephemeral),
+            other => Err(ZulufsError::Codec(format!(
+                "unknown SegmentRole tag {other}"
+            ))),
+        }
+    }
+}
+
+/// Physical slot coordinate (`12 B` compact encoding, fits inline inside [`LocalChunkMeta`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PhysicalSlotAddr {
+    pub slice_id: SliceId,
+    pub segment_id: u16,
+    pub unit_index: u32,
+    pub byte_offset_in_unit: u32,
+}
+
+impl PhysicalSlotAddr {
+    /// Exact compact binary encoding length (`12 B`).
+    pub const ENCODED_LEN: usize = 12;
+
+    /// Encodes into a compact 12-byte little-endian array.
+    #[inline]
+    pub fn to_bytes(self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0] = self.slice_id.0;
+        out[1] = 0; // reserved
+        out[2..4].copy_from_slice(&self.segment_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.unit_index.to_le_bytes());
+        out[8..12].copy_from_slice(&self.byte_offset_in_unit.to_le_bytes());
+        out
+    }
+
+    /// Decodes from a 12-byte little-endian array.
+    #[inline]
+    pub fn from_bytes(raw: &[u8; Self::ENCODED_LEN]) -> Self {
+        Self {
+            slice_id: SliceId(raw[0]),
+            segment_id: u16::from_le_bytes(raw[2..4].try_into().expect("len 2")),
+            unit_index: u32::from_le_bytes(raw[4..8].try_into().expect("len 4")),
+            byte_offset_in_unit: u32::from_le_bytes(raw[8..12].try_into().expect("len 4")),
+        }
+    }
+}
+
+/// Exact `6 B` contiguous run of `2 MiB` Medium Slots inside one `16 GiB` segment.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ExtentRun {
+    pub segment_id: u16,
+    pub start_2m_unit: u16,
+    pub start_subblock: u8,
+    pub subblock_count: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ExtentRun>() == 6);
+
+impl ExtentRun {
+    /// Exact binary encoding length (`6 B`).
+    pub const ENCODED_LEN: usize = 6;
+
+    /// Encodes into a 6-byte little-endian array.
+    #[inline]
+    pub fn to_bytes(self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..2].copy_from_slice(&self.segment_id.to_le_bytes());
+        out[2..4].copy_from_slice(&self.start_2m_unit.to_le_bytes());
+        out[4] = self.start_subblock;
+        out[5] = self.subblock_count;
+        out
+    }
+
+    /// Decodes from a 6-byte little-endian array.
+    #[inline]
+    pub fn from_bytes(raw: &[u8; Self::ENCODED_LEN]) -> Self {
+        Self {
+            segment_id: u16::from_le_bytes(raw[0..2].try_into().expect("len 2")),
+            start_2m_unit: u16::from_le_bytes(raw[2..4].try_into().expect("len 2")),
+            start_subblock: raw[4],
+            subblock_count: raw[5],
+        }
+    }
+}
+
+/// Optional trailer describing active `Dirty` CoW shadow allocations for modified sub-blocks/sub-slots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowSlotDesc {
+    pub shadow_tier: SlotTier,
+    pub shadow_subblock_mask: u32,
+    pub shadow_single_addr: Option<PhysicalSlotAddr>,
+    pub shadow_extent_runs: Vec<ExtentRun>,
+}
+
+impl ShadowSlotDesc {
+    /// Appends binary encoding into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        if self.shadow_extent_runs.len() > SUBBLOCKS_PER_CHUNK {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ShadowSlotDesc cannot hold more than {SUBBLOCKS_PER_CHUNK} extent runs"
+            )));
+        }
+        out.push(self.shadow_tier as u8);
+        let flags = u8::from(self.shadow_single_addr.is_some());
+        out.push(flags);
+        out.push(self.shadow_extent_runs.len() as u8);
+        out.push(0); // reserved
+        out.extend_from_slice(&self.shadow_subblock_mask.to_le_bytes());
+        if let Some(addr) = self.shadow_single_addr {
+            out.extend_from_slice(&addr.to_bytes());
+        }
+        for run in &self.shadow_extent_runs {
+            out.extend_from_slice(&run.to_bytes());
+        }
+        Ok(())
+    }
+
+    /// Decodes from `bytes`, returning `(desc, bytes_consumed)`.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize)> {
+        if bytes.len() < 8 {
+            return Err(ZulufsError::Codec(
+                "truncated ShadowSlotDesc header".to_owned(),
+            ));
+        }
+        let shadow_tier = SlotTier::try_from(bytes[0])?;
+        let has_single_addr = (bytes[1] & 1) != 0;
+        let run_count = bytes[2] as usize;
+        if run_count > SUBBLOCKS_PER_CHUNK {
+            return Err(ZulufsError::Codec(format!(
+                "ShadowSlotDesc run count {run_count} exceeds {SUBBLOCKS_PER_CHUNK}"
+            )));
+        }
+        let shadow_subblock_mask = u32::from_le_bytes(bytes[4..8].try_into().expect("len 4"));
+        let mut cursor = 8;
+        let shadow_single_addr = if has_single_addr {
+            let slice = bytes
+                .get(cursor..cursor + PhysicalSlotAddr::ENCODED_LEN)
+                .ok_or_else(|| {
+                    ZulufsError::Codec("truncated ShadowSlotDesc single_addr".to_owned())
+                })?;
+            cursor += PhysicalSlotAddr::ENCODED_LEN;
+            Some(PhysicalSlotAddr::from_bytes(
+                slice.try_into().expect("len 12"),
+            ))
+        } else {
+            None
+        };
+
+        let runs_bytes = run_count * ExtentRun::ENCODED_LEN;
+        let runs_slice = bytes.get(cursor..cursor + runs_bytes).ok_or_else(|| {
+            ZulufsError::Codec("truncated ShadowSlotDesc extent runs".to_owned())
+        })?;
+        cursor += runs_bytes;
+
+        let mut shadow_extent_runs = Vec::with_capacity(run_count);
+        for chunk in runs_slice.chunks_exact(ExtentRun::ENCODED_LEN) {
+            shadow_extent_runs.push(ExtentRun::from_bytes(chunk.try_into().expect("len 6")));
+        }
+
+        Ok((
+            Self {
+                shadow_tier,
+                shadow_subblock_mask,
+                shadow_single_addr,
+                shadow_extent_runs,
+            },
+            cursor,
+        ))
+    }
+}
+
+/// Storage-local chunk index stored in `chunk_meta` Column Family.
+///
+/// Uses an **exact `64 B` fast-path encoding** whenever `extent_runs.len() <= 2` and
+/// `shadow_desc.is_none()`, appending optional inline `ExtentRun` (`3..=32`) and `ShadowSlotDesc`
+/// trailers inside the same KV value when needed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocalChunkMeta {
+    pub committed_version: ChunkVersion,
+    pub dirty_version: ChunkVersion,
+    pub logical_byte_len: u32,
+    pub truncate_seq: u32,
+    pub subblock_valid_bitmap: u32,
+    pub dirty_subblock_mask: u32,
+    pub tier: SlotTier,
+    pub state_flags: u8,
+    pub slice_id: u8,
+    pub extent_runs: Vec<ExtentRun>,
+    pub single_slot_addr: Option<PhysicalSlotAddr>,
+    pub shadow_desc: Option<ShadowSlotDesc>,
+}
+
+const INLINE_META_HAS_SHADOW_BIT: u8 = 1 << 7;
+const INLINE_META_HAS_SINGLE_ADDR_BIT: u8 = 1 << 6;
+const INLINE_META_RUN_COUNT_MASK: u8 = 0x3F;
+
+impl LocalChunkMeta {
+    /// Returns the typed [`SliceId`].
+    #[inline]
+    pub const fn slice(&self) -> SliceId {
+        SliceId(self.slice_id)
+    }
+
+    /// Validates internal tier/slot invariants before serialization.
+    pub fn validate(&self) -> Result<()> {
+        if self.extent_runs.len() > SUBBLOCKS_PER_CHUNK {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "LocalChunkMeta cannot contain more than {SUBBLOCKS_PER_CHUNK} extent runs, got {}",
+                self.extent_runs.len()
+            )));
+        }
+        if self.tier == SlotTier::Medium2M {
+            if self.single_slot_addr.is_some() {
+                return Err(ZulufsError::InvalidArgument(
+                    "Medium2M LocalChunkMeta uses extent_runs, not single_slot_addr".to_owned(),
+                ));
+            }
+        } else if !self.extent_runs.is_empty() {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{:?} LocalChunkMeta cannot carry Medium2M extent_runs",
+                self.tier
+            )));
+        }
+        Ok(())
+    }
+
+    /// Encodes into `64 B` on the fast path (`<= 2` runs and no shadow trailer), plus optional
+    /// inline trailers in the same KV value.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let extra_runs = self.extent_runs.len().saturating_sub(2);
+        let mut out = Vec::with_capacity(
+            LOCAL_CHUNK_META_FAST_PATH_LEN + extra_runs * ExtentRun::ENCODED_LEN,
+        );
+
+        let mut base = [0u8; LOCAL_CHUNK_META_FAST_PATH_LEN];
+        base[0..16].copy_from_slice(&self.committed_version.to_be_bytes());
+        base[16..32].copy_from_slice(&self.dirty_version.to_be_bytes());
+        base[32..36].copy_from_slice(&self.logical_byte_len.to_le_bytes());
+        base[36..40].copy_from_slice(&self.truncate_seq.to_le_bytes());
+        base[40..44].copy_from_slice(&self.subblock_valid_bitmap.to_le_bytes());
+        base[44..48].copy_from_slice(&self.dirty_subblock_mask.to_le_bytes());
+        base[48] = self.tier as u8;
+        base[49] = self.state_flags;
+        base[50] = self.slice_id;
+
+        let mut inline_meta = (self.extent_runs.len() as u8) & INLINE_META_RUN_COUNT_MASK;
+        if self.shadow_desc.is_some() {
+            inline_meta |= INLINE_META_HAS_SHADOW_BIT;
+        }
+        if self.single_slot_addr.is_some() {
+            inline_meta |= INLINE_META_HAS_SINGLE_ADDR_BIT;
+        }
+        base[51] = inline_meta;
+
+        if self.tier == SlotTier::Medium2M {
+            if let Some(run0) = self.extent_runs.first() {
+                base[52..58].copy_from_slice(&run0.to_bytes());
+            }
+            if let Some(run1) = self.extent_runs.get(1) {
+                base[58..64].copy_from_slice(&run1.to_bytes());
+            }
+        } else if let Some(addr) = self.single_slot_addr {
+            base[52..64].copy_from_slice(&addr.to_bytes());
+        }
+
+        out.extend_from_slice(&base);
+
+        for run in self.extent_runs.iter().skip(2) {
+            out.extend_from_slice(&run.to_bytes());
+        }
+        if let Some(shadow) = &self.shadow_desc {
+            shadow.encode_into(&mut out)?;
+        }
+
+        Ok(out)
+    }
+
+    /// Decodes a [`LocalChunkMeta`] from its fast-path base header and any inline trailers.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < LOCAL_CHUNK_META_FAST_PATH_LEN {
+            return Err(ZulufsError::Codec(format!(
+                "LocalChunkMeta truncated: expected >= {LOCAL_CHUNK_META_FAST_PATH_LEN} B, got {}",
+                bytes.len()
+            )));
+        }
+        let committed_version = ChunkVersion::from_be_bytes(bytes[0..16].try_into().expect("16"));
+        let dirty_version = ChunkVersion::from_be_bytes(bytes[16..32].try_into().expect("16"));
+        let logical_byte_len = u32::from_le_bytes(bytes[32..36].try_into().expect("4"));
+        let truncate_seq = u32::from_le_bytes(bytes[36..40].try_into().expect("4"));
+        let subblock_valid_bitmap = u32::from_le_bytes(bytes[40..44].try_into().expect("4"));
+        let dirty_subblock_mask = u32::from_le_bytes(bytes[44..48].try_into().expect("4"));
+        let tier = SlotTier::try_from(bytes[48])?;
+        let state_flags = bytes[49];
+        let slice_id = bytes[50];
+        let inline_meta = bytes[51];
+
+        let run_count = (inline_meta & INLINE_META_RUN_COUNT_MASK) as usize;
+        let has_single_addr = (inline_meta & INLINE_META_HAS_SINGLE_ADDR_BIT) != 0;
+        let has_shadow = (inline_meta & INLINE_META_HAS_SHADOW_BIT) != 0;
+
+        if run_count > SUBBLOCKS_PER_CHUNK {
+            return Err(ZulufsError::Codec(format!(
+                "LocalChunkMeta run_count {run_count} exceeds {SUBBLOCKS_PER_CHUNK}"
+            )));
+        }
+
+        let mut cursor = LOCAL_CHUNK_META_FAST_PATH_LEN;
+        let mut extent_runs = Vec::with_capacity(run_count);
+        let single_slot_addr = if tier == SlotTier::Medium2M {
+            if run_count >= 1 {
+                extent_runs.push(ExtentRun::from_bytes(bytes[52..58].try_into().expect("6")));
+            }
+            if run_count >= 2 {
+                extent_runs.push(ExtentRun::from_bytes(bytes[58..64].try_into().expect("6")));
+            }
+            let extra_runs = run_count.saturating_sub(2);
+            let extra_bytes = extra_runs * ExtentRun::ENCODED_LEN;
+            let extra_slice = bytes.get(cursor..cursor + extra_bytes).ok_or_else(|| {
+                ZulufsError::Codec("truncated LocalChunkMeta extent_runs trailer".to_owned())
+            })?;
+            cursor += extra_bytes;
+            for chunk in extra_slice.chunks_exact(ExtentRun::ENCODED_LEN) {
+                extent_runs.push(ExtentRun::from_bytes(chunk.try_into().expect("6")));
+            }
+            None
+        } else if has_single_addr {
+            Some(PhysicalSlotAddr::from_bytes(
+                bytes[52..64].try_into().expect("12"),
+            ))
+        } else {
+            None
+        };
+
+        let shadow_desc = if has_shadow {
+            let (desc, consumed) = ShadowSlotDesc::decode_prefix(&bytes[cursor..])?;
+            cursor += consumed;
+            Some(desc)
+        } else {
+            None
+        };
+
+        if cursor != bytes.len() {
+            return Err(ZulufsError::Codec(format!(
+                "LocalChunkMeta trailing bytes: consumed {cursor}, total {}",
+                bytes.len()
+            )));
+        }
+
+        let meta = Self {
+            committed_version,
+            dirty_version,
+            logical_byte_len,
+            truncate_seq,
+            subblock_valid_bitmap,
+            dirty_subblock_mask,
+            tier,
+            state_flags,
+            slice_id,
+            extent_runs,
+            single_slot_addr,
+            shadow_desc,
+        };
+        meta.validate()?;
+        Ok(meta)
+    }
+}
+
+/// Lock-free atomic counter tracking active outbound hardware DMA read pins (`DMA Read Lease`).
+#[derive(Debug, Default)]
+pub struct ChunkDmaPinCounter {
+    active_dma_pins: AtomicU32,
+}
+
+impl ChunkDmaPinCounter {
+    /// Creates a counter initialized to zero active pins.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            active_dma_pins: AtomicU32::new(0),
+        }
+    }
+
+    /// Acquires a CQE-bounded RAII pin guard incrementing `active_dma_pins`.
+    #[inline]
+    pub fn pin(&self) -> ChunkDmaPinGuard<'_> {
+        ChunkDmaPinGuard::acquire(&self.active_dma_pins)
+    }
+
+    /// Returns the current number of active in-flight DMA pins.
+    #[inline]
+    pub fn active_pins(&self) -> u32 {
+        self.active_dma_pins.load(Ordering::Acquire)
+    }
+
+    /// Returns `Ok(())` if unpinned, or [`ZulufsError::DmaPinActive`] if recycling must wait.
+    #[inline]
+    pub fn ensure_unpinned(&self, chunk_id: ChunkId) -> Result<()> {
+        let active_pins = self.active_pins();
+        if active_pins > 0 {
+            return Err(ZulufsError::DmaPinActive {
+                chunk_id,
+                active_pins,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exposes the raw atomic reference for callers sharing pin counters directly.
+    #[inline]
+    pub const fn as_atomic(&self) -> &AtomicU32 {
+        &self.active_dma_pins
+    }
+}
+
+/// RAII guard for a single in-flight hardware DMA read pin (`active_dma_pins`).
+#[derive(Debug)]
+pub struct ChunkDmaPinGuard<'a> {
+    counter: &'a AtomicU32,
+}
+
+impl<'a> ChunkDmaPinGuard<'a> {
+    /// Increments `active_dma_pins` and returns a guard that decrements it on `Drop`.
+    #[inline]
+    pub fn acquire(active_dma_pins: &'a AtomicU32) -> Self {
+        let prev = active_dma_pins.fetch_add(1, Ordering::AcqRel);
+        assert!(prev != u32::MAX, "active_dma_pins overflow");
+        Self {
+            counter: active_dma_pins,
+        }
+    }
+
+    /// Returns the current pin count on the guarded counter.
+    #[inline]
+    pub fn active_pins(&self) -> u32 {
+        self.counter.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ChunkDmaPinGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "active_dma_pins underflow");
+    }
+}

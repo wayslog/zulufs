@@ -1,0 +1,15 @@
+[package]
+name = "zulufs-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zulufs-common.workspace = true
+zulufs-kv.workspace = true
+zulufs-io.workspace = true
+zulufs-transport.workspace = true

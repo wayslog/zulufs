@@ -1,0 +1,356 @@
+//! Public request, response, lease, and metrics types for [`crate::StorageTarget`].
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use zulufs_common::{
+    CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChunkDmaPinCounter, ChunkId, ChunkVersion, Result, SliceId,
+    SlotTier, ZulufsError, crc32c_block_4k, crc32c_exact,
+};
+
+use crate::engine::meta_store::EphemeralKey;
+use crate::engine::slot_allocator::SliceAllocatorStats;
+
+/// End-to-end client-originated checksums accompanying a durable write (`ADR-0002`, `ADR-0003`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteChecksums {
+    /// Byte-exact `CRC32C` of an unaligned head fragment (`offset % 4096 != 0`).
+    pub head_edge_crc32c: Option<u32>,
+    /// Per-`4 KiB` `CRC32C` checksums for all complete `4 KiB`-aligned interior blocks.
+    pub interior_block_crc32c: Vec<u32>,
+    /// Byte-exact `CRC32C` of an unaligned tail fragment (`(offset + len) % 4096 != 0`).
+    pub tail_edge_crc32c: Option<u32>,
+}
+
+impl WriteChecksums {
+    /// Computes end-to-end `head_edge_crc32c`, `interior_block_crc32c`, and `tail_edge_crc32c`
+    /// for a write of `data` at chunk byte `offset`.
+    pub fn compute(offset: u32, data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let off = offset as usize;
+        let end = off + data.len();
+        let first_block = off / CRC_BLOCK_SIZE_BYTES;
+        let last_block = (end - 1) / CRC_BLOCK_SIZE_BYTES;
+
+        if first_block == last_block {
+            if off % CRC_BLOCK_SIZE_BYTES == 0 && data.len() == CRC_BLOCK_SIZE_BYTES {
+                return Self {
+                    head_edge_crc32c: None,
+                    interior_block_crc32c: vec![crc32c_block_4k(data)],
+                    tail_edge_crc32c: None,
+                };
+            }
+            if off % CRC_BLOCK_SIZE_BYTES != 0 {
+                return Self {
+                    head_edge_crc32c: Some(crc32c_exact(data)),
+                    interior_block_crc32c: Vec::new(),
+                    tail_edge_crc32c: None,
+                };
+            }
+            return Self {
+                head_edge_crc32c: None,
+                interior_block_crc32c: Vec::new(),
+                tail_edge_crc32c: Some(crc32c_exact(data)),
+            };
+        }
+
+        let head_len = if off % CRC_BLOCK_SIZE_BYTES != 0 {
+            CRC_BLOCK_SIZE_BYTES - (off % CRC_BLOCK_SIZE_BYTES)
+        } else {
+            0
+        };
+        let head_edge_crc32c = (head_len > 0).then(|| crc32c_exact(&data[..head_len]));
+        let rem = &data[head_len..];
+        let full_blocks = rem.len() / CRC_BLOCK_SIZE_BYTES;
+        let mut interior_block_crc32c = Vec::with_capacity(full_blocks);
+        for i in 0..full_blocks {
+            let blk = &rem[i * CRC_BLOCK_SIZE_BYTES..(i + 1) * CRC_BLOCK_SIZE_BYTES];
+            interior_block_crc32c.push(crc32c_block_4k(blk));
+        }
+        let tail_rem = &rem[full_blocks * CRC_BLOCK_SIZE_BYTES..];
+        let tail_edge_crc32c = (!tail_rem.is_empty()).then(|| crc32c_exact(tail_rem));
+
+        Self {
+            head_edge_crc32c,
+            interior_block_crc32c,
+            tail_edge_crc32c,
+        }
+    }
+
+    /// Verifies `self` against `(offset, data)` in RAM before disk persistence.
+    pub fn verify(&self, offset: u32, data: &[u8]) -> Result<()> {
+        let computed = Self::compute(offset, data);
+        if self.head_edge_crc32c != computed.head_edge_crc32c {
+            return Err(ZulufsError::ChecksumMismatch {
+                expected: self.head_edge_crc32c.unwrap_or(0),
+                actual: computed.head_edge_crc32c.unwrap_or(0),
+                block_index: offset / CRC_BLOCK_SIZE_BYTES as u32,
+            });
+        }
+        if self.interior_block_crc32c.len() != computed.interior_block_crc32c.len() {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "interior CRC count mismatch: expected {}, got {}",
+                computed.interior_block_crc32c.len(),
+                self.interior_block_crc32c.len()
+            )));
+        }
+        let base_block = (offset as usize).div_ceil(CRC_BLOCK_SIZE_BYTES) as u32;
+        for (i, (&exp, &act)) in self
+            .interior_block_crc32c
+            .iter()
+            .zip(computed.interior_block_crc32c.iter())
+            .enumerate()
+        {
+            if exp != act {
+                return Err(ZulufsError::ChecksumMismatch {
+                    expected: exp,
+                    actual: act,
+                    block_index: base_block + i as u32,
+                });
+            }
+        }
+        if self.tail_edge_crc32c != computed.tail_edge_crc32c {
+            let end_block = (offset as usize + data.len().saturating_sub(1)) / CRC_BLOCK_SIZE_BYTES;
+            return Err(ZulufsError::ChecksumMismatch {
+                expected: self.tail_edge_crc32c.unwrap_or(0),
+                actual: computed.tail_edge_crc32c.unwrap_or(0),
+                block_index: end_block as u32,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Request to write durable bytes into a `StorageTarget` chunk.
+#[derive(Debug, Clone)]
+pub struct DurableWriteReq {
+    pub chunk_id: ChunkId,
+    pub chain_epoch: ChainEpoch,
+    pub offset: u32,
+    pub data: Bytes,
+    pub truncate_seq: u32,
+    pub checksums: WriteChecksums,
+    /// When `true`, transitions `Dirty(v) -> CommitClean(v)` in one call.
+    /// When `false`, leaves the write in `Dirty(v)` so callers can observe prior `Clean(v_old)`
+    /// concurrently and later call `commit_clean_chunk` or `abort_dirty_chunk`.
+    pub commit_immediately: bool,
+}
+
+impl DurableWriteReq {
+    /// Convenience constructor computing end-to-end `CRC32C`s automatically (`commit_immediately = true`).
+    pub fn new(chunk_id: ChunkId, chain_epoch: ChainEpoch, offset: u32, data: impl Into<Bytes>) -> Self {
+        let data = data.into();
+        let checksums = WriteChecksums::compute(offset, &data);
+        Self {
+            chunk_id,
+            chain_epoch,
+            offset,
+            data,
+            truncate_seq: 0,
+            checksums,
+            commit_immediately: true,
+        }
+    }
+
+    /// Sets `truncate_seq` carried from `InodeAttr.truncate_seq`.
+    pub fn with_truncate_seq(mut self, truncate_seq: u32) -> Self {
+        self.truncate_seq = truncate_seq;
+        self
+    }
+
+    /// Controls whether the write stays `Dirty(v)` (`false`) or commits immediately (`true`).
+    pub fn with_commit_immediately(mut self, commit_immediately: bool) -> Self {
+        self.commit_immediately = commit_immediately;
+        self
+    }
+}
+
+/// Result of a durable write operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableWriteResp {
+    pub chunk_id: ChunkId,
+    pub version: ChunkVersion,
+    pub tier: SlotTier,
+    pub logical_byte_len: u32,
+    pub committed: bool,
+}
+
+/// Request to read a byte range from a durable chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRangeReq {
+    pub chunk_id: ChunkId,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Result of reading a byte range from a durable chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRangeResp {
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub tier: SlotTier,
+    pub logical_byte_len: u32,
+    pub data: Bytes,
+}
+
+/// Request to shrink a durable chunk (`ADR-0009` single-`4 KiB`-sector `DIO_OVERWRITE` zeroing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TruncateChunkReq {
+    pub chunk_id: ChunkId,
+    pub new_len: u32,
+    pub truncate_seq: u32,
+}
+
+/// Result of truncating a durable chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TruncateChunkResp {
+    pub chunk_id: ChunkId,
+    pub old_len: u32,
+    pub new_len: u32,
+    pub freed_2m_subblocks: u32,
+    pub zeroed_4k_sectors: u32,
+}
+
+/// Caller identity controlling ephemeral `xxh3_64` corruption handling (`ADR-0005`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EphemeralCaller {
+    /// Inference KVCache caller: digest mismatch cleanly converts to `CacheMiss`.
+    ChunkKv,
+    /// POSIX `Ephemeral1NoFsync` scratch file caller: digest mismatch returns `EphemeralDigestMismatch`.
+    PosixScratch,
+}
+
+/// Request to write an `Ephemeral1NoFsync` block into the `4 KiB`-aligned FIFO spill ring.
+#[derive(Debug, Clone)]
+pub struct EphemeralWriteReq {
+    pub key: EphemeralKey,
+    pub data: Bytes,
+}
+
+/// Result of writing an ephemeral block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralWriteResp {
+    pub slice_id: SliceId,
+    pub physical_offset: u64,
+    pub byte_len: u32,
+    pub xxh3_64_digest: u64,
+}
+
+/// Request to read an ephemeral block from the `4 KiB`-aligned FIFO spill ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralReadReq {
+    pub key: EphemeralKey,
+    pub caller: EphemeralCaller,
+}
+
+/// Outcome of an ephemeral read with whole-block `xxh3_64` anti-`NaN` digest verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EphemeralReadOutcome {
+    Hit(Bytes),
+    CacheMiss,
+}
+
+/// CQE-bounded RAII `DMA Read Lease` incrementing `active_dma_pins` on `chunk_id`.
+///
+/// While alive, CoW/promotion/truncation/evacuation will NEVER recycle the chunk's prior
+/// `TinyKV` version or `Physical Slot`; once dropped, deferred reclaims drain cleanly.
+#[derive(Debug)]
+pub struct ChunkDmaReadLease {
+    chunk_id: ChunkId,
+    counter: Arc<ChunkDmaPinCounter>,
+}
+
+impl ChunkDmaReadLease {
+    pub(crate) fn acquire(chunk_id: ChunkId, counter: Arc<ChunkDmaPinCounter>) -> Self {
+        let prev = counter.as_atomic().fetch_add(1, Ordering::AcqRel);
+        assert!(prev != u32::MAX, "active_dma_pins overflow");
+        Self { chunk_id, counter }
+    }
+
+    /// Chunk guarded by this DMA Read Lease.
+    #[inline]
+    pub const fn chunk_id(&self) -> ChunkId {
+        self.chunk_id
+    }
+
+    /// Current active DMA pin count on this chunk.
+    #[inline]
+    pub fn active_pins(&self) -> u32 {
+        self.counter.active_pins()
+    }
+}
+
+impl Drop for ChunkDmaReadLease {
+    fn drop(&mut self) {
+        let prev = self.counter.as_atomic().fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "active_dma_pins underflow");
+    }
+}
+
+/// Result of running Layer-4 `popcount <= 3` sparse-slab idle evacuation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvacuationReport {
+    pub slabs_reclaimed: usize,
+    pub units_relocated: usize,
+    pub slabs_skipped_pinned: usize,
+}
+
+/// Result of online bitmap verification (`verify_bitmaps_online`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BitmapVerifyReport {
+    pub chunks_checked: usize,
+    pub segments_checked: usize,
+    pub mismatches: Vec<String>,
+}
+
+impl BitmapVerifyReport {
+    #[inline]
+    pub fn is_consistent(&self) -> bool {
+        self.mismatches.is_empty()
+    }
+}
+
+/// Startup recovery timings and counts recorded when opening a [`crate::StorageTarget`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryStats {
+    pub ephemeral_reset_duration: Duration,
+    pub seg_meta_recovery_duration: Duration,
+    pub recovered_segments: usize,
+    pub initial_kv_sequence: u64,
+}
+
+/// Per-slice status snapshot including its owning worker index (`M:1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceStats {
+    pub slice_id: SliceId,
+    pub worker_id: usize,
+    pub next_seq: u64,
+    pub active_dirty_chunks: usize,
+    pub pending_reclaims: usize,
+    pub allocator: SliceAllocatorStats,
+}
+
+/// Aggregate operational metrics for a [`crate::StorageTarget`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TargetMetrics {
+    pub tiny_kv_writes_v1: u64,
+    pub tiny_kv_writes_v2_plus: u64,
+    pub tiny_kv_reads: u64,
+    pub tiny_kv_deletes: u64,
+    pub durable_writes: u64,
+    pub durable_reads: u64,
+    pub ephemeral_writes: u64,
+    pub ephemeral_reads: u64,
+    pub ephemeral_digest_mismatches: u64,
+    pub truncate_sector_overwrites: u64,
+    pub cold_sst_epoch_conflicts: u64,
+    pub data_disk_reads: u64,
+    pub crc_header_disk_reads: u64,
+    pub data_disk_writes: u64,
+    pub crc_header_disk_writes: u64,
+    pub pending_reclaims_total: usize,
+}

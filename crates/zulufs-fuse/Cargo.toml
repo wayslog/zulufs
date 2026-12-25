@@ -1,0 +1,14 @@
+[package]
+name = "zulufs-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zulufs-common.workspace = true
+zulufs-client.workspace = true
+zulufs-usrbio.workspace = true
