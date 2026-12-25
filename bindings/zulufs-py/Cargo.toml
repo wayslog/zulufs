@@ -1,0 +1,14 @@
+[package]
+name = "zulufs-py"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "_zulufs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zulufs-common = { path = "../../crates/zulufs-common" }
+zulufs-client = { path = "../../crates/zulufs-client" }
+zulufs-usrbio = { path = "../../crates/zulufs-usrbio" }

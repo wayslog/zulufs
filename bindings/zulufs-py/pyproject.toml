@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "zulufs"
+version = "0.1.0"
+description = "Python bindings for zulufs USRBIO and Chunk KV"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+python-source = "python"
+module-name = "zulufs._zulufs"

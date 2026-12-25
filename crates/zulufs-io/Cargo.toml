@@ -1,0 +1,27 @@
+[package]
+name = "zulufs-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+linux-uring = ["dep:io-uring"]
+
+[dependencies]
+zulufs-common.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

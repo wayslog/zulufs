@@ -1,0 +1,371 @@
+//! Verified durable read path (cold-SST `.await` epoch re-verification, `active_dma_pins`,
+//! `1.0x` single-I/O `CRC32C` verification, and strict `(logical_byte_len, subblock_valid_bitmap)`
+//! masking) plus `4 KiB`-aligned Ephemeral FIFO spill ring with whole-block `xxh3_64` verification.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
+use zulufs_common::{
+    CRC_BLOCK_SIZE_BYTES, ChunkVersion, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier,
+    ZulufsError, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
+};
+use zulufs_io::{BufClass, HopChannel};
+use zulufs_kv::KvEngine;
+
+use crate::engine::meta_store::EphemeralEntryMeta;
+use crate::worker::slice_state::{
+    SliceRuntime, TargetShared, align_up_4k, resolve_subblock_unit, subslot_256k_data_offset,
+    unit_2m_data_offset, validate_chunk_range,
+};
+use crate::worker::types::{
+    ChunkDmaReadLease, EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq,
+    EphemeralWriteResp, ReadRangeReq, ReadRangeResp,
+};
+
+const MAX_EPOCH_READ_RETRIES: usize = 3;
+
+/// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`,
+/// strictly masked against `(logical_byte_len, subblock_valid_bitmap)` and verified against
+/// in-RAM `4 KiB` `CRC32C`s (`1.0x` single-I/O disk reads) or `TinyKvHeader` CRCs.
+pub(crate) async fn read_range<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    req: ReadRangeReq,
+) -> Result<ReadRangeResp> {
+    let _ = validate_chunk_range(req.offset, req.len as usize)?;
+
+    // ADR-0001 / ADR-0010 cold-SST `.await` epoch verification loop.
+    let (meta, _dma_lease) =
+        acquire_epoch_verified_meta_and_pin(shared, slice, req.chunk_id).await?;
+
+    // Uncommitted v==1 chunks (`committed_version == ZERO`) expose clean empty state consistently.
+    if meta.committed_version == ChunkVersion::ZERO {
+        shared
+            .counters
+            .durable_reads
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(ReadRangeResp {
+            chunk_id: req.chunk_id,
+            committed_version: ChunkVersion::ZERO,
+            tier: SlotTier::Empty,
+            logical_byte_len: 0,
+            data: Bytes::new(),
+        });
+    }
+
+    let logical_len = meta.logical_byte_len;
+    let start = (req.offset as usize).min(logical_len as usize);
+    let end = (req.offset as usize)
+        .saturating_add(req.len as usize)
+        .min(logical_len as usize);
+
+    if start >= end || meta.tier == SlotTier::Empty {
+        shared
+            .counters
+            .durable_reads
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(ReadRangeResp {
+            chunk_id: req.chunk_id,
+            committed_version: meta.committed_version,
+            tier: meta.tier,
+            logical_byte_len: logical_len,
+            data: Bytes::new(),
+        });
+    }
+
+    let out_len = end - start;
+    let data = match meta.tier {
+        SlotTier::TinyKv => {
+            let (_hdr, payload) = shared
+                .tiny_kv
+                .get_verified(&*shared.kv, req.chunk_id, meta.committed_version)
+                .await?
+                .ok_or(ZulufsError::ChunkNotFound(req.chunk_id))?;
+            let clamped_end = end.min(payload.len());
+            if start >= clamped_end {
+                Bytes::new()
+            } else {
+                payload.slice(start..clamped_end)
+            }
+        }
+        SlotTier::SubSlot256K => {
+            let addr = meta
+                .single_slot_addr
+                .ok_or_else(|| ZulufsError::Codec("SubSlot256K missing single_slot_addr".into()))?;
+            let aligned_start = (start / CRC_BLOCK_SIZE_BYTES) * CRC_BLOCK_SIZE_BYTES;
+            let aligned_end = align_up_4k(end);
+            let read_len = aligned_end - aligned_start;
+
+            let seg = {
+                let mut st = slice.state.lock().await;
+                shared.get_or_open_segment(&mut st, addr.segment_id).await?
+            };
+            let rbuf = shared
+                .pool
+                .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+            let rbuf = seg
+                .read_blocks_verified(
+                    subslot_256k_data_offset(addr) + aligned_start as u64,
+                    rbuf,
+                    read_len,
+                )
+                .await?;
+            let inner_off = start - aligned_start;
+            Bytes::copy_from_slice(&rbuf[inner_off..inner_off + out_len])
+        }
+        SlotTier::Medium2M | SlotTier::Large64M => {
+            let mut out = vec![0u8; out_len];
+            let first_sb = start / SUBBLOCK_SIZE_BYTES;
+            let last_sb = ((end - 1) / SUBBLOCK_SIZE_BYTES).min(SUBBLOCKS_PER_CHUNK - 1);
+
+            for sb in first_sb..=last_sb {
+                let sb_start = sb * SUBBLOCK_SIZE_BYTES;
+                let sb_end = sb_start + SUBBLOCK_SIZE_BYTES;
+                let req_sb_start = start.max(sb_start);
+                let req_sb_end = end.min(sb_end);
+                let dst_start = req_sb_start - start;
+                let dst_end = req_sb_end - start;
+
+                // Strict `(logical_byte_len, subblock_valid_bitmap)` masking: sparse/unwritten
+                // sub-blocks are zero-filled in RAM with 0 disk I/O and 0 recycled-slot bleed!
+                if (meta.subblock_valid_bitmap & (1u32 << sb)) == 0 {
+                    out[dst_start..dst_end].fill(0);
+                    continue;
+                }
+                let Some((seg_id, unit_2m)) = resolve_subblock_unit(&meta, sb) else {
+                    out[dst_start..dst_end].fill(0);
+                    continue;
+                };
+
+                let off_in_sb = req_sb_start - sb_start;
+                let end_in_sb = req_sb_end - sb_start;
+                let aligned_start = (off_in_sb / CRC_BLOCK_SIZE_BYTES) * CRC_BLOCK_SIZE_BYTES;
+                let aligned_end = align_up_4k(end_in_sb);
+                let read_len = aligned_end - aligned_start;
+
+                let seg = {
+                    let mut st = slice.state.lock().await;
+                    shared.get_or_open_segment(&mut st, seg_id).await?
+                };
+                let rbuf = shared
+                    .pool
+                    .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+                let rbuf = seg
+                    .read_blocks_verified(
+                        unit_2m_data_offset(unit_2m) + aligned_start as u64,
+                        rbuf,
+                        read_len,
+                    )
+                    .await?;
+                let inner_off = off_in_sb - aligned_start;
+                out[dst_start..dst_end]
+                    .copy_from_slice(&rbuf[inner_off..inner_off + (dst_end - dst_start)]);
+            }
+            Bytes::from(out)
+        }
+        SlotTier::Empty | SlotTier::EphemeralFifo4K => Bytes::new(),
+    };
+
+    shared
+        .counters
+        .durable_reads
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(ReadRangeResp {
+        chunk_id: req.chunk_id,
+        committed_version: meta.committed_version,
+        tier: meta.tier,
+        logical_byte_len: logical_len,
+        data,
+    })
+}
+
+/// Snapshots `chunk_mutation_epoch`, reads `LocalChunkMeta` (sync `Poll::Ready` on `BlockCache` hit,
+/// async on cold SST miss), and re-verifies `epoch == epoch_before` before incrementing `active_dma_pins`.
+pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    chunk_id: zulufs_common::ChunkId,
+) -> Result<(zulufs_common::LocalChunkMeta, ChunkDmaReadLease)> {
+    for attempt in 0..MAX_EPOCH_READ_RETRIES {
+        let (epoch_before, dirty_cached) = {
+            let sync = slice.sync_state.lock();
+            (
+                sync.chunk_epoch(chunk_id),
+                sync.active_dirty.get(&chunk_id).cloned(),
+            )
+        };
+
+        let meta_opt = match dirty_cached {
+            Some(m) => Some(m),
+            None => {
+                shared
+                    .meta_store
+                    .get_chunk_meta(&*shared.kv, chunk_id)
+                    .await?
+            }
+        };
+
+        let mut sync = slice.sync_state.lock();
+        let epoch_after = sync.chunk_epoch(chunk_id);
+        if epoch_after != epoch_before {
+            shared
+                .counters
+                .cold_sst_epoch_conflicts
+                .fetch_add(1, Ordering::Relaxed);
+            if attempt + 1 == MAX_EPOCH_READ_RETRIES {
+                return Err(ZulufsError::ChunkEpochConflict {
+                    chunk_id,
+                    expected: epoch_before,
+                    actual: epoch_after,
+                });
+            }
+            continue;
+        }
+
+        let Some(meta) = meta_opt else {
+            return Err(ZulufsError::ChunkNotFound(chunk_id));
+        };
+        let pin_counter = sync.pin_counter(chunk_id);
+        let lease =
+            ChunkDmaReadLease::acquire(chunk_id, pin_counter, Arc::downgrade(&slice.sync_state));
+        return Ok((meta, lease));
+    }
+
+    Err(ZulufsError::ChunkNotFound(chunk_id))
+}
+
+/// Writes an `Ephemeral1NoFsync` block into the slice's `4 KiB`-aligned FIFO spill ring
+/// (`0` `RocksDB` WAL writes for bitmaps/cursors; whole-block `xxh3_64` anti-`NaN` digest).
+pub(crate) async fn write_ephemeral<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    req: EphemeralWriteReq,
+) -> Result<EphemeralWriteResp> {
+    if req.data.is_empty() {
+        return Err(ZulufsError::InvalidArgument(
+            "ephemeral write payload cannot be empty".to_owned(),
+        ));
+    }
+    if req.data.len() > SUBBLOCK_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ephemeral FIFO ring payload {} B exceeds 2 MiB single-I/O limit",
+            req.data.len()
+        )));
+    }
+
+    let digest = ephemeral_block_xxh3_64(&req.data);
+    let aligned_len = align_up_4k(req.data.len());
+    let mut wbuf = shared
+        .pool
+        .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
+    wbuf[..aligned_len].fill(0);
+    wbuf[..req.data.len()].copy_from_slice(&req.data);
+    let wslice = wbuf.freeze_len(aligned_len)?;
+
+    let (file, slot) = {
+        let mut st = slice.state.lock().await;
+        let slot = st.ephemeral_ring.allocate_contiguous(req.data.len())?;
+        let file = shared.get_or_open_ephemeral_file(&mut st)?;
+        (file, slot)
+    };
+
+    // NoFsync direct write to segregated Ephemeral FIFO ring segment.
+    file.write_fixed(slot.physical_offset, &wslice, aligned_len)
+        .await?;
+
+    let entry = EphemeralEntryMeta {
+        segment_id: slot.segment_id,
+        ring_generation_block: slot.ring_generation_block,
+        physical_offset: slot.physical_offset,
+        byte_len: req.data.len() as u32,
+        block_count_4k: slot.block_count_4k,
+        xxh3_64_digest: digest,
+    };
+
+    let installed = {
+        let mut st = slice.state.lock().await;
+        st.ephemeral_ring.record_entry(req.key, entry)
+    };
+    if installed {
+        // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
+        shared
+            .meta_store
+            .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+            .await?;
+    }
+    shared
+        .counters
+        .ephemeral_writes
+        .fetch_add(1, Ordering::Relaxed);
+
+    Ok(EphemeralWriteResp {
+        slice_id: slice.slice_id,
+        physical_offset: slot.physical_offset,
+        byte_len: entry.byte_len,
+        xxh3_64_digest: digest,
+    })
+}
+
+/// Reads an `Ephemeral1NoFsync` block in a single `1.0x` `DirectFile::read_fixed` I/O (`0` extra
+/// disk IOPS for digest) and verifies its whole-block `xxh3_64` anti-`NaN` digest.
+pub(crate) async fn read_ephemeral<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    req: EphemeralReadReq,
+) -> Result<EphemeralReadOutcome> {
+    let (file, entry) = {
+        let mut st = slice.state.lock().await;
+        let Some(entry) = st.ephemeral_ring.get_live(&req.key) else {
+            return Ok(EphemeralReadOutcome::CacheMiss);
+        };
+        let file = shared.get_or_open_ephemeral_file(&mut st)?;
+        (file, entry)
+    };
+
+    let read_len = (entry.block_count_4k as usize) * CRC_BLOCK_SIZE_BYTES;
+    let rbuf = shared
+        .pool
+        .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+    let (rbuf, read_res) = file.read_fixed(entry.physical_offset, rbuf, read_len).await;
+    let n = read_res?;
+    shared
+        .counters
+        .ephemeral_reads
+        .fetch_add(1, Ordering::Relaxed);
+
+    if n < entry.byte_len as usize {
+        return match req.caller {
+            EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
+            EphemeralCaller::PosixScratch => Err(ZulufsError::EphemeralDigestMismatch {
+                expected: entry.xxh3_64_digest,
+                actual: 0,
+            }),
+        };
+    }
+
+    let payload = &rbuf[..entry.byte_len as usize];
+    match verify_ephemeral_block_xxh3_64(payload, entry.xxh3_64_digest) {
+        Ok(()) => Ok(EphemeralReadOutcome::Hit(Bytes::copy_from_slice(payload))),
+        Err(err) => {
+            shared
+                .counters
+                .ephemeral_digest_mismatches
+                .fetch_add(1, Ordering::Relaxed);
+            match req.caller {
+                EphemeralCaller::ChunkKv => {
+                    {
+                        let mut st = slice.state.lock().await;
+                        st.ephemeral_ring.remove_entry(&req.key);
+                    }
+                    let _ = shared
+                        .meta_store
+                        .delete_ephemeral_meta(&*shared.kv, &req.key)
+                        .await;
+                    Ok(EphemeralReadOutcome::CacheMiss)
+                }
+                EphemeralCaller::PosixScratch => Err(err),
+            }
+        }
+    }
+}
