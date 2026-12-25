@@ -701,7 +701,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::buffer_pool::{BufClass, BufferPoolConfig, HopChannel};
+    use crate::buffer_pool::{BufClass, BufferPoolConfig, ChannelQuotas, HopChannel};
     use crate::driver::IoDriver;
 
     #[tokio::test]
@@ -709,11 +709,20 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("uring_seg.dat");
 
+        // Keep registered fixed-buffer pool at 4 MiB (2 base pages) so `IORING_REGISTER_BUFFERS`
+        // fits comfortably inside unprivileged Linux runners' default 8 MiB `RLIMIT_MEMLOCK`.
+        let small_quotas = ChannelQuotas {
+            client_hop1_pages: 1,
+            chain_hop2_pages: 0,
+            tail_hop3_pages: 0,
+            read_staging_pages: 1,
+            admin_bg_pages: 0,
+        };
         let pool = AlignedBufferPool::new(BufferPoolConfig {
-            super_region_bytes: 10 * 1024 * 1024,
+            super_region_bytes: 4 * 1024 * 1024,
             super_region_count: 1,
             num_cores: 1,
-            quotas: None,
+            quotas: Some(small_quotas),
         })
         .expect("create pool");
 
@@ -746,9 +755,18 @@ mod tests {
         let wslice_4k = wbuf_4k.freeze_len(4096).unwrap();
         file.write_fixed(0, &wslice_4k, 4096).await.unwrap();
 
+        let rbuf_4k = pool
+            .alloc(HopChannel::ReadStaging, BufClass::Size16K)
+            .unwrap();
+        let (rbuf_4k, res_4k) = file.read_fixed(0, rbuf_4k, 4096).await;
+        assert_eq!(res_4k.unwrap(), 4096);
+        assert_eq!(&rbuf_4k[..4096], &wslice_4k[..4096]);
+        drop(rbuf_4k);
+        drop(wslice_4k);
+
         // 64 KiB write + sync_data + read roundtrip.
         let mut wbuf_64k = pool
-            .alloc(HopChannel::ChainHop2, BufClass::Size64K)
+            .alloc(HopChannel::ClientHop1, BufClass::Size64K)
             .unwrap();
         for (i, b) in wbuf_64k[..65536].iter_mut().enumerate() {
             *b = ((i * 13) & 0xFF) as u8;
@@ -757,19 +775,14 @@ mod tests {
         file.write_fixed(4096, &wslice_64k, 65536).await.unwrap();
         file.sync_data().await.unwrap();
 
-        let rbuf_4k = pool
-            .alloc(HopChannel::ReadStaging, BufClass::Size16K)
-            .unwrap();
-        let (rbuf_4k, res_4k) = file.read_fixed(0, rbuf_4k, 4096).await;
-        assert_eq!(res_4k.unwrap(), 4096);
-        assert_eq!(&rbuf_4k[..4096], &wslice_4k[..4096]);
-
         let rbuf_64k = pool
             .alloc(HopChannel::ReadStaging, BufClass::Size64K)
             .unwrap();
         let (rbuf_64k, res_64k) = file.read_fixed(4096, rbuf_64k, 65536).await;
         assert_eq!(res_64k.unwrap(), 65536);
         assert_eq!(&rbuf_64k[..65536], &wslice_64k[..65536]);
+        drop(rbuf_64k);
+        drop(wslice_64k);
 
         // Forgetting an in-flight ReadFixedFuture must remain completely memory-safe.
         let forgotten_buf = pool
@@ -779,10 +792,10 @@ mod tests {
 
         // Unregistered pool buffer MUST fail fast with InvalidArgument.
         let other_pool = AlignedBufferPool::new(BufferPoolConfig {
-            super_region_bytes: 10 * 1024 * 1024,
+            super_region_bytes: 4 * 1024 * 1024,
             super_region_count: 1,
             num_cores: 1,
-            quotas: None,
+            quotas: Some(small_quotas),
         })
         .unwrap();
         let foreign_buf = other_pool
