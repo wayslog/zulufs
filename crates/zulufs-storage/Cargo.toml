@@ -8,6 +8,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+linux-uring = ["zulufs-io/linux-uring"]
+rdma = ["zulufs-transport/rdma"]
+
 [dependencies]
 zulufs-common.workspace = true
 zulufs-kv.workspace = true
@@ -19,6 +24,7 @@ crc32c.workspace = true
 xxhash-rust.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

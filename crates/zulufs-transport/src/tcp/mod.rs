@@ -1,0 +1,893 @@
+//! Dual-lane `TcpTransport` (`Control` + `BulkData` over a single `EndpointAddr`),
+//! `TCP_NODELAY`, pre-payload `ChainEpoch` fast-interceptor with stream-safe body drain,
+//! monotonic global `request_id` allocation (preventing reconnect `RpcDedupCache` collisions),
+//! and reverse `BulkData` server-initiated RMA backed by [`ExportedRmaRegistry`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex as AsyncMutex;
+use zulufs_common::{
+    ChainEpoch, ChunkVersion, Result, RmaWindowDesc, WIRE_FLAG_TCP_FALLBACK, WIRE_FRAME_VERSION,
+    WireFrameHeader, ZulufsError,
+};
+
+use crate::rpc_mux::{
+    MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, RequestMux, decode_wire_error, drain_wire_body,
+    encode_wire_error, make_response_header, read_wire_body, read_wire_header, write_wire_frame,
+};
+use crate::traits::{
+    EndpointAddr, ExportedRmaRegistry, PrePayloadEpochChecker, PrePayloadEpochResult, RpcContext,
+    RpcHandler, ServerRmaResponder, TransportLane,
+};
+
+const PREFACE_MAGIC: [u8; 4] = *b"ZLT1";
+const PREFACE_LEN: usize = 32;
+const BULK_ACK_BYTES: [u8; 4] = *b"OKAY";
+
+const BULK_OP_RMA_WRITE: u16 = 0xFF01;
+const BULK_OP_RMA_READ: u16 = 0xFF02;
+
+static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_instance_id() -> u128 {
+    let pid = u128::from(std::process::id());
+    let seq = u128::from(INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() & 0xFFFF_FFFF);
+    (pid << 96) | (ts << 64) | seq
+}
+
+fn encode_preface(lane: TransportLane, peer_instance_id: u128) -> [u8; PREFACE_LEN] {
+    let mut out = [0u8; PREFACE_LEN];
+    out[0..4].copy_from_slice(&PREFACE_MAGIC);
+    out[4..6].copy_from_slice(&WIRE_FRAME_VERSION.to_le_bytes());
+    out[6] = lane as u8;
+    out[16..32].copy_from_slice(&peer_instance_id.to_le_bytes());
+    out
+}
+
+fn decode_preface(raw: &[u8; PREFACE_LEN]) -> Result<(TransportLane, u128)> {
+    if raw[0..4] != PREFACE_MAGIC {
+        return Err(ZulufsError::Codec("invalid TCP lane preface magic".into()));
+    }
+    let version = u16::from_le_bytes(raw[4..6].try_into().expect("2 bytes"));
+    if version != WIRE_FRAME_VERSION {
+        return Err(ZulufsError::Codec(format!(
+            "unsupported TCP lane preface version {version} (expected {WIRE_FRAME_VERSION})"
+        )));
+    }
+    let lane = TransportLane::from_u8(raw[6])
+        .ok_or_else(|| ZulufsError::Codec(format!("invalid TCP lane byte {}", raw[6])))?;
+    let peer_id = u128::from_le_bytes(raw[16..32].try_into().expect("16 bytes"));
+    Ok((lane, peer_id))
+}
+
+struct ClientControlConn {
+    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    mux: Arc<RequestMux>,
+    /// Synchronously set on write cancellation/failure BEFORE releasing `writer` so a queued
+    /// sibling caller can NEVER append a new header after a half-written frame.
+    poisoned: AtomicBool,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct ServerBulkPeer {
+    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    mux: Arc<RequestMux>,
+    poisoned: AtomicBool,
+}
+
+struct BulkConnHandle {
+    token: Arc<()>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct MuxWaiterGuard<'a> {
+    mux: &'a RequestMux,
+    request_id: u64,
+    armed: bool,
+}
+
+impl<'a> MuxWaiterGuard<'a> {
+    fn new(mux: &'a RequestMux, request_id: u64) -> Self {
+        Self {
+            mux,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for MuxWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.mux.remove(self.request_id);
+        }
+    }
+}
+
+type PeerFenceHook = Arc<dyn Fn(u128) + Send + Sync>;
+
+/// Dual-lane TCP transport supporting both client RPC/RMA and server-side listener loops.
+pub struct TcpTransport {
+    instance_id: u128,
+    local_addr: Mutex<Option<EndpointAddr>>,
+    rma_registry: Arc<ExportedRmaRegistry>,
+    control_conns: AsyncMutex<HashMap<EndpointAddr, Arc<ClientControlConn>>>,
+    bulk_conns_ready: AsyncMutex<HashMap<EndpointAddr, BulkConnHandle>>,
+    server_bulk_peers: Arc<Mutex<HashMap<u128, Arc<ServerBulkPeer>>>>,
+    peer_fence_hook: Mutex<Option<PeerFenceHook>>,
+    shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
+impl TcpTransport {
+    /// Creates a new [`TcpTransport`] instance with a unique `instance_id`.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            instance_id: next_instance_id(),
+            local_addr: Mutex::new(None),
+            rma_registry: Arc::new(ExportedRmaRegistry::new()),
+            control_conns: AsyncMutex::new(HashMap::new()),
+            bulk_conns_ready: AsyncMutex::new(HashMap::new()),
+            server_bulk_peers: Arc::new(Mutex::new(HashMap::new())),
+            peer_fence_hook: Mutex::new(None),
+            shutdown_tx: Mutex::new(None),
+        })
+    }
+
+    #[inline]
+    pub fn instance_id(&self) -> u128 {
+        self.instance_id
+    }
+
+    #[inline]
+    pub fn rma_registry(&self) -> &Arc<ExportedRmaRegistry> {
+        &self.rma_registry
+    }
+
+    pub fn local_addr(&self) -> Option<EndpointAddr> {
+        self.local_addr.lock().clone()
+    }
+
+    /// Registers a server-side hook invoked when a TCP fallback request arrives for `peer_id`.
+    pub fn set_peer_fence_hook(&self, hook: PeerFenceHook) {
+        *self.peer_fence_hook.lock() = Some(hook);
+    }
+
+    /// Binds a single TCP listener on `bind_addr` serving both `Control` and `BulkData` lanes.
+    pub async fn bind_and_serve(
+        self: &Arc<Self>,
+        bind_addr: &str,
+        handler: Arc<dyn RpcHandler>,
+        epoch_checker: Option<Arc<dyn PrePayloadEpochChecker>>,
+    ) -> Result<EndpointAddr> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let bound: SocketAddr = listener.local_addr()?;
+        let endpoint = EndpointAddr::from(bound);
+        *self.local_addr.lock() = Some(endpoint.clone());
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        *self.shutdown_tx.lock() = Some(tx);
+
+        let transport = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer_sock)) = accepted else {
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let t = Arc::clone(&transport);
+                        let h = Arc::clone(&handler);
+                        let ec = epoch_checker.clone();
+                        tokio::spawn(async move {
+                            let _ = t.handle_accepted_stream(stream, h, ec).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(endpoint)
+    }
+
+    /// Shuts down the listener loop if bound.
+    pub fn shutdown(&self) {
+        if let Some(tx) = self.shutdown_tx.lock().take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    async fn handle_accepted_stream(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        handler: Arc<dyn RpcHandler>,
+        epoch_checker: Option<Arc<dyn PrePayloadEpochChecker>>,
+    ) -> Result<()> {
+        let mut preface = [0u8; PREFACE_LEN];
+        stream.read_exact(&mut preface).await.map_err(|e| {
+            ZulufsError::TransportClosed(format!("failed reading lane preface: {e}"))
+        })?;
+        let (lane, peer_instance_id) = decode_preface(&preface)?;
+        let (reader, writer) = stream.into_split();
+        let writer = Arc::new(AsyncMutex::new(writer));
+
+        match lane {
+            TransportLane::Control => {
+                self.serve_control_stream(peer_instance_id, reader, writer, handler, epoch_checker)
+                    .await
+            }
+            TransportLane::BulkData => {
+                self.serve_bulk_peer_stream(peer_instance_id, reader, writer)
+                    .await
+            }
+        }
+    }
+
+    async fn serve_control_stream(
+        self: Arc<Self>,
+        peer_instance_id: u128,
+        mut reader: OwnedReadHalf,
+        writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+        handler: Arc<dyn RpcHandler>,
+        epoch_checker: Option<Arc<dyn PrePayloadEpochChecker>>,
+    ) -> Result<()> {
+        let rma_responder: Arc<dyn ServerRmaResponder> = self.clone();
+        while let Some(header) = read_wire_header(&mut reader).await? {
+            if !header.is_response()
+                && header.chain_id().is_some()
+                && let Some(ref checker) = epoch_checker
+            {
+                let mut verdict = checker.check_header(&header).await;
+                if let PrePayloadEpochResult::RefreshNeeded(cid) = verdict {
+                    let _ = checker.trigger_refresh(cid).await;
+                    verdict = checker.check_header(&header).await;
+                }
+                if let PrePayloadEpochResult::RejectStale { expected, actual } = verdict {
+                    drain_wire_body(&mut reader, &header, MAX_CONTROL_FRAME_BYTES).await?;
+                    let err_bytes =
+                        encode_wire_error(&ZulufsError::StaleChainEpoch { expected, actual });
+                    let resp_hdr = make_response_header(&header, true);
+                    let mut w = writer.lock().await;
+                    write_wire_frame(&mut *w, resp_hdr, &err_bytes).await?;
+                    continue;
+                }
+            }
+
+            let payload = read_wire_body(&mut reader, &header, MAX_CONTROL_FRAME_BYTES).await?;
+            let writer_clone = Arc::clone(&writer);
+            let handler_clone = Arc::clone(&handler);
+            let rma_clone = Arc::clone(&rma_responder);
+            let via_tcp_fallback = (header.flags & WIRE_FLAG_TCP_FALLBACK) != 0;
+            tokio::spawn(async move {
+                let ctx = RpcContext {
+                    peer_instance_id,
+                    header,
+                    via_tcp_fallback,
+                    rma: rma_clone,
+                };
+                let (resp_hdr, resp_bytes) = match handler_clone.handle_rpc(ctx, payload).await {
+                    Ok(bytes) => (make_response_header(&header, false), bytes),
+                    Err(err) => (make_response_header(&header, true), encode_wire_error(&err)),
+                };
+                let mut w = writer_clone.lock().await;
+                let _ = write_wire_frame(&mut *w, resp_hdr, &resp_bytes).await;
+            });
+        }
+        Ok(())
+    }
+
+    async fn serve_bulk_peer_stream(
+        self: Arc<Self>,
+        peer_instance_id: u128,
+        mut reader: OwnedReadHalf,
+        writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    ) -> Result<()> {
+        let mux = Arc::new(RequestMux::new());
+        let peer = Arc::new(ServerBulkPeer {
+            writer: Arc::clone(&writer),
+            mux: Arc::clone(&mux),
+            poisoned: AtomicBool::new(false),
+        });
+        self.server_bulk_peers
+            .lock()
+            .insert(peer_instance_id, Arc::clone(&peer));
+
+        // Send 4-byte readiness ACK INSIDE the cleanup-guarded async block so peer disconnects
+        // before/during ACK always remove the entry from `server_bulk_peers`.
+        let res: Result<()> = async {
+            {
+                let mut w = writer.lock().await;
+                w.write_all(&BULK_ACK_BYTES).await?;
+                w.flush().await?;
+            }
+            while let Some(header) = read_wire_header(&mut reader).await? {
+                let body = read_wire_body(&mut reader, &header, MAX_BULK_FRAME_BYTES).await?;
+                if header.is_error() {
+                    mux.complete(header.request_id, Err(decode_wire_error(&body)));
+                } else {
+                    mux.complete(header.request_id, Ok(body));
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        mux.fail_all("bulk TCP peer disconnected");
+        let mut peers = self.server_bulk_peers.lock();
+        if let Some(cur) = peers.get(&peer_instance_id)
+            && Arc::ptr_eq(cur, &peer)
+        {
+            peers.remove(&peer_instance_id);
+        }
+        res
+    }
+
+    /// Ensures the client-initiated `BulkData` stream to `peer` is established and server-ACKed.
+    pub async fn ensure_bulk_lane(self: &Arc<Self>, peer: &EndpointAddr) -> Result<()> {
+        let mut guard = self.bulk_conns_ready.lock().await;
+        if guard.contains_key(peer) {
+            return Ok(());
+        }
+        let mut stream = TcpStream::connect(peer.as_str()).await.map_err(|e| {
+            ZulufsError::TransportClosed(format!("TCP bulk connect to {peer} failed: {e}"))
+        })?;
+        let _ = stream.set_nodelay(true);
+        let preface = encode_preface(TransportLane::BulkData, self.instance_id);
+        stream.write_all(&preface).await?;
+        stream.flush().await?;
+        let mut ack = [0u8; 4];
+        stream.read_exact(&mut ack).await.map_err(|e| {
+            ZulufsError::TransportClosed(format!("TCP bulk ACK from {peer} failed: {e}"))
+        })?;
+        if ack != BULK_ACK_BYTES {
+            return Err(ZulufsError::Codec("invalid TCP bulk lane ACK".into()));
+        }
+
+        let (mut reader, writer) = stream.into_split();
+        let writer = Arc::new(AsyncMutex::new(writer));
+        let registry = Arc::clone(&self.rma_registry);
+        let transport = Arc::clone(self);
+        let peer_clone = peer.clone();
+        let token = Arc::new(());
+        let token_clone = Arc::clone(&token);
+        let (bulk_sd_tx, mut bulk_sd_rx) = tokio::sync::watch::channel(false);
+
+        tokio::spawn(async move {
+            loop {
+                let header = tokio::select! {
+                    _ = bulk_sd_rx.changed() => {
+                        if *bulk_sd_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = read_wire_header(&mut reader) => {
+                        match res {
+                            Ok(Some(h)) => h,
+                            _ => break,
+                        }
+                    }
+                };
+                let Ok(body) = read_wire_body(&mut reader, &header, MAX_BULK_FRAME_BYTES).await
+                else {
+                    break;
+                };
+                let (resp_hdr, resp_body) = match header.op_code {
+                    BULK_OP_RMA_WRITE => {
+                        if body.len() < 20 {
+                            (
+                                make_response_header(&header, true),
+                                encode_wire_error(&ZulufsError::Codec(
+                                    "short BULK_OP_RMA_WRITE frame".into(),
+                                )),
+                            )
+                        } else {
+                            let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
+                            let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
+                            let offset = u32::from_le_bytes(body[12..16].try_into().expect("4"));
+                            let len =
+                                u32::from_le_bytes(body[16..20].try_into().expect("4")) as usize;
+                            if body.len() != 20 + len {
+                                (
+                                    make_response_header(&header, true),
+                                    encode_wire_error(&ZulufsError::Codec(
+                                        "BULK_OP_RMA_WRITE len mismatch".into(),
+                                    )),
+                                )
+                            } else {
+                                match registry.apply_remote_write(rkey, iova, offset, &body[20..]) {
+                                    Ok(()) => (make_response_header(&header, false), Bytes::new()),
+                                    Err(e) => {
+                                        (make_response_header(&header, true), encode_wire_error(&e))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BULK_OP_RMA_READ => {
+                        if body.len() != 20 {
+                            (
+                                make_response_header(&header, true),
+                                encode_wire_error(&ZulufsError::Codec(
+                                    "invalid BULK_OP_RMA_READ frame".into(),
+                                )),
+                            )
+                        } else {
+                            let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
+                            let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
+                            let offset = u32::from_le_bytes(body[12..16].try_into().expect("4"));
+                            let len = u32::from_le_bytes(body[16..20].try_into().expect("4"));
+                            match registry.apply_remote_read(rkey, iova, offset, len) {
+                                Ok(bytes) => (make_response_header(&header, false), bytes),
+                                Err(e) => {
+                                    (make_response_header(&header, true), encode_wire_error(&e))
+                                }
+                            }
+                        }
+                    }
+                    other => (
+                        make_response_header(&header, true),
+                        encode_wire_error(&ZulufsError::Codec(format!(
+                            "unknown bulk op_code {other:#x}"
+                        ))),
+                    ),
+                };
+                let mut w = writer.lock().await;
+                if write_wire_frame(&mut *w, resp_hdr, &resp_body)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let mut map = transport.bulk_conns_ready.lock().await;
+            if let Some(cur) = map.get(&peer_clone)
+                && Arc::ptr_eq(&cur.token, &token_clone)
+            {
+                map.remove(&peer_clone);
+            }
+        });
+
+        guard.insert(
+            peer.clone(),
+            BulkConnHandle {
+                token,
+                shutdown_tx: bulk_sd_tx,
+            },
+        );
+        Ok(())
+    }
+
+    async fn get_or_connect_control(
+        self: &Arc<Self>,
+        peer: &EndpointAddr,
+    ) -> Result<Arc<ClientControlConn>> {
+        let mut guard = self.control_conns.lock().await;
+        if let Some(conn) = guard.get(peer) {
+            if !conn.poisoned.load(Ordering::Acquire) {
+                return Ok(Arc::clone(conn));
+            }
+            if let Some(stale) = guard.remove(peer) {
+                let _ = stale.shutdown_tx.send(true);
+            }
+        }
+
+        let mut stream = TcpStream::connect(peer.as_str()).await.map_err(|e| {
+            ZulufsError::TransportClosed(format!("TCP control connect to {peer} failed: {e}"))
+        })?;
+        let _ = stream.set_nodelay(true);
+        let preface = encode_preface(TransportLane::Control, self.instance_id);
+        stream.write_all(&preface).await?;
+        stream.flush().await?;
+
+        let (mut reader, writer) = stream.into_split();
+        let mux = Arc::new(RequestMux::new());
+        let (ctrl_sd_tx, mut ctrl_sd_rx) = tokio::sync::watch::channel(false);
+        let conn = Arc::new(ClientControlConn {
+            writer: Arc::new(AsyncMutex::new(writer)),
+            mux: Arc::clone(&mux),
+            poisoned: AtomicBool::new(false),
+            shutdown_tx: ctrl_sd_tx,
+        });
+        guard.insert(peer.clone(), Arc::clone(&conn));
+
+        let transport = Arc::clone(self);
+        let peer_clone = peer.clone();
+        let conn_clone = Arc::clone(&conn);
+        tokio::spawn(async move {
+            loop {
+                let header = tokio::select! {
+                    _ = ctrl_sd_rx.changed() => {
+                        if *ctrl_sd_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = read_wire_header(&mut reader) => match res {
+                        Ok(Some(h)) => h,
+                        _ => break,
+                    }
+                };
+                let Ok(body) = read_wire_body(&mut reader, &header, MAX_CONTROL_FRAME_BYTES).await
+                else {
+                    break;
+                };
+                if header.is_error() {
+                    mux.complete(header.request_id, Err(decode_wire_error(&body)));
+                } else {
+                    mux.complete(header.request_id, Ok(body));
+                }
+            }
+            mux.fail_all("control TCP peer disconnected");
+            let mut map = transport.control_conns.lock().await;
+            if let Some(cur) = map.get(&peer_clone)
+                && Arc::ptr_eq(cur, &conn_clone)
+            {
+                map.remove(&peer_clone);
+            }
+        });
+
+        Ok(conn)
+    }
+
+    /// Sends a Control-lane RPC frame using a strictly monotonic global `request_id` (`P0-5`)
+    /// with cancellation-safe connection poisoning if aborted mid-write (`P1-2`).
+    pub async fn call_rpc_frame(
+        self: &Arc<Self>,
+        peer: &EndpointAddr,
+        mut header: WireFrameHeader,
+        payload: Bytes,
+        timeout: Duration,
+    ) -> Result<Bytes> {
+        if header.request_id == 0 {
+            header.request_id = self.next_request_id();
+        }
+        let conn = self.get_or_connect_control(peer).await?;
+        let rx = conn.mux.register(header.request_id);
+        let mut mux_guard = MuxWaiterGuard::new(&conn.mux, header.request_id);
+        {
+            let mut w = conn.writer.lock().await;
+            if conn.poisoned.load(Ordering::Acquire) {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "TCP control connection to {peer} poisoned by prior cancelled write"
+                )));
+            }
+            struct WriteCancelGuard<'a> {
+                transport: &'a Arc<TcpTransport>,
+                peer: EndpointAddr,
+                conn: Arc<ClientControlConn>,
+                done: bool,
+            }
+            impl Drop for WriteCancelGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.done {
+                        self.conn.poisoned.store(true, Ordering::Release);
+                        let _ = self.conn.shutdown_tx.send(true);
+                        let t = Arc::clone(self.transport);
+                        let p = self.peer.clone();
+                        let c = Arc::clone(&self.conn);
+                        tokio::spawn(async move {
+                            let mut map = t.control_conns.lock().await;
+                            if let Some(cur) = map.get(&p)
+                                && Arc::ptr_eq(cur, &c)
+                            {
+                                map.remove(&p);
+                            }
+                            let _ = c.writer.lock().await.shutdown().await;
+                        });
+                    }
+                }
+            }
+            let mut cancel_guard = WriteCancelGuard {
+                transport: self,
+                peer: peer.clone(),
+                conn: Arc::clone(&conn),
+                done: false,
+            };
+            if let Err(err) = write_wire_frame(&mut *w, header, &payload).await {
+                conn.poisoned.store(true, Ordering::Release);
+                let _ = conn.shutdown_tx.send(true);
+                let _ = w.shutdown().await;
+                drop(w);
+                cancel_guard.done = true;
+                let mut map = self.control_conns.lock().await;
+                if let Some(cur) = map.get(peer)
+                    && Arc::ptr_eq(cur, &conn)
+                {
+                    map.remove(peer);
+                }
+                return Err(err);
+            }
+            cancel_guard.done = true;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => {
+                mux_guard.disarm();
+                res
+            }
+            Ok(Err(_)) => {
+                mux_guard.disarm();
+                Err(ZulufsError::TransportClosed(
+                    "RPC response channel closed".into(),
+                ))
+            }
+            Err(_) => Err(ZulufsError::TransportClosed(format!(
+                "TCP RPC to {peer} timed out after {:?}",
+                timeout
+            ))),
+        }
+    }
+
+    /// Drops cached client connections to `peer` (e.g., on forced reconnect) and closes both
+    /// `Control` and `BulkData` socket tasks promptly.
+    pub async fn drop_peer(&self, peer: &EndpointAddr) {
+        if let Some(conn) = self.control_conns.lock().await.remove(peer) {
+            conn.poisoned.store(true, Ordering::Release);
+            let _ = conn.shutdown_tx.send(true);
+            let _ = conn.writer.lock().await.shutdown().await;
+        }
+        if let Some(handle) = self.bulk_conns_ready.lock().await.remove(peer) {
+            let _ = handle.shutdown_tx.send(true);
+        }
+    }
+
+    /// Allocates a strictly monotonic non-zero `request_id` independent of TCP reconnects (`P0-5`).
+    pub fn next_request_id(&self) -> u64 {
+        static GLOBAL_REQ_ID: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let id = GLOBAL_REQ_ID.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+}
+
+impl ServerRmaResponder for TcpTransport {
+    fn rma_write_to_remote(
+        &self,
+        peer_instance_id: u128,
+        window: RmaWindowDesc,
+        offset: u32,
+        data: Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let peer = self
+                .server_bulk_peers
+                .lock()
+                .get(&peer_instance_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ZulufsError::TransportClosed(format!(
+                        "no BulkData TCP stream registered for peer {peer_instance_id}"
+                    ))
+                })?;
+            let len = u32::try_from(data.len()).map_err(|_| {
+                ZulufsError::InvalidArgument("rma_write_to_remote payload exceeds u32".into())
+            })?;
+            let mut body = Vec::with_capacity(20 + data.len());
+            body.extend_from_slice(&window.rkey.to_le_bytes());
+            body.extend_from_slice(&window.iova.to_le_bytes());
+            body.extend_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(&len.to_le_bytes());
+            body.extend_from_slice(&data);
+
+            let req_id = peer.mux.alloc_request_id();
+            let header = WireFrameHeader::new(
+                BULK_OP_RMA_WRITE,
+                0,
+                req_id,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            let rx = peer.mux.register(req_id);
+            let mut mux_guard = MuxWaiterGuard::new(&peer.mux, req_id);
+            {
+                let mut w = peer.writer.lock().await;
+                if peer.poisoned.load(Ordering::Acquire) {
+                    return Err(ZulufsError::TransportClosed(
+                        "server bulk TCP peer poisoned by cancelled write".into(),
+                    ));
+                }
+                struct BulkWriteGuard {
+                    peers: Arc<Mutex<HashMap<u128, Arc<ServerBulkPeer>>>>,
+                    peer_id: u128,
+                    peer: Arc<ServerBulkPeer>,
+                    done: bool,
+                }
+                impl Drop for BulkWriteGuard {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            self.peer.poisoned.store(true, Ordering::Release);
+                            let mut map = self.peers.lock();
+                            if let Some(cur) = map.get(&self.peer_id)
+                                && Arc::ptr_eq(cur, &self.peer)
+                            {
+                                map.remove(&self.peer_id);
+                            }
+                            let p = Arc::clone(&self.peer);
+                            tokio::spawn(async move {
+                                let _ = p.writer.lock().await.shutdown().await;
+                            });
+                        }
+                    }
+                }
+                let mut bg = BulkWriteGuard {
+                    peers: Arc::clone(&self.server_bulk_peers),
+                    peer_id: peer_instance_id,
+                    peer: Arc::clone(&peer),
+                    done: false,
+                };
+                if let Err(err) = write_wire_frame(&mut *w, header, &body).await {
+                    peer.poisoned.store(true, Ordering::Release);
+                    let _ = w.shutdown().await;
+                    drop(w);
+                    bg.done = true;
+                    let mut map = self.server_bulk_peers.lock();
+                    if let Some(cur) = map.get(&peer_instance_id)
+                        && Arc::ptr_eq(cur, &peer)
+                    {
+                        map.remove(&peer_instance_id);
+                    }
+                    return Err(err);
+                }
+                bg.done = true;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(Ok(_))) => {
+                    mux_guard.disarm();
+                    Ok(())
+                }
+                Ok(Ok(Err(e))) => {
+                    mux_guard.disarm();
+                    Err(e)
+                }
+                Ok(Err(_)) => {
+                    mux_guard.disarm();
+                    Err(ZulufsError::TransportClosed(
+                        "bulk write channel closed".into(),
+                    ))
+                }
+                Err(_) => Err(ZulufsError::TransportClosed(
+                    "bulk rma_write timed out".into(),
+                )),
+            }
+        })
+    }
+
+    fn rma_read_from_remote(
+        &self,
+        peer_instance_id: u128,
+        window: RmaWindowDesc,
+        offset: u32,
+        len: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+        Box::pin(async move {
+            let peer = self
+                .server_bulk_peers
+                .lock()
+                .get(&peer_instance_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ZulufsError::TransportClosed(format!(
+                        "no BulkData TCP stream registered for peer {peer_instance_id}"
+                    ))
+                })?;
+            let mut body = [0u8; 20];
+            body[0..4].copy_from_slice(&window.rkey.to_le_bytes());
+            body[4..12].copy_from_slice(&window.iova.to_le_bytes());
+            body[12..16].copy_from_slice(&offset.to_le_bytes());
+            body[16..20].copy_from_slice(&len.to_le_bytes());
+
+            let req_id = peer.mux.alloc_request_id();
+            let header = WireFrameHeader::new(
+                BULK_OP_RMA_READ,
+                0,
+                req_id,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            let rx = peer.mux.register(req_id);
+            let mut mux_guard = MuxWaiterGuard::new(&peer.mux, req_id);
+            {
+                let mut w = peer.writer.lock().await;
+                if peer.poisoned.load(Ordering::Acquire) {
+                    return Err(ZulufsError::TransportClosed(
+                        "server bulk TCP peer poisoned by cancelled write".into(),
+                    ));
+                }
+                struct BulkWriteGuard {
+                    peers: Arc<Mutex<HashMap<u128, Arc<ServerBulkPeer>>>>,
+                    peer_id: u128,
+                    peer: Arc<ServerBulkPeer>,
+                    done: bool,
+                }
+                impl Drop for BulkWriteGuard {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            self.peer.poisoned.store(true, Ordering::Release);
+                            let mut map = self.peers.lock();
+                            if let Some(cur) = map.get(&self.peer_id)
+                                && Arc::ptr_eq(cur, &self.peer)
+                            {
+                                map.remove(&self.peer_id);
+                            }
+                            let p = Arc::clone(&self.peer);
+                            tokio::spawn(async move {
+                                let _ = p.writer.lock().await.shutdown().await;
+                            });
+                        }
+                    }
+                }
+                let mut bg = BulkWriteGuard {
+                    peers: Arc::clone(&self.server_bulk_peers),
+                    peer_id: peer_instance_id,
+                    peer: Arc::clone(&peer),
+                    done: false,
+                };
+                if let Err(err) = write_wire_frame(&mut *w, header, &body).await {
+                    peer.poisoned.store(true, Ordering::Release);
+                    let _ = w.shutdown().await;
+                    drop(w);
+                    bg.done = true;
+                    let mut map = self.server_bulk_peers.lock();
+                    if let Some(cur) = map.get(&peer_instance_id)
+                        && Arc::ptr_eq(cur, &peer)
+                    {
+                        map.remove(&peer_instance_id);
+                    }
+                    return Err(err);
+                }
+                bg.done = true;
+            }
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(res)) => {
+                    mux_guard.disarm();
+                    res
+                }
+                Ok(Err(_)) => {
+                    mux_guard.disarm();
+                    Err(ZulufsError::TransportClosed(
+                        "bulk read channel closed".into(),
+                    ))
+                }
+                Err(_) => Err(ZulufsError::TransportClosed(
+                    "bulk rma_read timed out".into(),
+                )),
+            }
+        })
+    }
+
+    fn fence_peer_rdma(&self, peer_instance_id: u128) {
+        if let Some(hook) = self.peer_fence_hook.lock().clone() {
+            hook(peer_instance_id);
+        }
+    }
+}

@@ -1,0 +1,126 @@
+//! `openraft 0.9.26` `RaftNetworkFactory` + `RaftNetwork` multiplexed across co-located groups
+//! over `zulufs-transport` `Control` lane (`RpcOpCode::{RaftAppendEntries, RaftVote, RaftInstallSnapshot}`).
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use openraft::BasicNode;
+use openraft::error::{
+    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use zulufs_common::{ChainEpoch, ChunkVersion, RpcOpCode, WireFrameHeader};
+use zulufs_transport::{DualModeTransport, EndpointAddr};
+
+use crate::raft_adaptor::types::{MetaTypeConfig, RaftGroupWireReq};
+
+/// Factory creating [`TransportRaftNetwork`] clients scoped to one co-located `group_id`.
+#[derive(Clone)]
+pub struct TransportRaftNetworkFactory {
+    group_id: u32,
+    transport: Arc<DualModeTransport>,
+}
+
+impl TransportRaftNetworkFactory {
+    pub fn new(group_id: u32, transport: Arc<DualModeTransport>) -> Self {
+        Self {
+            group_id,
+            transport,
+        }
+    }
+}
+
+impl RaftNetworkFactory<MetaTypeConfig> for TransportRaftNetworkFactory {
+    type Network = TransportRaftNetwork;
+
+    async fn new_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        TransportRaftNetwork {
+            group_id: self.group_id,
+            target_id: target,
+            target_addr: EndpointAddr::from(node.addr.as_str()),
+            transport: Arc::clone(&self.transport),
+        }
+    }
+}
+
+/// Per-peer Raft RPC client sending framed JSON consensus RPCs on `TransportLane::Control`.
+pub struct TransportRaftNetwork {
+    group_id: u32,
+    target_id: u64,
+    target_addr: EndpointAddr,
+    transport: Arc<DualModeTransport>,
+}
+
+impl TransportRaftNetwork {
+    #[allow(clippy::result_large_err)]
+    async fn send_rpc<Req, Resp, E>(
+        &self,
+        op_code: RpcOpCode,
+        rpc: Req,
+    ) -> Result<Resp, RPCError<u64, BasicNode, E>>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+        E: std::error::Error + DeserializeOwned + 'static,
+    {
+        let wire = RaftGroupWireReq {
+            group_id: self.group_id,
+            rpc,
+        };
+        let payload =
+            serde_json::to_vec(&wire).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let hdr = WireFrameHeader::new(
+            op_code as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        let resp_bytes = self
+            .transport
+            .call_rpc(&self.target_addr, hdr, Bytes::from(payload))
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+        let remote_res: Result<Resp, E> = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        remote_res
+            .map_err(|raft_err| RPCError::RemoteError(RemoteError::new(self.target_id, raft_err)))
+    }
+}
+
+impl RaftNetwork<MetaTypeConfig> for TransportRaftNetwork {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<MetaTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        self.send_rpc(RpcOpCode::RaftAppendEntries, rpc).await
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<MetaTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<u64>,
+        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
+    > {
+        self.send_rpc(RpcOpCode::RaftInstallSnapshot, rpc).await
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        self.send_rpc(RpcOpCode::RaftVote, rpc).await
+    }
+}

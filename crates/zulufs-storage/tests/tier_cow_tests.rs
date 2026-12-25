@@ -385,6 +385,7 @@ async fn large_64m_o1_demotion_and_unaligned_edge_crc32c_shadow_slot_cow() {
             offset: unaligned_off,
             data: delta.clone(),
             truncate_seq: 0,
+            min_valid_truncate_seq: 0,
             checksums: bad_cs,
             commit_immediately: false,
         })
@@ -599,12 +600,10 @@ async fn medium2m_cross_subblock_extension_after_truncate_has_zero_bleed_or_resu
 
     let ext_off = (2 * SUBBLOCK_SIZE_BYTES + 100) as u32;
     target
-        .write_durable(DurableWriteReq::new(
-            cid,
-            ChainEpoch(1),
-            ext_off,
-            vec![0x5Du8; 4096],
-        ))
+        .write_durable(
+            DurableWriteReq::new(cid, ChainEpoch(1), ext_off, vec![0x5Du8; 4096])
+                .with_truncate_seq(3),
+        )
         .await
         .expect("cross-subblock extend");
 
@@ -660,12 +659,10 @@ async fn medium2m_cross_subblock_extension_after_truncate_has_zero_bleed_or_resu
             .expect("truncate to 5000");
 
         let append_resp = target
-            .write_durable(DurableWriteReq::new(
-                c,
-                ChainEpoch(1),
-                5000,
-                vec![0x99u8; 4096],
-            ))
+            .write_durable(
+                DurableWriteReq::new(c, ChainEpoch(1), 5000, vec![0x99u8; 4096])
+                    .with_truncate_seq(4),
+            )
             .await
             .expect("small append <= 256K after truncate");
         assert_eq!(append_resp.tier, SlotTier::SubSlot256K);

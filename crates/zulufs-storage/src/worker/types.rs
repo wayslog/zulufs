@@ -40,14 +40,14 @@ impl WriteChecksums {
         let last_block = (end - 1) / CRC_BLOCK_SIZE_BYTES;
 
         if first_block == last_block {
-            if off % CRC_BLOCK_SIZE_BYTES == 0 && data.len() == CRC_BLOCK_SIZE_BYTES {
+            if off.is_multiple_of(CRC_BLOCK_SIZE_BYTES) && data.len() == CRC_BLOCK_SIZE_BYTES {
                 return Self {
                     head_edge_crc32c: None,
                     interior_block_crc32c: vec![crc32c_block_4k(data)],
                     tail_edge_crc32c: None,
                 };
             }
-            if off % CRC_BLOCK_SIZE_BYTES != 0 {
+            if !off.is_multiple_of(CRC_BLOCK_SIZE_BYTES) {
                 return Self {
                     head_edge_crc32c: Some(crc32c_exact(data)),
                     interior_block_crc32c: Vec::new(),
@@ -61,7 +61,7 @@ impl WriteChecksums {
             };
         }
 
-        let head_len = if off % CRC_BLOCK_SIZE_BYTES != 0 {
+        let head_len = if !off.is_multiple_of(CRC_BLOCK_SIZE_BYTES) {
             CRC_BLOCK_SIZE_BYTES - (off % CRC_BLOCK_SIZE_BYTES)
         } else {
             0
@@ -136,6 +136,10 @@ pub struct DurableWriteReq {
     pub offset: u32,
     pub data: Bytes,
     pub truncate_seq: u32,
+    /// Minimum valid `truncate_seq` derived from `InodeTruncateFence`: if an existing local chunk
+    /// carries `meta.truncate_seq < min_valid_truncate_seq`, it is pre-truncate dead data and is
+    /// superseded (reclaimed post-commit + post-`bump_epoch`) rather than hydrated.
+    pub min_valid_truncate_seq: u32,
     pub checksums: WriteChecksums,
     /// When `true`, transitions `Dirty(v) -> CommitClean(v)` in one call.
     /// When `false`, leaves the write in `Dirty(v)` so callers can observe prior `Clean(v_old)`
@@ -159,9 +163,22 @@ impl DurableWriteReq {
             offset,
             data,
             truncate_seq: 0,
+            min_valid_truncate_seq: 0,
             checksums,
             commit_immediately: true,
         }
+    }
+
+    /// Sets the `truncate_seq` carried by this write.
+    pub fn with_truncate_seq(mut self, truncate_seq: u32) -> Self {
+        self.truncate_seq = truncate_seq;
+        self
+    }
+
+    /// Sets the per-chunk `min_valid_truncate_seq` fence from `InodeTruncateFence`.
+    pub fn with_min_valid_truncate_seq(mut self, min_valid_truncate_seq: u32) -> Self {
+        self.min_valid_truncate_seq = min_valid_truncate_seq;
+        self
     }
 
     /// Controls whether the write stays `Dirty(v)` (`false`) or commits immediately (`true`).

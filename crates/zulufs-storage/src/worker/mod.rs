@@ -16,7 +16,7 @@ use std::time::Instant;
 use parking_lot::Mutex as SyncMutex;
 use tokio::sync::Mutex as AsyncMutex;
 use zulufs_common::{
-    ChunkId, ChunkVersion, LocalChunkMeta, Result, SliceId, SlotTier, ZulufsError,
+    ChainId, ChunkId, ChunkVersion, LocalChunkMeta, Result, SliceId, SlotTier, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, IoDriver};
 use zulufs_kv::{KvEngine, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta};
@@ -208,16 +208,60 @@ impl<K: KvEngine> StorageTarget<K> {
         slice_write::commit_clean_chunk(&self.shared, slice, chunk_id, version).await
     }
 
+    /// Returns the shared pre-registered [`AlignedBufferPool`] owned by this `StorageTarget`.
+    #[inline]
+    pub fn pool(&self) -> &AlignedBufferPool {
+        &self.shared.pool
+    }
+
     /// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`.
     pub async fn read_range(&self, req: ReadRangeReq) -> Result<ReadRangeResp> {
+        self.read_range_fenced(req, 0).await
+    }
+
+    /// Reads `[req.offset, req.offset + req.len)` while treating any local chunk with
+    /// `meta.truncate_seq < min_valid_truncate_seq` as an empty pre-truncate zero-hole (`ADR-0009`).
+    pub async fn read_range_fenced(
+        &self,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+    ) -> Result<ReadRangeResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_read::read_range(&self.shared, slice, req).await
+        slice_read::read_range(&self.shared, slice, req, min_valid_truncate_seq).await
     }
 
     /// Deletes a durable chunk, freeing its slots / `TinyKV` version once `active_dma_pins == 0`.
     pub async fn delete_chunk(&self, chunk_id: ChunkId) -> Result<bool> {
+        self.delete_chunk_if_seq_lt(chunk_id, None).await
+    }
+
+    /// Atomically deletes `chunk_id` inside `slice.state.lock()` ONLY when
+    /// `meta.truncate_seq < cutoff_truncate_seq` (or unconditionally if `None`).
+    pub async fn delete_chunk_if_seq_lt(
+        &self,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: Option<u32>,
+    ) -> Result<bool> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_ops::delete_chunk(&self.shared, slice, chunk_id).await
+        slice_ops::delete_chunk_if_seq_lt(&self.shared, slice, chunk_id, cutoff_truncate_seq).await
+    }
+
+    /// Marks `chunk_id` with `CHUNK_STATE_REDIRECTED_TOMBSTONE` pointing to `new_chain_id`.
+    pub async fn tombstone_redirected_chunk(
+        &self,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+        freeze_only: bool,
+    ) -> Result<()> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_ops::tombstone_redirected_chunk(
+            &self.shared,
+            slice,
+            chunk_id,
+            new_chain_id,
+            freeze_only,
+        )
+        .await
     }
 
     /// Shrinks a durable chunk via single-`4 KiB`-sector `DIO_OVERWRITE` zeroing (no hole punching).

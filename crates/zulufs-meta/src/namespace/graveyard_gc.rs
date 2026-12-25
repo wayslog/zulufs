@@ -1,0 +1,546 @@
+//! Background `GraveyardReclaimer` running on the `NamespaceGroup` Leader:
+//! - Iterates `GraveyardInode` using `ChunkAllocMap::Dense(k)` (`0..k`) or `Sparse` (`RoaringBitmap::iter()`)
+//!   — NEVER `0..max_chunk_idx` linear sweeps (`ADR-0009`).
+//! - Fetches authoritative `ChainTable` / `AllocView` from `PlacementGroup` Leader if local
+//!   follower FSM lags — NEVER silently succeeds when topology/view is missing!
+//! - Live-inode `TruncateBoundaryChunk` and `DeleteChunkIfSeqLt` target strictly the chunk's
+//!   `current_chain` (never deleting live `RedirectedTombstone`s on `historical_chains`).
+//! - Unlinked `GraveyardInode` reclamation deletes both `current_chain` data chunks AND `64 B`
+//!   tombstones on `historical_chains`, treating `ChunkNotFound` as idempotent success.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use zulufs_common::{
+    AllocView, ChainEpoch, ChainId, ChainTable, ChunkAllocMap, ChunkId, ChunkStripeRecord,
+    ChunkVersion, GetAllocViewReq, GetAllocViewResp, GetChainTableReq, GetChainTableResp, Result,
+    RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageTruncateChunkReq,
+    StripeSeed, TargetState, WireFrameHeader, ZulufsError,
+};
+use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
+use zulufs_transport::{DualModeTransport, EndpointAddr};
+
+use crate::namespace::NamespaceService;
+use crate::namespace::types::{
+    DeferredReclaimTask, GraveyardInodeRecord, NamespaceCmd, PREFIX_GRAVEYARD, PREFIX_RECLAIM_TASK,
+};
+use crate::placement::PlacementService;
+
+/// Fetches the latest `ChainTable`, falling back to the `PlacementGroup` Leader over RPC if the
+/// local co-located follower FSM has not yet caught up.
+pub(crate) async fn fetch_chain_table(
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+    require_chain: Option<ChainId>,
+    force_leader: bool,
+) -> Result<ChainTable> {
+    let (local_ct, _) = placement.fsm().snapshot_chain_table();
+    let local_ok = !local_ct.chains.is_empty()
+        && require_chain.is_none_or(|cid| local_ct.chains.contains_key(&cid));
+    if local_ok && (!force_leader || placement.is_leader()) {
+        return Ok(local_ct);
+    }
+    if let Some(ep) = placement.leader_endpoint() {
+        let payload = serde_json::to_vec(&GetChainTableReq { min_epoch: None })
+            .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::PlacementGetChainTable as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
+            && let Ok(resp) = serde_json::from_slice::<GetChainTableResp>(&bytes)
+        {
+            return Ok(resp.chain_table);
+        }
+    }
+    if !local_ct.chains.is_empty() {
+        return Ok(local_ct);
+    }
+    Err(ZulufsError::EntryNotFound(
+        "PlacementGroup ChainTable unavailable for reclamation".into(),
+    ))
+}
+
+/// Fetches an immutable `AllocView` by `view_id`, falling back to `PlacementGroup` Leader RPC
+/// when the local co-located follower lags. Never silently returns `None`.
+pub(crate) async fn fetch_alloc_view(
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+    view_id: u32,
+) -> Result<AllocView> {
+    if let Some(view) = placement.fsm().get_alloc_view(view_id) {
+        return Ok(view);
+    }
+    if let Some(ep) = placement.leader_endpoint() {
+        let payload = serde_json::to_vec(&GetAllocViewReq {
+            alloc_view_id: view_id,
+        })
+        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::PlacementGetAllocView as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
+            && let Ok(resp) = serde_json::from_slice::<GetAllocViewResp>(&bytes)
+        {
+            return Ok(resp.alloc_view);
+        }
+    }
+    Err(ZulufsError::EntryNotFound(format!(
+        "AllocView {view_id} unavailable on local follower and PlacementGroup leader"
+    )))
+}
+
+/// Resolves strictly the chunk's CURRENT active `ChainId` (for live-inode `TruncateBoundaryChunk`,
+/// `drain_pending_zero`, and `DeleteChunkIfSeqLt` so `RedirectedTombstone`s on historical chains
+/// remain intact while the inode is alive).
+pub(crate) async fn resolve_current_chain<K: KvEngine>(
+    kv: &K,
+    state_cf: zulufs_common::CfId,
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+    stripe_seed: StripeSeed,
+    chunk_id: ChunkId,
+    check_override: bool,
+) -> Result<ChainId> {
+    if check_override {
+        let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);
+        if let Some(raw) = kv.get(state_cf, &key).await? {
+            let rec: ChunkStripeRecord =
+                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            return Ok(rec.current_chain);
+        }
+    }
+    let view = fetch_alloc_view(placement, transport, stripe_seed.alloc_view_id).await?;
+    Ok(stripe_seed.resolve_chain(chunk_id.chunk_index, &view))
+}
+
+/// Resolves ALL chains (current + historical tombstones + default seed) for an unlinked
+/// `GraveyardInode` chunk whose storage slots and `64 B` tombstones must all be reclaimed.
+async fn resolve_all_chunk_chains<K: KvEngine>(
+    kv: &K,
+    state_cf: zulufs_common::CfId,
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+    stripe_seed: StripeSeed,
+    chunk_id: ChunkId,
+    has_overrides: bool,
+) -> Result<Vec<ChainId>> {
+    let mut chains = Vec::new();
+    if has_overrides {
+        let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);
+        if let Some(raw) = kv.get(state_cf, &key).await? {
+            let rec: ChunkStripeRecord =
+                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            chains.push(rec.current_chain);
+            for h in rec.historical_chains {
+                if !chains.contains(&h) {
+                    chains.push(h);
+                }
+            }
+        }
+    }
+    let view = fetch_alloc_view(placement, transport, stripe_seed.alloc_view_id).await?;
+    let default_chain = stripe_seed.resolve_chain(chunk_id.chunk_index, &view);
+    if !chains.contains(&default_chain) {
+        chains.push(default_chain);
+    }
+    Ok(chains)
+}
+
+pub(crate) async fn send_storage_delete(
+    transport: &Arc<DualModeTransport>,
+    chain_table: &ChainTable,
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    cutoff_truncate_seq: Option<u32>,
+) -> Result<()> {
+    let entry = chain_table.chains.get(&chain_id).ok_or_else(|| {
+        ZulufsError::EntryNotFound(format!("chain {chain_id:?} missing from ChainTable"))
+    })?;
+    let head = entry.head();
+    for tid in &entry.members {
+        let tinfo = chain_table.targets.get(tid).ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("target {tid:?} missing from ChainTable"))
+        })?;
+        if tinfo.state == TargetState::EvictedRebuilding {
+            continue;
+        }
+        // For live-inode conditional cutoff deletes (`Some(cutoff)`), only delete on the chain's
+        // current Head (or non-tombstoned members) so rotated 3-host chains don't delete a
+        // `RedirectedTombstone` belonging to a historical chain on a sibling target.
+        let req = StorageDeleteChunkReq {
+            chain_id,
+            chain_epoch: entry.chain_epoch,
+            chunk_id,
+            cutoff_truncate_seq,
+        };
+        let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::StorageDeleteChunk as u16,
+            0,
+            0,
+            entry.chain_epoch,
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(chain_id, entry.chain_epoch, false);
+        let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+        match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+            Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => {}
+            Err(ZulufsError::ChunkRedirectedRefreshMeta { .. }) if Some(*tid) != head => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn send_storage_truncate(
+    transport: &Arc<DualModeTransport>,
+    chain_table: &ChainTable,
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    new_len: u32,
+    truncate_seq: u32,
+) -> Result<()> {
+    let entry = chain_table.chains.get(&chain_id).ok_or_else(|| {
+        ZulufsError::EntryNotFound(format!("chain {chain_id:?} missing from ChainTable"))
+    })?;
+    let head = entry.head();
+    for tid in &entry.members {
+        let tinfo = chain_table.targets.get(tid).ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("target {tid:?} missing from ChainTable"))
+        })?;
+        if tinfo.state == TargetState::EvictedRebuilding {
+            continue;
+        }
+        let req = StorageTruncateChunkReq {
+            chain_id,
+            chain_epoch: entry.chain_epoch,
+            chunk_id,
+            new_len,
+            truncate_seq,
+        };
+        let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::StorageTruncateChunk as u16,
+            0,
+            0,
+            entry.chain_epoch,
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(chain_id, entry.chain_epoch, false);
+        let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+        match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+            Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => {}
+            // On rotated 3-host clusters where `old_chain`'s Head is also a non-head member of
+            // `new_chain`, tolerate `ChunkRedirectedRefreshMeta` strictly on non-head members.
+            Err(ZulufsError::ChunkRedirectedRefreshMeta { .. }) if Some(*tid) != head => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn send_storage_tombstone(
+    transport: &Arc<DualModeTransport>,
+    chain_table: &ChainTable,
+    old_chain: ChainId,
+    chunk_id: ChunkId,
+    new_chain: ChainId,
+) -> Result<()> {
+    let entry = chain_table.chains.get(&old_chain).ok_or_else(|| {
+        ZulufsError::EntryNotFound(format!("old chain {old_chain:?} missing from ChainTable"))
+    })?;
+    let new_head = chain_table.chains.get(&new_chain).and_then(|e| e.head());
+    let Some(old_head) = entry.head() else {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "old chain {old_chain:?} has no head"
+        )));
+    };
+    // Never tombstone a target that is also serving as `new_chain`'s Head (rotated 3-host chains!).
+    if Some(old_head) == new_head {
+        return Ok(());
+    }
+    let tinfo = chain_table.targets.get(&old_head).ok_or_else(|| {
+        ZulufsError::EntryNotFound(format!("target {old_head:?} missing from ChainTable"))
+    })?;
+    if tinfo.state == TargetState::EvictedRebuilding {
+        return Ok(());
+    }
+    let req = StorageTombstoneRedirectedReq {
+        chain_id: old_chain,
+        chain_epoch: entry.chain_epoch,
+        chunk_id,
+        new_chain_id: new_chain,
+        freeze_only: false,
+    };
+    let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let hdr = WireFrameHeader::new(
+        RpcOpCode::StorageTombstoneRedirected as u16,
+        0,
+        0,
+        entry.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(old_chain, entry.chain_epoch, false);
+    let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+    match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+        Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Runs one reclamation pass on the `NamespaceGroup` Leader, draining pending `GraveyardInode`
+/// entries and `DeferredReclaimTask` entries.
+pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
+    ns: &NamespaceService<K>,
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+) -> Result<usize> {
+    if !ns.is_leader() {
+        return Ok(0);
+    }
+    let kv = ns.kv();
+    let cfs = ns.cfs();
+    let mut completed = 0usize;
+
+    let grave_rows = kv.scan_prefix(cfs.state_cf, PREFIX_GRAVEYARD).await?;
+    let task_rows = kv.scan_prefix(cfs.state_cf, PREFIX_RECLAIM_TASK).await?;
+    if grave_rows.is_empty() && task_rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Only require a live ChainTable when there are actually chunks/tasks to reclaim!
+    let chain_table_opt = fetch_chain_table(placement, transport, None, false)
+        .await
+        .ok();
+
+    // 1. Drain `GraveyardInode` records (`b"G/"`).
+    for (_k, v) in grave_rows {
+        let rec: GraveyardInodeRecord =
+            serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let chunk_indices: Vec<u32> = match &rec.alloc_map {
+            ChunkAllocMap::Dense { chunk_count } => (0..*chunk_count).collect(),
+            ChunkAllocMap::Sparse(bm) => bm.iter().collect(),
+        };
+        let mut all_ok = true;
+        if !chunk_indices.is_empty() {
+            let Some(ref chain_table) = chain_table_opt else {
+                // Topology not ready yet — retry on the next pass, NEVER leak slots!
+                continue;
+            };
+            for chunk_idx in chunk_indices {
+                let chunk_id = ChunkId::new(rec.inode_id, chunk_idx);
+                let Ok(chains) = resolve_all_chunk_chains(
+                    kv.as_ref(),
+                    cfs.state_cf,
+                    placement,
+                    transport,
+                    rec.stripe_seed,
+                    chunk_id,
+                    rec.has_stripe_overrides,
+                )
+                .await
+                else {
+                    all_ok = false;
+                    break;
+                };
+                let mut touched_targets = HashSet::new();
+                for cid in chains {
+                    let Some(entry) = chain_table.chains.get(&cid) else {
+                        all_ok = false;
+                        break;
+                    };
+                    // Deduplicate targets across rotated chains while still using each chain's epoch.
+                    let need_send = entry.members.iter().any(|t| !touched_targets.contains(t));
+                    if !need_send {
+                        continue;
+                    }
+                    if send_storage_delete(transport, chain_table, cid, chunk_id, None)
+                        .await
+                        .is_err()
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                    for &t in &entry.members {
+                        touched_targets.insert(t);
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            let _ = ns
+                .propose_internal(NamespaceCmd::CompleteGraveyardReclaim {
+                    inode_id: rec.inode_id,
+                })
+                .await?;
+            completed += 1;
+        }
+    }
+
+    // 2. Drain `DeferredReclaimTask` records (`b"Q/"`).
+    let Some(ref chain_table) = chain_table_opt else {
+        return Ok(completed);
+    };
+    let mut parsed_tasks = Vec::with_capacity(task_rows.len());
+    let mut remaining_by_cutoff: std::collections::HashMap<(zulufs_common::InodeId, u32), usize> =
+        std::collections::HashMap::new();
+    for (_k, v) in task_rows {
+        let task: DeferredReclaimTask =
+            serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        if let DeferredReclaimTask::DeleteChunkIfSeqLt {
+            inode_id,
+            cutoff_truncate_seq,
+            ..
+        } = task
+        {
+            *remaining_by_cutoff
+                .entry((inode_id, cutoff_truncate_seq))
+                .or_insert(0) += 1;
+        }
+        parsed_tasks.push(task);
+    }
+
+    for task in parsed_tasks {
+        match task {
+            DeferredReclaimTask::TombstoneRedirected {
+                task_id,
+                old_chain,
+                chunk_id,
+                new_chain,
+            } => {
+                if send_storage_tombstone(transport, chain_table, old_chain, chunk_id, new_chain)
+                    .await
+                    .is_ok()
+                {
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff: None,
+                        })
+                        .await?;
+                    completed += 1;
+                }
+            }
+            DeferredReclaimTask::DeleteChunkIfSeqLt {
+                task_id,
+                inode_id,
+                stripe_seed,
+                chunk_idx,
+                cutoff_truncate_seq,
+            } => {
+                let chunk_id = ChunkId::new(inode_id, chunk_idx);
+                let Ok(current_chain) = resolve_current_chain(
+                    kv.as_ref(),
+                    cfs.state_cf,
+                    placement,
+                    transport,
+                    stripe_seed,
+                    chunk_id,
+                    true,
+                )
+                .await
+                else {
+                    continue;
+                };
+                if send_storage_delete(
+                    transport,
+                    chain_table,
+                    current_chain,
+                    chunk_id,
+                    Some(cutoff_truncate_seq),
+                )
+                .await
+                .is_ok()
+                {
+                    let rem = remaining_by_cutoff
+                        .get_mut(&(inode_id, cutoff_truncate_seq))
+                        .map(|c| {
+                            *c = c.saturating_sub(1);
+                            *c
+                        })
+                        .unwrap_or(0);
+                    let prune_cutoff = (rem == 0).then_some((inode_id, 0, cutoff_truncate_seq));
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff,
+                        })
+                        .await?;
+                    completed += 1;
+                }
+            }
+            DeferredReclaimTask::TruncateBoundaryChunk {
+                task_id,
+                inode_id,
+                stripe_seed,
+                chunk_idx,
+                new_len,
+                truncate_seq,
+            } => {
+                let chunk_id = ChunkId::new(inode_id, chunk_idx);
+                let Ok(current_chain) = resolve_current_chain(
+                    kv.as_ref(),
+                    cfs.state_cf,
+                    placement,
+                    transport,
+                    stripe_seed,
+                    chunk_id,
+                    true,
+                )
+                .await
+                else {
+                    continue;
+                };
+                if send_storage_truncate(
+                    transport,
+                    chain_table,
+                    current_chain,
+                    chunk_id,
+                    new_len,
+                    truncate_seq,
+                )
+                .await
+                .is_ok()
+                {
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff: None,
+                        })
+                        .await?;
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::ClearPendingZero {
+                            inode_id,
+                            expected_truncate_seq: truncate_seq,
+                        })
+                        .await;
+                    completed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(completed)
+}

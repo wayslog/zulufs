@@ -603,10 +603,10 @@ impl SliceAllocator {
         if let Some(&slab) = self.free_slabs.iter().find(|&&s| Some(s) != exclude_slab) {
             return Ok(slab);
         }
-        if self.create_segment_if_allowed(new_segments) {
-            if let Some(&slab) = self.free_slabs.iter().find(|&&s| Some(s) != exclude_slab) {
-                return Ok(slab);
-            }
+        if self.create_segment_if_allowed(new_segments)
+            && let Some(&slab) = self.free_slabs.iter().find(|&&s| Some(s) != exclude_slab)
+        {
+            return Ok(slab);
         }
         Err(ZulufsError::NoSpaceHard {
             reason: format!("slice {:?} has no free 2 MiB slot available", self.slice_id),

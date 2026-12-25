@@ -1,0 +1,1421 @@
+//! Lease, multi-handle open/close, non-blocking write-buffer downgrade, `flock`, `OrphanInode`,
+//! `O(1)` `Truncate`, `Rename` (with `O(depth)` ancestor cycle detection), `ChunkStripe` override,
+//! and two-stage `Graveyard` -> `PurgedInodeBitmap` state transitions for [`NamespaceFsm`].
+
+use bytes::Bytes;
+use zulufs_common::{
+    CHUNK_SIZE_BYTES, ChunkAllocMap, ChunkStripeRecord, DirEntry, FileType, FlockMode, InodeAttr,
+    InodeId, OpenFileResp, RenameReq, ReserveChunksResp, Result, UnlinkReq, WriteBufferMode,
+    ZulufsError, dir_name_hash16,
+};
+use zulufs_kv::{
+    CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, KvWriteBatch, PurgedInodeDelta, RmwOp,
+    encode_chunk_stripe_key,
+};
+
+use crate::namespace::fsm::{NamespaceFsm, aligned_chunks_ceil, validate_name};
+use crate::namespace::types::*;
+use crate::raft_adaptor::GroupCfHandles;
+
+/// Moves an `nlink == 0` inode into either `OrphanInode` (if ANY reader OR writer handle is open)
+/// or `GraveyardInode` (if `0` handles remain).
+pub(crate) async fn retire_unlinked_inode<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    attr: &InodeAttr,
+) -> Result<()> {
+    let open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
+    if open_st.has_any_open() {
+        let orphan = OrphanInodeRecord {
+            inode_id: attr.inode_id,
+        };
+        let raw = serde_json::to_vec(&orphan).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        batch.put(cfs.state_cf, &encode_ino_key(b"R/", attr.inode_id), &raw);
+    } else {
+        enqueue_graveyard(cfs, batch, attr)?;
+    }
+    Ok(())
+}
+
+fn enqueue_graveyard<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    attr: &InodeAttr,
+) -> Result<()> {
+    batch.delete(cfs.state_cf, &encode_ino_key(b"R/", attr.inode_id));
+    if attr.file_type == FileType::Regular {
+        let rec = GraveyardInodeRecord {
+            inode_id: attr.inode_id,
+            stripe_seed: attr.stripe_seed,
+            alloc_map: attr.alloc_map.clone(),
+            has_stripe_overrides: attr.has_stripe_overrides,
+        };
+        let raw = serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        batch.put(cfs.state_cf, &encode_ino_key(b"G/", attr.inode_id), &raw);
+    } else {
+        // Symlinks have no physical chunks; drop metadata and any residual open/lock state.
+        batch.delete(cfs.state_cf, &encode_ino_key(b"I/", attr.inode_id));
+        batch.delete(cfs.state_cf, &encode_ino_key(b"O/", attr.inode_id));
+        batch.delete(cfs.state_cf, &encode_ino_key(b"L/", attr.inode_id));
+    }
+    Ok(())
+}
+
+fn stage_deferred_task<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    task: &DeferredReclaimTask,
+) -> Result<()> {
+    let raw = serde_json::to_vec(task).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    batch.put(cfs.state_cf, &encode_u64_key(b"Q/", task.task_id()), &raw);
+    Ok(())
+}
+
+/// Applies an `O(1)` shrink or expand on `attr` (`0` foreground storage RPCs, `ADR-0009`),
+/// trimming `alloc_map` on shrink, preserving `pending_zero_offset` across expand, and staging
+/// async `Graveyard` `DeleteChunkIfSeqLt` + boundary `TruncateBoundaryChunk` tasks.
+async fn apply_truncate_inner<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    attr: &mut InodeAttr,
+    new_size: u64,
+    now_ns: i64,
+) -> Result<()> {
+    if attr.file_type != FileType::Regular {
+        return Err(ZulufsError::IsADirectory(
+            "cannot truncate non-regular file".into(),
+        ));
+    }
+    let old_size = attr.size;
+    let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
+    let open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
+    let has_reserved_above_zero = new_size == 0 && attr.alloc_map.reserved_upper_bound() > 0;
+    let has_unreported_writer_chunks = open_st.total_writer_handles() > 0
+        && u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(CHUNK_SIZE_BYTES as u64)
+            > new_size;
+
+    if new_size < old_size || has_reserved_above_zero || has_unreported_writer_chunks {
+        let new_seq = attr.truncate_seq.saturating_add(1);
+        attr.truncate_seq = new_seq;
+        let kept = aligned_chunks_ceil(new_size);
+        let old_alloc = attr.alloc_map.clone();
+
+        // Trim `alloc_map` immediately to `kept` chunks so subsequent expands do NOT treat
+        // dead pre-truncate chunks as allocated.
+        attr.alloc_map = match &old_alloc {
+            ChunkAllocMap::Dense { chunk_count } => ChunkAllocMap::Dense {
+                chunk_count: (*chunk_count).min(kept),
+            },
+            ChunkAllocMap::Sparse(bm) => {
+                let mut trimmed = bm.clone();
+                if kept < u32::MAX {
+                    trimmed.remove_range(kept..=u32::MAX);
+                }
+                ChunkAllocMap::Sparse(trimmed)
+            }
+        };
+
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        let mut scheduled_tail_delete = false;
+        let tail_chunks: Vec<u32> = match &old_alloc {
+            ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
+            ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
+        };
+        for chunk_idx in tail_chunks {
+            let tid = counters.next_reclaim_task_id;
+            counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+            stage_deferred_task(
+                cfs,
+                batch,
+                &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                    task_id: tid,
+                    inode_id: attr.inode_id,
+                    stripe_seed: attr.stripe_seed,
+                    chunk_idx,
+                    cutoff_truncate_seq: new_seq,
+                },
+            )?;
+            scheduled_tail_delete = true;
+        }
+        // Record whole-tail cutoff `(kept, new_seq)` even if `old_alloc` was sparse/dense so
+        // pre-truncate chunks >= `kept` read as empty zero-holes until Graveyard drains them!
+        if scheduled_tail_delete || kept < aligned_chunks_ceil(old_size) {
+            fence.cutoffs.push((kept, new_seq));
+        }
+
+        // Compute effective `pz = min(prev_pz, new_size)` so an earlier smaller unzeroed offset
+        // is NEVER superseded by a later larger shrink (`shrink(8K)->expand->shrink(16K)`).
+        let prev_pz = fence.pending_zero_offset;
+        let clears_pz = new_size == 0
+            || (new_size.is_multiple_of(CHUNK_SIZE_BYTES as u64)
+                && prev_pz.is_none_or(|prev| new_size <= prev));
+
+        if clears_pz {
+            fence.pending_zero_offset = None;
+            attr.pending_zero_offset = None;
+        } else {
+            let eff_pz = prev_pz.map_or(new_size, |prev| prev.min(new_size));
+            let pz_rem = (eff_pz % CHUNK_SIZE_BYTES as u64) as u32;
+            let pz_chunk = (eff_pz / CHUNK_SIZE_BYTES as u64) as u32;
+            if pz_rem != 0 && old_alloc.is_allocated(pz_chunk) {
+                fence.pending_zero_offset = Some(eff_pz);
+                attr.pending_zero_offset = Some(eff_pz);
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+                stage_deferred_task(
+                    cfs,
+                    batch,
+                    &DeferredReclaimTask::TruncateBoundaryChunk {
+                        task_id: tid,
+                        inode_id: attr.inode_id,
+                        stripe_seed: attr.stripe_seed,
+                        chunk_idx: pz_chunk,
+                        new_len: pz_rem,
+                        truncate_seq: new_seq,
+                    },
+                )?;
+            }
+        }
+        fsm.stage_counters(cfs, batch, &counters)?;
+    }
+    // On expand (`new_size > old_size`): preserve `fence.pending_zero_offset` unchanged and leave
+    // expanded tail sparse/unallocated (`P1-1`).
+
+    attr.size = new_size;
+    attr.mtime_ns = now_ns;
+    attr.ctime_ns = now_ns;
+    attr.data_generation = attr.data_generation.saturating_add(1);
+    fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
+    fsm.stage_inode(cfs, batch, attr)?;
+    Ok(())
+}
+
+pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: UnlinkReq,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    validate_name(&req.name)?;
+    let h16 = dir_name_hash16(req.name.as_bytes());
+    let entry = kv
+        .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+    let mut attr = fsm
+        .load_inode(kv, cfs, entry.inode_id)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+    if attr.file_type == FileType::Directory {
+        return Err(ZulufsError::IsADirectory(req.name));
+    }
+    let mut parent_attr = fsm
+        .load_inode(kv, cfs, req.parent)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+    let mut parent_dm = fsm
+        .load_dir_meta(kv, cfs, req.parent)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+
+    fsm.stage_delete_dentry(cfs, batch, req.parent, &req.name);
+    parent_attr.mtime_ns = now_ns;
+    parent_attr.ctime_ns = now_ns;
+    parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
+    fsm.stage_inode(cfs, batch, &parent_attr)?;
+    fsm.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
+
+    attr.nlink = attr.nlink.saturating_sub(1);
+    attr.ctime_ns = now_ns;
+    fsm.stage_inode(cfs, batch, &attr)?;
+    if attr.nlink == 0 {
+        retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+    }
+    Ok(Vec::new())
+}
+
+pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: RenameReq,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    validate_name(&req.src_name)?;
+    validate_name(&req.dst_name)?;
+
+    // Validate both parent directories exist and are `FileType::Directory` BEFORE staging anything.
+    let src_parent_attr = fsm
+        .load_inode(kv, cfs, req.src_parent)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+    if src_parent_attr.file_type != FileType::Directory {
+        return Err(ZulufsError::NotADirectory(format!("{:?}", req.src_parent)));
+    }
+    if req.dst_parent != req.src_parent {
+        let dst_parent_attr = fsm
+            .load_inode(kv, cfs, req.dst_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
+        if dst_parent_attr.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
+        }
+    }
+
+    let src_h16 = dir_name_hash16(req.src_name.as_bytes());
+    let src_entry = kv
+        .get_dentry(cfs.dir_cf, req.src_parent, src_h16, req.src_name.as_bytes())
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
+    let mut src_attr = fsm
+        .load_inode(kv, cfs, src_entry.inode_id)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
+
+    let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
+    let dst_entry = kv
+        .get_dentry(cfs.dir_cf, req.dst_parent, dst_h16, req.dst_name.as_bytes())
+        .await?;
+    let dst_existed = dst_entry.is_some();
+
+    // POSIX: renaming a hardlink onto itself (same inode) is a no-op!
+    if let Some(ref de) = dst_entry
+        && de.inode_id == src_entry.inode_id
+    {
+        return Ok(Vec::new());
+    }
+
+    // O(depth) ancestor cycle check for directory rename via `DirMeta.parent_ino`.
+    if src_attr.file_type == FileType::Directory {
+        let mut cursor = req.dst_parent;
+        let mut reached_root = false;
+        for _ in 0..4096 {
+            if cursor == src_entry.inode_id {
+                return Err(ZulufsError::InvalidArgument(
+                    "cannot rename directory into its own subtree".into(),
+                ));
+            }
+            if cursor == InodeId::ROOT {
+                reached_root = true;
+                break;
+            }
+            let Some(dm) = fsm.load_dir_meta(kv, cfs, cursor).await? else {
+                reached_root = true;
+                break;
+            };
+            if dm.parent_ino == cursor {
+                reached_root = true;
+                break;
+            }
+            cursor = dm.parent_ino;
+        }
+        if !reached_root {
+            return Err(ZulufsError::InvalidArgument(
+                "directory depth exceeds rename cycle-check limit".into(),
+            ));
+        }
+    }
+
+    let mut replaced_dir = false;
+    if let Some(de) = dst_entry {
+        let mut dst_attr = fsm
+            .load_inode(kv, cfs, de.inode_id)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(req.dst_name.clone()))?;
+        match (src_attr.file_type, dst_attr.file_type) {
+            (FileType::Directory, FileType::Directory) => {
+                let dst_dm = fsm.load_dir_meta(kv, cfs, de.inode_id).await?;
+                if dst_dm.as_ref().is_some_and(|d| d.local_dentry_count > 0) {
+                    return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
+                }
+                batch.delete(cfs.state_cf, &encode_ino_key(b"I/", de.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"D/", de.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"O/", de.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"L/", de.inode_id));
+                replaced_dir = true;
+            }
+            (FileType::Directory, _) => {
+                return Err(ZulufsError::NotADirectory(req.dst_name));
+            }
+            (_, FileType::Directory) => {
+                return Err(ZulufsError::IsADirectory(req.dst_name));
+            }
+            _ => {
+                dst_attr.nlink = dst_attr.nlink.saturating_sub(1);
+                dst_attr.ctime_ns = now_ns;
+                fsm.stage_inode(cfs, batch, &dst_attr)?;
+                if dst_attr.nlink == 0 {
+                    retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
+                }
+            }
+        }
+    }
+
+    fsm.stage_delete_dentry(cfs, batch, req.src_parent, &req.src_name);
+    let new_entry = DirEntry {
+        inode_id: src_entry.inode_id,
+        file_type: src_attr.file_type,
+        name: Bytes::from(req.dst_name.clone()),
+    };
+    fsm.stage_dentry(cfs, batch, req.dst_parent, &req.dst_name, &new_entry);
+
+    if req.src_parent == req.dst_parent {
+        let mut p_attr = fsm
+            .load_inode(kv, cfs, req.src_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+        let mut p_dm = fsm
+            .load_dir_meta(kv, cfs, req.src_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+        if dst_existed {
+            p_dm.local_dentry_count = p_dm.local_dentry_count.saturating_sub(1);
+            if replaced_dir {
+                p_attr.nlink = p_attr.nlink.saturating_sub(1);
+            }
+        }
+        p_attr.mtime_ns = now_ns;
+        p_attr.ctime_ns = now_ns;
+        fsm.stage_inode(cfs, batch, &p_attr)?;
+        fsm.stage_dir_meta(cfs, batch, req.src_parent, &p_dm)?;
+    } else {
+        let mut sp_attr = fsm
+            .load_inode(kv, cfs, req.src_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+        let mut sp_dm = fsm
+            .load_dir_meta(kv, cfs, req.src_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+        let mut dp_attr = fsm
+            .load_inode(kv, cfs, req.dst_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
+        let mut dp_dm = fsm
+            .load_dir_meta(kv, cfs, req.dst_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
+
+        sp_dm.local_dentry_count = sp_dm.local_dentry_count.saturating_sub(1);
+        if !dst_existed {
+            dp_dm.local_dentry_count = dp_dm.local_dentry_count.saturating_add(1);
+        }
+        if src_attr.file_type == FileType::Directory {
+            sp_attr.nlink = sp_attr.nlink.saturating_sub(1);
+            if !replaced_dir {
+                dp_attr.nlink = dp_attr.nlink.saturating_add(1);
+            }
+            if let Some(mut moved_dm) = fsm.load_dir_meta(kv, cfs, src_entry.inode_id).await? {
+                moved_dm.parent_ino = req.dst_parent;
+                fsm.stage_dir_meta(cfs, batch, src_entry.inode_id, &moved_dm)?;
+            }
+        }
+        sp_attr.mtime_ns = now_ns;
+        sp_attr.ctime_ns = now_ns;
+        dp_attr.mtime_ns = now_ns;
+        dp_attr.ctime_ns = now_ns;
+        fsm.stage_inode(cfs, batch, &sp_attr)?;
+        fsm.stage_dir_meta(cfs, batch, req.src_parent, &sp_dm)?;
+        fsm.stage_inode(cfs, batch, &dp_attr)?;
+        fsm.stage_dir_meta(cfs, batch, req.dst_parent, &dp_dm)?;
+    }
+
+    src_attr.ctime_ns = now_ns;
+    fsm.stage_inode(cfs, batch, &src_attr)?;
+    Ok(Vec::new())
+}
+
+pub(crate) async fn ensure_session_not_evicted<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    session_id: u64,
+) -> Result<()> {
+    if kv
+        .get(cfs.state_cf, &encode_u64_key(b"Z/", session_id))
+        .await?
+        .is_some()
+    {
+        return Err(ZulufsError::ClientLeaseExpired { session_id });
+    }
+    Ok(())
+}
+
+pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    cmd: NamespaceCmd,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    match cmd {
+        NamespaceCmd::OpenRead {
+            inode_id,
+            session_id,
+            handle_id,
+            callback_endpoint,
+            flushed_barrier,
+        } => {
+            ensure_session_not_evicted(kv, cfs, session_id).await?;
+            let mut attr = fsm
+                .load_inode(kv, cfs, inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{inode_id:?}")))?;
+            if let Some((flushed_sz, obs_seq)) = flushed_barrier
+                && obs_seq == attr.truncate_seq
+                && flushed_sz > attr.size
+            {
+                attr.size = flushed_sz;
+                attr.mtime_ns = now_ns;
+                attr.data_generation = attr.data_generation.saturating_add(1);
+                fsm.stage_inode(cfs, batch, &attr)?;
+            }
+            let mut open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            open_st
+                .reader_handles
+                .entry(session_id)
+                .or_default()
+                .insert(handle_id);
+            fsm.stage_open_state(cfs, batch, inode_id, &open_st)?;
+
+            let mut sess = fsm.load_session(kv, cfs, session_id).await?;
+            if callback_endpoint.is_some() {
+                sess.callback_endpoint = callback_endpoint;
+            }
+            sess.open_inodes.insert(inode_id);
+            fsm.stage_session(cfs, batch, &sess)?;
+
+            let fence = fsm.load_truncate_fence(kv, cfs, inode_id).await?;
+            let resp = OpenFileResp {
+                alloc_map: attr.alloc_map.clone(),
+                attr,
+                truncate_fence: fence,
+                write_mode: open_st.write_mode,
+            };
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::BeginBufferRevoke {
+            inode_id,
+            holder_session,
+        } => {
+            let mut open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            if open_st.write_mode == (WriteBufferMode::ExclusiveBuffered { holder_session }) {
+                open_st.write_mode = WriteBufferMode::Revoking { holder_session };
+                fsm.stage_open_state(cfs, batch, inode_id, &open_st)?;
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::OpenWrite {
+            inode_id,
+            session_id,
+            handle_id,
+            trunc,
+            callback_endpoint,
+            expected_size,
+            revoked_flushed,
+            revoked_holder,
+        } => {
+            ensure_session_not_evicted(kv, cfs, session_id).await?;
+            let mut attr = fsm
+                .load_inode(kv, cfs, inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{inode_id:?}")))?;
+            if attr.file_type != FileType::Regular {
+                return Err(ZulufsError::IsADirectory(format!("{inode_id:?}")));
+            }
+            let mut open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            // Guard against concurrent `OpenWrite` TOCTOU races: NEVER downgrade another active
+            // `ExclusiveBuffered` / `Revoking` holder to `DirectUnbuffered` unless the Leader has
+            // explicitly completed `RevokeWriteBuffer` (or expired) that exact holder session!
+            if let WriteBufferMode::ExclusiveBuffered { holder_session }
+            | WriteBufferMode::Revoking { holder_session } = open_st.write_mode
+                && holder_session != session_id
+                && revoked_holder != Some(holder_session)
+            {
+                return Err(ZulufsError::LockConflict(format!(
+                    "BUFFER_REVOKE_REQUIRED:{holder_session}"
+                )));
+            }
+            if let Some((flushed_sz, obs_seq)) = revoked_flushed
+                && obs_seq == attr.truncate_seq
+                && flushed_sz > attr.size
+            {
+                attr.size = flushed_sz;
+            }
+            if trunc && (attr.size > 0 || attr.alloc_map.reserved_upper_bound() > 0) {
+                apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, 0, now_ns).await?;
+            }
+            if let Some(exp) = expected_size {
+                let need = aligned_chunks_ceil(exp);
+                if need > attr.alloc_map.reserved_upper_bound()
+                    && let ChunkAllocMap::Dense {
+                        ref mut chunk_count,
+                    } = attr.alloc_map
+                {
+                    *chunk_count = (*chunk_count).max(need);
+                }
+            }
+
+            let prev_writers = open_st.total_writer_handles();
+            open_st
+                .writer_handles
+                .entry(session_id)
+                .or_default()
+                .insert(handle_id);
+
+            // Preserve `Revoking { holder_session }` on a holder's own concurrent `OpenWrite` so
+            // an in-progress `RevokeWriteBuffer` (from another writer or `Truncate`/`Setattr`)
+            // cannot be bypassed prematurely before flushing or expiring the holder (`R4 P1-1`).
+            open_st.write_mode = match open_st.write_mode {
+                WriteBufferMode::Revoking { holder_session }
+                    if revoked_holder != Some(holder_session) =>
+                {
+                    WriteBufferMode::Revoking { holder_session }
+                }
+                _ if open_st.distinct_writer_sessions() == 1 => {
+                    WriteBufferMode::ExclusiveBuffered {
+                        holder_session: session_id,
+                    }
+                }
+                _ => WriteBufferMode::DirectUnbuffered,
+            };
+            if prev_writers == 0 {
+                // First-bump on write-lease acquisition (`ADR-0006` dual data_generation bump).
+                attr.data_generation = attr.data_generation.saturating_add(1);
+            }
+            fsm.stage_inode(cfs, batch, &attr)?;
+            fsm.stage_open_state(cfs, batch, inode_id, &open_st)?;
+
+            let mut sess = fsm.load_session(kv, cfs, session_id).await?;
+            if callback_endpoint.is_some() {
+                sess.callback_endpoint = callback_endpoint;
+            }
+            sess.open_inodes.insert(inode_id);
+            fsm.stage_session(cfs, batch, &sess)?;
+
+            let fence = fsm.load_truncate_fence(kv, cfs, inode_id).await?;
+            let resp = OpenFileResp {
+                alloc_map: attr.alloc_map.clone(),
+                attr,
+                truncate_fence: fence,
+                write_mode: open_st.write_mode,
+            };
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::CloseFile(req) => {
+            let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+            let prev_writers = open_st.total_writer_handles();
+            if req.write {
+                if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
+                    handles.remove(&req.handle_id);
+                    if handles.is_empty() {
+                        open_st.writer_handles.remove(&req.session_id);
+                    }
+                }
+            } else if let Some(handles) = open_st.reader_handles.get_mut(&req.session_id) {
+                handles.remove(&req.handle_id);
+                if handles.is_empty() {
+                    open_st.reader_handles.remove(&req.session_id);
+                }
+            }
+
+            let cur_writers = open_st.total_writer_handles();
+            if cur_writers == 0 {
+                open_st.write_mode = WriteBufferMode::None;
+            } else if open_st.distinct_writer_sessions() == 1
+                && open_st.write_mode == WriteBufferMode::DirectUnbuffered
+            {
+                // Keep DirectUnbuffered until all writers close to avoid unexpected mode flips.
+            }
+            fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+
+            // Clean session's open_inodes entry if this session holds 0 handles to `inode_id`,
+            // NEVER re-creating `E/{session_id}` if the session was already expired/evicted!
+            let sess_still_open = open_st.reader_handles.contains_key(&req.session_id)
+                || open_st.writer_handles.contains_key(&req.session_id);
+            if !sess_still_open {
+                let skey = encode_u64_key(b"E/", req.session_id);
+                if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
+                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    sess.open_inodes.remove(&req.inode_id);
+                    fsm.stage_session(cfs, batch, &sess)?;
+                }
+            }
+
+            if let Some(mut attr) = fsm.load_inode(kv, cfs, req.inode_id).await? {
+                let mut changed = false;
+                if req.write {
+                    if let Some(fsz) = req.final_size
+                        && req.observed_truncate_seq == attr.truncate_seq
+                        && fsz > attr.size
+                    {
+                        attr.size = fsz;
+                        attr.mtime_ns = now_ns;
+                        changed = true;
+                    }
+                    if prev_writers > 0 && cur_writers == 0 {
+                        // Normal close trim of over-reserved watermark + second data_generation bump!
+                        let kept = aligned_chunks_ceil(attr.size);
+                        if open_st.crashed_writer_pending_trim {
+                            open_st.crashed_writer_pending_trim = false;
+                            fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+                            let over: Vec<u32> = match &attr.alloc_map {
+                                ChunkAllocMap::Dense { chunk_count } => {
+                                    (kept..*chunk_count).collect()
+                                }
+                                ChunkAllocMap::Sparse(bm) => {
+                                    bm.iter().filter(|&c| c >= kept).collect()
+                                }
+                            };
+                            let has_partial_tail =
+                                attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
+                            if !over.is_empty() || has_partial_tail {
+                                let cutoff_seq = attr.truncate_seq.saturating_add(1);
+                                attr.truncate_seq = cutoff_seq;
+                                let mut fence =
+                                    fsm.load_truncate_fence(kv, cfs, req.inode_id).await?;
+                                let mut counters = fsm.load_counters(kv, cfs).await?;
+                                if !over.is_empty() {
+                                    fence.cutoffs.push((kept, cutoff_seq));
+                                    for chunk_idx in over {
+                                        let tid = counters.next_reclaim_task_id;
+                                        counters.next_reclaim_task_id =
+                                            counters.next_reclaim_task_id.saturating_add(1);
+                                        stage_deferred_task(
+                                            cfs,
+                                            batch,
+                                            &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                                                task_id: tid,
+                                                inode_id: req.inode_id,
+                                                stripe_seed: attr.stripe_seed,
+                                                chunk_idx,
+                                                cutoff_truncate_seq: cutoff_seq,
+                                            },
+                                        )?;
+                                    }
+                                }
+                                if has_partial_tail {
+                                    let pz = fence
+                                        .pending_zero_offset
+                                        .map_or(attr.size, |p| p.min(attr.size));
+                                    let pz_rem = (pz % CHUNK_SIZE_BYTES as u64) as u32;
+                                    let pz_chunk = (pz / CHUNK_SIZE_BYTES as u64) as u32;
+                                    if pz_rem != 0 {
+                                        fence.pending_zero_offset = Some(pz);
+                                        attr.pending_zero_offset = Some(pz);
+                                        let tid = counters.next_reclaim_task_id;
+                                        counters.next_reclaim_task_id =
+                                            counters.next_reclaim_task_id.saturating_add(1);
+                                        stage_deferred_task(
+                                            cfs,
+                                            batch,
+                                            &DeferredReclaimTask::TruncateBoundaryChunk {
+                                                task_id: tid,
+                                                inode_id: req.inode_id,
+                                                stripe_seed: attr.stripe_seed,
+                                                chunk_idx: pz_chunk,
+                                                new_len: pz_rem,
+                                                truncate_seq: cutoff_seq,
+                                            },
+                                        )?;
+                                    }
+                                }
+                                fsm.stage_counters(cfs, batch, &counters)?;
+                                fsm.stage_truncate_fence(cfs, batch, req.inode_id, &fence)?;
+                            }
+                        }
+                        match &mut attr.alloc_map {
+                            ChunkAllocMap::Dense { chunk_count } => {
+                                if *chunk_count > kept {
+                                    *chunk_count = kept;
+                                }
+                            }
+                            ChunkAllocMap::Sparse(bm) => {
+                                if kept < u32::MAX {
+                                    bm.remove_range(kept..=u32::MAX);
+                                }
+                            }
+                        }
+                        attr.data_generation = attr.data_generation.saturating_add(1);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    fsm.stage_inode(cfs, batch, &attr)?;
+                }
+                if attr.nlink == 0 && !open_st.has_any_open() {
+                    enqueue_graveyard(cfs, batch, &attr)?;
+                }
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::Setattr {
+            req,
+            revoked_flushed,
+            revoked_holder,
+        } => {
+            let mut attr = fsm
+                .load_inode(kv, cfs, req.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            if let Some(m) = req.mode {
+                attr.mode = m;
+            }
+            if let Some(u) = req.uid {
+                attr.uid = u;
+            }
+            if let Some(g) = req.gid {
+                attr.gid = g;
+            }
+            if let Some(at) = req.atime_ns {
+                attr.atime_ns = at;
+            }
+            if let Some(mt) = req.mtime_ns {
+                attr.mtime_ns = mt;
+            }
+            attr.ctime_ns = now_ns;
+            if let Some(sz) = req.size {
+                let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+                if let WriteBufferMode::ExclusiveBuffered { holder_session }
+                | WriteBufferMode::Revoking { holder_session } = open_st.write_mode
+                    && revoked_holder != Some(holder_session)
+                {
+                    return Err(ZulufsError::LockConflict(format!(
+                        "BUFFER_REVOKE_REQUIRED:{holder_session}"
+                    )));
+                }
+                if let Some((flushed_sz, obs_seq)) = revoked_flushed
+                    && obs_seq == attr.truncate_seq
+                    && flushed_sz > attr.size
+                {
+                    attr.size = flushed_sz;
+                }
+                if let Some(holder) = revoked_holder
+                    && (open_st.write_mode
+                        == (WriteBufferMode::Revoking {
+                            holder_session: holder,
+                        })
+                        || open_st.write_mode
+                            == (WriteBufferMode::ExclusiveBuffered {
+                                holder_session: holder,
+                            }))
+                {
+                    open_st.write_mode = if open_st.total_writer_handles() == 0 {
+                        WriteBufferMode::None
+                    } else {
+                        WriteBufferMode::DirectUnbuffered
+                    };
+                    fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+                }
+                apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, sz, now_ns).await?;
+            } else {
+                fsm.stage_inode(cfs, batch, &attr)?;
+            }
+            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::Truncate {
+            req,
+            revoked_flushed,
+            revoked_holder,
+        } => {
+            let mut attr = fsm
+                .load_inode(kv, cfs, req.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+            if let WriteBufferMode::ExclusiveBuffered { holder_session }
+            | WriteBufferMode::Revoking { holder_session } = open_st.write_mode
+                && revoked_holder != Some(holder_session)
+            {
+                return Err(ZulufsError::LockConflict(format!(
+                    "BUFFER_REVOKE_REQUIRED:{holder_session}"
+                )));
+            }
+            if let Some((flushed_sz, obs_seq)) = revoked_flushed
+                && obs_seq == attr.truncate_seq
+                && flushed_sz > attr.size
+            {
+                attr.size = flushed_sz;
+            }
+            if let Some(holder) = revoked_holder
+                && (open_st.write_mode
+                    == (WriteBufferMode::Revoking {
+                        holder_session: holder,
+                    })
+                    || open_st.write_mode
+                        == (WriteBufferMode::ExclusiveBuffered {
+                            holder_session: holder,
+                        }))
+            {
+                open_st.write_mode = if open_st.total_writer_handles() == 0 {
+                    WriteBufferMode::None
+                } else {
+                    WriteBufferMode::DirectUnbuffered
+                };
+                fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+            }
+            apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, req.new_size, now_ns).await?;
+            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::ClearPendingZero {
+            inode_id,
+            expected_truncate_seq,
+        } => {
+            if let Some(mut attr) = fsm.load_inode(kv, cfs, inode_id).await?
+                && attr.truncate_seq == expected_truncate_seq
+            {
+                let mut fence = fsm.load_truncate_fence(kv, cfs, inode_id).await?;
+                fence.pending_zero_offset = None;
+                attr.pending_zero_offset = None;
+                fsm.stage_truncate_fence(cfs, batch, inode_id, &fence)?;
+                fsm.stage_inode(cfs, batch, &attr)?;
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::ReserveChunks(req) => {
+            let mut attr = fsm
+                .load_inode(kv, cfs, req.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            if req.sparse {
+                attr.alloc_map.mark_allocated(req.target_chunk_idx);
+            } else {
+                let current_res = attr.alloc_map.reserved_upper_bound();
+                let target_watermark = ChunkAllocMap::next_reservation_watermark(
+                    current_res,
+                    req.target_chunk_idx.saturating_add(1),
+                );
+                match &mut attr.alloc_map {
+                    ChunkAllocMap::Dense { chunk_count } => {
+                        *chunk_count = (*chunk_count).max(target_watermark);
+                    }
+                    ChunkAllocMap::Sparse(bm) => {
+                        bm.insert(req.target_chunk_idx);
+                    }
+                }
+            }
+            fsm.stage_inode(cfs, batch, &attr)?;
+            let resp = ReserveChunksResp {
+                alloc_map: attr.alloc_map,
+                truncate_seq: attr.truncate_seq,
+                size: attr.size,
+                pending_zero_offset: attr.pending_zero_offset,
+            };
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::RecordChunkStripeOverride(req) => {
+            let mut attr = fsm
+                .load_inode(kv, cfs, req.chunk_id.inode_id)
+                .await?
+                .ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("{:?}", req.chunk_id.inode_id))
+                })?;
+            // Tag `b'S'` (`CHUNK_STRIPE_KEY_TAG`) is reserved EXCLUSIVELY for `13 B` ChunkStripe rows!
+            let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
+            let mut rec = match kv.get(cfs.state_cf, &key).await? {
+                Some(raw) => serde_json::from_slice::<ChunkStripeRecord>(&raw)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                None => ChunkStripeRecord {
+                    current_chain: req.new_chain_id,
+                    historical_chains: Vec::new(),
+                },
+            };
+            if let Some(old_c) = req.old_chain_id
+                && old_c != req.new_chain_id
+                && !rec.historical_chains.contains(&old_c)
+            {
+                rec.historical_chains.push(old_c);
+            }
+            if rec.current_chain != req.new_chain_id
+                && !rec.historical_chains.contains(&rec.current_chain)
+            {
+                rec.historical_chains.push(rec.current_chain);
+            }
+            rec.current_chain = req.new_chain_id;
+
+            let enc_rec =
+                serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            batch.put(cfs.state_cf, &key, &enc_rec);
+
+            attr.has_stripe_overrides = true;
+            attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
+            fsm.stage_inode(cfs, batch, &attr)?;
+
+            if let Some(old_chain) = req.old_chain_id {
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+                stage_deferred_task(
+                    cfs,
+                    batch,
+                    &DeferredReclaimTask::TombstoneRedirected {
+                        task_id: tid,
+                        old_chain,
+                        chunk_id: req.chunk_id,
+                        new_chain: req.new_chain_id,
+                    },
+                )?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::CommitWriteBarrier(req) => {
+            ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+            let mut attr = fsm
+                .load_inode(kv, cfs, req.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            if req.observed_truncate_seq == attr.truncate_seq && req.min_size > attr.size {
+                attr.size = req.min_size;
+                attr.mtime_ns = now_ns;
+                attr.ctime_ns = now_ns;
+                fsm.stage_inode(cfs, batch, &attr)?;
+            }
+            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::SealAndAtomicRename(req) => {
+            ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+            let src_h16 = dir_name_hash16(req.tmp_name.as_bytes());
+            let src_entry = kv
+                .get_dentry(cfs.dir_cf, req.tmp_parent, src_h16, req.tmp_name.as_bytes())
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
+            let mut attr = fsm
+                .load_inode(kv, cfs, src_entry.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
+            if attr.file_type != FileType::Regular {
+                return Err(ZulufsError::IsADirectory(req.tmp_name));
+            }
+            if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
+                attr.size = req.final_size;
+            }
+
+            // Close the writer handle first so `alloc_map` trimming and `data_generation` bump
+            // happen ONLY when the final writer handle closes (`prev_writers > 0 && cur == 0`).
+            let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
+            let prev_writers = open_st.total_writer_handles();
+            if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
+                handles.remove(&req.handle_id);
+                if handles.is_empty() {
+                    open_st.writer_handles.remove(&req.session_id);
+                }
+            }
+            let cur_writers = open_st.total_writer_handles();
+            if cur_writers == 0 {
+                open_st.write_mode = WriteBufferMode::None;
+            }
+            fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
+            if !open_st.reader_handles.contains_key(&req.session_id)
+                && !open_st.writer_handles.contains_key(&req.session_id)
+            {
+                let skey = encode_u64_key(b"E/", req.session_id);
+                if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
+                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    sess.open_inodes.remove(&attr.inode_id);
+                    fsm.stage_session(cfs, batch, &sess)?;
+                }
+            }
+
+            if prev_writers > 0 && cur_writers == 0 {
+                let kept = aligned_chunks_ceil(attr.size);
+                if open_st.crashed_writer_pending_trim {
+                    open_st.crashed_writer_pending_trim = false;
+                    fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
+                    let over: Vec<u32> = match &attr.alloc_map {
+                        ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
+                        ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
+                    };
+                    let has_partial_tail =
+                        attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
+                    if !over.is_empty() || has_partial_tail {
+                        let cutoff_seq = attr.truncate_seq.saturating_add(1);
+                        attr.truncate_seq = cutoff_seq;
+                        let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
+                        let mut counters = fsm.load_counters(kv, cfs).await?;
+                        if !over.is_empty() {
+                            fence.cutoffs.push((kept, cutoff_seq));
+                            for chunk_idx in over {
+                                let tid = counters.next_reclaim_task_id;
+                                counters.next_reclaim_task_id =
+                                    counters.next_reclaim_task_id.saturating_add(1);
+                                stage_deferred_task(
+                                    cfs,
+                                    batch,
+                                    &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                                        task_id: tid,
+                                        inode_id: attr.inode_id,
+                                        stripe_seed: attr.stripe_seed,
+                                        chunk_idx,
+                                        cutoff_truncate_seq: cutoff_seq,
+                                    },
+                                )?;
+                            }
+                        }
+                        if has_partial_tail {
+                            let pz = fence
+                                .pending_zero_offset
+                                .map_or(attr.size, |p| p.min(attr.size));
+                            let pz_rem = (pz % CHUNK_SIZE_BYTES as u64) as u32;
+                            let pz_chunk = (pz / CHUNK_SIZE_BYTES as u64) as u32;
+                            if pz_rem != 0 {
+                                fence.pending_zero_offset = Some(pz);
+                                attr.pending_zero_offset = Some(pz);
+                                let tid = counters.next_reclaim_task_id;
+                                counters.next_reclaim_task_id =
+                                    counters.next_reclaim_task_id.saturating_add(1);
+                                stage_deferred_task(
+                                    cfs,
+                                    batch,
+                                    &DeferredReclaimTask::TruncateBoundaryChunk {
+                                        task_id: tid,
+                                        inode_id: attr.inode_id,
+                                        stripe_seed: attr.stripe_seed,
+                                        chunk_idx: pz_chunk,
+                                        new_len: pz_rem,
+                                        truncate_seq: cutoff_seq,
+                                    },
+                                )?;
+                            }
+                        }
+                        fsm.stage_counters(cfs, batch, &counters)?;
+                        fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
+                    }
+                }
+                match &mut attr.alloc_map {
+                    ChunkAllocMap::Dense { chunk_count } => {
+                        if *chunk_count > kept {
+                            *chunk_count = kept;
+                        }
+                    }
+                    ChunkAllocMap::Sparse(bm) => {
+                        if kept < u32::MAX {
+                            bm.remove_range(kept..=u32::MAX);
+                        }
+                    }
+                }
+                attr.data_generation = attr.data_generation.saturating_add(1);
+            }
+            attr.mtime_ns = now_ns;
+            attr.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, &attr)?;
+
+            // Perform atomic rename in the same single KvWriteBatch first, then stage the sealed
+            // `attr` (`final_size`, trimmed `alloc_map`, bumped `data_generation`) LAST so
+            // `apply_rename`'s pre-batch KV reload cannot overwrite the sealed attributes!
+            let _ = apply_rename(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                RenameReq {
+                    src_parent: req.tmp_parent,
+                    src_name: req.tmp_name,
+                    dst_parent: req.dst_parent,
+                    dst_name: req.dst_name,
+                },
+                now_ns,
+            )
+            .await?;
+            fsm.stage_inode(cfs, batch, &attr)?;
+            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+        }
+        NamespaceCmd::ReportSessionState {
+            session_id,
+            callback_endpoint,
+            reported_sizes,
+        } => {
+            ensure_session_not_evicted(kv, cfs, session_id).await?;
+            let mut sess = fsm.load_session(kv, cfs, session_id).await?;
+            if callback_endpoint.is_some() {
+                sess.callback_endpoint = callback_endpoint;
+            }
+            fsm.stage_session(cfs, batch, &sess)?;
+            for rep in reported_sizes {
+                if let Some(mut attr) = fsm.load_inode(kv, cfs, rep.inode_id).await?
+                    && rep.observed_truncate_seq == attr.truncate_seq
+                    && rep.size > attr.size
+                {
+                    attr.size = rep.size;
+                    attr.mtime_ns = now_ns;
+                    fsm.stage_inode(cfs, batch, &attr)?;
+                }
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::Flock(req) => {
+            if !matches!(req.mode, FlockMode::Unlock) {
+                ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+            }
+            let _ = fsm
+                .load_inode(kv, cfs, req.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            let key = encode_ino_key(b"L/", req.inode_id);
+            let mut lock_st = match kv.get(cfs.state_cf, &key).await? {
+                Some(raw) => serde_json::from_slice::<InodeLockState>(&raw)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                None => InodeLockState::default(),
+            };
+            let holder = (req.session_id, req.owner_id);
+            match req.mode {
+                FlockMode::Unlock => {
+                    lock_st.shared_holders.remove(&holder);
+                    if lock_st.exclusive_holder == Some(holder) {
+                        lock_st.exclusive_holder = None;
+                    }
+                }
+                FlockMode::Shared => {
+                    if let Some(ex) = lock_st.exclusive_holder {
+                        if ex != holder {
+                            return Err(ZulufsError::LockConflict(format!(
+                                "inode {:?} held exclusively by {:?}",
+                                req.inode_id, ex
+                            )));
+                        }
+                        lock_st.exclusive_holder = None;
+                    }
+                    lock_st.shared_holders.insert(holder);
+                }
+                FlockMode::Exclusive => {
+                    if let Some(ex) = lock_st.exclusive_holder
+                        && ex != holder
+                    {
+                        return Err(ZulufsError::LockConflict(format!(
+                            "inode {:?} held exclusively by {:?}",
+                            req.inode_id, ex
+                        )));
+                    }
+                    let other_shared = lock_st.shared_holders.iter().any(|&h| h != holder);
+                    if other_shared {
+                        return Err(ZulufsError::LockConflict(format!(
+                            "inode {:?} has active shared holders",
+                            req.inode_id
+                        )));
+                    }
+                    lock_st.shared_holders.remove(&holder);
+                    lock_st.exclusive_holder = Some(holder);
+                }
+            }
+            let raw =
+                serde_json::to_vec(&lock_st).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            batch.put(cfs.state_cf, &key, &raw);
+
+            let still_locked = lock_st
+                .exclusive_holder
+                .is_some_and(|(s, _)| s == req.session_id)
+                || lock_st
+                    .shared_holders
+                    .iter()
+                    .any(|&(s, _)| s == req.session_id);
+            if still_locked {
+                let mut sess = fsm.load_session(kv, cfs, req.session_id).await?;
+                sess.locked_inodes.insert(req.inode_id);
+                fsm.stage_session(cfs, batch, &sess)?;
+            } else {
+                // On Unlock, NEVER resurrect a deleted `E/{session_id}` row!
+                let skey = encode_u64_key(b"E/", req.session_id);
+                if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
+                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    sess.locked_inodes.remove(&req.inode_id);
+                    fsm.stage_session(cfs, batch, &sess)?;
+                }
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::ExpireClientSession { session_id } => {
+            let sess = fsm.load_session(kv, cfs, session_id).await?;
+            batch.delete(cfs.state_cf, &encode_u64_key(b"E/", session_id));
+            // Persist Raft-replicated eviction tombstone so expired zombie sessions can NEVER
+            // resurrect across leader failovers or snapshots (`ADR-0006` `R6 P1-1`).
+            batch.put(cfs.state_cf, &encode_u64_key(b"Z/", session_id), &[1]);
+
+            // 1. Release all `(session_id, *)` whole-file `flock` locks.
+            for ino in &sess.locked_inodes {
+                let key = encode_ino_key(b"L/", *ino);
+                if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
+                    let mut lock_st: InodeLockState = serde_json::from_slice(&raw)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    lock_st.shared_holders.retain(|&(s, _)| s != session_id);
+                    if lock_st
+                        .exclusive_holder
+                        .is_some_and(|(s, _)| s == session_id)
+                    {
+                        lock_st.exclusive_holder = None;
+                    }
+                    let enc = serde_json::to_vec(&lock_st)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    batch.put(cfs.state_cf, &key, &enc);
+                }
+            }
+
+            // 2. Evict all reader & writer handles for `session_id`; trim & fence crashed writers!
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut counters_dirty = false;
+            for ino in &sess.open_inodes {
+                let mut open_st = fsm.load_open_state(kv, cfs, *ino).await?;
+                let had_writer = open_st.writer_handles.remove(&session_id).is_some();
+                open_st.reader_handles.remove(&session_id);
+                let remaining_writers = open_st.total_writer_handles();
+                if remaining_writers == 0 {
+                    open_st.write_mode = WriteBufferMode::None;
+                    open_st.crashed_writer_pending_trim = false;
+                } else if matches!(
+                    open_st.write_mode,
+                    WriteBufferMode::ExclusiveBuffered { holder_session }
+                        | WriteBufferMode::Revoking { holder_session }
+                        if holder_session == session_id
+                ) {
+                    open_st.write_mode = WriteBufferMode::DirectUnbuffered;
+                }
+                fsm.stage_open_state(cfs, batch, *ino, &open_st)?;
+
+                if let Some(mut attr) = fsm.load_inode(kv, cfs, *ino).await? {
+                    if attr.nlink == 0 && !open_st.has_any_open() {
+                        // Unlinked OrphanInode whose final handle just expired: pass the untrimmed
+                        // `attr` straight to `GraveyardInode` so all allocated chunks and
+                        // `historical_chains` tombstones are reclaimed in one unified pass!
+                        enqueue_graveyard(cfs, batch, &attr)?;
+                    } else if had_writer && remaining_writers == 0 {
+                        let kept = aligned_chunks_ceil(attr.size);
+                        // Sparse-safe tail enumeration (`ADR-0009`): iterate ONLY allocated bits
+                        // `>= kept` in `RoaringBitmap` — NEVER dense `0..max_chunk` sweep!
+                        let over: Vec<u32> = match &attr.alloc_map {
+                            ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
+                            ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
+                        };
+                        let has_partial_tail =
+                            attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
+                        attr.data_generation = attr.data_generation.saturating_add(1);
+
+                        if !over.is_empty() || has_partial_tail {
+                            // Bump `truncate_seq` so delayed `FreeChunkIfExists` / boundary trim
+                            // can NEVER wipe a subsequent Writer 2.
+                            let cutoff_seq = attr.truncate_seq.saturating_add(1);
+                            attr.truncate_seq = cutoff_seq;
+                            let mut fence = fsm.load_truncate_fence(kv, cfs, *ino).await?;
+                            if !over.is_empty() {
+                                match &mut attr.alloc_map {
+                                    ChunkAllocMap::Dense { chunk_count } => {
+                                        *chunk_count = (*chunk_count).min(kept);
+                                    }
+                                    ChunkAllocMap::Sparse(bm) => {
+                                        if kept < u32::MAX {
+                                            bm.remove_range(kept..=u32::MAX);
+                                        }
+                                    }
+                                }
+                                fence.cutoffs.push((kept, cutoff_seq));
+                                for chunk_idx in over {
+                                    let tid = counters.next_reclaim_task_id;
+                                    counters.next_reclaim_task_id =
+                                        counters.next_reclaim_task_id.saturating_add(1);
+                                    counters_dirty = true;
+                                    stage_deferred_task(
+                                        cfs,
+                                        batch,
+                                        &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                                            task_id: tid,
+                                            inode_id: *ino,
+                                            stripe_seed: attr.stripe_seed,
+                                            chunk_idx,
+                                            cutoff_truncate_seq: cutoff_seq,
+                                        },
+                                    )?;
+                                }
+                            }
+                            if has_partial_tail {
+                                let pz = fence
+                                    .pending_zero_offset
+                                    .map_or(attr.size, |p| p.min(attr.size));
+                                let pz_rem = (pz % CHUNK_SIZE_BYTES as u64) as u32;
+                                let pz_chunk = (pz / CHUNK_SIZE_BYTES as u64) as u32;
+                                if pz_rem != 0 {
+                                    fence.pending_zero_offset = Some(pz);
+                                    attr.pending_zero_offset = Some(pz);
+                                    let tid = counters.next_reclaim_task_id;
+                                    counters.next_reclaim_task_id =
+                                        counters.next_reclaim_task_id.saturating_add(1);
+                                    counters_dirty = true;
+                                    stage_deferred_task(
+                                        cfs,
+                                        batch,
+                                        &DeferredReclaimTask::TruncateBoundaryChunk {
+                                            task_id: tid,
+                                            inode_id: *ino,
+                                            stripe_seed: attr.stripe_seed,
+                                            chunk_idx: pz_chunk,
+                                            new_len: pz_rem,
+                                            truncate_seq: cutoff_seq,
+                                        },
+                                    )?;
+                                }
+                            }
+                            fsm.stage_truncate_fence(cfs, batch, *ino, &fence)?;
+                        }
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    } else if had_writer && remaining_writers > 0 {
+                        open_st.crashed_writer_pending_trim = true;
+                        fsm.stage_open_state(cfs, batch, *ino, &open_st)?;
+                    }
+                }
+            }
+            if counters_dirty {
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::CompleteGraveyardReclaim { inode_id } => {
+            let gkey = encode_ino_key(b"G/", inode_id);
+            if let Some(raw) = kv.get(cfs.state_cf, &gkey).await? {
+                let rec: GraveyardInodeRecord =
+                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                batch.delete(cfs.state_cf, &gkey);
+                batch.delete(cfs.state_cf, &encode_ino_key(b"I/", inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"T/", inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"O/", inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"L/", inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"R/", inode_id));
+
+                // ADR-0009: Insert into `PurgedInodeBitmap` ONLY when `has_stripe_overrides == true`!
+                if rec.has_stripe_overrides {
+                    let delta = PurgedInodeDelta::single(inode_id).encode();
+                    batch.rmw(
+                        cfs.state_cf,
+                        KEY_PURGED_BITMAP,
+                        RmwOp::PurgedInodeDelta,
+                        &delta,
+                    );
+                    fsm.pending_purged.lock().push(inode_id.as_raw());
+                }
+            }
+            Ok(Vec::new())
+        }
+        NamespaceCmd::CompleteDeferredTask {
+            task_id,
+            prune_cutoff,
+        } => {
+            batch.delete(cfs.state_cf, &encode_u64_key(b"Q/", task_id));
+            if let Some((ino, _from_chunk, seq)) = prune_cutoff {
+                let tkey = encode_ino_key(b"T/", ino);
+                if kv.get(cfs.state_cf, &tkey).await?.is_some() {
+                    let mut fence = fsm.load_truncate_fence(kv, cfs, ino).await?;
+                    fence.cutoffs.retain(|&(_fc, cs)| cs != seq);
+                    fsm.stage_truncate_fence(cfs, batch, ino, &fence)?;
+                }
+            }
+            Ok(Vec::new())
+        }
+        _ => unreachable!("handled in NamespaceFsm::apply_namespace_cmd"),
+    }
+}

@@ -284,6 +284,25 @@ impl ChunkAllocMap {
     }
 }
 
+impl Serialize for ChunkAllocMap {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let bytes = self.encode().map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&bytes)
+    }
+}
+
+impl<'de> Deserialize<'de> for ChunkAllocMap {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Zero-inline POSIX inode attribute record stored in `zulufs-meta` (`0 B` regular-file payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InodeAttr {
@@ -441,6 +460,25 @@ impl InodeAttr {
     }
 }
 
+impl Serialize for InodeAttr {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let bytes = self.encode().map_err(serde::ser::Error::custom)?;
+        serializer.serialize_bytes(&bytes)
+    }
+}
+
+impl<'de> Deserialize<'de> for InodeAttr {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Compact directory entry stored inside `g{gid}_dir` (`DirIndexStore`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -483,5 +521,23 @@ impl DirEntry {
             file_type,
             name: Bytes::copy_from_slice(&bytes[13..]),
         })
+    }
+}
+
+impl Serialize for DirEntry {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.encode())
+    }
+}
+
+impl<'de> Deserialize<'de> for DirEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::decode(&bytes).map_err(serde::de::Error::custom)
     }
 }

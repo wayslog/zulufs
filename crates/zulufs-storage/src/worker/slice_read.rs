@@ -7,8 +7,9 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use zulufs_common::{
-    CRC_BLOCK_SIZE_BYTES, ChunkVersion, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier,
-    ZulufsError, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
+    CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChunkVersion, Result,
+    SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError, ephemeral_block_xxh3_64,
+    verify_ephemeral_block_xxh3_64,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -32,12 +33,40 @@ pub(crate) async fn read_range<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
     req: ReadRangeReq,
+    min_valid_truncate_seq: u32,
 ) -> Result<ReadRangeResp> {
     let _ = validate_chunk_range(req.offset, req.len as usize)?;
 
     // ADR-0001 / ADR-0010 cold-SST `.await` epoch verification loop.
     let (meta, _dma_lease) =
         acquire_epoch_verified_meta_and_pin(shared, slice, req.chunk_id).await?;
+
+    if (meta.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0 {
+        let new_chain_id = shared
+            .meta_store
+            .get_redirect_hint(&*shared.kv, req.chunk_id)
+            .await?;
+        return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+            chunk_id: req.chunk_id,
+            new_chain_id,
+        });
+    }
+
+    // Whole-tail-chunk pre-truncate fence: chunks older than `min_valid_truncate_seq` are dead
+    // awaiting background `Graveyard` deletion and must read as empty zero-holes.
+    if meta.truncate_seq < min_valid_truncate_seq {
+        shared
+            .counters
+            .durable_reads
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(ReadRangeResp {
+            chunk_id: req.chunk_id,
+            committed_version: ChunkVersion::ZERO,
+            tier: SlotTier::Empty,
+            logical_byte_len: 0,
+            data: Bytes::new(),
+        });
+    }
 
     // Uncommitted v==1 chunks (`committed_version == ZERO`) expose clean empty state consistently.
     if meta.committed_version == ChunkVersion::ZERO {
