@@ -10,7 +10,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex as SyncMutex;
@@ -18,10 +18,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use zulufs_common::{
     ChainId, ChunkId, ChunkVersion, LocalChunkMeta, Result, SliceId, SlotTier, ZulufsError,
 };
-use zulufs_io::{AlignedBufferPool, IoDriver};
+use zulufs_io::{AlignedBufferPool, HopChannel, IoDriver};
 use zulufs_kv::{KvEngine, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta};
 
-use crate::engine::meta_store::{ChunkMetaStore, EphemeralKey};
+use crate::engine::meta_store::{ChainLogSeqTracker, ChunkMetaStore, EphemeralKey};
 use crate::engine::segment::StorageTargetConfig;
 use crate::engine::slot_allocator::{EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator};
 use crate::engine::tiny_kv_store::TinyKvStore;
@@ -116,6 +116,7 @@ impl<K: KvEngine> StorageTarget<K> {
             )?;
             let ephemeral_ring = EphemeralFifoRing::new(slice_id, config.ephemeral_segment_bytes);
 
+            let initial_free_2m = allocator.stats().available_new_chunk_2m_units;
             let slice_state = SliceState {
                 slice_id,
                 next_seq,
@@ -133,6 +134,7 @@ impl<K: KvEngine> StorageTarget<K> {
                 slice_id,
                 worker_id,
                 sync_state: Arc::new(SyncMutex::new(SliceEpochTable::default())),
+                cached_avail_new_2m: AtomicU32::new(initial_free_2m),
                 state: AsyncMutex::new(slice_state),
             }));
         }
@@ -142,6 +144,7 @@ impl<K: KvEngine> StorageTarget<K> {
             config.sync_data_on_write,
         );
 
+        let worker_tickets = (0..config.workers).map(|_| AtomicU64::new(0)).collect();
         let shared = Arc::new(TargetShared {
             config,
             layout,
@@ -150,6 +153,10 @@ impl<K: KvEngine> StorageTarget<K> {
             pool,
             meta_store,
             tiny_kv,
+            clog_tracker: Arc::new(ChainLogSeqTracker::new()),
+            worker_tickets,
+            scrub_lock: AsyncMutex::new(()),
+            scrub_reaped: SyncMutex::new(None),
             counters: TargetCounters::default(),
         });
 
@@ -195,17 +202,207 @@ impl<K: KvEngine> StorageTarget<K> {
     /// `256 KiB` / `2 MiB` / `64 MiB`, `O(1)` `64M -> 32x2M` demotion, and `Shadow Slot` CoW).
     pub async fn write_durable(&self, req: DurableWriteReq) -> Result<DurableWriteResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_write::write_durable(&self.shared, slice, req).await
+        let (resp, _prev) =
+            slice_write::write_durable_inner(&self.shared, slice, req, None).await?;
+        Ok(resp)
     }
 
-    /// Commits a previously staged `Dirty(version)` write to `Clean(version)`.
+    /// Performs a `Head` durable write where `(assigned_version, prev_version)` is stamped
+    /// strictly AFTER slot allocation and NVMe I/O succeed (`0` version holes on local ENOSPC/EIO).
+    pub(crate) async fn write_durable_with_head_stamper(
+        &self,
+        req: DurableWriteReq,
+        stamper: &slice_write::HeadVersionStamper,
+    ) -> Result<(DurableWriteResp, ChunkVersion)> {
+        let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
+        slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper)).await
+    }
+
+    /// Unconditionally replaces `(chain_id, chunk_id)` with an authoritative full-chunk snapshot
+    /// from `Tail` (handling `0 B` empty chunks and shrinks `< old_len` cleanly without keeping
+    /// stale tail bytes, `P0-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_full_chunk_snapshot_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        committed_version: ChunkVersion,
+        truncate_seq: u32,
+        bytes: &[u8],
+        hop: HopChannel,
+    ) -> Result<LocalChunkMeta> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_ops::install_full_chunk_snapshot(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            committed_version,
+            truncate_seq,
+            bytes,
+            hop,
+        )
+        .await
+    }
+
+    /// Commits a previously staged `Dirty(version)` write to `Clean(version)` on default `ChainId(0)`.
     pub async fn commit_clean_chunk(
         &self,
         chunk_id: ChunkId,
         version: ChunkVersion,
     ) -> Result<LocalChunkMeta> {
+        self.commit_clean_up_to_scoped(ChainId(0), chunk_id, version, HopChannel::ClientHop1)
+            .await
+    }
+
+    /// Commits all locally persisted `dsh/` shadows `<= target_version` strictly in ascending
+    /// `prev_version == effective_committed_version` prefix order on `(chain_id, chunk_id)`.
+    pub async fn commit_clean_up_to_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        target_version: ChunkVersion,
+        hop: HopChannel,
+    ) -> Result<LocalChunkMeta> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::commit_clean_chunk(&self.shared, slice, chunk_id, version).await
+        slice_write::commit_clean_up_to(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            target_version,
+            hop,
+        )
+        .await
+    }
+
+    /// Stages a chain-replicated `DirtyOpKind::Truncate` shadow on `(chain_id, chunk_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_dirty_truncate_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        assigned_version: ChunkVersion,
+        prev_version: ChunkVersion,
+        new_len: u32,
+        truncate_seq: u32,
+        min_valid_truncate_seq: u32,
+    ) -> Result<()> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_write::stage_dirty_truncate(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            assigned_version,
+            prev_version,
+            new_len,
+            truncate_seq,
+            min_valid_truncate_seq,
+        )
+        .await
+    }
+
+    /// Stages a chain-replicated `DirtyOpKind::Delete` shadow on `(chain_id, chunk_id)`.
+    pub async fn stage_dirty_delete_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        assigned_version: ChunkVersion,
+        prev_version: ChunkVersion,
+        cutoff_truncate_seq: Option<u32>,
+    ) -> Result<()> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_write::stage_dirty_delete(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            assigned_version,
+            prev_version,
+            cutoff_truncate_seq,
+        )
+        .await
+    }
+
+    /// Rolls back all `dsh/` shadows strictly `> committed_ceiling` on `(chain_id, chunk_id)`.
+    pub async fn rollback_dirty_above_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        committed_ceiling: ChunkVersion,
+    ) -> Result<usize> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        let (dropped, _) = slice_write::rollback_dirty_above(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            committed_ceiling,
+            false,
+        )
+        .await?;
+        Ok(dropped)
+    }
+
+    /// Atomically reads authoritative `local_committed` under `slice.state.lock()`, rolls back
+    /// all `dsh/` shadows strictly `> local_committed.max(min_ceiling)`, and returns
+    /// `(dropped_count, local_committed)` (`R6 P0-2`).
+    pub async fn rollback_uncommitted_above_local_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        min_ceiling: ChunkVersion,
+    ) -> Result<(usize, ChunkVersion)> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_write::rollback_dirty_above(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            min_ceiling,
+            true,
+        )
+        .await
+    }
+
+    /// Rolls back a single specific uncommitted `dsh/` version on `(chain_id, chunk_id)` without
+    /// touching concurrent sibling sub-block shadows (`B-P0-2`).
+    pub async fn rollback_specific_dirty_version_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        target_version: ChunkVersion,
+    ) -> Result<bool> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_write::rollback_specific_dirty_version(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            target_version,
+        )
+        .await
+    }
+
+    /// Repairs silent bit-rot in place on `(chain_id, chunk_id)` preserving `committed_version` & `TinyKV v=1`.
+    pub async fn repair_chunk_in_place_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        expected_version: ChunkVersion,
+        verified_bytes: &[u8],
+    ) -> Result<bool> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_write::repair_chunk_in_place(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            expected_version,
+            verified_bytes,
+        )
+        .await
     }
 
     /// Returns the shared pre-registered [`AlignedBufferPool`] owned by this `StorageTarget`.
@@ -214,41 +411,171 @@ impl<K: KvEngine> StorageTarget<K> {
         &self.shared.pool
     }
 
-    /// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`.
-    pub async fn read_range(&self, req: ReadRangeReq) -> Result<ReadRangeResp> {
-        self.read_range_fenced(req, 0).await
+    /// Returns the shared [`ChainLogSeqTracker`] for range-scan-free `ChainMutationLog` queries.
+    #[inline]
+    pub fn clog_tracker(&self) -> &Arc<ChainLogSeqTracker> {
+        &self.shared.clog_tracker
     }
 
-    /// Reads `[req.offset, req.offset + req.len)` while treating any local chunk with
-    /// `meta.truncate_seq < min_valid_truncate_seq` as an empty pre-truncate zero-hole (`ADR-0009`).
+    /// Snapshots per-worker monotonic progress counters for stall detection (`audit.md` Defect 6).
+    pub fn worker_progress_tickets(&self) -> Vec<u64> {
+        self.shared.snapshot_worker_tickets()
+    }
+
+    /// Lock-free `O(V)` approximation of available durable bytes across all virtual slices (`P1-1`).
+    pub fn lock_free_available_bytes(&self) -> u64 {
+        let mut avail_2m: u64 = 0;
+        for slice in &self.slices {
+            avail_2m = avail_2m
+                .saturating_add(u64::from(slice.cached_avail_new_2m.load(Ordering::Relaxed)));
+        }
+        avail_2m
+            .saturating_mul(zulufs_common::SUBBLOCK_SIZE_BYTES as u64)
+            .max(1)
+    }
+
+    /// Probes worker liveness CONCURRENTLY across all `V` slices (`<= 100 ms` total wall time,
+    /// `P1-1`). Advances `worker_tickets[w]` ONLY when **every** slice owned by worker `w`
+    /// responds within `100 ms`, so a single deadlocked slice is never masked by a healthy sibling!
+    pub async fn probe_workers_liveness(&self) -> Vec<u64> {
+        let mut join_set = tokio::task::JoinSet::new();
+        for slice in &self.slices {
+            let s = Arc::clone(slice);
+            join_set.spawn(async move {
+                let ok =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), s.state.lock())
+                        .await
+                        .is_ok();
+                (s.worker_id, ok)
+            });
+        }
+        let num_workers = self.shared.config.workers;
+        let mut worker_all_ok = vec![true; num_workers];
+        let mut worker_has_slice = vec![false; num_workers];
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((wid, ok)) = res
+                && wid < num_workers
+            {
+                worker_has_slice[wid] = true;
+                if !ok {
+                    worker_all_ok[wid] = false;
+                }
+            }
+        }
+        for wid in 0..num_workers {
+            if worker_has_slice[wid] && worker_all_ok[wid] {
+                self.shared.tick_worker(wid);
+            }
+        }
+        self.shared.snapshot_worker_tickets()
+    }
+
+    /// Acquires the target-wide scrub serialization lock (`P1-5`).
+    pub(crate) async fn acquire_scrub_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.shared.scrub_lock.lock().await
+    }
+
+    /// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`
+    /// on default `ChainId(0)`.
+    pub async fn read_range(&self, req: ReadRangeReq) -> Result<ReadRangeResp> {
+        self.read_range_scoped(ChainId(0), req, 0).await
+    }
+
+    /// Reads `[req.offset, req.offset + req.len)` on default `ChainId(0)` with truncate fence.
     pub async fn read_range_fenced(
         &self,
         req: ReadRangeReq,
         min_valid_truncate_seq: u32,
     ) -> Result<ReadRangeResp> {
+        self.read_range_scoped(ChainId(0), req, min_valid_truncate_seq)
+            .await
+    }
+
+    /// Chain-scoped verified read of `[req.offset, req.offset + req.len)` on `(chain_id, req.chunk_id)`.
+    pub async fn read_range_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+    ) -> Result<ReadRangeResp> {
+        self.read_range_with_hop_scoped(
+            chain_id,
+            req,
+            min_valid_truncate_seq,
+            HopChannel::ReadStaging,
+        )
+        .await
+    }
+
+    /// Chain-scoped verified read using an explicit [`HopChannel`] (e.g. `AdminBg` for `BackgroundScrubber`).
+    pub async fn read_range_with_hop_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+        hop: HopChannel,
+    ) -> Result<ReadRangeResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_read::read_range(&self.shared, slice, req, min_valid_truncate_seq).await
+        slice_read::read_range(
+            &self.shared,
+            slice,
+            chain_id,
+            req,
+            min_valid_truncate_seq,
+            hop,
+        )
+        .await
     }
 
-    /// Deletes a durable chunk, freeing its slots / `TinyKV` version once `active_dma_pins == 0`.
+    /// Deletes a durable chunk on default `ChainId(0)`.
     pub async fn delete_chunk(&self, chunk_id: ChunkId) -> Result<bool> {
-        self.delete_chunk_if_seq_lt(chunk_id, None).await
+        self.delete_chunk_if_seq_lt_scoped(ChainId(0), chunk_id, None)
+            .await
     }
 
-    /// Atomically deletes `chunk_id` inside `slice.state.lock()` ONLY when
-    /// `meta.truncate_seq < cutoff_truncate_seq` (or unconditionally if `None`).
+    /// Atomically deletes `chunk_id` on default `ChainId(0)` if `meta.truncate_seq < cutoff`.
     pub async fn delete_chunk_if_seq_lt(
         &self,
         chunk_id: ChunkId,
         cutoff_truncate_seq: Option<u32>,
     ) -> Result<bool> {
-        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_ops::delete_chunk_if_seq_lt(&self.shared, slice, chunk_id, cutoff_truncate_seq).await
+        self.delete_chunk_if_seq_lt_scoped(ChainId(0), chunk_id, cutoff_truncate_seq)
+            .await
     }
 
-    /// Marks `chunk_id` with `CHUNK_STATE_REDIRECTED_TOMBSTONE` pointing to `new_chain_id`.
+    /// Chain-scoped conditional/unconditional chunk deletion.
+    pub async fn delete_chunk_if_seq_lt_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: Option<u32>,
+    ) -> Result<bool> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        slice_ops::delete_chunk_if_seq_lt(
+            &self.shared,
+            slice,
+            chain_id,
+            chunk_id,
+            cutoff_truncate_seq,
+        )
+        .await
+    }
+
+    /// Marks `chunk_id` on default `ChainId(0)` with `CHUNK_STATE_REDIRECTED_TOMBSTONE`.
     pub async fn tombstone_redirected_chunk(
         &self,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+        freeze_only: bool,
+    ) -> Result<()> {
+        self.tombstone_redirected_chunk_scoped(ChainId(0), chunk_id, new_chain_id, freeze_only)
+            .await
+    }
+
+    /// Chain-scoped `CHUNK_STATE_REDIRECTED_TOMBSTONE` / `CHUNK_STATE_WRITE_FROZEN`.
+    pub async fn tombstone_redirected_chunk_scoped(
+        &self,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         new_chain_id: ChainId,
         freeze_only: bool,
@@ -257,6 +584,7 @@ impl<K: KvEngine> StorageTarget<K> {
         slice_ops::tombstone_redirected_chunk(
             &self.shared,
             slice,
+            chain_id,
             chunk_id,
             new_chain_id,
             freeze_only,
@@ -264,10 +592,19 @@ impl<K: KvEngine> StorageTarget<K> {
         .await
     }
 
-    /// Shrinks a durable chunk via single-`4 KiB`-sector `DIO_OVERWRITE` zeroing (no hole punching).
+    /// Shrinks a durable chunk on default `ChainId(0)`.
     pub async fn truncate_chunk(&self, req: TruncateChunkReq) -> Result<TruncateChunkResp> {
+        self.truncate_chunk_scoped(ChainId(0), req).await
+    }
+
+    /// Chain-scoped chunk shrink via single-`4 KiB`-sector CoW zeroing (no hole punching).
+    pub async fn truncate_chunk_scoped(
+        &self,
+        chain_id: ChainId,
+        req: TruncateChunkReq,
+    ) -> Result<TruncateChunkResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_ops::truncate_chunk(&self.shared, slice, req).await
+        slice_ops::truncate_chunk(&self.shared, slice, chain_id, req).await
     }
 
     /// Writes an `Ephemeral1NoFsync` block into the `4 KiB`-aligned FIFO spill ring (`xxh3_64`).
@@ -282,13 +619,68 @@ impl<K: KvEngine> StorageTarget<K> {
         slice_read::read_ephemeral(&self.shared, slice, req).await
     }
 
-    /// Acquires an epoch-verified [`ChunkDmaReadLease`] (`active_dma_pins += 1`) on `chunk_id`.
+    /// Acquires an epoch-verified [`ChunkDmaReadLease`] on default `ChainId(0)`.
     pub async fn acquire_dma_read_lease(
         &self,
         chunk_id: ChunkId,
     ) -> Result<(LocalChunkMeta, ChunkDmaReadLease)> {
+        self.acquire_dma_read_lease_scoped(ChainId(0), chunk_id)
+            .await
+    }
+
+    /// Chain-scoped epoch-verified [`ChunkDmaReadLease`].
+    pub async fn acquire_dma_read_lease_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+    ) -> Result<(LocalChunkMeta, ChunkDmaReadLease)> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_read::acquire_epoch_verified_meta_and_pin(&self.shared, slice, chunk_id).await
+        slice_read::acquire_epoch_verified_meta_and_pin(&self.shared, slice, chain_id, chunk_id)
+            .await
+    }
+
+    /// Enables active-scrub reclaim tracking (`BackgroundScrubber` `R3 P2-1`).
+    pub(crate) fn begin_scrub_reap_tracking(&self) {
+        *self.shared.scrub_reaped.lock() = Some(Vec::new());
+    }
+
+    /// Stops active-scrub reclaim tracking and returns all slots reaped during the snapshot window.
+    pub(crate) fn end_scrub_reap_tracking(&self) -> Vec<(SliceId, PendingReclaim)> {
+        self.shared.scrub_reaped.lock().take().unwrap_or_default()
+    }
+
+    /// Snapshots all currently pending un-reaped slot reclaims across every slice.
+    pub(crate) async fn snapshot_all_pending_reclaims(&self) -> Vec<(SliceId, PendingReclaim)> {
+        let mut out = Vec::new();
+        for slice in &self.slices {
+            let st = slice.state.lock().await;
+            for items in st.pending_reclaims.values() {
+                for item in items {
+                    out.push((slice.slice_id, item.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Allocates a monotonic `SliceSeq` on the slice owning `chunk_id` (used by `ChunkHeadCoordinator`).
+    pub async fn allocate_slice_seq_for_chunk(&self, chunk_id: ChunkId) -> Result<u64> {
+        let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
+        let mut st = slice.state.lock().await;
+        let seq = st.next_seq;
+        st.next_seq = seq.saturating_add(1);
+        Ok(seq)
+    }
+
+    /// Returns a cloned handle to an open durable `SegmentFile` (used by `BackgroundScrubber`).
+    pub async fn open_segment_for_scrub(
+        &self,
+        slice_id: SliceId,
+        segment_id: u16,
+    ) -> Result<Arc<crate::engine::segment::SegmentFile>> {
+        let slice = self.slice_runtime(slice_id)?;
+        let mut st = slice.state.lock().await;
+        self.shared.get_or_open_segment(&mut st, segment_id).await
     }
 
     /// Drains all deferred slot / `TinyKV` reclaims across all slices whose `active_dma_pins == 0`.
@@ -358,19 +750,33 @@ impl<K: KvEngine> StorageTarget<K> {
     }
 
     /// Online bitmap verification cross-checking every slice's recovered `SliceSegMeta` bitmaps
-    /// against all persisted `LocalChunkMeta` records (and any currently pinned pending reclaims).
+    /// against all persisted `LocalChunkMeta` + `DirtyShadowRecord` records (and pending reclaims).
     pub async fn verify_bitmaps_online(&self) -> Result<BitmapVerifyReport> {
         let all_chunks = self
             .shared
             .meta_store
             .scan_all_chunk_metas(&*self.shared.kv)
             .await?;
+        let all_dsh = self
+            .shared
+            .meta_store
+            .scan_all_dirty_shadows(&*self.shared.kv)
+            .await?;
 
         let mut expected: BTreeMap<(SliceId, u16), SliceSegMeta> = BTreeMap::new();
-        for (cid, meta) in &all_chunks {
+        for (_scoped, meta) in &all_chunks {
             let sid = SliceId(meta.slice_id);
             apply_chunk_bits(&mut expected, sid, meta)?;
-            let _ = cid;
+        }
+        for dsh in &all_dsh {
+            let sid = SliceId(dsh.slice_id);
+            apply_slot_bits(
+                &mut expected,
+                sid,
+                dsh.tier,
+                dsh.single_slot_addr,
+                &dsh.extent_runs,
+            )?;
         }
 
         // Also account for slots still pinned by live DMA leases (not yet reaped).
@@ -576,64 +982,73 @@ fn mark_seg_delta(
     seg.apply_delta(delta)
 }
 
-fn apply_chunk_bits(
+pub(crate) fn apply_slot_bits(
+    expected: &mut BTreeMap<(SliceId, u16), SliceSegMeta>,
+    sid: SliceId,
+    tier: SlotTier,
+    single: Option<zulufs_common::PhysicalSlotAddr>,
+    runs: &[zulufs_common::ExtentRun],
+) -> Result<()> {
+    match tier {
+        SlotTier::SubSlot256K => {
+            if let Some(a) = single {
+                mark_seg_delta(
+                    expected,
+                    sid,
+                    a.segment_id,
+                    SliceSegMetaDelta::SetBit256K(a.unit_index),
+                )?;
+                mark_seg_delta(
+                    expected,
+                    sid,
+                    a.segment_id,
+                    SliceSegMetaDelta::SetBit2M(a.unit_index / SUBSLOTS_256K_PER_UNIT),
+                )?;
+            }
+        }
+        SlotTier::Medium2M => {
+            for run in runs {
+                for i in 0..run.subblock_count {
+                    mark_seg_delta(
+                        expected,
+                        sid,
+                        run.segment_id,
+                        SliceSegMetaDelta::SetBit2M(u32::from(run.start_2m_unit) + u32::from(i)),
+                    )?;
+                }
+            }
+        }
+        SlotTier::Large64M => {
+            if let Some(a) = single {
+                mark_seg_delta(
+                    expected,
+                    sid,
+                    a.segment_id,
+                    SliceSegMetaDelta::SetBit64M(a.unit_index),
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_chunk_bits(
     expected: &mut BTreeMap<(SliceId, u16), SliceSegMeta>,
     sid: SliceId,
     meta: &LocalChunkMeta,
 ) -> Result<()> {
-    let mut mark_slot = |tier: SlotTier,
-                         single: Option<zulufs_common::PhysicalSlotAddr>,
-                         runs: &[zulufs_common::ExtentRun]|
-     -> Result<()> {
-        match tier {
-            SlotTier::SubSlot256K => {
-                if let Some(a) = single {
-                    mark_seg_delta(
-                        expected,
-                        sid,
-                        a.segment_id,
-                        SliceSegMetaDelta::SetBit256K(a.unit_index),
-                    )?;
-                    mark_seg_delta(
-                        expected,
-                        sid,
-                        a.segment_id,
-                        SliceSegMetaDelta::SetBit2M(a.unit_index / SUBSLOTS_256K_PER_UNIT),
-                    )?;
-                }
-            }
-            SlotTier::Medium2M => {
-                for run in runs {
-                    for i in 0..run.subblock_count {
-                        mark_seg_delta(
-                            expected,
-                            sid,
-                            run.segment_id,
-                            SliceSegMetaDelta::SetBit2M(
-                                u32::from(run.start_2m_unit) + u32::from(i),
-                            ),
-                        )?;
-                    }
-                }
-            }
-            SlotTier::Large64M => {
-                if let Some(a) = single {
-                    mark_seg_delta(
-                        expected,
-                        sid,
-                        a.segment_id,
-                        SliceSegMetaDelta::SetBit64M(a.unit_index),
-                    )?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    };
-
-    mark_slot(meta.tier, meta.single_slot_addr, &meta.extent_runs)?;
+    apply_slot_bits(
+        expected,
+        sid,
+        meta.tier,
+        meta.single_slot_addr,
+        &meta.extent_runs,
+    )?;
     if let Some(shadow) = &meta.shadow_desc {
-        mark_slot(
+        apply_slot_bits(
+            expected,
+            sid,
             shadow.shadow_tier,
             shadow.shadow_single_addr,
             &shadow.shadow_extent_runs,

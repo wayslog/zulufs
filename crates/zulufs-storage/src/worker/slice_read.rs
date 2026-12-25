@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use zulufs_common::{
-    CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChunkVersion, Result,
+    CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChainId, ChunkVersion, Result,
     SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError, ephemeral_block_xxh3_64,
     verify_ephemeral_block_xxh3_64,
 };
@@ -32,19 +32,22 @@ const MAX_EPOCH_READ_RETRIES: usize = 3;
 pub(crate) async fn read_range<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
+    chain_id: ChainId,
     req: ReadRangeReq,
     min_valid_truncate_seq: u32,
+    hop: HopChannel,
 ) -> Result<ReadRangeResp> {
     let _ = validate_chunk_range(req.offset, req.len as usize)?;
+    shared.tick_worker(slice.worker_id);
 
     // ADR-0001 / ADR-0010 cold-SST `.await` epoch verification loop.
     let (meta, _dma_lease) =
-        acquire_epoch_verified_meta_and_pin(shared, slice, req.chunk_id).await?;
+        acquire_epoch_verified_meta_and_pin(shared, slice, chain_id, req.chunk_id).await?;
 
     if (meta.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0 {
         let new_chain_id = shared
             .meta_store
-            .get_redirect_hint(&*shared.kv, req.chunk_id)
+            .get_redirect_hint(&*shared.kv, chain_id, req.chunk_id)
             .await?;
         return Err(ZulufsError::ChunkRedirectedRefreshMeta {
             chunk_id: req.chunk_id,
@@ -64,6 +67,7 @@ pub(crate) async fn read_range<K: KvEngine>(
             committed_version: ChunkVersion::ZERO,
             tier: SlotTier::Empty,
             logical_byte_len: 0,
+            truncate_seq: meta.truncate_seq,
             data: Bytes::new(),
         });
     }
@@ -79,6 +83,7 @@ pub(crate) async fn read_range<K: KvEngine>(
             committed_version: ChunkVersion::ZERO,
             tier: SlotTier::Empty,
             logical_byte_len: 0,
+            truncate_seq: meta.truncate_seq,
             data: Bytes::new(),
         });
     }
@@ -99,6 +104,7 @@ pub(crate) async fn read_range<K: KvEngine>(
             committed_version: meta.committed_version,
             tier: meta.tier,
             logical_byte_len: logical_len,
+            truncate_seq: meta.truncate_seq,
             data: Bytes::new(),
         });
     }
@@ -108,7 +114,7 @@ pub(crate) async fn read_range<K: KvEngine>(
         SlotTier::TinyKv => {
             let (_hdr, payload) = shared
                 .tiny_kv
-                .get_verified(&*shared.kv, req.chunk_id, meta.committed_version)
+                .get_verified(&*shared.kv, chain_id, req.chunk_id, meta.committed_version)
                 .await?
                 .ok_or(ZulufsError::ChunkNotFound(req.chunk_id))?;
             let clamped_end = end.min(payload.len());
@@ -130,9 +136,7 @@ pub(crate) async fn read_range<K: KvEngine>(
                 let mut st = slice.state.lock().await;
                 shared.get_or_open_segment(&mut st, addr.segment_id).await?
             };
-            let rbuf = shared
-                .pool
-                .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+            let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
             let rbuf = seg
                 .read_blocks_verified(
                     subslot_256k_data_offset(addr) + aligned_start as u64,
@@ -177,9 +181,7 @@ pub(crate) async fn read_range<K: KvEngine>(
                     let mut st = slice.state.lock().await;
                     shared.get_or_open_segment(&mut st, seg_id).await?
                 };
-                let rbuf = shared
-                    .pool
-                    .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
                 let rbuf = seg
                     .read_blocks_verified(
                         unit_2m_data_offset(unit_2m) + aligned_start as u64,
@@ -205,6 +207,7 @@ pub(crate) async fn read_range<K: KvEngine>(
         committed_version: meta.committed_version,
         tier: meta.tier,
         logical_byte_len: logical_len,
+        truncate_seq: meta.truncate_seq,
         data,
     })
 }
@@ -214,14 +217,16 @@ pub(crate) async fn read_range<K: KvEngine>(
 pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
+    chain_id: ChainId,
     chunk_id: zulufs_common::ChunkId,
 ) -> Result<(zulufs_common::LocalChunkMeta, ChunkDmaReadLease)> {
+    let scoped = (chain_id, chunk_id);
     for attempt in 0..MAX_EPOCH_READ_RETRIES {
         let (epoch_before, dirty_cached) = {
             let sync = slice.sync_state.lock();
             (
-                sync.chunk_epoch(chunk_id),
-                sync.active_dirty.get(&chunk_id).cloned(),
+                sync.chunk_epoch(scoped),
+                sync.active_dirty.get(&scoped).cloned(),
             )
         };
 
@@ -230,13 +235,13 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
             None => {
                 shared
                     .meta_store
-                    .get_chunk_meta(&*shared.kv, chunk_id)
+                    .get_chunk_meta(&*shared.kv, chain_id, chunk_id)
                     .await?
             }
         };
 
         let mut sync = slice.sync_state.lock();
-        let epoch_after = sync.chunk_epoch(chunk_id);
+        let epoch_after = sync.chunk_epoch(scoped);
         if epoch_after != epoch_before {
             shared
                 .counters
@@ -255,9 +260,13 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
         let Some(meta) = meta_opt else {
             return Err(ZulufsError::ChunkNotFound(chunk_id));
         };
-        let pin_counter = sync.pin_counter(chunk_id);
-        let lease =
-            ChunkDmaReadLease::acquire(chunk_id, pin_counter, Arc::downgrade(&slice.sync_state));
+        let pin_counter = sync.pin_counter(scoped);
+        let lease = ChunkDmaReadLease::acquire(
+            chain_id,
+            chunk_id,
+            pin_counter,
+            Arc::downgrade(&slice.sync_state),
+        );
         return Ok((meta, lease));
     }
 

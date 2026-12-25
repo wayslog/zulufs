@@ -4,9 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AllocView, BeginTailLearnerSyncReq, ChainTable, DecommissionTargetReq, PromoteTailLearnerReq,
-    RegisterTargetReq, TargetId,
+    AllocView, BeginTailLearnerSyncReq, ChainTable, CompleteProbationReq, DecommissionTargetReq,
+    DetachTailLearnerReq, PromoteTailLearnerReq, RegisterTargetReq, ReportFatalIoReq,
+    ReportHealthAndWitnessReq, TargetId, TryPivotRebuildReq,
 };
+
+use crate::placement::fault_state::{FaultConfig, FaultTrackerState};
 
 /// Configuration parameters for `PlacementGroup` (`gid = 0`).
 #[derive(Debug, Clone, Copy)]
@@ -19,6 +22,8 @@ pub struct PlacementConfig {
     pub alloc_view_cooldown_ms: u64,
     /// Coordinator lease grace window in milliseconds (`2_500 ms` > `1_500 ms` target local read lease).
     pub target_grace_ms: u64,
+    /// Five-state fault isolation, `RFC 7196`, `Perseus`, `Panorama`, and `4-Gate` pivot configuration.
+    pub fault: FaultConfig,
 }
 
 impl Default for PlacementConfig {
@@ -28,6 +33,7 @@ impl Default for PlacementConfig {
             alloc_view_skew_threshold: 0.20,
             alloc_view_cooldown_ms: 3_600_000,
             target_grace_ms: zulufs_common::DEFAULT_TARGET_LEASE_COORDINATOR_GRACE_MS,
+            fault: FaultConfig::default(),
         }
     }
 }
@@ -45,6 +51,12 @@ pub enum PlacementCmd {
     FenceExpiredTargets {
         target_ids: Vec<TargetId>,
     },
+    EscalateOfflineTargets,
+    ReportHealthAndWitness(ReportHealthAndWitnessReq),
+    ReportFatalIo(ReportFatalIoReq),
+    TryPivotRebuild(TryPivotRebuildReq),
+    CompleteProbation(CompleteProbationReq),
+    DetachTailLearner(DetachTailLearnerReq),
     BeginTailLearnerSync(BeginTailLearnerSyncReq),
     PromoteTailLearner(PromoteTailLearnerReq),
     DecommissionTarget(DecommissionTargetReq),
@@ -59,6 +71,9 @@ pub struct PlacementState {
     pub next_chain_id: u32,
     /// Per-target `serving_since_epoch` tracking backward-compatible read epochs per chain.
     pub chain_serving_since: BTreeMap<u32, u64>,
+    /// Five-state fault isolation, `RFC 7196`, `Perseus`, `Panorama`, and `4-Gate` pivot state.
+    #[serde(default)]
+    pub fault: FaultTrackerState,
     /// Cached immutable `AllocView`s indexed by `alloc_view_id`.
     #[serde(skip)]
     pub alloc_views: BTreeMap<u32, AllocView>,

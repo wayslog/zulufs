@@ -1,0 +1,412 @@
+//! Double-buffered `CheckpointWriter` pipeline (`ADR-0003`, `ADR-0006`):
+//! - Coalesces small writes (`<= 64 KiB` whole files land in write-once `v == 1` `TinyKV`).
+//! - Aggregates streaming writes into aligned `2 MiB` sub-blocks with double buffering and
+//!   concurrent pipelined flushing (`max_in_flight_subblocks = 4`), so disjoint `2 MiB` sub-blocks
+//!   saturate `Head -> Mid -> Tail` in parallel without client-side stalls!
+//! - Coordinates per-chunk redirects safely via per-chunk mutexes and upfront `NsReserveChunks`.
+//! - Supports `flush_chain()` -> `seal_and_atomic_rename(dst_parent, dst_name)` for atomic
+//!   AI checkpoint publication.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
+use tokio::task::JoinSet;
+use zulufs_common::{
+    CHUNK_SIZE_BYTES, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId, InodeTruncateFence,
+    ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
+    SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
+};
+use zulufs_io::AlignedBufferPool;
+
+use crate::file_io::{write_chunk_with_enospc_fallback, write_chunk_with_enospc_fallback_inner};
+use crate::router_cache::RouterCache;
+use crate::session_agent::SessionAgent;
+
+/// Default maximum concurrent in-flight `2 MiB` sub-block pipeline flushes per writer.
+pub const DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS: usize = 4;
+
+/// Double-buffered high-throughput `2 MiB` sub-block pipelined checkpoint writer.
+pub struct CheckpointWriter {
+    router: Arc<RouterCache>,
+    session: Arc<SessionAgent>,
+    pool: Arc<AlignedBufferPool>,
+    tmp_parent: InodeId,
+    tmp_name: String,
+    inode_id: InodeId,
+    handle_id: u64,
+    shared_meta: Arc<AsyncMutex<(InodeAttr, InodeTruncateFence)>>,
+    /// Per-chunk `RwLock`: disjoint sub-block fast writes acquire `read()` concurrently, while a
+    /// redirect retry acquires `write()` to drain sibling sub-blocks cleanly (`P1-9`).
+    chunk_locks: Arc<parking_lot::Mutex<HashMap<u32, Arc<AsyncRwLock<()>>>>>,
+    inflight_sem: Arc<Semaphore>,
+    tasks: JoinSet<Result<u64>>,
+    /// Active double-buffer staging incoming bytes up to `2 MiB` (`SUBBLOCK_SIZE_BYTES`).
+    active_buf: Vec<u8>,
+    /// Logical file byte offset of `active_buf[0]`.
+    buf_file_offset: u64,
+    /// Total logical bytes written through this writer so far.
+    total_written: u64,
+    /// Highest chunk index already reserved via `NsReserveChunks`.
+    reserved_chunks: u32,
+    /// Set to `true` after any unrecoverable write/dispatch/flush failure (`P1-9`).
+    poisoned: bool,
+}
+
+impl CheckpointWriter {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        router: Arc<RouterCache>,
+        session: Arc<SessionAgent>,
+        pool: Arc<AlignedBufferPool>,
+        tmp_parent: InodeId,
+        tmp_name: String,
+        handle_id: u64,
+        attr: InodeAttr,
+        fence: InodeTruncateFence,
+        max_in_flight_subblocks: usize,
+    ) -> Self {
+        let inode_id = attr.inode_id;
+        let reserved_chunks = attr.alloc_map.reserved_upper_bound();
+        Self {
+            router,
+            session,
+            pool,
+            tmp_parent,
+            tmp_name,
+            inode_id,
+            handle_id,
+            shared_meta: Arc::new(AsyncMutex::new((attr, fence))),
+            chunk_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            inflight_sem: Arc::new(Semaphore::new(max_in_flight_subblocks.max(1))),
+            tasks: JoinSet::new(),
+            active_buf: Vec::with_capacity(SUBBLOCK_SIZE_BYTES),
+            buf_file_offset: 0,
+            total_written: 0,
+            reserved_chunks,
+            poisoned: false,
+        }
+    }
+
+    #[inline]
+    pub fn inode_id(&self) -> InodeId {
+        self.inode_id
+    }
+
+    #[inline]
+    pub fn total_written(&self) -> u64 {
+        self.total_written
+    }
+
+    fn ensure_writable_and_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(ZulufsError::InvalidArgument(
+                "CheckpointWriter poisoned after prior error; call abort()".into(),
+            ));
+        }
+        if !self.session.is_locally_writable() {
+            return Err(ZulufsError::ClientLeaseExpired {
+                session_id: self.session.session_id(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Appends `data` into the double-buffered `2 MiB` pipeline, dispatching full aligned `2 MiB`
+    /// sub-blocks asynchronously into the concurrent CRAQ write pipeline (`<= max_in_flight_subblocks`).
+    pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
+        self.ensure_writable_and_healthy()?;
+        while !data.is_empty() {
+            // Limit `active_buf` to the end of the current `2 MiB` sub-block boundary so every
+            // dispatched flush is strictly sub-block-aligned (maximizing disjoint CRAQ parallelism!).
+            let cur_pos = self.buf_file_offset + self.active_buf.len() as u64;
+            let sb_rem = SUBBLOCK_SIZE_BYTES - (cur_pos as usize % SUBBLOCK_SIZE_BYTES);
+            let take = data.len().min(sb_rem);
+            self.active_buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+
+            let next_pos = self.buf_file_offset + self.active_buf.len() as u64;
+            if (next_pos as usize).is_multiple_of(SUBBLOCK_SIZE_BYTES)
+                && !self.active_buf.is_empty()
+            {
+                let flush_buf = std::mem::replace(
+                    &mut self.active_buf,
+                    Vec::with_capacity(SUBBLOCK_SIZE_BYTES),
+                );
+                let flush_off = self.buf_file_offset;
+                if let Err(err) = self.dispatch_subblock(flush_off, flush_buf).await {
+                    self.poisoned = true;
+                    return Err(err);
+                }
+                self.buf_file_offset = next_pos;
+                self.total_written = next_pos;
+            } else {
+                self.total_written = next_pos;
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_chunk_reserved(&mut self, chunk_idx: u32) -> Result<()> {
+        if chunk_idx < self.reserved_chunks {
+            return Ok(());
+        }
+        let res: ReserveChunksResp = self
+            .router
+            .call_meta(
+                false,
+                RpcOpCode::NsReserveChunks,
+                true,
+                &ReserveChunksReq {
+                    inode_id: self.inode_id,
+                    target_chunk_idx: chunk_idx,
+                    sparse: false,
+                },
+            )
+            .await?;
+        let new_bound = res.alloc_map.reserved_upper_bound();
+        self.reserved_chunks = self.reserved_chunks.max(new_bound);
+        {
+            let mut g = self.shared_meta.lock().await;
+            g.0.alloc_map = res.alloc_map.clone();
+            g.0.truncate_seq = res.truncate_seq;
+        }
+        self.session.with_inode_state_mut(self.inode_id, |st| {
+            st.attr.alloc_map = res.alloc_map;
+            st.attr.truncate_seq = res.truncate_seq;
+        });
+        Ok(())
+    }
+
+    async fn dispatch_subblock(&mut self, file_offset: u64, buf: Vec<u8>) -> Result<()> {
+        self.ensure_writable_and_healthy()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let chunk_idx = (file_offset / CHUNK_SIZE_BYTES as u64) as u32;
+        let chunk_off = (file_offset % CHUNK_SIZE_BYTES as u64) as u32;
+        self.ensure_chunk_reserved(chunk_idx).await?;
+
+        // Reap any completed tasks early to surface errors fast.
+        while let Some(res) = self.tasks.try_join_next() {
+            let _ = res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        }
+
+        let permit = Arc::clone(&self.inflight_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                ZulufsError::TransportClosed("CheckpointWriter semaphore closed".into())
+            })?;
+
+        let router = Arc::clone(&self.router);
+        let pool = Arc::clone(&self.pool);
+        let shared_meta = Arc::clone(&self.shared_meta);
+        let chunk_locks = Arc::clone(&self.chunk_locks);
+        let end_off = file_offset + buf.len() as u64;
+
+        self.tasks.spawn(async move {
+            let _permit = permit;
+            let clock = {
+                let mut m = chunk_locks.lock();
+                Arc::clone(
+                    m.entry(chunk_idx)
+                        .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+                )
+            };
+
+            // Fast path: disjoint `2 MiB` sub-blocks on the SAME chunk hold `read()` concurrently
+            // with `allow_redirect = false` so normal writes execute in parallel, while any ENOSPC
+            // or redirect drops `read()`, acquires `write()` to drain ALL sibling sub-block writes
+            // on `chunk_idx`, and executes redirect/retry exclusively (`P1-9`, `A-P0-2`)!
+            let (res, fast_attr, fast_fence) = {
+                let _rg = clock.read().await;
+                let (mut attr, mut fence) = {
+                    let g = shared_meta.lock().await;
+                    (g.0.clone(), g.1.clone())
+                };
+                let r = write_chunk_with_enospc_fallback_inner(
+                    &router, &pool, &mut attr, &mut fence, chunk_idx, chunk_off, &buf, false,
+                )
+                .await;
+                (r, attr, fence)
+            };
+
+            // If ENOSPC or redirect occurred, acquire exclusive `write()` lock on `chunk_idx` to
+            // drain all sibling sub-blocks before freezing/hydrating/retrying (`A-P0-2`)!
+            if matches!(
+                res,
+                Err(ZulufsError::NoSpaceSoftWatermark { .. })
+                    | Err(ZulufsError::ChunkRedirectedRefreshMeta { .. })
+            ) {
+                let _wg = clock.write().await;
+                let (mut a2, mut f2) = {
+                    let g = shared_meta.lock().await;
+                    (g.0.clone(), g.1.clone())
+                };
+                let _ = write_chunk_with_enospc_fallback(
+                    &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, &buf,
+                )
+                .await?;
+                let mut g = shared_meta.lock().await;
+                g.0.has_stripe_overrides |= a2.has_stripe_overrides;
+                if a2.truncate_seq > g.0.truncate_seq {
+                    g.0.truncate_seq = a2.truncate_seq;
+                    g.1 = f2;
+                }
+                if a2.stripe_seed.alloc_view_id > g.0.stripe_seed.alloc_view_id {
+                    g.0.stripe_seed = a2.stripe_seed;
+                }
+            } else {
+                let _ = res?;
+                // A-P2-4: Propagate any refreshed `truncate_seq`/`fence`/`alloc_view_id` learned
+                // inside the `clock.read()` fast path back into `shared_meta`!
+                let mut g = shared_meta.lock().await;
+                g.0.has_stripe_overrides |= fast_attr.has_stripe_overrides;
+                if fast_attr.truncate_seq > g.0.truncate_seq {
+                    g.0.truncate_seq = fast_attr.truncate_seq;
+                    g.1 = fast_fence;
+                }
+                if fast_attr.stripe_seed.alloc_view_id > g.0.stripe_seed.alloc_view_id {
+                    g.0.stripe_seed = fast_attr.stripe_seed;
+                }
+            }
+            Ok(end_off)
+        });
+        Ok(())
+    }
+
+    /// Flushes any trailing buffered bytes, drains all concurrent in-flight `2 MiB` pipeline
+    /// tasks, updates `SessionAgent.persisted_size`, and commits `CommitWriteBarrier`.
+    pub async fn flush_chain(&mut self) -> Result<u64> {
+        self.ensure_writable_and_healthy()?;
+        if !self.active_buf.is_empty() {
+            let tail = std::mem::take(&mut self.active_buf);
+            let off = self.buf_file_offset;
+            let next_off = off + tail.len() as u64;
+            if let Err(err) = self.dispatch_subblock(off, tail).await {
+                self.poisoned = true;
+                return Err(err);
+            }
+            self.buf_file_offset = next_off;
+            self.total_written = self.total_written.max(next_off);
+        }
+        let mut max_end = self.total_written;
+        while let Some(res) = self.tasks.join_next().await {
+            let end = match res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string()))) {
+                Ok(Ok(e)) => e,
+                Ok(Err(e)) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            max_end = max_end.max(end);
+        }
+        self.ensure_writable_and_healthy()?;
+        let obs_tseq = {
+            let g = self.shared_meta.lock().await;
+            g.0.truncate_seq
+        };
+        self.session.with_inode_state_mut(self.inode_id, |st| {
+            st.persisted_size = st.persisted_size.max(max_end);
+            st.attr.size = st.attr.size.max(max_end);
+            st.dirty_size_reported = true;
+        });
+        let _: InodeAttr = self
+            .router
+            .call_meta(
+                false,
+                RpcOpCode::NsCommitWriteBarrier,
+                true,
+                &CommitWriteBarrierReq {
+                    inode_id: self.inode_id,
+                    session_id: self.session.session_id(),
+                    min_size: max_end,
+                    observed_truncate_seq: obs_tseq,
+                },
+            )
+            .await?;
+        Ok(max_end)
+    }
+
+    /// Flushes the entire pipeline (`flush_chain`) and atomically seals + renames the `.tmp`
+    /// checkpoint file into `(dst_parent, dst_name)` via `NsSealAndAtomicRename`.
+    pub async fn seal_and_atomic_rename(
+        mut self,
+        dst_parent: InodeId,
+        dst_name: &str,
+    ) -> Result<InodeAttr> {
+        self.ensure_writable_and_healthy()?;
+        let final_size = self.flush_chain().await?;
+        self.ensure_writable_and_healthy()?;
+        let obs_tseq = {
+            let g = self.shared_meta.lock().await;
+            g.0.truncate_seq
+        };
+        let attr: InodeAttr = self
+            .router
+            .call_meta(
+                false,
+                RpcOpCode::NsSealAndAtomicRename,
+                true,
+                &SealAndAtomicRenameReq {
+                    session_id: self.session.session_id(),
+                    handle_id: self.handle_id,
+                    tmp_parent: self.tmp_parent,
+                    tmp_name: self.tmp_name.clone(),
+                    dst_parent,
+                    dst_name: dst_name.to_owned(),
+                    final_size,
+                    observed_truncate_seq: obs_tseq,
+                },
+            )
+            .await?;
+        self.session.release_inode_handle(self.inode_id);
+        Ok(attr)
+    }
+
+    /// Aborts an in-progress or poisoned `CheckpointWriter`, cancelling in-flight tasks, closing
+    /// the `.tmp` handle, unlinking the `.tmp` file, and releasing session handle refcount (`P1-9`).
+    pub async fn abort(mut self) -> Result<()> {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        let obs_tseq = {
+            let g = self.shared_meta.lock().await;
+            g.0.truncate_seq
+        };
+        let _ = self
+            .router
+            .call_meta::<_, ()>(
+                false,
+                RpcOpCode::NsCloseFile,
+                true,
+                &CloseFileReq {
+                    inode_id: self.inode_id,
+                    session_id: self.session.session_id(),
+                    handle_id: self.handle_id,
+                    write: true,
+                    final_size: None,
+                    observed_truncate_seq: obs_tseq,
+                },
+            )
+            .await;
+        let _ = self
+            .router
+            .call_meta::<_, ()>(
+                false,
+                RpcOpCode::NsUnlink,
+                true,
+                &UnlinkReq {
+                    parent: self.tmp_parent,
+                    name: self.tmp_name.clone(),
+                },
+            )
+            .await;
+        self.session.release_inode_handle(self.inode_id);
+        Ok(())
+    }
+}

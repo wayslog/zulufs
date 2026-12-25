@@ -167,7 +167,7 @@ async fn dma_read_lease_pins_old_tiny_kv_and_physical_slot_across_cow_until_unpi
     // Old v=1 TinyKV record MUST STILL be readable while lease1 is alive!
     let still_present = target
         .tiny_kv_store()
-        .get_verified(&**target.kv(), cid, r1.version)
+        .get_verified(&**target.kv(), zulufs_common::ChainId(0), cid, r1.version)
         .await
         .expect("tiny_kv read");
     assert!(still_present.is_some());
@@ -179,7 +179,7 @@ async fn dma_read_lease_pins_old_tiny_kv_and_physical_slot_across_cow_until_unpi
     assert_eq!(reaped, 1);
     let gone = target
         .tiny_kv_store()
-        .get_verified(&**target.kv(), cid, r1.version)
+        .get_verified(&**target.kv(), zulufs_common::ChainId(0), cid, r1.version)
         .await
         .expect("tiny_kv read after unpin");
     assert!(gone.is_none());
@@ -380,6 +380,7 @@ async fn large_64m_o1_demotion_and_unaligned_edge_crc32c_shadow_slot_cow() {
     bad_cs.head_edge_crc32c = Some(bad_cs.head_edge_crc32c.unwrap() ^ 0xDEAD_BEEF);
     let err = target
         .write_durable(DurableWriteReq {
+            chain_id: zulufs_common::ChainId(0),
             chunk_id: cid,
             chain_epoch: ChainEpoch(2),
             offset: unaligned_off,
@@ -388,6 +389,8 @@ async fn large_64m_o1_demotion_and_unaligned_edge_crc32c_shadow_slot_cow() {
             min_valid_truncate_seq: 0,
             checksums: bad_cs,
             commit_immediately: false,
+            hop_channel: zulufs_io::HopChannel::ClientHop1,
+            assigned_version: None,
         })
         .await
         .expect_err("corrupt edge_crc32c must fail");
@@ -755,7 +758,12 @@ async fn truncate_chunk_cow_preserves_pinned_dma_read_lease_and_delete_dirty_tin
     assert!(
         target
             .tiny_kv_store()
-            .get_verified(&**target.kv(), dirty_tiny, r.version)
+            .get_verified(
+                &**target.kv(),
+                zulufs_common::ChainId(0),
+                dirty_tiny,
+                r.version
+            )
             .await
             .unwrap()
             .is_some()
@@ -764,7 +772,12 @@ async fn truncate_chunk_cow_preserves_pinned_dma_read_lease_and_delete_dirty_tin
     assert!(
         target
             .tiny_kv_store()
-            .get_verified(&**target.kv(), dirty_tiny, r.version)
+            .get_verified(
+                &**target.kv(),
+                zulufs_common::ChainId(0),
+                dirty_tiny,
+                r.version
+            )
             .await
             .unwrap()
             .is_none(),

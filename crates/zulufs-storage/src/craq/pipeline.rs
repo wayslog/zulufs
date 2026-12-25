@@ -1,0 +1,3084 @@
+//! Epoch-fenced CRAQ replication pipeline (`Head -> Mid -> Tail` + `4b` `250 ms` CB) and
+//! server-driven destination-`Head` `CraqHydrateRedirect` (`ADR-0003`, `ADR-0011`, `ADR-0012`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use zulufs_common::{
+    CHUNK_SIZE_BYTES, CHUNK_STATE_REDIRECTED_TOMBSTONE, CHUNK_STATE_WRITE_FROZEN, ChainEpoch,
+    ChainId, ChunkId, ChunkVersion, CraqCommitCleanReq, CraqCommitCleanResp, CraqFetchChunkRawReq,
+    CraqFetchChunkRawResp, CraqForwardDeleteReq, CraqForwardDeleteResp, CraqForwardTruncateReq,
+    CraqForwardTruncateResp, CraqForwardWriteReq, CraqForwardWriteResp, CraqHydrateRedirectReq,
+    CraqHydrateRedirectResp, DetachTailLearnerReq, DetachTailLearnerResp, Result, RmaWindowDesc,
+    RpcOpCode, SUBBLOCK_SIZE_BYTES, StorageDeleteChunkReq, StorageDeleteChunkResp,
+    StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq, StorageWriteChunkResp,
+    TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums, ZulufsError,
+};
+use zulufs_io::{BufClass, HopChannel};
+use zulufs_kv::KvEngine;
+use zulufs_transport::{DualModeTransport, EndpointAddr, RmaBufferOwner, RpcContext};
+
+use crate::craq::chain_healing::ensure_chain_spliced;
+use crate::craq::replica_fsm::{SubblockLockGuard, compute_safe_lock_mask};
+use crate::rpc_server::StorageRpcServer;
+use crate::worker::slice_state::touched_subblock_mask;
+use crate::worker::{DurableWriteReq, WriteChecksums};
+
+/// Synchronous `4b. TailSyncing` forward circuit-breaker timeout (`ADR-0012`).
+pub const TAIL_LEARNER_CB_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Converts local [`WriteChecksums`] to wire [`WireWriteChecksums`].
+pub fn local_to_wire_checksums(cs: &WriteChecksums) -> WireWriteChecksums {
+    WireWriteChecksums {
+        head_edge_crc32c: cs.head_edge_crc32c,
+        interior_block_crc32c: cs.interior_block_crc32c.clone(),
+        tail_edge_crc32c: cs.tail_edge_crc32c,
+    }
+}
+
+/// Converts wire [`WireWriteChecksums`] to local [`WriteChecksums`].
+pub fn wire_to_local_checksums(
+    w: &WireWriteChecksums,
+    offset: u32,
+    data: &[u8],
+) -> Result<WriteChecksums> {
+    if data.is_empty() {
+        return Ok(WriteChecksums::compute(offset, data));
+    }
+    if w.head_edge_crc32c.is_none()
+        && w.interior_block_crc32c.is_empty()
+        && w.tail_edge_crc32c.is_none()
+    {
+        return Err(ZulufsError::InvalidArgument(
+            "non-empty durable write requires client-originated CRC32C checksums (ADR-0002)".into(),
+        ));
+    }
+    Ok(WriteChecksums {
+        head_edge_crc32c: w.head_edge_crc32c,
+        interior_block_crc32c: w.interior_block_crc32c.clone(),
+        tail_edge_crc32c: w.tail_edge_crc32c,
+    })
+}
+
+/// Sends a payload-carrying CRAQ RPC enforcing strict wire size discipline (`P1-6`):
+/// `inline_data` is permitted ONLY for `<= 64 KiB` (`TINY_KV_MAX_BYTES`); all `> 64 KiB ..= 2 MiB`
+/// payloads travel strictly via client-exported `RmaBufferOwner::ReadOnly` (`BufClass::Size2M`).
+pub async fn send_craq_payload_rpc<F>(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    header: WireFrameHeader,
+    data: &[u8],
+    build_payload: F,
+) -> Result<Bytes>
+where
+    F: Fn(Option<Vec<u8>>, Option<RmaWindowDesc>) -> Result<Bytes>,
+{
+    if data.len() <= TINY_KV_MAX_BYTES {
+        let payload = build_payload(Some(data.to_vec()), None)?;
+        return transport.call_rpc(peer_ep, header, payload).await;
+    }
+    if data.len() > SUBBLOCK_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "CRAQ single-hop payload {} B exceeds 2 MiB SUBBLOCK_SIZE_BYTES",
+            data.len()
+        )));
+    }
+    let mut pinned = pool.alloc(hop, BufClass::for_len(data.len())?)?;
+    pinned[..data.len()].copy_from_slice(data);
+    let frozen = pinned.freeze_len(data.len())?;
+    let (resp_bytes, _owner) = transport
+        .call_rpc_with_rma(
+            peer_ep,
+            header,
+            RmaBufferOwner::ReadOnly(frozen),
+            data.len() as u32,
+            |win| build_payload(None, Some(win)),
+        )
+        .await?;
+    Ok(resp_bytes)
+}
+
+/// Fetches payload bytes for an incoming RPC carrying either `inline_data` (`<= 64 KiB`) or `rma_window`.
+pub async fn receive_craq_payload(
+    ctx: &RpcContext,
+    len: u32,
+    inline_data: &Option<Vec<u8>>,
+    rma_window: Option<RmaWindowDesc>,
+) -> Result<Bytes> {
+    let n = len as usize;
+    if n > SUBBLOCK_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "CRAQ hop payload len {n} exceeds 2 MiB limit"
+        )));
+    }
+    if let Some(inline) = inline_data {
+        if inline.len() > TINY_KV_MAX_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "CRAQ inline_data {} B exceeds 64 KiB TINY_KV_MAX_BYTES limit",
+                inline.len()
+            )));
+        }
+        if inline.len() != n {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "CRAQ inline_data len {} != declared len {n}",
+                inline.len()
+            )));
+        }
+        return Ok(Bytes::copy_from_slice(inline));
+    }
+    if n == 0 {
+        return Ok(Bytes::new());
+    }
+    let win = rma_window.ok_or_else(|| {
+        ZulufsError::InvalidArgument("CRAQ hop requires inline_data or rma_window".into())
+    })?;
+    ctx.rma
+        .rma_read_from_remote(ctx.peer_instance_id, win, 0, len)
+        .await
+}
+
+/// Fetches `[offset..offset+len)` (or entire chunk when `len == u32::MAX`) from a peer replica in
+/// `<= 2 MiB` steps via `CraqFetchChunkRaw`, verifying end-to-end `CRC32C` checksums on every step
+/// AND cross-step `(committed_version, truncate_seq)` snapshot consistency (`B-P0-6`)!
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_chunk_raw_from_peer(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    start_offset: u32,
+    requested_len: u32,
+    min_valid_truncate_seq: u32,
+) -> Result<(CraqFetchChunkRawResp, Bytes)> {
+    'snapshot_loop: for _snapshot_try in 0..4 {
+        let mut out = Vec::new();
+        let mut cur_off = start_offset;
+        let mut remaining = requested_len;
+        let mut first_ver: Option<(ChunkVersion, u32)> = None;
+        let mut last_meta;
+
+        loop {
+            let step = remaining.min(SUBBLOCK_SIZE_BYTES as u32);
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::CraqFetchChunkRaw as u16,
+                0,
+                0,
+                chain_epoch,
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_chain_scope(chain_id, chain_epoch, true);
+
+            let (resp, step_bytes) = if step as usize <= TINY_KV_MAX_BYTES {
+                let req = CraqFetchChunkRawReq {
+                    chain_id,
+                    chain_epoch,
+                    chunk_id,
+                    offset: cur_off,
+                    len: step,
+                    min_valid_truncate_seq,
+                    rma_window: None,
+                };
+                let payload = Bytes::from(
+                    serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                );
+                let raw = transport.call_rpc(peer_ep, hdr, payload).await?;
+                let resp: CraqFetchChunkRawResp =
+                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = resp.inline_data.clone().unwrap_or_default();
+                (resp, bytes)
+            } else {
+                let dst_buf = pool.alloc(hop, BufClass::for_len(step as usize)?)?;
+                let (raw, owner) = transport
+                    .call_rpc_with_rma(
+                        peer_ep,
+                        hdr,
+                        RmaBufferOwner::WriteOnly(dst_buf),
+                        step,
+                        |win| {
+                            let req = CraqFetchChunkRawReq {
+                                chain_id,
+                                chain_epoch,
+                                chunk_id,
+                                offset: cur_off,
+                                len: step,
+                                min_valid_truncate_seq,
+                                rma_window: Some(win),
+                            };
+                            serde_json::to_vec(&req)
+                                .map(Bytes::from)
+                                .map_err(|e| ZulufsError::Codec(e.to_string()))
+                        },
+                    )
+                    .await?;
+                let resp: CraqFetchChunkRawResp =
+                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let RmaBufferOwner::WriteOnly(filled) = owner else {
+                    unreachable!("WriteOnly owner returned");
+                };
+                let got = resp.bytes_read as usize;
+                if got > step as usize || got > filled.len() {
+                    return Err(ZulufsError::Codec(format!(
+                        "CraqFetchChunkRaw bytes_read {got} exceeds window len {}",
+                        filled.len()
+                    )));
+                }
+                let bytes = filled[..got].to_vec();
+                (resp, bytes)
+            };
+
+            let step_ver = (resp.committed_version, resp.truncate_seq);
+            match first_ver {
+                None => first_ver = Some(step_ver),
+                Some(fv) if fv != step_ver => {
+                    // Concurrent commit mutated the chunk mid-pull: discard torn partial buffer
+                    // and retry from `start_offset` (`B-P0-6`)!
+                    continue 'snapshot_loop;
+                }
+                Some(_) => {}
+            }
+
+            if !step_bytes.is_empty() {
+                let local_cs = wire_to_local_checksums(&resp.checksums, cur_off, &step_bytes)?;
+                local_cs.verify(cur_off, &step_bytes)?;
+                out.extend_from_slice(&step_bytes);
+            }
+
+            let logical_len = resp.logical_byte_len;
+            let bytes_read = resp.bytes_read;
+            last_meta = resp;
+
+            cur_off = cur_off.saturating_add(bytes_read);
+            if bytes_read == 0 || cur_off >= logical_len {
+                return Ok((last_meta, Bytes::from(out)));
+            }
+            if requested_len != u32::MAX {
+                remaining = remaining.saturating_sub(bytes_read);
+                if remaining == 0 {
+                    return Ok((last_meta, Bytes::from(out)));
+                }
+            }
+        }
+    }
+
+    Err(ZulufsError::TransportClosed(
+        "concurrent chunk mutation prevented consistent multi-step CraqFetchChunkRaw snapshot"
+            .into(),
+    ))
+}
+
+impl<K: KvEngine> StorageRpcServer<K> {
+    /// Executes a client write on `Head`:
+    /// - Single-replica chains without `tail_learner` commit directly locally.
+    /// - Multi-replica chains run `Head -> Mid -> Tail` (`ClientHop1 -> ChainHop2 -> TailHop3`)
+    ///   strictly after `SpliceGate`, RAM `CRC32C` verification, and safe sub-block locking!
+    pub(crate) async fn replicate_write_as_head(
+        &self,
+        req: &StorageWriteChunkReq,
+        data: Bytes,
+        checksums: WriteChecksums,
+    ) -> Result<StorageWriteChunkResp> {
+        self.replicate_write_as_head_inner(req, data, checksums, false)
+            .await
+    }
+
+    async fn replicate_write_as_head_inner(
+        &self,
+        req: &StorageWriteChunkReq,
+        data: Bytes,
+        checksums: WriteChecksums,
+        already_locked_full: bool,
+    ) -> Result<StorageWriteChunkResp> {
+        self.validate_head_write(req.chain_id, req.chain_epoch)?;
+        checksums.verify(req.offset, &data)?;
+
+        // B-P0-5 / R7 P0-2: Ensure `Epoch E+1` splice handshake completed and route ALL chains
+        // (including single-replica chains!) through `head_coord` locking, post-NVMe version
+        // stamping, and unconditional `tail_4b_gate` + `validate_tail_not_4b_sealed` fencing!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+
+        // Split writes > 2 MiB into sequential `<= 2 MiB` CRAQ hops so every wire hop satisfies
+        // `<= 2 MiB` `BufClass::Size2M` discipline (`P1-6`), locking `u32::MAX` across the multi-hop
+        // sequence and committing every hop cleanly across `Tail -> Mid -> Head` (`B-P0-1`: zero
+        // stale `v0` hydration on Hop 2, zero Head/Tail commit divergence).
+        let mut cur_off = req.offset;
+        let mut cursor = 0usize;
+        let total = data.len();
+        let multi_hop = total > SUBBLOCK_SIZE_BYTES
+            || (total > 0
+                && (req.offset as usize % SUBBLOCK_SIZE_BYTES) + total > SUBBLOCK_SIZE_BYTES);
+        let _multi_hop_guard = if multi_hop && !already_locked_full {
+            Some(
+                self.head_coord()
+                    .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let locked_full = already_locked_full || _multi_hop_guard.is_some();
+        let mut last_resp;
+
+        loop {
+            let step_len = if total == 0 {
+                0
+            } else {
+                // Align step to 2 MiB sub-block boundary when splitting large writes!
+                let sb_rem = SUBBLOCK_SIZE_BYTES - (cur_off as usize % SUBBLOCK_SIZE_BYTES);
+                (total - cursor).min(sb_rem).min(SUBBLOCK_SIZE_BYTES)
+            };
+            let step_data = if step_len == 0 {
+                Bytes::new()
+            } else {
+                data.slice(cursor..cursor + step_len)
+            };
+            let step_cs = if total <= SUBBLOCK_SIZE_BYTES && cursor == 0 {
+                checksums.clone()
+            } else {
+                WriteChecksums::compute(cur_off, &step_data)
+            };
+            let is_final_hop = cursor + step_len >= total;
+            let resp = self
+                .replicate_single_hop_write_as_head(
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    cur_off,
+                    step_data,
+                    req.truncate_seq,
+                    req.min_valid_truncate_seq,
+                    step_cs,
+                    req.commit_immediately || !is_final_hop,
+                    locked_full,
+                )
+                .await?;
+            last_resp = resp;
+            cursor += step_len;
+            cur_off = cur_off.saturating_add(step_len as u32);
+            if is_final_hop {
+                break;
+            }
+        }
+
+        Ok(last_resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn replicate_single_hop_write_as_head(
+        &self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        chunk_id: ChunkId,
+        offset: u32,
+        data: Bytes,
+        truncate_seq: u32,
+        min_valid_truncate_seq: u32,
+        checksums: WriteChecksums,
+        commit_immediately: bool,
+        already_locked_full: bool,
+    ) -> Result<StorageWriteChunkResp> {
+        // P0-3 / B-P0-4: Acquire sub-block lock and re-verify `compute_safe_lock_mask` until
+        // stable, forcing `u32::MAX` whenever an `O_TRUNC` (`min_valid_truncate_seq`) supersedes
+        // pre-truncate metadata so replacement serializes cleanly across the chain!
+        let mut lock_guard = None;
+        let active_fresh = if already_locked_full {
+            self.validate_head_write(chain_id, chain_epoch)?;
+            let fresh_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                .await?;
+            fresh_meta.filter(|m| m.truncate_seq >= min_valid_truncate_seq)
+        } else {
+            let prior_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                .await?;
+            let supersedes_prior = prior_meta
+                .as_ref()
+                .is_some_and(|m| m.truncate_seq < min_valid_truncate_seq);
+            let active_prior = prior_meta
+                .as_ref()
+                .filter(|m| m.truncate_seq >= min_valid_truncate_seq);
+            let mut lock_mask =
+                compute_safe_lock_mask(active_prior, offset, data.len(), supersedes_prior);
+            loop {
+                let guard = self
+                    .head_coord()
+                    .lock_subblocks(chain_id, chunk_id, lock_mask)
+                    .await;
+                self.validate_head_write(chain_id, chain_epoch)?;
+                let fresh_meta = self
+                    .target()
+                    .meta_store()
+                    .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                    .await?;
+                let supersedes_fresh = fresh_meta
+                    .as_ref()
+                    .is_some_and(|m| m.truncate_seq < min_valid_truncate_seq);
+                let active = fresh_meta
+                    .as_ref()
+                    .filter(|m| m.truncate_seq >= min_valid_truncate_seq);
+                let needed = compute_safe_lock_mask(active, offset, data.len(), supersedes_fresh);
+                if (needed & !lock_mask) == 0 {
+                    lock_guard = Some(guard);
+                    break fresh_meta.filter(|m| m.truncate_seq >= min_valid_truncate_seq);
+                }
+                drop(guard);
+                lock_mask |= needed;
+            }
+        };
+
+        let is_tiny_v1 =
+            active_fresh.is_none() && (offset as usize + data.len()) <= TINY_KV_MAX_BYTES;
+        let sb_mask = touched_subblock_mask(offset, data.len()).max(1);
+
+        // 1. Persist local `Dirty(assigned_version)` on `Head` (`HopChannel::ClientHop1`), stamping
+        //    `(assigned_version, prev_chunk_version)` strictly AFTER slot allocation and NVMe I/O
+        //    succeed so local `ENOSPC`/`EIO` leaves `0` version holes (`P0-2`)!
+        let head_coord = Arc::clone(self.head_coord());
+        let stamper = move |eff_committed: ChunkVersion, alloc_seq: u64| {
+            head_coord.stamp_next_version(
+                chain_id,
+                chunk_id,
+                chain_epoch,
+                eff_committed,
+                alloc_seq,
+                truncate_seq,
+                min_valid_truncate_seq,
+            )
+        };
+        let wreq = DurableWriteReq {
+            chain_id,
+            chunk_id,
+            chain_epoch,
+            offset,
+            data: data.clone(),
+            truncate_seq,
+            min_valid_truncate_seq,
+            checksums: checksums.clone(),
+            commit_immediately: false,
+            hop_channel: HopChannel::ClientHop1,
+            assigned_version: None,
+        };
+        let (local_dirty, prev_chunk_version) = self
+            .target()
+            .write_durable_with_head_stamper(wreq, &stamper)
+            .await?;
+        let assigned_version = local_dirty.version;
+
+        // 2. Forward to downstream peer (next member or `tail_learner` if Head == Tail).
+        let (members, tail_learner) = self.chain_members_and_learner(chain_id, chain_epoch)?;
+        let next_peer_opt = members.get(1).copied();
+
+        let (final_committed_ver, final_tier, final_len, committed) =
+            if let Some(next_tid) = next_peer_opt {
+                self.validate_head_write(chain_id, chain_epoch)?;
+                let next_ep = self.target_endpoint(next_tid)?;
+                let wire_cs = local_to_wire_checksums(&checksums);
+                let fwd_hdr = WireFrameHeader::new(
+                    RpcOpCode::CraqForwardWrite as u16,
+                    0,
+                    0,
+                    chain_epoch,
+                    assigned_version,
+                    0,
+                    0,
+                )
+                .with_chain_scope(chain_id, chain_epoch, false);
+                let resp_bytes = match send_craq_payload_rpc(
+                    self.peer_client(),
+                    self.target().pool(),
+                    HopChannel::ClientHop1,
+                    &next_ep,
+                    fwd_hdr,
+                    &data,
+                    |inline_data, rma_window| {
+                        let fwd_req = CraqForwardWriteReq {
+                            chain_id,
+                            chain_epoch,
+                            chunk_id,
+                            assigned_version,
+                            prev_chunk_version,
+                            offset,
+                            len: data.len() as u32,
+                            subblock_mask: sb_mask,
+                            truncate_seq,
+                            min_valid_truncate_seq,
+                            checksums: wire_cs.clone(),
+                            is_tiny_v1,
+                            commit_immediately,
+                            inline_data,
+                            rma_window,
+                        };
+                        serde_json::to_vec(&fwd_req)
+                            .map(Bytes::from)
+                            .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    },
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(
+                        e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                        | e @ ZulufsError::NoSpaceHard { .. }
+                        | e @ ZulufsError::StaleTruncateSeq { .. }
+                        | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                        | e @ ZulufsError::InvalidArgument(_),
+                    ) => {
+                        self.rollback_whole_chain_from_head(
+                            &next_ep,
+                            chain_id,
+                            chain_epoch,
+                            chunk_id,
+                            min_valid_truncate_seq,
+                            lock_guard.take(),
+                            assigned_version,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let fwd_resp: CraqForwardWriteResp = serde_json::from_slice(&resp_bytes)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+
+                if commit_immediately && !fwd_resp.committed {
+                    // Downstream Tail timed out or was rolled back by a sibling failure: drive
+                    // authoritative Tail-ceiling rollback across Tail -> Mid -> Head (`B-P0-1`)!
+                    self.rollback_whole_chain_from_head(
+                        &next_ep,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        min_valid_truncate_seq,
+                        lock_guard.take(),
+                        assigned_version,
+                    )
+                    .await;
+                    return Err(ZulufsError::TransportClosed(
+                        "CRAQ downstream write did not commit cleanly".into(),
+                    ));
+                }
+
+                if commit_immediately && fwd_resp.committed {
+                    let clean = self
+                        .target()
+                        .commit_clean_up_to_scoped(
+                            chain_id,
+                            chunk_id,
+                            fwd_resp.committed_version,
+                            HopChannel::ClientHop1,
+                        )
+                        .await?;
+                    (
+                        clean.committed_version,
+                        clean.tier,
+                        clean.logical_byte_len,
+                        true,
+                    )
+                } else {
+                    (
+                        assigned_version,
+                        local_dirty.tier,
+                        local_dirty.logical_byte_len,
+                        false,
+                    )
+                }
+            } else if commit_immediately {
+                // Single active member (`Head == Tail`, with or without `tail_learner`): ALWAYS hold
+                // `tail_4b_gate` read guard and validate `validate_tail_not_4b_sealed` across commit +
+                // optional `4b` forward so `E_old -> E_4b -> E_promoted` can never lose a write (`R7 P0-1`)!
+                let _tail_4b_rg = self.tail_4b_gate(chain_id).read_owned().await;
+                if let Err(e) = self.validate_tail_not_4b_sealed(chain_id, chain_epoch, true) {
+                    drop(_tail_4b_rg);
+                    self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                        .await;
+                    return Err(e);
+                }
+                let clean = match self
+                    .target()
+                    .commit_clean_up_to_scoped(
+                        chain_id,
+                        chunk_id,
+                        assigned_version,
+                        HopChannel::ClientHop1,
+                    )
+                    .await
+                {
+                    Ok(c) if c.committed_version >= assigned_version => c,
+                    Ok(_) => {
+                        drop(_tail_4b_rg);
+                        self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                            .await;
+                        return Err(ZulufsError::TransportClosed(
+                            "single-replica CRAQ write did not commit cleanly".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        drop(_tail_4b_rg);
+                        self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                            .await;
+                        return Err(e);
+                    }
+                };
+                if let Some(learner_tid) = tail_learner {
+                    self.forward_write_to_4b_learner_cb(
+                        learner_tid,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        assigned_version,
+                        prev_chunk_version,
+                        offset,
+                        &data,
+                        sb_mask,
+                        truncate_seq,
+                        min_valid_truncate_seq,
+                        &checksums,
+                        is_tiny_v1,
+                    )
+                    .await;
+                }
+                (
+                    clean.committed_version,
+                    clean.tier,
+                    clean.logical_byte_len,
+                    true,
+                )
+            } else {
+                (
+                    assigned_version,
+                    local_dirty.tier,
+                    local_dirty.logical_byte_len,
+                    false,
+                )
+            };
+
+        Ok(StorageWriteChunkResp {
+            chunk_id,
+            version: final_committed_ver,
+            tier: final_tier,
+            logical_byte_len: final_len,
+            committed,
+        })
+    }
+
+    /// Handles `CraqForwardWrite` (`0x0508`) on `Mid`, `Tail`, and `4b. TailSyncing` learner!
+    pub(crate) async fn handle_craq_forward_write(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let req: CraqForwardWriteReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let data = receive_craq_payload(ctx, req.len, &req.inline_data, req.rma_window).await?;
+        let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
+        checksums.verify(req.offset, &data)?;
+
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        let my_tid = self.target_id();
+
+        // Role A: `4b. TailSyncing` learner receiving synchronous forward from `Tail` (`R3 P0-4`).
+        if tail_learner == Some(my_tid) {
+            self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
+            let local_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            let local_committed = local_meta
+                .as_ref()
+                .filter(|m| m.truncate_seq >= req.min_valid_truncate_seq)
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+
+            // R3 P0-4: If `prev_version > local_committed` (or non-zero prev while local is missing),
+            // pull the full authoritative chunk at `>= assigned_version` from `Tail` so intermediate
+            // writes are never lost and the 250ms CB never livelocks!
+            if req.prev_chunk_version > local_committed
+                || (req.prev_chunk_version != ChunkVersion::ZERO
+                    && local_committed == ChunkVersion::ZERO)
+            {
+                let tail_tid = *members.last().ok_or(ZulufsError::StaleChainEpoch {
+                    expected: req.chain_epoch,
+                    actual: req.chain_epoch,
+                })?;
+                let tail_ep = self.target_endpoint(tail_tid)?;
+                let (raw_meta, full_bytes) = fetch_chunk_raw_from_peer(
+                    self.peer_client(),
+                    self.target().pool(),
+                    HopChannel::AdminBg,
+                    &tail_ep,
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    0,
+                    u32::MAX,
+                    req.min_valid_truncate_seq,
+                )
+                .await?;
+                let installed = self
+                    .target()
+                    .install_full_chunk_snapshot_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        raw_meta.committed_version,
+                        raw_meta.truncate_seq,
+                        &full_bytes,
+                        HopChannel::AdminBg,
+                    )
+                    .await?;
+                let resp = CraqForwardWriteResp {
+                    chunk_id: req.chunk_id,
+                    committed_version: installed.committed_version,
+                    clean_subblock_mask: u32::MAX,
+                    tier: installed.tier,
+                    logical_byte_len: installed.logical_byte_len,
+                    committed: true,
+                };
+                return Ok(Bytes::from(
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                ));
+            }
+
+            let wreq = DurableWriteReq {
+                chain_id: req.chain_id,
+                chunk_id: req.chunk_id,
+                chain_epoch: req.chain_epoch,
+                offset: req.offset,
+                data,
+                truncate_seq: req.truncate_seq,
+                min_valid_truncate_seq: req.min_valid_truncate_seq,
+                checksums,
+                commit_immediately: true,
+                hop_channel: HopChannel::AdminBg,
+                assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
+            };
+            let wresp = self.target().write_durable(wreq).await?;
+            let resp = CraqForwardWriteResp {
+                chunk_id: req.chunk_id,
+                committed_version: wresp.version,
+                clean_subblock_mask: req.subblock_mask,
+                tier: wresp.tier,
+                logical_byte_len: wresp.logical_byte_len,
+                committed: true,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        // Role B: Active chain member (`Mid` or `Tail`).
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        // B-P0-5: Ensure `Mid` (and `Tail`) completed `Epoch E+1` splice handshake BEFORE staging
+        // any new-epoch `dsh/` so prior-epoch aborted shadows on `Mid` never cause ghost commits!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+        let Some(pos) = members.iter().position(|&t| t == my_tid) else {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            });
+        };
+        let is_tail = pos + 1 == members.len();
+        let hop = if is_tail {
+            HopChannel::TailHop3
+        } else {
+            HopChannel::ChainHop2
+        };
+
+        // B-P0-2 / R7 P0-1: Refuse staging new writes on `Tail` if `E_4b` is sealed or epoch moved!
+        if is_tail {
+            self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)?;
+        }
+
+        // Persist local `Dirty(assigned_version)` BEFORE forwarding downstream or committing!
+        let wreq = DurableWriteReq {
+            chain_id: req.chain_id,
+            chunk_id: req.chunk_id,
+            chain_epoch: req.chain_epoch,
+            offset: req.offset,
+            data: data.clone(),
+            truncate_seq: req.truncate_seq,
+            min_valid_truncate_seq: req.min_valid_truncate_seq,
+            checksums: checksums.clone(),
+            commit_immediately: false,
+            hop_channel: hop,
+            assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
+        };
+        let local_dirty = self.target().write_durable(wreq).await?;
+
+        if is_tail {
+            if !req.commit_immediately {
+                // B-P2-3: Caller staged a dirty write without immediate CommitClean; keep shadow
+                // uncommitted on `Tail` until a subsequent `commit_immediately` or `CraqCommitClean`.
+                let resp = CraqForwardWriteResp {
+                    chunk_id: req.chunk_id,
+                    committed_version: ChunkVersion::ZERO,
+                    clean_subblock_mask: 0,
+                    tier: local_dirty.tier,
+                    logical_byte_len: local_dirty.logical_byte_len,
+                    committed: false,
+                };
+                return Ok(Bytes::from(
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                ));
+            }
+            // Tail: strictly ordered prefix-complete CommitClean retirement!
+            let fresh = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            let eff_committed = fresh
+                .as_ref()
+                .filter(|m| m.truncate_seq >= req.min_valid_truncate_seq)
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+
+            let ready = self.tail_queue().enqueue_and_drain_contiguous(
+                req.chain_id,
+                req.chunk_id,
+                eff_committed,
+                req.assigned_version,
+                req.prev_chunk_version,
+                req.subblock_mask,
+                req.truncate_seq,
+                req.min_valid_truncate_seq,
+            );
+            let (committed_ver, clean_mask, tier, logical_len, committed) = match ready {
+                Ok((target_ver, mask)) => {
+                    let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+                    if let Err(e) =
+                        self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)
+                    {
+                        let _ = self
+                            .target()
+                            .rollback_specific_dirty_version_scoped(
+                                req.chain_id,
+                                req.chunk_id,
+                                req.assigned_version,
+                            )
+                            .await;
+                        return Err(e);
+                    }
+                    let clean = self
+                        .target()
+                        .commit_clean_up_to_scoped(
+                            req.chain_id,
+                            req.chunk_id,
+                            target_ver,
+                            HopChannel::TailHop3,
+                        )
+                        .await?;
+                    self.tail_queue().mark_committed_and_notify(
+                        req.chain_id,
+                        req.chunk_id,
+                        clean.committed_version,
+                    );
+                    // Synchronous `4b` forwarding with `250 ms` CB (`P0-5`, `P1-4`, `B-P0-2`)!
+                    if let Some(learner_tid) = tail_learner {
+                        self.forward_write_to_4b_learner_cb(
+                            learner_tid,
+                            req.chain_id,
+                            req.chain_epoch,
+                            req.chunk_id,
+                            req.assigned_version,
+                            req.prev_chunk_version,
+                            req.offset,
+                            &data,
+                            req.subblock_mask,
+                            req.truncate_seq,
+                            req.min_valid_truncate_seq,
+                            &checksums,
+                            req.is_tiny_v1,
+                        )
+                        .await;
+                    }
+                    (
+                        clean.committed_version,
+                        mask,
+                        clean.tier,
+                        clean.logical_byte_len,
+                        true,
+                    )
+                }
+                Err(mut wait_notify) => {
+                    // Out-of-order concurrent disjoint `2 MiB` sub-block arrived at `Tail` ahead
+                    // of its predecessor: pin+enable Notify BEFORE checking DB/queue, and actively
+                    // drain any newly contiguous prefix so waiters never stall (`P0-2`)!
+                    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+                        let cur_notify = Arc::clone(&wait_notify);
+                        let mut notified = std::pin::pin!(cur_notify.notified());
+                        notified.as_mut().enable();
+
+                        // R5 P2-1: Check `cur_committed >= req.assigned_version` BEFORE checking
+                        // `is_4b_epoch_sealed` so an already-committed write is never misreported
+                        // as `StaleChainEpoch` if `E_4b` sealed right after a sibling retired it!
+                        let cur = self
+                            .target()
+                            .meta_store()
+                            .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                            .await?;
+                        let cur_committed = cur
+                            .as_ref()
+                            .filter(|m| m.truncate_seq >= req.min_valid_truncate_seq)
+                            .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                        if let Some(m) = cur
+                            && cur_committed >= req.assigned_version
+                        {
+                            let _tail_4b_rg = if tail_learner.is_some() {
+                                Some(self.tail_4b_gate(req.chain_id).read_owned().await)
+                            } else {
+                                None
+                            };
+                            if let Some(learner_tid) = tail_learner
+                                && !self.is_4b_epoch_sealed(req.chain_id, req.chain_epoch)
+                            {
+                                self.forward_write_to_4b_learner_cb(
+                                    learner_tid,
+                                    req.chain_id,
+                                    req.chain_epoch,
+                                    req.chunk_id,
+                                    req.assigned_version,
+                                    req.prev_chunk_version,
+                                    req.offset,
+                                    &data,
+                                    req.subblock_mask,
+                                    req.truncate_seq,
+                                    req.min_valid_truncate_seq,
+                                    &checksums,
+                                    req.is_tiny_v1,
+                                )
+                                .await;
+                            }
+                            break (
+                                m.committed_version,
+                                req.subblock_mask,
+                                m.tier,
+                                m.logical_byte_len,
+                                true,
+                            );
+                        }
+                        if let Err(e) =
+                            self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)
+                        {
+                            let _ = self
+                                .target()
+                                .rollback_specific_dirty_version_scoped(
+                                    req.chain_id,
+                                    req.chunk_id,
+                                    req.assigned_version,
+                                )
+                                .await;
+                            return Err(e);
+                        }
+                        if let Some((target_ver, _mask)) = self.tail_queue().try_drain_contiguous(
+                            req.chain_id,
+                            req.chunk_id,
+                            cur_committed,
+                            req.min_valid_truncate_seq,
+                        ) {
+                            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+                            if let Err(e) = self.validate_tail_not_4b_sealed(
+                                req.chain_id,
+                                req.chain_epoch,
+                                false,
+                            ) {
+                                let _ = self
+                                    .target()
+                                    .rollback_specific_dirty_version_scoped(
+                                        req.chain_id,
+                                        req.chunk_id,
+                                        req.assigned_version,
+                                    )
+                                    .await;
+                                return Err(e);
+                            }
+                            let clean = self
+                                .target()
+                                .commit_clean_up_to_scoped(
+                                    req.chain_id,
+                                    req.chunk_id,
+                                    target_ver,
+                                    HopChannel::TailHop3,
+                                )
+                                .await?;
+                            self.tail_queue().mark_committed_and_notify(
+                                req.chain_id,
+                                req.chunk_id,
+                                clean.committed_version,
+                            );
+                            if clean.committed_version >= req.assigned_version {
+                                if let Some(learner_tid) = tail_learner {
+                                    self.forward_write_to_4b_learner_cb(
+                                        learner_tid,
+                                        req.chain_id,
+                                        req.chain_epoch,
+                                        req.chunk_id,
+                                        req.assigned_version,
+                                        req.prev_chunk_version,
+                                        req.offset,
+                                        &data,
+                                        req.subblock_mask,
+                                        req.truncate_seq,
+                                        req.min_valid_truncate_seq,
+                                        &checksums,
+                                        req.is_tiny_v1,
+                                    )
+                                    .await;
+                                }
+                                break (
+                                    clean.committed_version,
+                                    req.subblock_mask,
+                                    clean.tier,
+                                    clean.logical_byte_len,
+                                    true,
+                                );
+                            }
+                            continue;
+                        }
+                        // If our shadow was rolled back by a whole-chain rollback (`B-P0-2`),
+                        // exit immediately instead of sleeping until the 5 s deadline!
+                        let shadow_still_present = self
+                            .target()
+                            .meta_store()
+                            .scan_dirty_shadows_for_chunk(
+                                &**self.target().kv(),
+                                req.chain_id,
+                                req.chunk_id,
+                            )
+                            .await?
+                            .iter()
+                            .any(|d| d.version == req.assigned_version);
+                        if !shadow_still_present {
+                            break (
+                                cur_committed,
+                                0,
+                                local_dirty.tier,
+                                local_dirty.logical_byte_len,
+                                false,
+                            );
+                        }
+                        let rem =
+                            wait_deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break (
+                                cur_committed,
+                                0,
+                                local_dirty.tier,
+                                local_dirty.logical_byte_len,
+                                false,
+                            );
+                        }
+                        let _ = tokio::time::timeout(rem.min(Duration::from_millis(50)), notified)
+                            .await;
+                        if let Some(n) = self.tail_queue().waiter_for_version(
+                            req.chain_id,
+                            req.chunk_id,
+                            req.assigned_version,
+                        ) {
+                            wait_notify = n;
+                        }
+                    }
+                }
+            };
+
+            let resp = CraqForwardWriteResp {
+                chunk_id: req.chunk_id,
+                committed_version: committed_ver,
+                clean_subblock_mask: clean_mask,
+                tier,
+                logical_byte_len: logical_len,
+                committed,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        // Mid: forward to `members[pos + 1]`, then commit prefix-complete clean on ACK!
+        let next_tid = members[pos + 1];
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        let next_ep = self.target_endpoint(next_tid)?;
+        let fwd_hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardWrite as u16,
+            0,
+            0,
+            req.chain_epoch,
+            req.assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        let resp_bytes = match send_craq_payload_rpc(
+            self.peer_client(),
+            self.target().pool(),
+            HopChannel::ChainHop2,
+            &next_ep,
+            fwd_hdr,
+            &data,
+            |inline_data, rma_window| {
+                let mut next_req = req.clone();
+                next_req.inline_data = inline_data;
+                next_req.rma_window = rma_window;
+                serde_json::to_vec(&next_req)
+                    .map(Bytes::from)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))
+            },
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(
+                e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                | e @ ZulufsError::NoSpaceHard { .. }
+                | e @ ZulufsError::StaleTruncateSeq { .. }
+                | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                | e @ ZulufsError::InvalidArgument(_),
+            ) => {
+                // B-P0-2: Downstream definitely rejected `req.assigned_version` (e.g., Tail ENOSPC):
+                // immediately roll back THIS exact shadow on `Mid` so it can never ghost-commit!
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let downstream: CraqForwardWriteResp =
+            serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+
+        if downstream.committed && downstream.committed_version != ChunkVersion::ZERO {
+            let _ = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    downstream.committed_version,
+                    HopChannel::ChainHop2,
+                )
+                .await?;
+        } else if req.commit_immediately && !downstream.committed {
+            let _ = self
+                .target()
+                .rollback_specific_dirty_version_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    req.assigned_version,
+                )
+                .await;
+        }
+        Ok(resp_bytes)
+    }
+
+    /// Synchronous `250 ms` circuit-breaker forward from `Tail` to `4b. TailSyncing` learner (`P0-5`, `P1-2`).
+    /// Uses `HopChannel::AdminBg` and detaches asynchronously via `PlacementDetachTailLearner` (`0x020C`)
+    /// so slow/stalled learners NEVER starve `TailHop3` or block foreground writes!
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_write_to_4b_learner_cb(
+        &self,
+        learner_tid: TargetId,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        chunk_id: ChunkId,
+        assigned_version: ChunkVersion,
+        prev_chunk_version: ChunkVersion,
+        offset: u32,
+        data: &[u8],
+        subblock_mask: u32,
+        truncate_seq: u32,
+        min_valid_truncate_seq: u32,
+        checksums: &WriteChecksums,
+        is_tiny_v1: bool,
+    ) {
+        if self.is_4b_learner_detached(chain_id, chain_epoch, learner_tid) {
+            return;
+        }
+        let Ok(learner_ep) = self.target_endpoint(learner_tid) else {
+            self.spawn_detach_slow_4b_learner(
+                chain_id,
+                chain_epoch,
+                learner_tid,
+                "learner endpoint missing",
+            );
+            return;
+        };
+        let wire_cs = local_to_wire_checksums(checksums);
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardWrite as u16,
+            0,
+            0,
+            chain_epoch,
+            assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(chain_id, chain_epoch, false);
+        let fut = send_craq_payload_rpc(
+            self.peer_client(),
+            self.target().pool(),
+            HopChannel::AdminBg,
+            &learner_ep,
+            hdr,
+            data,
+            |inline_data, rma_window| {
+                let fwd = CraqForwardWriteReq {
+                    chain_id,
+                    chain_epoch,
+                    chunk_id,
+                    assigned_version,
+                    prev_chunk_version,
+                    offset,
+                    len: data.len() as u32,
+                    subblock_mask,
+                    truncate_seq,
+                    min_valid_truncate_seq,
+                    checksums: wire_cs.clone(),
+                    is_tiny_v1,
+                    commit_immediately: true,
+                    inline_data,
+                    rma_window,
+                };
+                serde_json::to_vec(&fwd)
+                    .map(Bytes::from)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))
+            },
+        );
+        match tokio::time::timeout(TAIL_LEARNER_CB_TIMEOUT, fut).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                self.spawn_detach_slow_4b_learner(
+                    chain_id,
+                    chain_epoch,
+                    learner_tid,
+                    &format!("4b forward error: {e}"),
+                );
+            }
+            Err(_) => {
+                self.spawn_detach_slow_4b_learner(
+                    chain_id,
+                    chain_epoch,
+                    learner_tid,
+                    "4b forward exceeded 250ms CB timeout",
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn detach_slow_4b_learner(
+        &self,
+        chain_id: ChainId,
+        learner_target: TargetId,
+        reason: &str,
+    ) {
+        let req = DetachTailLearnerReq {
+            chain_id,
+            learner_target,
+            reason: reason.to_owned(),
+        };
+        let _ = self
+            .call_meta_leader_public::<_, DetachTailLearnerResp>(
+                RpcOpCode::PlacementDetachTailLearner,
+                &req,
+            )
+            .await;
+    }
+
+    async fn send_chain_rollback_uncommitted(
+        &self,
+        next_ep: &EndpointAddr,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        chunk_id: ChunkId,
+        committed_ceiling: ChunkVersion,
+    ) -> Result<ChunkVersion> {
+        let req = CraqCommitCleanReq {
+            chain_id,
+            chain_epoch,
+            chunk_id,
+            committed_version: committed_ceiling,
+            clean_subblock_mask: 0,
+            rollback_uncommitted_above: true,
+        };
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqCommitClean as u16,
+            0,
+            0,
+            chain_epoch,
+            committed_ceiling,
+            0,
+            0,
+        )
+        .with_chain_scope(chain_id, chain_epoch, false);
+        let payload =
+            Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let raw = self.peer_client().call_rpc(next_ep, hdr, payload).await?;
+        let resp: CraqCommitCleanResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        Ok(resp.committed_version)
+    }
+
+    /// Cleans up uncommitted shadows and reseeds `head_coord` on a single-replica (`Head == Tail`)
+    /// failure, atomically upgrading any partial sub-block lock to `u32::MAX` first so concurrent
+    /// disjoint-2 MiB siblings drain without leaving predecessor gaps (`R8 P0-1`).
+    async fn rollback_single_replica_head(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        lock_guard: Option<SubblockLockGuard>,
+    ) {
+        let _full_guard = match lock_guard {
+            Some(g) => Some(self.head_coord().upgrade_to_full(g).await),
+            None => None,
+        };
+        let local_committed = self
+            .target()
+            .rollback_uncommitted_above_local_scoped(chain_id, chunk_id, ChunkVersion::ZERO)
+            .await
+            .map_or(ChunkVersion::ZERO, |(_, v)| v);
+        let cur_tseq = self
+            .target()
+            .meta_store()
+            .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |m| m.truncate_seq);
+        self.head_coord()
+            .reseed_version(chain_id, chunk_id, local_committed, cur_tseq);
+    }
+
+    /// Drives authoritative `Tail`-ceiling rollback across `Tail -> Mid -> Head` (`B-P0-1`, `R6 P0-2`):
+    /// 1. When partial `lock_guard` is held (siblings may be in flight), sends a wakeup probe with
+    ///    ceiling `failed_version - 1` so parked waiters `>= failed_version` wake without touching
+    ///    any earlier in-flight sibling `< failed_version`.
+    /// 2. Atomically upgrades `lock_guard` via `upgrade_to_full` (blocking newcomers while active
+    ///    siblings drain).
+    /// 3. Executes the final `Tail`-authoritative reconciliation (`committed_version = ZERO`):
+    ///    commits local shadows `<= tail_committed`, rolls back strictly `> tail_committed`,
+    ///    repairs from `Tail` snapshot if `local_ver < tail_committed`, and reseeds `head_coord`.
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_whole_chain_from_head(
+        &self,
+        next_ep: &EndpointAddr,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        chunk_id: ChunkId,
+        min_valid_truncate_seq: u32,
+        lock_guard: Option<SubblockLockGuard>,
+        failed_version: ChunkVersion,
+    ) {
+        let _full_guard = if let Some(g) = lock_guard {
+            if failed_version != ChunkVersion::ZERO {
+                let wakeup_ceiling = ChunkVersion::new(
+                    failed_version.epoch,
+                    zulufs_common::SliceSeq(failed_version.seq.0.saturating_sub(1)),
+                );
+                let _ = self
+                    .send_chain_rollback_uncommitted(
+                        next_ep,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        wakeup_ceiling,
+                    )
+                    .await;
+            }
+            Some(self.head_coord().upgrade_to_full(g).await)
+        } else {
+            None
+        };
+        match self
+            .send_chain_rollback_uncommitted(
+                next_ep,
+                chain_id,
+                chain_epoch,
+                chunk_id,
+                ChunkVersion::ZERO,
+            )
+            .await
+        {
+            Ok(tail_committed) => {
+                if tail_committed != ChunkVersion::ZERO {
+                    match self
+                        .target()
+                        .commit_clean_up_to_scoped(
+                            chain_id,
+                            chunk_id,
+                            tail_committed,
+                            HopChannel::ClientHop1,
+                        )
+                        .await
+                    {
+                        Ok(_)
+                        | Err(ZulufsError::ChunkNotFound(_))
+                        | Err(ZulufsError::InvalidArgument(_)) => {}
+                        Err(_) => {}
+                    }
+                }
+                let _ = self
+                    .target()
+                    .rollback_dirty_above_scoped(chain_id, chunk_id, tail_committed)
+                    .await;
+                // R6 P0-2: If `Head` still trails `tail_committed` (e.g., an earlier sibling
+                // committed on `Tail` without committing on `Head`), repair from `Tail` snapshot!
+                let local_after = self
+                    .target()
+                    .meta_store()
+                    .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let local_ver = local_after
+                    .as_ref()
+                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                if local_ver < tail_committed
+                    && let Ok((members, _)) = self.chain_members_and_learner(chain_id, chain_epoch)
+                    && let Some(&tail_tid) = members.last()
+                    && tail_tid != self.target_id()
+                    && let Ok(tail_ep) = self.target_endpoint(tail_tid)
+                    && let Ok((raw_meta, bytes)) = fetch_chunk_raw_from_peer(
+                        self.peer_client(),
+                        self.target().pool(),
+                        HopChannel::AdminBg,
+                        &tail_ep,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        0,
+                        u32::MAX,
+                        0,
+                    )
+                    .await
+                {
+                    let _ = self
+                        .target()
+                        .install_full_chunk_snapshot_scoped(
+                            chain_id,
+                            chunk_id,
+                            raw_meta.committed_version,
+                            raw_meta.truncate_seq,
+                            &bytes,
+                            HopChannel::AdminBg,
+                        )
+                        .await;
+                }
+                let cur_meta = self
+                    .target()
+                    .meta_store()
+                    .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let cur_ver = cur_meta
+                    .as_ref()
+                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                let cur_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
+                self.head_coord().reseed_version(
+                    chain_id,
+                    chunk_id,
+                    cur_ver.max(tail_committed),
+                    cur_tseq,
+                );
+            }
+            Err(_) => {
+                // Downstream unreachable/stale-epoch: remove our definitely-uncommitted shadow,
+                // and reseed `head_coord` only if no other local shadows remain.
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(chain_id, chunk_id, failed_version)
+                    .await;
+                let remaining_dsh = self
+                    .target()
+                    .meta_store()
+                    .scan_dirty_shadows_for_chunk(&**self.target().kv(), chain_id, chunk_id)
+                    .await
+                    .unwrap_or_default();
+                if remaining_dsh.is_empty() {
+                    let cur_meta = self
+                        .target()
+                        .meta_store()
+                        .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let local_ver = cur_meta
+                        .as_ref()
+                        .filter(|m| m.truncate_seq >= min_valid_truncate_seq)
+                        .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                    let local_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
+                    self.head_coord()
+                        .reseed_version(chain_id, chunk_id, local_ver, local_tseq);
+                }
+            }
+        }
+    }
+
+    /// Handles explicit `CraqCommitClean` (`0x0509`), including `Tail`-authoritative whole-chain
+    /// uncommitted-shadow rollback (`req.rollback_uncommitted_above == true`, `B-P0-1`) forwarded
+    /// `Mid -> Tail` with commit-then-rollback reconciliation on the return path!
+    pub(crate) async fn handle_craq_commit_clean(&self, payload: Bytes) -> Result<Bytes> {
+        let req: CraqCommitCleanReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        let pos = members.iter().position(|&t| t == self.target_id()).ok_or(
+            ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            },
+        )?;
+        let committed_version = if req.rollback_uncommitted_above {
+            if let Some(&next_tid) = members.get(pos + 1) {
+                let next_ep = self.target_endpoint(next_tid)?;
+                let tail_committed = self
+                    .send_chain_rollback_uncommitted(
+                        &next_ep,
+                        req.chain_id,
+                        req.chain_epoch,
+                        req.chunk_id,
+                        req.committed_version,
+                    )
+                    .await?;
+                if tail_committed != ChunkVersion::ZERO {
+                    match self
+                        .target()
+                        .commit_clean_up_to_scoped(
+                            req.chain_id,
+                            req.chunk_id,
+                            tail_committed,
+                            HopChannel::ChainHop2,
+                        )
+                        .await
+                    {
+                        Ok(_)
+                        | Err(ZulufsError::ChunkNotFound(_))
+                        | Err(ZulufsError::InvalidArgument(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                // R6 P0-2: Respect `req.committed_version` floor during pre-upgrade wakeup probes
+                // so earlier in-flight siblings `< failed_version` are NEVER deleted on `Mid`!
+                let effective_ceiling = tail_committed.max(req.committed_version);
+                let _ = self
+                    .target()
+                    .rollback_dirty_above_scoped(req.chain_id, req.chunk_id, effective_ceiling)
+                    .await?;
+                // On the final authoritative pass (`req.committed_version == ZERO`), if `Mid`
+                // still trails `tail_committed`, pull & install authoritative snapshot from `Tail`!
+                if req.committed_version == ChunkVersion::ZERO
+                    && tail_committed != ChunkVersion::ZERO
+                {
+                    let local_ver = self
+                        .target()
+                        .meta_store()
+                        .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                        .await?
+                        .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                    if local_ver < tail_committed
+                        && let Some(&tail_tid) = members.last()
+                    {
+                        let tail_ep = self.target_endpoint(tail_tid)?;
+                        let (raw_meta, bytes) = fetch_chunk_raw_from_peer(
+                            self.peer_client(),
+                            self.target().pool(),
+                            HopChannel::AdminBg,
+                            &tail_ep,
+                            req.chain_id,
+                            req.chain_epoch,
+                            req.chunk_id,
+                            0,
+                            u32::MAX,
+                            0,
+                        )
+                        .await?;
+                        let _ = self
+                            .target()
+                            .install_full_chunk_snapshot_scoped(
+                                req.chain_id,
+                                req.chunk_id,
+                                raw_meta.committed_version,
+                                raw_meta.truncate_seq,
+                                &bytes,
+                                HopChannel::AdminBg,
+                            )
+                            .await?;
+                    }
+                }
+                if req.committed_version == ChunkVersion::ZERO {
+                    self.tail_queue().reset_chunk(req.chain_id, req.chunk_id);
+                } else {
+                    self.tail_queue()
+                        .prune_above(req.chain_id, req.chunk_id, effective_ceiling);
+                }
+                tail_committed
+            } else {
+                // R6 P0-2: Read `local_committed` and roll back strictly `> local_committed.max(req.committed_version)`
+                // atomically under `slice.state.lock()` on `Tail`!
+                let (_dropped, local_committed) = self
+                    .target()
+                    .rollback_uncommitted_above_local_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.committed_version,
+                    )
+                    .await?;
+                if req.committed_version == ChunkVersion::ZERO {
+                    self.tail_queue().reset_chunk(req.chain_id, req.chunk_id);
+                } else {
+                    self.tail_queue().prune_above(
+                        req.chain_id,
+                        req.chunk_id,
+                        local_committed.max(req.committed_version),
+                    );
+                }
+                local_committed
+            }
+        } else if let Some(&next_tid) = members.get(pos + 1) {
+            ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+            let next_ep = self.target_endpoint(next_tid)?;
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::CraqCommitClean as u16,
+                0,
+                0,
+                req.chain_epoch,
+                req.committed_version,
+                0,
+                0,
+            )
+            .with_chain_scope(req.chain_id, req.chain_epoch, false);
+            let raw = self.peer_client().call_rpc(&next_ep, hdr, payload).await?;
+            let downstream: CraqCommitCleanResp =
+                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let target_ver = if downstream.committed_version != ChunkVersion::ZERO {
+                downstream.committed_version
+            } else {
+                req.committed_version
+            };
+            let clean = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    target_ver,
+                    HopChannel::ChainHop2,
+                )
+                .await?;
+            clean.committed_version
+        } else {
+            // R5 P1-2 / R7 P0-1: Unconditionally enforce `ensure_chain_spliced`, `tail_4b_gate`,
+            // `validate_tail_not_4b_sealed`, and optional `4b` reconciliation on `Tail`!
+            ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+            self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)?;
+            let clean = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    req.committed_version,
+                    HopChannel::TailHop3,
+                )
+                .await?;
+            self.tail_queue().mark_committed_and_notify(
+                req.chain_id,
+                req.chunk_id,
+                clean.committed_version,
+            );
+            if let Some(learner_tid) = tail_learner {
+                // Trigger gap-fill snapshot install on `4b` learner under `250 ms` CB (`prev == committed_version`
+                // forces full-chunk pull from `Tail` whenever `learner` trails `clean.committed_version`)!
+                let empty_cs = WriteChecksums::compute(0, &[]);
+                self.forward_write_to_4b_learner_cb(
+                    learner_tid,
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    clean.committed_version,
+                    clean.committed_version,
+                    0,
+                    &[],
+                    u32::MAX,
+                    clean.truncate_seq,
+                    clean.truncate_seq,
+                    &empty_cs,
+                    false,
+                )
+                .await;
+            }
+            clean.committed_version
+        };
+        let resp = CraqCommitCleanResp {
+            applied: true,
+            committed_version,
+        };
+        Ok(Bytes::from(
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+        ))
+    }
+
+    /// Replicates `StorageTruncateChunk` (`Head -> Mid -> Tail` + `4b` `250 ms` CB).
+    pub(crate) async fn replicate_truncate_as_head(
+        &self,
+        req: &StorageTruncateChunkReq,
+    ) -> Result<StorageTruncateChunkResp> {
+        // P1-3: Block `read_only_degraded` and stale/non-Head truncate requests!
+        self.validate_head_write(req.chain_id, req.chain_epoch)?;
+        // B-P0-5 / R7 P0-2: Ensure splice completed and route single-replica chains through
+        // `head_coord` + `tail_4b_gate` + `validate_tail_not_4b_sealed`!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+
+        let _guard = self
+            .head_coord()
+            .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
+            .await;
+        // Re-validate lease/epoch under lock (`P1-3`).
+        self.validate_head_write(req.chain_id, req.chain_epoch)?;
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+
+        let mut active_dsh = self
+            .target()
+            .meta_store()
+            .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+            .await?;
+        // B-P0-1: Under `u32::MAX` lock, zero sibling writes are active on `Head`; reconcile any
+        // leftover dirty shadows against authoritative `Tail` before stamping `Truncate`!
+        if !active_dsh.is_empty() {
+            if let Some(&next_tid) = members.get(1)
+                && let Ok(next_ep) = self.target_endpoint(next_tid)
+            {
+                self.rollback_whole_chain_from_head(
+                    &next_ep,
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    0,
+                    None,
+                    ChunkVersion::ZERO,
+                )
+                .await;
+            } else if members.len() <= 1 {
+                let _ = self
+                    .target()
+                    .rollback_uncommitted_above_local_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        ChunkVersion::ZERO,
+                    )
+                    .await;
+            }
+            active_dsh = self
+                .target()
+                .meta_store()
+                .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+        }
+        let fresh = self
+            .target()
+            .meta_store()
+            .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+            .await?;
+        if fresh.is_none() && active_dsh.is_empty() {
+            return Err(ZulufsError::ChunkNotFound(req.chunk_id));
+        }
+        // B-P2-2: Check tombstone/frozen BEFORE stamping `head_coord` so failed staging leaves 0 version holes!
+        if let Some(ref m) = fresh
+            && (m.state_flags & (CHUNK_STATE_REDIRECTED_TOMBSTONE | CHUNK_STATE_WRITE_FROZEN)) != 0
+        {
+            let new_chain_id = self
+                .target()
+                .meta_store()
+                .get_redirect_hint(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                chunk_id: req.chunk_id,
+                new_chain_id,
+            });
+        }
+        if let Some(ref m) = fresh
+            && active_dsh.is_empty()
+            && ((req.truncate_seq > 0 && req.truncate_seq <= m.truncate_seq)
+                || req.new_len >= m.logical_byte_len)
+        {
+            return Ok(StorageTruncateChunkResp {
+                old_len: m.logical_byte_len,
+                new_len: m.logical_byte_len,
+                freed_2m_subblocks: 0,
+                zeroed_4k_sectors: 0,
+            });
+        }
+        let old_len = fresh.as_ref().map_or(0, |m| m.logical_byte_len);
+        let old_sb_count = fresh
+            .as_ref()
+            .map_or(0, |m| m.subblock_valid_bitmap.count_ones());
+        let eff_committed = fresh
+            .as_ref()
+            .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+        let fresh_tseq = fresh.as_ref().map_or(0, |m| m.truncate_seq);
+        let alloc_seq = self
+            .target()
+            .allocate_slice_seq_for_chunk(req.chunk_id)
+            .await?;
+        let (assigned_version, prev_chunk_version) = self.head_coord().stamp_next_version(
+            req.chain_id,
+            req.chunk_id,
+            req.chain_epoch,
+            eff_committed,
+            alloc_seq,
+            req.truncate_seq,
+            0,
+        );
+
+        if let Err(err) = self
+            .target()
+            .stage_dirty_truncate_scoped(
+                req.chain_id,
+                req.chunk_id,
+                assigned_version,
+                prev_chunk_version,
+                req.new_len,
+                req.truncate_seq,
+                0,
+            )
+            .await
+        {
+            self.head_coord()
+                .reseed_version(req.chain_id, req.chunk_id, eff_committed, fresh_tseq);
+            return Err(err);
+        }
+
+        if let Some(&next_tid) = members.get(1) {
+            let next_ep = self.target_endpoint(next_tid)?;
+            let fwd = CraqForwardTruncateReq {
+                chain_id: req.chain_id,
+                chain_epoch: req.chain_epoch,
+                chunk_id: req.chunk_id,
+                assigned_version,
+                prev_chunk_version,
+                new_len: req.new_len,
+                truncate_seq: req.truncate_seq,
+                min_valid_truncate_seq: 0,
+            };
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::CraqForwardTruncate as u16,
+                0,
+                0,
+                req.chain_epoch,
+                assigned_version,
+                0,
+                0,
+            )
+            .with_chain_scope(req.chain_id, req.chain_epoch, false);
+            let raw = match self
+                .peer_client()
+                .call_rpc(
+                    &next_ep,
+                    hdr,
+                    Bytes::from(
+                        serde_json::to_vec(&fwd).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    ),
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(
+                    e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                    | e @ ZulufsError::NoSpaceHard { .. }
+                    | e @ ZulufsError::StaleTruncateSeq { .. }
+                    | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                    | e @ ZulufsError::InvalidArgument(_)
+                    | e @ ZulufsError::ChunkNotFound(_),
+                ) => {
+                    self.rollback_whole_chain_from_head(
+                        &next_ep,
+                        req.chain_id,
+                        req.chain_epoch,
+                        req.chunk_id,
+                        0,
+                        None,
+                        assigned_version,
+                    )
+                    .await;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let resp: CraqForwardTruncateResp =
+                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let _ = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    resp.committed_version,
+                    HopChannel::ClientHop1,
+                )
+                .await?;
+            Ok(StorageTruncateChunkResp {
+                old_len,
+                new_len: resp.new_len,
+                freed_2m_subblocks: resp.freed_2m_subblocks,
+                zeroed_4k_sectors: resp.zeroed_4k_sectors,
+            })
+        } else {
+            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+            if let Err(e) = self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, true) {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        assigned_version,
+                    )
+                    .await;
+                self.head_coord().reseed_version(
+                    req.chain_id,
+                    req.chunk_id,
+                    eff_committed,
+                    fresh_tseq,
+                );
+                return Err(e);
+            }
+            let clean = match self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    assigned_version,
+                    HopChannel::ClientHop1,
+                )
+                .await
+            {
+                Ok(c) if c.committed_version >= assigned_version => c,
+                Ok(c) => {
+                    let _ = self
+                        .target()
+                        .rollback_specific_dirty_version_scoped(
+                            req.chain_id,
+                            req.chunk_id,
+                            assigned_version,
+                        )
+                        .await;
+                    self.head_coord().reseed_version(
+                        req.chain_id,
+                        req.chunk_id,
+                        eff_committed,
+                        fresh_tseq,
+                    );
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "CRAQ single-member truncate predecessor gap at {assigned_version:?} (committed {:?})",
+                        c.committed_version
+                    )));
+                }
+                Err(e) => {
+                    let _ = self
+                        .target()
+                        .rollback_specific_dirty_version_scoped(
+                            req.chain_id,
+                            req.chunk_id,
+                            assigned_version,
+                        )
+                        .await;
+                    self.head_coord().reseed_version(
+                        req.chain_id,
+                        req.chunk_id,
+                        eff_committed,
+                        fresh_tseq,
+                    );
+                    return Err(e);
+                }
+            };
+            let freed_2m_subblocks =
+                old_sb_count.saturating_sub(clean.subblock_valid_bitmap.count_ones());
+            if let Some(learner_tid) = tail_learner {
+                self.forward_truncate_to_4b_learner_cb(
+                    learner_tid,
+                    &CraqForwardTruncateReq {
+                        chain_id: req.chain_id,
+                        chain_epoch: req.chain_epoch,
+                        chunk_id: req.chunk_id,
+                        assigned_version,
+                        prev_chunk_version,
+                        new_len: req.new_len,
+                        truncate_seq: req.truncate_seq,
+                        min_valid_truncate_seq: 0,
+                    },
+                )
+                .await;
+            }
+            Ok(StorageTruncateChunkResp {
+                old_len,
+                new_len: clean.logical_byte_len,
+                freed_2m_subblocks,
+                zeroed_4k_sectors: 0,
+            })
+        }
+    }
+
+    pub(crate) async fn handle_craq_forward_truncate(&self, payload: Bytes) -> Result<Bytes> {
+        let req: CraqForwardTruncateReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        let my_tid = self.target_id();
+
+        if tail_learner == Some(my_tid) {
+            self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
+            let local_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            let local_committed = local_meta
+                .as_ref()
+                .filter(|m| m.truncate_seq >= req.min_valid_truncate_seq)
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+            // P1-2: Gap-fill `4b` learner from `Tail` when `prev_chunk_version` trails local state!
+            if req.prev_chunk_version > local_committed
+                || (req.prev_chunk_version != ChunkVersion::ZERO
+                    && local_committed == ChunkVersion::ZERO)
+            {
+                let tail_tid = *members.last().ok_or(ZulufsError::StaleChainEpoch {
+                    expected: req.chain_epoch,
+                    actual: req.chain_epoch,
+                })?;
+                let tail_ep = self.target_endpoint(tail_tid)?;
+                match fetch_chunk_raw_from_peer(
+                    self.peer_client(),
+                    self.target().pool(),
+                    HopChannel::AdminBg,
+                    &tail_ep,
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    0,
+                    u32::MAX,
+                    req.min_valid_truncate_seq,
+                )
+                .await
+                {
+                    Ok((raw_meta, full_bytes)) => {
+                        let installed = self
+                            .target()
+                            .install_full_chunk_snapshot_scoped(
+                                req.chain_id,
+                                req.chunk_id,
+                                raw_meta.committed_version,
+                                raw_meta.truncate_seq,
+                                &full_bytes,
+                                HopChannel::AdminBg,
+                            )
+                            .await?;
+                        let resp = CraqForwardTruncateResp {
+                            old_len: installed.logical_byte_len,
+                            new_len: installed.logical_byte_len,
+                            freed_2m_subblocks: 0,
+                            zeroed_4k_sectors: 0,
+                            committed_version: installed.committed_version,
+                        };
+                        return Ok(Bytes::from(
+                            serde_json::to_vec(&resp)
+                                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                        ));
+                    }
+                    Err(ZulufsError::ChunkNotFound(_)) => {
+                        let _ = self
+                            .target()
+                            .delete_chunk_if_seq_lt_scoped(req.chain_id, req.chunk_id, None)
+                            .await?;
+                        let resp = CraqForwardTruncateResp {
+                            old_len: 0,
+                            new_len: 0,
+                            freed_2m_subblocks: 0,
+                            zeroed_4k_sectors: 0,
+                            committed_version: req.assigned_version,
+                        };
+                        return Ok(Bytes::from(
+                            serde_json::to_vec(&resp)
+                                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            self.target()
+                .stage_dirty_truncate_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    req.assigned_version,
+                    req.prev_chunk_version,
+                    req.new_len,
+                    req.truncate_seq,
+                    req.min_valid_truncate_seq,
+                )
+                .await?;
+            let clean = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    req.assigned_version,
+                    HopChannel::AdminBg,
+                )
+                .await?;
+            let resp = CraqForwardTruncateResp {
+                old_len: clean.logical_byte_len,
+                new_len: clean.logical_byte_len,
+                freed_2m_subblocks: 0,
+                zeroed_4k_sectors: 0,
+                committed_version: clean.committed_version,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        // B-P0-5: Ensure `Mid`/`Tail` completed `Epoch E+1` splice before staging `Truncate`!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+        let Some(pos) = members.iter().position(|&t| t == my_tid) else {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            });
+        };
+        let is_tail = pos + 1 == members.len();
+        let hop = if is_tail {
+            HopChannel::TailHop3
+        } else {
+            HopChannel::ChainHop2
+        };
+
+        if is_tail {
+            self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)?;
+        }
+
+        self.target()
+            .stage_dirty_truncate_scoped(
+                req.chain_id,
+                req.chunk_id,
+                req.assigned_version,
+                req.prev_chunk_version,
+                req.new_len,
+                req.truncate_seq,
+                req.min_valid_truncate_seq,
+            )
+            .await?;
+
+        if is_tail {
+            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+            if let Err(e) = self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false) {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(e);
+            }
+            let pre_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            let pre_len = pre_meta.as_ref().map_or(0, |m| m.logical_byte_len);
+            let old_sb_count = pre_meta
+                .as_ref()
+                .map_or(0, |m| m.subblock_valid_bitmap.count_ones());
+            let clean = self
+                .target()
+                .commit_clean_up_to_scoped(req.chain_id, req.chunk_id, req.assigned_version, hop)
+                .await?;
+            // B-P0-1: Verify `req.assigned_version` was actually retired (no predecessor gap)!
+            if clean.committed_version < req.assigned_version {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "CRAQ Tail truncate predecessor gap at {:?} (committed {:?})",
+                    req.assigned_version, clean.committed_version
+                )));
+            }
+            self.tail_queue().mark_committed_and_notify(
+                req.chain_id,
+                req.chunk_id,
+                clean.committed_version,
+            );
+            let freed_2m_subblocks =
+                old_sb_count.saturating_sub(clean.subblock_valid_bitmap.count_ones());
+            if let Some(learner_tid) = tail_learner {
+                self.forward_truncate_to_4b_learner_cb(learner_tid, &req)
+                    .await;
+            }
+            let resp = CraqForwardTruncateResp {
+                old_len: pre_len,
+                new_len: clean.logical_byte_len,
+                freed_2m_subblocks,
+                zeroed_4k_sectors: 0,
+                committed_version: clean.committed_version,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardTruncate as u16,
+            0,
+            0,
+            req.chain_epoch,
+            req.assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        let raw = match self.peer_client().call_rpc(&next_ep, hdr, payload).await {
+            Ok(b) => b,
+            Err(
+                e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                | e @ ZulufsError::NoSpaceHard { .. }
+                | e @ ZulufsError::StaleTruncateSeq { .. }
+                | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                | e @ ZulufsError::InvalidArgument(_)
+                | e @ ZulufsError::ChunkNotFound(_),
+            ) => {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let downstream: CraqForwardTruncateResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let _ = self
+            .target()
+            .commit_clean_up_to_scoped(
+                req.chain_id,
+                req.chunk_id,
+                downstream.committed_version,
+                hop,
+            )
+            .await?;
+        Ok(raw)
+    }
+
+    async fn forward_truncate_to_4b_learner_cb(
+        &self,
+        learner_tid: TargetId,
+        req: &CraqForwardTruncateReq,
+    ) {
+        if self.is_4b_learner_detached(req.chain_id, req.chain_epoch, learner_tid) {
+            return;
+        }
+        let Ok(learner_ep) = self.target_endpoint(learner_tid) else {
+            self.spawn_detach_slow_4b_learner(
+                req.chain_id,
+                req.chain_epoch,
+                learner_tid,
+                "learner endpoint missing",
+            );
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(req) else {
+            return;
+        };
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardTruncate as u16,
+            0,
+            0,
+            req.chain_epoch,
+            req.assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        if !matches!(
+            tokio::time::timeout(
+                TAIL_LEARNER_CB_TIMEOUT,
+                self.peer_client()
+                    .call_rpc(&learner_ep, hdr, Bytes::from(payload)),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            self.spawn_detach_slow_4b_learner(
+                req.chain_id,
+                req.chain_epoch,
+                learner_tid,
+                "4b forward truncate exceeded 250ms CB or failed",
+            );
+        }
+    }
+
+    /// Replicates `StorageDeleteChunk` (`Head -> Mid -> Tail` + `4b` `250 ms` CB).
+    pub(crate) async fn replicate_delete_as_head(
+        &self,
+        req: &StorageDeleteChunkReq,
+    ) -> Result<StorageDeleteChunkResp> {
+        self.replicate_delete_as_head_inner(req, false).await
+    }
+
+    async fn replicate_delete_as_head_inner(
+        &self,
+        req: &StorageDeleteChunkReq,
+        already_locked_full: bool,
+    ) -> Result<StorageDeleteChunkResp> {
+        // B-P0-5 / R7 P0-2: Ensure splice completed and route ALL chains (including single-replica)
+        // through `head_coord` + `tail_4b_gate` + `validate_tail_not_4b_sealed`!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+
+        let _guard = if already_locked_full {
+            None
+        } else {
+            Some(
+                self.head_coord()
+                    .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
+                    .await,
+            )
+        };
+        // Re-validate lease + Head membership at exact epoch under lock (`P1-3`).
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        if members.first() != Some(&self.target_id()) {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            });
+        }
+
+        let mut active_dsh = self
+            .target()
+            .meta_store()
+            .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+            .await?;
+        // B-P0-1: Under `u32::MAX` lock, reconcile any leftover dirty shadows against `Tail` first!
+        if !active_dsh.is_empty() {
+            if let Some(&next_tid) = members.get(1)
+                && let Ok(next_ep) = self.target_endpoint(next_tid)
+            {
+                self.rollback_whole_chain_from_head(
+                    &next_ep,
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    0,
+                    None,
+                    ChunkVersion::ZERO,
+                )
+                .await;
+            } else if members.len() <= 1 {
+                let _ = self
+                    .target()
+                    .rollback_uncommitted_above_local_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        ChunkVersion::ZERO,
+                    )
+                    .await;
+            }
+            active_dsh = self
+                .target()
+                .meta_store()
+                .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+        }
+        let fresh = self
+            .target()
+            .meta_store()
+            .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+            .await?;
+        if fresh.is_none() && active_dsh.is_empty() {
+            return Ok(StorageDeleteChunkResp { deleted: false });
+        }
+        // B-P2-2: Check conditional-delete tombstone fence BEFORE stamping `head_coord`!
+        if req.cutoff_truncate_seq.is_some()
+            && let Some(ref m) = fresh
+            && (m.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0
+        {
+            let new_chain_id = self
+                .target()
+                .meta_store()
+                .get_redirect_hint(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                chunk_id: req.chunk_id,
+                new_chain_id,
+            });
+        }
+        if let Some(ref m) = fresh
+            && active_dsh.is_empty()
+            && req.cutoff_truncate_seq.is_some_and(|c| m.truncate_seq >= c)
+        {
+            return Ok(StorageDeleteChunkResp { deleted: false });
+        }
+        let eff_committed = fresh
+            .as_ref()
+            .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+        let alloc_seq = self
+            .target()
+            .allocate_slice_seq_for_chunk(req.chunk_id)
+            .await?;
+        let fresh_tseq = fresh.as_ref().map_or(0, |m| m.truncate_seq);
+        let (assigned_version, prev_chunk_version) = self.head_coord().stamp_next_version(
+            req.chain_id,
+            req.chunk_id,
+            req.chain_epoch,
+            eff_committed,
+            alloc_seq,
+            fresh_tseq,
+            0,
+        );
+
+        if let Err(err) = self
+            .target()
+            .stage_dirty_delete_scoped(
+                req.chain_id,
+                req.chunk_id,
+                assigned_version,
+                prev_chunk_version,
+                req.cutoff_truncate_seq,
+            )
+            .await
+        {
+            self.head_coord()
+                .reseed_version(req.chain_id, req.chunk_id, eff_committed, fresh_tseq);
+            return Err(err);
+        }
+
+        if let Some(&next_tid) = members.get(1) {
+            let next_ep = self.target_endpoint(next_tid)?;
+            let fwd = CraqForwardDeleteReq {
+                chain_id: req.chain_id,
+                chain_epoch: req.chain_epoch,
+                chunk_id: req.chunk_id,
+                assigned_version,
+                prev_chunk_version,
+                cutoff_truncate_seq: req.cutoff_truncate_seq,
+            };
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::CraqForwardDelete as u16,
+                0,
+                0,
+                req.chain_epoch,
+                assigned_version,
+                0,
+                0,
+            )
+            .with_chain_scope(req.chain_id, req.chain_epoch, false);
+            let raw = match self
+                .peer_client()
+                .call_rpc(
+                    &next_ep,
+                    hdr,
+                    Bytes::from(
+                        serde_json::to_vec(&fwd).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    ),
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(
+                    e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                    | e @ ZulufsError::NoSpaceHard { .. }
+                    | e @ ZulufsError::StaleTruncateSeq { .. }
+                    | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                    | e @ ZulufsError::InvalidArgument(_)
+                    | e @ ZulufsError::ChunkNotFound(_),
+                ) => {
+                    self.rollback_whole_chain_from_head(
+                        &next_ep,
+                        req.chain_id,
+                        req.chain_epoch,
+                        req.chunk_id,
+                        0,
+                        None,
+                        assigned_version,
+                    )
+                    .await;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let resp: CraqForwardDeleteResp =
+                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let _ = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    resp.committed_version,
+                    HopChannel::ClientHop1,
+                )
+                .await?;
+            if resp.deleted {
+                self.head_coord()
+                    .reseed_version(req.chain_id, req.chunk_id, ChunkVersion::ZERO, 0);
+            }
+            Ok(StorageDeleteChunkResp {
+                deleted: resp.deleted,
+            })
+        } else {
+            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+            if let Err(e) = self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false) {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        assigned_version,
+                    )
+                    .await;
+                self.head_coord().reseed_version(
+                    req.chain_id,
+                    req.chunk_id,
+                    eff_committed,
+                    fresh_tseq,
+                );
+                return Err(e);
+            }
+            if let Err(e) = self
+                .target()
+                .commit_clean_up_to_scoped(
+                    req.chain_id,
+                    req.chunk_id,
+                    assigned_version,
+                    HopChannel::ClientHop1,
+                )
+                .await
+            {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        assigned_version,
+                    )
+                    .await;
+                self.head_coord().reseed_version(
+                    req.chain_id,
+                    req.chunk_id,
+                    eff_committed,
+                    fresh_tseq,
+                );
+                return Err(e);
+            }
+            let dsh_stuck = self
+                .target()
+                .meta_store()
+                .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?
+                .iter()
+                .any(|d| d.version == assigned_version);
+            if dsh_stuck {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        assigned_version,
+                    )
+                    .await;
+                self.head_coord().reseed_version(
+                    req.chain_id,
+                    req.chunk_id,
+                    eff_committed,
+                    fresh_tseq,
+                );
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "CRAQ single-member delete predecessor gap at {assigned_version:?}"
+                )));
+            }
+            let actually_deleted = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?
+                .is_none();
+            if actually_deleted {
+                self.head_coord()
+                    .reseed_version(req.chain_id, req.chunk_id, ChunkVersion::ZERO, 0);
+                self.tail_queue().reset_chunk(req.chain_id, req.chunk_id);
+            }
+            if let Some(learner_tid) = tail_learner {
+                self.forward_delete_to_4b_learner_cb(
+                    learner_tid,
+                    &CraqForwardDeleteReq {
+                        chain_id: req.chain_id,
+                        chain_epoch: req.chain_epoch,
+                        chunk_id: req.chunk_id,
+                        assigned_version,
+                        prev_chunk_version,
+                        cutoff_truncate_seq: req.cutoff_truncate_seq,
+                    },
+                )
+                .await;
+            }
+            Ok(StorageDeleteChunkResp {
+                deleted: actually_deleted,
+            })
+        }
+    }
+
+    pub(crate) async fn handle_craq_forward_delete(&self, payload: Bytes) -> Result<Bytes> {
+        let req: CraqForwardDeleteReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let (members, tail_learner) =
+            self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        let my_tid = self.target_id();
+
+        if tail_learner == Some(my_tid) {
+            self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
+            // B-P1-2: Enforce monotonic version guard on `4b` learner so a delayed/reordered
+            // `CraqForwardDelete(v2)` can never delete a newer recreated chunk `v3`!
+            let local_meta = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?;
+            if local_meta
+                .as_ref()
+                .is_some_and(|m| req.assigned_version < m.committed_version)
+            {
+                let resp = CraqForwardDeleteResp {
+                    deleted: false,
+                    committed_version: req.assigned_version,
+                };
+                return Ok(Bytes::from(
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                ));
+            }
+            let deleted = self
+                .target()
+                .delete_chunk_if_seq_lt_scoped(req.chain_id, req.chunk_id, req.cutoff_truncate_seq)
+                .await?;
+            let resp = CraqForwardDeleteResp {
+                deleted,
+                committed_version: req.assigned_version,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        // B-P0-5: Ensure `Mid`/`Tail` completed `Epoch E+1` splice before staging `Delete`!
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+        let Some(pos) = members.iter().position(|&t| t == my_tid) else {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            });
+        };
+        let is_tail = pos + 1 == members.len();
+        let hop = if is_tail {
+            HopChannel::TailHop3
+        } else {
+            HopChannel::ChainHop2
+        };
+
+        if is_tail {
+            self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)?;
+        }
+
+        self.target()
+            .stage_dirty_delete_scoped(
+                req.chain_id,
+                req.chunk_id,
+                req.assigned_version,
+                req.prev_chunk_version,
+                req.cutoff_truncate_seq,
+            )
+            .await?;
+
+        if is_tail {
+            let _tail_4b_rg = self.tail_4b_gate(req.chain_id).read_owned().await;
+            if let Err(e) = self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false) {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(e);
+            }
+            let _ = self
+                .target()
+                .commit_clean_up_to_scoped(req.chain_id, req.chunk_id, req.assigned_version, hop)
+                .await?;
+            // B-P0-1: Verify `dsh/req.assigned_version` was actually retired (no predecessor gap)!
+            let dsh_stuck = self
+                .target()
+                .meta_store()
+                .scan_dirty_shadows_for_chunk(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?
+                .iter()
+                .any(|d| d.version == req.assigned_version);
+            if dsh_stuck {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "CRAQ Tail delete predecessor gap at {:?}",
+                    req.assigned_version
+                )));
+            }
+            let actually_deleted = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.chain_id, req.chunk_id)
+                .await?
+                .is_none();
+            if actually_deleted {
+                // B-P0-3: Clear stale `last_committed` in `TailCommitQueue` on Delete!
+                self.tail_queue().reset_chunk(req.chain_id, req.chunk_id);
+            }
+            if let Some(learner_tid) = tail_learner {
+                self.forward_delete_to_4b_learner_cb(learner_tid, &req)
+                    .await;
+            }
+            let resp = CraqForwardDeleteResp {
+                deleted: actually_deleted,
+                committed_version: req.assigned_version,
+            };
+            return Ok(Bytes::from(
+                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            ));
+        }
+
+        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardDelete as u16,
+            0,
+            0,
+            req.chain_epoch,
+            req.assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        let raw = match self.peer_client().call_rpc(&next_ep, hdr, payload).await {
+            Ok(b) => b,
+            Err(
+                e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                | e @ ZulufsError::NoSpaceHard { .. }
+                | e @ ZulufsError::StaleTruncateSeq { .. }
+                | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                | e @ ZulufsError::InvalidArgument(_)
+                | e @ ZulufsError::ChunkNotFound(_),
+            ) => {
+                let _ = self
+                    .target()
+                    .rollback_specific_dirty_version_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.assigned_version,
+                    )
+                    .await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let downstream: CraqForwardDeleteResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let _ = self
+            .target()
+            .commit_clean_up_to_scoped(
+                req.chain_id,
+                req.chunk_id,
+                downstream.committed_version,
+                hop,
+            )
+            .await?;
+        Ok(raw)
+    }
+
+    async fn forward_delete_to_4b_learner_cb(
+        &self,
+        learner_tid: TargetId,
+        req: &CraqForwardDeleteReq,
+    ) {
+        if self.is_4b_learner_detached(req.chain_id, req.chain_epoch, learner_tid) {
+            return;
+        }
+        let Ok(learner_ep) = self.target_endpoint(learner_tid) else {
+            self.spawn_detach_slow_4b_learner(
+                req.chain_id,
+                req.chain_epoch,
+                learner_tid,
+                "learner endpoint missing",
+            );
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(req) else {
+            return;
+        };
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqForwardDelete as u16,
+            0,
+            0,
+            req.chain_epoch,
+            req.assigned_version,
+            0,
+            0,
+        )
+        .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        if !matches!(
+            tokio::time::timeout(
+                TAIL_LEARNER_CB_TIMEOUT,
+                self.peer_client()
+                    .call_rpc(&learner_ep, hdr, Bytes::from(payload)),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            self.spawn_detach_slow_4b_learner(
+                req.chain_id,
+                req.chain_epoch,
+                learner_tid,
+                "4b forward delete exceeded 250ms CB or failed",
+            );
+        }
+    }
+
+    /// Server-driven destination-`Head` cross-chain hydration (`CraqHydrateRedirect = 0x050F`,
+    /// `P0-6`, `R3 P0-3`, `P0-5`):
+    /// - Runs `ensure_chain_spliced` before locking & CAS check.
+    /// - Refuses re-hydration with `ChunkRedirectedRefreshMeta` if `(new_chain_id, chunk_id)`
+    ///   ALREADY exists locally with valid `truncate_seq` and non-zero `committed_version`!
+    /// - Holds `u32::MAX` lock across the entire hydration + multi-hop replication!
+    pub(crate) async fn handle_craq_hydrate_redirect(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let req: CraqHydrateRedirectReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
+
+        // Fetch and verify patch bytes BEFORE acquiring chunk lock.
+        let patch_bytes =
+            receive_craq_payload(ctx, req.patch_len, &req.inline_data, req.rma_window).await?;
+        let patch_cs = wire_to_local_checksums(&req.checksums, req.patch_offset, &patch_bytes)?;
+        patch_cs.verify(req.patch_offset, &patch_bytes)?;
+
+        // B-P1-1: Ensure `new_chain` completed its Epoch splice unconditionally (including
+        // single-member degraded chains) BEFORE checking destination CAS!
+        ensure_chain_spliced(self, req.new_chain_id, req.new_chain_epoch).await?;
+
+        // Serialize hydration per `(new_chain_id, chunk_id)` on `u32::MAX` across the FULL
+        // replication (`R3 P0-3`, `P0-5`).
+        let _lock = self
+            .head_coord()
+            .lock_subblocks(req.new_chain_id, req.chunk_id, u32::MAX)
+            .await;
+
+        // R3 P0-3 / B-P1-1: If destination chunk ALREADY exists locally with valid `truncate_seq`
+        // and non-zero `committed_version`:
+        // - If a self-pointing in-progress hydration marker (`rhnt == new_chain_id`) is present,
+        //   the previous multi-hop `CraqHydrateRedirect` crashed/failed mid-way -> clean up the
+        //   torn partial chunk while holding `_lock` and proceed cleanly with fresh hydration!
+        // - Otherwise a prior hydration finished cleanly -> refuse with `ChunkRedirectedRefreshMeta`!
+        let in_progress_self_hint = self
+            .target()
+            .meta_store()
+            .get_redirect_hint(&**self.target().kv(), req.new_chain_id, req.chunk_id)
+            .await?
+            == Some(req.new_chain_id);
+        if let Some(existing) = self
+            .target()
+            .meta_store()
+            .get_chunk_meta(&**self.target().kv(), req.new_chain_id, req.chunk_id)
+            .await?
+            && existing.truncate_seq >= req.min_valid_truncate_seq
+            && existing.committed_version != ChunkVersion::ZERO
+        {
+            if in_progress_self_hint {
+                let del_req = StorageDeleteChunkReq {
+                    chain_id: req.new_chain_id,
+                    chain_epoch: req.new_chain_epoch,
+                    chunk_id: req.chunk_id,
+                    cutoff_truncate_seq: None,
+                };
+                self.replicate_delete_as_head_inner(&del_req, true).await?;
+                self.target()
+                    .meta_store()
+                    .delete_redirect_hint_direct(
+                        &**self.target().kv(),
+                        req.new_chain_id,
+                        req.chunk_id,
+                        self.target().config().sync_wal,
+                    )
+                    .await?;
+            } else {
+                return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                    chunk_id: req.chunk_id,
+                    new_chain_id: Some(req.new_chain_id),
+                });
+            }
+        }
+
+        // Pull existing committed bytes from `old_head_endpoint` (`ChunkNotFound` => empty chunk).
+        let old_ep = EndpointAddr::from(req.old_head_endpoint.as_str());
+        let old_bytes = match fetch_chunk_raw_from_peer(
+            self.peer_client(),
+            self.target().pool(),
+            HopChannel::AdminBg,
+            &old_ep,
+            req.old_chain_id,
+            req.old_chain_epoch,
+            req.chunk_id,
+            0,
+            u32::MAX,
+            req.min_valid_truncate_seq,
+        )
+        .await
+        {
+            Ok((_meta, bytes)) => bytes.to_vec(),
+            Err(ZulufsError::ChunkNotFound(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
+        let patch_end = (req.patch_offset as usize)
+            .checked_add(patch_bytes.len())
+            .ok_or_else(|| ZulufsError::InvalidArgument("hydrate patch overflow".into()))?;
+        if patch_end > CHUNK_SIZE_BYTES {
+            return Err(ZulufsError::InvalidArgument(
+                "hydrate patch exceeds 64 MiB chunk boundary".into(),
+            ));
+        }
+
+        let final_len = old_bytes.len().max(patch_end);
+        let mut merged = vec![0u8; final_len];
+        merged[..old_bytes.len()].copy_from_slice(&old_bytes);
+        merged[req.patch_offset as usize..patch_end].copy_from_slice(&patch_bytes);
+
+        let merged_bytes = Bytes::from(merged);
+        let full_cs = WriteChecksums::compute(0, &merged_bytes);
+        let needs_multihop_marker = merged_bytes.len() > SUBBLOCK_SIZE_BYTES;
+        if needs_multihop_marker {
+            self.target()
+                .meta_store()
+                .put_redirect_hint_direct(
+                    &**self.target().kv(),
+                    req.new_chain_id,
+                    req.chunk_id,
+                    req.new_chain_id,
+                    self.target().config().sync_wal,
+                )
+                .await?;
+        }
+        let synth_req = StorageWriteChunkReq {
+            chain_id: req.new_chain_id,
+            chain_epoch: req.new_chain_epoch,
+            chunk_id: req.chunk_id,
+            offset: 0,
+            len: merged_bytes.len() as u32,
+            truncate_seq: req.truncate_seq,
+            min_valid_truncate_seq: req.min_valid_truncate_seq,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: local_to_wire_checksums(&full_cs),
+            inline_data: None,
+            rma_window: None,
+        };
+        let wresp = match self
+            .replicate_write_as_head_inner(&synth_req, merged_bytes, full_cs, true)
+            .await
+        {
+            Ok(r) => {
+                if needs_multihop_marker {
+                    self.target()
+                        .meta_store()
+                        .delete_redirect_hint_direct(
+                            &**self.target().kv(),
+                            req.new_chain_id,
+                            req.chunk_id,
+                            self.target().config().sync_wal,
+                        )
+                        .await?;
+                }
+                r
+            }
+            Err(err) => {
+                // B-P0-1 / B-P1-1: Multi-hop hydration failed mid-way: while STILL holding
+                // `u32::MAX` lock on `(new_chain_id, chunk_id)`, clean up any partially committed
+                // hops; if cleanup fails (e.g. crash/transport drop), keep `rhnt == new_chain_id`
+                // on disk so the next retry cleanly deletes the torn partial chunk!
+                let del_req = StorageDeleteChunkReq {
+                    chain_id: req.new_chain_id,
+                    chain_epoch: req.new_chain_epoch,
+                    chunk_id: req.chunk_id,
+                    cutoff_truncate_seq: None,
+                };
+                if self
+                    .replicate_delete_as_head_inner(&del_req, true)
+                    .await
+                    .is_ok()
+                    && needs_multihop_marker
+                {
+                    let _ = self
+                        .target()
+                        .meta_store()
+                        .delete_redirect_hint_direct(
+                            &**self.target().kv(),
+                            req.new_chain_id,
+                            req.chunk_id,
+                            self.target().config().sync_wal,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        let resp = CraqHydrateRedirectResp {
+            chunk_id: wresp.chunk_id,
+            version: wresp.version,
+            tier: wresp.tier,
+            logical_byte_len: wresp.logical_byte_len,
+            committed: wresp.committed,
+        };
+        Ok(Bytes::from(
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+        ))
+    }
+}

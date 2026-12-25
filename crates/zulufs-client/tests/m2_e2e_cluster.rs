@@ -47,6 +47,14 @@ impl MiniCluster {
     }
 
     async fn start_with_target_grace(session_grace_ms: u64, target_grace_ms: u64) -> Self {
+        Self::start_with_storages(session_grace_ms, target_grace_ms, 3).await
+    }
+
+    async fn start_with_storages(
+        session_grace_ms: u64,
+        target_grace_ms: u64,
+        num_storages: u32,
+    ) -> Self {
         let mut metas = Vec::new();
         let mut members = BTreeMap::new();
         let mut meta_addrs = Vec::new();
@@ -106,7 +114,7 @@ impl MiniCluster {
 
         let mut storages = Vec::new();
         let mut dirs = Vec::new();
-        for tid in 1..=3u32 {
+        for tid in 1..=num_storages {
             let td = tempfile::tempdir().unwrap();
             let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
             tcfg.target_id = TargetId(tid);
@@ -155,6 +163,14 @@ impl MiniCluster {
             .iter()
             .find(|m| m.namespace().raft().metrics().borrow().current_leader == Some(m.node_id()))
             .expect("active namespace leader")
+            .clone()
+    }
+
+    fn placement_leader(&self) -> Arc<MetaServer<MemoryEngine>> {
+        self.metas
+            .iter()
+            .find(|m| m.placement().raft().metrics().borrow().current_leader == Some(m.node_id()))
+            .expect("active placement leader")
             .clone()
     }
 
@@ -236,8 +252,8 @@ async fn e2e_posix_hierarchy_readdir_cursor_small_tinykv_large_rma_and_atomic_ch
 
     let total_tiny_writes = cluster.total_tiny_writes().await;
     assert_eq!(
-        total_tiny_writes, 1,
-        "coalesced <= 64 KiB file must hit v==1 TinyKV exactly once"
+        total_tiny_writes, 3,
+        "coalesced <= 64 KiB file must hit v==1 TinyKV exactly once per CRAQ replica (3x)"
     );
 
     let rd_small = client.pread(h_small.inode_id, 0, 16384).await.unwrap();
@@ -391,8 +407,8 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
     let post_tiny = cluster.total_tiny_writes().await;
     assert_eq!(
         post_tiny,
-        pre_tiny + 1,
-        "post-O_TRUNC <= 64 KiB write must enter v==1 TinyKV"
+        pre_tiny + 3,
+        "post-O_TRUNC <= 64 KiB write must enter v==1 TinyKV once per CRAQ replica (3x)"
     );
     assert_eq!(
         c2.pread(ht.inode_id, 0, 64).await.unwrap(),
@@ -541,6 +557,7 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
                 chunk_id: ChunkId::new(hov.inode_id, 0),
                 old_chain_id: Some(ChainId(1)),
                 new_chain_id: ChainId(2),
+                observed_truncate_seq: None,
             },
         )
         .await
@@ -572,7 +589,28 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
 
 #[tokio::test]
 async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_lease_expiry() {
-    let cluster = MiniCluster::start_with_target_grace(500, 600).await;
+    // 4 storage targets with RF=3: migrate ChainId(2)'s TargetId(1) onto TargetId(4) so
+    // ChainId(2) = [T2, T3, T4] excludes full TargetId(1) under live 3-replica CRAQ replication!
+    let cluster = MiniCluster::start_with_storages(500, 600, 4).await;
+    let pl = cluster.placement_leader();
+    pl.placement()
+        .begin_tail_learner_sync(zulufs_common::BeginTailLearnerSyncReq {
+            chain_id: ChainId(2),
+            learner_target: TargetId(4),
+        })
+        .await
+        .expect("begin tail learner T4 on ChainId(2)");
+    pl.placement()
+        .promote_tail_learner(zulufs_common::PromoteTailLearnerReq {
+            chain_id: ChainId(2),
+            replace_member: TargetId(1),
+            expected_chain_epoch: None,
+        })
+        .await
+        .expect("promote T4 replacing T1 on ChainId(2)");
+    for s in &cluster.storages {
+        s.refresh_chain_table().await.expect("refresh chain table");
+    }
     let c1 = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(120),
@@ -764,7 +802,11 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     let fence_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let ct_now = c1.router().refresh_chain_table().await.unwrap();
-        if ct_now.targets[&TargetId(3)].state == zulufs_common::TargetState::EvictedRebuilding
+        if matches!(
+            ct_now.targets[&TargetId(3)].state,
+            zulufs_common::TargetState::TransientSuspect
+                | zulufs_common::TargetState::EvictedRebuilding
+        ) && !ct_now.chains[&ChainId(1)].members.contains(&TargetId(3))
             && ct_now.chains[&ChainId(1)].chain_epoch > ep_before
         {
             break;

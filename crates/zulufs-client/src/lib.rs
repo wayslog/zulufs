@@ -6,7 +6,9 @@
 //!   bounded `<= 2 MiB` sliding-window RMA for `4 MiB..64 MiB` chunks, `fsync` `CommitWriteBarrier`,
 //!   `SealAndAtomicRename`, `pending_zero_offset` drain & read zero-masking, and `ENOSPC` fallback.
 
+pub mod ckpt_writer;
 pub mod file_io;
+pub mod hedged_reader;
 pub mod router_cache;
 pub mod session_agent;
 
@@ -24,6 +26,8 @@ use zulufs_common::{
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
+pub use ckpt_writer::{CheckpointWriter, DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS};
+pub use hedged_reader::{HedgedReader, HedgedReaderConfig, HedgedReaderStats};
 pub use router_cache::RouterCache;
 pub use session_agent::{LocalInodeState, SessionAgent};
 
@@ -111,6 +115,45 @@ impl ZulufsClient {
     #[inline]
     pub fn session_id(&self) -> u64 {
         self.session.session_id()
+    }
+
+    /// Creates a double-buffered `2 MiB` pipelined [`CheckpointWriter`] writing into
+    /// `(tmp_parent, tmp_name)` for high-throughput burst checkpoints (`ADR-0003`, `ADR-0006`).
+    /// Requests `DirectUnbuffered` from Meta (`expected_size > 64 KiB`) so `CheckpointWriter`'s
+    /// private `active_buf` never conflicts with `ExclusiveBuffered` callbacks (`P1-9`).
+    pub async fn create_checkpoint_writer(
+        &self,
+        tmp_parent: InodeId,
+        tmp_name: &str,
+        mode: u32,
+        expected_size: Option<u64>,
+        max_in_flight_subblocks: usize,
+    ) -> Result<CheckpointWriter> {
+        let direct_hint = Some(
+            expected_size
+                .unwrap_or(CHUNK_SIZE_BYTES as u64)
+                .max(TINY_KV_MAX_BYTES as u64 + 1),
+        );
+        let (fh, attr) = self.create(tmp_parent, tmp_name, mode, direct_hint).await?;
+        self.session.with_inode_state_mut(fh.inode_id, |st| {
+            st.write_mode = WriteBufferMode::DirectUnbuffered;
+        });
+        let fence = self
+            .session
+            .get_inode_state(fh.inode_id)
+            .map(|s| s.truncate_fence)
+            .unwrap_or_default();
+        Ok(CheckpointWriter::new(
+            Arc::clone(&self.router),
+            Arc::clone(&self.session),
+            Arc::clone(&self.pool),
+            tmp_parent,
+            tmp_name.to_owned(),
+            fh.handle_id,
+            attr,
+            fence,
+            max_in_flight_subblocks,
+        ))
     }
 
     /// Shuts down background heartbeat and callback listeners cleanly.

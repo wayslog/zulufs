@@ -2,6 +2,7 @@
 //! (`2.5 s` coordinator grace > `1.5 s` target local read lease), Leader-election grace seeding,
 //! and quorum-verified linearizable heartbeats & topology reads (`P0-4`, `P1-2`).
 
+pub mod fault_state;
 pub mod fsm;
 pub mod types;
 
@@ -12,11 +13,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use openraft::{BasicNode, Raft};
 use parking_lot::Mutex;
 use zulufs_common::{
-    BeginTailLearnerSyncReq, DecommissionTargetReq, GetAllocViewReq, GetAllocViewResp,
-    GetChainTableResp, PromoteTailLearnerReq, RegisterTargetReq, RegisterTargetResp, Result,
-    TargetHeartbeatReq, TargetHeartbeatResp, TargetId, ZulufsError,
+    BeginTailLearnerSyncReq, CompleteProbationReq, CompleteProbationResp, DecommissionTargetReq,
+    DetachTailLearnerReq, DetachTailLearnerResp, GetAllocViewReq, GetAllocViewResp,
+    GetChainTableResp, PromoteTailLearnerReq, RegisterTargetReq, RegisterTargetResp,
+    ReportFatalIoReq, ReportFatalIoResp, ReportHealthAndWitnessReq, ReportHealthAndWitnessResp,
+    Result, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetState, TryPivotRebuildReq,
+    TryPivotRebuildResp, ZulufsError,
 };
 
+pub use fault_state::{
+    ChainMemberStage, FaultConfig, FaultTrackerState, decay_penalty, deterministic_stagger_ms,
+    is_active_serving_state, is_fatal_media_errno, ms_until_reuse,
+};
 pub use fsm::PlacementFsm;
 pub use types::{PlacementCmd, PlacementConfig, PlacementState};
 
@@ -32,6 +40,10 @@ struct LeaderTargetLeases {
     epoch_origin: Instant,
     seeded_term: u64,
     expiries_ms: HashMap<TargetId, u64>,
+    /// Tracks `(boot_instance_id, last_tickets, per_worker_stall_counts)` for pinned-worker stall
+    /// detection (`audit.md` Defect 6, `A-P1-2`, `A-P1-4`). Per-worker stall tracking ensures a
+    /// single deadlocked worker thread is never masked by healthy sibling workers!
+    worker_tickets: HashMap<TargetId, (u64, Vec<u64>, Vec<u32>)>,
 }
 
 impl LeaderTargetLeases {
@@ -40,11 +52,50 @@ impl LeaderTargetLeases {
             epoch_origin: Instant::now(),
             seeded_term: 0,
             expiries_ms: HashMap::new(),
+            worker_tickets: HashMap::new(),
         }
     }
 
     fn now_mono_ms(&self) -> u64 {
         self.epoch_origin.elapsed().as_millis() as u64
+    }
+
+    /// Returns `true` if ANY pinned worker thread stalled across `>= max_stalls` heartbeats.
+    fn record_worker_tickets(
+        &mut self,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        tickets: &[u64],
+        max_stalls: u32,
+    ) -> bool {
+        if tickets.is_empty() {
+            return false;
+        }
+        let entry = self
+            .worker_tickets
+            .entry(target_id)
+            .or_insert_with(|| (boot_instance_id, Vec::new(), Vec::new()));
+        if entry.0 != boot_instance_id || entry.1.len() != tickets.len() {
+            entry.0 = boot_instance_id;
+            entry.1.clear();
+            entry.1.extend_from_slice(tickets);
+            entry.2.clear();
+            entry.2.resize(tickets.len(), 0);
+            return false;
+        }
+        let mut any_stalled = false;
+        for (i, &cur) in tickets.iter().enumerate() {
+            if cur <= entry.1[i] {
+                entry.2[i] = entry.2[i].saturating_add(1);
+                if entry.2[i] >= max_stalls {
+                    any_stalled = true;
+                }
+            } else {
+                entry.1[i] = cur;
+                entry.2[i] = 0;
+            }
+        }
+        any_stalled
     }
 }
 
@@ -149,6 +200,7 @@ impl PlacementService {
     pub async fn register_target(&self, req: RegisterTargetReq) -> Result<RegisterTargetResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let target_id = req.target_id;
+        let boot_instance_id = req.boot_instance_id;
         // Verify leadership and properly clear/re-seed all active target leases on term change
         // BEFORE registering so stale expired timestamps from an earlier term are wiped cleanly!
         let _ = self.ensure_linearizable_leader().await?;
@@ -156,6 +208,14 @@ impl PlacementService {
         let grace = self.fsm.config().target_grace_ms;
         {
             let mut leases = self.leases.lock();
+            // P1-8 / A-P1-2: Clear stale worker stall history ONLY when `boot_instance_id` changed!
+            if leases
+                .worker_tickets
+                .get(&target_id)
+                .is_some_and(|(prev_boot, _, _)| *prev_boot != boot_instance_id)
+            {
+                leases.worker_tickets.remove(&target_id);
+            }
             let now_ms = leases.now_mono_ms();
             let new_exp = now_ms.saturating_add(grace);
             let entry = leases.expiries_ms.entry(target_id).or_insert(0);
@@ -167,14 +227,15 @@ impl PlacementService {
     }
 
     /// Handles `TargetHeartbeat`: verifies linearizable leadership BEFORE inspecting local state,
-    /// serializes with expiry sweeps via `lease_op_lock`, and anchors `t_recv_leader_mono` before
-    /// returning ACK (`ADR-0012`).
+    /// checks pinned-worker progress stall detection (`audit.md` Defect 6), serializes with expiry
+    /// sweeps via `lease_op_lock`, and anchors `t_recv_leader_mono` before returning ACK (`ADR-0012`).
     pub async fn target_heartbeat(&self, req: TargetHeartbeatReq) -> Result<TargetHeartbeatResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let t_recv = self.ensure_linearizable_leader().await?;
-        let needs_write = {
-            let (ct, _) = self.fsm.snapshot_chain_table();
-            match ct.targets.get(&req.target_id) {
+
+        let (needs_write, allow_lease_renew) = {
+            let st = self.fsm.snapshot_state();
+            match st.chain_table.targets.get(&req.target_id) {
                 None => {
                     return Err(ZulufsError::EntryNotFound(format!(
                         "unregistered StorageTarget {:?}",
@@ -182,18 +243,47 @@ impl PlacementService {
                     )));
                 }
                 Some(info) => {
-                    if info.state == zulufs_common::TargetState::EvictedRebuilding {
+                    // A-P1-2: Reject delayed pre-reboot heartbeats strictly BEFORE recording
+                    // `worker_progress_tickets` so stale packets can never wipe live stall counts!
+                    if req.boot_instance_id < info.boot_instance_id {
                         return Err(ZulufsError::TargetLeaseExpired {
                             target_id: req.target_id,
                         });
                     }
-                    info.boot_instance_id != req.boot_instance_id
+                    // P0-2: Non-stalled heartbeat from a `TransientSuspect` target transitions it
+                    // via Raft `UpdateTargetCapacity` -> `ProbationCatchUp` instead of locking it out!
+                    let recovering_transient = info.state == TargetState::TransientSuspect;
+                    let evicted_needs_soak_stamp = info.state == TargetState::EvictedRebuilding
+                        && st
+                            .fault
+                            .flap
+                            .get(&req.target_id.0)
+                            .and_then(|r| r.soak_healthy_since_ms)
+                            .is_none();
+                    let changed = recovering_transient
+                        || info.boot_instance_id != req.boot_instance_id
                         || info.free_bytes != req.free_bytes
                         || info.capacity_bytes != req.total_bytes
-                        || info.state != zulufs_common::TargetState::HealthyActive
+                        || evicted_needs_soak_stamp;
+                    let renew = info.state != TargetState::EvictedRebuilding;
+                    (changed, renew)
                 }
             }
         };
+
+        let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;
+        let worker_stalled = self.leases.lock().record_worker_tickets(
+            req.target_id,
+            req.boot_instance_id,
+            &req.worker_progress_tickets,
+            max_stalls,
+        );
+        if worker_stalled {
+            // Withhold lease renewal when pinned workers are deadlocked (`audit.md` Defect 6).
+            return Err(ZulufsError::TargetLeaseExpired {
+                target_id: req.target_id,
+            });
+        }
 
         let (chain_table, active_alloc_view_id) = if needs_write {
             let raw = self
@@ -212,8 +302,8 @@ impl PlacementService {
         };
 
         let grace = self.fsm.config().target_grace_ms;
-        let new_exp = t_recv.saturating_add(grace);
-        {
+        if allow_lease_renew {
+            let new_exp = t_recv.saturating_add(grace);
             let mut leases = self.leases.lock();
             let entry = leases.expiries_ms.entry(req.target_id).or_insert(0);
             if new_exp > *entry {
@@ -225,7 +315,84 @@ impl PlacementService {
             heartbeat_seq: req.heartbeat_seq,
             chain_table,
             active_alloc_view_id,
+            lease_renewed: allow_lease_renew,
+            coordinator_grace_ms: grace,
         })
+    }
+
+    pub async fn report_health_and_witness(
+        &self,
+        req: ReportHealthAndWitnessReq,
+    ) -> Result<ReportHealthAndWitnessResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self
+            .propose(PlacementCmd::ReportHealthAndWitness(req))
+            .await?;
+        let resp: ReportHealthAndWitnessResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        self.prune_fenced_leases(&resp.chain_table);
+        Ok(resp)
+    }
+
+    pub async fn report_fatal_io(&self, req: ReportFatalIoReq) -> Result<ReportFatalIoResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self.propose(PlacementCmd::ReportFatalIo(req)).await?;
+        let resp: ReportFatalIoResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        self.prune_fenced_leases(&resp.chain_table);
+        Ok(resp)
+    }
+
+    pub async fn try_pivot_rebuild(&self, req: TryPivotRebuildReq) -> Result<TryPivotRebuildResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let now_ms = self.ensure_linearizable_leader().await?;
+        let orig_tid = req.original_target;
+        let raw = self.propose(PlacementCmd::TryPivotRebuild(req)).await?;
+        let resp: TryPivotRebuildResp =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        if resp.pivoted {
+            // P1-8: Seed lease expiry for pivoted original target so crash before next heartbeat is fenced!
+            let grace = self.fsm.config().target_grace_ms;
+            let mut leases = self.leases.lock();
+            leases
+                .expiries_ms
+                .insert(orig_tid, now_ms.saturating_add(grace));
+        }
+        Ok(resp)
+    }
+
+    pub async fn complete_probation(
+        &self,
+        req: CompleteProbationReq,
+    ) -> Result<CompleteProbationResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self.propose(PlacementCmd::CompleteProbation(req)).await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn detach_tail_learner(
+        &self,
+        req: DetachTailLearnerReq,
+    ) -> Result<DetachTailLearnerResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self.propose(PlacementCmd::DetachTailLearner(req)).await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    fn prune_fenced_leases(&self, ct: &zulufs_common::ChainTable) {
+        let mut leases = self.leases.lock();
+        leases.expiries_ms.retain(|tid, _| {
+            ct.targets.get(tid).is_some_and(|t| {
+                !matches!(
+                    t.state,
+                    TargetState::TransientSuspect | TargetState::EvictedRebuilding
+                )
+            })
+        });
     }
 
     pub async fn get_chain_table(&self) -> Result<GetChainTableResp> {
@@ -249,6 +416,8 @@ impl PlacementService {
         &self,
         req: BeginTailLearnerSyncReq,
     ) -> Result<GetChainTableResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
         let raw = self
             .propose(PlacementCmd::BeginTailLearnerSync(req))
             .await?;
@@ -259,6 +428,8 @@ impl PlacementService {
         &self,
         req: PromoteTailLearnerReq,
     ) -> Result<GetChainTableResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::PromoteTailLearner(req)).await?;
         serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
     }
@@ -275,7 +446,9 @@ impl PlacementService {
         serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
     }
 
-    /// Sweeps any `StorageTarget` whose Leader-anchored `2.5 s` coordinator grace window elapsed.
+    /// Sweeps any `StorageTarget` whose Leader-anchored `2.5 s` coordinator grace window elapsed,
+    /// and escalates `TransientSuspect` targets offline `>= evict_after_offline_ms` (`10 min`) to
+    /// `EvictedRebuilding`.
     pub async fn sweep_expired_targets_once(&self) -> Result<usize> {
         let _op_guard = self.lease_op_lock.lock().await;
         let Ok(now_ms) = self.ensure_linearizable_leader().await else {
@@ -289,18 +462,38 @@ impl PlacementService {
                 .filter_map(|(&tid, &exp)| (now_ms >= exp).then_some(tid))
                 .collect()
         };
-        if expired.is_empty() {
-            return Ok(0);
+        let mut count = 0usize;
+        if !expired.is_empty() {
+            count = expired.len();
+            let _ = self
+                .propose(PlacementCmd::FenceExpiredTargets {
+                    target_ids: expired.clone(),
+                })
+                .await?;
+            let mut leases = self.leases.lock();
+            for tid in expired {
+                leases.expiries_ms.remove(&tid);
+                // A-P1-2: Do NOT clear `worker_tickets` here so a permanently deadlocked process
+                // cannot reset `stall_count` on its next heartbeat and oscillate infinitely!
+            }
         }
-        let count = expired.len();
-        let _ = self
-            .propose(PlacementCmd::FenceExpiredTargets {
-                target_ids: expired.clone(),
+        // Check if any `TransientSuspect` target has crossed `evict_after_offline_ms`.
+        let has_due_escalation = {
+            let st = self.fsm.snapshot_state();
+            let wall_now = now_wall_ms();
+            let evict_ms = self.fsm.config().fault.evict_after_offline_ms;
+            st.chain_table.targets.iter().any(|(&tid, info)| {
+                info.state == TargetState::TransientSuspect
+                    && st
+                        .fault
+                        .flap
+                        .get(&tid.0)
+                        .and_then(|r| r.fenced_since_ms)
+                        .is_some_and(|since| wall_now.saturating_sub(since) >= evict_ms)
             })
-            .await?;
-        let mut leases = self.leases.lock();
-        for tid in expired {
-            leases.expiries_ms.remove(&tid);
+        };
+        if has_due_escalation {
+            let _ = self.propose(PlacementCmd::EscalateOfflineTargets).await?;
         }
         Ok(count)
     }

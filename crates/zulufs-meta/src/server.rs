@@ -312,6 +312,31 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
                 encode_ok(&self.placement.decommission_target(req).await?)
             }
+            RpcOpCode::PlacementReportHealthAndWitness => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.placement.report_health_and_witness(req).await?)
+            }
+            RpcOpCode::PlacementReportFatalIo => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.placement.report_fatal_io(req).await?)
+            }
+            RpcOpCode::PlacementTryPivotRebuild => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.placement.try_pivot_rebuild(req).await?)
+            }
+            RpcOpCode::PlacementCompleteProbation => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.placement.complete_probation(req).await?)
+            }
+            RpcOpCode::PlacementDetachTailLearner => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.placement.detach_tail_learner(req).await?)
+            }
 
             // --- NamespaceGroup RPCs ---
             RpcOpCode::NsMkdir => {
