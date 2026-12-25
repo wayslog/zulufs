@@ -297,7 +297,8 @@ pub(crate) async fn write_chunk_with_enospc_fallback(
                                 step3_ok = Some((new_chain, wresp));
                                 break;
                             }
-                            Err(ZulufsError::NoSpaceSoftWatermark { .. }) => {
+                            Err(ZulufsError::NoSpaceSoftWatermark { .. })
+                            | Err(ZulufsError::ChunkRedirectedRefreshMeta { .. }) => {
                                 excluded_chains.push(new_chain);
                             }
                             Err(ZulufsError::StaleChainEpoch { .. })
@@ -480,7 +481,8 @@ pub(crate) async fn write_chunk_with_enospc_fallback(
                             alt_written = Some((new_chain, wresp));
                             break;
                         }
-                        Err(ZulufsError::NoSpaceSoftWatermark { .. }) => {
+                        Err(ZulufsError::NoSpaceSoftWatermark { .. })
+                        | Err(ZulufsError::ChunkRedirectedRefreshMeta { .. }) => {
                             excluded_chains.push(new_chain);
                         }
                         Err(ZulufsError::StaleChainEpoch { .. })

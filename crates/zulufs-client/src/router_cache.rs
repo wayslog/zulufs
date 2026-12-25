@@ -324,18 +324,30 @@ impl RouterCache {
             Err(e) => return Err(e),
         };
         let st = self.state.read();
+        let excluded_heads: Vec<zulufs_common::TargetId> = excluded
+            .iter()
+            .filter_map(|cid| st.chain_table.chains.get(cid).and_then(|c| c.head()))
+            .collect();
+        let mut fallback: Option<ChainId> = None;
         for &cid in view.slots.iter() {
             if excluded.contains(&cid) {
                 continue;
             }
-            let is_degraded = st
-                .chain_table
-                .chains
-                .get(&cid)
-                .is_some_and(|c| c.read_only_degraded);
-            if !is_degraded {
+            let Some(entry) = st.chain_table.chains.get(&cid) else {
+                continue;
+            };
+            if entry.read_only_degraded {
+                continue;
+            }
+            if entry.head().is_none_or(|h| !excluded_heads.contains(&h)) {
                 return Ok(cid);
             }
+            if fallback.is_none() {
+                fallback = Some(cid);
+            }
+        }
+        if let Some(cid) = fallback {
+            return Ok(cid);
         }
         Err(ZulufsError::NoSpaceHard {
             reason: format!("no writable alternate chain available excluding {excluded:?}"),
