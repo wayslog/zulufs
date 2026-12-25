@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, DEFAULT_VIRTUAL_SLICES, Result, SUBBLOCK_SIZE_BYTES,
     SliceId, TargetId, ZulufsError, crc32c_block_4k,
@@ -313,6 +314,10 @@ pub struct SegmentIoCounters {
     pub crc_header_writes: AtomicU64,
 }
 
+/// Number of striped async locks serializing overlapping `4 KiB` CRC header sector flushes
+/// across parallel disjoint `2 MiB` sub-block writes (`CRCS_PER_HEADER_SECTOR = 1024`).
+const CRC_HEADER_LOCK_STRIPES: usize = 64;
+
 /// Open durable segment container holding its `DirectFile` handle and in-RAM `4 KiB` `CRC32C` mirror.
 ///
 /// Steady-state `4 KiB`..`2 MiB` reads issue a single `1.0x` `DirectFile::read_fixed` I/O (`0` extra
@@ -324,6 +329,7 @@ pub struct SegmentFile {
     layout: SegmentLayout,
     file: DirectFile,
     crc_mirror: RwLock<Vec<u32>>,
+    header_sector_locks: Vec<Arc<AsyncMutex<()>>>,
     counters: Arc<SegmentIoCounters>,
 }
 
@@ -352,12 +358,17 @@ impl SegmentFile {
             Self::load_crc_header_into(&file, pool, &mut crc_mirror, layout.crc_raw_bytes).await?;
         }
 
+        let header_sector_locks = (0..CRC_HEADER_LOCK_STRIPES)
+            .map(|_| Arc::new(AsyncMutex::new(())))
+            .collect();
+
         Ok(Self {
             slice_id,
             segment_id,
             layout,
             file,
             crc_mirror: RwLock::new(crc_mirror),
+            header_sector_locks,
             counters: Arc::new(SegmentIoCounters::default()),
         })
     }
@@ -488,7 +499,9 @@ impl SegmentFile {
         drop(data_slice);
         self.counters.data_writes.fetch_add(1, Ordering::Relaxed);
 
-        // 2. Update in-RAM CRC mirror and copy out enclosing 4 KiB CRC header sector(s).
+        // 2. Serialize overlapping `4 KiB` CRC header sector flushes across adjacent `2 MiB`
+        //    sub-blocks (`CRCS_PER_HEADER_SECTOR = 1024`) using striped async mutexes acquired in
+        //    strictly ascending stripe order so parallel data writes NEVER clobber each other's CRCs.
         let first_block = (data_offset / CRC_BLOCK_SIZE_BYTES as u64) as usize;
         let last_block_excl = first_block + expected_blocks;
         let first_sector = first_block / CRCS_PER_HEADER_SECTOR;
@@ -496,6 +509,16 @@ impl SegmentFile {
         let sector_count = last_sector_excl - first_sector;
         let header_write_len = sector_count * CRC_BLOCK_SIZE_BYTES;
         let header_file_off = (first_sector * CRC_BLOCK_SIZE_BYTES) as u64;
+
+        let mut stripe_indices: Vec<usize> = (first_sector..last_sector_excl)
+            .map(|s| s % self.header_sector_locks.len())
+            .collect();
+        stripe_indices.sort_unstable();
+        stripe_indices.dedup();
+        let mut sector_guards = Vec::with_capacity(stripe_indices.len());
+        for idx in stripe_indices {
+            sector_guards.push(self.header_sector_locks[idx].lock().await);
+        }
 
         let mut crc_buf = pool.alloc_for_len(channel, header_write_len)?;
         {
@@ -515,6 +538,7 @@ impl SegmentFile {
         self.file
             .write_fixed(header_file_off, &crc_slice, header_write_len)
             .await?;
+        drop(sector_guards);
         self.counters
             .crc_header_writes
             .fetch_add(1, Ordering::Relaxed);

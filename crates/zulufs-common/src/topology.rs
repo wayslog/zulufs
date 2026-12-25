@@ -75,6 +75,9 @@ pub struct ChainEntry {
     pub tail_learner: Option<TargetId>,
     /// True when the chain is reduced to a single surviving replica (`min_write_replicas = 2`).
     pub read_only_degraded: bool,
+    /// Last set of active serving targets before full/partial outage (`LASTSRV` lineage, `ADR-0012`).
+    #[serde(default)]
+    pub last_serving: Vec<TargetId>,
 }
 
 impl ChainEntry {
@@ -93,9 +96,9 @@ impl ChainEntry {
     /// Validates that all active members (and any `tail_learner`) exist in `targets` and sit on
     /// strictly distinct physical [`HostId`]s.
     pub fn validate_distinct_hosts(&self, targets: &BTreeMap<TargetId, TargetInfo>) -> Result<()> {
-        if self.members.is_empty() {
+        if self.members.is_empty() && self.last_serving.is_empty() {
             return Err(ZulufsError::InvalidArgument(format!(
-                "chain {:?} has no active members",
+                "chain {:?} has no active members and no last_serving lineage",
                 self.chain_id
             )));
         }

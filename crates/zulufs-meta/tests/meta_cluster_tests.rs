@@ -85,6 +85,7 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
             .register_target(RegisterTargetReq {
                 target_id: TargetId(i),
                 host_id: HostId(i),
+                rack_id: zulufs_common::RackId(i as u16),
                 endpoint: format!("127.0.0.1:{}", 19000 + i),
                 boot_instance_id: 100 + u64::from(i),
                 total_bytes: 1_000_000_000,
@@ -117,6 +118,7 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
             heartbeat_seq: 1,
             free_bytes: 900_000_000,
             total_bytes: 1_000_000_000,
+            worker_progress_tickets: Vec::new(),
         })
         .await
         .expect("restart heartbeat");
@@ -129,6 +131,7 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
         .register_target(RegisterTargetReq {
             target_id: TargetId(4),
             host_id: HostId(4),
+            rack_id: zulufs_common::RackId(4),
             endpoint: "127.0.0.1:19004".into(),
             boot_instance_id: 104,
             total_bytes: 1_000_000_000,
@@ -154,6 +157,7 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
         .promote_tail_learner(PromoteTailLearnerReq {
             chain_id: ChainId(1),
             replace_member: TargetId(3),
+            expected_chain_epoch: None,
         })
         .await
         .expect("promote tail learner");
@@ -346,6 +350,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         .register_target(RegisterTargetReq {
             target_id: TargetId(1),
             host_id: HostId(1),
+            rack_id: zulufs_common::RackId(1),
             endpoint: mock_storage_ep.as_str().to_owned(),
             boot_instance_id: 1,
             total_bytes: 1_000_000,
@@ -392,6 +397,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
             chunk_id: ChunkId::new(ov_ino, 0),
             old_chain_id: None,
             new_chain_id: ChainId(1),
+            observed_truncate_seq: None,
         })
         .await
         .unwrap();
@@ -557,6 +563,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
             .register_target(RegisterTargetReq {
                 target_id: TargetId(i),
                 host_id: HostId(i),
+                rack_id: zulufs_common::RackId(i as u16),
                 endpoint: format!("127.0.0.1:1920{i}"),
                 boot_instance_id: 1,
                 total_bytes: 1_000_000,
@@ -600,6 +607,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
             .register_target(RegisterTargetReq {
                 target_id: TargetId(i),
                 host_id: HostId(i),
+                rack_id: zulufs_common::RackId(i as u16),
                 endpoint: format!("127.0.0.1:1930{i}"),
                 boot_instance_id: 1,
                 total_bytes: 1_000_000,
@@ -619,6 +627,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
         .promote_tail_learner(PromoteTailLearnerReq {
             chain_id: ChainId(2),
             replace_member: TargetId(1),
+            expected_chain_epoch: None,
         })
         .await
         .unwrap();
@@ -634,6 +643,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
             heartbeat_seq: 1,
             free_bytes: 100_000,
             total_bytes: 1_000_000,
+            worker_progress_tickets: Vec::new(),
         })
         .await
         .unwrap();
@@ -649,6 +659,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
             heartbeat_seq: 2,
             free_bytes: 95_000,
             total_bytes: 1_000_000,
+            worker_progress_tickets: Vec::new(),
         })
         .await
         .unwrap();
@@ -669,12 +680,32 @@ async fn placement_alloc_view_skew_cooldown_gating() {
     assert_eq!(decom.chain_table.chains[&ChainId(2)].members.len(), 1);
     assert!(decom.chain_table.chains[&ChainId(2)].read_only_degraded);
 
-    srv2.placement()
+    // Re-registering decommissioned `TargetId(3)` keeps it in `EvictedRebuilding` (P1-1);
+    // register fresh replacement `TargetId(4)` on HostId(3) and heal ChainId(2) back to 2 active!
+    let rereg = srv2
+        .placement()
         .register_target(RegisterTargetReq {
             target_id: TargetId(3),
             host_id: HostId(3),
+            rack_id: zulufs_common::RackId(3),
             endpoint: "127.0.0.1:19303".into(),
             boot_instance_id: 2,
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rereg.chain_table.targets[&TargetId(3)].state,
+        zulufs_common::TargetState::EvictedRebuilding
+    );
+    srv2.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(4),
+            host_id: HostId(3),
+            rack_id: zulufs_common::RackId(3),
+            endpoint: "127.0.0.1:19304".into(),
+            boot_instance_id: 1,
             total_bytes: 1_000_000,
             free_bytes: 900_000,
         })
@@ -683,7 +714,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
     srv2.placement()
         .begin_tail_learner_sync(BeginTailLearnerSyncReq {
             chain_id: ChainId(2),
-            learner_target: TargetId(3),
+            learner_target: TargetId(4),
         })
         .await
         .unwrap();
@@ -692,6 +723,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
         .promote_tail_learner(PromoteTailLearnerReq {
             chain_id: ChainId(2),
             replace_member: TargetId(3),
+            expected_chain_epoch: None,
         })
         .await
         .unwrap();

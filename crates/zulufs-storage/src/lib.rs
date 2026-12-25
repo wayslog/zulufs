@@ -1,12 +1,16 @@
 //! Layer 3 per-drive `Storage Target` chunk engine, write-once `tiny_kv` CF, composable 3-tier
 //! `ChunkEngine` (`256 KiB / 2 MiB / 64 MiB`), and `4 KiB` Ephemeral FIFO spill ring.
 
+pub mod craq;
 pub mod engine;
 pub mod rpc_server;
+pub mod scrubber;
 pub mod worker;
 
+pub use craq::{ChunkHeadCoordinator, SpliceGate, TailCommitQueue, VersionArbiterBatcher};
 pub use engine::meta_store::{
-    CF_CHUNK_META, CF_EPHEMERAL_META, CF_TINY_KV, ChunkMetaStore, EphemeralEntryMeta, EphemeralKey,
+    CF_CHUNK_META, CF_EPHEMERAL_META, CF_TINY_KV, CHAIN_MUTATION_LOG_CAPACITY, ChainLogSeqTracker,
+    ChunkMetaStore, DirtyShadowRecord, EphemeralEntryMeta, EphemeralKey, PendingDirtyEntry,
     StorageCfHandles,
 };
 pub use engine::segment::{
@@ -25,6 +29,7 @@ pub use engine::tiny_kv_store::{
 };
 pub use engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
 pub use rpc_server::{StorageRpcServer, StorageRpcServerConfig};
+pub use scrubber::{BackgroundScrubber, ScrubReport};
 pub use worker::{
     BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp, EphemeralCaller,
     EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,

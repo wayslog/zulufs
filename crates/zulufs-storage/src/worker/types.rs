@@ -8,9 +8,10 @@ use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChunkDmaPinCounter, ChunkId, ChunkVersion, Result, SliceId,
-    SlotTier, ZulufsError, crc32c_block_4k, crc32c_exact,
+    CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChainId, ChunkDmaPinCounter, ChunkId, ChunkVersion, Result,
+    SliceId, SlotTier, ZulufsError, crc32c_block_4k, crc32c_exact,
 };
+use zulufs_io::HopChannel;
 
 use crate::engine::meta_store::EphemeralKey;
 use crate::engine::slot_allocator::SliceAllocatorStats;
@@ -131,6 +132,8 @@ impl WriteChecksums {
 /// Request to write durable bytes into a `StorageTarget` chunk.
 #[derive(Debug, Clone)]
 pub struct DurableWriteReq {
+    /// Virtual CRAQ chain scoping this chunk (`ChainId(0)` for single-target unit tests).
+    pub chain_id: ChainId,
     pub chunk_id: ChunkId,
     pub chain_epoch: ChainEpoch,
     pub offset: u32,
@@ -145,6 +148,11 @@ pub struct DurableWriteReq {
     /// When `false`, leaves the write in `Dirty(v)` so callers can observe prior `Clean(v_old)`
     /// concurrently and later call `commit_clean_chunk` (or `delete_chunk`).
     pub commit_immediately: bool,
+    /// Virtual buffer-pool channel isolation tag (`ClientHop1`, `ChainHop2`, `TailHop3`, `AdminBg`).
+    pub hop_channel: HopChannel,
+    /// Optional `Head`-assigned `(assigned_version, prev_chunk_version)` for CRAQ replication
+    /// and concurrent disjoint `2 MiB` sub-block pipelining.
+    pub assigned_version: Option<(ChunkVersion, ChunkVersion)>,
 }
 
 impl DurableWriteReq {
@@ -158,6 +166,7 @@ impl DurableWriteReq {
         let data = data.into();
         let checksums = WriteChecksums::compute(offset, &data);
         Self {
+            chain_id: ChainId(0),
             chunk_id,
             chain_epoch,
             offset,
@@ -166,7 +175,31 @@ impl DurableWriteReq {
             min_valid_truncate_seq: 0,
             checksums,
             commit_immediately: true,
+            hop_channel: HopChannel::ClientHop1,
+            assigned_version: None,
         }
+    }
+
+    /// Sets the owning `ChainId` scoping this chunk.
+    pub fn with_chain_id(mut self, chain_id: ChainId) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+
+    /// Sets the `HopChannel` used for all buffer allocations and local hydrations.
+    pub fn with_hop_channel(mut self, hop_channel: HopChannel) -> Self {
+        self.hop_channel = hop_channel;
+        self
+    }
+
+    /// Sets `Head`-assigned `(assigned_version, prev_chunk_version)` for CRAQ replication.
+    pub fn with_assigned_version(
+        mut self,
+        assigned_version: ChunkVersion,
+        prev_chunk_version: ChunkVersion,
+    ) -> Self {
+        self.assigned_version = Some((assigned_version, prev_chunk_version));
+        self
     }
 
     /// Sets the `truncate_seq` carried by this write.
@@ -213,6 +246,7 @@ pub struct ReadRangeResp {
     pub committed_version: ChunkVersion,
     pub tier: SlotTier,
     pub logical_byte_len: u32,
+    pub truncate_seq: u32,
     pub data: Bytes,
 }
 
@@ -273,12 +307,13 @@ pub enum EphemeralReadOutcome {
     CacheMiss,
 }
 
-/// CQE-bounded RAII `DMA Read Lease` incrementing `active_dma_pins` on `chunk_id`.
+/// CQE-bounded RAII `DMA Read Lease` incrementing `active_dma_pins` on `(chain_id, chunk_id)`.
 ///
 /// While alive, CoW/promotion/truncation/evacuation will NEVER recycle the chunk's prior
 /// `TinyKV` version or `Physical Slot`; once dropped, deferred reclaims drain cleanly.
 #[derive(Debug)]
 pub struct ChunkDmaReadLease {
+    chain_id: ChainId,
     chunk_id: ChunkId,
     counter: Arc<ChunkDmaPinCounter>,
     table: Weak<SyncMutex<SliceEpochTable>>,
@@ -286,6 +321,7 @@ pub struct ChunkDmaReadLease {
 
 impl ChunkDmaReadLease {
     pub(crate) fn acquire(
+        chain_id: ChainId,
         chunk_id: ChunkId,
         counter: Arc<ChunkDmaPinCounter>,
         table: Weak<SyncMutex<SliceEpochTable>>,
@@ -293,10 +329,17 @@ impl ChunkDmaReadLease {
         let prev = counter.as_atomic().fetch_add(1, Ordering::AcqRel);
         assert!(prev != u32::MAX, "active_dma_pins overflow");
         Self {
+            chain_id,
             chunk_id,
             counter,
             table,
         }
+    }
+
+    /// Chain owning the chunk guarded by this DMA Read Lease.
+    #[inline]
+    pub const fn chain_id(&self) -> ChainId {
+        self.chain_id
     }
 
     /// Chunk guarded by this DMA Read Lease.
@@ -319,13 +362,14 @@ impl Drop for ChunkDmaReadLease {
         if prev == 1
             && let Some(table) = self.table.upgrade()
         {
+            let scoped = (self.chain_id, self.chunk_id);
             let mut sync = table.lock();
-            if let Some(entry) = sync.pins.get(&self.chunk_id)
+            if let Some(entry) = sync.pins.get(&scoped)
                 && Arc::ptr_eq(entry, &self.counter)
                 && Arc::strong_count(entry) == 2
                 && entry.active_pins() == 0
             {
-                sync.pins.remove(&self.chunk_id);
+                sync.pins.remove(&scoped);
             }
         }
     }

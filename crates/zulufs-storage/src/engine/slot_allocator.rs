@@ -484,9 +484,12 @@ impl SliceAllocator {
             // fenced if the slice has already crossed the soft watermark.
             self.check_capacity(intent, 0, SUBSLOT_256K_BYTES as u64)?;
             let (addr, delta) = self.claim_256k_from_carrier(seg_id, unit_2m)?;
+            // Emit idempotent `SetBit2M(unit_2m)` alongside `SetBit256K` so if a concurrent
+            // Phase-2b sibling that originally carved this carrier rolls back, RocksDB still
+            // durably sets `bitmap_2m[unit_2m]` for our committed sub-slot!
             return Ok(SubSlot256KAlloc {
                 addr,
-                deltas: vec![delta],
+                deltas: vec![(seg_id, SliceSegMetaDelta::SetBit2M(unit_2m)), delta],
                 new_segments: Vec::new(),
             });
         }
@@ -576,7 +579,13 @@ impl SliceAllocator {
 
         if let Some((seg_id, unit_2m)) = carrier {
             let (addr, delta) = self.claim_256k_from_carrier(seg_id, unit_2m)?;
-            return Ok(Some((addr, vec![delta])));
+            // R5 P0-3: Emit idempotent `SetBit2M(unit_2m)` alongside `SetBit256K` so evacuating
+            // into a carrier tentatively carved by a Phase-2b sibling never persists a `256K` bit
+            // without its `2M` carrier bit if the sibling rolls back!
+            return Ok(Some((
+                addr,
+                vec![(seg_id, SliceSegMetaDelta::SetBit2M(unit_2m)), delta],
+            )));
         }
 
         let Some(((seg_id, unit_2m_u16), delta_2m)) =
@@ -782,13 +791,25 @@ impl SliceAllocator {
         deltas: &[(u16, SliceSegMetaDelta)],
         new_segments: &[NewlyCreatedSegment],
     ) {
+        // Track `2 MiB` carrier units paired with `SetBit256K` in `deltas`: `free_subslot_256k`
+        // owns freeing those carriers if and only if their 8-slot popcount drops to `0`, so we
+        // must NOT unconditionally call `free_medium_2m_unit` while a concurrent sibling holds
+        // another sub-slot in the same carrier!
+        let mut carrier_2m_from_256k: Vec<(u16, u32)> = Vec::new();
+        for &(seg_id, delta) in deltas {
+            if let SliceSegMetaDelta::SetBit256K(subslot_256k) = delta {
+                carrier_2m_from_256k.push((seg_id, subslot_256k / SUBSLOTS_256K_PER_UNIT));
+            }
+        }
         for &(seg_id, delta) in deltas.iter().rev() {
             match delta {
                 SliceSegMetaDelta::SetBit256K(subslot_256k) => {
                     let _ = self.free_subslot_256k(seg_id, subslot_256k);
                 }
                 SliceSegMetaDelta::SetBit2M(unit_2m) => {
-                    let _ = self.free_medium_2m_unit(seg_id, unit_2m as u16);
+                    if !carrier_2m_from_256k.contains(&(seg_id, unit_2m)) {
+                        let _ = self.free_medium_2m_unit(seg_id, unit_2m as u16);
+                    }
                 }
                 SliceSegMetaDelta::SetBit64M(slab_idx) => {
                     let _ = self.free_large_64m(seg_id, slab_idx as u16);

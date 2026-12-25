@@ -159,8 +159,21 @@ impl TinyKvHeader {
         out[96..100].copy_from_slice(&computed.to_le_bytes());
     }
 
-    /// Decodes a `320 B` buffer, verifying magic, version, `logical_len`, and `header_crc32c`.
+    /// Decodes a `320 B` buffer, verifying `header_crc32c` FIRST (so bit-rot in bytes `0..6`
+    /// surfaces as `ChecksumMismatch` for silent bit-rot failover/scrubber repair), then magic,
+    /// version, and `logical_len`.
     pub fn decode_from(raw: &[u8; Self::ENCODED_LEN]) -> Result<Self> {
+        let expected_crc = u32::from_le_bytes(raw[96..100].try_into().expect("len 4"));
+        let mut scratch = *raw;
+        scratch[96..100].fill(0);
+        let actual_crc = crc32c::crc32c(&scratch);
+        if actual_crc != expected_crc {
+            return Err(ZulufsError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+                block_index: u32::MAX,
+            });
+        }
         let magic = u32::from_le_bytes(raw[0..4].try_into().expect("len 4"));
         if magic != TINY_KV_HEADER_MAGIC {
             return Err(ZulufsError::Codec(format!(
@@ -172,17 +185,6 @@ impl TinyKvHeader {
             return Err(ZulufsError::Codec(format!(
                 "unsupported TinyKvHeader version {version}"
             )));
-        }
-        let expected_crc = u32::from_le_bytes(raw[96..100].try_into().expect("len 4"));
-        let mut scratch = *raw;
-        scratch[96..100].fill(0);
-        let actual_crc = crc32c::crc32c(&scratch);
-        if actual_crc != expected_crc {
-            return Err(ZulufsError::ChecksumMismatch {
-                expected: expected_crc,
-                actual: actual_crc,
-                block_index: u32::MAX,
-            });
         }
         let logical_len = u32::from_le_bytes(raw[24..28].try_into().expect("len 4"));
         if logical_len as usize > TINY_KV_MAX_BYTES {

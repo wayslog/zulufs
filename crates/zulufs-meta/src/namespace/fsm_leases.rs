@@ -918,11 +918,35 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .ok_or_else(|| {
                     ZulufsError::EntryNotFound(format!("{:?}", req.chunk_id.inode_id))
                 })?;
+            // P1-7: Reject pre-truncate redirect overrides so concurrent `O_TRUNC` + GC cannot
+            // resurrect truncated chunks!
+            if let Some(obs_seq) = req.observed_truncate_seq
+                && obs_seq != attr.truncate_seq
+            {
+                return Err(ZulufsError::StaleTruncateSeq {
+                    expected_min: attr.truncate_seq,
+                    actual: obs_seq,
+                });
+            }
             // Tag `b'S'` (`CHUNK_STRIPE_KEY_TAG`) is reserved EXCLUSIVELY for `13 B` ChunkStripe rows!
             let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
             let mut rec = match kv.get(cfs.state_cf, &key).await? {
-                Some(raw) => serde_json::from_slice::<ChunkStripeRecord>(&raw)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                Some(raw) => {
+                    let existing = serde_json::from_slice::<ChunkStripeRecord>(&raw)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    if existing.current_chain == req.new_chain_id {
+                        return Ok(Vec::new());
+                    }
+                    // Strict CAS on `req.old_chain_id` vs `existing.current_chain` so concurrent
+                    // multi-writer redirects never clobber an earlier winner!
+                    if req.old_chain_id != Some(existing.current_chain) {
+                        return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                            chunk_id: req.chunk_id,
+                            new_chain_id: Some(existing.current_chain),
+                        });
+                    }
+                    existing
+                }
                 None => ChunkStripeRecord {
                     current_chain: req.new_chain_id,
                     historical_chains: Vec::new(),

@@ -16,6 +16,8 @@ use zulufs_common::{
 };
 use zulufs_transport::{DualModeTransport, EndpointAddr};
 
+use crate::hedged_reader::HedgedReader;
+
 struct RouterState {
     meta_endpoints: Vec<EndpointAddr>,
     placement_leader: Option<EndpointAddr>,
@@ -28,9 +30,10 @@ struct RouterState {
     chunk_overrides: HashMap<ChunkId, ChainId>,
 }
 
-/// Thread-safe topology, leader, and `AllocView` cache shared across a `ZulufsClient`.
+/// Thread-safe topology, leader, `AllocView`, and `HedgedReader` cache shared across a `ZulufsClient`.
 pub struct RouterCache {
     transport: Arc<DualModeTransport>,
+    hedged_reader: Arc<HedgedReader>,
     state: RwLock<RouterState>,
 }
 
@@ -38,6 +41,7 @@ impl RouterCache {
     pub fn new(transport: Arc<DualModeTransport>, meta_endpoints: Vec<EndpointAddr>) -> Arc<Self> {
         Arc::new(Self {
             transport,
+            hedged_reader: HedgedReader::with_defaults(),
             state: RwLock::new(RouterState {
                 meta_endpoints,
                 placement_leader: None,
@@ -52,6 +56,10 @@ impl RouterCache {
 
     pub fn transport(&self) -> &Arc<DualModeTransport> {
         &self.transport
+    }
+
+    pub fn hedged_reader(&self) -> &Arc<HedgedReader> {
+        &self.hedged_reader
     }
 
     pub fn active_alloc_view_id(&self) -> u32 {
@@ -273,6 +281,8 @@ impl RouterCache {
                     attr.stripe_seed.resolve_chain(chunk_idx, &view)
                 }
             }
+        } else if let Some(cached) = self.state.read().chunk_overrides.get(&chunk_id).copied() {
+            cached
         } else {
             let view = self
                 .get_or_fetch_alloc_view(attr.stripe_seed.alloc_view_id)
@@ -298,8 +308,8 @@ impl RouterCache {
             .ok_or_else(|| {
                 ZulufsError::EntryNotFound(format!("chain {chain_id:?} not in cache"))
             })?;
-        let head_id = entry.head().ok_or_else(|| {
-            ZulufsError::InvalidArgument(format!("chain {chain_id:?} has no head"))
+        let head_id = entry.head().ok_or(ZulufsError::TargetLeaseExpired {
+            target_id: zulufs_common::TargetId(0),
         })?;
         let tinfo = st.chain_table.targets.get(&head_id).ok_or_else(|| {
             ZulufsError::EntryNotFound(format!("target {head_id:?} not in cache"))
@@ -308,11 +318,12 @@ impl RouterCache {
     }
 
     /// Selects an alternate writable virtual `ChainId` preferring the latest `active_alloc_view_id`
-    /// (falling back to `birth_alloc_view_id`) while excluding `excluded` and any `read_only_degraded`
-    /// chains (`ADR-0011`, `ADR-0012`).
+    /// (falling back to `birth_alloc_view_id`), rotating the starting scan index by `chunk_id` hash
+    /// to avoid hotspot skew while excluding `excluded` and any `read_only_degraded` chains (`ADR-0011`, `P2-1`).
     pub async fn pick_alternate_chain(
         &self,
         birth_alloc_view_id: u32,
+        chunk_id: ChunkId,
         excluded: &[ChainId],
     ) -> Result<ChainId> {
         let active_id = self.active_alloc_view_id();
@@ -323,30 +334,56 @@ impl RouterCache {
             }
             Err(e) => return Err(e),
         };
+        if view.slots.is_empty() {
+            return Err(ZulufsError::NoSpaceHard {
+                reason: "AllocView has zero slots".into(),
+            });
+        }
         let st = self.state.read();
+        let excluded_members: std::collections::HashSet<zulufs_common::TargetId> = excluded
+            .iter()
+            .filter_map(|cid| st.chain_table.chains.get(cid))
+            .flat_map(|c| c.members.iter().copied())
+            .collect();
         let excluded_heads: Vec<zulufs_common::TargetId> = excluded
             .iter()
             .filter_map(|cid| st.chain_table.chains.get(cid).and_then(|c| c.head()))
             .collect();
-        let mut fallback: Option<ChainId> = None;
-        for &cid in view.slots.iter() {
+        let start = ((chunk_id
+            .inode_id
+            .as_raw()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(chunk_id.chunk_index).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            as usize)
+            % view.slots.len();
+        let mut distinct_head_fallback: Option<ChainId> = None;
+        let mut any_fallback: Option<ChainId> = None;
+        for offset in 0..view.slots.len() {
+            let cid = view.slots[(start + offset) % view.slots.len()];
             if excluded.contains(&cid) {
                 continue;
             }
             let Some(entry) = st.chain_table.chains.get(&cid) else {
                 continue;
             };
-            if entry.read_only_degraded {
+            if entry.read_only_degraded || entry.members.is_empty() {
                 continue;
             }
-            if entry.head().is_none_or(|h| !excluded_heads.contains(&h)) {
+            // Tier 1 preference: completely disjoint `members` set from all excluded chains!
+            if entry.members.iter().all(|m| !excluded_members.contains(m)) {
                 return Ok(cid);
             }
-            if fallback.is_none() {
-                fallback = Some(cid);
+            // Tier 2 preference: distinct `Head` target.
+            if distinct_head_fallback.is_none()
+                && entry.head().is_none_or(|h| !excluded_heads.contains(&h))
+            {
+                distinct_head_fallback = Some(cid);
+            }
+            if any_fallback.is_none() {
+                any_fallback = Some(cid);
             }
         }
-        if let Some(cid) = fallback {
+        if let Some(cid) = distinct_head_fallback.or(any_fallback) {
             return Ok(cid);
         }
         Err(ZulufsError::NoSpaceHard {

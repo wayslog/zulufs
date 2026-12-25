@@ -11,7 +11,7 @@
 //! - Mutating-only RAII `RpcDedupCache` (never caching `StorageReadChunk` or pre-commit errors).
 //! - Offset-preserving, stream-ID-isolated `StorageStreamSubblock` assembly with TTL cleanup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,12 +21,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, ChainEpoch, ChainId, ChainTable, ChunkId, ChunkVersion, GetChainTableReq,
-    GetChainTableResp, HostId, RegisterTargetReq, RegisterTargetResp, Result, RpcOpCode,
-    StorageDeleteChunkReq, StorageDeleteChunkResp, StorageReadChunkReq, StorageReadChunkResp,
-    StorageTombstoneRedirectedReq, StorageTruncateChunkReq, StorageTruncateChunkResp,
-    StorageWriteChunkReq, StorageWriteChunkResp, TargetHeartbeatReq, TargetHeartbeatResp, TargetId,
-    TargetLeaseAnchor, WireFrameHeader, WireWriteChecksums, ZulufsError,
+    CHUNK_SIZE_BYTES, CHUNK_STATE_REDIRECTED_TOMBSTONE, ChainEpoch, ChainId, ChainTable, ChunkId,
+    ChunkVersion, CraqCommittedVersionItem, CraqQueryCommittedVersionReq,
+    CraqQueryCommittedVersionResp, DetachTailLearnerReq, DetachTailLearnerResp, GetChainTableReq,
+    GetChainTableResp, HostId, RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq,
+    ReportFatalIoResp, ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RpcOpCode,
+    StorageDeleteChunkReq, StorageReadChunkReq, StorageReadChunkResp,
+    StorageTombstoneRedirectedReq, StorageTruncateChunkReq, StorageWriteChunkReq,
+    TINY_KV_MAX_BYTES, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetLeaseAnchor,
+    WireFrameHeader, ZulufsError,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -35,12 +38,16 @@ use zulufs_transport::{
     PrePayloadEpochResult, RpcContext, RpcDedupCache, RpcHandler, TcpTransport,
 };
 
-use crate::worker::{
-    DurableWriteReq, ReadRangeReq, StorageTarget, TruncateChunkReq, WriteChecksums,
+use crate::craq::chain_healing::ensure_chain_spliced;
+use crate::craq::pipeline::{
+    fetch_chunk_raw_from_peer, local_to_wire_checksums, wire_to_local_checksums,
 };
+use crate::craq::{ChunkHeadCoordinator, SpliceGate, TailCommitQueue, VersionArbiterBatcher};
+use crate::scrubber::{BackgroundScrubber, ScrubReport};
+use crate::worker::slice_state::touched_subblock_mask;
+use crate::worker::{ReadRangeReq, StorageTarget, WriteChecksums};
 
 const STREAM_STAGING_TTL: Duration = Duration::from_secs(30);
-const REFRESH_COALESCE_WINDOW: Duration = Duration::from_millis(20);
 const MAX_STAGED_STREAMS: usize = 32;
 const MAX_STAGED_STREAM_BYTES: usize = 128 * 1024 * 1024;
 
@@ -133,21 +140,33 @@ struct StagedStream {
     last_touch: Instant,
 }
 
-/// Networked `StorageTarget` server with `TargetLeaseAnchor` fencing and `PlacementGroup` heartbeats.
+/// Networked `StorageTarget` server with `TargetLeaseAnchor` fencing, `PlacementGroup` heartbeats,
+/// and full 3-replica CRAQ replication / `VersionArbiter` / healing / scrubber integration.
 pub struct StorageRpcServer<K: KvEngine> {
     target: Arc<StorageTarget<K>>,
     config: StorageRpcServerConfig,
     endpoint: OnceLock<EndpointAddr>,
     tcp: Arc<TcpTransport>,
     meta_client: Arc<DualModeTransport>,
+    peer_client: Arc<DualModeTransport>,
     state: Arc<RwLock<LeaseAndTopology>>,
     dedup: Arc<RpcDedupCache>,
+    head_coord: Arc<ChunkHeadCoordinator>,
+    tail_queue: Arc<TailCommitQueue>,
+    splice_gate: Arc<SpliceGate>,
+    arbiter: Arc<VersionArbiterBatcher>,
+    last_4a_seq: Mutex<HashMap<ChainId, u64>>,
+    /// Locally tripped `4b` slow-learner circuit breakers keyed by `(chain_id, chain_epoch, learner_tid)` (`P1-2`).
+    detached_4b: Arc<Mutex<HashSet<(ChainId, ChainEpoch, TargetId)>>>,
+    /// Per-chain `Tail` commit vs `4b` pre-promotion cut gate (`B-P0-2`).
+    tail_4b_gates: Mutex<HashMap<ChainId, Arc<tokio::sync::RwLock<()>>>>,
+    /// `E_4b` epochs sealed on `Tail` during final `4b -> Serving` promotion handoff (`B-P0-2`).
+    sealed_4b_epochs: Arc<RwLock<HashSet<(ChainId, ChainEpoch)>>>,
     heartbeat_seq: AtomicU64,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     refresh_lock: tokio::sync::Mutex<()>,
-    last_refresh: Mutex<Option<Instant>>,
-    /// Active multi-subblock streaming chunk assemblies keyed by `(peer_instance_id, chunk_id, stream_id)`.
-    stream_staging: Mutex<HashMap<(u128, ChunkId, u64), StagedStream>>,
+    /// Active multi-subblock streaming chunk assemblies keyed by `(peer_instance_id, chain_id, chunk_id, stream_id)`.
+    stream_staging: Mutex<HashMap<(u128, ChainId, ChunkId, u64), StagedStream>>,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
@@ -163,6 +182,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
             ..DualModeConfig::default()
         };
         let meta_client = DualModeTransport::tcp_only(TcpTransport::new(), meta_cfg);
+        let peer_cfg = DualModeConfig {
+            tcp_rpc_timeout: Duration::from_secs(5),
+            ..DualModeConfig::default()
+        };
+        let peer_client = DualModeTransport::tcp_only(TcpTransport::new(), peer_cfg);
         let state = Arc::new(RwLock::new(LeaseAndTopology::new()));
         let dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -173,12 +197,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
             endpoint: OnceLock::new(),
             tcp: Arc::clone(&tcp),
             meta_client,
+            peer_client,
             state,
             dedup,
+            head_coord: Arc::new(ChunkHeadCoordinator::new()),
+            tail_queue: Arc::new(TailCommitQueue::new()),
+            splice_gate: Arc::new(SpliceGate::new()),
+            arbiter: Arc::new(VersionArbiterBatcher::new()),
+            last_4a_seq: Mutex::new(HashMap::new()),
+            detached_4b: Arc::new(Mutex::new(HashSet::new())),
+            tail_4b_gates: Mutex::new(HashMap::new()),
+            sealed_4b_epochs: Arc::new(RwLock::new(HashSet::new())),
             heartbeat_seq: AtomicU64::new(1),
             shutdown_tx,
             refresh_lock: tokio::sync::Mutex::new(()),
-            last_refresh: Mutex::new(None),
             stream_staging: Mutex::new(HashMap::new()),
         });
 
@@ -230,6 +262,445 @@ impl<K: KvEngine> StorageRpcServer<K> {
         self.config.target_id
     }
 
+    #[inline]
+    pub(crate) fn peer_client(&self) -> &Arc<DualModeTransport> {
+        &self.peer_client
+    }
+
+    #[inline]
+    pub(crate) fn head_coord(&self) -> &Arc<ChunkHeadCoordinator> {
+        &self.head_coord
+    }
+
+    #[inline]
+    pub(crate) fn tail_queue(&self) -> &Arc<TailCommitQueue> {
+        &self.tail_queue
+    }
+
+    #[inline]
+    pub(crate) fn splice_gate(&self) -> &Arc<SpliceGate> {
+        &self.splice_gate
+    }
+
+    pub fn chain_table_snapshot(&self) -> ChainTable {
+        self.state.read().chain_table.clone()
+    }
+
+    pub(crate) fn current_chain_epoch(&self, chain_id: ChainId) -> Option<ChainEpoch> {
+        self.state
+            .read()
+            .chain_table
+            .chains
+            .get(&chain_id)
+            .map(|c| c.chain_epoch)
+    }
+
+    fn prune_stale_4b_state(&self, table: &ChainTable) {
+        self.detached_4b.lock().retain(|&(cid, ep, tid)| {
+            table
+                .chains
+                .get(&cid)
+                .is_some_and(|e| e.chain_epoch == ep && e.tail_learner == Some(tid))
+        });
+        self.sealed_4b_epochs
+            .write()
+            .retain(|&(cid, ep)| table.chains.get(&cid).is_some_and(|e| e.chain_epoch == ep));
+    }
+
+    pub(crate) fn apply_fresh_chain_table(&self, table: ChainTable) {
+        let mut st = self.state.write();
+        let was_readable = st.is_locally_readable();
+        st.update_chain_table(self.config.target_id, table, was_readable);
+        self.prune_stale_4b_state(&st.chain_table);
+    }
+
+    pub(crate) fn tail_4b_gate(&self, chain_id: ChainId) -> Arc<tokio::sync::RwLock<()>> {
+        let mut g = self.tail_4b_gates.lock();
+        Arc::clone(
+            g.entry(chain_id)
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+        )
+    }
+
+    pub(crate) fn is_4b_epoch_sealed(&self, chain_id: ChainId, chain_epoch: ChainEpoch) -> bool {
+        self.sealed_4b_epochs
+            .read()
+            .contains(&(chain_id, chain_epoch))
+    }
+
+    /// Atomically validates lease, active membership at exact `req_epoch` (and writable Head when
+    /// `require_writable_head == true`), AND that `(chain_id, req_epoch)` is NOT sealed for
+    /// `4b -> Serving` promotion (`R6 P0-1`). Acquires `state.read()` -> `sealed_4b_epochs.read()`
+    /// matching `prune_stale_4b_state`'s `state.write()` -> `sealed_4b_epochs.write()` lock order.
+    pub(crate) fn validate_tail_not_4b_sealed(
+        &self,
+        chain_id: ChainId,
+        req_epoch: ChainEpoch,
+        require_writable_head: bool,
+    ) -> Result<()> {
+        let st = self.state.read();
+        if !st.is_locally_readable() {
+            return Err(ZulufsError::TargetLeaseExpired {
+                target_id: self.config.target_id,
+            });
+        }
+        let Some(entry) = st.chain_table.chains.get(&chain_id) else {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: ChainEpoch(0),
+                actual: req_epoch,
+            });
+        };
+        let valid_role = if require_writable_head {
+            entry.head() == Some(self.config.target_id)
+        } else {
+            entry.members.contains(&self.config.target_id)
+        };
+        if !valid_role || req_epoch != entry.chain_epoch {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: entry.chain_epoch,
+                actual: req_epoch,
+            });
+        }
+        if require_writable_head && entry.read_only_degraded {
+            return Err(ZulufsError::NoSpaceSoftWatermark {
+                slice_id: zulufs_common::SliceId(0),
+                available_bytes: 0,
+                required_bytes: 1,
+            });
+        }
+        if self
+            .sealed_4b_epochs
+            .read()
+            .contains(&(chain_id, req_epoch))
+        {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: ChainEpoch(req_epoch.0.saturating_add(1)),
+                actual: req_epoch,
+            });
+        }
+        Ok(())
+    }
+
+    /// Seals `(chain_id, chain_epoch)` on `Tail` after draining active `E_4b` commits so ZERO
+    /// post-`e4b_cut_seq` write can commit on `Tail` without the promoting learner (`B-P0-2`).
+    /// Spawns a `1.5 s` watchdog that detaches the learner via Meta if promotion stalls/crashes.
+    pub(crate) fn seal_4b_epoch_with_watchdog(
+        &self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        learner_tid: Option<TargetId>,
+    ) {
+        // Only seal `(chain_id, chain_epoch)` when an active `4b` `tail_learner` is actually
+        // attached at `chain_epoch` (when `None`, `PlacementPromoteTailLearner` is impossible
+        // and no watchdog could detach a nonexistent learner!).
+        let Some(ltid) = learner_tid else {
+            return;
+        };
+        let newly_sealed = self
+            .sealed_4b_epochs
+            .write()
+            .insert((chain_id, chain_epoch));
+        if !newly_sealed || self.config.meta_endpoints.is_empty() {
+            return;
+        }
+        let sealed_4b_epochs = Arc::clone(&self.sealed_4b_epochs);
+        let detached_4b = Arc::clone(&self.detached_4b);
+        let state = Arc::clone(&self.state);
+        let meta_client = Arc::clone(&self.meta_client);
+        let meta_endpoints = self.config.meta_endpoints.clone();
+        let my_tid = self.config.target_id;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
+            }
+            // R5 P0-1: NEVER unseal `(chain_id, chain_epoch)` while `ChainTable` still holds
+            // `(chain_epoch, tail_learner == Some(ltid))` — retry `PlacementDetachTailLearner`
+            // until Meta advances `chain_epoch` (or server shuts down) so post-cut writes can
+            // never race a delayed `PromoteTailLearner(Some(E_4b))`!
+            loop {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let still_same_epoch = state
+                    .read()
+                    .chain_table
+                    .chains
+                    .get(&chain_id)
+                    .is_some_and(|e| e.chain_epoch == chain_epoch && e.tail_learner == Some(ltid));
+                if !still_same_epoch || !sealed_4b_epochs.read().contains(&(chain_id, chain_epoch))
+                {
+                    sealed_4b_epochs.write().remove(&(chain_id, chain_epoch));
+                    return;
+                }
+                let req = DetachTailLearnerReq {
+                    chain_id,
+                    learner_target: ltid,
+                    reason: "4b promotion watchdog timed out after 1.5s".into(),
+                };
+                if let Ok(resp) = call_meta_leader_shared::<_, DetachTailLearnerResp>(
+                    &meta_client,
+                    &state,
+                    &meta_endpoints,
+                    RpcOpCode::PlacementDetachTailLearner,
+                    &req,
+                )
+                .await
+                {
+                    let mut st = state.write();
+                    let was_readable = st.is_locally_readable();
+                    st.update_chain_table(my_tid, resp.chain_table, was_readable);
+                    let advanced = !st.chain_table.chains.get(&chain_id).is_some_and(|e| {
+                        e.chain_epoch == chain_epoch && e.tail_learner == Some(ltid)
+                    });
+                    if advanced {
+                        detached_4b.lock().retain(|&(cid, ep, tid)| {
+                            st.chain_table
+                                .chains
+                                .get(&cid)
+                                .is_some_and(|e| e.chain_epoch == ep && e.tail_learner == Some(tid))
+                        });
+                        sealed_4b_epochs.write().remove(&(chain_id, chain_epoch));
+                        return;
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        });
+    }
+
+    pub(crate) fn is_4b_learner_detached(
+        &self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        learner_tid: TargetId,
+    ) -> bool {
+        self.detached_4b
+            .lock()
+            .contains(&(chain_id, chain_epoch, learner_tid))
+    }
+
+    pub(crate) fn has_detached_4b_learner_for_epoch(
+        &self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+    ) -> bool {
+        self.detached_4b
+            .lock()
+            .iter()
+            .any(|&(cid, ep, _)| cid == chain_id && ep == chain_epoch)
+    }
+
+    /// Marks `(chain_id, chain_epoch, learner_tid)` locally detached immediately and asynchronously
+    /// notifies `PlacementGroup` with bounded retries so foreground writes never block on Meta RPC
+    /// latency while guaranteeing `ChainTable` advances (`P1-2`, `B-P0-3`).
+    pub(crate) fn spawn_detach_slow_4b_learner(
+        &self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        learner_tid: TargetId,
+        reason: &str,
+    ) {
+        if !self
+            .detached_4b
+            .lock()
+            .insert((chain_id, chain_epoch, learner_tid))
+        {
+            return;
+        }
+        let meta_client = Arc::clone(&self.meta_client);
+        let state = Arc::clone(&self.state);
+        let detached_4b = Arc::clone(&self.detached_4b);
+        let my_tid = self.config.target_id;
+        let meta_endpoints = self.config.meta_endpoints.clone();
+        let req = DetachTailLearnerReq {
+            chain_id,
+            learner_target: learner_tid,
+            reason: reason.to_owned(),
+        };
+        tokio::spawn(async move {
+            for attempt in 0..3 {
+                match call_meta_leader_shared::<_, DetachTailLearnerResp>(
+                    &meta_client,
+                    &state,
+                    &meta_endpoints,
+                    RpcOpCode::PlacementDetachTailLearner,
+                    &req,
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        if resp.detached {
+                            let mut st = state.write();
+                            let was_readable = st.is_locally_readable();
+                            st.update_chain_table(my_tid, resp.chain_table, was_readable);
+                            detached_4b.lock().retain(|&(cid, ep, tid)| {
+                                st.chain_table.chains.get(&cid).is_some_and(|e| {
+                                    e.chain_epoch == ep && e.tail_learner == Some(tid)
+                                })
+                            });
+                        }
+                        break;
+                    }
+                    Err(_) if attempt < 2 => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    pub(crate) fn get_last_4a_seq(&self, chain_id: ChainId) -> u64 {
+        self.last_4a_seq.lock().get(&chain_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_last_4a_seq(&self, chain_id: ChainId, seq: u64) {
+        self.last_4a_seq.lock().insert(chain_id, seq);
+    }
+
+    pub(crate) fn chain_members_and_learner(
+        &self,
+        chain_id: ChainId,
+        req_epoch: ChainEpoch,
+    ) -> Result<(Vec<TargetId>, Option<TargetId>)> {
+        let st = self.state.read();
+        let entry = st
+            .chain_table
+            .chains
+            .get(&chain_id)
+            .ok_or(ZulufsError::StaleChainEpoch {
+                expected: ChainEpoch(0),
+                actual: req_epoch,
+            })?;
+        if entry.chain_epoch != req_epoch {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: entry.chain_epoch,
+                actual: req_epoch,
+            });
+        }
+        Ok((entry.members.clone(), entry.tail_learner))
+    }
+
+    pub(crate) fn chain_tail_and_epoch(&self, chain_id: ChainId) -> Result<(TargetId, ChainEpoch)> {
+        let st = self.state.read();
+        let entry = st.chain_table.chains.get(&chain_id).ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("chain {chain_id:?} missing from ChainTable"))
+        })?;
+        let tail = entry.tail().ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("chain {chain_id:?} has no active Tail"))
+        })?;
+        Ok((tail, entry.chain_epoch))
+    }
+
+    pub(crate) fn target_endpoint(&self, tid: TargetId) -> Result<EndpointAddr> {
+        let st = self.state.read();
+        let info = st.chain_table.targets.get(&tid).ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("target {tid:?} missing from ChainTable"))
+        })?;
+        Ok(EndpointAddr::from(info.endpoint.as_str()))
+    }
+
+    pub(crate) async fn call_meta_leader_public<
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    >(
+        &self,
+        op: RpcOpCode,
+        req: &Req,
+    ) -> Result<Resp> {
+        self.call_meta_leader(op, req).await
+    }
+
+    /// Reports `Perseus` local QD-normalized latency + `Panorama` peer witness observations.
+    pub async fn report_health_and_witness(
+        &self,
+        req: ReportHealthAndWitnessReq,
+    ) -> Result<ReportHealthAndWitnessResp> {
+        let resp: ReportHealthAndWitnessResp = self
+            .call_meta_leader(RpcOpCode::PlacementReportHealthAndWitness, &req)
+            .await?;
+        self.apply_fresh_chain_table(resp.chain_table.clone());
+        Ok(resp)
+    }
+
+    /// Reports a hard media/WAL I/O error (`EIO`/`EROFS`/`ENODEV`) for `< 1 s` self-fencing.
+    pub async fn report_fatal_io(&self, req: ReportFatalIoReq) -> Result<ReportFatalIoResp> {
+        let resp: ReportFatalIoResp = self
+            .call_meta_leader(RpcOpCode::PlacementReportFatalIo, &req)
+            .await?;
+        self.apply_fresh_chain_table(resp.chain_table.clone());
+        Ok(resp)
+    }
+
+    /// Runs one full throttled `BackgroundScrubber` pass (snapshot bitmap verification + `4 KiB` /
+    /// `TinyKV` CRC sweep + automatic silent bit-rot repair from healthy CRAQ peers).
+    pub async fn run_scrubber_pass(&self, throttle_per_chunk: Duration) -> Result<ScrubReport> {
+        let scrubber = BackgroundScrubber::new(Arc::clone(&self.target), throttle_per_chunk);
+        scrubber
+            .run_full_scrub(|chain_id, chunk_id, expected_ver, len| async move {
+                let (peers, epoch) = {
+                    let st = self.state.read();
+                    let Some(entry) = st.chain_table.chains.get(&chain_id) else {
+                        return Err(ZulufsError::EntryNotFound(format!(
+                            "chain {chain_id:?} missing for scrub repair"
+                        )));
+                    };
+                    let eps: Vec<EndpointAddr> = entry
+                        .members
+                        .iter()
+                        .filter(|&&t| t != self.config.target_id)
+                        .filter_map(|t| st.chain_table.targets.get(t))
+                        .map(|info| EndpointAddr::from(info.endpoint.as_str()))
+                        .collect();
+                    (eps, entry.chain_epoch)
+                };
+                let mut last_err =
+                    ZulufsError::EntryNotFound("no healthy CRAQ peer available for repair".into());
+                for ep in peers {
+                    match fetch_chunk_raw_from_peer(
+                        &self.peer_client,
+                        self.target.pool(),
+                        HopChannel::AdminBg,
+                        &ep,
+                        chain_id,
+                        epoch,
+                        chunk_id,
+                        0,
+                        len,
+                        0,
+                    )
+                    .await
+                    {
+                        Ok((raw_meta, bytes)) if raw_meta.committed_version == expected_ver => {
+                            return Ok(bytes.to_vec());
+                        }
+                        Ok((raw_meta, _)) => {
+                            last_err = ZulufsError::InvalidArgument(format!(
+                                "scrub repair peer version {:?} != expected {:?}",
+                                raw_meta.committed_version, expected_ver
+                            ));
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            })
+            .await
+    }
+
     /// Returns whether this `StorageTarget`'s local `1.5 s` `TargetLeaseAnchor` is currently readable.
     pub fn is_locally_readable(&self) -> bool {
         self.state.read().is_locally_readable()
@@ -251,37 +722,33 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// Registers this target with `PlacementGroup` and completes an initial quorum-verified heartbeat.
     pub async fn register_and_heartbeat_once(&self) -> Result<()> {
         let total = self.target.config().total_drive_bytes;
-        let free = self.compute_free_bytes().await;
+        let free = self.compute_free_bytes();
         let reg_req = RegisterTargetReq {
             target_id: self.config.target_id,
             host_id: self.config.host_id,
+            rack_id: zulufs_common::RackId(self.config.host_id.0 as u16),
             endpoint: self.endpoint().as_str().to_owned(),
             boot_instance_id: self.config.boot_instance_id,
             total_bytes: total,
             free_bytes: free,
         };
-        let t_send = self.state.read().now_mono_ms();
         let resp: RegisterTargetResp = self
             .call_meta_leader(RpcOpCode::PlacementRegisterTarget, &reg_req)
             .await?;
-        {
-            let mut st = self.state.write();
-            let was_readable = st.is_locally_readable();
-            st.update_lease_monotonic(TargetLeaseAnchor::with_defaults(
-                self.config.target_id,
-                self.config.boot_instance_id,
-                t_send,
-            ));
-            st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
-        }
+        // P2-2: Update ChainTable only; `send_heartbeat_once()` installs the authoritative
+        // `coordinator_grace_ms`-derived `TargetLeaseAnchor`!
+        self.apply_fresh_chain_table(resp.chain_table);
         self.send_heartbeat_once().await
     }
 
     /// Sends one node-local `CLOCK_MONOTONIC`-anchored `TargetHeartbeat` to `PlacementGroup` Leader.
     pub async fn send_heartbeat_once(&self) -> Result<()> {
         let total = self.target.config().total_drive_bytes;
-        let free = self.compute_free_bytes().await;
+        let free = self.compute_free_bytes();
         let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
+        // P1-1: Probe worker liveness BEFORE capturing `t_send` so a slow/stalled worker probe
+        // never inflates the local lease anchor beyond the coordinator's grace window!
+        let worker_progress_tickets = self.target.probe_workers_liveness().await;
         let t_send = self.state.read().now_mono_ms();
         let req = TargetHeartbeatReq {
             target_id: self.config.target_id,
@@ -289,6 +756,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             heartbeat_seq: seq,
             free_bytes: free,
             total_bytes: total,
+            worker_progress_tickets,
         };
         let resp: TargetHeartbeatResp = self
             .call_meta_leader(RpcOpCode::PlacementTargetHeartbeat, &req)
@@ -296,25 +764,49 @@ impl<K: KvEngine> StorageRpcServer<K> {
         if resp.heartbeat_seq == seq {
             let mut st = self.state.write();
             let was_readable = st.is_locally_readable();
-            st.update_lease_monotonic(TargetLeaseAnchor::with_defaults(
-                self.config.target_id,
-                self.config.boot_instance_id,
-                t_send,
-            ));
+            if resp.lease_renewed {
+                let anchor = if resp.coordinator_grace_ms >= 2 {
+                    let local_ms = (resp.coordinator_grace_ms.saturating_mul(3) / 5)
+                        .clamp(1, resp.coordinator_grace_ms - 1);
+                    TargetLeaseAnchor::new(
+                        self.config.target_id,
+                        self.config.boot_instance_id,
+                        t_send,
+                        local_ms,
+                        resp.coordinator_grace_ms,
+                    )
+                    .unwrap_or_else(|_| {
+                        TargetLeaseAnchor::with_defaults(
+                            self.config.target_id,
+                            self.config.boot_instance_id,
+                            t_send,
+                        )
+                    })
+                } else {
+                    TargetLeaseAnchor::with_defaults(
+                        self.config.target_id,
+                        self.config.boot_instance_id,
+                        t_send,
+                    )
+                };
+                st.update_lease_monotonic(anchor);
+            }
             st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
+            self.prune_stale_4b_state(&st.chain_table);
         }
         Ok(())
     }
 
-    /// Coalesced `ChainTable` pull from `PlacementGroup` (invoked on `req_epoch > local_epoch`).
+    /// Singleflight-coalesced `ChainTable` pull from `PlacementGroup` (invoked on
+    /// `req_epoch > local_epoch` or explicit topology sync). Skips a duplicate RPC ONLY when a
+    /// concurrent caller already advanced `table_epoch` while we waited on `refresh_lock`.
     pub async fn refresh_chain_table(&self) -> Result<()> {
         if self.config.meta_endpoints.is_empty() {
             return Ok(());
         }
+        let epoch_before = self.state.read().chain_table.table_epoch;
         let _guard = self.refresh_lock.lock().await;
-        if let Some(last) = *self.last_refresh.lock()
-            && last.elapsed() < REFRESH_COALESCE_WINDOW
-        {
+        if epoch_before > 0 && self.state.read().chain_table.table_epoch > epoch_before {
             return Ok(());
         }
         let resp: GetChainTableResp = tokio::time::timeout(
@@ -332,22 +824,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             let mut st = self.state.write();
             let was_readable = st.is_locally_readable();
             st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
+            self.prune_stale_4b_state(&st.chain_table);
         }
-        *self.last_refresh.lock() = Some(Instant::now());
         Ok(())
     }
 
-    async fn compute_free_bytes(&self) -> u64 {
-        let mut avail_2m: u64 = 0;
-        for s in 0..self.target.config().virtual_slices {
-            if let Ok(st) = self.target.slice_stats(zulufs_common::SliceId(s)).await {
-                avail_2m =
-                    avail_2m.saturating_add(u64::from(st.allocator.available_new_chunk_2m_units));
-            }
-        }
-        avail_2m
-            .saturating_mul(zulufs_common::SUBBLOCK_SIZE_BYTES as u64)
-            .max(1)
+    fn compute_free_bytes(&self) -> u64 {
+        self.target.lock_free_available_bytes()
     }
 
     async fn call_meta_leader<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -355,73 +838,29 @@ impl<K: KvEngine> StorageRpcServer<K> {
         op: RpcOpCode,
         req: &Req,
     ) -> Result<Resp> {
-        let payload =
-            Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
-        let mut candidates = Vec::new();
-        if let Some(cached) = self.state.read().cached_meta_leader.clone() {
-            candidates.push(cached);
-        }
-        for ep in &self.config.meta_endpoints {
-            if !candidates.contains(ep) {
-                candidates.push(ep.clone());
-            }
-        }
-        let mut last_err = ZulufsError::TransportClosed("no meta endpoints configured".into());
-        for round in 0..15 {
-            let mut retry_immediately = false;
-            for ep in candidates.clone() {
-                let hdr =
-                    WireFrameHeader::new(op as u16, 0, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
-                match self.meta_client.call_rpc(&ep, hdr, payload.clone()).await {
-                    Ok(bytes) => {
-                        self.state.write().cached_meta_leader = Some(ep);
-                        return serde_json::from_slice(&bytes)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()));
-                    }
-                    Err(ZulufsError::NotLeader {
-                        leader_addr: Some(addr),
-                        ..
-                    }) => {
-                        let lep = EndpointAddr::from(addr.as_str());
-                        let moved_to_other = lep != ep;
-                        self.state.write().cached_meta_leader = Some(lep.clone());
-                        if let Some(pos) = candidates.iter().position(|c| c == &lep) {
-                            candidates.remove(pos);
-                        }
-                        candidates.insert(0, lep);
-                        if moved_to_other && round < 2 {
-                            retry_immediately = true;
-                        }
-                        last_err = ZulufsError::NotLeader {
-                            group_id: 0,
-                            leader_id: None,
-                            leader_addr: Some(addr),
-                        };
-                        break;
-                    }
-                    Err(e @ ZulufsError::NotLeader { .. })
-                    | Err(e @ ZulufsError::TransportClosed(_))
-                    | Err(e @ ZulufsError::Io(_)) => {
-                        last_err = e;
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-            if !retry_immediately {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        }
-        Err(last_err)
+        call_meta_leader_shared(
+            &self.meta_client,
+            &self.state,
+            &self.config.meta_endpoints,
+            op,
+            req,
+        )
+        .await
     }
 
     pub fn shutdown(&self) {
+        self.state.write().lease = None;
         let _ = self.shutdown_tx.send(true);
         self.tcp.shutdown();
     }
 
     /// Validates that this target holds a live `TargetLeaseAnchor`, is the active writable Head of
     /// `chain_id` at exact `req_epoch`, and that the chain is NOT `read_only_degraded` (`ADR-0012`).
-    fn validate_head_write(&self, chain_id: ChainId, req_epoch: ChainEpoch) -> Result<()> {
+    pub(crate) fn validate_head_write(
+        &self,
+        chain_id: ChainId,
+        req_epoch: ChainEpoch,
+    ) -> Result<()> {
         let st = self.state.read();
         if !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
@@ -451,8 +890,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     /// Validates replica-admin operations (`StorageTombstoneRedirected`, `StorageDeleteChunk`,
-    /// `StorageTruncateChunk`): requires a live local lease and active membership at exact `req_epoch`.
-    fn validate_replica_admin(&self, chain_id: ChainId, req_epoch: ChainEpoch) -> Result<()> {
+    /// `StorageTruncateChunk`, `CraqForward*`): requires a live local lease and active membership at exact `req_epoch`.
+    pub(crate) fn validate_replica_admin(
+        &self,
+        chain_id: ChainId,
+        req_epoch: ChainEpoch,
+    ) -> Result<()> {
         let st = self.state.read();
         if !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
@@ -474,9 +917,38 @@ impl<K: KvEngine> StorageRpcServer<K> {
         Ok(())
     }
 
+    /// Validates that this target is an active member OR attached `4b` `tail_learner` at `req_epoch`.
+    pub(crate) fn validate_member_or_learner(
+        &self,
+        chain_id: ChainId,
+        req_epoch: ChainEpoch,
+    ) -> Result<()> {
+        let st = self.state.read();
+        if !st.is_locally_readable() {
+            return Err(ZulufsError::TargetLeaseExpired {
+                target_id: self.config.target_id,
+            });
+        }
+        let Some(entry) = st.chain_table.chains.get(&chain_id) else {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: ChainEpoch(0),
+                actual: req_epoch,
+            });
+        };
+        let is_mem = entry.members.contains(&self.config.target_id)
+            || entry.tail_learner == Some(self.config.target_id);
+        if !is_mem || req_epoch != entry.chain_epoch {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: entry.chain_epoch,
+                actual: req_epoch,
+            });
+        }
+        Ok(())
+    }
+
     /// Validates `Read-Any` access: live local `TargetLeaseAnchor` + active member + continuous
     /// `serving_since <= req_epoch <= entry.chain_epoch` (`ADR-0012`).
-    fn validate_read_any(&self, chain_id: ChainId, req_epoch: ChainEpoch) -> Result<()> {
+    pub(crate) fn validate_read_any(&self, chain_id: ChainId, req_epoch: ChainEpoch) -> Result<()> {
         let st = self.state.read();
         if !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
@@ -522,68 +994,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 // Never cache StorageReadChunk in RpcDedupCache!
                 let req: StorageReadChunkReq = serde_json::from_slice(&payload)
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
-                // Check #1: pre-read lease + chain membership & epoch check.
-                self.validate_read_any(req.chain_id, req.chain_epoch)?;
-
-                let rd = self
-                    .target
-                    .read_range_fenced(
-                        ReadRangeReq {
-                            chunk_id: req.chunk_id,
-                            offset: req.offset,
-                            len: req.len,
-                        },
-                        req.min_valid_truncate_seq,
-                    )
-                    .await?;
-
-                // Check #2 (`ADR-0012`): re-verify local TargetLeaseAnchor & chain membership
-                // AFTER async disk/TinyKV read completes and BEFORE every `rma_write_to_remote`!
-                self.validate_read_any(req.chain_id, req.chain_epoch)?;
-
-                let bytes_read = rd.data.len() as u32;
-                let inline_data = if let Some(win) = req.rma_window {
-                    if !rd.data.is_empty() {
-                        let mut off = 0usize;
-                        while off < rd.data.len() {
-                            self.validate_read_any(req.chain_id, req.chain_epoch)?;
-                            let step =
-                                (rd.data.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
-                            let mut pinned = self
-                                .target
-                                .pool()
-                                .alloc(HopChannel::ReadStaging, BufClass::for_len(step)?)?;
-                            pinned[..step].copy_from_slice(&rd.data[off..off + step]);
-                            let frozen = pinned.freeze_len(step)?;
-                            let slice_bytes = Bytes::copy_from_slice(&frozen[..]);
-                            ctx.rma
-                                .rma_write_to_remote(
-                                    ctx.peer_instance_id,
-                                    win,
-                                    off as u32,
-                                    slice_bytes,
-                                )
-                                .await?;
-                            drop(frozen);
-                            off += step;
-                        }
-                    }
-                    None
-                } else {
-                    Some(rd.data.to_vec())
-                };
-
-                let resp = StorageReadChunkResp {
-                    chunk_id: rd.chunk_id,
-                    committed_version: rd.committed_version,
-                    tier: rd.tier,
-                    logical_byte_len: rd.logical_byte_len,
-                    bytes_read,
-                    inline_data,
-                };
-                Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ))
+                self.exec_read_chunk(&ctx, req).await
             }
             RpcOpCode::StorageWriteChunk => {
                 let guard = match self
@@ -602,44 +1013,69 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let req: StorageDeleteChunkReq = serde_json::from_slice(&payload)
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
-                let deleted = self
-                    .target
-                    .delete_chunk_if_seq_lt(req.chunk_id, req.cutoff_truncate_seq)
-                    .await?;
+                let is_head = self
+                    .state
+                    .read()
+                    .chain_table
+                    .chains
+                    .get(&req.chain_id)
+                    .is_some_and(|c| c.head() == Some(self.config.target_id));
+                if !is_head {
+                    return Err(ZulufsError::StaleChainEpoch {
+                        expected: req.chain_epoch,
+                        actual: req.chain_epoch,
+                    });
+                }
+                let resp = self.replicate_delete_as_head(&req).await?;
                 Ok(Bytes::from(
-                    serde_json::to_vec(&StorageDeleteChunkResp { deleted })
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
                 ))
             }
             RpcOpCode::StorageTruncateChunk => {
                 let req: StorageTruncateChunkReq = serde_json::from_slice(&payload)
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
-                self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
-                let resp = self
-                    .target
-                    .truncate_chunk(TruncateChunkReq {
-                        chunk_id: req.chunk_id,
-                        new_len: req.new_len,
-                        truncate_seq: req.truncate_seq,
-                    })
-                    .await?;
+                self.validate_head_write(req.chain_id, req.chain_epoch)?;
+                let resp = self.replicate_truncate_as_head(&req).await?;
                 Ok(Bytes::from(
-                    serde_json::to_vec(&StorageTruncateChunkResp {
-                        old_len: resp.old_len,
-                        new_len: resp.new_len,
-                        freed_2m_subblocks: resp.freed_2m_subblocks,
-                        zeroed_4k_sectors: resp.zeroed_4k_sectors,
-                    })
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
                 ))
             }
             RpcOpCode::StorageTombstoneRedirected => {
                 let req: StorageTombstoneRedirectedReq = serde_json::from_slice(&payload)
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+                let _guard = self
+                    .head_coord()
+                    .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
+                    .await;
+                self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+                // R5 P0-2 / R7 P0-1: On `Tail`, unconditionally fence `freeze_only == false`
+                // tombstones behind `tail_4b_gate` + `validate_tail_not_4b_sealed` (even if
+                // `tail_learner` was `None` at RPC entry!) so `E_old -> E_4b -> E_promoted`
+                // transitions can never lose a `ChainMutationKind::Tombstone`!
+                let (members, _tail_learner) =
+                    self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+                let is_tail_tombstone =
+                    !req.freeze_only && members.last() == Some(&self.config.target_id);
+                let _tail_4b_rg = if is_tail_tombstone {
+                    Some(self.tail_4b_gate(req.chain_id).read_owned().await)
+                } else {
+                    None
+                };
+                if is_tail_tombstone {
+                    self.validate_tail_not_4b_sealed(req.chain_id, req.chain_epoch, false)?;
+                }
                 self.target
-                    .tombstone_redirected_chunk(req.chunk_id, req.new_chain_id, req.freeze_only)
+                    .tombstone_redirected_chunk_scoped(
+                        req.chain_id,
+                        req.chunk_id,
+                        req.new_chain_id,
+                        req.freeze_only,
+                    )
                     .await?;
+                if !req.freeze_only {
+                    self.tail_queue().reset_chunk(req.chain_id, req.chunk_id);
+                }
                 Ok(Bytes::new())
             }
             RpcOpCode::StorageStreamSubblock => {
@@ -655,9 +1091,378 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 guard.finish_ok(bytes.clone());
                 Ok(bytes)
             }
+            RpcOpCode::CraqForwardWrite => self.handle_craq_forward_write(&ctx, payload).await,
+            RpcOpCode::CraqCommitClean => self.handle_craq_commit_clean(payload).await,
+            RpcOpCode::CraqQueryCommittedVersion => {
+                self.handle_craq_query_committed_version(payload).await
+            }
+            RpcOpCode::CraqSplicePendingDirty => {
+                self.handle_craq_splice_pending_dirty(payload).await
+            }
+            RpcOpCode::CraqFetchMutationLog => self.handle_craq_fetch_mutation_log(payload).await,
+            RpcOpCode::CraqFetchChunkDigest => self.handle_craq_fetch_chunk_digest(payload).await,
+            RpcOpCode::CraqFetchChunkRaw => self.handle_craq_fetch_chunk_raw(&ctx, payload).await,
+            RpcOpCode::CraqHydrateRedirect => {
+                let guard = match self
+                    .dedup
+                    .begin(ctx.peer_instance_id, ctx.header.request_id)
+                    .await
+                {
+                    DedupDecision::Replay(cached) => return Ok(cached),
+                    DedupDecision::Execute(g) => g,
+                };
+                let bytes = self.handle_craq_hydrate_redirect(&ctx, payload).await?;
+                guard.finish_ok(bytes.clone());
+                Ok(bytes)
+            }
+            RpcOpCode::CraqForwardTruncate => self.handle_craq_forward_truncate(payload).await,
+            RpcOpCode::CraqForwardDelete => self.handle_craq_forward_delete(payload).await,
             other => Err(ZulufsError::InvalidArgument(format!(
                 "unsupported StorageRpcServer op_code {other:?}"
             ))),
+        }
+    }
+
+    async fn handle_craq_query_committed_version(&self, payload: Bytes) -> Result<Bytes> {
+        let req: CraqQueryCommittedVersionReq =
+            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        // P0-6: Only the authoritative `Tail` at exact `chain_epoch` may answer VersionArbiter!
+        self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+        let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
+        if members.last() != Some(&self.config.target_id) {
+            return Err(ZulufsError::StaleChainEpoch {
+                expected: req.chain_epoch,
+                actual: req.chain_epoch,
+            });
+        }
+        // P0-4: Gate `CraqQueryCommittedVersion` behind `spliced_epoch` on `Tail`!
+        let active_ep = req.chain_epoch;
+        ensure_chain_spliced(self, req.chain_id, active_ep).await?;
+
+        let mut items = Vec::with_capacity(req.chunk_ids.len());
+        for cid in req.chunk_ids {
+            match self
+                .target
+                .meta_store()
+                .get_chunk_meta(&**self.target.kv(), req.chain_id, cid)
+                .await?
+            {
+                Some(m) if (m.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0 => {
+                    let redirect_target = self
+                        .target
+                        .meta_store()
+                        .get_redirect_hint(&**self.target.kv(), req.chain_id, cid)
+                        .await?;
+                    items.push(CraqCommittedVersionItem {
+                        chunk_id: cid,
+                        committed_version: m.committed_version,
+                        logical_byte_len: 0,
+                        truncate_seq: m.truncate_seq,
+                        exists: false,
+                        is_tombstone: true,
+                        redirect_target,
+                    });
+                }
+                Some(m) if m.committed_version != ChunkVersion::ZERO => {
+                    items.push(CraqCommittedVersionItem {
+                        chunk_id: cid,
+                        committed_version: m.committed_version,
+                        logical_byte_len: m.logical_byte_len,
+                        truncate_seq: m.truncate_seq,
+                        exists: true,
+                        is_tombstone: false,
+                        redirect_target: None,
+                    });
+                }
+                _ => {
+                    items.push(CraqCommittedVersionItem {
+                        chunk_id: cid,
+                        committed_version: ChunkVersion::ZERO,
+                        logical_byte_len: 0,
+                        truncate_seq: 0,
+                        exists: false,
+                        is_tombstone: false,
+                        redirect_target: None,
+                    });
+                }
+            }
+        }
+        let resp = CraqQueryCommittedVersionResp {
+            chain_epoch: active_ep,
+            items,
+        };
+        Ok(Bytes::from(
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+        ))
+    }
+
+    async fn exec_read_chunk(&self, ctx: &RpcContext, req: StorageReadChunkReq) -> Result<Bytes> {
+        // Check #1: pre-read lease + chain membership & epoch check.
+        self.validate_read_any(req.chain_id, req.chain_epoch)?;
+
+        let req_mask = touched_subblock_mask(req.offset, req.len as usize);
+        let local_meta = self
+            .target
+            .meta_store()
+            .get_chunk_meta(&**self.target.kv(), req.chain_id, req.chunk_id)
+            .await?;
+
+        let (tail_tid_opt, active_ep, peers_for_failover) = {
+            let st = self.state.read();
+            let entry = st.chain_table.chains.get(&req.chain_id);
+            let tail = entry.and_then(|e| e.tail());
+            let ep = entry.map_or(req.chain_epoch, |e| e.chain_epoch);
+            let peers: Vec<EndpointAddr> = entry
+                .map(|e| {
+                    e.members
+                        .iter()
+                        .filter(|&&t| t != self.config.target_id)
+                        .filter_map(|t| st.chain_table.targets.get(t))
+                        .map(|info| EndpointAddr::from(info.endpoint.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (tail, ep, peers)
+        };
+
+        // R3 P2-2 / B-P2-2: Clean fast path ONLY when requested sub-blocks do NOT overlap dirty
+        // mask, read is non-empty (`len == 0` queries `logical_byte_len`), AND read does not
+        // extend past `logical_byte_len` while chunk has active dirty shadows!
+        let dirty_overlap = match &local_meta {
+            Some(m) => {
+                m.dirty_subblock_mask != 0
+                    && ((req_mask & m.dirty_subblock_mask) != 0
+                        || req.len == 0
+                        || req.offset.saturating_add(req.len) > m.logical_byte_len)
+            }
+            None => false,
+        };
+
+        let (committed_version, tier, logical_byte_len, data) = if dirty_overlap {
+            if tail_tid_opt == Some(self.config.target_id) {
+                // P1-4: Tail self-short-circuit (wait for `spliced_epoch`, ZERO self-RPC deadlock!).
+                ensure_chain_spliced(self, req.chain_id, active_ep).await?;
+                let rd = self
+                    .read_local_with_bitrot_failover(
+                        req.chain_id,
+                        active_ep,
+                        req.chunk_id,
+                        req.offset,
+                        req.len,
+                        req.min_valid_truncate_seq,
+                        &peers_for_failover,
+                    )
+                    .await?;
+                (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+            } else if let Some(tail_tid) = tail_tid_opt {
+                let tail_ep = self.target_endpoint(tail_tid)?;
+                let arb = self
+                    .arbiter
+                    .query_committed_version(
+                        Arc::clone(&self.peer_client),
+                        tail_ep.clone(),
+                        req.chain_id,
+                        active_ep,
+                        req.chunk_id,
+                    )
+                    .await?;
+                if arb.is_tombstone {
+                    return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                        chunk_id: req.chunk_id,
+                        new_chain_id: arb.redirect_target,
+                    });
+                }
+                if !arb.exists {
+                    return Err(ZulufsError::ChunkNotFound(req.chunk_id));
+                }
+                let local_ver = local_meta
+                    .as_ref()
+                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                if local_ver >= arb.committed_version {
+                    let rd = self
+                        .read_local_with_bitrot_failover(
+                            req.chain_id,
+                            active_ep,
+                            req.chunk_id,
+                            req.offset,
+                            req.len,
+                            req.min_valid_truncate_seq,
+                            &peers_for_failover,
+                        )
+                        .await?;
+                    (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+                } else {
+                    let (raw_meta, bytes) = fetch_chunk_raw_from_peer(
+                        &self.peer_client,
+                        self.target.pool(),
+                        HopChannel::ReadStaging,
+                        &tail_ep,
+                        req.chain_id,
+                        active_ep,
+                        req.chunk_id,
+                        req.offset,
+                        req.len,
+                        req.min_valid_truncate_seq,
+                    )
+                    .await?;
+                    (
+                        raw_meta.committed_version,
+                        raw_meta.tier,
+                        raw_meta.logical_byte_len,
+                        bytes,
+                    )
+                }
+            } else {
+                let rd = self
+                    .read_local_with_bitrot_failover(
+                        req.chain_id,
+                        active_ep,
+                        req.chunk_id,
+                        req.offset,
+                        req.len,
+                        req.min_valid_truncate_seq,
+                        &peers_for_failover,
+                    )
+                    .await?;
+                (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+            }
+        } else {
+            let rd = self
+                .read_local_with_bitrot_failover(
+                    req.chain_id,
+                    active_ep,
+                    req.chunk_id,
+                    req.offset,
+                    req.len,
+                    req.min_valid_truncate_seq,
+                    &peers_for_failover,
+                )
+                .await?;
+            (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+        };
+
+        // Check #2 (`ADR-0012`): re-verify local TargetLeaseAnchor & chain membership
+        // AFTER async disk/TinyKV read completes and BEFORE every `rma_write_to_remote`!
+        self.validate_read_any(req.chain_id, req.chain_epoch)?;
+
+        let checksums = Some(local_to_wire_checksums(&WriteChecksums::compute(
+            req.offset, &data,
+        )));
+        let bytes_read = data.len() as u32;
+        let inline_data = if let Some(win) = req.rma_window {
+            if !data.is_empty() {
+                let mut off = 0usize;
+                while off < data.len() {
+                    self.validate_read_any(req.chain_id, req.chain_epoch)?;
+                    let step = (data.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
+                    let mut pinned = self
+                        .target
+                        .pool()
+                        .alloc(HopChannel::ReadStaging, BufClass::for_len(step)?)?;
+                    pinned[..step].copy_from_slice(&data[off..off + step]);
+                    let frozen = pinned.freeze_len(step)?;
+                    let slice_bytes = Bytes::copy_from_slice(&frozen[..]);
+                    ctx.rma
+                        .rma_write_to_remote(ctx.peer_instance_id, win, off as u32, slice_bytes)
+                        .await?;
+                    drop(frozen);
+                    off += step;
+                }
+            }
+            None
+        } else {
+            if data.len() > TINY_KV_MAX_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "StorageReadChunk inline response {} B exceeds 64 KiB TINY_KV_MAX_BYTES; rma_window required",
+                    data.len()
+                )));
+            }
+            Some(data.to_vec())
+        };
+
+        let resp = StorageReadChunkResp {
+            chunk_id: req.chunk_id,
+            committed_version,
+            tier,
+            logical_byte_len,
+            bytes_read,
+            inline_data,
+            checksums,
+        };
+        Ok(Bytes::from(
+            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_local_with_bitrot_failover(
+        &self,
+        chain_id: ChainId,
+        active_ep: ChainEpoch,
+        chunk_id: ChunkId,
+        offset: u32,
+        len: u32,
+        min_valid_truncate_seq: u32,
+        peers: &[EndpointAddr],
+    ) -> Result<crate::worker::ReadRangeResp> {
+        match self
+            .target
+            .read_range_scoped(
+                chain_id,
+                ReadRangeReq {
+                    chunk_id,
+                    offset,
+                    len,
+                },
+                min_valid_truncate_seq,
+            )
+            .await
+        {
+            Ok(rd) => Ok(rd),
+            Err(err @ ZulufsError::ChecksumMismatch { .. }) => {
+                // Silent bit-rot failover: fetch verified chunk from a healthy CRAQ peer and
+                // trigger in-place repair preserving `committed_version` & `TinyKV v=1` (`P1-5`)!
+                for peer_ep in peers {
+                    if let Ok((raw_meta, full_bytes)) = fetch_chunk_raw_from_peer(
+                        &self.peer_client,
+                        self.target.pool(),
+                        HopChannel::AdminBg,
+                        peer_ep,
+                        chain_id,
+                        active_ep,
+                        chunk_id,
+                        0,
+                        u32::MAX,
+                        min_valid_truncate_seq,
+                    )
+                    .await
+                    {
+                        let _ = self
+                            .target
+                            .repair_chunk_in_place_scoped(
+                                chain_id,
+                                chunk_id,
+                                raw_meta.committed_version,
+                                &full_bytes,
+                            )
+                            .await;
+                        let start = (offset as usize).min(full_bytes.len());
+                        let end = (offset as usize)
+                            .saturating_add(len as usize)
+                            .min(full_bytes.len());
+                        return Ok(crate::worker::ReadRangeResp {
+                            chunk_id,
+                            committed_version: raw_meta.committed_version,
+                            tier: raw_meta.tier,
+                            logical_byte_len: raw_meta.logical_byte_len,
+                            truncate_seq: raw_meta.truncate_seq,
+                            data: full_bytes.slice(start..end),
+                        });
+                    }
+                }
+                Err(err)
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -669,7 +1474,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
         checksums.verify(req.offset, &data)?;
 
-        let key = (ctx.peer_instance_id, req.chunk_id, req.stream_id);
+        let key = (
+            ctx.peer_instance_id,
+            req.chain_id,
+            req.chunk_id,
+            req.stream_id,
+        );
         let now = Instant::now();
         let commit_snapshot: Option<(u32, Vec<u8>)> = {
             let mut map = self.stream_staging.lock();
@@ -754,24 +1564,22 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
         if let Some((base_offset, full_buf)) = commit_snapshot {
             // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before
-            // persisting to disk so a deposed/lease-expired Head never commits stale-epoch data.
+            // replicating across the chain so a deposed/lease-expired Head never commits stale data.
             self.validate_head_write(req.chain_id, req.chain_epoch)?;
-            let wreq = DurableWriteReq::new(req.chunk_id, req.chain_epoch, base_offset, full_buf)
-                .with_truncate_seq(req.truncate_seq)
-                .with_min_valid_truncate_seq(req.min_valid_truncate_seq);
-            // Retain staged stream until `write_durable` succeeds so retrying the final subblock
+            let full_bytes = Bytes::from(full_buf);
+            let full_cs = WriteChecksums::compute(base_offset, &full_bytes);
+            let mut synth_req = req.clone();
+            synth_req.offset = base_offset;
+            synth_req.len = full_bytes.len() as u32;
+            synth_req.commit_immediately = true;
+            // Retain staged stream until replication succeeds so retrying the final subblock
             // after a transient error commits the complete chunk rather than only the tail!
-            let wresp = self.target.write_durable(wreq).await?;
+            let wresp = self
+                .replicate_write_as_head(&synth_req, full_bytes, full_cs)
+                .await?;
             self.stream_staging.lock().remove(&key);
             return Ok(Bytes::from(
-                serde_json::to_vec(&StorageWriteChunkResp {
-                    chunk_id: wresp.chunk_id,
-                    version: wresp.version,
-                    tier: wresp.tier,
-                    logical_byte_len: wresp.logical_byte_len,
-                    committed: wresp.committed,
-                })
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                serde_json::to_vec(&wresp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
             ));
         }
         Ok(Bytes::new())
@@ -832,54 +1640,80 @@ impl<K: KvEngine> StorageRpcServer<K> {
         // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before write!
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
-        let wreq = DurableWriteReq {
-            chunk_id: req.chunk_id,
-            chain_epoch: req.chain_epoch,
-            offset: req.offset,
-            data,
-            truncate_seq: req.truncate_seq,
-            min_valid_truncate_seq: req.min_valid_truncate_seq,
-            checksums,
-            commit_immediately: req.commit_immediately,
-        };
-        let wresp = self.target.write_durable(wreq).await?;
+        let wresp = self.replicate_write_as_head(&req, data, checksums).await?;
         Ok(Bytes::from(
-            serde_json::to_vec(&StorageWriteChunkResp {
-                chunk_id: wresp.chunk_id,
-                version: wresp.version,
-                tier: wresp.tier,
-                logical_byte_len: wresp.logical_byte_len,
-                committed: wresp.committed,
-            })
-            .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            serde_json::to_vec(&wresp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
         ))
     }
 }
 
-fn wire_to_local_checksums(
-    w: &WireWriteChecksums,
-    offset: u32,
-    data: &[u8],
-) -> Result<WriteChecksums> {
-    if data.is_empty() {
-        return Ok(WriteChecksums::compute(offset, data));
-    }
-    if w.head_edge_crc32c.is_none()
-        && w.interior_block_crc32c.is_empty()
-        && w.tail_edge_crc32c.is_none()
-    {
-        return Err(ZulufsError::InvalidArgument(
-            "non-empty durable write requires client-originated CRC32C checksums (ADR-0002)".into(),
-        ));
-    }
-    Ok(WriteChecksums {
-        head_edge_crc32c: w.head_edge_crc32c,
-        interior_block_crc32c: w.interior_block_crc32c.clone(),
-        tail_edge_crc32c: w.tail_edge_crc32c,
-    })
-}
-
 struct ServerHandlerAdapter<K: KvEngine>(Arc<StorageRpcServer<K>>);
+
+async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    meta_client: &Arc<DualModeTransport>,
+    state: &Arc<RwLock<LeaseAndTopology>>,
+    meta_endpoints: &[EndpointAddr],
+    op: RpcOpCode,
+    req: &Req,
+) -> Result<Resp> {
+    let payload =
+        Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+    let mut candidates = Vec::new();
+    if let Some(cached) = state.read().cached_meta_leader.clone() {
+        candidates.push(cached);
+    }
+    for ep in meta_endpoints {
+        if !candidates.contains(ep) {
+            candidates.push(ep.clone());
+        }
+    }
+    let mut last_err = ZulufsError::TransportClosed("no meta endpoints configured".into());
+    for round in 0..15 {
+        let mut retry_immediately = false;
+        for ep in candidates.clone() {
+            let hdr =
+                WireFrameHeader::new(op as u16, 0, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
+            match meta_client.call_rpc(&ep, hdr, payload.clone()).await {
+                Ok(bytes) => {
+                    state.write().cached_meta_leader = Some(ep);
+                    return serde_json::from_slice(&bytes)
+                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                }
+                Err(ZulufsError::NotLeader {
+                    leader_addr: Some(addr),
+                    ..
+                }) => {
+                    let lep = EndpointAddr::from(addr.as_str());
+                    let moved_to_other = lep != ep;
+                    state.write().cached_meta_leader = Some(lep.clone());
+                    if let Some(pos) = candidates.iter().position(|c| c == &lep) {
+                        candidates.remove(pos);
+                    }
+                    candidates.insert(0, lep);
+                    if moved_to_other && round < 2 {
+                        retry_immediately = true;
+                    }
+                    last_err = ZulufsError::NotLeader {
+                        group_id: 0,
+                        leader_id: None,
+                        leader_addr: Some(addr),
+                    };
+                    break;
+                }
+                Err(e @ ZulufsError::NotLeader { .. })
+                | Err(e @ ZulufsError::TransportClosed(_))
+                | Err(e @ ZulufsError::Io(_)) => {
+                    last_err = e;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if !retry_immediately {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    Err(last_err)
+}
 
 impl<K: KvEngine> RpcHandler for ServerHandlerAdapter<K> {
     fn handle_rpc(
@@ -924,7 +1758,10 @@ impl<K: KvEngine> PrePayloadEpochChecker for ServerEpochChecker<K> {
                         } else {
                             PrePayloadEpochResult::Valid
                         }
-                    } else if req_epoch < entry.chain_epoch {
+                    } else if req_epoch < entry.chain_epoch
+                        || (!entry.members.contains(&self.0.config.target_id)
+                            && entry.tail_learner != Some(self.0.config.target_id))
+                    {
                         PrePayloadEpochResult::RejectStale {
                             expected: entry.chain_epoch,
                             actual: req_epoch,
@@ -950,7 +1787,8 @@ impl<K: KvEngine> PrePayloadEpochChecker for ServerEpochChecker<K> {
 mod tests {
     use super::*;
     use crate::StorageTargetConfig;
-    use zulufs_common::{ChainEntry, InodeId, RackId, TargetInfo, TargetState};
+    use crate::worker::TruncateChunkReq;
+    use zulufs_common::{ChainEntry, InodeId, RackId, TargetInfo, TargetState, WireWriteChecksums};
     use zulufs_io::IoDriver;
     use zulufs_kv::MemoryEngine;
 
@@ -1047,6 +1885,7 @@ mod tests {
                 members: vec![TargetId(1), TargetId(2), TargetId(3)],
                 tail_learner: None,
                 read_only_degraded: false,
+                last_serving: vec![TargetId(1), TargetId(2), TargetId(3)],
             },
         );
         srv.set_test_lease_and_table(ct);
@@ -1101,15 +1940,16 @@ mod tests {
             .await
             .expect("Mid replica must accept StorageTombstoneRedirected at active epoch");
 
-        // 4. Live-inode conditional delete (`cutoff = Some(5)`) MUST preserve `RedirectedTombstone`
-        //    on a rotated sibling target (returning `ChunkRedirectedRefreshMeta`)!
+        // 4. Mid replica (TargetId(2)) rejects direct `StorageDeleteChunk` with `StaleChainEpoch`
+        //    (`P1-3`: delete must enter via chain `Head`), while conditional delete directly on
+        //    the target preserves live `RedirectedTombstone` (`ChunkRedirectedRefreshMeta`)!
         let cond_del = StorageDeleteChunkReq {
             chain_id: ChainId(1),
             chain_epoch: ChainEpoch(3),
             chunk_id,
             cutoff_truncate_seq: Some(5),
         };
-        let cond_err = client
+        let mid_del_err = client
             .call_rpc(
                 srv.endpoint(),
                 WireFrameHeader::new(
@@ -1123,6 +1963,12 @@ mod tests {
                 ),
                 Bytes::from(serde_json::to_vec(&cond_del).unwrap()),
             )
+            .await
+            .expect_err("non-Head StorageDeleteChunk must be rejected with StaleChainEpoch");
+        assert!(matches!(mid_del_err, ZulufsError::StaleChainEpoch { .. }));
+        let cond_err = srv
+            .target()
+            .delete_chunk_if_seq_lt_scoped(ChainId(1), chunk_id, Some(5))
             .await
             .expect_err("conditional delete must preserve live RedirectedTombstone");
         assert!(matches!(
@@ -1159,6 +2005,7 @@ mod tests {
                 members: vec![TargetId(2), TargetId(1), TargetId(3)],
                 tail_learner: None,
                 read_only_degraded: true,
+                last_serving: vec![TargetId(2), TargetId(1), TargetId(3)],
             },
         );
         srv.set_test_lease_and_table(ct_deg);

@@ -1,65 +1,95 @@
 //! Drive-local `ChunkMetaStore` over `zulufs-kv` (`chunk_meta`, `tiny_kv`, `ephemeral_meta` CFs).
 //!
 //! Responsibilities:
-//! - Full-value `Put` for `64 B` fast-path `LocalChunkMeta` records (`b"chk/" + chunk_id_be12`).
-//! - Idempotent `12 B` `SliceSegMetaDelta` `RmwOp` mutations (`b"seg_meta/" + slice_id + seg_id_be2`),
-//!   automatically truncated by `KvEngine`'s `4,096`-delta full-`Put` checkpointing.
-//! - Fast `< 15 ms` startup recovery via `scan_prefix(chunk_meta, b"seg_meta/")`, plus online
-//!   bitmap verification (`verify_bitmaps_online`) cross-checking all `LocalChunkMeta` rows.
-//! - Monotonic per-slice `SliceSeq` persistence (`b"slice_seq/" + slice_id`).
+//! - Chain-scoped `(ChainId, ChunkId)` point keys for `LocalChunkMeta` (`b"chk/" + chain_be4 + chunk_be12`),
+//!   multi-version `DirtyShadowRecord`s (`b"dsh/"`), `PendingDirtyEntry`s (`b"pdirty/"`), and
+//!   redirect hints (`b"redir/"`).
+//! - Range-scan-free `16,384`-entry point-key `ChainMutationLog` (`b"clog/" + chain_be4 + (seq % 16384)_be8`)
+//!   with `ChainLogSeqTracker` & startup probe across concurrent cross-slice WAL commit reorderings.
+//! - Idempotent `12 B` `SliceSegMetaDelta` `RmwOp` mutations (`b"seg_meta/" + slice_id + seg_id_be2`).
 //! - `< 2 ms` `O(1)` `truncate_cf(ephemeral_meta)` reset on startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use parking_lot::Mutex as SyncMutex;
+use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    CfId, ChainId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError,
+    CfId, ChainId, ChainMutationEntry, ChunkId, ChunkKvKey, ChunkVersion, DirtyOpKind, ExtentRun,
+    LocalChunkMeta, PhysicalSlotAddr, Result, SliceId, SlotTier, ZulufsError,
 };
 use zulufs_kv::{CfOptions, KvEngine, KvWriteBatch, RmwOp, SliceSegMeta, SliceSegMetaDelta};
 
-/// Column family name for `LocalChunkMeta`, `SliceSegMeta`, and slice sequence watermarks.
+/// Column family name for `LocalChunkMeta`, `SliceSegMeta`, `dsh/`, `pdirty/`, `clog/`, and slice watermarks.
 pub const CF_CHUNK_META: &str = "chunk_meta";
 /// Column family name for isolated write-once `v == 1` small files (`<= 64 KiB`).
 pub const CF_TINY_KV: &str = "tiny_kv";
 /// Column family name for WAL-bypass soft-state ephemeral metadata (wiped in `O(1)` on startup).
 pub const CF_EPHEMERAL_META: &str = "ephemeral_meta";
 
-/// Prefix for `LocalChunkMeta` point keys (`b"chk/" + ChunkId::to_be_bytes()`).
+/// Prefix for chain-scoped `LocalChunkMeta` point keys (`b"chk/" + chain_be4 + chunk_be12`).
 pub const CHUNK_META_PREFIX: &[u8] = b"chk/";
 /// Prefix for `SliceSegMeta` bitmap keys (`b"seg_meta/" + slice_id_u8 + seg_id_be2`).
 pub const SEG_META_PREFIX: &[u8] = b"seg_meta/";
 /// Prefix for per-slice monotonic `SliceSeq` watermark keys (`b"slice_seq/" + slice_id_u8`).
 pub const SLICE_SEQ_PREFIX: &[u8] = b"slice_seq/";
-/// Prefix for redirected-chunk target chain hints (`b"redir/" + chunk_id_be12`).
+/// Prefix for chain-scoped redirected-chunk target chain hints (`b"redir/" + chain_be4 + chunk_be12`).
 pub const REDIRECT_HINT_PREFIX: &[u8] = b"redir/";
+/// Prefix for chain-scoped multi-version dirty shadows (`b"dsh/" + chain_be4 + chunk_be12 + ver_be16`).
+pub const DIRTY_SHADOW_PREFIX: &[u8] = b"dsh/";
+/// Prefix for chain-scoped `PendingDirty` splice entries (`b"pdirty/" + chain_be4 + chunk_be12 + ver_be16`).
+pub const PENDING_DIRTY_PREFIX: &[u8] = b"pdirty/";
+/// Prefix for range-scan-free `16,384`-entry point-key `ChainMutationLog` (`b"clog/" + chain_be4 + slot_be8`).
+pub const CLOG_PREFIX: &[u8] = b"clog/";
+/// Prefix for per-chain `ChainMutationLog` monotonic head watermark (`b"clog_head/" + chain_be4`).
+pub const CLOG_HEAD_PREFIX: &[u8] = b"clog_head/";
+
+/// Fixed ring capacity of each chain's point-key `ChainMutationLog` (`ADR-0012`).
+pub const CHAIN_MUTATION_LOG_CAPACITY: u64 = 16_384;
 
 const EPHEM_TAG_CHUNK_KV: u8 = b'K';
 const EPHEM_TAG_POSIX_CHUNK: u8 = b'C';
 
-/// Exact encoded key length for `LocalChunkMeta` (`4 + 12 = 16 B`).
-pub const CHUNK_META_KEY_LEN: usize = 4 + ChunkId::ENCODED_LEN;
+/// Exact encoded key length for chain-scoped `LocalChunkMeta` (`4 + 4 + 12 = 20 B`).
+pub const CHUNK_META_KEY_LEN: usize = 4 + 4 + ChunkId::ENCODED_LEN;
 /// Exact encoded key length for `SliceSegMeta` (`9 + 1 + 2 = 12 B`).
 pub const SEG_META_KEY_LEN: usize = 9 + 1 + 2;
 /// Exact encoded key length for per-slice `SliceSeq` watermark (`10 + 1 = 11 B`).
 pub const SLICE_SEQ_KEY_LEN: usize = 10 + 1;
+/// Exact encoded key length for chain-scoped `DirtyShadowRecord` (`4 + 4 + 12 + 16 = 36 B`).
+pub const DIRTY_SHADOW_KEY_LEN: usize = 4 + 4 + ChunkId::ENCODED_LEN + ChunkVersion::ENCODED_LEN;
+/// Exact encoded key length for chain-scoped `PendingDirtyEntry` (`7 + 4 + 12 + 16 = 39 B`).
+pub const PENDING_DIRTY_KEY_LEN: usize = 7 + 4 + ChunkId::ENCODED_LEN + ChunkVersion::ENCODED_LEN;
 
-/// Encodes a `chunk_meta` key for `chunk_id` (`16 B`).
+/// Encodes a chain-scoped `chunk_meta` key (`20 B`).
 #[inline]
-pub fn encode_chunk_meta_key(chunk_id: ChunkId) -> [u8; CHUNK_META_KEY_LEN] {
+pub fn encode_chunk_meta_key(chain_id: ChainId, chunk_id: ChunkId) -> [u8; CHUNK_META_KEY_LEN] {
     let mut out = [0u8; CHUNK_META_KEY_LEN];
     out[0..4].copy_from_slice(CHUNK_META_PREFIX);
-    out[4..16].copy_from_slice(&chunk_id.to_be_bytes());
+    out[4..8].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[8..20].copy_from_slice(&chunk_id.to_be_bytes());
     out
 }
 
-/// Decodes a `chunk_meta` key into [`ChunkId`].
-pub fn decode_chunk_meta_key(bytes: &[u8]) -> Result<ChunkId> {
+/// Encodes the `8 B` prefix for scanning all `LocalChunkMeta` rows belonging to `chain_id`.
+#[inline]
+pub fn encode_chain_chunk_prefix(chain_id: ChainId) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(CHUNK_META_PREFIX);
+    out[4..8].copy_from_slice(&chain_id.0.to_be_bytes());
+    out
+}
+
+/// Decodes a chain-scoped `chunk_meta` key into `(ChainId, ChunkId)`.
+pub fn decode_chunk_meta_key(bytes: &[u8]) -> Result<(ChainId, ChunkId)> {
     if bytes.len() != CHUNK_META_KEY_LEN || &bytes[0..4] != CHUNK_META_PREFIX {
         return Err(ZulufsError::Codec(format!(
             "invalid chunk_meta key of length {}",
             bytes.len()
         )));
     }
-    ChunkId::decode(&bytes[4..16])
+    let chain_id = ChainId(u32::from_be_bytes(bytes[4..8].try_into().expect("len 4")));
+    let chunk_id = ChunkId::decode(&bytes[8..20])?;
+    Ok((chain_id, chunk_id))
 }
 
 /// Encodes a `SliceSegMeta` key (`b"seg_meta/" + slice_id + seg_id_be2`).
@@ -94,13 +124,313 @@ pub fn encode_slice_seq_key(slice_id: SliceId) -> [u8; SLICE_SEQ_KEY_LEN] {
     out
 }
 
-/// Encodes a redirected-chunk target chain hint key (`b"redir/" + ChunkId::to_be_bytes()`).
+/// Encodes a chain-scoped redirected-chunk target chain hint key (`22 B`).
 #[inline]
-pub fn encode_redirect_hint_key(chunk_id: ChunkId) -> [u8; 6 + ChunkId::ENCODED_LEN] {
-    let mut out = [0u8; 6 + ChunkId::ENCODED_LEN];
+pub fn encode_redirect_hint_key(chain_id: ChainId, chunk_id: ChunkId) -> [u8; 22] {
+    let mut out = [0u8; 22];
     out[0..6].copy_from_slice(REDIRECT_HINT_PREFIX);
-    out[6..18].copy_from_slice(&chunk_id.to_be_bytes());
+    out[6..10].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[10..22].copy_from_slice(&chunk_id.to_be_bytes());
     out
+}
+
+/// Encodes a multi-version dirty shadow key (`b"dsh/" + chain_be4 + chunk_be12 + ver_be16`).
+#[inline]
+pub fn encode_dirty_shadow_key(
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    version: ChunkVersion,
+) -> [u8; DIRTY_SHADOW_KEY_LEN] {
+    let mut out = [0u8; DIRTY_SHADOW_KEY_LEN];
+    out[0..4].copy_from_slice(DIRTY_SHADOW_PREFIX);
+    out[4..8].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[8..20].copy_from_slice(&chunk_id.to_be_bytes());
+    out[20..36].copy_from_slice(&version.to_be_bytes());
+    out
+}
+
+/// Encodes the `20 B` prefix scanning all active dirty shadows for `(chain_id, chunk_id)`.
+#[inline]
+pub fn encode_dirty_shadow_chunk_prefix(chain_id: ChainId, chunk_id: ChunkId) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(DIRTY_SHADOW_PREFIX);
+    out[4..8].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[8..20].copy_from_slice(&chunk_id.to_be_bytes());
+    out
+}
+
+/// Encodes a `PendingDirty` splice record key (`b"pdirty/" + chain_be4 + chunk_be12 + ver_be16`).
+#[inline]
+pub fn encode_pending_dirty_key(
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    version: ChunkVersion,
+) -> [u8; PENDING_DIRTY_KEY_LEN] {
+    let mut out = [0u8; PENDING_DIRTY_KEY_LEN];
+    out[0..7].copy_from_slice(PENDING_DIRTY_PREFIX);
+    out[7..11].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[11..23].copy_from_slice(&chunk_id.to_be_bytes());
+    out[23..39].copy_from_slice(&version.to_be_bytes());
+    out
+}
+
+/// Encodes the `11 B` prefix scanning all `pdirty/` entries for `chain_id`.
+#[inline]
+pub fn encode_pending_dirty_chain_prefix(chain_id: ChainId) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0..7].copy_from_slice(PENDING_DIRTY_PREFIX);
+    out[7..11].copy_from_slice(&chain_id.0.to_be_bytes());
+    out
+}
+
+/// Encodes a point-key `ChainMutationLog` slot (`b"clog/" + chain_be4 + (seq % 16_384)_be8`).
+#[inline]
+pub fn encode_clog_key(chain_id: ChainId, seq: u64) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[0..5].copy_from_slice(CLOG_PREFIX);
+    out[5..9].copy_from_slice(&chain_id.0.to_be_bytes());
+    let slot = seq % CHAIN_MUTATION_LOG_CAPACITY;
+    out[9..17].copy_from_slice(&slot.to_be_bytes());
+    out
+}
+
+/// Encodes a per-chain `ChainMutationLog` head watermark key (`b"clog_head/" + chain_be4`).
+#[inline]
+pub fn encode_clog_head_key(chain_id: ChainId) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[0..10].copy_from_slice(CLOG_HEAD_PREFIX);
+    out[10..14].copy_from_slice(&chain_id.0.to_be_bytes());
+    out
+}
+
+/// Multi-version dirty shadow descriptor stored under `b"dsh/"` while keeping `LocalChunkMeta`
+/// at its exact `64 B` fast-path layout (`ADR-0002`, `ADR-0003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyShadowRecord {
+    pub chain_id: ChainId,
+    pub chunk_id: ChunkId,
+    pub slice_id: u8,
+    pub op_kind: DirtyOpKind,
+    pub version: ChunkVersion,
+    pub prev_version: ChunkVersion,
+    pub subblock_mask: u32,
+    pub new_logical_len: u32,
+    pub truncate_seq: u32,
+    pub min_valid_truncate_seq: u32,
+    pub tier: SlotTier,
+    pub single_slot_addr: Option<PhysicalSlotAddr>,
+    pub extent_runs: Vec<ExtentRun>,
+    pub tiny_kv_ver: Option<ChunkVersion>,
+}
+
+/// Persisted `PendingDirty` splice entry stored under `b"pdirty/"` (`< 1 ms` `Epoch E+1` handshake).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDirtyEntry {
+    pub chain_id: ChainId,
+    pub chunk_id: ChunkId,
+    pub version: ChunkVersion,
+    pub prev_version: ChunkVersion,
+    pub op_kind: DirtyOpKind,
+    pub expected_mask: u32,
+    pub received_mask: u32,
+    pub min_valid_truncate_seq: u32,
+    pub truncate_seq: u32,
+    pub new_logical_len: u32,
+}
+
+#[derive(Debug, Default)]
+struct ChainLogChainState {
+    next_seq: u64,
+    in_flight: BTreeSet<u64>,
+    aborted: BTreeSet<u64>,
+    max_committed_seq: u64,
+    persisted_head: u64,
+    e4b_cut_seq: Option<(zulufs_common::ChainEpoch, u64)>,
+}
+
+/// Monotonic cross-slice `ChainMutationLog` sequence allocator & gap tracker (`P0-5`, `P1-2`, `P1-4`).
+#[derive(Debug, Default)]
+pub struct ChainLogSeqTracker {
+    chains: SyncMutex<HashMap<ChainId, ChainLogChainState>>,
+    recovery_locks: SyncMutex<HashMap<ChainId, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ChainLogSeqTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn recovery_lock(&self, chain_id: ChainId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.recovery_locks.lock();
+        std::sync::Arc::clone(
+            g.entry(chain_id)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Seeds a chain's head from durable KV (`clog_head/` + full `64`-slot forward probe without
+    /// breaking on single aborted gaps so concurrent cross-slice WAL commit reorderings recover
+    /// the exact true max persisted `seq`). Serialized per `chain_id` (`P1-4`).
+    pub async fn ensure_chain_recovered<K: KvEngine>(
+        &self,
+        kv: &K,
+        meta_store: &ChunkMetaStore,
+        chain_id: ChainId,
+    ) -> Result<()> {
+        if self.chains.lock().contains_key(&chain_id) {
+            return Ok(());
+        }
+        let lock = self.recovery_lock(chain_id);
+        let _guard = lock.lock().await;
+        if self.chains.lock().contains_key(&chain_id) {
+            return Ok(());
+        }
+        let persisted_head = meta_store.load_clog_head(kv, chain_id).await?;
+        let mut true_head = persisted_head;
+        for probe in (persisted_head + 1)..=(persisted_head + 64) {
+            if let Some(entry) = meta_store.get_clog_entry(kv, chain_id, probe).await?
+                && entry.seq == probe
+            {
+                true_head = true_head.max(probe);
+            }
+        }
+        let mut g = self.chains.lock();
+        g.entry(chain_id).or_insert_with(|| ChainLogChainState {
+            next_seq: true_head.saturating_add(1),
+            in_flight: BTreeSet::new(),
+            aborted: BTreeSet::new(),
+            max_committed_seq: true_head,
+            persisted_head: true_head,
+            e4b_cut_seq: None,
+        });
+        Ok(())
+    }
+
+    /// Allocates the next monotonic `seq` (`>= 1`) for `chain_id` and registers it in-flight.
+    pub fn allocate(&self, chain_id: ChainId) -> u64 {
+        let mut g = self.chains.lock();
+        let st = g.entry(chain_id).or_insert_with(|| ChainLogChainState {
+            next_seq: 1,
+            in_flight: BTreeSet::new(),
+            aborted: BTreeSet::new(),
+            max_committed_seq: 0,
+            persisted_head: 0,
+            e4b_cut_seq: None,
+        });
+        if st.next_seq == 0 {
+            st.next_seq = 1;
+        }
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.saturating_add(1);
+        st.in_flight.insert(seq);
+        seq
+    }
+
+    /// Returns `true` iff `seq` strictly advances `persisted_head` for `chain_id` (monotonic
+    /// `clog_head/` updates prevent cross-slice WAL commit reordering from regressing `clog_head/`).
+    pub fn claim_clog_head_advance(&self, chain_id: ChainId, seq: u64) -> bool {
+        let mut g = self.chains.lock();
+        if let Some(st) = g.get_mut(&chain_id)
+            && seq > st.persisted_head
+        {
+            st.persisted_head = seq;
+            return true;
+        }
+        false
+    }
+
+    /// Waits briefly for any pre-existing in-flight `clog` reservations on `chain_id` to drain
+    /// before capturing `e4b_cut_seq` (`P0-7`).
+    pub async fn wait_in_flight_drained(&self, chain_id: ChainId, max_wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            let empty = self
+                .chains
+                .lock()
+                .get(&chain_id)
+                .is_none_or(|st| st.in_flight.is_empty());
+            if empty || std::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Marks `seq` durably committed.
+    pub fn mark_committed(&self, chain_id: ChainId, seq: u64) {
+        let mut g = self.chains.lock();
+        if let Some(st) = g.get_mut(&chain_id) {
+            st.in_flight.remove(&seq);
+            st.max_committed_seq = st.max_committed_seq.max(seq);
+        }
+    }
+
+    /// Marks `seq` aborted (e.g. failed `commit_batch`) so `CraqFetchMutationLog` skips it cleanly.
+    pub fn mark_aborted(&self, chain_id: ChainId, seq: u64) {
+        let mut g = self.chains.lock();
+        if let Some(st) = g.get_mut(&chain_id) {
+            st.in_flight.remove(&seq);
+            st.aborted.insert(seq);
+            let floor = st
+                .max_committed_seq
+                .saturating_sub(CHAIN_MUTATION_LOG_CAPACITY);
+            st.aborted.retain(|&s| s >= floor);
+        }
+    }
+
+    /// Returns the highest sequence number such that all `<= seq` have finished (committed or aborted).
+    pub fn contiguous_committed_seq(&self, chain_id: ChainId) -> u64 {
+        let g = self.chains.lock();
+        let Some(st) = g.get(&chain_id) else {
+            return 0;
+        };
+        if let Some(&min_if) = st.in_flight.iter().next() {
+            min_if.saturating_sub(1)
+        } else {
+            st.next_seq.saturating_sub(1)
+        }
+    }
+
+    /// Returns `true` if `seq` was an aborted reservation rather than a wrap-around gap.
+    pub fn is_aborted(&self, chain_id: ChainId, seq: u64) -> bool {
+        self.chains
+            .lock()
+            .get(&chain_id)
+            .is_some_and(|st| st.aborted.contains(&seq))
+    }
+
+    /// Captures the monotonic `e4b_cut_seq` for `(chain_id, epoch)` strictly AFTER
+    /// `ensure_chain_recovered` and in-flight drain (`P0-7`).
+    pub fn record_e4b_cut_seq(&self, chain_id: ChainId, epoch: zulufs_common::ChainEpoch) -> u64 {
+        let mut g = self.chains.lock();
+        let st = g.entry(chain_id).or_insert_with(|| ChainLogChainState {
+            next_seq: 1,
+            ..ChainLogChainState::default()
+        });
+        // Use `next_seq - 1` so any in-flight `E_4b - 1` reservation is INCLUDED in the cut
+        // (caller waits until `contiguous_committed_seq >= e4b_cut_seq`).
+        let cur = st.next_seq.saturating_sub(1);
+        match st.e4b_cut_seq {
+            Some((ep, seq)) if ep == epoch => seq,
+            _ => {
+                st.e4b_cut_seq = Some((epoch, cur));
+                cur
+            }
+        }
+    }
+
+    /// Reads the captured `e4b_cut_seq` if it matches `epoch`.
+    pub fn get_e4b_cut_seq(
+        &self,
+        chain_id: ChainId,
+        epoch: zulufs_common::ChainEpoch,
+    ) -> Option<u64> {
+        self.chains
+            .lock()
+            .get(&chain_id)
+            .and_then(|st| st.e4b_cut_seq)
+            .and_then(|(ep, seq)| (ep == epoch).then_some(seq))
+    }
 }
 
 /// Encodes an ephemeral key for `ephemeral_meta` CF.
@@ -269,30 +599,48 @@ impl ChunkMetaStore {
         }
     }
 
-    /// Point lookup of `LocalChunkMeta` for `chunk_id` (sync `Poll::Ready` on `BlockCache` hit).
+    /// Point lookup of `LocalChunkMeta` for `(chain_id, chunk_id)`.
     pub async fn get_chunk_meta<K: KvEngine>(
         &self,
         kv: &K,
+        chain_id: ChainId,
         chunk_id: ChunkId,
     ) -> Result<Option<LocalChunkMeta>> {
-        let key = encode_chunk_meta_key(chunk_id);
+        let key = encode_chunk_meta_key(chain_id, chunk_id);
         let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
             return Ok(None);
         };
         Ok(Some(LocalChunkMeta::decode(&raw)?))
     }
 
-    /// Scans all `LocalChunkMeta` records (`b"chk/"`) for online bitmap verification / repair.
+    /// Scans all `LocalChunkMeta` records (`b"chk/"`) across all chains.
     pub async fn scan_all_chunk_metas<K: KvEngine>(
         &self,
         kv: &K,
-    ) -> Result<Vec<(ChunkId, LocalChunkMeta)>> {
+    ) -> Result<Vec<((ChainId, ChunkId), LocalChunkMeta)>> {
         let rows = kv
             .scan_prefix(self.cfs.chunk_meta, CHUNK_META_PREFIX)
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for (key, val) in rows {
-            let chunk_id = decode_chunk_meta_key(&key)?;
+            let scoped = decode_chunk_meta_key(&key)?;
+            let meta = LocalChunkMeta::decode(&val)?;
+            out.push((scoped, meta));
+        }
+        Ok(out)
+    }
+
+    /// Scans all `LocalChunkMeta` records belonging strictly to `chain_id` (`b"chk/" + chain_be4`).
+    pub async fn scan_chain_chunk_metas<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+    ) -> Result<Vec<(ChunkId, LocalChunkMeta)>> {
+        let prefix = encode_chain_chunk_prefix(chain_id);
+        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, val) in rows {
+            let (_cid_chain, chunk_id) = decode_chunk_meta_key(&key)?;
             let meta = LocalChunkMeta::decode(&val)?;
             out.push((chunk_id, meta));
         }
@@ -303,20 +651,26 @@ impl ChunkMetaStore {
     pub fn stage_put_chunk_meta<B: KvWriteBatch>(
         &self,
         batch: &mut B,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         meta: &LocalChunkMeta,
     ) -> Result<()> {
-        let key = encode_chunk_meta_key(chunk_id);
+        let key = encode_chunk_meta_key(chain_id, chunk_id);
         let encoded = meta.encode()?;
         batch.put(self.cfs.chunk_meta, &key, &encoded);
         Ok(())
     }
 
-    /// Stages deletion of a `LocalChunkMeta` key in `batch`.
-    pub fn stage_delete_chunk_meta<B: KvWriteBatch>(&self, batch: &mut B, chunk_id: ChunkId) {
-        let key = encode_chunk_meta_key(chunk_id);
+    /// Stages deletion of a `LocalChunkMeta` and redirect hint key in `batch`.
+    pub fn stage_delete_chunk_meta<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+    ) {
+        let key = encode_chunk_meta_key(chain_id, chunk_id);
         batch.delete(self.cfs.chunk_meta, &key);
-        let redir_key = encode_redirect_hint_key(chunk_id);
+        let redir_key = encode_redirect_hint_key(chain_id, chunk_id);
         batch.delete(self.cfs.chunk_meta, &redir_key);
     }
 
@@ -324,20 +678,51 @@ impl ChunkMetaStore {
     pub fn stage_put_redirect_hint<B: KvWriteBatch>(
         &self,
         batch: &mut B,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         new_chain_id: ChainId,
     ) {
-        let key = encode_redirect_hint_key(chunk_id);
+        let key = encode_redirect_hint_key(chain_id, chunk_id);
         batch.put(self.cfs.chunk_meta, &key, &new_chain_id.0.to_le_bytes());
     }
 
-    /// Reads the redirected target `ChainId` hint for `chunk_id`, if present.
+    /// Persists a redirect hint directly (used for destination-`Head` multi-hop hydration
+    /// in-progress markers, `B-P1-1`).
+    pub async fn put_redirect_hint_direct<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+        sync: bool,
+    ) -> Result<()> {
+        let mut batch = kv.write_batch();
+        self.stage_put_redirect_hint(&mut batch, chain_id, chunk_id, new_chain_id);
+        kv.commit_batch(batch, sync).await
+    }
+
+    /// Deletes a redirect hint directly (clears destination-`Head` multi-hop hydration marker, `B-P1-1`).
+    pub async fn delete_redirect_hint_direct<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        sync: bool,
+    ) -> Result<()> {
+        let mut batch = kv.write_batch();
+        let key = encode_redirect_hint_key(chain_id, chunk_id);
+        batch.delete(self.cfs.chunk_meta, &key);
+        kv.commit_batch(batch, sync).await
+    }
+
+    /// Reads the redirected target `ChainId` hint for `(chain_id, chunk_id)`, if present.
     pub async fn get_redirect_hint<K: KvEngine>(
         &self,
         kv: &K,
+        chain_id: ChainId,
         chunk_id: ChunkId,
     ) -> Result<Option<ChainId>> {
-        let key = encode_redirect_hint_key(chunk_id);
+        let key = encode_redirect_hint_key(chain_id, chunk_id);
         let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
             return Ok(None);
         };
@@ -347,6 +732,164 @@ impl ChunkMetaStore {
         Ok(Some(ChainId(u32::from_le_bytes(
             raw[..4].try_into().expect("len 4"),
         ))))
+    }
+
+    /// Stages a multi-version `DirtyShadowRecord` (`b"dsh/"`).
+    pub fn stage_put_dirty_shadow<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        rec: &DirtyShadowRecord,
+    ) -> Result<()> {
+        let key = encode_dirty_shadow_key(rec.chain_id, rec.chunk_id, rec.version);
+        let raw = serde_json::to_vec(rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        batch.put(self.cfs.chunk_meta, &key, &raw);
+        Ok(())
+    }
+
+    /// Stages deletion of a `DirtyShadowRecord`.
+    pub fn stage_delete_dirty_shadow<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        version: ChunkVersion,
+    ) {
+        let key = encode_dirty_shadow_key(chain_id, chunk_id, version);
+        batch.delete(self.cfs.chunk_meta, &key);
+    }
+
+    /// Scans all active `DirtyShadowRecord`s for `(chain_id, chunk_id)` sorted ascending by `version`.
+    pub async fn scan_dirty_shadows_for_chunk<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+    ) -> Result<Vec<DirtyShadowRecord>> {
+        let prefix = encode_dirty_shadow_chunk_prefix(chain_id, chunk_id);
+        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (_k, v) in rows {
+            let rec: DirtyShadowRecord =
+                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            out.push(rec);
+        }
+        out.sort_by_key(|r| r.version);
+        Ok(out)
+    }
+
+    /// Scans all `DirtyShadowRecord`s across all chains (for bitmap verification & scrubbing).
+    pub async fn scan_all_dirty_shadows<K: KvEngine>(
+        &self,
+        kv: &K,
+    ) -> Result<Vec<DirtyShadowRecord>> {
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, DIRTY_SHADOW_PREFIX)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (_k, v) in rows {
+            let rec: DirtyShadowRecord =
+                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    /// Stages a `PendingDirtyEntry` (`b"pdirty/"`).
+    pub fn stage_put_pending_dirty<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        entry: &PendingDirtyEntry,
+    ) -> Result<()> {
+        let key = encode_pending_dirty_key(entry.chain_id, entry.chunk_id, entry.version);
+        let raw = serde_json::to_vec(entry).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        batch.put(self.cfs.chunk_meta, &key, &raw);
+        Ok(())
+    }
+
+    /// Stages deletion of a `PendingDirtyEntry`.
+    pub fn stage_delete_pending_dirty<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        version: ChunkVersion,
+    ) {
+        let key = encode_pending_dirty_key(chain_id, chunk_id, version);
+        batch.delete(self.cfs.chunk_meta, &key);
+    }
+
+    /// Scans all `PendingDirtyEntry` rows for `chain_id` sorted ascending by `(chunk_id, version)`.
+    pub async fn scan_pending_dirty_for_chain<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+    ) -> Result<Vec<PendingDirtyEntry>> {
+        let prefix = encode_pending_dirty_chain_prefix(chain_id);
+        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (_k, v) in rows {
+            let entry: PendingDirtyEntry =
+                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            out.push(entry);
+        }
+        out.sort_by_key(|e| (e.chunk_id, e.version));
+        Ok(out)
+    }
+
+    /// Stages a point-key `ChainMutationEntry`, advancing `clog_head/` ONLY when `write_head` is true
+    /// (preventing concurrent cross-slice WAL commits from regressing `clog_head/`, `P1-4`).
+    pub fn stage_put_clog_entry_monotonic<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        entry: &ChainMutationEntry,
+        write_head: bool,
+    ) -> Result<()> {
+        let key = encode_clog_key(chain_id, entry.seq);
+        let raw = serde_json::to_vec(entry).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        batch.put(self.cfs.chunk_meta, &key, &raw);
+        if write_head {
+            let head_key = encode_clog_head_key(chain_id);
+            batch.put(self.cfs.chunk_meta, &head_key, &entry.seq.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Stages a point-key `ChainMutationEntry` + `clog_head/` watermark in `batch`.
+    pub fn stage_put_clog_entry<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        entry: &ChainMutationEntry,
+    ) -> Result<()> {
+        self.stage_put_clog_entry_monotonic(batch, chain_id, entry, true)
+    }
+
+    /// Point-reads a single `ChainMutationEntry` at `(chain_id, seq % 16_384)`.
+    pub async fn get_clog_entry<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+        seq: u64,
+    ) -> Result<Option<ChainMutationEntry>> {
+        let key = encode_clog_key(chain_id, seq);
+        let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
+            return Ok(None);
+        };
+        let entry: ChainMutationEntry =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        Ok(Some(entry))
+    }
+
+    /// Reads the persisted `clog_head/` watermark for `chain_id`.
+    pub async fn load_clog_head<K: KvEngine>(&self, kv: &K, chain_id: ChainId) -> Result<u64> {
+        let key = encode_clog_head_key(chain_id);
+        match kv.get(self.cfs.chunk_meta, &key).await? {
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(u64::from_le_bytes(bytes[..8].try_into().expect("len 8")))
+            }
+            _ => Ok(0),
+        }
     }
 
     /// Stages an initial full-value `Put` for a newly created `SliceSegMeta`.
@@ -363,10 +906,6 @@ impl ChunkMetaStore {
     }
 
     /// Stages one or more exact `12 B` `SliceSegMetaDelta` operations via `RmwOp::SliceSegMetaDelta`.
-    ///
-    /// Multiple deltas targeting the same `(slice_id, segment_id)` are packed into one contiguous
-    /// `12 * N` byte operand, and `KvEngine` automatically truncates with a full base `Put` every
-    /// `4,096` mutations per key.
     pub fn stage_seg_meta_deltas<B: KvWriteBatch>(
         &self,
         batch: &mut B,

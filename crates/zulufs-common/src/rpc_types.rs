@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ZulufsError;
-use crate::ids::{ChainEpoch, ChainId, ChunkId, ChunkVersion, HostId, InodeId, SliceId, TargetId};
+use crate::ids::{
+    ChainEpoch, ChainId, ChunkId, ChunkVersion, HostId, InodeId, RackId, SliceId, TargetId,
+};
 use crate::inode::{ChunkAllocMap, DirEntry, FileType, InodeAttr};
 use crate::protocol::{RmaWindowDesc, SlotTier};
 use crate::topology::{AllocView, ChainTable, DirectoryPartitionRange};
@@ -26,6 +28,11 @@ pub enum RpcOpCode {
     PlacementBeginTailLearnerSync = 0x0205,
     PlacementPromoteTailLearner = 0x0206,
     PlacementDecommissionTarget = 0x0207,
+    PlacementReportHealthAndWitness = 0x0208,
+    PlacementReportFatalIo = 0x0209,
+    PlacementTryPivotRebuild = 0x020A,
+    PlacementCompleteProbation = 0x020B,
+    PlacementDetachTailLearner = 0x020C,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -66,6 +73,16 @@ pub enum RpcOpCode {
     StorageTombstoneRedirected = 0x0505,
     StoragePing = 0x0506,
     StorageStreamSubblock = 0x0507,
+    CraqForwardWrite = 0x0508,
+    CraqCommitClean = 0x0509,
+    CraqQueryCommittedVersion = 0x050A,
+    CraqSplicePendingDirty = 0x050B,
+    CraqFetchMutationLog = 0x050C,
+    CraqFetchChunkDigest = 0x050D,
+    CraqFetchChunkRaw = 0x050E,
+    CraqHydrateRedirect = 0x050F,
+    CraqForwardTruncate = 0x0510,
+    CraqForwardDelete = 0x0511,
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
@@ -85,6 +102,11 @@ impl RpcOpCode {
             0x0205 => Some(Self::PlacementBeginTailLearnerSync),
             0x0206 => Some(Self::PlacementPromoteTailLearner),
             0x0207 => Some(Self::PlacementDecommissionTarget),
+            0x0208 => Some(Self::PlacementReportHealthAndWitness),
+            0x0209 => Some(Self::PlacementReportFatalIo),
+            0x020A => Some(Self::PlacementTryPivotRebuild),
+            0x020B => Some(Self::PlacementCompleteProbation),
+            0x020C => Some(Self::PlacementDetachTailLearner),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -119,6 +141,16 @@ impl RpcOpCode {
             0x0505 => Some(Self::StorageTombstoneRedirected),
             0x0506 => Some(Self::StoragePing),
             0x0507 => Some(Self::StorageStreamSubblock),
+            0x0508 => Some(Self::CraqForwardWrite),
+            0x0509 => Some(Self::CraqCommitClean),
+            0x050A => Some(Self::CraqQueryCommittedVersion),
+            0x050B => Some(Self::CraqSplicePendingDirty),
+            0x050C => Some(Self::CraqFetchMutationLog),
+            0x050D => Some(Self::CraqFetchChunkDigest),
+            0x050E => Some(Self::CraqFetchChunkRaw),
+            0x050F => Some(Self::CraqHydrateRedirect),
+            0x0510 => Some(Self::CraqForwardTruncate),
+            0x0511 => Some(Self::CraqForwardDelete),
             0x0601 => Some(Self::RdmaExchangeQp),
             _ => None,
         }
@@ -483,6 +515,8 @@ pub enum UnsupportedOpKind {
 pub struct RegisterTargetReq {
     pub target_id: TargetId,
     pub host_id: HostId,
+    #[serde(default)]
+    pub rack_id: RackId,
     pub endpoint: String,
     pub boot_instance_id: u64,
     pub total_bytes: u64,
@@ -502,6 +536,9 @@ pub struct TargetHeartbeatReq {
     pub heartbeat_seq: u64,
     pub free_bytes: u64,
     pub total_bytes: u64,
+    /// Per-worker monotonic progress counters for pinned-worker stall detection (`audit.md` Defect 6).
+    #[serde(default)]
+    pub worker_progress_tickets: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,6 +546,17 @@ pub struct TargetHeartbeatResp {
     pub heartbeat_seq: u64,
     pub chain_table: ChainTable,
     pub active_alloc_view_id: u32,
+    /// Whether `PlacementGroup` renewed this target's coordinator lease (`false` on worker stall).
+    #[serde(default = "default_true_lease_renewed")]
+    pub lease_renewed: bool,
+    /// Coordinator lease grace window (`ms`) so the storage target enforces
+    /// `local_read_duration_ms < coordinator_grace_ms` (`ADR-0012`).
+    #[serde(default)]
+    pub coordinator_grace_ms: u64,
+}
+
+const fn default_true_lease_renewed() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,11 +590,109 @@ pub struct BeginTailLearnerSyncReq {
 pub struct PromoteTailLearnerReq {
     pub chain_id: ChainId,
     pub replace_member: TargetId,
+    /// Optional `E_4b` epoch fence ensuring a delayed or detached learner cannot promote after
+    /// `ChainEpoch` advanced (`B-P0-2`).
+    #[serde(default)]
+    pub expected_chain_epoch: Option<ChainEpoch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecommissionTargetReq {
     pub target_id: TargetId,
+}
+
+/// Directed peer reachability observation for `Panorama` witness cross-checking (`ADR-0012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWitnessReport {
+    pub target_id: TargetId,
+    pub reachable: bool,
+    pub rtt_us: u64,
+}
+
+/// Combined `Perseus` local QD-normalized latency + `Panorama` directed peer witness report (`0x0208`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportHealthAndWitnessReq {
+    pub reporter_target_id: TargetId,
+    pub reporter_rack_id: RackId,
+    pub boot_instance_id: u64,
+    pub p99_local_us: u64,
+    pub queue_depth: u32,
+    #[serde(default)]
+    pub worker_progress_tickets: Vec<u64>,
+    #[serde(default)]
+    pub peer_witnesses: Vec<PeerWitnessReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportHealthAndWitnessResp {
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+}
+
+/// `< 1 s` self-fencing report on hard media/WAL I/O error (`EIO`/`EROFS`/`ENODEV`, `0x0209`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportFatalIoReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub errno_code: i32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportFatalIoResp {
+    pub fenced: bool,
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+}
+
+/// `4-Gate` single-shot mid-rebuild pivot evaluation request (`0x020A`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TryPivotRebuildReq {
+    pub chain_id: ChainId,
+    pub original_target: TargetId,
+    pub replacement_target: TargetId,
+    pub replacement_progress_pct: u8,
+    pub replacement_remaining_bytes: u64,
+    pub original_delta_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TryPivotRebuildResp {
+    pub pivoted: bool,
+    pub reason: String,
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+}
+
+/// Transitions `(chain_id, target_id)` from `4a. ProbationCatchUp` -> `4b. TailSyncing` (`0x020B`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteProbationReq {
+    pub chain_id: ChainId,
+    pub target_id: TargetId,
+    pub residual_delta_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteProbationResp {
+    pub attached: bool,
+    pub retry_after_ms: u64,
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+}
+
+/// `Tail` fast circuit breaker detaching a slow/failing `4b` learner back to `4a` (`0x020C`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachTailLearnerReq {
+    pub chain_id: ChainId,
+    pub learner_target: TargetId,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetachTailLearnerResp {
+    pub detached: bool,
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
 }
 
 // ============================================================================
@@ -730,6 +876,9 @@ pub struct RecordChunkStripeOverrideReq {
     pub chunk_id: ChunkId,
     pub old_chain_id: Option<ChainId>,
     pub new_chain_id: ChainId,
+    /// Optional writer-observed `inode.truncate_seq` to prevent pre-truncate chunk resurrection (`P1-7`).
+    #[serde(default)]
+    pub observed_truncate_seq: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -891,6 +1040,9 @@ pub struct StorageReadChunkResp {
     pub bytes_read: u32,
     /// Present only when `rma_window` was `None` (inline control-plane read).
     pub inline_data: Option<Vec<u8>>,
+    /// End-to-end per-`4 KiB` / edge `CRC32C` checksums for post-DMA client verification (`ADR-0002`/`ADR-0003`).
+    #[serde(default)]
+    pub checksums: Option<WireWriteChecksums>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -946,4 +1098,295 @@ pub struct RdmaQpConnectInfo {
 pub struct InodeAttrResp {
     pub attr: InodeAttr,
     pub file_type: FileType,
+}
+
+// ============================================================================
+// CRAQ Data-Plane & Healing RPCs (`0x0508..0x0511`)
+// ============================================================================
+
+/// Operation kind carried in multi-version dirty shadows (`dsh/`) and `PendingDirty` (`pdirty/`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirtyOpKind {
+    Write,
+    Truncate { new_len: u32 },
+    Delete { cutoff_truncate_seq: Option<u32> },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `Head -> Mid -> Tail` chain-replicated write forward (`0x0508`).
+///
+/// Strict wire size discipline: `inline_data` is permitted ONLY for `<= 64 KiB` (`TINY_KV_MAX_BYTES`);
+/// payloads `> 64 KiB` travel via `rma_window` (`<= 2 MiB` per hop).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardWriteReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub assigned_version: ChunkVersion,
+    pub prev_chunk_version: ChunkVersion,
+    pub offset: u32,
+    pub len: u32,
+    pub subblock_mask: u32,
+    pub truncate_seq: u32,
+    pub min_valid_truncate_seq: u32,
+    pub checksums: WireWriteChecksums,
+    pub is_tiny_v1: bool,
+    #[serde(default = "default_true")]
+    pub commit_immediately: bool,
+    pub inline_data: Option<Vec<u8>>,
+    pub rma_window: Option<RmaWindowDesc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardWriteResp {
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub clean_subblock_mask: u32,
+    pub tier: SlotTier,
+    pub logical_byte_len: u32,
+    pub committed: bool,
+}
+
+/// Explicit `Tail -> Mid -> Head` `CommitClean` notification (`0x0509`) or whole-chain
+/// uncommitted-shadow rollback (`rollback_uncommitted_above == true`, `B-P0-2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqCommitCleanReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub clean_subblock_mask: u32,
+    #[serde(default)]
+    pub rollback_uncommitted_above: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqCommitCleanResp {
+    pub applied: bool,
+    /// Authoritative `Tail` `committed_version` returned on whole-chain rollback (`B-P0-1`) so
+    /// `Mid` and `Head` commit shadows `<= committed_version` and only roll back strictly above it!
+    #[serde(default)]
+    pub committed_version: ChunkVersion,
+}
+
+/// `50 µs` micro-batched `Version Arbiter` query sent to `Tail` on dirty sub-block reads (`0x050A`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqQueryCommittedVersionReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_ids: Vec<ChunkId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CraqCommittedVersionItem {
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub logical_byte_len: u32,
+    pub truncate_seq: u32,
+    pub exists: bool,
+    #[serde(default)]
+    pub is_tombstone: bool,
+    #[serde(default)]
+    pub redirect_target: Option<ChainId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqQueryCommittedVersionResp {
+    pub chain_epoch: ChainEpoch,
+    pub items: Vec<CraqCommittedVersionItem>,
+}
+
+/// Authoritative post-splice chunk state returned by new `Tail` during `Epoch E+1` `Splice Handshake`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpliceChunkState {
+    Present {
+        committed_version: ChunkVersion,
+        truncate_seq: u32,
+    },
+    Tombstoned {
+        new_chain_id: Option<ChainId>,
+    },
+    Absent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpliceChunkEntry {
+    pub chunk_id: ChunkId,
+    pub state: SpliceChunkState,
+}
+
+/// `< 1 ms` `Epoch E+1` `PendingDirty` splice handshake (`0x050B`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqSplicePendingDirtyReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub sender_pdirty_chunks: Vec<ChunkId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqSplicePendingDirtyResp {
+    pub chain_epoch: ChainEpoch,
+    pub entries: Vec<SpliceChunkEntry>,
+}
+
+/// Mutation entry persisted inside the `16,384`-entry point-key `ChainMutationLog`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChainMutationKind {
+    Upsert {
+        logical_byte_len: u32,
+        truncate_seq: u32,
+    },
+    Truncate {
+        new_len: u32,
+        truncate_seq: u32,
+    },
+    Delete {
+        cutoff_truncate_seq: Option<u32>,
+    },
+    Tombstone {
+        new_chain_id: ChainId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMutationEntry {
+    pub seq: u64,
+    pub chunk_id: ChunkId,
+    pub version: ChunkVersion,
+    pub kind: ChainMutationKind,
+}
+
+/// Off-path `4a` & final `4b` range-scan-free `ChainMutationLog` delta fetch (`0x050C`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchMutationLogReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub from_seq: u64,
+    pub max_entries: u32,
+    #[serde(default)]
+    pub required_chain_epoch: Option<ChainEpoch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchMutationLogResp {
+    pub contiguous_committed_seq: u64,
+    pub e4b_cut_seq: Option<u64>,
+    pub log_expired: bool,
+    pub entries: Vec<ChainMutationEntry>,
+}
+
+/// One chain-scoped chunk digest item returned by `CraqFetchChunkDigest` (`0x050D`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkDigestEntry {
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub logical_byte_len: u32,
+    pub truncate_seq: u32,
+    pub is_tombstone: bool,
+    pub redirect_target: Option<ChainId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchChunkDigestReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchChunkDigestResp {
+    pub digest_base_seq: u64,
+    pub entries: Vec<ChunkDigestEntry>,
+}
+
+/// Peer-to-peer `<= 2 MiB` chunk/sub-block raw pull (`0x050E`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchChunkRawReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub offset: u32,
+    pub len: u32,
+    pub min_valid_truncate_seq: u32,
+    pub rma_window: Option<RmaWindowDesc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqFetchChunkRawResp {
+    pub chunk_id: ChunkId,
+    pub committed_version: ChunkVersion,
+    pub tier: SlotTier,
+    pub logical_byte_len: u32,
+    pub truncate_seq: u32,
+    pub bytes_read: u32,
+    pub checksums: WireWriteChecksums,
+    pub inline_data: Option<Vec<u8>>,
+}
+
+/// Server-driven destination-`Head` cross-chain hydration + patch splice (`0x050F`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqHydrateRedirectReq {
+    pub old_chain_id: ChainId,
+    pub old_head_endpoint: String,
+    pub old_chain_epoch: ChainEpoch,
+    pub new_chain_id: ChainId,
+    pub new_chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub patch_offset: u32,
+    pub patch_len: u32,
+    pub truncate_seq: u32,
+    pub min_valid_truncate_seq: u32,
+    pub checksums: WireWriteChecksums,
+    pub inline_data: Option<Vec<u8>>,
+    pub rma_window: Option<RmaWindowDesc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqHydrateRedirectResp {
+    pub chunk_id: ChunkId,
+    pub version: ChunkVersion,
+    pub tier: SlotTier,
+    pub logical_byte_len: u32,
+    pub committed: bool,
+}
+
+/// Chain-replicated `Head -> Mid -> Tail` truncate (`0x0510`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardTruncateReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub assigned_version: ChunkVersion,
+    pub prev_chunk_version: ChunkVersion,
+    pub new_len: u32,
+    pub truncate_seq: u32,
+    pub min_valid_truncate_seq: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardTruncateResp {
+    pub old_len: u32,
+    pub new_len: u32,
+    pub freed_2m_subblocks: u32,
+    pub zeroed_4k_sectors: u32,
+    pub committed_version: ChunkVersion,
+}
+
+/// Chain-replicated `Head -> Mid -> Tail` delete (`0x0511`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardDeleteReq {
+    pub chain_id: ChainId,
+    pub chain_epoch: ChainEpoch,
+    pub chunk_id: ChunkId,
+    pub assigned_version: ChunkVersion,
+    pub prev_chunk_version: ChunkVersion,
+    pub cutoff_truncate_seq: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CraqForwardDeleteResp {
+    pub deleted: bool,
+    pub committed_version: ChunkVersion,
 }

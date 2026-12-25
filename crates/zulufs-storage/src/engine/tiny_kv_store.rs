@@ -11,18 +11,24 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zulufs_common::{CfId, ChunkId, ChunkVersion, Result, TinyKvHeader, ZulufsError};
+use zulufs_common::{CfId, ChainId, ChunkId, ChunkVersion, Result, TinyKvHeader, ZulufsError};
 use zulufs_kv::{KvEngine, KvWriteBatch};
 
-/// Exact binary key length for MVCC `tiny_kv` records: `[chunk_id_be12][epoch_be8][seq_be8]`.
-pub const TINY_KV_KEY_LEN: usize = ChunkId::ENCODED_LEN + ChunkVersion::ENCODED_LEN;
+/// Exact binary key length for chain-scoped MVCC `tiny_kv` records:
+/// `[chain_id_be4][chunk_id_be12][epoch_be8][seq_be8]`.
+pub const TINY_KV_KEY_LEN: usize = 4 + ChunkId::ENCODED_LEN + ChunkVersion::ENCODED_LEN;
 
-/// Encodes a versioned MVCC `tiny_kv` key (`28 B` big-endian).
+/// Encodes a chain-scoped versioned MVCC `tiny_kv` key (`32 B` big-endian).
 #[inline]
-pub fn encode_tiny_kv_key(chunk_id: ChunkId, version: ChunkVersion) -> [u8; TINY_KV_KEY_LEN] {
+pub fn encode_tiny_kv_key(
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    version: ChunkVersion,
+) -> [u8; TINY_KV_KEY_LEN] {
     let mut out = [0u8; TINY_KV_KEY_LEN];
-    out[0..ChunkId::ENCODED_LEN].copy_from_slice(&chunk_id.to_be_bytes());
-    out[ChunkId::ENCODED_LEN..TINY_KV_KEY_LEN].copy_from_slice(&version.to_be_bytes());
+    out[0..4].copy_from_slice(&chain_id.0.to_be_bytes());
+    out[4..4 + ChunkId::ENCODED_LEN].copy_from_slice(&chunk_id.to_be_bytes());
+    out[4 + ChunkId::ENCODED_LEN..TINY_KV_KEY_LEN].copy_from_slice(&version.to_be_bytes());
     out
 }
 
@@ -90,39 +96,59 @@ impl TinyKvStore {
     pub fn stage_write_once_v1<B: KvWriteBatch>(
         &self,
         batch: &mut B,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         version: ChunkVersion,
         truncate_seq: u32,
         payload: &[u8],
     ) -> Result<TinyKvHeader> {
-        let key = encode_tiny_kv_key(chunk_id, version);
+        let key = encode_tiny_kv_key(chain_id, chunk_id, version);
         let (header, value) = encode_tiny_kv_value(version, truncate_seq, payload)?;
         batch.put(self.cf_id, &key, &value);
         self.writes_v1.fetch_add(1, Ordering::Relaxed);
         Ok(header)
     }
 
-    /// Stages deletion of an obsolete `(chunk_id, old_version)` record after `CommitClean` AND
-    /// `active_dma_pins == 0`.
+    /// Rewrites an exact existing `(chain_id, chunk_id, v=1)` `tiny_kv` record during in-place
+    /// scrubber bit-rot repair without counting as a new write-once write or promoting to `v >= 2`.
+    pub fn stage_repair_v1_in_place<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        version: ChunkVersion,
+        truncate_seq: u32,
+        payload: &[u8],
+    ) -> Result<TinyKvHeader> {
+        let key = encode_tiny_kv_key(chain_id, chunk_id, version);
+        let (header, value) = encode_tiny_kv_value(version, truncate_seq, payload)?;
+        batch.put(self.cf_id, &key, &value);
+        Ok(header)
+    }
+
+    /// Stages deletion of an obsolete `(chain_id, chunk_id, old_version)` record after `CommitClean`
+    /// AND `active_dma_pins == 0`.
     pub fn stage_delete_version<B: KvWriteBatch>(
         &self,
         batch: &mut B,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         version: ChunkVersion,
     ) {
-        let key = encode_tiny_kv_key(chunk_id, version);
+        let key = encode_tiny_kv_key(chain_id, chunk_id, version);
         batch.delete(self.cf_id, &key);
         self.deletes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Reads and end-to-end verifies `(chunk_id, version)` from `tiny_kv`.
+    /// Reads and end-to-end verifies `(chain_id, chunk_id, version)` from `tiny_kv`.
     pub async fn get_verified<K: KvEngine>(
         &self,
         kv: &K,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         version: ChunkVersion,
     ) -> Result<Option<(TinyKvHeader, Bytes)>> {
-        let key = encode_tiny_kv_key(chunk_id, version);
+        let key = encode_tiny_kv_key(chain_id, chunk_id, version);
         let Some(raw) = kv.get(self.cf_id, &key).await? else {
             return Ok(None);
         };

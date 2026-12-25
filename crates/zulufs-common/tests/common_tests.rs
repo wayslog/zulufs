@@ -164,6 +164,7 @@ fn topology_distinct_host_validation_and_leases() {
         members: vec![TargetId(1), TargetId(2), TargetId(3)],
         tail_learner: None,
         read_only_degraded: false,
+        last_serving: vec![TargetId(1), TargetId(2), TargetId(3)],
     };
     valid_chain.validate_distinct_hosts(&targets).unwrap();
 
@@ -174,6 +175,7 @@ fn topology_distinct_host_validation_and_leases() {
         members: vec![TargetId(1), TargetId(2), TargetId(4)],
         tail_learner: None,
         read_only_degraded: false,
+        last_serving: vec![TargetId(1), TargetId(2), TargetId(4)],
     };
     assert!(same_host_chain.validate_distinct_hosts(&targets).is_err());
 
