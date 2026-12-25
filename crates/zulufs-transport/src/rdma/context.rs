@@ -199,7 +199,7 @@ impl RdmaContext {
         } as libc::c_int;
 
         let iovecs = pool.super_region_iovecs();
-        let mut mrs = Vec::with_capacity(iovecs.len());
+        let mut mrs: Vec<MrEntry> = Vec::with_capacity(iovecs.len());
         for (sr_id, iov) in iovecs.iter().enumerate() {
             // SAFETY: Each `libc::iovec` points to a live `mmap`ed aligned SuperRegion owned by `pool`.
             let mr = unsafe { ibv_reg_mr(pd, iov.iov_base, iov.iov_len, access) };
