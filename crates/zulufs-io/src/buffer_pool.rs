@@ -631,14 +631,18 @@ impl BufferPoolInner {
     fn try_reserve_channel_page(&self, channel: HopChannel) -> Result<()> {
         let limit = self.quotas.quota_for(channel);
         let counter = &self.channel_pages_in_use[channel.index()];
-        counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur < limit { Some(cur + 1) } else { None }
-            })
-            .map(|_| ())
-            .map_err(|_| ZulufsError::BufferPoolExhausted {
-                channel: channel.as_str(),
-            })
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return Err(ZulufsError::BufferPoolExhausted {
+                    channel: channel.as_str(),
+                });
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn release_channel_page(&self, channel: HopChannel) {
