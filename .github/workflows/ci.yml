@@ -8,6 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Strip heavy DWARF debug info in CI dev/test builds so linking librocksdb-sys across
+  # workspace test binaries stays fast and never hits Ubuntu runner disk-full SIGBUS in ld.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   rust-linux:
