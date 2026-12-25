@@ -1,6 +1,6 @@
 # `zulufs` 系统架构图集与核心机制说明
 
-本文档与《`zulufs` 总体研发计划书》配套，通过 **7 张架构、时序与状态机图** 详细定义系统的控制/数据流拓扑、`RocksDB` 与 `rasterkv` 可插拔引擎插座、客户端 `/dev/shm` 零拷贝通道、高吞吐随机读与 Checkpoint 突发写协议，以及存储节点单核无锁引擎内部构造。
+本文档与《`zulufs` 总体研发计划书》配套，通过 **7 张架构、时序与状态机图** 详细定义系统的控制/数据流拓扑、单盘多列族 `RocksDB` 异步存储层（`zulufs-kv`）、客户端 `/dev/shm` 零拷贝通道、高吞吐随机读与 Checkpoint 突发写协议，以及存储节点单核无锁引擎内部构造。
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TB
         direction LR
         PlacementRaft["Placement Raft Group (节点心跳 / Chain Table 编排)"]
         NamespaceRaft["Namespace Multi-Raft Groups (哈希目录分区 / Inode / Stripe 种子)"]
-        MetaKV["zulufs-kv 插座 (一期 RocksDB / 可切换 rasterkv)"]
+        MetaKV["zulufs-kv 存储层 (单盘多列族 RocksDB)"]
         PlacementRaft --> MetaKV
         NamespaceRaft --> MetaKV
     end
@@ -68,119 +68,113 @@ flowchart TB
 
 ---
 
-## 2. 可插拔 KV 存储引擎插座架构（`RocksDB` 优先 + `rasterkv` 适配）
+## 2. 单盘多列族 `RocksDB` 异步存储架构（`zulufs-kv`）
 
-为了在 **不泄露底层数据结构假设** 的前提下同时支持有序 LSM-Tree（**RocksDB**）与基于 Microsoft FASTER 契约的无锁哈希 HybridLog 引擎（自研 **`rasterkv`**），`zulufs-kv` 将接口解耦为 **L1 点存储快照层** 与 **L2 目录命名空间索引层**。
+为了消除单机多实例 `RocksDB` 抢占 WAL IOPS 与内存碎片，同时严防无界范围扫描与同步冷读阻塞绑核线程，`zulufs-kv` 基于**每块物理 NVMe 盘单一 `MultiThreaded` `RocksDB` 实例 + 原生动态 `ColumnFamily`** 构建，并将接口清晰划分为 **L1 点存批处理快照层** 与 **L2 目录哈希区间索引层**（另配纯内存 `MemoryEngine` 支撑确定性混沌单测）。
 
 ```mermaid
 flowchart TD
     subgraph Callers["上层状态机调用方"]
-        StorageMeta["zulufs-storage::ChunkMetaStore\n(本地百万级 Chunk 版本/状态/校验表)"]
-        MetaRaft["zulufs-meta::MetaStateMachine\n(openraft 日志 / Inode 属性 / ChunkStripe 映射)"]
+        StorageMeta["zulufs-storage::ChunkMetaStore & TinyKV\n(本地百万级 64B 块索引 + <=64KiB 隔离小文件)"]
+        MetaRaft["zulufs-meta::MetaStateMachine\n(openraft 日志 / Inode 属性 / 稀疏改道表)"]
         MetaDir["zulufs-meta::NamespaceManager\n(目录项 lookup / create / unlink / readdir)"]
     end
 
-    subgraph KvSocket["zulufs-kv 双层抽象插座"]
-        L1Trait["L1: KvEngine + Unified KvWriteBatch + LogicalSnapshot\n(async Send: get / put / delete / rmw / commit_batch)"]
+    subgraph KvLayer["zulufs-kv 双层异步存储接口"]
+        L1Trait["L1: KvEngine + Unified KvWriteBatch + CF Snapshot\n(async Send: get / put / delete / rmw / commit_batch)"]
         L2Trait["L2: Async DirIndexStore + Batch Dir Ops\n(get_dentry / list_dir[hash_range] / batch.put_dentry & unlink_dentry)"]
     end
 
-    subgraph Implementations["具体存储引擎后端实现"]
-        subgraph RocksBackend["RocksDbEngine (一期默认生产实现)"]
-            RocksCF["Column Families + 跨层统一 WriteBatch + MergeOperator + 独立 TinyKV"]
-            RocksPrefix["大端复合键 [parent_ino_be8][hash16_be2][name]\n支持 Directory Partition 哈希区间扫描与分裂"]
+    subgraph Implementations["存储引擎实现"]
+        subgraph RocksBackend["RocksDbEngine (生产权威实现: 单盘单库共享 WAL + WriteBufferManager)"]
+            RocksCF["动态 Column Families (g_raft/g_state/chunk_meta/tiny_kv/ephemeral_meta)\n跨 CF 原子 WriteBatch + MergeOperator + SstFileWriter 秒级快照直挂"]
+            RocksPrefix["dir_cf 大端复合键 [parent_ino_be8][hash16_be2][name]\nPrefixExtractor 布隆过滤 + Directory Partition 哈希区间扫描"]
         end
 
-        subgraph RasterBackend["RasterKvEngine (自研 rasterkv v0.2+ 增强插座)"]
-            RasterCore["F2Kv 冷热双层哈希索引 + FasterLog 组提交 WAL\nAtomicBatch 跨层原子帧 + .await 前瞬时 TLS 零锁 io_uring + PageDmaGuard"]
-            RasterDir["哈希键 (parent_ino, name) O(1) 点查 +\nPagedBag 哈希分桶 4KiB 页链 (63-bit 游标, 1.0x 写放大)"]
-        end
-
-        MemBackend["MemoryEngine (DashMap + BTreeMap, 单测与仿真基准)"]
+        MemBackend["MemoryEngine (动态列族 DashMap + BTreeMap, 单测与确定性混沌仿真)"]
     end
 
-    StorageMeta -->|"100% 纯点操作 + RMW"| L1Trait
-    MetaRaft -->|"定长 Chunk (ino, idx) 确定性点键"| L1Trait
+    StorageMeta -->|"点记录全值 Put + 位图幂等 MergeOperator"| L1Trait
+    MetaRaft -->|"定长确定性点键 + 跨 CF 原子批提交"| L1Trait
     MetaDir --> L2Trait
 
     L1Trait --> RocksCF
-    L1Trait --> RasterCore
     L1Trait --> MemBackend
 
     L2Trait --> RocksPrefix
-    L2Trait --> RasterDir
     L2Trait --> MemBackend
 ```
 
-### 2.1 消除范围扫描依赖的关键设计：确定性定长块寻址
-传统文件系统常将文件的 Extent 存为区间树并在删除/截断时做范围扫描（Range Scan）。`zulufs` 采用固定 **`64 MiB` Chunk** 切分文件：
-* 只要读取了 `InodeAttr.size`，文件的总块数即为 `chunk_count = ceil(size / 64 MiB)`。
-* 任意字节偏移 `offset` 对应的块元数据键直接由 **`(inode_id_be8, chunk_index_be4)`** 唯一确定（`O(1)` 哈希或点查），截断与删除文件也仅需对确定索引集合执行批量点删——**文件块映射层彻底摆脱了对有序 LSM 迭代器的依赖**，让 `rasterkv` 的无锁哈希索引发挥最大威力。
+### 2.1 消除海量块表膨胀与 LSM 墓碑风暴：余量加权条带种子（`Stripe Seed` + `AllocView`）+ 定长点键
+传统文件系统常将文件的 Extent 存为区间树并在删除/截断时向 `RocksDB` 刷入海量删除墓碑或执行重型范围扫描。`zulufs` 采用固定 **`64 MiB` Chunk** 切分文件并在 `InodeAttr` 内嵌 `16 Bytes` **`Stripe Seed`（`{ alloc_view_id, stripe_width, flags, seed }`，引用 `Chain Table` 内不可变的余量加权分配视图 `AllocView`）**（[`ADR-0011`](./adr/0011-algorithmic-stripe-seeds-and-write-reservation-watermarks.md)）：
+* `99.99%` 的正常文件直接通过 `(StripeSeed, chunk_index) -> ChainId` 在本地 `O(1)` 算出终身虚拟链号（再经 `Chain Table` 映射至跨物理机的 `Storage Target` 三元组），**哪怕 `10 TiB` 超大文件在 `ChunkStripe` 中也是 `0` 条 KV 记录**；`AllocView` 仅在新增虚拟链或 `>= 20%` 容量偏斜时门控签发并由客户端按 `alloc_view_id` 懒加载永久缓存（不随高频切链广播），`1~2` 台扩容与旧机退役均复用 `Tail Learner` 后台平滑迁副本而不删除虚拟 `ChainId`，确保历史老文件永久可解析；
+* 仅当某条虚拟链满盘（`ENOSPC`）或处于 3 坏 2 `ReadOnlyDegraded` 触发单块改道时，才以 **`(inode_id_be8, chunk_index_be4)`** 定长点键在 `g{gid}_state`（`ChunkStripe` 子表）记录稀疏覆盖项，并在两阶段 `Graveyard` 释放完物理盘位后由 `CompactionFilter` 静默清理——**彻底根除了大文件删除与 Checkpoint 轮转在 `RocksDB` 中引发的百万级墓碑写放大与 `Seek` 读延迟雪崩**。
 
-### 2.2 `zulufs-kv` 核心 Rust Trait 接口规范
+### 2.2 `zulufs-kv` 原生动态列族（`ColumnFamily`）核心 Rust Trait 接口规范
 
 ```rust
 /// 分级持久性与复制策略位（挂载于目录默认继承属性、InodeAttr 与 Chunk 槽位）
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum DurabilityPolicy {
-    /// 默认强持久模式（训练数据集、Checkpoint、代码沙箱）：3 副本 CRAQ 链式复制 + 强制落盘同步
+    /// 默认强持久模式（训练数据集、Checkpoint、代码沙箱）：3 副本 CRAQ 链式复制 + 源头端到端 4KiB CRC32C + 强制落盘同步
     DurableCraq3 = 0,
     /// 软状态极速模式（推理 KVCache 共享池、ETL Shuffle 临时盘）：1 副本条带化、免 fsync、丢失回退重算
     Ephemeral1NoFsync = 1,
 }
 
-/// 逻辑表分区（映射为 RocksDB 的 ColumnFamily 或 RasterKV v0.2+ 的 NamespacedKey 域）
+/// 原生动态列族句柄与策略（单盘 1 个 KvEngine 实例共享 WAL 与内存池，按列族物理隔离索引与段文件）：
+/// - zulufs-meta 每共识组动态建 3 列族：g{gid}_raft (Vote+Log, 快照安装绝不清空) / g{gid}_state (1B标签区分 Inode|Stripe|LockOrphan) / g{gid}_dir
+/// - zulufs-storage 单盘单库建 3 列族：chunk_meta (64B头+Extent尾表+16K变更环, 高优常驻) / tiny_kv (<=64KiB封口小文件, 段与缓存隔离) / ephemeral_meta (BypassWal+TTL秒删)
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum KeySpace {
-    RaftMeta,      // Raft Vote / CommittedIndex / Membership
-    RaftLog,       // (group_id, log_index_be8) -> EntryPayload
-    InodeTable,    // inode_id_be8 ([16b home_shard | 48b seq]) -> InodeAttr (含 nlink、data_generation、Dense|Sparse 块表，0B 文件内联)
-    ChunkStripe,   // (inode_id_be8, chunk_idx_be4) -> StripeChainLayout (含 chain_id 与 chain_epoch)
-    LockAndOrphan, // Raft 持久化的 InodeLockTable (flock)、OrphanInodeTable、GraveyardInodeQueue 与 PurgedInodeBitmap
-    LocalChunk,    // chunk_id_be16 -> LocalChunkMeta (~64B 定长纯索引：chain_epoch、32-bit 子块位图、盘位描述符；4KiB CRC32C 存于段头 16MiB 带外区)
-    EphemeralKv,   // 256-bit (ns_id, model_salt, prefix_hash128) -> Tier0DramOrEphemeralRing (免 WAL, 整段秒删)
+pub struct CfId(pub u32);
+
+pub struct CfOptions {
+    pub kind: CfKind,               // PointKv | DirIndex (RocksDB 定长前缀提取器 + 分区布隆过滤器)
+    pub wal_policy: WalPolicy,      // Syncable | BypassWal
+    pub cache_priority: CachePrio,  // HighPinMeta | IsolatedPayload
+    pub ttl_fast_drop: bool,
 }
 
-/// L1 + L2 共享原子写批次（使 DirEntry、InodeTable、local_dentry_count 与 RaftMeta 单次组提交落盘）
+/// 跨列族共享原子写批次（使 g{gid}_dir、g{gid}_state 与 g{gid}_raft 单次组提交落盘）
 pub trait KvWriteBatch: Send {
-    fn put(&mut self, space: KeySpace, key: &[u8], value: &[u8]);
-    fn delete(&mut self, space: KeySpace, key: &[u8]);
-    fn rmw(&mut self, space: KeySpace, key: &[u8], op: RmwOp, operand: &[u8]);
-    fn put_dentry(&mut self, parent: InodeId, hash16: u16, name: &[u8], entry: &DirEntry);
-    fn unlink_dentry(&mut self, parent: InodeId, hash16: u16, name: &[u8]);
+    fn put(&mut self, cf: CfId, key: &[u8], value: &[u8]);
+    fn delete(&mut self, cf: CfId, key: &[u8]);
+    fn rmw(&mut self, cf: CfId, key: &[u8], op: RmwOp, operand: &[u8]);
+    fn put_dentry(&mut self, dir_cf: CfId, parent: InodeId, hash16: u16, name: &[u8], entry: &DirEntry);
+    fn unlink_dentry(&mut self, dir_cf: CfId, parent: InodeId, hash16: u16, name: &[u8]);
 }
 
-/// L1：所有 KV 后端必须实现的原生异步无锁点存储（严格无范围扫描，返回 Send Future）
+/// L1：所有 KV 后端必须实现的原生异步无锁列族点存储（严格无范围扫描，返回 Send Future）
 pub trait KvEngine: Send + Sync + 'static {
     type Batch: KvWriteBatch;
 
-    /// 内存命中零挂起直返对齐零拷贝切片；冷盘未命中在 .await 前投递本核 io_uring 并释放 TLS，兼顾 Send 与 0 Mutex
-    fn get(&self, space: KeySpace, key: &[u8]) -> impl Future<Output = Result<Option<Bytes>>> + Send;
-    fn put(&self, space: KeySpace, key: &[u8], value: &[u8]) -> impl Future<Output = Result<()>> + Send;
-    fn delete(&self, space: KeySpace, key: &[u8]) -> impl Future<Output = Result<()>> + Send;
+    fn create_cf(&self, name: &str, opts: CfOptions) -> impl Future<Output = Result<CfId>> + Send;
+    fn open_cf(&self, name: &str) -> Option<CfId>;
+    fn drop_cf(&self, cf: CfId) -> impl Future<Output = Result<()>> + Send;     // O(1) 物理删段与释放哈希表
+    fn truncate_cf(&self, cf: CfId) -> impl Future<Output = Result<()>> + Send; // O(1) 单组快照安装前清空
 
-    /// 原地原子读-改-写（对应 RocksDB MergeOperator / RasterKV v0.2 AtomicSpanByte Rmw）
-    fn rmw(&self, space: KeySpace, key: &[u8], op: RmwOp, operand: &[u8]) -> impl Future<Output = Result<()>> + Send;
+    /// BlockCache/MemTable 命中同步直返 Poll::Ready（零挂起直锁 DMA）；冷 SST 未命中卸载至每盘独立有界读池并在醒来复核块变更世代
+    fn get(&self, cf: CfId, key: &[u8]) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+    fn put(&self, cf: CfId, key: &[u8], value: &[u8]) -> impl Future<Output = Result<()>> + Send;
+    fn delete(&self, cf: CfId, key: &[u8]) -> impl Future<Output = Result<()>> + Send;
+    fn rmw(&self, cf: CfId, key: &[u8], op: RmwOp, operand: &[u8]) -> impl Future<Output = Result<()>> + Send;
 
     fn write_batch(&self) -> Self::Batch;
     fn commit_batch(&self, batch: Self::Batch, sync_wal: bool) -> impl Future<Output = Result<()>> + Send;
 
-    /// 注册惰性回收过滤器（仅消费已完成两阶段存储盘位释放的持久化 PurgedInodeBitmap，见 ADR-0009）
-    fn register_compaction_filter(&self, space: KeySpace, filter: Arc<dyn KvCompactionFilter>);
+    /// 按列族注册惰性回收过滤器（仅消费已完成两阶段存储盘位释放的持久化 PurgedInodeBitmap，见 ADR-0009）
+    fn register_compaction_filter(&self, cf: CfId, filter: Arc<dyn KvCompactionFilter>);
 
-    /// 触发本地非阻塞检查点（RocksDB Hardlink Checkpoint / RasterKV F2Kv 异步联合 CPR Checkpoint）
-    fn create_local_checkpoint(&self, target_dir: &Path) -> impl Future<Output = Result<CheckpointMeta>> + Send;
-
-    /// 导出/导入一致性逻辑快照（支持同引擎物理快照直传与跨引擎预排序流式导入）
-    fn export_logical_snapshot(&self) -> Result<Box<dyn Iterator<Item = Result<SnapshotRecord>> + Send>>;
-    fn import_logical_snapshot(&self, stream: &mut dyn Iterator<Item = Result<SnapshotRecord>>) -> Result<()>;
+    /// 按指定列族集（如单 Raft 组的 &[g_state, g_dir]）导出/导入一致性快照，互不干扰同机其他共识组
+    fn export_cfs_snapshot(&self, cfs: &[CfId]) -> Result<Box<dyn Iterator<Item = Result<SnapshotRecord>> + Send>>;
+    fn import_cfs_snapshot(&self, cfs: &[CfId], stream: &mut dyn Iterator<Item = Result<SnapshotRecord>>) -> Result<()>;
 }
 
-/// L2：全异步目录项索引插座（支持 xxh3 16-bit 哈希区间 Directory Partition 枚举与分裂导出）
+/// L2：全异步目录项索引插座（按 dir_cf 物理隔离同机不同共识组的 Directory Partition）
 pub trait DirIndexStore: Send + Sync + 'static {
-    fn get_dentry(&self, parent: InodeId, hash16: u16, name: &[u8]) -> impl Future<Output = Result<Option<DirEntry>>> + Send;
-    fn list_dir(&self, parent: InodeId, hash_range: std::ops::RangeInclusive<u16>, cursor: u64, limit: usize) -> impl Future<Output = Result<DirPage>> + Send;
+    fn get_dentry(&self, dir_cf: CfId, parent: InodeId, hash16: u16, name: &[u8]) -> impl Future<Output = Result<Option<DirEntry>>> + Send;
+    fn list_dir(&self, dir_cf: CfId, parent: InodeId, hash_range: std::ops::RangeInclusive<u16>, cursor: u64, limit: usize) -> impl Future<Output = Result<DirPage>> + Send;
 }
 ```
 
@@ -256,7 +250,7 @@ sequenceDiagram
     Note over D,R: 按副本 EWMA 响应延迟与队列深度挑选最快副本 (Read-Any 3倍读带宽)
     D->>R: RPC ReadChunk(chunk_id, in_chunk_off, len, client_shm_rkey, client_shm_iova)
 
-    R->>R: 查本地 ChunkMetaStore (RocksDB / rasterkv O(1) 点查)
+    R->>R: 查本地 ChunkMetaStore (RocksDB chunk_meta 列族 O(1) 点查)
     alt 99.9% 常态：Chunk 状态为 Clean(version = v)
         R->>R: io_uring O_DIRECT FixedBuffer 异步读出 NVMe 数据块
         R->>W: 网卡单边 IBV_WR_RDMA_WRITE 直写客户端 /dev/shm iov_arena (CPU 零拷贝)
@@ -290,24 +284,24 @@ sequenceDiagram
     participant T as "Chain Tail Storage"
 
     P->>D: CreateTempAndPrealloc("rank_42.tmp", expected_size = 4 GiB)
-    D->>M: CreateInode + 签发条带种子/批量条带 + 单写者写缓冲租约
-    M-->>D: 返回原籍 InodeId 与 64 个 Chunk 的 CRAQ Chain 拓扑 (写版本号由各链 Head 按 (ChainEpoch, LocalSeq) 自治签发)
+    D->>M: CreateInode + 签发 16B StripeSeed + 一步持久化预留水位 Dense(64) + 单写者写缓冲租约 (data_generation + 1)
+    M-->>D: 返回原籍 InodeId 与 StripeSeed (本地查 ChainTable 算出 64 个 Chunk 的 CRAQ Chain，写版本号由各链 Head 自治签发)
 
     loop 双缓冲流水线并发刷写 (按 2 MiB Pipeline Sub-block 切片并行推入多条 Chain)
         P->>D: 拷入/直写 /dev/shm Slab 并入队 ior_sq WriteSubBlock
-        D->>H: WriteChainReq(chunk_id, version = v, off, len, client_rkey, client_iova)
-        H->>P: 单边 IBV_WR_RDMA_READ 从客户端 /dev/shm 拉入 Head AlignedBufferPool
+        D->>H: WriteChainReq(chunk_id, off, len, client_rkey, client_iova, crc_vec)
+        H->>P: 锁 in_flight_subblock_mask 后单边 RDMA_READ 拉入 Head 内存并核验 CRC32C (通过后签发 v 并附带 prev_chunk_v)
         par Head 本地落盘与向下游转发并行执行
             H->>H: ChunkMetaStore 记 Dirty(v) + io_uring DIO_OVERWRITE 刷入预分配盘区
         and 链式 RDMA 接力至 Mid
-            H->>Mid: ForwardChainReq(chunk_id, version = v, head_rkey, head_iova)
+            H->>Mid: ForwardChainReq(chunk_id, version = v, prev_chunk_v, head_rkey, head_iova)
             Mid->>H: 单边 RDMA_READ 拉入 Mid AlignedBufferPool
             par Mid 本地落盘与向 Tail 转发并行执行
                 Mid->>Mid: ChunkMetaStore 记 Dirty(v) + io_uring DIO_OVERWRITE 刷盘
             and 链式 RDMA 接力至 Tail
-                Mid->>T: ForwardChainReq(chunk_id, version = v, mid_rkey, mid_iova)
+                Mid->>T: ForwardChainReq(chunk_id, version = v, prev_chunk_v, mid_rkey, mid_iova)
                 T->>Mid: 单边 RDMA_READ 拉入 Tail AlignedBufferPool
-                T->>T: io_uring DIO_OVERWRITE 刷盘 + ChunkMetaStore 原子提交 Clean(v)
+                T->>T: io_uring DIO_OVERWRITE 刷盘 + 按单块 prev_chunk_v == committed_version 严格按序合并提交 Clean(v)
             end
         end
         T-->>Mid: WriteAck(chunk_id, committed_version = v)
@@ -329,27 +323,27 @@ sequenceDiagram
 
 ## 6. 存储节点单核无锁引擎与 CRAQ 块状态机
 
-### 6.1 存储节点 Thread-per-Core 内部数据通路
-`zulufs-storage` 按物理 NUMA 拓扑将 Worker 线程 1:1 绑定至 CPU 核心、NVMe 硬件队列与网卡 Completion Queue（CQ），全程无跨线程锁争用：
+### 6.1 存储节点单盘 `Storage Target` 隔离与虚拟分片绑核通路
+`zulufs-storage` 将每块物理 NVMe SSD 注册为独立故障域 **`Storage Target`**（每盘运行 `1` 个 `KvEngine` 实例，内分物理段与缓存配额隔离的 `chunk_meta`、`tiny_kv` 与 `ephemeral_meta` 列族；盘内固定 `V=16` 个虚拟分配分片），启动时将虚拟分配分片按 `M:1` 独占映射给绑核 Worker 线程（`100%` 零跨核锁，且允许自由调整 `--workers` 线程数；`DurableCraq3` 写入携带客户端源头生成的 `4 KiB` `CRC32C` 数组在 3 跳内存验完直刷段头校验区，见 [`ADR-0002`](./adr/0002-unified-power-of-two-chunk-engine-and-inline-small-files.md)、[`ADR-0010`](./adr/0010-per-drive-storage-targets-and-virtual-allocator-slices.md)）：
 
 ```mermaid
 flowchart LR
-    subgraph PinnedCore["Storage Worker Thread (1:1 绑核 & NUMA 亲和)"]
+    subgraph PinnedCore["Storage Worker Thread (独占认领 M 个虚拟分配分片, 0 跨核锁)"]
         Poller["AdaptiveHybridPoller\n活跃期: 无 syscall 忙轮询 ibv_poll_cq + io_uring CQE\n空闲 >50us: ibv_req_notify_cq 挂入 io_uring 休眠"]
 
         subgraph ZeroCopyMem["AlignedBufferPool (按 Hop-1/2/3 隔离虚拟通道防死锁)"]
             Buf["Shared DMA Buffer Slot\n同时持有: io_uring buf_index + RDMA ibv_mr (lkey/rkey)"]
         end
 
-        StateMachine["CRAQ 复制状态机 (强制校验 chain_epoch + 32-bit 子块位图)"]
+        StateMachine["CRAQ 复制状态机 (校验 ChainEpoch + 1.5s 本地因果 Target Lease)"]
     end
 
-    subgraph LocalStorage["本地持久化与软状态缓存层"]
+    subgraph LocalStorage["单盘 Storage Target 独立持久化与软状态缓存层"]
         Tier0Dram["Tier-0 DRAM 环形缓存池\n(承载热 EphemeralKv 块, 0 SSD 磨损, 温冷异步溢写)"]
-        KvMeta["ChunkMetaStore (~64B 定长纯索引, 唯一分配权威)\n+ 物理隔离 TinyKV 实例 (承载 <=64KiB 封口小文件)"]
-        subgraph PreallocDisk["ChunkEngine 三档分配容器 (Per-Core 16GiB 分段文件或裸分区)"]
+        KvMeta["ChunkMetaStore (64B 快路径头+按需 Extent Run 尾表 + 16K 环形变更日志)\n+ 物理隔离 TinyKV 实例 (<=64KiB 封口文件, 支持本机原地升档)"]
+        subgraph PreallocDisk["ChunkEngine 虚拟分配分片池 (每分片按需 16GiB 分段容器)"]
             SB["段头部固定 16MiB 带外 4KiB CRC32C 校验表 (0.1% 开销, 4K随机读 1.0x 零放大)"]
-            Extents["三档无尾块混拼底座: 256KiB 子槽 + 1..32x2MiB 中间档串链 + 64MiB 大文件档\n(4层防碎片护栏 + pwrite O(1) 原地拆档 + 4KiB KVCache FIFO 溢写环)"]
+            Extents["三档无尾块混拼底座: 256KiB 子槽 + 1..32x2MiB 中间档串链 + 64MiB 大文件档\n(4层防碎片 + 2MiB 子块级局部 Shadow Slot + 4KiB KVCache FIFO 溢写环)"]
         end
     end
 
@@ -365,21 +359,24 @@ flowchart LR
     Extents -.->|"CQE 完成事件"| Poller
 ```
 
-### 6.2 存储节点 CRAQ Chunk 生命周期状态机
+### 6.2 存储节点 CRAQ Chunk 生命周期与五态故障防震荡机制
 
 ```mermaid
 stateDiagram-v2
-    [*] --> FreeSlot: "ChunkEngine 预分配物理盘位"
-    FreeSlot --> DirtyPending: "Head/Mid 收到 WriteChain(v)\n写入新版本数据并记 Dirty(v)"
-    FreeSlot --> CleanCommitted: "Tail 收到首次 WriteChain(v)\n落盘后直接原子记 Clean(v)"
+    [*] --> FreeSlot: "ChunkEngine 虚拟分片预写零物理盘位"
+    FreeSlot --> DirtyPending: "Head/Mid 收到 WriteChain(v) 落盘记 Dirty(v)"
+    FreeSlot --> CleanCommitted: "Tail 收到首次 WriteChain(v) 落盘记 Clean(v)"
 
-    DirtyPending --> CleanCommitted: "收到下游 WriteAck(v) 或 CommitClean(v)\n在 ChunkMetaStore 原地翻转状态"
-    CleanCommitted --> DirtyPending: "收到更高版本覆写 WriteChain(v+1)\n保留旧版 v 可读直至 v+1 提交 (COW Slot 或双槽)"
+    DirtyPending --> CleanCommitted: "收到 WriteAck/CommitClean(v) 或切链 Splice 缝合转正"
+    CleanCommitted --> DirtyPending: "更高版本覆写 WriteChain(v+1) (2MiB 子块级 Shadow Slot 或跨档本机升档, 旧版保可读)"
 
-    DirtyPending --> CleanCommitted: "Chain Healing 链故障修复\n与新 Tail 对齐已提交版本"
-    CleanCommitted --> Reclaiming: "Meta 下发异步 GC 回收指令 (unlink/truncate)"
+    CleanCommitted --> RedirectedTombstone: "3坏2 ReadOnlyDegraded 或满盘改道后标记墓碑拒陈旧读"
+    RedirectedTombstone --> FreeSlot: "读租约到期立即回收本地盘位"
+    CleanCommitted --> Reclaiming: "Graveyard 或 DeferredChunkReclaimQueue 异步回收"
     Reclaiming --> FreeSlot: "清理 ChunkMetaStore 键并归还空闲位图"
 ```
+
+* **五态故障隔离与防震荡护栏（[`ADR-0012`](./adr/0012-five-state-target-fault-isolation-and-flap-dampening.md)）**：采用发送端锚定 **`1.5 s` 本地硬自锁 < 控制面 `2.5 s` 切链宽限窗** 的非重叠 `Target Lease`（在 `RDMA_WRITE` 前二次校验）根除孤岛旧盘 `Read-Any` 陈旧读；切链开写前执行 `< 1 ms` `PendingDirty` 缝合对账；慢盘用 `Perseus` 队列归一化同行耗时比值 + `Panorama` 跨机架见证防万卡突发误踢雪崩；归队盘先在链外 `4a. ProbationCatchUp` 跑 `RFC 7196` 半衰期冷却（同机架群体闪断 `+0` 豁免，`< 2` 副本残链保命抢占）并重放 `16,384` 条持久化 `ChainMutationLog`，残差 `< 64 MiB` 才挂入链尾 `4b. TailSyncing`（`Tail Learner`，`< 1 s` 收口）转正；3 坏 2 时孤苗链转 `ReadOnlyDegraded` 保老数据可读，新写由目标新链 `Head` RDMA 直拉补齐并在旧盘落 `RedirectedTombstone` + `DeferredChunkReclaimQueue`。
 
 ---
 
@@ -415,7 +412,7 @@ flowchart TD
 ```
 
 ### 平滑热升级与崩溃防死锁边界
-1. **计划内优雅热升级（`SIGHUP`）**：首次挂载标准 `/dev/fuse` 时，`zulufs-mount-pod` 通过 UNIX Socket（`SCM_RIGHTS`）将 `/dev/fuse` `fd` 备份给极简 `zulufs-fd-holder`。滚动升级时，旧 Mount Pod 收到 `SIGHUP` 后先排空在途 `USRBIO` 与内核已出队的 `fpq->processing` 请求，并将打开句柄表（`fh`）、目录游标与分布式 `flock` 会话令牌完整序列化落盘、写入优雅交接标记后退出；新 Mount Pod 取回原 `fd` 与状态文件实现不断流接管。
+1. **计划内 `Start-Before-Drain` 双平面优雅热升级**：首次挂载标准 `/dev/fuse` 时，`zulufs-mount-pod` 通过 UNIX Socket（`SCM_RIGHTS`）将 `/dev/fuse` `fd` 备份给极简 `zulufs-fd-holder`。滚动升级时，**新版 Mount Daemon 先以待命态启动，在后台（`0 ms` 业务停顿）同步完成自身缓冲池与旧进程通过 `SCM_RIGHTS` 提前复制的多容器活跃 `USRBIO Session` `shm_fd`（`4–8+ GiB` `/dev/shm`）的 `ibv_reg_mr` 内存锁页注册、预建连与路由表拉取**，就绪后才通知旧进程排空在途 `USRBIO` 与 `fpq->processing` 请求、续满一次 `ClientSessionLease`、落盘句柄/游标/锁状态，并将 `/dev/fuse` 与活跃会话 `session_sock_fd` + 环游标一次性过户（`< 50 ms` 完成接管，稳守 `3.5 s` 会话租约，上百个 PyTorch 子进程全程零断连、切流期零 `ibv_reg_mr`；同时保留 `RING_FLAG_DAEMON_UPGRADING` 兜底建连半途的新会话）。
 2. **意外崩溃快速失败保护（严防内核 `D` 状态死锁）**：若旧 Mount Pod 遭遇 `SIGKILL` / OOM / Panic 非正常退出（未写优雅交接标记，内核 `fpq->processing` 残留无法重放的在途请求），`zulufs-fd-holder` 检测到异常退出后**立即主动关闭所持 `/dev/fuse` `fd`**，放行内核 `fuse_abort_conn()` 让受影响调用快速报错重试，绝不让宿主机业务线程永久卡死在不可杀的 `TASK_UNINTERRUPTIBLE` (`D`) 状态。（注：开启 Linux 6.14 `FUSE_URING` 模式时队列与进程私有 `io_uring` 绑定，不启用跨进程 `SCM_RIGHTS` 换环）。
 
 ---
@@ -440,7 +437,7 @@ flowchart LR
         EphemeralPath["DurabilityPolicy::Ephemeral1NoFsync\n一致性哈希 1 跳直达目标 Storage + 单副本免 fsync + TTL GC"]
     end
 
-    StorageEngine["zulufs-storage (共享 AlignedBufferPool + ChunkEngine + RocksDB/rasterkv)"]
+    StorageEngine["zulufs-storage (共享 AlignedBufferPool + ChunkEngine + 单盘多列族 RocksDB)"]
 
     HFCache --> DurablePath
     TrainCkpt --> DurablePath
@@ -450,13 +447,13 @@ flowchart LR
 ```
 
 ### 8.1 Tier-0 DRAM + NVMe `Ephemeral1NoFsync` 策略位与轻量 `ChunkKvClient` 设计要点
-1. **Tier-0 主机 DRAM 环形缓存池 + 分级无磨损溢写 NVMe（保护闪存寿命）**：当策略为 `Ephemeral1NoFsync` 时，写入优先进入存储节点预注册的 **Tier-0 主机 DDR5 DRAM 环形缓存池**——`80%–90%+` 的高频热前缀 KVCache 直接在高速内存中命中并通过单边 `RDMA_WRITE` 推回（**0% 物理 NAND 闪存擦写损耗**）；内存环达水位线时，后台将 `>= 2 MiB` 温冷块刷入 `ChunkEngine` 盘位，将 `< 2 MiB` 小块（如 `40 KiB` DeepSeek MLA 块）合并刷入 `ChunkEngine` 内置的 **`4 KiB` 对齐 FIFO 溢写环形段**（`1.0x` 空间/写放大，彻底规避 LSM Compaction 擦写风暴）。
-2. **`256-bit` 三段式隔离键、热点多副本扩读与时间有界 DMA 读租约**：采用定长 `32 Bytes` **`(KvNamespaceId: u64, ModelLayoutSalt: u64, PrefixHash128: u128)`** 寻址——`KvNamespaceId` 由单机共享 `Mount Daemon` 在 `USRBIO Session` 层按容器权限强制注入，`ModelLayoutSalt` 绑定模型版本/精度/TP 拓扑（刚好吃掉 `Tier-0` 头部 `64B` DMA 对齐填充位，实质 `0 Bytes` 额外内存开销，根除跨模型读串与多租户提示词投毒）；支持热点前缀 `K=2..3` 哈希偏移多副本对冲读与微秒级无锁读租约（`dma_lease_until_tsc`）。
+1. **Tier-0 主机 DRAM 环形缓存池 + 分级无磨损溢写 NVMe + 防 `NaN` 轻量摘要与重启 `O(1)` 归零**：当策略为 `Ephemeral1NoFsync` 时，写入顺手计算零额外磁盘 I/O 的**整块 `xxh3_64` 摘要**并优先进入存储节点预注册的 **Tier-0 主机 DDR5 DRAM 环形缓存池**——`80%–90%+` 的高频热前缀 KVCache 直接在高速内存中命中并通过单边 `RDMA_WRITE` 推回（**0% 物理 NAND 闪存擦写损耗**）；内存环达水位线时，后台将 `>= 2 MiB` 温冷块刷入软状态盘位，将 `< 2 MiB` 小块（如 `40 KiB` DeepSeek MLA 块）合并刷入 **`4 KiB` 对齐 FIFO 溢写环形段**（软状态段位图纯内存维护零 WAL；节点每次启动 `< 2 ms` `O(1)` `truncate_cf(ephemeral_meta)` 清空旧 SST 并重置软状态段防孤儿泄漏与半截脏读；溢写读回若 `xxh3_64` 不匹配则对 `ChunkKvClient` 安全转 `CacheMiss`、对 POSIX 临时文件返 `EIO`，100% 杜绝 `NaN` 张量毒化）。
+2. **`256-bit` 三段式隔离键、五态存活表秒级绕行、热点多副本扩读与 CQE 精确 DMA 读租约**：采用定长 `32 Bytes` **`(KvNamespaceId: u64, ModelLayoutSalt: u64, PrefixHash128: u128)`** 寻址——`KvNamespaceId` 由单机共享 `Mount Daemon` 在 `USRBIO Session` 层按容器权限强制注入，`ModelLayoutSalt` 绑定模型版本/精度/TP 拓扑（实质 `0 Bytes` 额外对齐开销，根除跨模型读串与多租户提示词投毒）；`ChunkKvClient` 直接复用守护进程已缓存的 `Placement Group` 五态 `Storage Target` 表跑加权 Rendezvous Hash（命中慢盘/离线盘 `< 10 µs` 秒切 `K=2..3` 副本或本地快返 `CacheMiss` 保 TTFT，写入自动顺延健康盘），并通过本核网卡 CQE 完成事件引用计数（`active_dma_pins`）彻底杜绝拥塞期内存环原地覆写撕裂。
 
 ### 8.2 面向海量小文件、HuggingFace Hub 与 Agent 沙箱的六项关键增强
-1. **`zulufs-meta` 零文件数据承载 + 存储节点物理隔离 `TinyKV (<= 64 KiB)` 与三档 `ChunkEngine`**：彻底废除元数据节点内联文件数据（根除小文件塞爆 Meta 而 Storage 空置风险，`CreateFile` 顺带签发 `Chunk 0` 条带种子保持 1 跳开写）；`<= 64 KiB` 封口小文件存入存储节点物理隔离的 `TinyKV` 实例（带 `64B` 对齐 `4 KiB` `CRC32C` 头与版本键，不污染 `64B` `LocalChunkMeta` 内存池）；`> 64 KiB` 文件禁多块 KV 尾块拼接，走 `ChunkEngine` 三档槽位（`256 KiB` 子槽 / `1..32 × 2 MiB` 中间档无拷贝追加串链 / `64 MiB` 大文件档 + 4 层防碎片护栏）。
-2. **原籍编码 `InodeId` 与 `xxh3` 哈希区间 `Directory Partition` 动态分裂**：`InodeId = [16-bit HomeShardId | 48-bit LocalSeq]` 原籍终身不动；单扁平大目录支持策略预分片或满 `65,536` 项按 `xxh3` 16-bit 哈希区间自动对半分裂（每次仅迁 `~1.34 MiB` `DirEntry`），各分区 `local_dentry_count` 求和保障 `ls` 总数 100% 精确。
+1. **`zulufs-meta` 零文件数据承载 + 单盘 `Storage Target` 单库多列族（`chunk_meta` / `tiny_kv`）与三档 `ChunkEngine` + 源头端到端 `CRC32C`**：彻底废除元数据节点内联文件数据（`CreateFile` 签发引用按需永久缓存 `AllocView` 的 `16 B` `Stripe Seed` + 写预留水位保持 1 跳开写）；每块物理 NVMe 盘作为独立 `Storage Target`（`1` 个 `RocksDB` 实例内置隔离 `chunk_meta` 与 `tiny_kv` 列族 + 每盘有界 SST 异步读池与冷读醒来世代复核 + `V=16` 虚拟分配分片；盘级预留 `max(8 GiB, 5% 盘容量)` XFS 净空保 `RocksDB` Compaction 永不熔断，每分片保留 `max(1 GiB, 1% 分片容量)` 内部 CoW 周转槽；同 `WriteBatch` 幂等 `12 B` `MergeOperator` 持久化段位图并每 `4,096` 次变更自动 `Put` 全量底表截断实现 `< 15 ms` 重启恢复，活跃段严禁 `PUNCH_HOLE` 并以读写逻辑掩码防旧数据泄露），`<= 64 KiB` 首写（`v=1`）封口小文件入 `tiny_kv` 列族（`v>=2` 二次持久化或跨档追加立即本机原地升入 `256 KiB` 盘位）；`> 64 KiB` 文件走 `ChunkEngine` 三档槽位（`256 KiB` / `1..32 × 2 MiB` / `64 MiB` + 本机读旧槽拼接的 `2 MiB` 子块级 `Shadow Slot` + 全值 `Put` `64 B` 快路径头与按需 `Extent Run` 尾表），`Head` 按 `32-bit` 子块位图并发过链、拉完客户端数据验完 `CRC32C` 后签发 `SliceSeq` 并携带 `prev_chunk_v` 由 `Tail` 单块内严格按序合并收口 `CommitClean`，`DurableCraq3` 由客户端源头生成 `4 KiB` `CRC32C`（及非对齐边缘 `edge_crc32c`）直通 3 跳落盘并在读坏块时秒切同链副本自愈。
+2. **原籍编码 `InodeId`、`xxh3` `Directory Partition` 动态分裂与跨分片原子协议**：`InodeId = [16-bit HomeShardId | 48-bit LocalSeq]` 原籍终身不动；同机多共识组按 `g{gid}_{raft,state,dir}` 列族物理隔离；大目录支持预分片或满 `65,536` 项按窄区间冻结对半分裂（仅迁 `~1.34 MiB` `DirEntry` 并递增 `DirPartitionEpoch`），各分区 `local_dentry_count` 求和保 `ls` 总数 100% 精确；跨分片 `unlink` 走同批次持久化 `CrossShardOutbox` 发件箱异步幂等扣减 `nlink`（单次 Raft 落盘即返），跨分片 `rename/link` 走有序 `RenameIntent` 双阶段意图锁，已分裂目录（`K > 1`）`rmdir` 先对全部 `K` 分区执行 `FreezeEmptyPartition` 冻空再摘除（[`ADR-0013`](./adr/0013-cross-shard-metadata-outbox-sagas-and-partition-handoffs.md)）。
 3. **相对与绝对符号链接（`symlink` / `readlink`）**：`InodeAttr` 原生存储 `FileType::Symlink` 目标路径字节，并在用户态 SDK 侧强制校验容器挂载根边界防路径遍历逃逸。
-4. **跨目录硬链接、持久化 `Orphan Inode` 与两阶段 `Graveyard Inode` 秒删回收**：`unlink()` 使 `nlink == 0` 且句柄关完后 `O(1)` 移入持久化 `Graveyard Inode` 队列，后台按 `Dense | Sparse(RoaringBitmap)` 先异步释放存储节点盘位，全部确认后再移入持久化 `PurgedInodeBitmap` 交由 `CompactionFilter` 静默消键（零存储盘位泄漏、零百万条 Raft 墓碑）。
-5. **纳入 Raft 状态机持久化的租约文件锁（`flock`）与多写者缓冲降级**：`InodeLockTable` 持久化于 Raft 状态机防切主脑裂；单写者享客户端写缓冲，多写者并发打开时自动刷空降级为无缓冲直通写。
-6. **节点级共享 `Mount Daemon`、`Close-to-Open` 本地 NVMe `L1` 读缓存与负目录项缓存**：单物理节点默认共享 1 个 `Mount Daemon`，本地 NVMe `L1` 读缓存按 `(InodeId, data_generation, chunk_idx)` 在 `open()` 时核对一次修改流水号（后续命中本机 SSD `0` 网络请求），配合 `Negative Dentry Cache` 吸收 `import` `ENOENT` 风暴。
+4. **跨目录硬链接、指数写预留水位、全场景 `O(1)` 免打洞异步截断与两阶段 `Graveyard Inode` 回收**：写前按 `expected_size` 或 `1->8->64->256` 指数窗口推进 `ChunkAllocMap` 预留水位（写者死机租约超时后将超额水位区间交 `Graveyard` 幂等 `FreeChunkIfExists` 清理）；`O_TRUNC` 与非零收缩 `truncate(new_size)` 统一在 Meta `O(1)` 递增 `truncate_seq`（记 `pending_zero_offset`）入 `Graveyard` 后台仅对跨界单 `4 KiB` 扇区 `DIO_OVERWRITE` 覆零并按 `< cutoff_seq` 删旧块；`unlink()` 后 `O(1)` 入持久化 `Graveyard Inode` 队列（改道旧块入 `DeferredChunkReclaimQueue`），先异步释放存储节点盘位，有 `has_stripe_overrides` 时再入 `PurgedInodeBitmap` 交 `CompactionFilter` 静默消键。
+5. **节点级非重叠 `Client Session Lease`（`2.5 s < 3.5 s`）、`fsync` 长度栅栏与读写缓冲协同**：显式 `fsync()` 必向 Meta 提交 `CommitWriteBarrier(min_size)` 保断电长度不丢，长开流式写搭 `Mount Daemon` `1 s` 聚合心跳顺风车懒报长度；节点死机 `3.5 s` 自动回收 `writer_count` 恢复 `L1` 缓存并清理孤儿；单写者独占写缓冲期间遇跨机只读打开触发 `< 2 ms` `FlushWriteBuffer`，遇多写者（`1 -> 2`）触发 `< 5 ms` `RevokeWriteBuffer` 降级（失联节点在 `2.5 s` 本地硬自锁后于 `3.5 s` 安全夺权）。
+6. **节点级共享 `Mount Daemon`、写期禁缓存双推 `data_generation` `L1` 读缓存与负目录项缓存**：单物理节点默认共享 1 个 `Mount Daemon`；`data_generation` 在拿写租约与关闭封口时双推进（`writer_count > 0` 期间禁入 `L1` 缓存防半成品撕裂），封口文件 `open()` 核对一次流水号后百万次命中本机 SSD `0` 网络请求，配合 `Negative Dentry Cache` 吸收 `import` `ENOENT` 风暴。

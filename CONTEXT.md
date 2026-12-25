@@ -15,16 +15,20 @@ A mutually exclusive filename-hash interval of a single directory's entries assi
 _Avoid_: DirFrag, DNE Stripe, Lexical Range, Hash Bucket
 
 **Placement Group**:
-The cluster-wide consensus authority that tracks storage node liveness, capacity watermarks, and chain topology versions, publishing the Chain Table rather than allocating individual file blocks on the hot path.
+The cluster-wide consensus authority that tracks Storage Target liveness, capacity watermarks, and chain topology versions, publishing the Chain Table rather than allocating individual file blocks on the hot path.
 _Avoid_: Master Node, Cluster Controller, Block Allocator, Mgmtd
 
 **Chain Table**:
-A versioned, cluster-cached directory mapping virtual replication chains to ordered storage node triplets so Namespace Groups and clients can resolve file stripes locally without per-file coordination.
+A versioned, cluster-cached directory mapping permanent virtual replication chains to ordered triplets of Storage Targets on distinct physical hosts, paired with content-immutable free-capacity-weighted allocation views fetched on demand so Namespace Groups and clients resolve file stripes locally without per-file coordination.
 _Avoid_: CRUSH Map, Ring Map, Partition Table
 
 **Inode Lock**:
 A lease-bounded, consensus-persisted whole-file advisory lock coordinating concurrent readers and writers across nodes and leader failovers.
 _Avoid_: Byte-Range Lock, LDLM Lock, Token, Ephemeral RAM Lock
+
+**Client Session Lease**:
+A node-aggregated, non-overlapping liveness lease between a Mount Daemon and a Namespace Group governing all open write handles, client write-buffer capabilities, Inode Locks, and Orphan Inodes held by that compute node.
+_Avoid_: Per-File Heartbeat, Unbounded Open Counter, Eternal Write Pin
 
 **Orphan Inode**:
 An unlinked file whose link count has reached zero while at least one client open lease remains active, persisted for deferred space reclamation once the last lease closes or expires.
@@ -44,12 +48,20 @@ _Avoid_: Missing File Cache, Bloom Miss, Tombstone Entry
 The fixed `64 MiB` logical unit of file striping and versioned replication addressing within a file (`(InodeId, ChunkIndex)`).
 _Avoid_: Block, Slice, Extent, Segment, Object
 
+**Stripe Seed**:
+A compact per-inode deterministic routing seed (referencing the file's birth allocation view in the Chain Table) that resolves any Chunk index to a virtual CRAQ Chain locally without storing per-chunk mapping rows unless a redirect override occurs.
+_Avoid_: Extent Tree, Per-Chunk Block List, Physical Disk Pointer
+
 **Tiny KV Payload**:
-Sealed small-file content (`<= 64 KiB`) stored directly inside a physically isolated key-value instance on storage nodes rather than occupying a pre-zeroed Physical Slot or metadata server record.
+Write-once sealed small-file content (`<= 64 KiB`) stored inside an isolated key-value column family on a Storage Target, promoting into a Physical Slot upon any subsequent persisted mutation rather than repeatedly rewriting payloads in the key-value store.
 _Avoid_: Inline Payload, Data-on-MDT, Tail Slice, Deferred Blob
 
+**Storage Target**:
+A single physical NVMe drive fault domain on a storage host owning one drive-local key-value store (partitioned into isolated metadata and Tiny KV column families) alongside a fixed set of virtual allocation slices claimed exclusively by runtime worker threads.
+_Avoid_: Whole-Node OSD, Shared-Disk Pool, Thread-Bound Directory
+
 **Physical Slot**:
-A pre-zeroed disk allocation unit inside a storage worker's local container (`256 KiB` sub-slots, composable `2 MiB` Medium Slots, or `64 MiB` Large Slots) that stores non-tiny file data on media without cross-engine multi-block tail packing.
+A pre-zeroed disk allocation unit inside a Storage Target's virtual allocation slice (`256 KiB` sub-slots, composable `2 MiB` Medium Slots, or `64 MiB` Large Slots) that stores non-tiny file data on media without cross-engine multi-block tail packing.
 _Avoid_: Physical Chunk, Disk Block, Slab Page, Needle
 
 **Pipeline Sub-block**:
@@ -57,16 +69,24 @@ The `2 MiB` streaming transfer unit used to pipeline network DMA and local disk 
 _Avoid_: Packet, Frame, Slice, Page, Fragment
 
 **CRAQ Chain**:
-An ordered triplet of storage nodes (`Head`, `Mid`, `Tail`) replicating a Chunk under Write-All, Read-Any linearizable chain replication, where unfinished writes are `Dirty` and tail-committed writes are `Clean`.
+An ordered triplet of Storage Targets (`Head`, `Mid`, `Tail`) on distinct physical hosts replicating a Chunk under Write-All, Read-Any linearizable chain replication, where unfinished writes are `Dirty` and tail-committed writes are `Clean`.
 _Avoid_: Raft Data Group, Raid Group, Buddy Mirror, Replica Set
 
 **Chain Epoch**:
 A monotonically increasing fencing token issued whenever a CRAQ Chain's membership changes, validated on every data-plane RPC to reject writes and reads from partitioned stale views.
 _Avoid_: Term, Generation, View Number, OSDMap Epoch
 
+**Target Lease**:
+A non-overlapping, causally anchored liveness lease between a Storage Target and the Placement Group whose local read-serving deadline strictly expires before the coordinator's chain-reconfiguration grace window, preventing partitioned replicas from serving stale Read-Any reads.
+_Avoid_: Symmetric Heartbeat Timeout, Wall-Clock Lease, Unbounded Keepalive
+
+**Tail Learner**:
+A non-voting catching-up Storage Target that pulls historical mutations off-path during flap-dampening probation before attaching briefly behind the active Tail to drain residual writes without serving Read-Any reads until promoted.
+_Avoid_: Mid-Chain Splice Replica, Immediate Active Replica, Read-Repair Proxy
+
 **Shadow Slot**:
-A secondary Physical Slot temporarily allocated when overwriting an already `Clean` Chunk so concurrent lock-free readers finish reading the prior committed version without torn bytes.
-_Avoid_: Double Buffer, Undo Log, Snapshot Block, Slice Append
+Secondary Physical Slot capacity temporarily allocated only for the modified sub-blocks (or sub-slot unit) when overwriting an already `Clean` Chunk, locally hydrating untouched byte ranges within that unit while sharing unmodified sibling sub-blocks zero-copy so concurrent lock-free readers finish reading the prior committed version without torn bytes or full-chunk copy amplification.
+_Avoid_: Full-Chunk Clone, Double Buffer, Undo Log, Snapshot Block
 
 ### Durability & Disaggregated KVCache
 
@@ -83,8 +103,8 @@ The pre-registered host memory ring buffer on storage nodes that absorbs hot `Ep
 _Avoid_: Page Cache, Writeback Buffer, MemTable, Block Cache
 
 **DMA Read Lease**:
-A microsecond-scale, lock-free timestamp reservation attached to a Tier-0 DRAM Ring entry or Physical Slot that forbids in-place recycling while a one-sided RDMA read is draining.
-_Avoid_: Reader Mutex, Pin Lock, Reference File
+A lock-free, hardware-completion-bounded in-flight reference pin on a Tier-0 DRAM Ring entry, Tiny KV page, or Physical Slot that forbids in-place recycling until the storage worker's outbound RMA send completion arrives.
+_Avoid_: Guessed Timestamp Lock, Reader Mutex, Pin Lock, Reference File
 
 ### Client Access & Lifecycle
 

@@ -24,7 +24,7 @@ flowchart LR
 
     subgraph ZulufsBreakthrough["zulufs 十大工程域 100 项优势系统性破局"]
         B1["域一 & 域九：0 .ko 用户态双平面\n/dev/shm USRBIO + 6.14 FUSE_URING + SCM_RIGHTS 热升级"]
-        B2["域二 & 域三：嵌入式 openraft 盘主存辅\n+ L1/L2 双层 KV 插座 (RocksDB / 无锁 HybridLog rasterkv)"]
+        B2["域二 & 域三：嵌入式 openraft 盘主存辅\n+ 单盘多列族调优 RocksDB 异步存储层 (zulufs-kv)"]
         B3["域四 ~ 域六：Thread-per-Core 混合轮询\n+ DIO_OVERWRITE + 服务端主动 RDMA CRAQ 3x 读/流水写"]
         B4["域七 ~ 域八 & 域十：Rust 2024 单底座统一\nDurableCraq3 全语义 POSIX + Ephemeral1NoFsync ChunkKV"]
     end
@@ -127,7 +127,7 @@ flowchart LR
   * 在 **DAOS v2.6 Phase 1** 中，每个存储引擎的 VOS B+Tree 全量挂载于 DRAM `tmpfs`（`--mem-ratio`）：一旦海量多模态小文件耗尽 `tmpfs` 配额，即便后端 NVMe 数据盘还空余 90% 容量，系统也会直接报错 `DER_NOSPACE` 拒绝任何新写入，迫使用户采购 `512 GiB–1 TiB+` 昂贵大内存服务器；
   * 在 **Curvine** 中，单集群 Raft Master 将完整目录树常驻内存（实测 `3 亿文件 ≈ 38 GB RAM`），当规模迈向 `100 亿–500 亿` 多模态原始样本时，单个 Master 节点将撞上 **`1.27 TB–6.3+ TB` 的物理内存死墙** 及漫长的快照恢复停顿。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-meta` 采用 **“盘主存辅（Disk-Authoritative KV）+ Multi-Raft 水平分片”** 架构：全量 `InodeTable`、`DirEntry` 与 `ChunkStripe` 均以本地 NVMe 上的 `zulufs-kv` 为唯一权威底座，DRAM 仅作为有界热缓存（RocksDB Block Cache 或 `rasterkv` HybridLog 的内存可变热区 Mutable Region，冷记录自动无缝滑向 NVMe 只读区）。因此，**集群可承载的最大文件数仅取决于廉价的 NVMe 磁盘空间而绝不被 DRAM 锁死**，哪怕每台 Meta 节点仅配 `64 GB` 内存，也能平稳管理百亿级文件。
+  `zulufs-meta` 采用 **“盘主存辅（Disk-Authoritative KV）+ Multi-Raft 水平分片”** 架构：全量 `InodeTable`、`DirEntry` 与 `ChunkStripe` 均以本地 NVMe 上的 `zulufs-kv` 为唯一权威底座，DRAM 仅作为有界高优分区热缓存（RocksDB `HighPriPoolRatio` 常驻索引/过滤器与活跃热块，海量冷记录自动落于 NVMe SST 层）。因此，**集群可承载的最大文件数仅取决于廉价的 NVMe 磁盘空间而绝不被 DRAM 锁死**，常规内存机器结合 Multi-Raft 分片同样能平稳管理百亿级文件。
 
 #### `#014` 元数据日志本地 NVMe 1 跳持久化，拒绝 CephFS MDS 双跳写 RADOS 瓶颈 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
@@ -164,7 +164,7 @@ flowchart LR
   1. *变长 Extent 区间树派*（传统文件系统及部分对象存储映射）：将文件块记录为 `[file_offset, len -> physical_extent]` 区间树，每次随机读取、截断（`truncate`）或删除文件都必须在 KV 引擎上执行有序范围迭代器扫描（Range Scan / `SeekForPrev`），不仅慢，而且锁死了底层引擎必须是有序 B+Tree 或 LSM-Tree；
   2. *追加重叠 `Slice` 链表派*（JuiceFS）：在 `64 MiB` Chunk 内每次非连续覆写都追加新的重叠 `Slice -> 4 MiB S3 Block` 映射。一旦文件经历多次随机小块更新（如 SQLite/状态日志），读取单个偏移需遍历整条 `Slice` 树甚至从 S3 拉取多个重叠的 `4 MiB` 块（严重读放大），且必须依赖后台 Compaction 异步重整。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 将文件逻辑空间严格切分为定长 **`64 MiB` Chunk**。任何字节偏移 `offset` 所属的逻辑块序号直接由整数移位 `chunk_idx = offset >> 26` 在 1 个 CPU 周期内算出，其对应的条带元数据键恒为定长 12 字节 **`(inode_id_be8, chunk_idx_be4)`**；只要读出 `InodeAttr.size`，整个文件的所有块键集合 `[0 .. ceil(size / 64 MiB))` 即被 100% 确定性枚举！这一设计一石二鸟：**第一**，所有随机寻址、截断与删除 100% 转化为 `O(1)` 纯点查与批量点删，**彻底消除了文件块映射层对有序范围扫描的依赖**，为接入无锁哈希引擎 `rasterkv` 铺平道路；**第二**，块内覆写直接在 `ChunkEngine` 物理盘区就地更新，永远不会产生 JuiceFS 式的重叠 `Slice` 读放大。
+  `zulufs` 将文件逻辑空间严格切分为定长 **`64 MiB` Chunk**。任何字节偏移 `offset` 所属的逻辑块序号直接由整数移位 `chunk_idx = offset >> 26` 在 1 个 CPU 周期内算出，其对应的条带元数据键恒为定长 12 字节 **`(inode_id_be8, chunk_idx_be4)`**；只要读出 `InodeAttr.size`，整个文件的所有块键集合 `[0 .. ceil(size / 64 MiB))` 即被 100% 确定性枚举！这一设计一石二鸟：**第一**，配合 `Stripe Seed` 与两阶段 `Graveyard` `CompactionFilter`，所有随机寻址、截断与删除 100% 摆脱了重型区间树范围扫描与百万级 LSM 墓碑删除风暴；**第二**，块内覆写直接在 `ChunkEngine` 物理盘区就地更新，永远不会产生 JuiceFS 式的重叠 `Slice` 读放大。
 
 #### `#019` Checkpoint 批量条带预领（`BatchAllocChunks`），单次 RPC 削减 `98%+` 写路径元数据交互 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
@@ -180,67 +180,67 @@ flowchart LR
 
 ---
 
-## 3. 域三（`#021`–`#030`）：双层可插拔 KV 插座与 `rasterkv` 斩断 `P99.99` 尾延迟
+## 3. 域三（`#021`–`#030`）：单盘多列族 `RocksDB` 深度调优与 `P99.99` 尾延迟驯服
 
-#### `#021` 业界独创 L1（纯点存储 `KvEngine`）+ L2（目录索引 `DirIndexStore`）双层解耦 KV 插座 `[M1–M5 核心架构]`
+#### `#021` L1（动态列族点存 `KvEngine`）+ L2（目录哈希区间索引 `DirIndexStore`）双层全异步抽象 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *硬绑定单一 LSM-Tree API 派*（DeepSeek 3FS 本地 `ChunkEngine`、Ceph BlueStore `BlueFS`、Curvine Master/Worker、Alluxio DORA Worker）：在业界主流开源系统中，几乎无一例外地将嵌入式存储代码直接耦合在 **RocksDB**（或套了一层强制要求 `scan(start_key, end_key)` 有序迭代器的伪通用 KV Trait）之上。这种“一刀切”抽象存在严重结构缺陷：因为上层混合了目录遍历所需的“字典序前缀扫描”与块管理所需的“纯点查”，导致**任何基于无锁哈希索引的高性能存储引擎（如 Microsoft FASTER 架构引擎）根本无法实现该接口**，整套文件系统被终身锁死在有序 LSM-Tree 的写放大与压缩停顿宿命上。
+  *无约束裸调同步 LSM API 派*（诸多直接裸调 `RocksDB` 的分布式存储组件）：上层业务状态机直接在事件循环中混用无界范围迭代器 `Iterator` 与同步阻塞 `db.get()`。一则导致大文件删除/截断容易退化为大范围墓碑扫描；二则当 `db.get()` 未命中 `BlockCache` 触发底层同步 `pread` 读盘时，直接将当前绑核网络与磁盘轮询线程挂起数百微秒。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 从第一性原理出发，将本地持久化抽象拆分为职责正交的双层插座：**L1 `KvEngine`** 仅定义 100% 引擎通用的纯点操作（`get`/`put`/`delete`、原地原子 `rmw`、批提交 `KvWriteBatch`、本地检查点及逻辑流快照），完全禁止泄露有序游标假设；**L2 `DirIndexStore`** 专门承载目录项的 `get_dentry`/`put_dentry`/`unlink_dentry`/`list_dir` 语义。这一分层不仅让一期生产能够零风险依托成熟的 **`RocksDbEngine`** 快速交付，更让存储节点的 `ChunkMetaStore`（仅依赖 L1）与元数据节点的 `MetaStateMachine` 能够平滑切换至自研 **`RasterKvEngine`（FASTER HybridLog 无锁哈希架构）**，实现了工程稳健性与架构上限的完美统一。
+  `zulufs-kv` 将本地持久化接口收敛为职责正交的全异步双层抽象：**L1 `KvEngine`** 严格聚焦动态列族点操作、跨列族原子 `KvWriteBatch`、`MergeOperator` `rmw`、惰性 `CompactionFilter` 与列族快照（快路径以 `ReadTier::kBlockCacheTier` 非阻塞直返，冷 SST 读取异步卸载绝不卡死绑核 I/O Reactor）；**L2 `DirIndexStore`** 专门承载有界 `16-bit` 哈希区间的目录查询与分裂遍历，同时支持 `RocksDbEngine` 生产落地与 `MemoryEngine` 毫秒级混沌测试。
 
-#### `#022` 存储节点 `ChunkMetaStore` 切换 `rasterkv` HybridLog，从物理根源消灭 LSM Compaction `P99.99` 断流毛刺 `[M1–M5 核心架构]`
+#### `#022` 单盘单库原生动态 `ColumnFamily` 物理隔离，终结多实例 WAL 抢盘与小文件载荷缓存污染 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *存储节点内嵌 RocksDB 派*（DeepSeek 3FS Storage、Ceph BlueStore OSD、Curvine Worker）：每当存储节点写入数据块、更新版本号或删除历史块时，都要向同机 RocksDB 写入块元数据。LSM-Tree 的固有物理机制是：内存 `MemTable` 刷成 L0 SST 文件后，后台线程必须周期性读取多层 SST 文件执行多路归并排序（L0$\to$L1$\to$L2 Compaction）并重写回 NVMe。在万卡 Checkpoint 突发写或高频 KVCache 块回收期间，L0 文件堆积触发 RocksDB **Write Stall（主动限速甚至暂停前台写数百毫秒）** 并吃掉大量 NVMe 带宽。根据万卡同步栅栏极值概率定律 $F_{\text{barrier}}(t) = [F(t)]^N$（当 $N = 10,000$ 卡时，$0.5^{1/10000} \approx 0.99993$），**单请求 `P99.993` 的尾延迟毛刺就是全集群 10,000 张 GPU 每一步的“中位等待时间”**——仅 1 台存储节点发生一次 RocksDB Compaction 抖动，就会让全集群万张 H100 空转等待！
+  *多实例碎片化或单表混存派*：单台服务器承载数十个 Multi-Raft 共识组或混合存储块索引与小文件时，若为每个共识组打开独立 `RocksDB` 实例，会导致几十条 WAL 并发 `fsync` 争抢同一块 NVMe 盘并切碎内存池；若塞进同一默认列族，几万字节的小文件写入会迅速将 `64B` 的高频热块元数据挤出缓存并诱发频繁 L0 Flush。
 * **`zulufs` 设计机制与我方核心优势**：
-  由于 `zulufs` 定长 `64 MiB` 块设计使存储节点 `ChunkMetaStore` 只需 `chunk_id_be16 -> LocalChunkMeta` 的 **100% 纯点读写**，切换为基于 Microsoft FASTER 论文契约的自研 **`rasterkv`** 后，数据组织变为 **“无锁缓存行哈希索引 + 内存可变热区（Mutable Region）+ 磁盘只追加混合日志（HybridLog）”**。整个生命周期内 **完全不存在多层 SST 归并排序（Zero LSM Compaction）**，热块元数据直接在内存热区原地更新，冷记录按页顺序滑入磁盘日志，彻底铲除了存储节点本地 KV 引发的 `P99.99` 断流毛刺。
+  每块物理 NVMe 盘严格运行 **`1` 个 `MultiThreaded` `RocksDB` 实例**（全局共享 1 条 Group-Commit WAL、`WriteBufferManager` 与 `max_total_wal_size`），在库内动态划分物理 SST 与缓存策略隔离的 Column Families：Meta 侧每组独立拥有 `g{gid}_{raft,state,dir}`，Storage 侧独立隔离高优常驻的 `chunk_meta`、封口小文件 `tiny_kv` 与免 WAL 的 `ephemeral_meta`，兼得单次顺序组提交与零跨表驱逐污染。
 
-#### `#023` 原生无锁原地 `Rmw` 契约支撑 CRAQ 状态位翻转（`Dirty -> Clean`），消除 LSM 墓碑写放大 `[M1–M5 核心架构]`
+#### `#023` 位图专属幂等 `RocksDB` `MergeOperator`（`700x` WAL 削减 + 定量截断）与热记录全值 `Put` 短路分离 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *追加覆盖式状态更新派*（基于 RocksDB / BlueStore 的复制状态机）：在 CRAQ 链式复制或两阶段事务提交中，每个块（或 `2 MiB` 子块批次）在写入 `Head` 和 `Mid` 节点时必须先持久化标记为 `Dirty(version = v)`，几十微秒后收到 `Tail` 节点的落盘确认 ACK，再将其状态翻转为 `Clean(version = v)`。在 RocksDB 等不可变追加结构中，哪怕只是翻转 `LocalChunkMeta` 结构体里的 **1 个字节状态位**，引擎也无法原地修改，必须重新编码整条 Value、追加一次 WAL 并向 `MemTable` 插入一条全新版本记录，旧记录沦为待 Compaction 清理的垃圾（造成 **10x–30x 局部元数据写放大**）。
+  *全量重写位图或无差别滥用 `Merge` 派*：若每次分配释放盘位都在 WAL 里全量重写 `8.5 KiB` 段位图会造成 `700x` 写放大；但若反过来对高频点读的 `64 B` 块元数据也滥用 `RocksDB` `Merge`，则会破坏 `MemTable` 读短路（迫使 `Get` 向下翻遍多层 SST 找底表）并导致重启时折叠超长 `Merge` 链超时。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` L1 层将 **`rmw(space, key, RmwOp, operand)`（原子读-改-写）** 提升为一等公民原语：一期在 `RocksDbEngine` 下映射为原生 `MergeOperator`（省去先 `get` 再 `put` 的读锁开销）；二期在 `RasterKvEngine` 下直接调用 FASTER 核心的 **In-Place Atomic `Rmw`**——由于刚写入几十微秒的 `Dirty(v)` 记录 100% 仍驻留在 HybridLog 尾部的内存可变区（Mutable Region），`Dirty -> Clean` 翻转退化为**一次纯内存缓存行内的原子位翻转（零新内存分配、零额外磁盘 I/O、零垃圾产生）**，将复制状态机的本地元数据写放大直接压降至理论极限。
+  `zulufs-kv` 将幂等 **`MergeOperator` + `PartialMergeMulti`** 严格收敛于热路径纯内存镜像的大位图（`SliceSegMeta` `12B` 位增量与 `PurgedInodeBitmap`，且每累计 `4,096` 次位变更自动顺手 `Put` 一次 `8.5 KiB` 内存完整底表截断历史链，铁保重启恢复 `< 15 ms`）；同时高频点读记录（`LocalChunkMeta` 借内存 `ActiveDirtyChunkTable`、`InodeAttr` 借 Raft 状态机）统一走零预读全值 **`Put`**，100% 享受 `MemTable` `~300 ns` 零 SST 短路命中与同批次跨键联动。
 
-#### `#024` `rasterkv` Epoch 并发保护无锁哈希索引，消除高并发点查下的读写锁与跳表争用 `[M1–M5 核心架构]`
+#### `#024` 高优缓存池（`HighPriPoolRatio`）常驻分区索引与 Ribbon/Bloom 过滤器，消灭无效冷读盘 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *跳表 + 分片互斥锁缓存派*（RocksDB / C++ B-Tree 引擎）：在单台配备 `16` 块 Gen5 NVMe 与双口 `400Gbps` RDMA 网卡的存储节点上，每秒需并发处理超过 **100 万–300 万次** 随机块点查与状态更新。RocksDB 在热路径上需要穿过 `MemTable` 并发跳表（`InlineSkipList` 多层指针跳转导致 CPU L1/L2 Cache Miss 频发），并在未命中 `MemTable` 时竞争 `LRUCache` 分片互斥锁（`Shard Mutex`）与布隆过滤器解析，多线程混跑读写时 CPU `perf` 火焰图往往有 15%–25% 耗在锁与跳表比较上。
+  *默认 `LRUCache` 索引驱逐退化*：在大规模文件集下，默认配置 `RocksDB` 的顶层 SST Index 与 Bloom Filter 块极易被突发批量读取的数据块挤出缓存，导致每次元数据点查或 `ENOENT` 负探测退化为 2–4 次物理 NVMe 随机读。
 * **`zulufs` 设计机制与我方核心优势**：
-  `rasterkv` 采用 **64 字节 CPU Cacheline 严格对齐的无锁哈希桶（Lock-Free Hash Index）+ 轻量级线程本地 Epoch 内存回收保护框架**。每次 `ChunkMetaStore` 点查仅需计算一次确定性哈希、访问 **1 个连续的 64B 缓存行** 并通过原子 CAS/读取定位 HybridLog 偏移，全程**零互斥锁（Zero Mutex）、零读写锁（Zero RwLock）、零多层指针追逐**。每个绑核存储 Worker 线程独立推进本地 Epoch 计数器，单核即可提供数百万 QPS 的元数据查找能力，把全部 CPU 周期留给网络与磁盘轮询。
+  对 `chunk_meta` 与 `g{gid}_{state,dir}` 启用 Partitioned Index/Filters、低内存开销 **Ribbon Filter** 及 `PinL0FilterAndIndexBlocksInCache` + `HighPriPoolRatio` 高优池保护，确保 `64B` `LocalChunkMeta` 热集常驻内存，且 `99%+` 的不存在键探测在零数据块读盘下瞬间拦截。
 
-#### `#025` 基于 FASTER 异步 CPR（Concurrent Prefix Recovery）的无停顿本地状态机检查点 `[M1–M5 核心架构]`
+#### `#025` 基于 `RocksDB` MVCC `SequenceNumber` 与硬链接 Checkpoint 的零阻塞时间点快照 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *阻塞快照或 `fork()` 写时复制快照派*（如 JuiceFS 社区版依赖的 Redis `BGSAVE`、Curvine 内存目录树快照序列化）：当内存状态机增长至数十 GiB 时，若采用 POSIX `fork()` 生成快照（如 Redis），在高写入并发下 Linux 页表复制与全量 CoW 缺页会导致数百毫秒的主线程冻结以及瞬间 **双倍物理内存暴涨（极易触发容器 OOM Kill）**；若采用停写加锁遍历序列化，则直接造成分布式共识组心跳超时切主抖动。
+  *阻塞快照或 `fork()` 写时复制快照派*（如 Redis `BGSAVE` 或内存目录树停写序列化）：面对数十 GiB 状态机时，`fork()` 页表拷贝与 CoW 缺页会导致数百毫秒主线程冻结与双倍物理内存 OOM 风险。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 的 `create_local_checkpoint` 针对两套后端均实现了**非阻塞低开销持久化锚点**：在 `RocksDbEngine` 下采用 SST 文件硬链接（Hardlink Checkpoint，毫秒级零数据复制）；在 `RasterKvEngine` 下原生依托 Microsoft FASTER 著名的 **异步 CPR（Concurrent Prefix Recovery）模糊检查点协议**——通过平滑推进线程 Epoch 阶段（`PREPARE -> IN_PROGRESS -> WAIT_FLUSH`），让所有业务线程在不加锁、不停写（Wait-Free / Lock-Free）的前提下自然越过版本分界线，后台异步刷出一致前缀镜像，**零 `fork()` 内存翻倍风险、零前台停顿**。
+  直接依托 `RocksDB` 天然的多版本 `SequenceNumber` 一致性快照视图（`db.snapshot()`）与 SST 硬链接本地检查点（Hardlink Checkpoint），前台 `MetaStateMachine::apply()` 无需暂停一微秒即可在精确 `applied_log_id` 处冻结只读视图并异步流式传出。
 
-#### `#026` 引擎无关流式逻辑快照（`ZulufsLogicalSnapshot`），支持同一 Raft 组内 RocksDB 与 `rasterkv` 混合组网在线换芯 `[M1–M5 核心架构]`
+#### `#026` 基于 `SstFileWriter` + `IngestExternalFile` 的单组列族秒级快照直挂，严护 `Vote` 选票安全 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *物理文件绑定型 Raft 快照派*（如 TiKV、Curvine、各类基于 RocksDB 的 `raft-rs` 实现）：当 Raft Leader 需要向落后或新加入的 Follower 发送 `InstallSnapshot` 时，业界普遍做法是直接把底层 RocksDB 的物理 `.sst` 文件打包发过去让对端 `IngestExternalFile`。这种捷径的致命代价是**将分布式网络协议与单一存储引擎的磁盘物理格式彻底焊死**——未来一旦想升级或切换底层 KV 引擎，整个生产集群必须停服、导出全量业务数据、重建集群再导回，在 PB 级 AI 生产环境中几乎不可能实施。
+  *逐键重放快照引发半小时压缩雪崩*：若 Follower 接收 `60 GiB`（数亿条 KV）的 `InstallSnapshot` 时逐批调用 `WriteBatch::put` 灌入 `MemTable`，会触发长达 `10–30 分钟` 的 L0$\to$L3 Compaction 风暴与 Write Stall；若粗暴替换整库目录又会抹掉同库其他组及本组 `Vote` 选票导致脑裂。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 强制区分了“本地快速恢复检查点”与“跨节点复制逻辑快照”，定义了完全中立的 **`ZulufsLogicalSnapshot` 流式格式**（头部魔数与 Schema 版本 + 按 `KeySpace` 编码的紧凑 KV 记录流 + 分块 `Zstd` 压缩与 `CRC32C` 校验）。这意味着在同一个 3 副本 `zulufs-meta` Raft 组内，**允许节点 A/B 运行 `RocksDbEngine` 的同时，节点 C 以 `--kv-engine=rasterkv` 启动加入集群并无缝接收安装来自 RocksDB Leader 的快照**！运维团队可通过逐节点滚动替换的方式，在 **100% 在线不断流** 的前提下完成底层存储引擎的灰度评测与平滑换芯。
+  `zulufs-kv` 的 `truncate_cf` 与 `import_cfs_snapshot` 严格作用于目标共识组的 `&[g{gid}_state, g{gid}_dir]` 两个列族（`g{gid}_raft` 中的 `Vote` 绝不触碰），接收端将有序快照流直接喂入 `SstFileWriter` 生成外部 `.sst` 文件并通过 `IngestExternalFile` 秒级原子直挂到底层 LSM 层级，**零 `MemTable` 冲刷、零恢复期 Compaction 风暴**！
 
-#### `#027` L2 `DirIndexStore` 双模自适应编码，兼顾有序扫描与无锁哈希 `O(1)` 目录查找 `[M1–M5 核心架构]`
+#### `#027` L2 `DirIndexStore` 大端哈希复合键 `[parent_ino][hash16][name]`，兼顾点查过滤与在线对半分裂 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *单一索引结构顾此失彼劣势*：目录元数据同时面临两种截然不同的访问模式——**占总量 `95%+` 的路径分量精确查找**（`lookup(parent_ino, "rank_42.distcp")` / `stat`）与 **占总量 `<5%` 的目录遍历**（`ls` / `readdir`）。纯有序树（如 RocksDB LSM / B+Tree）为了支持那 `<5%` 的 `readdir`，迫使那 `95%+` 的高频点查每次都要承受 $O(\log N)$ 的多层键前缀比较与块解压；而朴素纯哈希表又完全无法列举同一父目录下的所有子项。
+  *纯字典序目录键热点偏斜*：若按 `[parent_ino][filename]` 字典序存储目录项，AI 训练最常见的 `rank_00000..`、`part-00000..` 顺序前缀会全部砸进同一字典序区间，分裂时必须搬移整段偏斜数据。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 通过 L2 `DirIndexStore` 允许不同引擎采用各自最优的物理数据布局：① 在 `RocksDbEngine` 中，映射为大端定长前缀复合键 `[parent_ino_be8][child_name]`，利用 `FixedPrefixTransform(8)` 走块内布隆过滤与原生有序前缀迭代；② 在 `RasterKvEngine` 中，将 `get_dentry` 映射为 `(parent_ino, child_name)` 独立哈希键实现 **`O(1)` 单缓存行极速点查**（把占 `95%+` 的 `lookup`/`import` 性能拉到极致），同时按 `(parent_ino, bucket_id_u16)` 维护定长分桶邻接表，利用 `rasterkv` 原子 `Rmw` 增删子文件名切片以高效支撑 `list_dir(cursor, limit)` 分页枚举，彻底打破哈希引擎不能做目录树的固有偏见。
+  `RocksDbEngine` 采用大端定长前缀复合键 **`[parent_ino_be8][hash16_be2][child_name]`** 配合 `FixedPrefixTransform(8)` 前缀布隆过滤：同目录点查与 `readdir`（`[15-bit hash_pos | ...]` 稳定游标）均命中连续前缀块，而当单目录突破 `65,536` 项触发 `Directory Partition` 对半分裂时，直接按 `hash16` 上半区（`0x8000..0xFFFF`）顺序扫出 `~1.34 MiB` 条目迁往新分片并原子清理，均匀度与扫描效率双赢。
 
-#### `#028` `KeySpace::EphemeralKv` 免 WAL 内存-闪存滑动索引，保护 SSD 擦写寿命 `[M1–M5 核心架构]`
+#### `#028` `ephemeral_meta` 免 WAL + FIFO/TTL 整文件快速淘汰压缩，保护 KVCache 元数据盘寿命 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *无差别强持久元数据写入派*（如使用通用文件系统或单一配置 RocksDB 承载推理 KVCache 与临时 Shuffle 块）：在 PD 分离推理集群中，单机每秒都有成百上千个 `256-token` KVCache 块写入与过期淘汰。如果像普通持久块一样把它们的本地位置索引写进开启了 `WAL` 刷盘与多层 Compaction 的 RocksDB Column Family，不仅平白增加毫秒级写延迟，更会导致元数据 SSD 的每日全盘擦写次数（DWPD）急剧飙升、提前报废企业级闪存盘。
+  *无差别强持久元数据写入派*：把高频生灭的推理 KVCache 溢写索引写进开启了同步 WAL 刷盘与多层 Leveled Compaction 的持久列族，会平白增加写延迟并快速烧穿企业级 SSD 擦写寿命（DWPD）。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 将 **`KeySpace::EphemeralKv`** 作为独立物理域隔离管理：对映射至该域的所有 `ChunkKvClient` 软状态索引，底层引擎显式**关闭同步 WAL 刷盘与崩溃恢复日志**（进程重启后软状态盘区自动归零重建即可）。在 `RasterKvEngine` 下，`EphemeralKv` 直接运行于纯内存无锁哈希 + 环形覆写 HybridLog 模式，常态热索引 100% 在内存中生灭，零 SSD 元数据擦写损耗，为高频 KVCache 流转提供接近纯内存 Redis 的索引速度与全闪盘的海量容量。
+  `zulufs-kv` 将软状态索引物理隔离在独立的 **`ephemeral_meta` Column Family** 中，显式配置 `WalPolicy::BypassWal`（`WriteOptions::disable_wal = true`）与 FIFO / TTL 快速整文件丢弃压缩策略，重启即自动清空重建，达成近乎零额外磁盘写放大的软状态索引管理。
 
-#### `#029` 内置 `MemoryEngine` 与统一契约线性化测试集（Contract Test Suite），秒级验证极端并发交错 `[M1–M5 核心架构]`
+#### `#029` 内置零磁盘 `MemoryEngine` 与统一契约线性化测试集（Contract Test Suite），秒级验证极端并发交错 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *重型集成测试迟缓派*（Lustre、DAOS、DeepSeek 3FS、CephFS）：由于存储逻辑强耦合于内核 `.ko`、SPDK `vfio-pci` 硬件驱动或外置 FoundationDB 集群，开发者修改一行复制状态机或目录事务代码后，根本无法在普通笔记本上做纯内存级确定性并发仿真，必须拉起沉重的虚拟机/物理集群跑集成测试，导致极端网络分区或节点崩溃重排下的边缘线性化 Bug 极难复现。
+  *重型集成测试迟缓派*（Lustre、DAOS、DeepSeek 3FS、CephFS）：强耦合内核 `.ko`、SPDK 驱动或外置 FoundationDB 集群，修改一行复制状态机或跨分片目录协议后难以在单进程内存内做高密度确定性混沌验证。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs-kv` 第一时间内置零磁盘依赖的高并发 **`MemoryEngine`**（支持故障/延迟注入钩子），并配套编写覆盖并发 `Rmw`、崩溃快照恢复、目录分页一致性与跨引擎快照互导的 **统一契约属性测试集（Contract & Linearizability Test Suite）**。一则确保 `RocksDbEngine` 与 `RasterKvEngine` 在任何边缘输入下行为 **100% 语义等价**；二则让上层 `zulufs-meta`（Multi-Raft）与 `zulufs-storage`（CRAQ 链自愈）能够在单测试进程内、几秒钟跑完数万次随机杀节点与网络乱序的确定性线性化校验。
+  `zulufs-kv` 内置高并发 **`MemoryEngine`**（完整支持动态列族、原子 `KvWriteBatch`、`MergeOperator` 语义与故障注入钩子）及 **统一契约属性测试集**，确保 `MemoryEngine` 与 `RocksDbEngine` 100% 语义对齐，使上层 Multi-Raft 与 CRAQ 状态机可在几秒内跑完数万次随机杀节点与网络乱序线性化校验。
 
-#### `#030` 按节点角色异构选配 KV 引擎（Meta 与 Storage 独立开关）及引擎级 WAF/`P99.99` 遥测 `[M1–M5 核心架构]`
+#### `#030` `Stripe Seed` 源头减负 + 前台队列感知的动态 `RocksDB` `RateLimiter`，彻底驯服 `P99.99` 压缩毛刺 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
-  *全栈一刀切且本地引擎黑盒化*：现有系统不仅无法按节点职责混搭不同特性的本地 KV 引擎，而且往往将 RocksDB 内部状态隐藏在本地日志文件中——当生产训练出现周期性卡顿时，运维人员很难区分究竟是网络拥塞、SSD 硬件慢盘，还是本地 KV 引擎正在后台刷 L0/Compaction 导致写放大飙升。
+  *盲目写入海量块键叠加无节制后台压缩*：在万卡同步栅栏极值定律下，单台存储或元数据节点一次 `RocksDB` L0 Write Stall 或后台全速 Compaction 抢盘，就会拖慢整步训练。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 支持在集群不同角色甚至同一角色不同节点上通过 `--kv-engine=rocksdb|rasterkv` **细粒度异构选配**（例如：在 M5 初期让目录树操作复杂的 `zulufs-meta` 继续运行经过千锤百炼的 `RocksDbEngine`，而让承受 TB/s Checkpoint 冲击且 100% 纯点操作的 `zulufs-storage` 率先切换 `RasterKvEngine` 消除数据面毛刺），并在 `KvEngine` Trait 层统一埋点暴露实时 **逻辑/物理写放大率（WAF）、内存热区命中率及 `P50/P99/P99.99` 操作耗时直方图**，让每一次引擎切换都有铁证可循。
+  双管齐下根治 LSM 毛刺：① 架构源头通过 `16B` `Stripe Seed`（正常大文件 `0` 条块表记录）与两阶段 `Graveyard` `PurgedInodeBitmap` `CompactionFilter`（`0` 前台百万点删墓碑）将 `RocksDB` 写入负载削减两个数量级；② 运行时由 `zulufs-io` 实时监测前台 `io_uring` 队列深度动态调节 `RocksDB` `RateLimiter` 后台带宽上限（配合 `tikv-jemallocator` 统一跨 FFI 内存分配），并在 `/metrics` 实时输出各列族 WAF、L0 文件数与 `P50–P99.99` 耗时直方图。
 
 ---
 
@@ -593,7 +593,7 @@ flowchart LR
   * 在 `mountpoint-s3` / `gcsfuse` 或任何存在冷未命中的对象缓存（JuiceFS/Alluxio）上，单跳 `30–100 ms` 的延迟乘以 10 轮串行跳查等于 **`300–1,000+ ms`**，彻底无法用于实时对话；
   * 在传统 `/dev/fuse` + TCP + RocksDB 存储节点上，每跳经过内核切换、TCP 软中断与多层块索引，单跳也需 `1–3 ms`（10 跳 `15–30 ms`），导致工程团队不敢把磁盘向量库放在共享分布式存储上，只能绑死在单机本地 NVMe 上（无法秒级弹性扩缩容或零拷贝共享索引）。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 的全链路微秒级栈专为击穿此类极小粒度指针追逐延迟而生：**客户端 `USRBIO` 零系统调用入环（`< 1 µs`）$\to$ 活跃态混合轮询 RDMA 请求（`< 10 µs`）$\to$ 存储节点 `rasterkv` 无锁单缓存行点查（`< 1 µs`）+ Gen4/Gen5 NVMe `io_uring` `FixedBuffers` 随机 `4 KiB` 读取（`~60–90 µs`）$\to$ 单边 `RDMA_WRITE` 直推客户端共享内存（`< 10 µs`）**。单轮跨网多扇区并发跳查总延迟被死死压在 **`~100–150 µs` 量级**，10 轮 DiskANN 完整图遍历仅需 **`1.2–2 ms`**——首次让十亿级存算分离共享磁盘向量检索具备与本地盘同级的在线毫秒级响应能力！
+  `zulufs` 的全链路微秒级栈专为击穿此类极小粒度指针追逐延迟而生：**客户端 `USRBIO` 零系统调用入环（`< 1 µs`）$\to$ 活跃态混合轮询 RDMA 请求（`< 10 µs`）$\to$ 存储节点 `chunk_meta` 高优常驻内存块索引点查（`< 1 µs`）+ Gen4/Gen5 NVMe `io_uring` `FixedBuffers` 随机 `4 KiB` 读取（`~60–90 µs`）$\to$ 单边 `RDMA_WRITE` 直推客户端共享内存（`< 10 µs`）**。单轮跨网多扇区并发跳查总延迟被死死压在 **`~100–150 µs` 量级**，10 轮 DiskANN 完整图遍历仅需 **`1.2–2 ms`**——首次让十亿级存算分离共享磁盘向量检索具备与本地盘同级的在线毫秒级响应能力！
 
 ---
 
@@ -657,7 +657,7 @@ flowchart LR
 * **业界当前典型实现状态与他方劣势**：
   *“平均值掩盖万卡灾难”的传统监控盲区*：绝大多数存量文件系统自带的监控指标仅按 15–60 秒窗口导出“平均 IOPS、平均吞吐（MB/s）和平均延迟（Avg Latency）”。然而在千卡/万卡同步训练与在线 PD 分离推理中，**平均值是最具欺骗性的假象**：哪怕 `99.9%` 的请求都在 `200 µs` 完成（平均延迟显示漂亮的 `0.25 ms`），只要每 10,000 次请求中有 1 次（`P99.99`）因为某台节点 RocksDB Compaction 或 RoCE 重传卡了 `150 ms`，万卡训练每一步就会实打实白等 `150 ms`！传统监控大盘一片绿灯，基础设施工程师却要耗费数天抓包排查为何训练 MFU 莫名掉了 15%。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 在客户端（Mount Daemon `USRBIO` / `FUSE` 出口）、传输层与存储节点（每核 Reactor / `ChunkEngine` / `zulufs-kv`）全链路内嵌超低开销无锁紧凑对数直方图（`HdrHistogram`），原生通过 Prometheus `/metrics` 与 OpenTelemetry 导出：**① `P50 / P99 / P99.9 / P99.99` 完整长尾分位谱**；**② CRAQ `Clean` 直读率 vs `Dirty` 链尾仲裁触发率与对冲读（Hedged Read）拯救计数**；**③ 负目录项缓存拦截率**；**④ 每张 RDMA 网卡重传/TCP 降级熔断计数**；**⑤ 本地 KV 引擎（RocksDB vs `rasterkv`）实时写放大与慢盘 Top-N 排行榜**——让影响万卡栅栏的任何亚健康毛刺在 1 秒内无所遁形。
+  `zulufs` 在客户端（Mount Daemon `USRBIO` / `FUSE` 出口）、传输层与存储节点（每核 Reactor / `ChunkEngine` / `zulufs-kv`）全链路内嵌超低开销无锁紧凑对数直方图（`HdrHistogram`），原生通过 Prometheus `/metrics` 与 OpenTelemetry 导出：**① `P50 / P99 / P99.9 / P99.99` 完整长尾分位谱**；**② CRAQ `Clean` 直读率 vs `Dirty` 链尾仲裁触发率与对冲读（Hedged Read）拯救计数**；**③ 负目录项缓存拦截率**；**④ 每张 RDMA 网卡重传/TCP 降级熔断计数**；**⑤ 本地 `RocksDB` 各列族实时写放大、Compaction 限流状态与慢盘 Top-N 排行榜**——让影响万卡栅栏的任何亚健康毛刺在 1 秒内无所遁形。
 
 #### `#090` 单一静态链接 Rust 二进制（All-in-One Binary）极简交付，零运行时环境依赖 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
@@ -682,13 +682,13 @@ flowchart LR
   * **零 GC、零运行时停顿**：确定性栈/池化内存生命周期，CPU 与内存效率比肩手写极致 C 代码（比 JVM/Go 省一半以上 CPU 与内存）；
   * **编译期 DMA 内存安全铁律**：通过所有权转移（Ownership-Passing `DmaSlice`）在类型系统层面静态保证——**任何提交给 `io_uring` 内核或 RDMA 网卡 DMA 的物理内存槽，在收到硬件 CQE 完成事件归还所有权之前，编译器从语法上禁止任何代码提前释放或并发可变借用该缓冲区**！从根源消灭异步 I/O 悬垂指针与并发数据竞争，大幅加速高可靠系统交付速度。
 
-#### `#092` 核心高性能特性（RDMA、嵌入式 Multi-Raft、`USRBIO`、`FUSE_URING`、`rasterkv`、`ChunkKV`）100% 开源开放，拒绝“开源阉割版”套路 `[M1–M5 核心架构]`
+#### `#092` 核心高性能特性（RDMA、嵌入式 Multi-Raft、`USRBIO`、`FUSE_URING`、单盘多列族调优 `RocksDB`、`ChunkKV`）100% 开源开放，拒绝“开源阉割版”套路 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
   *商业闭源垄断与“开源引流、高性能闭源收费（Open-Core Paywall）”行业乱象*：
   * **WEKA、VAST Data、IBM GPFS、DDN EXAScaler** 核心高阶能力商业闭源，按每 TB 每年收取高昂订阅授权费，在数十 PB AI 语料规模下软件授权成本甚至反超硬件本身；
   * 更令工程团队痛心的是 **JuiceFS 与 Alluxio 3.x**：它们在开源社区宣传企业版的耀眼基准数字（如 JuiceFS 企业版的 RDMA 加速、`IORPC`、分布式缓存组与 1024 分区内存 Raft；Alluxio Enterprise AI 3.x 的 DORA 增强），但**这些决定 AI 性能上限的核心模块 100% 是不开源的商业专有代码**！开源社区用户拿到手的仅仅是高耗核的 TCP + 外置数据库运维重担版，一旦集群上规模就被迫面临天价商业迁移或推倒重来。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 从立项第一天起即将所有尖峰核心竞争力——**单边 RDMA 数据面、嵌入式 `openraft` Multi-Raft、`zulufs-usrbio` `/dev/shm` 零拷贝环、Linux 6.14 `FUSE_URING`、`RocksDbEngine` + 自研 `RasterKvEngine` 双引擎插座、CRAQ 3 倍扩读流水线、`Ephemeral1NoFsync` `ChunkKvClient` 以及 K8s `SCM_RIGHTS` 无损热升级 CSI**——**100% 原生构建于同一套完全开源的代码库中**，无任何人为性能阉割与商业黑盒绑定，赋予 AI 基础设施团队彻底的源码掌控力与深度定制自由。
+  `zulufs` 从立项第一天起即将所有尖峰核心竞争力——**单边 RDMA 数据面、嵌入式 `openraft` Multi-Raft、`zulufs-usrbio` `/dev/shm` 零拷贝环、Linux 6.14 `FUSE_URING`、单盘多列族调优 `RocksDbEngine` 异步存储底座、CRAQ 3 倍扩读流水线、`Ephemeral1NoFsync` `ChunkKvClient` 以及 K8s `SCM_RIGHTS` 无损热升级 CSI**——**100% 原生构建于同一套完全开源的代码库中**，无任何人为性能阉割与商业黑盒绑定，赋予 AI 基础设施团队彻底的源码掌控力与深度定制自由。
 
 #### `#093` 零专有硬件与零双端口 SCM（Optane/XL-FLASH）绑定，普通商用服务器对称释放极致性价比 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
@@ -697,7 +697,7 @@ flowchart LR
   * **Lustre** 生产部署强依赖双控制器共享 SAS/NVMe SAN 磁盘阵列柜以确保 OST 故障接管；
   * **DAOS** 早期强绑 Intel Optane PMem，即便演进到 v2.6 MD-on-SSD Phase 1 仍强制要求超配大比例服务器 DRAM 并建议独立高耐久 WAL 专用盘。
 * **`zulufs` 设计机制与我方核心优势**：
-  `zulufs` 专为 **100% 标准通用商用硬件（COTS Hardware）与公有云裸金属/本地盘实例** 而生：不需要任何停产或天价的 SCM/PMem 介质，不需要任何双控共享磁盘柜，也不需要超高配 TB 级内存服务器——只需最普通的单端口标准企业级 **PCIe Gen4 / Gen5 TLC NVMe SSD + 标准 100G/200G/400G RoCEv2 或 IB 网卡 + 常规 64–256GB 内存通用 x86/ARM 服务器**，纯靠软件层的 CRAQ 链式复制、`DIO_OVERWRITE` 与 `rasterkv` HybridLog 即可榨出媲美百万美元级专有一体机的线速吞吐与高可用性。
+  `zulufs` 专为 **100% 标准通用商用硬件（COTS Hardware）与公有云裸金属/本地盘实例** 而生：不需要任何停产或天价的 SCM/PMem 介质，不需要任何双控共享磁盘柜，也不需要超高配 TB 级内存服务器——只需最普通的单端口标准企业级 **PCIe Gen4 / Gen5 TLC NVMe SSD + 标准 100G/200G/400G RoCEv2 或 IB 网卡 + 常规 64–256GB 内存通用 x86/ARM 服务器**，纯靠软件层的 CRAQ 链式复制、`DIO_OVERWRITE` 与单盘多列族调优 `RocksDB` 即可榨出媲美百万美元级专有一体机的线速吞吐与高可用性。
 
 #### `#094` 极低最小起步规模（生产高可用仅需 3 节点，开发测试单机 1 秒拉起），打破 WEKA 6 节点与 3FS+FDB 高门槛 `[M1–M5 核心架构]`
 * **业界当前典型实现状态与他方劣势**：
@@ -757,7 +757,7 @@ flowchart LR
   `zulufs` 存在的根本工程意义，正在于站在 **3FS、DAOS、WEKA、JuiceFS CSI 与 Mooncake** 等前人尖峰成果的肩膀上迈出关键的收敛一步——用 **唯一一套 100% Rust 零树外 `.ko` 的极简全闪系统**，通过三大正交架构支点实现大一统：
   1. **双接入平面**：`Linux 6.14 FUSE_URING`（承接未改造全语义 POSIX 生态、`uv` 硬链接、HF `flock`） $\oplus$ `/dev/shm` `USRBIO` + `DMA-BUF` GDS（承接 `fork()` 安全零拷贝极限吞吐训练与推理 SDK）；
   2. **双持久与寻址范式**：`DurabilityPolicy::DurableCraq3`（嵌入式 Multi-Raft 目录树 + 3 副本 CRAQ 3 倍强一致扩读与链式突发 Checkpoint） $\oplus$ `DurabilityPolicy::Ephemeral1NoFsync` `ChunkKvClient`（零元数据 1 跳直达单副本软状态 KVCache 与 ETL Shuffle 池，昼夜潮汐动态共池）；
-  3. **双层无毛刺存储插座**：`zulufs-kv` L1/L2 解耦抽象（一期 `RocksDbEngine` 稳健投产 $\to$ 在线无缝切换自研无锁 HybridLog `RasterKvEngine` 彻底斩断万卡栅栏 `P99.99` Compaction 毛刺）。
+  3. **单盘多列族无毛刺 `RocksDB` 底座**：`zulufs-kv` L1/L2 全异步解耦抽象 + 单盘共享 WAL / `WriteBufferManager` + 列族缓存隔离 + 前台队列感知动态 Compaction `RateLimiter` 压平万卡栅栏 `P99.99` 压缩毛刺。
 
 ---
 
@@ -783,4 +783,4 @@ flowchart LR
 
 ### 终极结语：为什么我们必须亲手构建 `zulufs`？
 
-如果 `zulufs` 只是用 Rust 重写一遍传统 FUSE 缓存，或者只是照搬一遍绑定外置数据库的 RDMA 存储，它便没有诞生的必要。本白皮书详尽论证的 **100 项优势** 共同指向一个清晰的工程事实：**AI 大模型与智能体时代的 I/O 范式已经发生了根本性跃迁，而业界现有的 13 款主流系统全部受制于各自诞生时代的架构假设（或商业闭源枷锁），无法在同一套简洁底座内同时兑现“零 `.ko` 云原生交付 + 微秒级单边 RDMA 极限吞吐 + `rasterkv` 消除 `P99.99` 栅栏毛刺 + 全语义 POSIX 沙箱生态 + 持久训练与软状态 KVCache 共池统一”**。这 100 个把他人结构性软肋精准转化为自身护城河的工程支点，正是 `zulufs` 立于业界尖峰再进一竿的核心价值所在。
+如果 `zulufs` 只是用 Rust 重写一遍传统 FUSE 缓存，或者只是照搬一遍绑定外置数据库的 RDMA 存储，它便没有诞生的必要。本白皮书详尽论证的 **100 项优势** 共同指向一个清晰的工程事实：**AI 大模型与智能体时代的 I/O 范式已经发生了根本性跃迁，而业界现有的 13 款主流系统全部受制于各自诞生时代的架构假设（或商业闭源枷锁），无法在同一套简洁底座内同时兑现“零 `.ko` 云原生交付 + 微秒级单边 RDMA 极限吞吐 + 单盘多列族调优 `RocksDB` 压平 `P99.99` 栅栏毛刺 + 全语义 POSIX 沙箱生态 + 持久训练与软状态 KVCache 共池统一”**。这 100 个把他人结构性软肋精准转化为自身护城河的工程支点，正是 `zulufs` 立于业界尖峰再进一竿的核心价值所在。

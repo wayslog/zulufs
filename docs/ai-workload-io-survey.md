@@ -300,9 +300,9 @@ flowchart TD
 2. **CRAQ 3 副本链式复制（`Read-Any`）精准命中“冷启动 `1-to-N` 热点读 + 多模态随机读 + Checkpoint 突发写”三重诉求**：
    * 写入时按 `2 MiB` 子块在 `Head -> Mid -> Tail` 间全双工 RDMA 流水线转发并由本地 `io_uring` `O_DIRECT` 原地覆写预分配 `64 MiB` Chunk（规避本地文件系统分配锁），吸收 **`20×–200×` PAR 的 Checkpoint 方波脉冲**并满足 MLPerf Storage v2.0 强制 `fsync` 持久性要求。
    * 读取时任意 `Clean` 副本均可无锁直接响应（`Read-Any`），不仅为多模态随机读提供 3 倍聚合带宽，更能直接化解 **64+ 推理实例同时弹性扩容拉取同一套 `SafeTensors` 权重时的 `1-to-N` 热点拥塞**。
-3. **`zulufs-kv` 的 RocksDB + `rasterkv` 双引擎插座直接服务于万卡 `P99.99` 尾延迟红线**：
+3. **`zulufs-kv` 的单盘多列族 `RocksDB` 深度调优直接服务于万卡 `P99.99` 尾延迟红线**：
    * 万卡栅栏极值定律证明单节点 `P99.99` 毛刺会被放大为全局中位停顿，而 KVCache 卸载遇到 `>30–100 ms` 尾延迟会直接跌落 GPU 重算悬崖。
-   * RocksDB LSM-Tree 在高频 Checkpoint 元数据写入与 KVCache 后台 TTL 删除风暴并发时，后台 Compaction 极易带来磁盘带宽抢占与长尾延迟毛刺；保留纯点查 L1 `KvEngine` 抽象并在后续切入基于 FASTER HybridLog 无 Compaction 架构的 **`rasterkv`**，将成为压平 `P99.99` 尾延迟的核心差异化武器。
+   * 朴素配置的 RocksDB LSM-Tree 在高频 Checkpoint 元数据写入与 KVCache 后台 TTL 删除风暴并发时，后台 Compaction 极易带来磁盘带宽抢占与长尾延迟毛刺；通过单盘单库动态 `ColumnFamily` 物理隔离（`chunk_meta` / `tiny_kv` / 免 WAL `ephemeral_meta`）、`Stripe Seed` 零块表膨胀、两阶段 `Graveyard` 惰性 `CompactionFilter` 以及前台 I/O 队列感知的动态 `RateLimiter`，可将 LSM Compaction 对前台 `P99.99` 尾延迟的干扰压至最低。
 4. **面向 KVCache 场景的前瞻架构预留（从 POSIX 文件到轻量 Ephemeral Chunk Pool）**：
    * 调研揭示 KVCache 具有**“`~12:1` 读多写少、`8–80 MiB` 固定前缀块、高频 TTL 淘汰、丢失可重算（无需 3 副本 `fsync`）”**的独特软状态属性。
    * 建议 `zulufs` 在优先打通 P0 训练随机读与 Checkpoint 强持久写之后，在 M4/M5 阶段为目录/存储池引入 **`StorageClass / DurabilityPolicy` 策略位**（允许为 KVCache 与 ETL Shuffle 临时目录配置 **`1-Replica + No-Fsync` 高速软状态池**，并对高频命中块支持动态副本扩读），甚至在 `zulufs-client` 中直接暴露类似 3FS `vnext` 的**内容寻址 Chunk KV 接口**，省去创建/删除海量临时文件的元数据往返。
@@ -317,5 +317,5 @@ flowchart TD
 
 1. **前沿多模态视频大模型（Video-VLM / World Models）的精确请求大小分位直方图未公开**：公开文献给出了文本、2D 图像（`~150 KB`）、体数据（`~146 MB`）及 Meta 搜广推（均值 `2–3 MB`）的模态均值与区间，但头部实验室在原生视频 Token 与交错多模态预训练中的完整 `P50/P90/P99` I/O 请求大小累积分布函数（CDF）均未开源披露。
 2. **千卡/万卡集群硬件 MTBF 在不同互联与封装架构下的差异**：Meta 公开了 16,384 张 H100 集群 `3.09 小时` 的精确非预期故障 MTBF（[arXiv:2407.21783](https://arxiv.org/abs/2407.21783)），而 DeepSeek-V3（2,048 张 H800，[arXiv:2412.19437](https://arxiv.org/abs/2412.19437)）仅披露约两个月训练无不可恢复损失尖峰但未公布原始硬件故障次数；新一代机柜级高密架构（如 GB200 NVL72 液冷铜缆域）下的真实生产 MTBF 与异步 Checkpoint 主机内存带宽争用数据尚缺乏公开长周期统计。
-3. **KVCache 共享池在真实多租户 Agent 负载下的精确 TTL 分布与后台 GC 干扰曲线**：DeepSeek 3FS 披露了生产 KVCache 集群的读写吞吐（`6.3 TiB/s` 读 vs `530 GiB/s` 写）与中位读延迟（`14.7 ms`），Mooncake 披露了有效容量提升（`+59%–498%`），但两者均未公开**后台高强度 `unlink`/空间回收并发执行时的 `P99` / `P99.9` 读延迟劣化曲线**——这正是后续对比 `RocksDbEngine` 与 `RasterKvEngine` 本地 Chunk 元数据引擎的核心实测课题。
+3. **KVCache 共享池在真实多租户 Agent 负载下的精确 TTL 分布与后台 GC 干扰曲线**：DeepSeek 3FS 披露了生产 KVCache 集群的读写吞吐（`6.3 TiB/s` 读 vs `530 GiB/s` 写）与中位读延迟（`14.7 ms`），Mooncake 披露了有效容量提升（`+59%–498%`），但两者均未公开**后台高强度 `unlink`/空间回收并发执行时的 `P99` / `P99.9` 读延迟劣化曲线**——这正是后续验证 `RocksDbEngine` 列族隔离与动态 Compaction 限流器效果的核心实测课题。
 4. **MLPerf Storage v2.0 与用户态旁路 API（如 `USRBIO` / Chunk SDK）的规则边界**：MLPerf Storage Closed 组要求使用未经修改的标准框架加载路径与文件系统接口以确保公平性，而工业界极致性能实践（如 3FS `hf3fs_usrbio`、LMCache Chunk Connector、Run:ai Streamer）正快速向应用层定制零拷贝 SDK 演进，后续 `zulufs` 需同时维护“标准 POSIX/FUSE 基准基线”与“`zulufs-usrbio` 原生 SDK 极限基线”两套对标数据。

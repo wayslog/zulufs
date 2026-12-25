@@ -1,6 +1,6 @@
 # `zulufs` 架构红队深度审计：对标开源生态的 100 项设计薄弱点与致命缺陷全解
 
-**顶层摘要（Top-Line Summary）**：基于对 `zulufs` 现行设计总览（[master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、[architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) 及百项优势白皮书）与 Linux 内核源码（`fs/fuse/dev.c`、`fs/fuse/dev_uring.c`、`fs/xfs/xfs_iomap.c`）、本地 Cargo 源码仓（`rasterkv-0.1.1`、`openraft`、`tokio-uring`、`fuse-backend-rs`、`rdma-mummy-sys`）及 10 余款主流开源组件（**DeepSeek 3FS、Mooncake Store、CephFS、JuiceFS、DAOS、Lustre、SeaweedFS、CubeFS、Curvine、Alluxio**）的逐行交叉红队审计可见：`zulufs` 在追求“零 `.ko` 双平面接入 + 无外置 DB 嵌入式 Multi-Raft + `64 MiB` 预分配块 + `RocksDB`/`rasterkv` 双插座 + 训推共池”的极致组合时，埋下了 **17 处架构内部自相矛盾** 与 **10 大工程域共 100 项直击痛点的薄弱点与缺陷（`#D001`–`#D100`）**。若不在进入 M1 编码前修正其中的 **P0 级协议/数据腐败地雷**（如 `rasterkv` 无 WAL 破坏 Raft 安全性、`64 MiB` 固定物理槽导致小文件 `4,096 倍` 空间爆炸、`SCM_RIGHTS` 在崩溃时锁死内核 `fpq->processing`、`O_DIRECT` 下 `NoFsync` 零闪存寿命收益及共享 `/dev/shm` `rkey` 悬垂 DMA 写坏张量），系统将在真实千卡训练与多租户生产落地中遭遇严重的数据损坏、死锁与 TCO 失控。
+**顶层摘要（Top-Line Summary）**：基于对 `zulufs` 现行设计总览（[master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、[architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) 及百项优势白皮书）与 Linux 内核源码（`fs/fuse/dev.c`、`fs/fuse/dev_uring.c`、`fs/xfs/xfs_iomap.c`）、本地 Cargo 源码仓（`rust-rocksdb`、`openraft`、`tokio-uring`、`fuse-backend-rs`、`rdma-mummy-sys`）及 10 余款主流开源组件（**DeepSeek 3FS、Mooncake Store、CephFS、JuiceFS、DAOS、Lustre、SeaweedFS、CubeFS、Curvine、Alluxio**）的逐行交叉红队审计可见：`zulufs` 在追求“零 `.ko` 双平面接入 + 无外置 DB 嵌入式 Multi-Raft + `64 MiB` 预分配块 + 本地 `RocksDB` 存储引擎 + 训推共池”的极致组合时，埋下了 **17 处架构内部自相矛盾** 与 **10 大工程域共 100 项直击痛点的薄弱点与缺陷（`#D001`–`#D100`）**。若不在进入 M1 编码前修正其中的 **P0 级协议/数据腐败地雷**（如朴素 `RocksDB` 多列族内存/WAL 失控与后台 Compaction 抢盘、`64 MiB` 固定物理槽导致小文件 `4,096 倍` 空间爆炸、`SCM_RIGHTS` 在崩溃时锁死内核 `fpq->processing`、`O_DIRECT` 下 `NoFsync` 零闪存寿命收益及共享 `/dev/shm` `rkey` 悬垂 DMA 写坏张量），系统将在真实千卡训练与多租户生产落地中遭遇严重的数据损坏、死锁与 TCO 失控。
 
 ---
 
@@ -16,7 +16,7 @@ flowchart TB
 
     subgraph StackTrap["二、Rust 依赖栈与 Multi-Raft 共识失配 (#D021 - #D050)"]
         S1["openraft 单组内核缺 Multi-Raft 分裂与 2PC\n跨分片非空目录 rename 路由悖论 + 并发成环孤岛 + 内存 flock 切主脑裂"]
-        S2["rasterkv 0.1.1 源码级冲突\n无 WAL 违背 Raft 投票持久性 + 无多键原子 Batch + 邻接表 RMW 1950倍写放大"]
+        S2["朴素 RocksDB 多实例/单表配置陷阱\n冷列族钉死共享 WAL + 多列族 MemTable 爆内存 + 同步冷读卡死绑核 Reactor"]
         S3["rdma-mummy-sys dlopen(libmlx5) 破灭 scratch 静态镜像\nrust-rocksdb C++ 后台线程池击穿单核无锁亲和"]
     end
 
@@ -43,7 +43,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **跨分片元数据事务** | **[DeepSeek 3FS](https://github.com/deepseek-ai/3FS)** (`FoundationDB`)、**[CephFS](https://docs.ceph.com/en/latest/cephfs/)** | 3FS 依托 FDB 全局可串行化快照隔离（SSI）与字典序自动分裂；CephFS 拥有全局 `Anchor Table`、`Stray` 目录与祖先 `xlock` 链 | `openraft` 无内置 Multi-Raft 与 2PC；跨分片目录 `rename` 存在路由失效与并发成环竞态；跨分片 `link`/`unlink` 存在提前 GC 误删与 `3–5ms` 延迟放大 | `#D026`, `#D031`–`#D036`, `#D040` |
 | **小文件物理存储密度** | **DeepSeek 3FS** (`64K–64M` 幂次分配)、**[SeaweedFS](https://github.com/seaweedfs/seaweedfs)**、**Ceph BlueStore**、**[Lustre](https://www.lustre.org/)** (`DoM`)、**[CubeFS](https://github.com/cubefs/cubefs)** | 3FS 按 `64 KiB` 起步动态分配物理块；SeaweedFS Haystack 每文件仅 `40B` 磁盘开销；BlueStore `4 KiB` 最小分配；CubeFS `TinyExtent` 聚合 | `ChunkEngine` 强绑定 **`64 MiB` 定长物理槽位**（且 `<=4 KiB` 内联延后至 v0.4+）：存 1 亿个 `16 KiB` 样本（`1.52 TiB`）竟需耗费 **`18.31 PiB` 裸闪存（`4,096x` 空间放大）** | `#D051`, `#D052`, `#D077`, `#D087` |
-| **本地 KV 持久性与扫描** | **3FS / Ceph / TiKV / Curvine** (`RocksDB`) | 原生同步 `WAL` + 原子跨 CF `WriteBatch` + `SequenceNumber` 零阻塞快照 + SST Bloom Filter + 原生有序前缀迭代 + `IngestExternalFile` 秒级物理导快照 | `rasterkv 0.1.1` **源码无 WAL、无多键原子 `WriteBatch`**、内部 `AutoCompaction` 线程推翻“零压缩”宣称、`IoUringDevice` 含 3 把 `Mutex`、父目录邻接表 `Rmw` 引发 `~1,950x` 写放大 | `#D041`–`#D050` |
+| **本地 KV 列族隔离与压缩治理** | **TiKV / Ceph / 3FS** (深度调优 `RocksDB`) | `WriteBufferManager` 全局内存封顶 + `max_total_wal_size` 防冷 CF 钉死 + 前台感知动态 `RateLimiter` + `IngestExternalFile` 秒级物理导快照 | 朴素 `RocksDB` 多列族未封顶 `MemTable` 易 OOM、小文件与 `64B` 块索引混存驱逐热缓存、突发写期间后台 Compaction 触发 Write Stall、同步冷读阻塞绑核线程 | `#D041`–`#D050` |
 | **KVCache 卸载与传输** | **[Mooncake Store](https://github.com/kvcache-ai/Mooncake)** (FAST '25)、**[LMCache](https://github.com/LMCache/LMCache)** | 聚合计算节点空闲 **DDR5 DRAM (`100–400 GB/s`) + GPU VRAM**，多网卡 **1 跳 GPUDirect P2P 直传**，零 SSD 磨损，`Conductor` 前缀感知动态扩读 + 有界读租约 | 全走存储节点 NVMe `O_DIRECT`（2 跳折返跑，带宽卡在单盘 `6–14 GB/s`）；`NoFsync` 省 `0%` 闪存写入（狂烧 `11+ DWPD/天`）；128 路单副本打散触发因果注意力 `72.4%` 断链重算 | `#D062`, `#D071`–`#D080` |
 | **缓存一致性与科学 I/O** | **CephFS** (`Caps`)、**Lustre** (`LDLM`)、**[DAOS](https://docs.daos.io/v2.6/)** (`HDF5 VOL` / `DTX`) | 服务端精确追踪并主动撤销客户端页缓存/目录租约；字节级范围锁/MVCC 原生支撑并行 `HDF5` MPI-IO、`O_APPEND` 与跨机严格一致可见 | 同机 VFS 页缓存与 `/dev/shm` `USRBIO` 脑裂；无服务端撤销导致跨机 `NCCL barrier()` 后误报 `ENOENT`；砍掉字节区间锁毁坏多机 SQLite WAL、并行 `HDF5` 与 `O_APPEND` | `#D016`–`#D020`, `#D081`–`#D088` |
 | **云原生热升级与安全** | **[JuiceFS](https://juicefs.com/docs/)** (`SIGHUP` 状态序列化 + 加密/压缩/配额/回收站/S3 网关) | 仅在优雅 `SIGHUP` 排空并落盘 `fh`/锁状态后交接 `fd`；内置 `--trash-days` 防误删、目录配额、`LZ4`/`Zstd` 压缩、AES-GCM 加密、`fsck` 与 S3 网关 | 宣称“Mount Pod 意外崩溃无感接管”在内核 `fpq->processing` 下造成永久 `D` 状态死锁；`FUSE_URING` 无法 `SCM_RIGHTS` 交接；M1–M5 零配额、零回收站、零 Scrubber、明文 RoCE 裸奔 | `#D011`–`#D015`, `#D068`, `#D091`–`#D100` |
@@ -250,7 +250,7 @@ flowchart TB
 
 #### #D026 `openraft` 仅为单 Raft 组共识库，彻底缺失 Multi-Raft 心跳合并、在线分裂/合并（Split/Merge）与分布式 2PC 底座 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md) §4 M5 仅预留了 **第 13–16 周（共 4 周）**，要求同时完成 `RasterKvEngine` 正式接入、`ChunkKvClient`、K8s CSI 热升级、`FUSE_URING` 以及 **`zulufs-meta` Multi-Raft 动态分片与跨分片事务**。核查 `datafuselabs/openraft` 源码可知：**`openraft` 是一个纯粹的单 Raft 组（Single-Group）状态机库**！与 TiKV 的 `raftstore` 相比，`openraft` 完全没有：
+  [master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md) §4 M5 仅预留了 **第 13–16 周（共 4 周）**，要求同时完成 `RocksDB` 生产尾延迟精调、`ChunkKvClient`、K8s CSI 热升级、`FUSE_URING` 以及 **`zulufs-meta` Multi-Raft 动态分片与跨分片事务**。核查 `datafuselabs/openraft` 源码可知：**`openraft` 是一个纯粹的单 Raft 组（Single-Group）状态机库**！与 TiKV 的 `raftstore` 相比，`openraft` 完全没有：
   1. **Multi-Raft 心跳与日志批合并（Tick/Heartbeat Coalescing）**：若为支撑百亿文件将集群拆分为 `512` 个 `NamespaceGroup`（3 副本），每个节点将独立运行 `512` 套选举定时器与心跳广播流，产生严重的小包风暴；
   2. **在线分片分裂与合并协议（Online Range Split / Merge）**：当某分片目录膨胀或改变分片总数 `G` 时，`openraft` 无任何内置状态机支持在线无损切分；
   3. **跨 Raft 组 Percolator / 2PC 锁管理器、死锁检测器与协调者崩溃恢复器**。
@@ -267,7 +267,7 @@ flowchart TB
 * **当前 `zulufs` 设计假设与问题根源**：
   优势 `#031` 承诺存储节点每个绑核 Worker 线程 100% 独立无锁（“热路径零跨核 `Arc<Mutex>`、零跨核缓存行弹跳”），但 [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.2 与 §6.1 却将本地块元数据定义为全节点共享的 `pub trait KvEngine: Send + Sync + 'static`（`ChunkMetaStore`）！
   * 在 M1–M4 唯一的生产后端 **`RocksDbEngine`** 下，全机 16–32 个绑核 Worker 每次收到 `WriteChain`（记 `Dirty(v)`）与 `WriteAck`（翻 `Clean(v)`）调用 `ChunkMetaStore` 时，**全部在 RocksDB 内部的 `WriteThread` Leader-Follower 互斥队列与 `LRUCache` 分片锁上跨核串行排队**，直接把跨核锁引回了单核 Reactor 热路径！
-  * 若改为给 32 个物理核各自实例化一个彻底隔离的 `RocksDbEngine` / `RasterKvEngine`（32 套独立实例），又会导致本机内存缓存与 HybridLog 可变区被硬生生切碎成 32 个无法互借的孤岛，且 WAL 文件流、句柄数与快照目录膨胀 `32 倍`！
+  * 若改为给 32 个物理核各自实例化一个彻底隔离的 `RocksDbEngine`（32 套独立实例），又会导致本机 Block Cache 与 MemTable 内存池被硬生生切碎成 32 个无法互借的孤岛，且 WAL 文件流、句柄数与快照目录膨胀 `32 倍`！
 * **对比开源标杆实现与我方劣势**：
   **DAOS** 的每个 `xstream` 绑核线程独占独立的 NVMe SSD 与独立的内存 VOS 树（物理盘级 Shared-Nothing），从根源上不存在多核争抢同一个 `ChunkMetaStore` 实例的问题。
 
@@ -347,10 +347,10 @@ flowchart TB
 
 #### #D039 基于 `ceil(size / 64 MiB)` 的确定性批量点删在大文件回收与 POSIX 稀疏文件（Sparse File）下引发百万级点键风暴与 Raft `apply()` 队头阻塞 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.1 与优势 `#018` 为适配无范围迭代能力的纯哈希引擎 `rasterkv`，放弃了传统区间树（Extent Tree），规定由 `chunk_count = ceil(InodeAttr.size / 64 MiB)` 推导出所有 `(inode_id_be8, 0..chunk_count)` 确定性点键，在删除/截断文件时“仅需对确定索引集合执行批量点删”。
+  [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.1 与优势 `#018` 为避免重型范围迭代器扫描，放弃了传统区间树（Extent Tree），规定由 `chunk_count = ceil(InodeAttr.size / 64 MiB)` 推导出所有 `(inode_id_be8, 0..chunk_count)` 确定性点键，在删除/截断文件时“仅需对确定索引集合执行批量点删”。
   这一设计在两类常见场景下直接炸裂：
-  1. **POSIX 稀疏文件（Sparse File）炸弹**：AI 向量库（`LMDB`）、内存映射存储与 Core Dump 常调用 `ftruncate(fd, 100 TiB)` 预留虚拟地址空间而实际只写了 `4 KiB` 数据。当 `unlink()` 该稀疏文件时，`ceil(100 TiB / 64 MiB)` 会迫使 `MetaStateMachine::apply()` 在单线程状态机循环里**连续生成并哈希探测/删除 `1,638,400` 个不存在的 `(ino, idx)` 点键**！
-  2. **TB 级 Checkpoint 目录清理**：`rm -rf step_0900/`（`8 TiB`）同样产生 `131,072` 次点删。由于哈希引擎物理上不支持 RocksDB 的 `O(1)` `DeleteRange(start_key, end_key)` 区间墓碑，百万次同步点操作会长时间卡死该 Raft 分片的 `apply()` 线程，导致同分片所有在线 `lookup`/`getattr` 遭遇数百毫秒队头阻塞！
+  1. **POSIX 稀疏文件（Sparse File）炸弹**：AI 向量库（`LMDB`）、内存映射存储与 Core Dump 常调用 `ftruncate(fd, 100 TiB)` 预留虚拟地址空间而实际只写了 `4 KiB` 数据。当 `unlink()` 该稀疏文件时，`ceil(100 TiB / 64 MiB)` 会迫使 `MetaStateMachine::apply()` 在单线程状态机循环里**连续生成并删除 `1,638,400` 个不存在的 `(ino, idx)` 点键**！
+  2. **TB 级 Checkpoint 目录清理**：`rm -rf step_0900/`（`8 TiB`）同样产生 `131,072` 次点删。即便改用 `RocksDB` `DeleteRange`，高频堆积跨层 Range Tombstone 也会导致后续 `Seek` 读延迟劣化，而百万次同步点删更会长时间卡死该 Raft 分片的 `apply()` 线程，导致同分片所有在线 `lookup`/`getattr` 遭遇数百毫秒队头阻塞！
 * **对比开源标杆实现与我方劣势**：
   **RocksDB** 原生提供 `DeleteRange` 毫秒级抹除任意跨度连续块键；**CephFS / Lustre** 仅在文件头记录紧凑条带布局种子（Layout Seed：`pool, stripe_unit, stripe_count`），哪怕文件大到 `100 TiB` 也只有 **几十字节的单一布局元数据**，删除文件时元数据点删次数为 `1` 而非 `160 万`！
 
@@ -365,88 +365,68 @@ flowchart TB
 
 ---
 
-## 5. 域五（`#D041`–`#D050`）：`zulufs-kv` 双层引擎插座、`rasterkv 0.1.1` 源码级失配与跨引擎快照缺陷
+## 5. 域五（`#D041`–`#D050`）：`zulufs-kv` 单盘 `RocksDB` 多列族隔离、压缩毛刺与快照/内存治理隐患
 
-#### #D041 `rasterkv 0.1.1` 源码原生无预写日志（Zero WAL），内存可变区异步刷盘直接违背 `openraft` `Vote`/`RaftLog` 与 CRAQ `sync_wal=true` 崩溃持久性铁律 [致命等级: P0 阻断性缺陷]
+#### #D041 单库共享 WAL 下低频冷列族（如 `PlacementGroup` `g0_state`）钉死旧 WAL 段，引发数十 GiB 磁盘膨胀与崩溃重放雪崩 [致命等级: P0 阻断性缺陷]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.2 将 `KeySpace::RaftMeta`（选举投票 `Vote`）、`RaftLog` 与存储节点 `LocalChunk` 统一托管在 `KvEngine` 下，要求调用 `commit_batch(batch, sync_wal: bool)`（`sync_wal = true`）在 `< 1.5 ms` 内实现崩溃持久化，并在 M5 将 `zulufs-meta` 与 `ChunkMetaStore` 切换至 `rasterkv = "0.1.1"`。
-  **直接核查本地 Cargo 注册表源码 `rasterkv-0.1.1/src/store/cpr.rs` 与 `src/log/` 揭示出致命协议冲突**：严格遵循 Microsoft FASTER HybridLog 契约的 **`rasterkv 0.1.1` 根本没有预写日志（No WAL）**！所有 `session.upsert()` 与 `session.rmw()` 均只写入内存中的可变区（Mutable Region），**在触发完整的异步 CPR 检查点（`FasterKv::checkpoint`）折叠刷盘之前，任何最新写入在断电或进程崩溃后都会回滚丢失**！
-  * 若 `RasterKvEngine::commit_batch(..., sync_wal: true)` 不触发全量 CPR 检查点即返回成功：节点断电重启后会**丢失已投出的 `RaftMeta::Vote`（同任期二次投票直接导致 Raft 双主脑裂！）**、丢失已向客户端确认 `fsync` 的 `RaftLog` 与 CRAQ `Tail` `CleanCommitted(v)` 状态（已确认 Checkpoint 永久丢块）！
-  * 若每次 `sync_wal: true`（每毫秒上千次 Raft 日志提交）都强制同步跑完一轮 `FasterKv::checkpoint()`（折叠日志、持久化数 GB 哈希索引表并新建 GUID 检查点目录），写入吞吐将瞬间暴跌 `100–1,000 倍`！唯一补救是在 `rasterkv` 外额外再套一层同步 `fsync` WAL 日志 + 崩溃重放器，但这既打破了 `#025`“免 WAL 锁开销”的宣称，又让元数据承受“外挂 WAL + HybridLog 刷盘”双倍写放大。
+  单块物理 NVMe 盘运行单一 `RocksDB` 实例承载所有动态列族（Meta 侧 `g{gid}_{raft,state,dir}`，Storage 侧 `chunk_meta`/`tiny_kv`）并共享同一条 Group-Commit WAL。在 `RocksDB` 默认机制中，只有当**所有引用某条旧 WAL 段中未刷盘数据的 Column Family 全部完成 MemTable Flush** 后，该旧 WAL 段才能被物理删除！若某个冷列族（例如几十分钟才变更一次的 `g0_state`）写入了 `100 Bytes` 后一直未写满 `64 MiB` `write_buffer_size`，而高频热列族每秒写入上百 MiB，旧 WAL 段将被该冷列族死死钉在磁盘上膨胀至数十 GiB，不仅吃光元数据盘空间，更会导致进程崩溃重启时重放几十分钟的巨型 WAL，打穿服务恢复 SLA！
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB**（3FS / Ceph / TiKV / Curvine 选用）原生内置组提交（Group Commit）`WAL` + `fdatasync`，单次亚毫秒刷盘即可严格兑现 Raft 共识与状态机崩溃持久性契约。
+  **TiKV / CockroachDB** 强制配置 `max_total_wal_size`（如 `512 MiB–1 GiB`），触发 `RocksDB` 自动识别并仅对钉住最老 WAL 的那个冷列族执行一次轻量后台 Flush 即可秒级回收旧 WAL。
 
-#### #D042 `rasterkv 0.1.1` 仅支持单键原子操作、缺失多键原子 `WriteBatch` 与回滚机制，跨 CPR 阶段边界崩溃导致目录项与 Inode 状态撕裂 [致命等级: P0 阻断性缺陷]
+#### #D042 同机承载 `32+` 个动态共识组（`96+` 个 Column Family）时独立 `MemTable` 配额失控触发容器 OOMKill [致命等级: P0 阻断性缺陷]
 * **当前 `zulufs` 设计假设与问题根源**：
-  文件系统每一次基础元数据变更都是**跨表多键事务**（例如 `create` 需同时写 `InodeTable` + `DirIndexStore` + 更新父目录 `mtime/dir_generation`；`link` 需写新 `DirEntry` + `InodeAttr.nlink + 1`），因此 `KvEngine` 定义了原子 `KvWriteBatch`。
-  然而核查 `rasterkv-0.1.1/src/store/ops.rs` 可见：**`rasterkv` 仅提供单键原子操作（`upsert` / `rmw` / `delete`），没有任何多键原子 `WriteBatch` 或失败回滚机制**！在 FASTER 异步 CPR 检查点（`Phase::InProgress`）运行期间，若业务线程循环写入一个批次的 4 个键时跨越了会话 Epoch `refresh()` 边界（或中途进程崩溃），前 2 个键被记入持久化检查点版本 `v`，后 2 个键落入未持久化的 `v+1` 并在崩溃后蒸发。恢复后的文件系统将出现**指向不存在 `InodeId` 的悬空目录项、`nlink` 引用计数永久失准、或 `RaftMeta::CommittedIndex` 与状态机实际应用进度不一致**的致命结构损坏！
+  若在 `zulufs-meta` 上按每个共识组动态创建 `3` 个列族（`g{gid}_{raft,state,dir}`），单盘承载 `32` 个分片即拥有 **`96` 个 Column Family**。在未启用全局 `WriteBufferManager` 的默认 `RocksDB` 配置下，每个列族各自允许驻留 `max_write_buffer_number (3~4) × write_buffer_size (64 MiB) = 256 MiB`：`96 × 256 MiB =` **`24 GiB` 纯 MemTable 内存峰值**（尚未计入 Block Cache 与 C++ Arena 碎片），在突发多目录创建流量下瞬间打穿容器 `memory.limit` 触发内核 OOMKill！
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB `WriteBatch`** 以单条原子序列号记录在单个 WAL 帧中，崩溃恢复保证同批次跨任意多个 Column Family 的百个键值**要么全有、要么全无（All-or-Nothing）**。
+  **TiKV** 通过全局共享 `WriteBufferManager` 将整机所有动态列族的活跃/不可变 `MemTable` 总内存严格封印在单一确定配额内，并联动绑定到同一 `LRUCache` 统一记账。
 
-#### #D043 L2 `DirIndexStore` 父目录分桶邻接表 `Rmw` 在 `rasterkv` 中触发 100% 扩容追尾拷贝（Copy-to-Tail），百万文件大目录写放大高达 `~1,950 倍` [致命等级: P0 阻断性缺陷]
+#### #D043 将 `< 2 MiB` 小文件与流式追加尾块直接塞入共享 `RocksDB`（或 `Integrated BlobDB`）触发 `4.0x–5.0x` NVMe 写放大悬崖 [致命等级: P0 阻断性缺陷]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2 与优势 `#027` 为解决哈希引擎无法前缀扫描 `readdir` 的短板，设计在 `RasterKvEngine` 中把父目录子项存为分桶邻接表切片 `(parent_ino, bucket_id_u16) -> [child_entries...]`，宣称通过 FASTER `Rmw` 实现“高效原子增删子项切片”。
-  核查 **`rasterkv-0.1.1/src/types/bytes/mod.rs`（第 9–17 行）与 `atomic_span.rs`（第 127–140 行）源码**直接戳破这一幻想：
-  * `SpanByte` 的更新/RMW **100% 追尾追加新记录**；
-  * `AtomicSpanByte` 仅在新数据长度 `<=` 记录初始固定分配的 `capacity` 时才能通过 Seqlock 原地更新；**一旦增长超出 `capacity`（源码明确写明：`larger updates mark REPLACED and trigger an RCU append to the tail`），必然将旧记录作废并把整个旧邻接表切片加上新子项全量拷贝追加到 HybridLog 尾部 `TailAddress`**！
-  * **定量灾难推演**：往一个含 `256` 个分桶的目录中逐个创建 `1,000,000` 个文件（有效目录项总大小仅 `~48 MiB`，平均每桶最终 `3,906` 项 $\approx 187.5\text{ KiB}$）。每一次 `create` 都会使桶切片变长从而触发 Copy-to-Tail，单桶累计拷贝写入 $\sum_{i=1}^{3906} 48i \approx 366\text{ MiB}$，256 个桶合计向 HybridLog 倾泻 **`93.7 GiB` 死垃圾记录（写放大与空间放大高达 `~1,950 倍`！）**！一旦某冷目录滑入磁盘区（`< HeadAddress`），哪怕在该目录下新建或删除 **1 个文件**，也必须先从 NVMe 读出完整的 `187.5 KiB` 桶切片再重写 `187.5 KiB` 到日志尾部！
+  Ceph BlueStore 早期 `deferred write` 的血泪教训表明：若把几百 KiB 的流式写入或大文件未对齐尾块写入 `RocksDB`，数据会先全量写进 `RocksDB` WAL（第 1 写），MemTable Flush 时再写进 SST/`.blob`（第 2 写），文件追加长大迁往 `ChunkEngine` `2 MiB` 槽位（第 3 写）后删除旧键又触发 SST/Blob 垃圾回收搬运（第 4 写），叠加预写零开销使总 NVMe 写放大飙至 **`5.0x`**！
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB**（3FS / Ceph / Curvine）创建或删除文件仅需向内存 `MemTable` 盲追加一条 **`48 字节`** 的独立键 `[parent_ino_be8][name]`（或墓碑），**零读盘（Blind Write）、零邻接表拷贝**，在大目录增删场景下完胜哈希分桶邻接表。
+  **OpenZFS**（禁多块文件尾块打包）与现代 **Ceph BlueStore**（`bluestore_prefer_deferred_size_ssd = 0`）均严格限制仅封口极小负载走特殊紧凑路径，流式与多块数据直接落预分配块设备。
 
-#### #D044 `RasterKvEngine` 目录分桶数的“大小目录死结”与并发增删下的 POSIX `readdir` 游标漂移（漏读/重读文件） [致命等级: P1 严重架构短板]
+#### #D044 小文件载荷与 `64 Bytes` `LocalChunkMeta` 混用无隔离缓存池，突发小文件读写瞬间刷空百万热块元数据索引 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  沿用 `#D043` 的 `(parent_ino, bucket_id_u16)` 邻接表模型实现 `list_dir(parent, cursor: u64, limit)` 面临两个无解难题：
-  1. **桶数量静态两难**：若固定划 `65,536`（`u16`）个桶以控制大目录单桶体积，那么对一个**只有 3 个文件的普通小目录执行 `ls`，竟然要在 `rasterkv` 中连续做 `65,536` 次空桶哈希探测**！（若额外维护一个“非空桶位图键”，则同目录下所有并发 `create`/`unlink` 又会退化为争抢这 1 个热点位图键的串行冲突）；若只划 `64` 个桶，千万文件大目录单桶记录将膨胀至 `~7.5 MiB`！
-  2. **违反 POSIX `readdir` 游标契约**：POSIX 要求在 `opendir` 遍历期间即使并发增删其他文件，未变动文件的枚举也不得无故漏读。当 `cursor: u64` 编码为 `(bucket_id << 32) | slot_idx` 时，并发 `unlink` 从桶切片数组中移除元素（或动态裂桶）会导致后续元素下标整体前移，正在分页拉取的 `os.scandir()` 或 `rm -rf` 会**直接跳过漏删存活文件或重复返回同一文件**！
+  每写入或读取 `1` 条 `64 KiB` 小文件载荷，其体积就等同于 **`1,024` 条 `64 B` 的 `LocalChunkMeta` 记录**。若 `tiny_kv` 与 `chunk_meta` 未进行物理列族隔离且未开启 `HighPriPoolRatio` / `PinL0FilterAndIndexBlocksInCache` 高优池保护，一轮百万小文件数据集扫描即可把常驻内存的块状态与版本索引彻底挤出 `BlockCache`，使大文件随机读退化为二次冷盘 SST 读取。
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB** / **FoundationDB** 基于字节序键 `seek(last_seen_filename)` 定位下一页起点，天然免疫并发增删导致的数组下标错位。
+  **Ceph BlueStore** 与 **RocksDB Partitioned Cache** 严格区分元数据索引高优缓存池与普通载荷低优缓存配额。
 
-#### #D045 `rasterkv 0.1.1` 源码内置 `AutoCompaction` 后台扫描搬运线程，直接推翻 `#022`“零 Compaction、零后台 IOPS 抢占”核心论断 [致命等级: P1 严重架构短板]
+#### #D045 万卡 Checkpoint 突发写期间 `RocksDB` 后台 `L0 -> L1` Compaction 全速刷盘抢占数据盘带宽并触发 Write Stall [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §6.1（图注：`二期切换 rasterkv 零 Compaction`）与白皮书 `#022` 全篇立论基石均建立在“RocksDB 有后台 Compaction 抢占 NVMe IOPS 制造 `P99.99` 毛刺，而 `rasterkv` 是**零 Compaction** 架构”之上。
-  **直接翻阅本地源码 `rasterkv-0.1.1/src/store/auto_compact.rs`（第 1–195 行）可见**：`rasterkv` 不仅有 Compaction，而且默认内置了后台多线程 **`AutoCompaction`（`threads: 4`，每 `250 ms` 检查一次，当 `log_size >= 0.8 * budget` 时扫描最老 20% 磁盘段、查全局哈希索引验活、将存活记录 CAS 拷贝回 `TailAddress` 并截断底层段文件）**！原因很简单：在 HybridLog 中，**每一次删除（历史 Checkpoint 块 GC、`RaftLog` 截断、`EphemeralKv` 过期清理）、每一次对已滑入只读/磁盘区记录的更新、以及 `#D043` 的每一次 `REPLACED` 扩容追加**，都会在 `BeginAddress..HeadAddress` 磁盘区间留下死字节。如果不跑后台 Scan-and-Copy Log Compaction，NVMe 磁盘会被死日志 `100%` 撑爆（且耗尽 48-bit `256 TiB` 偏移地址空间）；而一旦跑起 4 线程 `AutoCompaction`，同样会产生重度后台 NVMe 读写与哈希桶 CAS 争用，重新引回后台压缩尾延迟抖动！
+  在 10,000 卡同步栅栏定律下，单请求 `P99.993` 尾延迟直接决定整步训练耗时。当存储节点处于 Checkpoint 突发落盘高峰时，若同盘 `RocksDB` 后台 Compaction 线程无感知地以数百 MB/s 全速执行多路归并刷盘，既抢占前台 `ChunkEngine` `O_DIRECT` 队列带宽，又可能在 L0 文件堆积触及 `level0_slowdown/stop_writes_trigger` 时直接主动限速挂起前台元数据提交数百毫秒！
 * **对比开源标杆实现与我方劣势**：
-  无论是 LSM-Tree（**RocksDB**）还是 Append-Only HybridLog（**FASTER / `rasterkv`**），只要存在冷数据删除与变长更新，垃圾回收（Compaction/GC）在信息论上就不可能凭空消失，只是从“归并排序压缩”换成了“日志扫描搬运压缩”。
+  工业级存储在前台高优 I/O 队列繁忙期通过动态 `RocksDB` `RateLimiter` 实时压降后台 Compaction 速率，将压缩推迟到 Checkpoint 方波间隙平滑消化。
 
-#### #D046 `rasterkv 0.1.1` 的 `IoUringDevice` 内部自建独立内核环并加了 3 把 `std::sync::Mutex`，且同步 `KvEngine::get` 遇冷块 `Status::Pending` 直接阻塞绑核 Reactor [致命等级: P1 严重架构短板]
+#### #D046 在绑核异步 Reactor 线程上同步阻塞调用 `RocksDB` 冷读 `db.get()`，直接挂起同核 RDMA `ibv_poll_cq` 轮询 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  [master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md) §2.2 与优势 `#024`/`#031` 声称 `rasterkv` *“与 Thread-per-Core Reactor 天然契合，热路径严禁跨核 `Mutex`”*。核查 **`rasterkv-0.1.1/src/device/io_uring/mod.rs`（第 134–152 行与第 201–215 行）源码**发现两处严重冲突：
-  1. `rasterkv` 的 `IoUringDevice` 根本不复用外部 Reactor 的 `io_uring`，而是在内部自建一个共享 `RingInner` 与后台 Reaper 线程，并用 **3 把跨线程 `std::sync::Mutex`（`sq: Mutex<SqState>`、`sq_submit: Mutex<()>`、`cq: Mutex<CqState>`）** 保护提交与收割，且每次冷读完成都在堆上执行 `buffer.as_slice()[..].to_vec()` 分配拷贝；
-  2. `zulufs` 定义的 `KvEngine::get(&self, ...) -> Result<Option<Bytes>>`（[architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.2）是**同步阻塞签名**！当 `rasterkv` 命中磁盘冷记录返回 `Status::Pending` 时，适配器只能在 `get()` 内部调用 `session.complete_pending_wait()` **同步挂起当前绑核存储 Worker 线程 `100–500 µs`**——在此期间，该物理核上正在忙轮询的所有并发 RDMA `ibv_poll_cq` 与 `ChunkEngine` NVMe 事件全部停摆！此外，`rasterkv` 的 `Session` 是 `!Send` 且受 `MAX_SESSIONS` 槽位限制，任一会话若未能及时调用 `refresh()` 推进 Epoch，将卡死全节点的内存页淘汰与 CPR 检查点直至 OOM。
+  `rust-rocksdb` 的底层 `DB::get_cf` 是同步 C++ 调用：一旦目标键未命中内存 `MemTable` 与 `BlockCache`，C++ 线程会直接在当前调用栈内发起同步阻塞 `pread` 等待 NVMe 返回（耗时 `80–300 µs`）。若绑核存储 Worker 在单核事件循环内直接调用同步 `get_cf`，这几百微秒内该物理核上的所有并发 RDMA 完成队列收割与 `io_uring` 提交将全部冻结！
 * **对比开源标杆实现与我方劣势**：
-  **Ceph Crimson (`SeaStore`)** 从底层接口起就将 KV 存储设计为纯异步无锁 `seastar::future` 协程链，绝不允许同步 `fn get()` 阻塞绑核 Reactor 线程。
+  必须先以 `ReadOptions::set_read_tier(ReadTier::BlockCache)` 执行 `100%` 非阻塞微秒级内存快路径探测，仅当返回 `Incomplete`（冷盘未命中）时才异步卸载至受控磁盘读池并 `.await` 挂起当前协程。
 
-#### #D047 FASTER 强制全量常驻内存的 64-bit 哈希桶索引在百亿文件（300 亿 KV 键）下需 `~480 GiB` 物理内存，击穿 `#013`“`64 GB` 内存承载百亿文件”算术宣称 [致命等级: P1 严重架构短板]
+#### #D047 百亿文件（`300 亿` KV 键）下未启用分区索引与 Ribbon Filter 导致顶层 SST 索引/布隆块吃穿 `64 GB` 节点 DRAM [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  白皮书 `#013` 猛烈抨击 DAOS MD-on-SSD 与 Curvine 的元数据规模受限于服务器 DRAM，宣称：*“一台仅配备 `64 GB` 内存的 `zulufs-meta` 节点即可平稳管理数十亿乃至上百亿文件规模（配合 `rasterkv` 核外 HybridLog）。”*
-  **用 FASTER（SIGMOD '18 §3.1）与 RocksDB 的真实内存公式验算可知该宣称在算术上无法成立**：
-  100 亿（`10B`）个文件至少对应 **`300 亿（30B）条 KV 记录`**（`10B` `InodeAttr` + `10B` `DirEntry` + `>=10B` `ChunkStripe`）：
-  * 在 **`RasterKvEngine` (`FasterKv`)** 下：虽然 Value 可以滑入磁盘 HybridLog，但 **FASTER 的主哈希索引表（`64B` Cacheline 含 7 个 `64-bit` 槽位 + 1 个溢出指针）对于磁盘和内存中的每一个键都必须 100% 常驻物理 DRAM**！在保持 `<=50%` 健康负载因子（避免长溢出链表退化）下，平均每键需占 `~16 Bytes` 哈希索引内存，`300 亿键 × 16 B =` **`480 GiB` 不可换出 DRAM**（是 `64 GB` 节点的 **`7.5 倍`**，哪怕启用 `rasterkv` 的双层 `F2Kv` `ColdIndex` 也需承受磁盘二级哈希两次随机读盘延迟）！
-  * 在 **`RocksDbEngine`** 下：仅 `300 亿键 × 10 bits` Bloom Filter 就需要 **`37.5 GiB` 内存**，加上多层 SST 顶层索引块（Index/Filter Pinning）、多 Raft 组 `MemTable` 与操作系统开销，`64 GB` 机器剩余可用 Block Cache 趋近于 0，每次查找都将退化为多次 NVMe 随机读盘。
+  若在 `RocksDB` 中仍使用传统全量常驻单片 `10 bits/key` Bloom Filter 与一级顶层 Index Block，`300 亿` 键仅布隆过滤器就需耗费 **`37.5 GiB` 不可回收内存**，加上顶层索引与 `MemTable`，`64 GB` 节点的可用数据块缓存将趋近于零。
 * **对比开源标杆实现与我方劣势**：
-  **Curvine** 实测 `3 亿文件 = 38 GB RAM`（`~127 B/file`）与 **JuiceFS 企业版** 都如实公开了百亿文件所需的集群总内存规划，不存在“单机 `64 GB` 内存低延迟管百亿文件”的免费午餐。
+  必须默认开启 `RocksDB` **Partitioned Index/Filters**（内存仅常驻极小的 Top-Level Index 二级目录）与节省 `~30%` 内存的 **Ribbon Filter**，并结合 `Stripe Seed` 将每文件 KV 键数从 `3+` 条压缩至 `2` 条（零 `ChunkStripe` 行）。
 
-#### #D048 FASTER 哈希桶 14-bit Tag 碰撞在冷查找与海量 `ENOENT` 探测时诱发无效 `4 KiB` 随机读盘（缺乏 RocksDB SST Bloom Filter 拦截） [致命等级: P2 生态与运维缺口]
+#### #D048 大目录与巨型文件高频 `unlink` 若同步写入百万条 `RocksDB` 点墓碑或跨层 `DeleteRange`，引发 `Seek` 扫墓碑读雪崩 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  FASTER 之所以能把每个索引项压进 `64 bits`，是因为它**不在内存哈希表里存原始 Key**，仅存储 **14-bit Hash Tag** + **48-bit HybridLog 逻辑地址**（SIGMOD '18 §3.1）。当键值规模达到数亿至数十亿（同一桶及溢出桶挂载多个槽位）时，`14-bit` Tag 的假阳性碰撞概率（每非空同桶槽位 $2^{-14} = 1/16,384$）频繁触发：只要一次冷查找或客户端负缓存未命中的 `ENOENT` 查找碰巧撞上某个指向磁盘区（`< HeadAddress`）的 14-bit Tag，**`rasterkv` 必须真实向 NVMe SSD 发起一次 `4 KiB` 随机读盘，把整条记录头读回内存比对完整 Key 字节后，才发现这只是一次哈希 Tag 碰撞**！
+  在 LSM-Tree 中，删除并非原地抹除而是写入墓碑（Tombstone）。若周期性清理历史 Checkpoint 或删除百万块大文件时向 `g{gid}_state` 刷入海量删除墓碑，在后台多层 Compaction 彻底将其推到底层消除之前，后续前缀 `Seek` 或相邻查询在内存与 L0/L1 层不得不线性跳过成千上万个死墓碑（经典的 RocksDB Tombstone Read Cliff），导致 `readdir` 与点查延迟暴涨数十倍！
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB** 对每层 SST 文件配备可调位宽（10–15 bits/key）的独立 **Bloom / Ribbon Filter**，能在零数据块读盘的前提下拦截 `99%+` 的不存在键探测。
+  通过 `16B` `Stripe Seed` 从源头做到正常文件 **`0` 条块映射键**，对极少数含改道记录的文件采用两阶段 `Graveyard` + 持久化 `PurgedInodeBitmap` `CompactionFilter` 在后台压缩时静默丢弃死键，前台 `0` 批量点删墓碑。
 
-#### #D049 CPR 检查点 `IN_PROGRESS` 阶段瞬间冻结全部可变区破坏 `#023` 原地零 I/O 翻转假设，且无法生成绑定单一 Raft `LogId` 的瞬时可串行化快照迭代器 [致命等级: P1 严重架构短板]
+#### #D049 多共识组同库部署下 `InstallSnapshot` 若全库覆盖或逐条 `WriteBatch::put` 重放，误抹 `Vote` 选票并引爆半小时 L0 压缩风暴 [致命等级: P1 严重架构短板]
 * **当前 `zulufs` 设计假设与问题根源**：
-  1. 优势 `#023` 假设 CRAQ `Dirty(v)` 写入后驻留在可变区（Mutable Region），几十微秒后 `Dirty -> Clean` 即可 `100%` 在内存原位翻转比特而零追尾分配。然而根据 `rasterkv-0.1.1/src/store/cpr.rs` 与 FASTER CPR 协议，每当后台发起 CPR 检查点进入 `IN_PROGRESS` 阶段时，引擎会**原子地将 `ReadOnlyAddress` 直接推到当前 `TailAddress`，一瞬间将可变区内的 100% 活跃记录全部冻结为不可变只读态**！所有恰好跨越该时间点的在途 CRAQ 链写入在收到 `WriteAck` 时全部跌落 Copy-to-Tail 慢路径；
-  2. `openraft` 要求 `export_logical_snapshot()`（[architecture.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md) §2.2）在不阻塞前台状态机推进的前提下，精确导出对应某一确定 `applied_log_id = L` 的一致性时间点快照流。RocksDB 只需 `db.snapshot()` 钉住一个 `SequenceNumber` 即可无锁精确遍历；而 `rasterkv` 的内存可变区采用**无多版本序列号的原地覆写（Seqlock In-place Update）**，直接扫描 `LogScanner` 会同时混入已被覆盖的旧死记录与 `L+k` 之后刚原地修改的未来脏值，除非在导出或等待多秒 CPR 刷盘期间暂停 `MetaStateMachine::apply()`！
+  1. 同盘多 Raft 组共享 1 个 `RocksDB` 实例时，若对某个落后分片安装快照时粗暴替换整库，会直接摧毁同库其他组以及本组 `g{gid}_raft` 列族中已持久化的选举 `Vote`（引发同任期双投票脑裂！）；
+  2. 若改为向 `g{gid}_{state,dir}` 逐批调用 `WriteBatch::put` 灌入 `60 GiB`（数亿条 KV）快照流，所有数据都要经过 WAL + `MemTable` + L0$\to$L3 反复归并重写，引发 **`300+ GiB` 磁盘写入与长达 `10–30 分钟` 的压缩停顿**。
 * **对比开源标杆实现与我方劣势**：
-  **RocksDB** 的天然 MVCC `SequenceNumber` 机制在对接 Raft 状态机快照时具备不可替代的隔离简洁性。
+  **TiKV** 仅清空目标分片的状态数据，并将接收到的有序快照流直接写入外部 **`SstFileWriter`** 生成 `.sst` 文件，最后调用 **`IngestExternalFile`** 秒级零写放大直挂入库。
 
-#### #D050 跨引擎逻辑快照（`ZulufsLogicalSnapshot`）在 `60+ GiB` 元数据追赶时引发数亿无序键反序列化与 `10–30 分钟` RocksDB Compaction 雪崩，且混合组网仍受多数派木桶效应锁死 [致命等级: P1 严重架构短板]
-* **当前 `zulufs` 设计假设与问题根源**：
-  [master-plan.md](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md) §6.4 与优势 `#026` 提出：放弃传输底层引擎物理文件，统一序列化为 `ZulufsLogicalSnapshot` KV 记录流，并在同一 3 副本 Raft 组内采用“2 RocksDB + 1 `rasterkv`”混合组网验证尾延迟收益。这里藏着三重工程陷阱：
-  1. **无序键灌入 RocksDB 引发半小时压缩风暴**：当一个承载 2 亿文件（`~6 亿条 KV` $\approx 60\text{ GiB}$）的分片需要给新节点发 `InstallSnapshot` 时，纯 RocksDB 架构直接硬链接 `.sst` 文件经 `sendfile`/RDMA 传过去调用 `IngestExternalFile` 零 CPU 解析挂载，**10 秒即恢复完毕且零写放大**；而当 `RasterKvEngine` Leader 导出快照给 `RocksDbEngine` Follower 时，**导出的 6 亿条 KV 是按哈希/日志物理偏移排列的彻底无序流**！RocksDB 无法直接生成 SST 挂载，只能逐条调用 `put/WriteBatch` 灌入 `MemTable`（或先在本地盘做 `60 GiB` 外部归并排序），直接触发长达 **`10–30 分钟`、`300–600 GiB` 磁盘写入的 L0$\to$L3 Compaction 风暴**，期间 Leader 被迫囤积半小时的 Raft WAL 无法截断！
-  2. **混合组网木桶效应伪验证**：3 副本 Raft 提交延迟取决于第 2 快节点（`median(Rocks1, Rocks2, Raster3)`），只要组内还有 2 台 RocksDB，每次共识提交依然 `100%` 受制于 RocksDB 的 WAL 刷盘与 MemTable 停顿，根本测不出纯 `rasterkv` 组的尾延迟上限；
-  3. **`rasterkv 0.1.1` 早期版本成熟度风险**：作为 `0.1.1` 新锐库（对比历经全球数百万节点十年 PB 级检验的 RocksDB），将其直接置于一旦出错即全盘皆输的 Raft 元数据共识底座上，供应链与未知边界 Bug 风险极高。
+#### #D050 `RocksDB` `PinnableSlice` / `MemTable` 堆内存未注册 RDMA `ibv_mr`，直挂单边 `RDMA_WRITE` 触发网卡硬件访问违例 [致命等级: P1 严重架构短板]
+* **当前 `zulufs` 设计机制与问题根源**：
+  `ChunkEngine` 的大中块数据均读入预注册了 `ibv_reg_mr` 的 `AlignedBufferPool` 实现单边零拷贝直推；但存放在 `RocksDB` `tiny_kv` 列族中的 `<= 64 KiB` 小文件读取返回的是 `RocksDB` C++ 堆分配的 `PinnableSlice`（未锁定物理页、无 `lkey`），绝不能直接填入 `ibv_sge` 下发网卡 DMA！
 * **对比开源标杆实现与我方劣势**：
-  **TiKV / Ceph / 3FS / CubeFS** 在共识状态机层坚持单一成熟存储格式以换取零拷贝物理快照极速恢复与确定性故障模型。
+  对 `<= 64 KiB` 的 `tiny_kv` 读取必须显式拷入当前 Worker 的 `AlignedBufferPool` 槽位并在该槽位上加锁 CQE 完成有界的 `DMA Read Lease`（`active_dma_pins`），待网卡发送完成事件返回后归还缓冲池。
 
 ---
 
@@ -493,7 +473,7 @@ flowchart TB
   由于 **`CRC32C` 多项式在数学上不具备子区间同态可验证性**（已知 `2 MiB` 的 CRC 绝对无法校验其中某 `4 KiB` 切片是否正确）：
   * **死路 A**：若存储节点为了校验 `CRC32C` 把整个 `2 MiB` 子块从 NVMe 读出来再截取 `4 KiB` 发给客户端，每次 `4 KiB` 向量跳查都会遭受 **`512 倍` 磁盘读带宽放大**，`120 万 IOPS` 瞬间跌至几千 IOPS！
   * **死路 B**：若对小于 `2 MiB` 的 Byte-Range 随机读跳过 `CRC32C` 校验，则 `Parquet`/`SafeTensors`/`Lance`/`DiskANN` 等 **AI 核心随机读场景 100% 丧失静默位翻转（Bit-Rot）保护**，`#038` 名存实亡！
-  * **死路 C**：若改为每 `4 KiB` 扇区存一个 `4B` `CRC32C`，每个 `64 MiB` 块需携带 `16,384 × 4B = 64 KiB` 校验数组——在一台 `64 TiB`（100 万块）节点上，光校验和就让 `ChunkMetaStore` 膨胀 **`64 GiB`**，且每次状态翻转若触发 HybridLog 追尾拷贝都要搬运 `64 KiB`！
+  * **死路 C**：若改为每 `4 KiB` 扇区存一个 `4B` `CRC32C`，每个 `64 MiB` 块需携带 `16,384 × 4B = 64 KiB` 校验数组——在一台 `64 TiB`（100 万块）节点上，光校验和就让 `ChunkMetaStore` 膨胀 **`64 GiB`**，且每次状态翻转重写 `RocksDB` KV 记录都要重复搬运 `64 KiB` WAL 与 SST 载荷！
 * **对比开源标杆实现与我方劣势**：
   **Ceph BlueStore** 与 **ZFS** 根据对象/压缩块访问提示自适应选择 `4 KiB–64 KiB` 树状分级校验块并将其内联在数据盘块头而非全塞进内存哈希 KV 索引。
 
@@ -853,7 +833,7 @@ flowchart TB
 | 优先级序号 | 对应缺陷 | M1 编码前必须落地的架构修正动作（Pre-Coding Architectural Fix） |
 | :--- | :--- | :--- |
 | **Fix-01** | `#D051`, `#D052`, `#D077` | **废弃“仅 `64 MiB` 单一物理槽位”死绑**：借鉴 3FS Rust `ChunkEngine`，底层物理分配器改为 **`64 KiB`–`64 MiB` 2 的幂次 Buddy / 多级 Slab 容器**（逻辑条带上限仍为 `64 MiB`，但 `16 KiB` 小文件仅分配 `64 KiB` 物理槽、`8.6 MiB` MLA KVCache 块仅分配 `16 MiB` 槽），并在 M2 直接落地 `<= 16 KiB` Inode/KV 内联，彻底消灭 `4,096x` 小文件空间爆炸与 `16,384x` 小写 CoW 放大。 |
-| **Fix-02** | `#D041`, `#D042`, `#D043`, `#D046` | **重新界定 `RocksDB` 与 `rasterkv` 职责边界**：(1) **M1–M4 元数据 `zulufs-meta` 坚定以 `RocksDbEngine` 为权威实现**（天然拥有同步 `WAL`、跨表原子 `WriteBatch`、`SequenceNumber` 快照与零写放大前缀 `readdir`）；(2) 若 `rasterkv` 要承载 Raft 或 `ChunkMetaStore` 强持久路径，必须在 `zulufs-kv` 适配层补齐**组提交同步 `WAL` + 多键批次原子重放日志**，严禁使用分桶邻接表 `Rmw` 存大目录，并将 `KvEngine` 升级为原生 `async` 接口对接单核 `io_uring`（绕开 `rasterkv` 内部三把 `Mutex` 的 `IoUringDevice`）。 |
+| **Fix-02** | `#D041`–`#D046`, `#D049` | **深度加固单盘多列族 `RocksDbEngine` 架构**：(1) 每块物理 NVMe 盘严格运行 **`1` 个 `MultiThreaded` `RocksDB` 实例**（按共识组动态隔离 `g{gid}_{raft,state,dir}`，按存储职责隔离 `chunk_meta`/`tiny_kv`/`ephemeral_meta`），全局开启 `WriteBufferManager` 封顶内存与 `max_total_wal_size` 自动刷冷列族；(2) `KvEngine::get` 走 `ReadTier::kBlockCacheTier` 非阻塞快路径 + 冷 SST 异步卸载防卡死绑核 Reactor；(3) 单组 `InstallSnapshot` 采用 `SstFileWriter` + `IngestExternalFile` 秒级直挂且不碰 `g_raft` 选票，配合前台感知动态 `RateLimiter` 压平 Compaction 毛刺。 |
 | **Fix-03** | `#D053`, `#D054` | **破解 XFS `fallocate(0)` `XFS_ILOCK_EXCL` 陷阱与单容器 `inode` 争用**：每个绑核存储 Worker 独占独立的分段物理容器文件集（Per-Core Segment Files，适配 `FixedFiles`）；后台空闲线程渐进式执行物理写零预热（Pre-zeroed Warm Pool）供前台突发 Checkpoint 消费，或支持直接打开裸 NVMe 分区（`/dev/nvmeXn1pY`）彻底绕过本地 XFS 元数据锁。 |
 | **Fix-04** | `#D001`, `#D002`, `#D005` | **重构 `/dev/shm` `USRBIO` 为“每客户端进程组/每 Pod 独立会话环 + UNIX Socket 生命周期绑定”**：废弃无属主全局 MPSC 环与裸共享 `HostTmpfs`；每个容器/会话通过 UNIX Socket 握手分配隔离的微型 `shm` 环与带 `SessionId` 世代标记的 Slab 租约——Worker 一旦 `SIGKILL` 触发 Socket `EPOLLHUP`，Mount Daemon 立即精准回收该死亡会话持有的全部 Slab 位，零泄漏、零跨租户越权嗅探。 |
 | **Fix-05** | `#D003`, `#D076` | **补齐单边 RDMA 在途 DMA 时间有界栅栏（DMA Read/Write Lease Fence）**：将 `#069` 时间有界读租约提前至 M2/M3 基础数据面；客户端超时回收 `/dev/shm` Slab 时必须将该 Slab 移入隔离冷却队列（Quarantine Queue）直至对应远端 QP 完成硬件错误重置/排空确认，绝不允许在远端网卡仍可能执行单边 `RDMA_WRITE` 时重分配物理页。 |
@@ -872,5 +852,5 @@ flowchart TB
 以下 3 项核心设计取舍不存在“既要又要还要”的完美解，需在启动 M1 研发前由架构师最终拍板：
 
 1. **小文件与混合负载物理块粒度路线**：是采用 **方案 1（仿 3FS `64 KiB–64 MiB` 2 的幂次多级物理块分配器 + 本地预写零空闲池）**，还是 **方案 2（保持 `64 MiB` 大块服务大文件，额外引入类似 SeaweedFS/CubeFS 的追加型 `SmallFileVolume` 聚合引擎专门承接 `< 1 MiB` 文件）**？
-2. **`rasterkv` 接入深度与改造边界**：是选择 **在 `rasterkv` 上游仓库直接原生增加可选组提交 `WAL` + 多键原子 `Batch` + 无锁外部 `io_uring` 注入接口**，还是将 `rasterkv` **严格限定于存储节点纯软状态免 WAL 的 `KeySpace::EphemeralKv`（KVCache 内存/闪存索引），而将需要强事务持久化的 `zulufs-meta` 与 `DurableCraq3` `ChunkMetaStore` 长期交由 `RocksDbEngine` 承载**？
+2. **`RocksDB` 后台线程亲和与跨 FFI 内存池边界**：如何在绑核 `zulufs-io` Worker 与 `RocksDB` C++ 后台 Flush/Compaction 线程池之间划分物理 CPU 亲和掩码（避免抢占高优数据面 L3 Cache），并通过 `tikv-jemallocator` + `WriteBufferManager` 将 C++ 侧与 Rust 侧内存统一纳入容器确定性水位治理？
 3. **KVCache 卸载生态定位**：`zulufs` 的 M5 `ChunkKvClient` 究竟定位为 **Mooncake Store / LMCache DRAM 池后端的高吞吐持久化二级全闪溢出层（L2 Flash Spill Backend，类似目前 3FS `usrbio` 在 Mooncake 中的角色）**，还是要在 `zulufs` 内部直接把计算节点空闲 DDR5 DRAM 池与 GPUDirect RDMA 一并接管？

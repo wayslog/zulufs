@@ -1,6 +1,6 @@
 # `zulufs` 去内联纯元数据与存储节点三档兼容架构深度调研与优缺点评估报告
 
-**顶层结论（Top-Line Summary）**：彻底废除元数据节点 `Inline Payload`（实现 `zulufs-meta` `0` 字节文件数据承载）并将存储节点从 6 级 Buddy 盘位收敛为 **“极小 / 中间（`2 MiB`）/ 大文件（`64 MiB`）”三档复合追加架构**，在方向上完全契合超大规模 AI 存储的演进主线（规避了 CephFS `inline_data` 废弃与 Lustre `DoM` 元数据盘 `ENOSPC` 爆满的历史覆辙，同时比 DeepSeek `3FS` 的 `64 KiB` 物理块下限节省最高 `16x–64x` 极小文件空间）。但第一手存储引擎与 RDMA 协议推演表明：**若直接将 `< 2 MiB` 小文件与大文件未对齐尾块写入 `RocksDB / rasterkv` 键值载荷区，会触发 `4.0x–5.0x` 流式追加写放大、`LocalChunkMeta` 内存热索引驱逐污染、`RocksDB` 丧失单边 RDMA 零拷贝、`64 MiB` 共享盘位 `96.6%` 碎片钉死（Slab Pinning）以及 `40 KiB` DeepSeek MLA KVCache 溢写悬崖**；必须通过“KV 仅存索引 + `ChunkEngine` 内置 `4 KiB` 紧凑微盘区”（或“隔离 `<= 64 KiB` 封口小文件 KV + 禁多块尾块拼接”）及 4 层防碎片机制予以收敛加固。
+**顶层结论（Top-Line Summary）**：彻底废除元数据节点 `Inline Payload`（实现 `zulufs-meta` `0` 字节文件数据承载）并将存储节点从 6 级 Buddy 盘位收敛为 **“极小 / 中间（`2 MiB`）/ 大文件（`64 MiB`）”三档复合追加架构**，在方向上完全契合超大规模 AI 存储的演进主线（规避了 CephFS `inline_data` 废弃与 Lustre `DoM` 元数据盘 `ENOSPC` 爆满的历史覆辙，同时比 DeepSeek `3FS` 的 `64 KiB` 物理块下限节省最高 `16x–64x` 极小文件空间）。但第一手存储引擎与 RDMA 协议推演表明：**若直接将 `< 2 MiB` 小文件与大文件未对齐尾块无隔离地写入共享 `RocksDB` 键值载荷区，会触发 `4.0x–5.0x` 流式追加写放大、`LocalChunkMeta` 内存热索引驱逐污染、`RocksDB` 丧失单边 RDMA 零拷贝、`64 MiB` 共享盘位 `96.6%` 碎片钉死（Slab Pinning）以及 `40 KiB` DeepSeek MLA KVCache 溢写悬崖**；必须通过“隔离 `<= 64 KiB` 封口小文件 `tiny_kv` 列族 + 禁多块尾块拼接 + `ChunkEngine` 预写零盘位”及 4 层防碎片机制予以收敛加固。
 
 ---
 
@@ -39,20 +39,19 @@
 
 ## 3. 深度红队推演：朴素“极小档与尾块直存 KV 引擎”暴露的 7 大硬核缺陷
 
-如果按朴素方式把 **`< 2 MiB` 文件及所有大中文件的未对齐尾块（按 `<= 256 KiB` 切片）直接作为 Value 塞进 `zulufs-kv`（`RocksDB BlobDB` / `rasterkv HybridLog`）**，会在存储引擎、网卡 DMA 与共识一致性层撞上 **7 处严重工程悬崖**：
+如果按朴素方式把 **`< 2 MiB` 文件及所有大中文件的未对齐尾块（按 `<= 256 KiB` 切片）直接作为 Value 塞进共享 `zulufs-kv`（`RocksDB` / `Integrated BlobDB`）**，会在存储引擎、网卡 DMA 与共识一致性层撞上 **7 处严重工程悬崖**：
 
 ### 缺陷 1：流式追加的 `4.0x–5.0x` NVMe 写放大悬崖（Ceph BlueStore 历史踩坑复现）
 * **第一手教训**：Ceph BlueStore 早期将 `< 64 KiB` 写入先记入 RocksDB WAL（`deferred write`）再异步刷块设备，引发严重的 `BLUEFS_SPILLOVER` 与 RocksDB L0 停顿，迫使 Ceph 在 Octopus/Pacific 将 SSD `bluestore_min_alloc_size_ssd` 从 `64 KiB -> 16 KiB -> 4 KiB` 并设 `bluestore_prefer_deferred_size_ssd = 0`（[SOSP '19](https://dl.acm.org/doi/10.1145/3341301.3359656)、[BlueStore Config Reference](https://docs.ceph.com/en/latest/rados/configuration/bluestore-config-ref/)）；[OpenZFS](https://openzfs.github.io/openzfs-docs/Performance%20and%20Tuning/Workload%20Tuning.html) 与 [Reiser4 `tail2extent`](https://archive.kernel.org/oldwiki/reiser4.wiki.kernel.org/) 也证实多块文件做跨层尾块搬迁会导致 `>= 2x` 写放大与严重碎片（因此 OpenZFS 严禁对 `>= 2` 块的文件做尾块打包）。
-* **定量算账**：根据 [RocksDB Integrated BlobDB 官方文档](https://github.com/facebook/rocksdb/wiki/Integrated-BlobDB)，`DB::Write(WriteBatch)` 写入 `256 KiB` 值时**仍会先把完整 `256 KiB` 写进 RocksDB WAL（第 1 写），MemTable Flush 时再写进 `.blob` 文件（第 2 写，仅入库即 `2.0x` 写放大）**！（即便开启 RocksDB v10 `enable_blob_direct_write`，在 `sync=true` 下也会退化为单写者并每次触发 `.blob` + WAL **双 `fsync`**）。当流式追加凑满 `8 × 256 KiB = 2 MiB` 后再读出迁往 `ChunkEngine` `2 MiB` 槽位（第 3 写）并删除 8 个 KV 键触发 `.blob` / `HybridLog` 混合段垃圾回收搬运（垃圾率 $g = 0.5$ 时第 4 写）：
-  $$\text{WAF}_{\text{NVMe}} = W_{\text{WAL}}(1.0) + W_{\text{Blob/Log}}(1.0) + W_{\text{Tier2}}(1.0) + W_{\text{GC}}\!\left(\frac{1-g}{g} = 1.0\right) + W_{\text{PreZero}}(1.0) = \mathbf{5.0\text{x}}$$
+* **定量算账**：根据 [RocksDB Integrated BlobDB 官方文档](https://github.com/facebook/rocksdb/wiki/Integrated-BlobDB)，`DB::Write(WriteBatch)` 写入 `256 KiB` 值时**仍会先把完整 `256 KiB` 写进 RocksDB WAL（第 1 写），MemTable Flush 时再写进 `.blob` 文件（第 2 写，仅入库即 `2.0x` 写放大）**！（即便开启 RocksDB v10 `enable_blob_direct_write`，在 `sync=true` 下也会退化为单写者并每次触发 `.blob` + WAL **双 `fsync`**）。当流式追加凑满 `8 × 256 KiB = 2 MiB` 后再读出迁往 `ChunkEngine` `2 MiB` 槽位（第 3 写）并删除 8 个 KV 键触发 `.blob` / SST 垃圾回收搬运（垃圾率 $g = 0.5$ 时第 4 写）：
+  $$\text{WAF}_{\text{NVMe}} = W_{\text{WAL}}(1.0) + W_{\text{Blob/SST}}(1.0) + W_{\text{Tier2}}(1.0) + W_{\text{GC}}\!\left(\frac{1-g}{g} = 1.0\right) + W_{\text{PreZero}}(1.0) = \mathbf{5.0\text{x}}$$
   即用户流式追加 **`1 GiB` 文件，3 副本集群累计擦写 `12–21 GiB` NVMe 闪存**！此外，对 `256 KiB` KV Blob 做 `4 KiB` 随机字节区间读（如读 Parquet 页脚）必须整条读出校验，产生 **`64x` 读放大**。
 
 ### 缺陷 2：`256 KiB` 数据载荷毒化驱逐 `64 Bytes` `LocalChunkMeta` 内存热索引
-* 在 `rasterkv`（[FASTER SIGMOD '18](https://www.microsoft.com/en-us/research/uploads/prod/2018/03/faster-sigmod18.pdf)）中，倘若极小档数据与 `64 B` 的 `LocalChunkMeta` 共用同一个 `HybridLog` 内存可变区，**每写入 `1` 条 `256 KiB` 极小档数据，就会把 `4,096` 条高频热 `LocalChunkMeta` 挤出 `HeadAddress` 推向冷盘**（`1 GiB` 小文件写入即可驱逐 `1,670 万` 条块元数据，使原本 `O(1)` 零挂起原地 `AtomicSpanByte` 状态翻转全部退化为冷盘 `io_uring` 读改写！）；在 `RocksDB` 中同样会每 256 次写入就刷爆一个 `64 MiB` MemTable。
+* 在 `RocksDB` 中，倘若小文件数据载荷与 `64 B` 的 `LocalChunkMeta` 混用同一个 Column Family 或无优先级隔离的共享 `LRUCache`，**每写入 `1` 条 `256 KiB` 数据就会冲刷相当于 `4,096` 条高频热 `LocalChunkMeta` 的缓存容量**（每 256 次写入即刷爆一个 `64 MiB` MemTable），使原本 `100%` 内存命中的块元数据点查退化为冷盘 SST 随机读取。
 
-### 缺陷 3：`RocksDB` 彻底丧失单边 RDMA 零拷贝，且 `rasterkv` 存在 `LightEpoch` 跨 `.await` DMA 踩内存竞争
-* **`RocksDB` 必拷 1–2 次内存**：`RocksDB` 的 `MemTable`（`ConcurrentArena`）与默认 `LRUCache` 均分配在未注册 `ibv_reg_mr` 的普通堆上（且 `MemTable` 命中强制触发 `PinnableSlice::PinSelf()` 拷贝），无法直接挂入 `ibv_sge` 发单边 `IBV_WR_RDMA_WRITE`，必须向 `AlignedBufferPool` 做 CPU `memcpy`（`400G` 线速下消耗 **`100–200 GB/s`** DDR5 内存带宽）。
-* **`rasterkv` 页回收与网卡 DMA 竞态（P0 高危）**：根据 `[Feat-04]`，协程挂起等待网卡 CQE 时会释放 `LightEpoch`；而 `HybridLog` 按 `32 MiB` 粗粒度环形页回收，看不见单条记录里的 `dma_lease_until_tsc`——若 `HeadAddress` 在网卡 PCIe DMA 尚未传完前推进并复用该 `32 MiB` 物理页，会导致**跨租户内存泄漏或张量静默损坏**！
+### 缺陷 3：`RocksDB` 普通堆内存无法直挂单边 RDMA 零拷贝，且跨档位拼接读易超硬件 SGE 上限
+* **`RocksDB` 必经预注册缓冲池拷贝**：`RocksDB` 的 `MemTable`（`ConcurrentArena`）与默认 `LRUCache` 均分配在未注册 `ibv_reg_mr` 的普通堆上（且 `MemTable` 命中强制触发 `PinnableSlice::PinSelf()` 拷贝），无法直接挂入 `ibv_sge` 发单边 `IBV_WR_RDMA_WRITE`，必须拷入 `AlignedBufferPool` 并在网卡 CQE 完成前持有 `DMA Read Lease`（若将大中文件切进 KV，在 `400G` 线速下会白白消耗 **`100–200 GB/s`** DDR5 内存带宽）。
 * **跨档位拼接读硬件 SGE 超限**：若一个 `64 MiB` 块由离散的 `32` 个 `2 MiB` 槽位 + `8` 个 `256 KiB` KV 切片组成（共 `40` 段），单次整块读取的 `ibv_sge` 数量（`40`）会超过 NVIDIA ConnectX (`mlx5`) 硬件 QP 上限（`max_send_sge <= 30`），直接报 `-EINVAL`。
 
 ### 缺陷 4：`64 MiB` 与 `2 MiB` 共享 `32-bit` 槽位池的外部碎片钉死（`90%` 空闲盘却分配不出 `1` 个 `64 MiB` 大槽！）
@@ -63,8 +62,8 @@
 ### 缺陷 5：双存储底座（`zulufs-kv` + `ChunkEngine`）下的 CRAQ `Dirty/Clean` 覆盖与崩溃窗口
 * 若 `Head/Mid` 在写入 `Dirty(v+1)`（或从极小档晋升 `MediumSlot M_0`）时原地覆盖了 `(chunk_id, sub)` 或在 `Dirty` 阶段提前删除了 `v` 版本的极小档 KV 切片，并发 `Read-Any` 读者经 `Tail` 仲裁要读已提交的 `Clean(v)` 时会发现本地 `v` 已被毁（且若 `Tail` 崩溃回滚至 `v`，`Head/Mid` 数据永久损坏）；同时若 `ChunkEngine` 独立维护磁盘空闲位图文件，在 `M_0` 落盘与 `zulufs-kv` 提交之间断电会导致 `2 MiB` 槽位永久泄漏或双重分配。
 
-### 缺陷 6：`rasterkv HybridLog` 缺乏 WAL 截断后的静默位翻转校验，且 `32-bit` 位图无法表达尾块修复进度
-* `rasterkv` 的 `FasterLog` WAL 虽有帧 CRC，但 `HybridLog` 磁盘段（`8B RecordInfo + Key + Value`）在 WAL 随 CPR 截断后**没有任何单记录数据 CRC**，后台 `Scrubber` 无法检出极小档冷数据的 SSD 静默位翻转；同时 CRAQ `subblock_valid_bitmap: u32`（`1 bit = 2 MiB`）分不清第 $k$ 位对应的是 `MediumSlot M_k` 还是未满 `2 MiB` 的极小档 KV 切片。
+### 缺陷 6：KV 载荷与块设备双校验体系割裂，且 `32-bit` 位图无法表达尾块修复进度
+* 若极小档与尾块混存于 KV 值内而无独立的 `4 KiB` 细粒度校验头，后台 `Scrubber` 无法按统一的 `4 KiB` 扇区粒度对齐核验端到端 `CRC32C` 静默位翻转；同时 CRAQ `subblock_valid_bitmap: u32`（`1 bit = 2 MiB`）分不清第 $k$ 位对应的是 `MediumSlot M_k` 还是未满 `2 MiB` 的 KV 尾块切片。
 
 ### 缺陷 7：`40 KiB`（DeepSeek MLA）温热 KVCache 溢写悬崖
 * DeepSeek MLA 等新型架构的单块 KVCache 常低至 **`40 KiB`（`10 × 4 KiB`）**：若从 `Tier-0 DRAM Ring` 溢写到 `2 MiB` 中间档，空间浪费高达 **`98.05%`（`51.2x` 放大）**；若溢写到 `RocksDB` 极小档（即便关掉 WAL），`MemTable` 仍会二次占满主机内存并在后台引发 **`4x–10x` LSM Compaction 闪存擦写风暴**，违背 `ADR-0005` 闪存寿命保护红线。
@@ -73,7 +72,7 @@
 
 ## 4. 破局演进对比：保留“三档 + 追加兼容”精髓的两种收敛架构方案
 
-上述 7 个缺陷的共同病根只有一个：**把“用 KV 做三档统一索引”误实现成了“把几十至几百 KiB 的原始文件字节塞进 LSM/HybridLog 元数据引擎的值里，还对大文件做跨引擎尾块搬运”**。
+上述 7 个缺陷的共同病根只有一个：**把“用 `RocksDB` 做三档统一索引与极小封口文件承载”误实现成了“把几百 KiB 的流式数据塞进共享 LSM 元数据列族的值里，还对大文件做跨引擎尾块搬运”**。
 
 对比以下两种彻底消除全部 7 项隐患的收敛方案：
 
@@ -83,7 +82,7 @@
 | **存储档位划分** | **极小档**（`4 KiB..252 KiB`，`4 KiB` 物理扇区步进紧凑段）<br>**中间档**（`2 MiB` 盘位，`1..32` 槽无拷贝追加串链）<br>**大文件档**（`64 MiB` 连续盘位，支持 `O(1)` 原地拆为 `32×2M`） | **极小档**（`<= 64 KiB` 封口小文件，独立 `TinyKV` 实例）<br>**中间档**（`256 KiB` + `2 MiB` 盘位，禁 `>=2M` 文件 KV 尾块）<br>**大文件档**（`64 MiB` 连续盘位） |
 | **小文件与 `40K` MLA 空间放大** | `4 KiB` 文件占 `4 KiB`（**`1.0x`**）；`40 KiB` MLA 占 `40 KiB`（**`1.0x`**）；`120 KiB` 图片占 `120 KiB`（**`1.0x`**） | `<= 64 KiB` 约 `1.0x`；`65 KiB–2 MiB` 若无 `256K` 档则放大达 `30x`（需多加一档 `256 KiB` 盘位变回 4 档） |
 | **流式追加 NVMe 写放大** | **`1.0x` 数据落盘**（全程 `O_DIRECT` `WriteFixed`，零 RocksDB WAL 双写、零 `.blob` GC 搬运） | 需靠客户端缓冲猜测是否超 `64 KiB`，中途 `fsync` 晋升仍有 `2x–3x` 写放大 |
-| **M1–M5 全周期单边 RDMA 零拷贝** | **100% 全档位零拷贝**（哪怕一期用 `RocksDB` 做索引，极小档数据也在预注册 `AlignedBufferPool` 与 `O_DIRECT` 段中直推网卡，0 `memcpy`，无 `rasterkv` 页回收 DMA 竞态！） | 一期 `RocksDB` 极小档必须 CPU `memcpy`；二期 `rasterkv` 必须改造 `32 MiB` 页级 `PageDmaGuard` |
+| **M1–M5 全周期单边 RDMA 零拷贝** | **100% 全档位零拷贝**（`RocksDB` 只做 `64B` 索引，极小档数据也在预注册 `AlignedBufferPool` 与 `O_DIRECT` 段中直推网卡，0 `memcpy`！） | `<= 64 KiB` 封口小文件从 `RocksDB` `tiny_kv` 列族读入 `AlignedBufferPool` 槽位中转（`> 64 KiB` 主力数据面保持 100% 零拷贝） |
 | **`LocalChunkMeta` 污染与校验** | **0% 污染**（KV 永远只有 `64B` 纯元数据，100% 常驻内存）；**三档共用同一套段头部 `4B / 4 KiB` 带外 `CRC32C` 表**（`4 KiB` 随机读 `1.0x` 零读放大！） | 必须拆双 KV 实例防内存驱逐，且极小档需额外内嵌 `320 B` `CRC32C` 头，读子区间放大 `16x` |
 | **跨档位 `Append` 兼容方式** | `LocalChunkMeta` 统一描述 `[0..31 个 2 MiB 中间档槽 + 1 个 <2 MiB 极小档 4K 步进尾段]`（或达 `>= 2 块` 后按 OpenZFS 规则直接原地写 `2 MiB` 预写零盘位尾部），单引擎事务天然原子！ | 跨 `zulufs-kv` 与 `ChunkEngine` 两个异构底座，需维护双阶段版本键 `(chunk_id, ver, sub)` 防崩溃撕裂 |
 
