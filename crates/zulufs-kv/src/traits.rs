@@ -250,7 +250,7 @@ impl SliceSegMetaDelta {
 
     /// Decodes a packed sequence of one or more `12-Byte` deltas (as produced by `PartialMergeMulti`).
     pub fn decode_packed(bytes: &[u8]) -> Result<Vec<Self>> {
-        if bytes.is_empty() || bytes.len() % Self::ENCODED_LEN != 0 {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(Self::ENCODED_LEN) {
             return Err(ZulufsError::Codec(format!(
                 "packed SliceSegMetaDelta operand length {} must be a non-zero multiple of {}",
                 bytes.len(),
@@ -258,7 +258,7 @@ impl SliceSegMetaDelta {
             )));
         }
         let mut out = Vec::with_capacity(bytes.len() / Self::ENCODED_LEN);
-        for chunk in bytes.chunks_exact(Self::ENCODED_LEN) {
+        for chunk in bytes.as_chunks::<{ Self::ENCODED_LEN }>().0 {
             out.push(Self::decode(chunk)?);
         }
         Ok(out)
@@ -500,8 +500,8 @@ impl PurgedInodeDelta {
                         rest.len()
                     )));
                 }
-                for chunk in rest[4..].chunks_exact(8) {
-                    let raw = u64::from_le_bytes(chunk.try_into().expect("len 8"));
+                for chunk in rest[4..].as_chunks::<8>().0 {
+                    let raw = u64::from_le_bytes(*chunk);
                     target.insert(raw);
                 }
                 Ok(())

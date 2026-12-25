@@ -7,6 +7,7 @@ pub mod error;
 pub mod ids;
 pub mod inode;
 pub mod protocol;
+pub mod rpc_types;
 pub mod topology;
 
 pub use checksum::{
@@ -23,10 +24,14 @@ pub use ids::{
 };
 pub use inode::{ChunkAllocMap, DirEntry, DurabilityPolicy, FileType, InodeAttr, StripeSeed};
 pub use protocol::{
-    CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE, ChunkDmaPinCounter,
-    ExtentRun, LOCAL_CHUNK_META_FAST_PATH_LEN, LocalChunkMeta, PhysicalSlotAddr, RmaWindowDesc,
-    SegmentRole, ShadowSlotDesc, SlotTier, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION, WireFrameHeader,
+    CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE,
+    CHUNK_STATE_WRITE_FROZEN, ChunkDmaPinCounter, ExtentRun, LOCAL_CHUNK_META_FAST_PATH_LEN,
+    LocalChunkMeta, PhysicalSlotAddr, RmaWindowDesc, SegmentRole, ShadowSlotDesc, SlotTier,
+    WIRE_FLAG_HAS_CHAIN_EPOCH, WIRE_FLAG_IS_ERROR, WIRE_FLAG_IS_RESPONSE, WIRE_FLAG_MUTATING,
+    WIRE_FLAG_READ_COMPAT_EPOCH, WIRE_FLAG_TCP_FALLBACK, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION,
+    WireFrameHeader,
 };
+pub use rpc_types::*;
 pub use topology::{
     ALLOC_VIEW_SLOTS, AllocView, ChainEntry, ChainTable, ClientSessionLeaseAnchor,
     DEFAULT_CLIENT_SESSION_COORDINATOR_GRACE_MS, DEFAULT_CLIENT_SESSION_LOCAL_MS,

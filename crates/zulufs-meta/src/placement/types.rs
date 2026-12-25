@@ -1,0 +1,65 @@
+//! `PlacementGroup` (`gid = 0`) configuration, deterministic Raft commands, and persisted state.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use zulufs_common::{
+    AllocView, BeginTailLearnerSyncReq, ChainTable, DecommissionTargetReq, PromoteTailLearnerReq,
+    RegisterTargetReq, TargetId,
+};
+
+/// Configuration parameters for `PlacementGroup` (`gid = 0`).
+#[derive(Debug, Clone, Copy)]
+pub struct PlacementConfig {
+    /// Target replica count per virtual CRAQ chain (`3` in production/3-storage E2E, `1` for 1-target unit tests).
+    pub replication_factor: usize,
+    /// Minimum capacity skew ratio before minting a new `AllocView` (`0.20` = `20%`).
+    pub alloc_view_skew_threshold: f64,
+    /// Minimum deterministic `proposed_ts_ms` cooldown between skew-triggered `AllocView` mints (`3_600_000 ms` = `1 h`).
+    pub alloc_view_cooldown_ms: u64,
+    /// Coordinator lease grace window in milliseconds (`2_500 ms` > `1_500 ms` target local read lease).
+    pub target_grace_ms: u64,
+}
+
+impl Default for PlacementConfig {
+    fn default() -> Self {
+        Self {
+            replication_factor: 3,
+            alloc_view_skew_threshold: 0.20,
+            alloc_view_cooldown_ms: 3_600_000,
+            target_grace_ms: zulufs_common::DEFAULT_TARGET_LEASE_COORDINATOR_GRACE_MS,
+        }
+    }
+}
+
+/// Deterministic Raft commands committed into `PlacementGroup` (`g0_state`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PlacementCmd {
+    RegisterTarget(RegisterTargetReq),
+    UpdateTargetCapacity {
+        target_id: TargetId,
+        boot_instance_id: u64,
+        free_bytes: u64,
+        total_bytes: u64,
+    },
+    FenceExpiredTargets {
+        target_ids: Vec<TargetId>,
+    },
+    BeginTailLearnerSync(BeginTailLearnerSyncReq),
+    PromoteTailLearner(PromoteTailLearnerReq),
+    DecommissionTarget(DecommissionTargetReq),
+}
+
+/// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlacementState {
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+    pub last_alloc_view_mint_ts_ms: u64,
+    pub next_chain_id: u32,
+    /// Per-target `serving_since_epoch` tracking backward-compatible read epochs per chain.
+    pub chain_serving_since: BTreeMap<u32, u64>,
+    /// Cached immutable `AllocView`s indexed by `alloc_view_id`.
+    #[serde(skip)]
+    pub alloc_views: BTreeMap<u32, AllocView>,
+}

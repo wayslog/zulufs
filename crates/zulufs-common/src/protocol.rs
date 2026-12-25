@@ -6,12 +6,25 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZulufsError};
-use crate::ids::{ChainEpoch, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq};
+use crate::ids::{ChainEpoch, ChainId, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq};
 
 /// Wire frame magic bytes (`"ZULU"` = `0x5A55_4C55`).
 pub const WIRE_FRAME_MAGIC: u32 = 0x5A55_4C55;
 /// Current protocol wire frame version.
 pub const WIRE_FRAME_VERSION: u16 = 1;
+
+/// Header flag: frame carries a per-chain `(ChainId, ChainEpoch)` scope for pre-payload interception.
+pub const WIRE_FLAG_HAS_CHAIN_EPOCH: u32 = 1 << 0;
+/// Header flag: read-path frame accepting `serving_since_epoch <= req_epoch <= local_epoch`.
+pub const WIRE_FLAG_READ_COMPAT_EPOCH: u32 = 1 << 1;
+/// Header flag: response frame (never intercepted as an inbound request).
+pub const WIRE_FLAG_IS_RESPONSE: u32 = 1 << 2;
+/// Header flag: response payload encodes a serialized `WireRpcError`.
+pub const WIRE_FLAG_IS_ERROR: u32 = 1 << 3;
+/// Header flag: mutating RPC eligible for server-side `RpcDedupCache` idempotency.
+pub const WIRE_FLAG_MUTATING: u32 = 1 << 4;
+/// Header flag: request was replayed over `TcpTransport` after RDMA circuit-breaker failover.
+pub const WIRE_FLAG_TCP_FALLBACK: u32 = 1 << 5;
 
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
 pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;
@@ -22,6 +35,9 @@ pub const CHUNK_STATE_CLEAN: u8 = 0;
 pub const CHUNK_STATE_DIRTY: u8 = 1 << 0;
 /// State flag: chunk has been redirected to another chain (`RedirectedTombstone`).
 pub const CHUNK_STATE_REDIRECTED_TOMBSTONE: u8 = 1 << 1;
+/// State flag: chunk writes are temporarily frozen during partial-chunk `ENOSPC` hydration
+/// (allows reads of existing data while rejecting concurrent writes).
+pub const CHUNK_STATE_WRITE_FROZEN: u8 = 1 << 2;
 
 /// Exact `64 B`, `8 B`-aligned zero-copy RPC/data-plane wire frame header.
 #[repr(C, align(8))]
@@ -79,6 +95,59 @@ impl WireFrameHeader {
     #[inline]
     pub const fn chain_epoch(&self) -> ChainEpoch {
         ChainEpoch(self.chain_epoch)
+    }
+
+    /// Attaches a per-chain `(ChainId, ChainEpoch)` scope for pre-payload header validation.
+    #[inline]
+    pub const fn with_chain_scope(
+        mut self,
+        chain_id: ChainId,
+        chain_epoch: ChainEpoch,
+        is_read: bool,
+    ) -> Self {
+        self.flags |= WIRE_FLAG_HAS_CHAIN_EPOCH;
+        if is_read {
+            self.flags |= WIRE_FLAG_READ_COMPAT_EPOCH;
+        } else {
+            self.flags &= !WIRE_FLAG_READ_COMPAT_EPOCH;
+        }
+        self.chain_epoch = chain_epoch.0;
+        self.reserved = (self.reserved & 0xFFFF_FFFF_0000_0000) | (chain_id.0 as u64);
+        self
+    }
+
+    /// Returns the scoped [`ChainId`] if `WIRE_FLAG_HAS_CHAIN_EPOCH` is set on this header.
+    #[inline]
+    pub const fn chain_id(&self) -> Option<ChainId> {
+        if (self.flags & WIRE_FLAG_HAS_CHAIN_EPOCH) == 0 {
+            None
+        } else {
+            Some(ChainId((self.reserved & 0xFFFF_FFFF) as u32))
+        }
+    }
+
+    /// Returns `true` if this frame is a response frame (`WIRE_FLAG_IS_RESPONSE`).
+    #[inline]
+    pub const fn is_response(&self) -> bool {
+        (self.flags & WIRE_FLAG_IS_RESPONSE) != 0
+    }
+
+    /// Returns `true` if this frame carries a serialized `WireRpcError` (`WIRE_FLAG_IS_ERROR`).
+    #[inline]
+    pub const fn is_error(&self) -> bool {
+        (self.flags & WIRE_FLAG_IS_ERROR) != 0
+    }
+
+    /// Returns `true` if this frame carries a read-compatible chain epoch check.
+    #[inline]
+    pub const fn is_read_compat_epoch(&self) -> bool {
+        (self.flags & WIRE_FLAG_READ_COMPAT_EPOCH) != 0
+    }
+
+    /// Returns `true` if this request is mutating and eligible for server-side dedup caching.
+    #[inline]
+    pub const fn is_mutating(&self) -> bool {
+        (self.flags & WIRE_FLAG_MUTATING) != 0
     }
 
     /// Returns the prior issued [`ChunkVersion`] (`prev_chunk_v`) carried in this frame header.
@@ -388,8 +457,8 @@ impl ShadowSlotDesc {
         cursor += runs_bytes;
 
         let mut shadow_extent_runs = Vec::with_capacity(run_count);
-        for chunk in runs_slice.chunks_exact(ExtentRun::ENCODED_LEN) {
-            shadow_extent_runs.push(ExtentRun::from_bytes(chunk.try_into().expect("len 6")));
+        for chunk in runs_slice.as_chunks::<{ ExtentRun::ENCODED_LEN }>().0 {
+            shadow_extent_runs.push(ExtentRun::from_bytes(chunk));
         }
 
         Ok((
@@ -567,8 +636,8 @@ impl LocalChunkMeta {
                 ZulufsError::Codec("truncated LocalChunkMeta extent_runs trailer".to_owned())
             })?;
             cursor += extra_bytes;
-            for chunk in extra_slice.chunks_exact(ExtentRun::ENCODED_LEN) {
-                extent_runs.push(ExtentRun::from_bytes(chunk.try_into().expect("6")));
+            for chunk in extra_slice.as_chunks::<{ ExtentRun::ENCODED_LEN }>().0 {
+                extent_runs.push(ExtentRun::from_bytes(chunk));
             }
             None
         } else if has_single_addr {

@@ -217,7 +217,9 @@ impl StorageTargetConfig {
         }
         let _ = SegmentLayout::new(self.slabs_per_segment)?;
         if self.ephemeral_segment_bytes < CRC_BLOCK_SIZE_BYTES as u64
-            || self.ephemeral_segment_bytes % CRC_BLOCK_SIZE_BYTES as u64 != 0
+            || !self
+                .ephemeral_segment_bytes
+                .is_multiple_of(CRC_BLOCK_SIZE_BYTES as u64)
         {
             return Err(ZulufsError::InvalidArgument(format!(
                 "ephemeral_segment_bytes ({}) must be a non-zero multiple of 4 KiB",
@@ -376,8 +378,8 @@ impl SegmentFile {
             let n = read_res?;
             let valid_bytes = n.min(chunk_len);
             let start_idx = (offset / 4) as usize;
-            for (i, word) in buf[..valid_bytes].chunks_exact(4).enumerate() {
-                crc_mirror[start_idx + i] = u32::from_le_bytes(word.try_into().expect("len 4"));
+            for (i, word) in buf[..valid_bytes].as_chunks::<4>().0.iter().enumerate() {
+                crc_mirror[start_idx + i] = u32::from_le_bytes(*word);
             }
             offset += chunk_len as u64;
         }
@@ -524,12 +526,12 @@ impl SegmentFile {
     }
 
     fn validate_aligned_data_range(&self, data_offset: u64, len: usize) -> Result<()> {
-        if data_offset % CRC_BLOCK_SIZE_BYTES as u64 != 0 {
+        if !data_offset.is_multiple_of(CRC_BLOCK_SIZE_BYTES as u64) {
             return Err(ZulufsError::InvalidArgument(format!(
                 "segment data_offset {data_offset} is not 4 KiB-aligned"
             )));
         }
-        if len % CRC_BLOCK_SIZE_BYTES != 0 {
+        if !len.is_multiple_of(CRC_BLOCK_SIZE_BYTES) {
             return Err(ZulufsError::InvalidArgument(format!(
                 "segment I/O len {len} is not 4 KiB-aligned"
             )));

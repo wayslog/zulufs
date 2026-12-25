@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use zulufs_common::{
-    CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CRC_BLOCK_SIZE_BYTES, ChunkId, ChunkVersion,
-    LocalChunkMeta, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SliceSeq, SlotTier,
-    ZulufsError, compute_subblock_crc_vec,
+    CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE, CHUNK_STATE_WRITE_FROZEN,
+    CRC_BLOCK_SIZE_BYTES, ChainId, ChunkId, ChunkVersion, LocalChunkMeta, Result,
+    SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SliceSeq, SlotTier, ZulufsError,
+    compute_subblock_crc_vec,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
@@ -22,11 +23,14 @@ use crate::worker::slice_state::{
 };
 use crate::worker::types::{EvacuationReport, TruncateChunkReq, TruncateChunkResp};
 
-/// Deletes a durable chunk, freeing its `TinyKV` version or `Physical Slot`(s) once `active_dma_pins == 0`.
-pub(crate) async fn delete_chunk<K: KvEngine>(
+/// Deletes a durable chunk, freeing its `TinyKV` version or `Physical Slot`(s) once
+/// `active_dma_pins == 0`. When `cutoff_truncate_seq` is `Some(cutoff)`, deletion executes
+/// atomically inside `slice.state.lock()` ONLY if `meta.truncate_seq < cutoff`.
+pub(crate) async fn delete_chunk_if_seq_lt<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
     chunk_id: ChunkId,
+    cutoff_truncate_seq: Option<u32>,
 ) -> Result<bool> {
     slice.sync_state.lock().bump_epoch(chunk_id);
 
@@ -46,6 +50,23 @@ pub(crate) async fn delete_chunk<K: KvEngine>(
     let Some(meta) = meta else {
         return Ok(false);
     };
+    if let Some(cutoff) = cutoff_truncate_seq {
+        // Live-inode cutoff delete MUST NEVER wipe a `64 B` `RedirectedTombstone` on a rotated
+        // sibling target while the inode is still alive (`ADR-0011`).
+        if (meta.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0 {
+            let new_chain_id = shared
+                .meta_store
+                .get_redirect_hint(&*shared.kv, chunk_id)
+                .await?;
+            return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                chunk_id,
+                new_chain_id,
+            });
+        }
+        if meta.truncate_seq >= cutoff {
+            return Ok(false);
+        }
+    }
 
     let mut reclaims = collect_meta_reclaims(chunk_id, &meta);
     if let Some(shadow) = &meta.shadow_desc {
@@ -83,6 +104,146 @@ pub(crate) async fn delete_chunk<K: KvEngine>(
     Ok(true)
 }
 
+/// Marks `chunk_id` with `CHUNK_STATE_REDIRECTED_TOMBSTONE` pointing to `new_chain_id` (creating
+/// a `64 B` tombstone even if no local `LocalChunkMeta` existed yet). When `freeze_only == false`,
+/// reclaims all physical slots / `TinyKV` payload post-commit + post-`bump_epoch` while leaving
+/// the `64 B` tombstone alive until the inode is unlinked (`ADR-0011`).
+pub(crate) async fn tombstone_redirected_chunk<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    chunk_id: ChunkId,
+    new_chain_id: ChainId,
+    freeze_only: bool,
+) -> Result<()> {
+    slice.sync_state.lock().bump_epoch(chunk_id);
+
+    let mut state = slice.state.lock().await;
+    shared.reap_unpinned_in_slice(slice, &mut state).await?;
+
+    let cached_dirty = slice.sync_state.lock().active_dirty.get(&chunk_id).cloned();
+    let prior_meta = match cached_dirty {
+        Some(m) => Some(m),
+        None => {
+            shared
+                .meta_store
+                .get_chunk_meta(&*shared.kv, chunk_id)
+                .await?
+        }
+    };
+
+    let mut reclaims = Vec::new();
+    let tombstone = match prior_meta {
+        Some(mut prev) => {
+            if freeze_only {
+                // Never overwrite an already-finalized `RedirectedTombstone` with a write-freeze!
+                if (prev.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0 {
+                    let existing_hint = shared
+                        .meta_store
+                        .get_redirect_hint(&*shared.kv, chunk_id)
+                        .await?;
+                    return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                        chunk_id,
+                        new_chain_id: existing_hint,
+                    });
+                }
+                // Phase 1 freeze: cleanly discard any uncommitted `Dirty` state so `freeze_only=false`
+                // cannot leak uncommitted `TinyKV` / shadow slots, while keeping committed bytes
+                // readable for destination-chain hydration!
+                if (prev.state_flags & CHUNK_STATE_DIRTY) != 0 {
+                    if prev.tier == SlotTier::TinyKv && prev.dirty_version != ChunkVersion::ZERO {
+                        reclaims.push(PendingReclaim::TinyKvVersion {
+                            chunk_id,
+                            version: prev.dirty_version,
+                        });
+                    }
+                    if let Some(shadow) = prev.shadow_desc.take() {
+                        collect_slot_reclaims(
+                            shadow.shadow_tier,
+                            shadow.shadow_single_addr,
+                            &shadow.shadow_extent_runs,
+                            &mut reclaims,
+                        );
+                    }
+                    prev.dirty_version = ChunkVersion::ZERO;
+                    prev.dirty_subblock_mask = 0;
+                }
+                prev.state_flags =
+                    (prev.state_flags & !CHUNK_STATE_DIRTY) | CHUNK_STATE_WRITE_FROZEN;
+                prev
+            } else {
+                reclaims.extend(collect_meta_reclaims(chunk_id, &prev));
+                if let Some(shadow) = &prev.shadow_desc {
+                    collect_slot_reclaims(
+                        shadow.shadow_tier,
+                        shadow.shadow_single_addr,
+                        &shadow.shadow_extent_runs,
+                        &mut reclaims,
+                    );
+                }
+                prev.logical_byte_len = 0;
+                prev.subblock_valid_bitmap = 0;
+                prev.dirty_subblock_mask = 0;
+                prev.dirty_version = ChunkVersion::ZERO;
+                prev.tier = SlotTier::Empty;
+                prev.single_slot_addr = None;
+                prev.extent_runs.clear();
+                prev.shadow_desc = None;
+                prev.state_flags = (prev.state_flags
+                    & !(CHUNK_STATE_DIRTY | CHUNK_STATE_WRITE_FROZEN))
+                    | CHUNK_STATE_REDIRECTED_TOMBSTONE;
+                prev
+            }
+        }
+        None => LocalChunkMeta {
+            committed_version: ChunkVersion::ZERO,
+            dirty_version: ChunkVersion::ZERO,
+            logical_byte_len: 0,
+            truncate_seq: 0,
+            subblock_valid_bitmap: 0,
+            dirty_subblock_mask: 0,
+            tier: SlotTier::Empty,
+            state_flags: if freeze_only {
+                CHUNK_STATE_WRITE_FROZEN
+            } else {
+                CHUNK_STATE_REDIRECTED_TOMBSTONE
+            },
+            slice_id: state.slice_id.0,
+            extent_runs: Vec::new(),
+            single_slot_addr: None,
+            shadow_desc: None,
+        },
+    };
+
+    let mut batch = shared.kv.write_batch();
+    shared
+        .meta_store
+        .stage_put_chunk_meta(&mut batch, chunk_id, &tombstone)?;
+    if !freeze_only {
+        shared
+            .meta_store
+            .stage_put_redirect_hint(&mut batch, chunk_id, new_chain_id);
+    }
+    shared
+        .kv
+        .commit_batch(batch, shared.config.sync_wal)
+        .await?;
+    {
+        let mut sync = slice.sync_state.lock();
+        sync.active_dirty.remove(&chunk_id);
+        sync.bump_epoch(chunk_id);
+    }
+
+    if !reclaims.is_empty() {
+        state
+            .pending_reclaims
+            .entry(chunk_id)
+            .or_default()
+            .extend(reclaims);
+        shared.reap_unpinned_in_slice(slice, &mut state).await?;
+    }
+    Ok(())
+}
+
 /// Shrinks `req.chunk_id` to `req.new_len` without ever invoking hole-punching (`ADR-0009`):
 /// - Zero-fills ONLY the single straddled `4 KiB` sector via `DIO_OVERWRITE` (updating its `4 KiB` `CRC32C`),
 /// - Clears upper `subblock_valid_bitmap` bits,
@@ -103,11 +264,34 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
         .await?
         .ok_or(ZulufsError::ChunkNotFound(req.chunk_id))?;
 
+    if (meta.state_flags & (CHUNK_STATE_REDIRECTED_TOMBSTONE | CHUNK_STATE_WRITE_FROZEN)) != 0 {
+        let new_chain_id = shared
+            .meta_store
+            .get_redirect_hint(&*shared.kv, req.chunk_id)
+            .await?;
+        return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+            chunk_id: req.chunk_id,
+            new_chain_id,
+        });
+    }
+
     if (meta.state_flags & CHUNK_STATE_DIRTY) != 0 {
         return Err(ZulufsError::InvalidArgument(format!(
             "cannot truncate chunk {:?} while Dirty",
             req.chunk_id
         )));
+    }
+
+    // Idempotent `<=` fence: a delayed or retried Graveyard `TruncateChunk(T)` arriving after a
+    // synchronous drain barrier + post-truncate write at `truncate_seq == T` MUST NOT re-shrink!
+    if req.truncate_seq > 0 && req.truncate_seq <= meta.truncate_seq {
+        return Ok(TruncateChunkResp {
+            chunk_id: req.chunk_id,
+            old_len: meta.logical_byte_len,
+            new_len: meta.logical_byte_len,
+            freed_2m_subblocks: 0,
+            zeroed_4k_sectors: 0,
+        });
     }
 
     let old_len = meta.logical_byte_len;
@@ -205,7 +389,7 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
                     }
                     return Err(err);
                 }
-                if req.new_len as usize % CRC_BLOCK_SIZE_BYTES != 0 {
+                if !(req.new_len as usize).is_multiple_of(CRC_BLOCK_SIZE_BYTES) {
                     zeroed_4k_sectors = 1;
                 }
 
@@ -224,7 +408,7 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
                 // CoW-stage straddled-4K zeroing so live slots and CRCs are never mutated while
                 // a `ChunkDmaReadLease` is held or before `kv.commit_batch` succeeds.
                 if let Some(old_addr) = meta.single_slot_addr
-                    && req.new_len as usize % CRC_BLOCK_SIZE_BYTES != 0
+                    && !(req.new_len as usize).is_multiple_of(CRC_BLOCK_SIZE_BYTES)
                 {
                     let alloc = state
                         .allocator
@@ -286,7 +470,7 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
                 let off_in_sb = (req.new_len as usize) - last_kept_sb * SUBBLOCK_SIZE_BYTES;
                 let mut cow_tail: Option<(u16, u16)> = None;
 
-                if off_in_sb % CRC_BLOCK_SIZE_BYTES != 0
+                if !off_in_sb.is_multiple_of(CRC_BLOCK_SIZE_BYTES)
                     && (meta.subblock_valid_bitmap & (1u32 << last_kept_sb)) != 0
                     && let Some((old_seg_id, old_unit_2m)) =
                         resolve_subblock_unit(&meta, last_kept_sb)
@@ -403,13 +587,13 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
                     meta.subblock_valid_bitmap &= keep_sb_mask;
                 } else if meta.tier == SlotTier::Medium2M {
                     let mut map = expand_extent_runs(&meta.extent_runs);
-                    if let Some(new_slot) = cow_tail {
-                        if let Some((old_seg, old_u)) = map[last_kept_sb].replace(new_slot) {
-                            deferred.push(PendingReclaim::Unit2M {
-                                segment_id: old_seg,
-                                unit_2m: old_u,
-                            });
-                        }
+                    if let Some(new_slot) = cow_tail
+                        && let Some((old_seg, old_u)) = map[last_kept_sb].replace(new_slot)
+                    {
+                        deferred.push(PendingReclaim::Unit2M {
+                            segment_id: old_seg,
+                            unit_2m: old_u,
+                        });
                     }
                     for slot in map.iter_mut().skip(last_kept_sb + 1) {
                         if let Some((seg_id, unit_2m)) = slot.take() {
@@ -580,7 +764,13 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                     slab_completely_moved = false;
                     break;
                 };
-                if (meta.state_flags & CHUNK_STATE_DIRTY) != 0 || meta.tier != SlotTier::Medium2M {
+                if (meta.state_flags
+                    & (CHUNK_STATE_DIRTY
+                        | CHUNK_STATE_REDIRECTED_TOMBSTONE
+                        | CHUNK_STATE_WRITE_FROZEN))
+                    != 0
+                    || meta.tier != SlotTier::Medium2M
+                {
                     slab_completely_moved = false;
                     break;
                 }
@@ -610,7 +800,6 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                 let copy_len = align_up_4k(subblock_valid_len(meta.logical_byte_len, sb_idx))
                     .max(CRC_BLOCK_SIZE_BYTES);
                 meta.extent_runs = new_runs;
-                meta.state_flags = CHUNK_STATE_CLEAN;
 
                 relocate_slot_and_commit(
                     shared,
@@ -649,7 +838,11 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
                         slab_completely_moved = false;
                         break;
                     };
-                    if (meta.state_flags & CHUNK_STATE_DIRTY) != 0
+                    if (meta.state_flags
+                        & (CHUNK_STATE_DIRTY
+                            | CHUNK_STATE_REDIRECTED_TOMBSTONE
+                            | CHUNK_STATE_WRITE_FROZEN))
+                        != 0
                         || meta.tier != SlotTier::SubSlot256K
                     {
                         slab_completely_moved = false;

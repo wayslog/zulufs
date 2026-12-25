@@ -8,13 +8,34 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+linux-uring = ["zulufs-io/linux-uring", "zulufs-storage/linux-uring"]
+rdma = [
+    "zulufs-transport/rdma",
+    "zulufs-storage/rdma",
+    "zulufs-meta/rdma",
+    "zulufs-client/rdma",
+]
+
+[[bin]]
+name = "zulufs-storage"
+path = "src/bin/zulufs-storage.rs"
+
+[[bin]]
+name = "zulufs-meta"
+path = "src/bin/zulufs-meta.rs"
+
 [dependencies]
 zulufs-common.workspace = true
 zulufs-kv.workspace = true
 zulufs-io.workspace = true
+zulufs-transport.workspace = true
 zulufs-meta.workspace = true
 zulufs-storage.workspace = true
+zulufs-client.workspace = true
 zulufs-fuse.workspace = true
+bytes.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true

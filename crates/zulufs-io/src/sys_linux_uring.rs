@@ -464,10 +464,8 @@ fn uring_reactor_loop(
             submitted_any = true;
         }
 
-        if submitted_any {
-            if let Err(err) = ring.submit() {
-                tracing::error!(error = %err, "io_uring submit failed");
-            }
+        if submitted_any && let Err(err) = ring.submit() {
+            tracing::error!(error = %err, "io_uring submit failed");
         }
 
         let reaped = reap_completions(&mut ring, &mut inflight, &shared.event_fd, &mut wake_armed);

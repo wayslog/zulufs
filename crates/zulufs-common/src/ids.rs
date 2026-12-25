@@ -40,6 +40,8 @@ pub struct InodeId(pub u64);
 impl InodeId {
     /// Root directory inode (`HomeShardId(0)`, `local_seq = 1`).
     pub const ROOT_INODE: Self = Self(1);
+    /// Alias for [`Self::ROOT_INODE`].
+    pub const ROOT: Self = Self::ROOT_INODE;
 
     /// Constructs an [`InodeId`] from its birth [`HomeShardId`] and 48-bit `local_seq`.
     pub fn new(home_shard: HomeShardId, local_seq: u64) -> Result<Self> {

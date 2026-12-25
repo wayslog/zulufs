@@ -20,7 +20,7 @@ exclude = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -60,3 +60,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
 proptest = "1"
 io-uring = "0.7"
+openraft = { version = "0.9.26", features = ["serde", "storage-v2"] }

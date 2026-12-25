@@ -88,6 +88,58 @@ pub enum ZulufsError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// Operation is explicitly unsupported by `zulufs` design invariants (`ADR-0006`).
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
+
+    /// Raft group node is not currently the Leader; caller should retry against the hinted leader.
+    #[error("not leader for raft group {group_id} (leader_id={leader_id:?}, addr={leader_addr:?})")]
+    NotLeader {
+        group_id: u32,
+        leader_id: Option<u64>,
+        leader_addr: Option<String>,
+    },
+
+    /// Requested POSIX path / directory entry / inode does not exist (`ENOENT`).
+    #[error("entry not found: {0}")]
+    EntryNotFound(String),
+
+    /// Target entry already exists (`EEXIST`).
+    #[error("entry already exists: {0}")]
+    AlreadyExists(String),
+
+    /// Path component or target is not a directory (`ENOTDIR`).
+    #[error("not a directory: {0}")]
+    NotADirectory(String),
+
+    /// Target is a directory where a non-directory was required (`EISDIR`).
+    #[error("is a directory: {0}")]
+    IsADirectory(String),
+
+    /// Directory cannot be removed or overwritten while non-empty (`ENOTEMPTY`).
+    #[error("directory not empty: {0}")]
+    DirectoryNotEmpty(String),
+
+    /// Whole-file advisory `flock` conflict (`EWOULDBLOCK` / `EAGAIN`).
+    #[error("advisory lock conflict: {0}")]
+    LockConflict(String),
+
+    /// Write carried a `truncate_seq` older than the chunk's committed `truncate_seq`.
+    #[error("stale write truncate_seq: expected >= {expected_min}, got {actual}")]
+    StaleTruncateSeq { expected_min: u32, actual: u32 },
+
+    /// Client session lease has expired (`2.5 s` local self-lock / `3.5 s` coordinator grace).
+    #[error("client session lease expired for session {session_id}")]
+    ClientLeaseExpired { session_id: u64 },
+
+    /// RDMA hardware or user-space verbs provider is unavailable; transport should use TCP fallback.
+    #[error("RDMA unavailable: {0}")]
+    RdmaUnavailable(String),
+
+    /// Underlying network transport connection or peer is closed / unreachable.
+    #[error("transport closed: {0}")]
+    TransportClosed(String),
+
     /// Underlying OS/filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

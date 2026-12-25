@@ -291,7 +291,7 @@ unsafe impl Sync for SuperRegion {}
 
 impl SuperRegion {
     fn allocate(len: usize) -> Result<Self> {
-        debug_assert!(len >= BASE_PAGE_BYTES && len % BASE_PAGE_BYTES == 0);
+        debug_assert!(len >= BASE_PAGE_BYTES && len.is_multiple_of(BASE_PAGE_BYTES));
         let align = SUPER_REGION_ALIGN_BYTES;
         let raw_len = len
             .checked_add(align)
@@ -960,7 +960,7 @@ impl AlignedBufferPool {
     /// Creates a new [`AlignedBufferPool`] allocating `config.super_region_count` Super-Regions.
     pub fn new(config: BufferPoolConfig) -> Result<Self> {
         if config.super_region_bytes == 0
-            || config.super_region_bytes % BASE_PAGE_BYTES != 0
+            || !config.super_region_bytes.is_multiple_of(BASE_PAGE_BYTES)
             || config.super_region_bytes > u32::MAX as usize
         {
             return Err(ZulufsError::InvalidArgument(format!(

@@ -1033,10 +1033,8 @@ impl KvEngine for RocksDbEngine {
                     .map_err(|e| ZulufsError::Kv(format!("commit_batch failed: {e}")))?;
 
                 for ((cf, k), (reset, inc)) in tracked {
-                    if reset {
-                        if let Some(st) = self.merge_states.get(&(cf, k.clone())) {
-                            st.store(0, Ordering::Release);
-                        }
+                    if reset && let Some(st) = self.merge_states.get(&(cf, k.clone())) {
+                        st.store(0, Ordering::Release);
                     }
                     if inc > 0 {
                         let counter = self.get_or_create_merge_counter(cf, &k);

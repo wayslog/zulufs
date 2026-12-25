@@ -2,6 +2,7 @@
 //! `ChunkEngine` (`256 KiB / 2 MiB / 64 MiB`), and `4 KiB` Ephemeral FIFO spill ring.
 
 pub mod engine;
+pub mod rpc_server;
 pub mod worker;
 
 pub use engine::meta_store::{
@@ -23,6 +24,7 @@ pub use engine::tiny_kv_store::{
     encode_tiny_kv_value,
 };
 pub use engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
+pub use rpc_server::{StorageRpcServer, StorageRpcServerConfig};
 pub use worker::{
     BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp, EphemeralCaller,
     EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,

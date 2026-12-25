@@ -54,6 +54,7 @@ struct WakeState {
     notified: Mutex<bool>,
     cv: Condvar,
     wakeups: AtomicU64,
+    external_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Thread-safe handle used by producers or shutdown paths to wake a parked [`AdaptiveHybridPoller`].
@@ -63,13 +64,25 @@ pub struct PollerWaker {
 }
 
 impl PollerWaker {
+    /// Registers an optional external wakeup callback (e.g. writing to a Linux `eventfd`)
+    /// invoked on every [`PollerWaker::wake`] so kernel-fd `poll(2)` / `io_uring` waits unblock immediately.
+    pub fn set_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.state.external_hook.lock() = Some(hook);
+    }
+
     /// Wakes the associated poller if parked (or records a pending wakeup so the next
     /// sleep transition returns immediately without lost wakeups).
     pub fn wake(&self) {
         self.state.wakeups.fetch_add(1, Ordering::Relaxed);
-        let mut notified = self.state.notified.lock();
-        *notified = true;
-        self.state.cv.notify_one();
+        let hook = {
+            let mut notified = self.state.notified.lock();
+            *notified = true;
+            self.state.cv.notify_one();
+            self.state.external_hook.lock().clone()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -104,6 +117,7 @@ impl AdaptiveHybridPoller {
                 notified: Mutex::new(false),
                 cv: Condvar::new(),
                 wakeups: AtomicU64::new(0),
+                external_hook: Mutex::new(None),
             }),
             idle_since: None,
             empty_spins_since_clock: 0,
@@ -131,13 +145,6 @@ impl AdaptiveHybridPoller {
         }
     }
 
-    /// Executes a single adaptive poll step.
-    ///
-    /// - If `poll_fn()` returns `n > 0`, resets the idle timer and returns `n` with zero syscalls.
-    /// - If `poll_fn()` returns `0` within `spin_budget`, issues `std::hint::spin_loop()` and
-    ///   returns `0` with zero syscalls.
-    /// - Once continuous idle time reaches `spin_budget`, parks on the condition variable until
-    ///   either [`PollerWaker::wake`] fires or `max_sleep_duration` elapses, then returns `0`.
     fn record_work(&mut self, done: usize) {
         self.work_completions = self.work_completions.saturating_add(done as u64);
         self.idle_since = None;
@@ -161,6 +168,13 @@ impl AdaptiveHybridPoller {
         idle_start.elapsed() >= self.config.spin_budget
     }
 
+    /// Executes a single adaptive poll step.
+    ///
+    /// - If `poll_fn()` returns `n > 0`, resets the idle timer and returns `n` with zero syscalls.
+    /// - If `poll_fn()` returns `0` within `spin_budget`, issues `std::hint::spin_loop()` and
+    ///   returns `0` with zero syscalls.
+    /// - Once continuous idle time reaches `spin_budget`, parks on the condition variable until
+    ///   either [`PollerWaker::wake`] fires or `max_sleep_duration` elapses, then returns `0`.
     pub fn poll_once<F>(&mut self, mut poll_fn: F) -> usize
     where
         F: FnMut() -> usize,
@@ -218,6 +232,85 @@ impl AdaptiveHybridPoller {
         }
     }
 
+    /// Runs a single armed kernel-wait poll step (`spin -> arm -> post-arm re-poll -> wait_fn`),
+    /// preventing lost interrupts between `ibv_req_notify_cq` and `poll(2)` / `io_uring` sleep.
+    pub fn poll_once_armed<P, A, W>(
+        &mut self,
+        mut poll_fn: P,
+        mut arm_fn: A,
+        mut wait_fn: W,
+    ) -> usize
+    where
+        P: FnMut() -> usize,
+        A: FnMut(),
+        W: FnMut(Option<Duration>),
+    {
+        self.spin_polls = self.spin_polls.saturating_add(1);
+        let done = poll_fn();
+        if done > 0 {
+            self.record_work(done);
+            return done;
+        }
+        if !self.should_sleep_after_empty_poll() {
+            std::hint::spin_loop();
+            return 0;
+        }
+        self.park_armed(
+            &mut poll_fn,
+            &mut arm_fn,
+            &mut wait_fn,
+            self.config.max_sleep_duration,
+        )
+    }
+
+    /// Polls until `poll_fn()` produces `> 0` items or `max_wait` expires using an armed kernel-fd
+    /// sleep callback (`ibv_comp_channel` + `wake_eventfd` / `io_uring`).
+    pub fn poll_until_work_armed<P, A, W>(
+        &mut self,
+        mut poll_fn: P,
+        mut arm_fn: A,
+        mut wait_fn: W,
+        max_wait: Option<Duration>,
+    ) -> usize
+    where
+        P: FnMut() -> usize,
+        A: FnMut(),
+        W: FnMut(Option<Duration>),
+    {
+        let deadline = max_wait.map(|d| Instant::now() + d);
+
+        loop {
+            self.spin_polls = self.spin_polls.saturating_add(1);
+            let done = poll_fn();
+            if done > 0 {
+                self.record_work(done);
+                return done;
+            }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return 0;
+            }
+            if !self.should_sleep_after_empty_poll() {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let wait_limit = match (deadline, self.config.max_sleep_duration) {
+                (Some(dl), cap) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return 0;
+                    }
+                    Some(cap.map_or(rem, |c| rem.min(c)))
+                }
+                (None, cap) => cap,
+            };
+            let post_arm = self.park_armed(&mut poll_fn, &mut arm_fn, &mut wait_fn, wait_limit);
+            if post_arm > 0 {
+                return post_arm;
+            }
+        }
+    }
+
     /// Runs a continuous adaptive poll loop until `should_stop()` returns `true`.
     pub fn run_until<F, S>(&mut self, mut poll_fn: F, mut should_stop: S)
     where
@@ -227,6 +320,46 @@ impl AdaptiveHybridPoller {
         while !should_stop() {
             let _ = self.poll_once(&mut poll_fn);
         }
+    }
+
+    fn park_armed<P, A, W>(
+        &mut self,
+        poll_fn: &mut P,
+        arm_fn: &mut A,
+        wait_fn: &mut W,
+        timeout: Option<Duration>,
+    ) -> usize
+    where
+        P: FnMut() -> usize,
+        A: FnMut(),
+        W: FnMut(Option<Duration>),
+    {
+        // Step 1: Arm kernel completion notifications (e.g., `ibv_req_notify_cq(cq, 0)`).
+        arm_fn();
+        // Step 2: Mandatory post-arm re-poll closes the lost-interrupt window.
+        let post_arm_done = poll_fn();
+        if post_arm_done > 0 {
+            self.record_work(post_arm_done);
+            return post_arm_done;
+        }
+        // Step 3: Check and consume pending software wakeup before entering kernel wait.
+        {
+            let mut notified = self.wake_state.notified.lock();
+            if *notified {
+                *notified = false;
+                self.idle_since = None;
+                self.empty_spins_since_clock = 0;
+                return 0;
+            }
+        }
+        // Step 4: Enter kernel wait (`poll(2)` / `io_uring`) on `[comp_channel_fd, wake_eventfd]`.
+        // Do NOT clear `notified` after `wait_fn` returns, otherwise a concurrent `PollerWaker::wake()`
+        // firing right as `wait_fn` returns would be lost!
+        self.sleep_transitions = self.sleep_transitions.saturating_add(1);
+        wait_fn(timeout);
+        self.idle_since = None;
+        self.empty_spins_since_clock = 0;
+        0
     }
 
     fn park(&mut self, timeout: Option<Duration>) {
@@ -306,5 +439,76 @@ mod tests {
         );
         assert!(stats.wakeups >= 1);
         assert_eq!(stats.work_completions, 11);
+    }
+
+    #[test]
+    fn armed_poller_invokes_wake_hook_and_never_loses_wakeup() {
+        let mut poller = AdaptiveHybridPoller::new(PollerConfig {
+            spin_budget: Duration::from_micros(10),
+            max_sleep_duration: Some(Duration::from_millis(50)),
+            clock_check_stride: 1,
+        });
+        let waker = poller.waker();
+        let hook_fires = Arc::new(AtomicU64::new(0));
+        let hook_fires_c = Arc::clone(&hook_fires);
+        waker.set_wake_hook(Arc::new(move || {
+            hook_fires_c.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // Post-arm immediate work short-circuits before wait_fn.
+        let polls = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicU64::new(0));
+        let waited = Arc::new(AtomicU64::new(0));
+        let p_c = Arc::clone(&polls);
+        let a_c = Arc::clone(&armed);
+        let w_c = Arc::clone(&waited);
+        let got = poller.poll_until_work_armed(
+            move || {
+                let n = p_c.fetch_add(1, Ordering::Relaxed);
+                usize::from(n >= 3)
+            },
+            move || {
+                a_c.fetch_add(1, Ordering::Relaxed);
+            },
+            move |_| {
+                w_c.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(2));
+            },
+            Some(Duration::from_millis(500)),
+        );
+        assert_eq!(got, 1);
+
+        // Wake firing while wait_fn is returning must NOT be clobbered by park_armed!
+        // Prime `idle_since` and wait past `spin_budget` so `got2` actually enters `park_armed`.
+        assert_eq!(poller.poll_once_armed(|| 0, || {}, |_| {}), 0);
+        std::thread::sleep(Duration::from_micros(50));
+        let waker_bg = poller.waker();
+        let armed2 = Arc::new(AtomicU64::new(0));
+        let a2 = Arc::clone(&armed2);
+        let got2 = poller.poll_once_armed(
+            || 0,
+            move || {
+                a2.fetch_add(1, Ordering::Relaxed);
+            },
+            move |_| {
+                waker_bg.wake();
+            },
+        );
+        assert_eq!(got2, 0);
+        assert_eq!(armed2.load(Ordering::Relaxed), 1);
+        // Subsequent park_armed must observe the pending software wakeup and skip wait_fn.
+        let waited_after_wake = Arc::new(AtomicU64::new(0));
+        let ww = Arc::clone(&waited_after_wake);
+        assert_eq!(poller.poll_once_armed(|| 0, || {}, |_| {}), 0);
+        std::thread::sleep(Duration::from_micros(50));
+        let _ = poller.poll_once_armed(
+            || 0,
+            || {},
+            move |_| {
+                ww.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(waited_after_wake.load(Ordering::Relaxed), 0);
+        assert!(hook_fires.load(Ordering::Relaxed) >= 1);
     }
 }

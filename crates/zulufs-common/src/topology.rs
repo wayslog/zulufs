@@ -225,8 +225,8 @@ impl AllocView {
         }
         let alloc_view_id = u32::from_be_bytes(bytes[0..4].try_into().expect("slice len is 4"));
         let mut slots = Vec::with_capacity(ALLOC_VIEW_SLOTS);
-        for chunk in bytes[4..].chunks_exact(4) {
-            let id = u32::from_be_bytes(chunk.try_into().expect("chunk len is 4"));
+        for chunk in bytes[4..].as_chunks::<4>().0 {
+            let id = u32::from_be_bytes(*chunk);
             slots.push(ChainId(id));
         }
         let boxed: Box<[ChainId; ALLOC_VIEW_SLOTS]> = slots
@@ -237,6 +237,24 @@ impl AllocView {
             alloc_view_id,
             slots: boxed,
         })
+    }
+}
+
+impl Serialize for AllocView {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.encode())
+    }
+}
+
+impl<'de> Deserialize<'de> for AllocView {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Self::decode(&bytes).map_err(serde::de::Error::custom)
     }
 }
 

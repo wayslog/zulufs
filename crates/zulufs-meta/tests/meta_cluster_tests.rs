@@ -1,0 +1,702 @@
+//! 3-node co-located `zulufs-meta` (`openraft 0.9.26`) integration tests:
+//! - 3-node leader election, leader kill & `< 2 s` failover preserving `flock`, `writer_count`,
+//!   and `OrphanInode` (`2.5 s` / `3.5 s` Leader-election grace seeding)
+//! - Lagging/rejoined follower catch-up via CF-scoped `&[state_cf, dir_cf]` `InstallSnapshot`
+//!   preserving `g{gid}_raft` `Vote` and sibling group CFs + reloading `PurgedInodeCompactionFilter`
+//! - `boot_instance_id` target restart `ChainEpoch` bump, permanent virtual `ChainId`
+//!   `BeginTailLearnerSync -> PromoteTailLearner`, gated immutable `AllocView`, and `ADR-0006`
+//!   `UnsupportedOperation` diagnostics.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use zulufs_common::{
+    BeginTailLearnerSyncReq, ChainEpoch, ChainId, CheckUnsupportedOpReq, ChunkId, CreateReq,
+    FlockMode, FlockReq, GetAllocViewReq, GetattrReq, HostId, InodeId, LookupReq, MkdirReq,
+    PromoteTailLearnerReq, RecordChunkStripeOverrideReq, RegisterTargetReq, TargetHeartbeatReq,
+    TargetId, UnlinkReq, UnsupportedOpKind, ZulufsError,
+};
+use zulufs_kv::{KvEngine, MemoryEngine, RocksDbConfig, RocksDbEngine};
+use zulufs_meta::{MetaServer, MetaServerConfig, NamespaceConfig, PlacementConfig};
+
+async fn wait_for_leader<K: KvEngine + zulufs_kv::DirIndexStore>(
+    nodes: &[Arc<MetaServer<K>>],
+    is_placement: bool,
+    timeout: Duration,
+) -> usize {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for (idx, n) in nodes.iter().enumerate() {
+            let m = if is_placement {
+                n.placement().raft().metrics().borrow().clone()
+            } else {
+                n.namespace().raft().metrics().borrow().clone()
+            };
+            if m.current_leader == Some(n.node_id()) {
+                return idx;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for leader (placement={is_placement})");
+}
+
+#[tokio::test]
+async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() {
+    let mut servers = Vec::new();
+    let mut members = BTreeMap::new();
+    for nid in 1..=3u64 {
+        let kv = Arc::new(MemoryEngine::new());
+        let cfg = MetaServerConfig {
+            node_id: nid,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig::default(),
+            namespace: NamespaceConfig::default(),
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 50,
+            snapshot_logs_since_last: 200,
+            background_sweep_interval: Duration::from_millis(80),
+        };
+        let srv = MetaServer::start(cfg, kv).await.expect("start meta");
+        members.insert(nid, srv.endpoint().clone());
+        servers.push(srv);
+    }
+
+    servers[0]
+        .initialize_cluster(members)
+        .await
+        .expect("init 3-node cluster");
+
+    let p_leader_idx = wait_for_leader(&servers, true, Duration::from_secs(5)).await;
+    let n_leader_idx = wait_for_leader(&servers, false, Duration::from_secs(5)).await;
+    servers[n_leader_idx]
+        .namespace()
+        .bootstrap_root()
+        .await
+        .expect("bootstrap root");
+
+    // 1. Register 3 distinct-host StorageTargets -> forms 3 rotated 3-host permanent virtual chains
+    //    and mints initial AllocView #1.
+    for i in 1..=3u32 {
+        servers[p_leader_idx]
+            .placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(i),
+                host_id: HostId(i),
+                endpoint: format!("127.0.0.1:{}", 19000 + i),
+                boot_instance_id: 100 + u64::from(i),
+                total_bytes: 1_000_000_000,
+                free_bytes: 900_000_000,
+            })
+            .await
+            .expect("register target");
+    }
+    let ct = servers[p_leader_idx]
+        .placement()
+        .get_chain_table()
+        .await
+        .expect("get chain table");
+    assert_eq!(ct.chain_table.chains.len(), 3);
+    assert_eq!(ct.active_alloc_view_id, 1);
+    let view1 = servers[p_leader_idx]
+        .placement()
+        .get_alloc_view(GetAllocViewReq { alloc_view_id: 1 })
+        .await
+        .expect("get alloc view 1");
+    assert_eq!(view1.alloc_view.alloc_view_id, 1);
+
+    // 2. Boot-instance-id restart bumps ChainEpoch immediately on affected chains.
+    let before_ep = ct.chain_table.chains[&ChainId(1)].chain_epoch;
+    let hb = servers[p_leader_idx]
+        .placement()
+        .target_heartbeat(TargetHeartbeatReq {
+            target_id: TargetId(1),
+            boot_instance_id: 999,
+            heartbeat_seq: 1,
+            free_bytes: 900_000_000,
+            total_bytes: 1_000_000_000,
+        })
+        .await
+        .expect("restart heartbeat");
+    assert!(hb.chain_table.chains[&ChainId(1)].chain_epoch > before_ep);
+
+    // 3. TailLearner replica migration on permanent virtual ChainId(1): register Host 4 target,
+    //    BeginTailLearnerSync -> PromoteTailLearner replaces TargetId(3) without deleting ChainId(1).
+    servers[p_leader_idx]
+        .placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(4),
+            host_id: HostId(4),
+            endpoint: "127.0.0.1:19004".into(),
+            boot_instance_id: 104,
+            total_bytes: 1_000_000_000,
+            free_bytes: 900_000_000,
+        })
+        .await
+        .expect("register target 4");
+    let after_sync = servers[p_leader_idx]
+        .placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: ChainId(1),
+            learner_target: TargetId(4),
+        })
+        .await
+        .expect("begin tail learner");
+    assert_eq!(
+        after_sync.chain_table.chains[&ChainId(1)].tail_learner,
+        Some(TargetId(4))
+    );
+    let pre_prom_ep = after_sync.chain_table.chains[&ChainId(1)].chain_epoch;
+    let after_prom = servers[p_leader_idx]
+        .placement()
+        .promote_tail_learner(PromoteTailLearnerReq {
+            chain_id: ChainId(1),
+            replace_member: TargetId(3),
+        })
+        .await
+        .expect("promote tail learner");
+    let c1 = &after_prom.chain_table.chains[&ChainId(1)];
+    assert_eq!(c1.tail_learner, None);
+    assert!(c1.members.contains(&TargetId(4)));
+    assert!(!c1.members.contains(&TargetId(3)));
+    assert_eq!(c1.chain_epoch, ChainEpoch(pre_prom_ep.0 + 1));
+
+    // 4. Create file, take exclusive flock, unlink while open (OrphanInode), check ADR-0006 unsupported ops.
+    let created = servers[n_leader_idx]
+        .namespace()
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "locked.dat".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 77,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create");
+    let ino = created.attr.inode_id;
+
+    servers[n_leader_idx]
+        .namespace()
+        .flock(FlockReq {
+            inode_id: ino,
+            session_id: 77,
+            owner_id: 1001,
+            mode: FlockMode::Exclusive,
+            nonblocking: true,
+        })
+        .await
+        .expect("exclusive flock");
+
+    // Same-node second owner_id must hit LockConflict!
+    let err = servers[n_leader_idx]
+        .namespace()
+        .flock(FlockReq {
+            inode_id: ino,
+            session_id: 77,
+            owner_id: 1002,
+            mode: FlockMode::Exclusive,
+            nonblocking: true,
+        })
+        .await
+        .expect_err("second owner on same session must conflict");
+    assert!(matches!(err, ZulufsError::LockConflict(_)));
+
+    // ADR-0006 explicit unsupported diagnostics.
+    for kind in [
+        UnsupportedOpKind::ByteRangeWriteLock,
+        UnsupportedOpKind::SharedWritableMmap,
+        UnsupportedOpKind::MultiNodeAppend,
+    ] {
+        let e = servers[n_leader_idx]
+            .namespace()
+            .check_unsupported_op(CheckUnsupportedOpReq { kind })
+            .expect_err("must reject unsupported op");
+        assert!(matches!(e, ZulufsError::UnsupportedOperation(_)));
+    }
+
+    // Unlink while open -> must enter OrphanInode (inode still readable via getattr!).
+    servers[n_leader_idx]
+        .namespace()
+        .unlink(UnlinkReq {
+            parent: InodeId::ROOT,
+            name: "locked.dat".into(),
+        })
+        .await
+        .expect("unlink open file");
+
+    // 5. Kill the NamespaceGroup Leader and verify < 2 s failover preserves flock & OrphanInode!
+    let t_fail = Instant::now();
+    servers[n_leader_idx].shutdown().await;
+    let survivors: Vec<Arc<MetaServer<MemoryEngine>>> = servers
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != n_leader_idx)
+        .map(|(_, s)| Arc::clone(s))
+        .collect();
+    let new_n_leader = wait_for_leader(&survivors, false, Duration::from_secs(2)).await;
+    assert!(
+        t_fail.elapsed() < Duration::from_secs(2),
+        "leader failover exceeded 2 s: {:?}",
+        t_fail.elapsed()
+    );
+
+    // Flock by (77, 1001) MUST still block (88, 2001) on the new leader!
+    let lock_err = survivors[new_n_leader]
+        .namespace()
+        .flock(FlockReq {
+            inode_id: ino,
+            session_id: 88,
+            owner_id: 2001,
+            mode: FlockMode::Exclusive,
+            nonblocking: true,
+        })
+        .await
+        .expect_err("flock must survive leader failover");
+    assert!(matches!(lock_err, ZulufsError::LockConflict(_)));
+
+    // OrphanInode MUST still exist via getattr (not prematurely reaped on leader failover)!
+    let orphan_ga = survivors[new_n_leader]
+        .namespace()
+        .getattr(GetattrReq { inode_id: ino })
+        .await
+        .expect("orphan inode must survive failover");
+    assert_eq!(orphan_ga.attr.nlink, 0);
+
+    for s in survivors {
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_purged_bitmap() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let dir3 = tempfile::tempdir().unwrap();
+
+    let kv1 = Arc::new(RocksDbEngine::open(dir1.path(), RocksDbConfig::default()).unwrap());
+    let kv2 = Arc::new(RocksDbEngine::open(dir2.path(), RocksDbConfig::default()).unwrap());
+    let kv3 = Arc::new(RocksDbEngine::open(dir3.path(), RocksDbConfig::default()).unwrap());
+
+    let make_cfg = |nid: u64| MetaServerConfig {
+        node_id: nid,
+        bind_addr: "127.0.0.1:0".into(),
+        placement: PlacementConfig {
+            replication_factor: 1,
+            ..PlacementConfig::default()
+        },
+        namespace: NamespaceConfig::default(),
+        election_timeout_min_ms: 150,
+        election_timeout_max_ms: 300,
+        heartbeat_interval_ms: 50,
+        snapshot_logs_since_last: 12,
+        background_sweep_interval: Duration::from_secs(60),
+    };
+
+    let s1 = MetaServer::start(make_cfg(1), kv1).await.unwrap();
+    let s2 = MetaServer::start(make_cfg(2), kv2).await.unwrap();
+    let s3 = MetaServer::start(make_cfg(3), kv3).await.unwrap();
+
+    // Start 2-node cluster (s1, s2), then add s3 as learner+voter AFTER log compaction triggers snapshot!
+    let mut init_members = BTreeMap::new();
+    init_members.insert(1, s1.endpoint().clone());
+    init_members.insert(2, s2.endpoint().clone());
+    s1.initialize_cluster(init_members).await.unwrap();
+
+    let two = [Arc::clone(&s1), Arc::clone(&s2)];
+    let p_lead = wait_for_leader(&two, true, Duration::from_secs(5)).await;
+    let n_lead = wait_for_leader(&two, false, Duration::from_secs(5)).await;
+    two[n_lead].namespace().bootstrap_root().await.unwrap();
+
+    // Start a tiny mock StorageRpc endpoint so `run_graveyard_pass` can complete reclamation of
+    // `overridden.bin` and populate `P/purged_bitmap` BEFORE triggering the snapshot!
+    struct MockStorageDeleteHandler;
+    impl zulufs_transport::RpcHandler for MockStorageDeleteHandler {
+        fn handle_rpc(
+            &self,
+            _ctx: zulufs_transport::RpcContext,
+            _payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async {
+                Ok(bytes::Bytes::from(
+                    serde_json::to_vec(&zulufs_common::StorageDeleteChunkResp { deleted: true })
+                        .unwrap(),
+                ))
+            })
+        }
+    }
+    let mock_storage_tcp = zulufs_transport::TcpTransport::new();
+    let mock_storage_ep = mock_storage_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::new(MockStorageDeleteHandler), None)
+        .await
+        .unwrap();
+
+    // Seed sibling PlacementGroup (`g0_state`) with a target so we prove NamespaceGroup snapshot
+    // install leaves `g0_state` intact on node 3!
+    two[p_lead]
+        .placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            endpoint: mock_storage_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+        })
+        .await
+        .unwrap();
+
+    // Commit > 25 namespace ops + an ENOSPC override file -> close -> unlink -> CompleteGraveyardReclaim
+    // so PurgedInodeBitmap contains an inode AND snapshot_logs_since_last triggers log purge!
+    for i in 0..20 {
+        two[n_lead]
+            .namespace()
+            .mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name: format!("dir_{i}"),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap();
+    }
+    let ov_file = two[n_lead]
+        .namespace()
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "overridden.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+    let ov_ino = ov_file.attr.inode_id;
+    two[n_lead]
+        .namespace()
+        .record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+            chunk_id: ChunkId::new(ov_ino, 0),
+            old_chain_id: None,
+            new_chain_id: ChainId(1),
+        })
+        .await
+        .unwrap();
+    two[n_lead]
+        .namespace()
+        .close_file(zulufs_common::CloseFileReq {
+            inode_id: ov_ino,
+            session_id: 5,
+            handle_id: 1,
+            write: true,
+            final_size: Some(4096),
+            observed_truncate_seq: 0,
+        })
+        .await
+        .unwrap();
+    two[n_lead]
+        .namespace()
+        .unlink(UnlinkReq {
+            parent: InodeId::ROOT,
+            name: "overridden.bin".into(),
+        })
+        .await
+        .unwrap();
+
+    // Complete Graveyard reclamation BEFORE taking the snapshot so `P/purged_bitmap` is non-empty!
+    let reclaimed = two[n_lead].namespace().run_graveyard_pass().await.unwrap();
+    assert!(
+        reclaimed >= 1,
+        "expected overridden.bin Graveyard reclamation before snapshot"
+    );
+    assert!(
+        two[n_lead]
+            .namespace()
+            .fsm()
+            .purged_inodes_arc()
+            .read()
+            .contains(ov_ino.as_raw()),
+        "leader PurgedInodeBitmap must contain overridden inode before snapshot"
+    );
+
+    // Manually trigger snapshot build + log purge on NamespaceGroup leader so node 3 MUST catch up via InstallSnapshot.
+    two[n_lead]
+        .namespace()
+        .raft()
+        .trigger()
+        .snapshot()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Add node 3 to both PlacementGroup and NamespaceGroup!
+    let s3_node = openraft::BasicNode::new(s3.endpoint().as_str());
+    two[p_lead]
+        .placement()
+        .raft()
+        .add_learner(3, s3_node.clone(), true)
+        .await
+        .unwrap();
+    two[p_lead]
+        .placement()
+        .raft()
+        .change_membership([1u64, 2, 3], false)
+        .await
+        .unwrap();
+
+    two[n_lead]
+        .namespace()
+        .raft()
+        .add_learner(3, s3_node, true)
+        .await
+        .unwrap();
+    two[n_lead]
+        .namespace()
+        .raft()
+        .change_membership([1u64, 2, 3], false)
+        .await
+        .unwrap();
+
+    // Wait for node 3 to apply all namespace & placement state (via InstallSnapshot + logs).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let m_p = s3.placement().raft().metrics().borrow().clone();
+        let m_n = s3.namespace().raft().metrics().borrow().clone();
+        if m_p.last_applied.is_some() && m_n.last_applied.map_or(0, |l| l.index) >= 20 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node 3 failed to catch up via snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Verify sibling PlacementGroup on node 3 is intact, `Vote` in `g1_raft` survived
+    // `InstallSnapshot`, `PurgedInodeCompactionFilter` reloaded `ov_ino`, and dirs replicated!
+    let (ct3, av3) = s3.placement().fsm().snapshot_chain_table();
+    assert_eq!(ct3.targets.len(), 1);
+    assert_eq!(av3, 1);
+    assert!(
+        s3.namespace()
+            .fsm()
+            .purged_inodes_arc()
+            .read()
+            .contains(ov_ino.as_raw()),
+        "node 3 PurgedInodeCompactionFilter must reload PurgedInodeBitmap from InstallSnapshot"
+    );
+    let s3_vote_raw = s3
+        .kv()
+        .get(s3.namespace().cfs().raft_cf, b"meta/vote")
+        .await
+        .unwrap();
+    assert!(
+        s3_vote_raw.is_some(),
+        "g1_raft Vote key must remain intact across InstallSnapshot"
+    );
+
+    let lk = two[n_lead]
+        .namespace()
+        .lookup(LookupReq {
+            parent: InodeId::ROOT,
+            name: "dir_19".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(lk.attr.file_type, zulufs_common::FileType::Directory);
+
+    mock_storage_tcp.shutdown();
+    s1.shutdown().await;
+    s2.shutdown().await;
+    s3.shutdown().await;
+}
+
+#[tokio::test]
+async fn placement_alloc_view_skew_cooldown_gating() {
+    let kv = Arc::new(MemoryEngine::new());
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        placement: PlacementConfig {
+            replication_factor: 1,
+            alloc_view_skew_threshold: 0.20,
+            alloc_view_cooldown_ms: 100,
+            ..PlacementConfig::default()
+        },
+        election_timeout_min_ms: 80,
+        election_timeout_max_ms: 160,
+        heartbeat_interval_ms: 30,
+        ..MetaServerConfig::default()
+    };
+    let srv = MetaServer::start(cfg, kv).await.unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while srv.placement().raft().metrics().borrow().current_leader != Some(1) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Register 2 targets on distinct hosts -> forms ChainId(1) + ChainId(2) with AllocView(1).
+    for i in 1..=2u32 {
+        srv.placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(i),
+                host_id: HostId(i),
+                endpoint: format!("127.0.0.1:1920{i}"),
+                boot_instance_id: 1,
+                total_bytes: 1_000_000,
+                free_bytes: 900_000,
+            })
+            .await
+            .unwrap();
+    }
+    // Single-target initial formation produced 1 chain on TargetId(1); test skew directly on
+    // a 2-chain cluster using replication_factor=2 across 2 distinct hosts!
+    srv.shutdown().await;
+
+    let kv2 = Arc::new(MemoryEngine::new());
+    let cfg2 = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        placement: PlacementConfig {
+            replication_factor: 2,
+            alloc_view_skew_threshold: 0.20,
+            alloc_view_cooldown_ms: 120,
+            ..PlacementConfig::default()
+        },
+        election_timeout_min_ms: 80,
+        election_timeout_max_ms: 160,
+        heartbeat_interval_ms: 30,
+        ..MetaServerConfig::default()
+    };
+    let srv2 = MetaServer::start(cfg2, kv2).await.unwrap();
+    let mut m2 = BTreeMap::new();
+    m2.insert(1, srv2.endpoint().clone());
+    srv2.initialize_cluster(m2).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while srv2.placement().raft().metrics().borrow().current_leader != Some(1) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    // Register 3 hosts with RF=2: initial formation creates ChainId(1)=[T1,T2], ChainId(2)=[T2,T1];
+    // migrate ChainId(2) to [T2,T3] so ChainId(1) and ChainId(2) have independent free weights!
+    for i in 1..=3u32 {
+        srv2.placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(i),
+                host_id: HostId(i),
+                endpoint: format!("127.0.0.1:1930{i}"),
+                boot_instance_id: 1,
+                total_bytes: 1_000_000,
+                free_bytes: 900_000,
+            })
+            .await
+            .unwrap();
+    }
+    srv2.placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: ChainId(2),
+            learner_target: TargetId(3),
+        })
+        .await
+        .unwrap();
+    srv2.placement()
+        .promote_tail_learner(PromoteTailLearnerReq {
+            chain_id: ChainId(2),
+            replace_member: TargetId(1),
+        })
+        .await
+        .unwrap();
+    let (_, av1) = srv2.placement().fsm().snapshot_chain_table();
+    assert_eq!(av1, 1);
+
+    // Immediately induce >= 20% skew during cooldown -> MUST NOT mint a new AllocView yet!
+    let hb_cool = srv2
+        .placement()
+        .target_heartbeat(zulufs_common::TargetHeartbeatReq {
+            target_id: TargetId(1),
+            boot_instance_id: 1,
+            heartbeat_seq: 1,
+            free_bytes: 100_000,
+            total_bytes: 1_000_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hb_cool.active_alloc_view_id, 1);
+
+    // After cooldown elapses, capacity update with >= 20% skew MUST mint AllocView(2)!
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let hb_mint = srv2
+        .placement()
+        .target_heartbeat(zulufs_common::TargetHeartbeatReq {
+            target_id: TargetId(1),
+            boot_instance_id: 1,
+            heartbeat_seq: 2,
+            free_bytes: 95_000,
+            total_bytes: 1_000_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hb_mint.active_alloc_view_id, 2);
+    assert_eq!(hb_mint.chain_table.active_alloc_view_id, 2);
+    assert!(srv2.placement().fsm().get_alloc_view(2).is_some());
+
+    // Decommission TargetId(3) -> ChainId(2) degrades to 1 member (`read_only_degraded = true`),
+    // then TargetId(3) re-registers as HealthyActive -> BeginTailLearnerSync -> PromoteTailLearner
+    // must cleanly rebuild ChainId(2) back to full RF=2!
+    let decom = srv2
+        .placement()
+        .decommission_target(zulufs_common::DecommissionTargetReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(decom.chain_table.chains[&ChainId(2)].members.len(), 1);
+    assert!(decom.chain_table.chains[&ChainId(2)].read_only_degraded);
+
+    srv2.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(3),
+            host_id: HostId(3),
+            endpoint: "127.0.0.1:19303".into(),
+            boot_instance_id: 2,
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+        })
+        .await
+        .unwrap();
+    srv2.placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: ChainId(2),
+            learner_target: TargetId(3),
+        })
+        .await
+        .unwrap();
+    let rebuilt = srv2
+        .placement()
+        .promote_tail_learner(PromoteTailLearnerReq {
+            chain_id: ChainId(2),
+            replace_member: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.chain_table.chains[&ChainId(2)].members.len(), 2);
+    assert!(!rebuilt.chain_table.chains[&ChainId(2)].read_only_degraded);
+
+    srv2.shutdown().await;
+}

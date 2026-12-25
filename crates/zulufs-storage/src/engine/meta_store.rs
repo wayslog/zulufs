@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use zulufs_common::{CfId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError};
+use zulufs_common::{
+    CfId, ChainId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError,
+};
 use zulufs_kv::{CfOptions, KvEngine, KvWriteBatch, RmwOp, SliceSegMeta, SliceSegMetaDelta};
 
 /// Column family name for `LocalChunkMeta`, `SliceSegMeta`, and slice sequence watermarks.
@@ -27,6 +29,8 @@ pub const CHUNK_META_PREFIX: &[u8] = b"chk/";
 pub const SEG_META_PREFIX: &[u8] = b"seg_meta/";
 /// Prefix for per-slice monotonic `SliceSeq` watermark keys (`b"slice_seq/" + slice_id_u8`).
 pub const SLICE_SEQ_PREFIX: &[u8] = b"slice_seq/";
+/// Prefix for redirected-chunk target chain hints (`b"redir/" + chunk_id_be12`).
+pub const REDIRECT_HINT_PREFIX: &[u8] = b"redir/";
 
 const EPHEM_TAG_CHUNK_KV: u8 = b'K';
 const EPHEM_TAG_POSIX_CHUNK: u8 = b'C';
@@ -87,6 +91,15 @@ pub fn encode_slice_seq_key(slice_id: SliceId) -> [u8; SLICE_SEQ_KEY_LEN] {
     let mut out = [0u8; SLICE_SEQ_KEY_LEN];
     out[0..10].copy_from_slice(SLICE_SEQ_PREFIX);
     out[10] = slice_id.0;
+    out
+}
+
+/// Encodes a redirected-chunk target chain hint key (`b"redir/" + ChunkId::to_be_bytes()`).
+#[inline]
+pub fn encode_redirect_hint_key(chunk_id: ChunkId) -> [u8; 6 + ChunkId::ENCODED_LEN] {
+    let mut out = [0u8; 6 + ChunkId::ENCODED_LEN];
+    out[0..6].copy_from_slice(REDIRECT_HINT_PREFIX);
+    out[6..18].copy_from_slice(&chunk_id.to_be_bytes());
     out
 }
 
@@ -303,6 +316,37 @@ impl ChunkMetaStore {
     pub fn stage_delete_chunk_meta<B: KvWriteBatch>(&self, batch: &mut B, chunk_id: ChunkId) {
         let key = encode_chunk_meta_key(chunk_id);
         batch.delete(self.cfs.chunk_meta, &key);
+        let redir_key = encode_redirect_hint_key(chunk_id);
+        batch.delete(self.cfs.chunk_meta, &redir_key);
+    }
+
+    /// Stages a redirected-chunk target `ChainId` hint alongside `CHUNK_STATE_REDIRECTED_TOMBSTONE`.
+    pub fn stage_put_redirect_hint<B: KvWriteBatch>(
+        &self,
+        batch: &mut B,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+    ) {
+        let key = encode_redirect_hint_key(chunk_id);
+        batch.put(self.cfs.chunk_meta, &key, &new_chain_id.0.to_le_bytes());
+    }
+
+    /// Reads the redirected target `ChainId` hint for `chunk_id`, if present.
+    pub async fn get_redirect_hint<K: KvEngine>(
+        &self,
+        kv: &K,
+        chunk_id: ChunkId,
+    ) -> Result<Option<ChainId>> {
+        let key = encode_redirect_hint_key(chunk_id);
+        let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
+            return Ok(None);
+        };
+        if raw.len() != 4 {
+            return Ok(None);
+        }
+        Ok(Some(ChainId(u32::from_le_bytes(
+            raw[..4].try_into().expect("len 4"),
+        ))))
     }
 
     /// Stages an initial full-value `Put` for a newly created `SliceSegMeta`.

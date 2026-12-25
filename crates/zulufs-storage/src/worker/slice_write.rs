@@ -4,10 +4,10 @@
 use std::sync::atomic::Ordering;
 
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CRC_BLOCK_SIZE_BYTES, ChunkId,
-    ChunkVersion, LocalChunkMeta, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK,
-    SUBSLOT_256K_BYTES, ShadowSlotDesc, SliceSeq, SlotTier, TINY_KV_MAX_BYTES, ZulufsError,
-    compute_subblock_crc_vec,
+    CHUNK_SIZE_BYTES, CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE,
+    CHUNK_STATE_WRITE_FROZEN, CRC_BLOCK_SIZE_BYTES, ChunkId, ChunkVersion, LocalChunkMeta, Result,
+    SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, ShadowSlotDesc, SliceSeq,
+    SlotTier, TINY_KV_MAX_BYTES, ZulufsError, compute_subblock_crc_vec,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
@@ -18,8 +18,9 @@ use crate::engine::slot_allocator::{
 };
 use crate::worker::slice_state::{
     PendingReclaim, SliceRuntime, SliceState, TargetShared, align_up_4k, collect_meta_reclaims,
-    register_meta_owners, resolve_subblock_unit, slab_64m_data_offset, subblock_valid_len,
-    subslot_256k_data_offset, touched_subblock_mask, unit_2m_data_offset, validate_chunk_range,
+    collect_slot_reclaims, register_meta_owners, resolve_subblock_unit, slab_64m_data_offset,
+    subblock_valid_len, subslot_256k_data_offset, touched_subblock_mask, unit_2m_data_offset,
+    validate_chunk_range,
 };
 use crate::worker::types::{DurableWriteReq, DurableWriteResp};
 
@@ -36,6 +37,12 @@ pub(crate) async fn write_durable<K: KvEngine>(
         raw_write_end
     };
     req.checksums.verify(req.offset, &req.data)?;
+    if req.truncate_seq < req.min_valid_truncate_seq {
+        return Err(ZulufsError::StaleTruncateSeq {
+            expected_min: req.min_valid_truncate_seq,
+            actual: req.truncate_seq,
+        });
+    }
 
     // ADR-0001 / ADR-0010: bump mutation epoch synchronously BEFORE the first `.await`.
     slice.sync_state.lock().bump_epoch(req.chunk_id);
@@ -49,7 +56,7 @@ pub(crate) async fn write_durable<K: KvEngine>(
         .active_dirty
         .get(&req.chunk_id)
         .cloned();
-    let prior_meta = match cached_dirty {
+    let raw_prior_meta = match cached_dirty {
         Some(m) => Some(m),
         None => {
             shared
@@ -59,14 +66,49 @@ pub(crate) async fn write_durable<K: KvEngine>(
         }
     };
 
-    if let Some(ref m) = prior_meta
-        && (m.state_flags & CHUNK_STATE_DIRTY) != 0
-    {
-        return Err(ZulufsError::InvalidArgument(format!(
-            "chunk {:?} already has uncommitted Dirty version {:?}",
-            req.chunk_id, m.dirty_version
-        )));
-    }
+    let mut superseded_reclaims: Vec<PendingReclaim> = Vec::new();
+    let prior_meta = if let Some(m) = raw_prior_meta {
+        if (m.state_flags & (CHUNK_STATE_REDIRECTED_TOMBSTONE | CHUNK_STATE_WRITE_FROZEN)) != 0 {
+            let new_chain_id = shared
+                .meta_store
+                .get_redirect_hint(&*shared.kv, req.chunk_id)
+                .await?;
+            return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                chunk_id: req.chunk_id,
+                new_chain_id,
+            });
+        }
+        if req.truncate_seq < m.truncate_seq {
+            return Err(ZulufsError::StaleTruncateSeq {
+                expected_min: m.truncate_seq,
+                actual: req.truncate_seq,
+            });
+        }
+        if m.truncate_seq < req.min_valid_truncate_seq {
+            // Whole-tail chunk superseded by a newer `O(1)` truncate (`ADR-0009`): reclaim its
+            // old committed and any orphaned pre-truncate shadow slots strictly AFTER commit +
+            // Dekker `bump_epoch`, and treat as a fresh `v=1` write.
+            superseded_reclaims.extend(collect_meta_reclaims(req.chunk_id, &m));
+            if let Some(shadow) = &m.shadow_desc {
+                collect_slot_reclaims(
+                    shadow.shadow_tier,
+                    shadow.shadow_single_addr,
+                    &shadow.shadow_extent_runs,
+                    &mut superseded_reclaims,
+                );
+            }
+            None
+        } else if (m.state_flags & CHUNK_STATE_DIRTY) != 0 {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "chunk {:?} already has uncommitted Dirty version {:?}",
+                req.chunk_id, m.dirty_version
+            )));
+        } else {
+            Some(m)
+        }
+    } else {
+        None
+    };
 
     let new_seq = state.next_seq;
     let new_ver = ChunkVersion::new(req.chain_epoch, SliceSeq(new_seq));
@@ -130,12 +172,22 @@ pub(crate) async fn write_durable<K: KvEngine>(
             .await?;
 
         state.next_seq = new_seq.saturating_add(1);
-        if !req.commit_immediately {
-            slice
-                .sync_state
-                .lock()
-                .active_dirty
-                .insert(req.chunk_id, meta.clone());
+        {
+            let mut sync = slice.sync_state.lock();
+            if !req.commit_immediately {
+                sync.active_dirty.insert(req.chunk_id, meta.clone());
+            } else {
+                sync.active_dirty.remove(&req.chunk_id);
+            }
+            sync.bump_epoch(req.chunk_id);
+        }
+        if !superseded_reclaims.is_empty() {
+            state
+                .pending_reclaims
+                .entry(req.chunk_id)
+                .or_default()
+                .extend(superseded_reclaims);
+            shared.reap_unpinned_in_slice(slice, &mut state).await?;
         }
         shared
             .counters
@@ -241,11 +293,19 @@ pub(crate) async fn write_durable<K: KvEngine>(
     }
 
     state.next_seq = new_seq.saturating_add(1);
-    slice
-        .sync_state
-        .lock()
-        .active_dirty
-        .insert(req.chunk_id, dirty_meta);
+    {
+        let mut sync = slice.sync_state.lock();
+        sync.active_dirty.insert(req.chunk_id, dirty_meta);
+        sync.bump_epoch(req.chunk_id);
+    }
+    if !superseded_reclaims.is_empty() {
+        state
+            .pending_reclaims
+            .entry(req.chunk_id)
+            .or_default()
+            .extend(superseded_reclaims);
+        shared.reap_unpinned_in_slice(slice, &mut state).await?;
+    }
 
     if req.commit_immediately {
         let final_meta =
@@ -466,11 +526,12 @@ async fn stage_physical_shadow<K: KvEngine>(
         let full_overwrite = overlap_start == sb_start
             && overlap_end >= sb_start + new_sb_valid
             && overlap_end > overlap_start;
-        if existed_before && !full_overwrite {
-            if let Some(prev) = prior_meta {
-                hydrate_subblock_into(shared, state, chunk_id, prev, sb, &mut buf[..write_aligned])
-                    .await?;
-            }
+        if existed_before
+            && !full_overwrite
+            && let Some(prev) = prior_meta
+        {
+            hydrate_subblock_into(shared, state, chunk_id, prev, sb, &mut buf[..write_aligned])
+                .await?;
         }
 
         if overlap_end > overlap_start {
