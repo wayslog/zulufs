@@ -11,9 +11,7 @@ use parking_lot::RwLock;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 pub use zulufs_common::CfId;
-use zulufs_common::{
-    ChunkId, DirCursor, DirEntry, InodeId, Result, SegmentRole, ZulufsError,
-};
+use zulufs_common::{ChunkId, DirCursor, DirEntry, InodeId, Result, SegmentRole, ZulufsError};
 
 use crate::snapshot::SnapshotRecord;
 
@@ -213,38 +211,39 @@ impl SliceSegMetaDelta {
         }
         let tag = bytes[0];
         let arg = u64::from_le_bytes(bytes[4..12].try_into().expect("len 8"));
-        let delta = match tag {
-            Self::TAG_SET_256K => Self::SetBit256K(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("256K bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_CLEAR_256K => Self::ClearBit256K(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("256K bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_SET_2M => Self::SetBit2M(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("2M bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_CLEAR_2M => Self::ClearBit2M(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("2M bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_SET_64M => Self::SetBit64M(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("64M bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_CLEAR_64M => Self::ClearBit64M(u32::try_from(arg).map_err(|_| {
-                ZulufsError::Codec(format!("64M bit index {arg} overflows u32"))
-            })?),
-            Self::TAG_ADVANCE_ZERO_FRONTIER => Self::AdvanceZeroFrontier(arg),
-            Self::TAG_SET_SEGMENT_ROLE => {
-                let role_u8 = u8::try_from(arg).map_err(|_| {
-                    ZulufsError::Codec(format!("SegmentRole tag {arg} overflows u8"))
-                })?;
-                Self::SetSegmentRole(SegmentRole::try_from(role_u8)?)
-            }
-            other => {
-                return Err(ZulufsError::Codec(format!(
-                    "unknown SliceSegMetaDelta tag {other}"
-                )));
-            }
-        };
+        let delta =
+            match tag {
+                Self::TAG_SET_256K => Self::SetBit256K(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("256K bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_CLEAR_256K => Self::ClearBit256K(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("256K bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_SET_2M => Self::SetBit2M(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("2M bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_CLEAR_2M => Self::ClearBit2M(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("2M bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_SET_64M => Self::SetBit64M(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("64M bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_CLEAR_64M => Self::ClearBit64M(u32::try_from(arg).map_err(|_| {
+                    ZulufsError::Codec(format!("64M bit index {arg} overflows u32"))
+                })?),
+                Self::TAG_ADVANCE_ZERO_FRONTIER => Self::AdvanceZeroFrontier(arg),
+                Self::TAG_SET_SEGMENT_ROLE => {
+                    let role_u8 = u8::try_from(arg).map_err(|_| {
+                        ZulufsError::Codec(format!("SegmentRole tag {arg} overflows u8"))
+                    })?;
+                    Self::SetSegmentRole(SegmentRole::try_from(role_u8)?)
+                }
+                other => {
+                    return Err(ZulufsError::Codec(format!(
+                        "unknown SliceSegMetaDelta tag {other}"
+                    )));
+                }
+            };
         delta.validate()?;
         Ok(delta)
     }
@@ -335,7 +334,8 @@ impl SliceSegMeta {
     /// Returns whether `bit` (`0..65_536`) is set in `bitmap_256k`.
     #[inline]
     pub fn is_bit_256k_set(&self, bit: u32) -> bool {
-        bit < SLICE_SEG_BITS_256K && (self.bitmap_256k[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
+        bit < SLICE_SEG_BITS_256K
+            && (self.bitmap_256k[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
     }
 
     /// Returns whether `bit` (`0..8_192`) is set in `bitmap_2m`.
@@ -347,7 +347,8 @@ impl SliceSegMeta {
     /// Returns whether `bit` (`0..256`) is set in `bitmap_64m`.
     #[inline]
     pub fn is_bit_64m_set(&self, bit: u32) -> bool {
-        bit < SLICE_SEG_BITS_64M && (self.bitmap_64m[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
+        bit < SLICE_SEG_BITS_64M
+            && (self.bitmap_64m[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
     }
 
     /// Total set bits in `bitmap_256k`.
@@ -479,9 +480,9 @@ impl PurgedInodeDelta {
 
     /// Unions an encoded [`PurgedInodeDelta`] operand into `target`.
     pub fn apply_operand_to_treemap(bytes: &[u8], target: &mut RoaringTreemap) -> Result<()> {
-        let (&tag, rest) = bytes.split_first().ok_or_else(|| {
-            ZulufsError::Codec("empty PurgedInodeDelta operand".to_owned())
-        })?;
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| ZulufsError::Codec("empty PurgedInodeDelta operand".to_owned()))?;
         match tag {
             PURGED_INODE_LIST_TAG => {
                 if rest.len() < 4 {
@@ -522,9 +523,8 @@ impl PurgedInodeDelta {
 /// Serializes a persisted `PurgedInodeBitmap` (`RoaringTreemap`) base value.
 pub fn encode_purged_inode_bitmap(map: &RoaringTreemap) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(map.serialized_size());
-    map.serialize_into(&mut out).map_err(|e| {
-        ZulufsError::Codec(format!("failed to encode PurgedInodeBitmap: {e}"))
-    })?;
+    map.serialize_into(&mut out)
+        .map_err(|e| ZulufsError::Codec(format!("failed to encode PurgedInodeBitmap: {e}")))?;
     Ok(out)
 }
 
@@ -533,9 +533,8 @@ pub fn decode_purged_inode_bitmap(bytes: &[u8]) -> Result<RoaringTreemap> {
     if bytes.is_empty() {
         return Ok(RoaringTreemap::new());
     }
-    RoaringTreemap::deserialize_from(bytes).map_err(|e| {
-        ZulufsError::Codec(format!("failed to decode PurgedInodeBitmap: {e}"))
-    })
+    RoaringTreemap::deserialize_from(bytes)
+        .map_err(|e| ZulufsError::Codec(format!("failed to decode PurgedInodeBitmap: {e}")))
 }
 
 /// Validates that `operand` is a well-formed payload for `op` and returns the logical delta count.
@@ -658,7 +657,9 @@ impl KvCompactionFilter for PurgedInodeCompactionFilter {
         let Some(chunk_id) = decode_chunk_stripe_key(key, self.chunk_stripe_tag) else {
             return false;
         };
-        self.purged_inodes.read().contains(chunk_id.inode_id.as_raw())
+        self.purged_inodes
+            .read()
+            .contains(chunk_id.inode_id.as_raw())
     }
 }
 
@@ -801,11 +802,7 @@ pub trait KvEngine: Send + Sync + 'static {
     type Batch: KvWriteBatch;
 
     /// Creates a new column family with the specified storage policy (idempotent if already open with identical options).
-    fn create_cf(
-        &self,
-        name: &str,
-        opts: CfOptions,
-    ) -> impl Future<Output = Result<CfId>> + Send;
+    fn create_cf(&self, name: &str, opts: CfOptions) -> impl Future<Output = Result<CfId>> + Send;
 
     /// Returns the [`CfId`] of an existing column family by name, if present.
     fn open_cf(&self, name: &str) -> Option<CfId>;

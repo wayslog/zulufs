@@ -150,7 +150,7 @@ impl StorageTargetConfig {
             ephemeral_segment_bytes: 256 * 1024 * 1024,
             direct_io: true,
             sync_wal: true,
-            sync_data_on_write: false,
+            sync_data_on_write: true,
             buffer_pool_config: BufferPoolConfig::default(),
             rocksdb_config: RocksDbConfig::default(),
         }
@@ -166,8 +166,7 @@ impl StorageTargetConfig {
         let slabs_per_segment: u32 = 4;
         // 8 slabs (512 MiB) per slice * 16 slices = 8 GiB ChunkEngine pool + 512 MiB XFS headroom.
         let xfs_headroom_min_bytes = 512 * 1024 * 1024u64;
-        let chunk_pool_bytes =
-            u64::from(virtual_slices) * 8u64 * CHUNK_SIZE_BYTES as u64;
+        let chunk_pool_bytes = u64::from(virtual_slices) * 8u64 * CHUNK_SIZE_BYTES as u64;
         let total_drive_bytes = chunk_pool_bytes + xfs_headroom_min_bytes;
 
         Self {
@@ -267,7 +266,8 @@ impl StorageTargetConfig {
 
     /// Maximum number of durable `64 MiB` slabs each virtual slice is permitted to allocate.
     pub fn max_durable_slabs_per_slice(&self) -> u32 {
-        let slice_bytes = self.chunk_engine_capacity_bytes() / u64::from(self.virtual_slices.max(1));
+        let slice_bytes =
+            self.chunk_engine_capacity_bytes() / u64::from(self.virtual_slices.max(1));
         (slice_bytes / CHUNK_SIZE_BYTES as u64).min(u64::from(u32::MAX)) as u32
     }
 
@@ -371,7 +371,9 @@ impl SegmentFile {
         while offset < crc_raw_bytes {
             let chunk_len = ((crc_raw_bytes - offset) as usize).min(buf.capacity());
             let aligned_len = chunk_len.next_multiple_of(CRC_BLOCK_SIZE_BYTES);
-            let n = file.read_fixed(offset, &mut buf, aligned_len).await?;
+            let (returned, read_res) = file.read_fixed(offset, buf, aligned_len).await;
+            buf = returned;
+            let n = read_res?;
             let valid_bytes = n.min(chunk_len);
             let start_idx = (offset / 4) as usize;
             for (i, word) in buf[..valid_bytes].chunks_exact(4).enumerate() {
@@ -406,28 +408,28 @@ impl SegmentFile {
         &self.counters
     }
 
-    /// Reads a `4 KiB`-aligned data region directly into `buf` in a **single `1.0x` disk read**
-    /// (`0` extra CRC disk reads) and verifies every `4 KiB` block against the in-RAM CRC mirror.
+    /// Reads a `4 KiB`-aligned data region directly into owned `buf` in a **single `1.0x` disk
+    /// read** (`0` extra CRC disk reads), verifies every `4 KiB` block against the in-RAM CRC
+    /// mirror, and returns the populated `FixedBufMut`.
     pub async fn read_blocks_verified(
         &self,
         data_offset: u64,
-        buf: &mut FixedBufMut,
+        buf: FixedBufMut,
         len: usize,
-    ) -> Result<()> {
+    ) -> Result<FixedBufMut> {
         if len == 0 {
-            return Ok(());
+            return Ok(buf);
         }
         self.validate_aligned_data_range(data_offset, len)?;
 
         let file_off = self.layout.data_file_offset(data_offset);
-        let n = self.file.read_fixed(file_off, buf, len).await?;
+        let (buf, read_res) = self.file.read_fixed(file_off, buf, len).await;
+        let n = read_res?;
         self.counters.data_reads.fetch_add(1, Ordering::Relaxed);
         if n < len {
             return Err(ZulufsError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "short segment read at offset {file_off}: expected {len} B, got {n} B"
-                ),
+                format!("short segment read at offset {file_off}: expected {len} B, got {n} B"),
             )));
         }
 
@@ -446,7 +448,7 @@ impl SegmentFile {
                 });
             }
         }
-        Ok(())
+        Ok(buf)
     }
 
     /// Writes a `4 KiB`-aligned data slice to disk, updates the in-RAM `CRC32C` mirror, and

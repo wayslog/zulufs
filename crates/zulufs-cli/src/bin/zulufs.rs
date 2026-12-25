@@ -10,7 +10,10 @@ use zulufs_cli::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "zulufs", about = "ZuluFS CLI and M1 engine micro-benchmark suite")]
+#[command(
+    name = "zulufs",
+    about = "ZuluFS CLI and M1 engine micro-benchmark suite"
+)]
 struct Cli {
     #[command(subcommand)]
     command: TopCommand,

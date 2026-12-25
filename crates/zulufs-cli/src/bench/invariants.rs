@@ -57,7 +57,12 @@ async fn check_tiny_kv_v1_and_v2_promotion(dir: &Path) -> Result<String> {
 
     let patch = vec![0x7Au8; 512];
     let r2 = target
-        .write_durable(DurableWriteReq::new(cid, ChainEpoch(1), 4000, patch.clone()))
+        .write_durable(DurableWriteReq::new(
+            cid,
+            ChainEpoch(1),
+            4000,
+            patch.clone(),
+        ))
         .await?;
     let m2 = target.metrics().await;
 

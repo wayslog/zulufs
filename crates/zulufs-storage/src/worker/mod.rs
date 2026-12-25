@@ -23,9 +23,7 @@ use zulufs_kv::{KvEngine, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{ChunkMetaStore, EphemeralKey};
 use crate::engine::segment::StorageTargetConfig;
-use crate::engine::slot_allocator::{
-    EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator,
-};
+use crate::engine::slot_allocator::{EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator};
 use crate::engine::tiny_kv_store::TinyKvStore;
 use crate::engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
 use crate::worker::slice_state::{
@@ -71,7 +69,10 @@ impl<K: KvEngine> StorageTarget<K> {
         config.validate()?;
         std::fs::create_dir_all(&config.root_dir)?;
         let layout = config.segment_layout()?;
-        let pool = AlignedBufferPool::new(config.buffer_pool_config)?;
+        let pool = match driver.registered_pool() {
+            Some(registered) => registered.clone(),
+            None => AlignedBufferPool::new(config.buffer_pool_config)?,
+        };
         let (meta_store, cfs) = ChunkMetaStore::initialize(&*kv).await?;
         let tiny_kv = TinyKvStore::new(cfs.tiny_kv);
 
@@ -104,9 +105,7 @@ impl<K: KvEngine> StorageTarget<K> {
             let worker_id = idx % config.workers;
             let persisted_seq = meta_store.load_slice_seq_watermark(&*kv, slice_id).await?;
             // Seed monotonic SliceSeq strictly above both `kv.latest_sequence_number()` and persisted watermark.
-            let next_seq = persisted_seq
-                .max(initial_kv_sequence)
-                .saturating_add(1);
+            let next_seq = persisted_seq.max(initial_kv_sequence).saturating_add(1);
 
             let allocator = SliceAllocator::recover_from_seg_metas(
                 slice_id,
@@ -128,13 +127,12 @@ impl<K: KvEngine> StorageTarget<K> {
                 unit_owner_2m: HashMap::new(),
                 unit_owner_256k: HashMap::new(),
                 owners_hydrated: recovered_segments == 0,
-                dirty_new_logical_len: HashMap::new(),
             };
 
             slices.push(Arc::new(SliceRuntime {
                 slice_id,
                 worker_id,
-                sync_state: SyncMutex::new(SliceEpochTable::default()),
+                sync_state: Arc::new(SyncMutex::new(SliceEpochTable::default())),
                 state: AsyncMutex::new(slice_state),
             }));
         }
@@ -305,7 +303,8 @@ impl<K: KvEngine> StorageTarget<K> {
             if remaining == 0 {
                 break;
             }
-            let r = slice_ops::evacuate_sparse_slabs_in_slice(&self.shared, slice, remaining).await?;
+            let r =
+                slice_ops::evacuate_sparse_slabs_in_slice(&self.shared, slice, remaining).await?;
             total.slabs_reclaimed += r.slabs_reclaimed;
             total.units_relocated += r.units_relocated;
             total.slabs_skipped_pinned += r.slabs_skipped_pinned;
@@ -471,7 +470,11 @@ impl<K: KvEngine> StorageTarget<K> {
             tiny_kv_deletes: self.shared.tiny_kv.deletes(),
             durable_writes: self.shared.counters.durable_writes.load(Ordering::Relaxed),
             durable_reads: self.shared.counters.durable_reads.load(Ordering::Relaxed),
-            ephemeral_writes: self.shared.counters.ephemeral_writes.load(Ordering::Relaxed),
+            ephemeral_writes: self
+                .shared
+                .counters
+                .ephemeral_writes
+                .load(Ordering::Relaxed),
             ephemeral_reads: self.shared.counters.ephemeral_reads.load(Ordering::Relaxed),
             ephemeral_digest_mismatches: self
                 .shared
@@ -523,9 +526,9 @@ fn mark_seg_delta(
     seg_id: u16,
     delta: SliceSegMetaDelta,
 ) -> Result<()> {
-    let seg = expected
-        .entry((sid, seg_id))
-        .or_insert_with(|| SliceSegMeta::new(u32::from(seg_id), zulufs_common::SegmentRole::Durable));
+    let seg = expected.entry((sid, seg_id)).or_insert_with(|| {
+        SliceSegMeta::new(u32::from(seg_id), zulufs_common::SegmentRole::Durable)
+    });
     seg.apply_delta(delta)
 }
 
@@ -541,7 +544,12 @@ fn apply_chunk_bits(
         match tier {
             SlotTier::SubSlot256K => {
                 if let Some(a) = single {
-                    mark_seg_delta(expected, sid, a.segment_id, SliceSegMetaDelta::SetBit256K(a.unit_index))?;
+                    mark_seg_delta(
+                        expected,
+                        sid,
+                        a.segment_id,
+                        SliceSegMetaDelta::SetBit256K(a.unit_index),
+                    )?;
                     mark_seg_delta(
                         expected,
                         sid,
@@ -557,14 +565,21 @@ fn apply_chunk_bits(
                             expected,
                             sid,
                             run.segment_id,
-                            SliceSegMetaDelta::SetBit2M(u32::from(run.start_2m_unit) + u32::from(i)),
+                            SliceSegMetaDelta::SetBit2M(
+                                u32::from(run.start_2m_unit) + u32::from(i),
+                            ),
                         )?;
                     }
                 }
             }
             SlotTier::Large64M => {
                 if let Some(a) = single {
-                    mark_seg_delta(expected, sid, a.segment_id, SliceSegMetaDelta::SetBit64M(a.unit_index))?;
+                    mark_seg_delta(
+                        expected,
+                        sid,
+                        a.segment_id,
+                        SliceSegMetaDelta::SetBit64M(a.unit_index),
+                    )?;
                 }
             }
             _ => {}

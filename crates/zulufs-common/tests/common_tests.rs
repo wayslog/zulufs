@@ -524,6 +524,8 @@ proptest! {
             Some(ShadowSlotDesc {
                 shadow_tier: SlotTier::Medium2M,
                 shadow_subblock_mask: dirty_bm,
+                shadow_logical_byte_len: logical_len,
+                shadow_truncate_seq: trunc_seq,
                 shadow_single_addr: None,
                 shadow_extent_runs: vec![ExtentRun {
                     segment_id: 7,
@@ -569,5 +571,19 @@ proptest! {
         corrupted[idx] ^= 1u8 << flip_bit;
         prop_assert_ne!(crc32c_block_4k(&corrupted), orig_block_crc);
         prop_assert_ne!(crc32c_exact(&corrupted), orig_exact_crc);
+    }
+
+    #[test]
+    fn prop_dir_cursor_strict_lexicographic_order(
+        h1 in any::<u16>(),
+        p1 in any::<u32>(),
+        t1 in 0u16..=MAX_DIR_CURSOR_TIE_IDX,
+        h2 in any::<u16>(),
+        p2 in any::<u32>(),
+        t2 in 0u16..=MAX_DIR_CURSOR_TIE_IDX,
+    ) {
+        let c1 = DirCursor::encode(h1, p1, t1).unwrap();
+        let c2 = DirCursor::encode(h2, p2, t2).unwrap();
+        prop_assert_eq!((h1, p1, t1).cmp(&(h2, p2, t2)), c1.cmp(&c2));
     }
 }

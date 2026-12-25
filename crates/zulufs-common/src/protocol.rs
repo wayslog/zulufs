@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZulufsError};
-use crate::ids::{
-    ChainEpoch, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq,
-};
+use crate::ids::{ChainEpoch, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq};
 
 /// Wire frame magic bytes (`"ZULU"` = `0x5A55_4C55`).
 pub const WIRE_FRAME_MAGIC: u32 = 0x5A55_4C55;
@@ -319,6 +317,8 @@ impl ExtentRun {
 pub struct ShadowSlotDesc {
     pub shadow_tier: SlotTier,
     pub shadow_subblock_mask: u32,
+    pub shadow_logical_byte_len: u32,
+    pub shadow_truncate_seq: u32,
     pub shadow_single_addr: Option<PhysicalSlotAddr>,
     pub shadow_extent_runs: Vec<ExtentRun>,
 }
@@ -337,6 +337,8 @@ impl ShadowSlotDesc {
         out.push(self.shadow_extent_runs.len() as u8);
         out.push(0); // reserved
         out.extend_from_slice(&self.shadow_subblock_mask.to_le_bytes());
+        out.extend_from_slice(&self.shadow_logical_byte_len.to_le_bytes());
+        out.extend_from_slice(&self.shadow_truncate_seq.to_le_bytes());
         if let Some(addr) = self.shadow_single_addr {
             out.extend_from_slice(&addr.to_bytes());
         }
@@ -348,7 +350,7 @@ impl ShadowSlotDesc {
 
     /// Decodes from `bytes`, returning `(desc, bytes_consumed)`.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize)> {
-        if bytes.len() < 8 {
+        if bytes.len() < 16 {
             return Err(ZulufsError::Codec(
                 "truncated ShadowSlotDesc header".to_owned(),
             ));
@@ -362,7 +364,9 @@ impl ShadowSlotDesc {
             )));
         }
         let shadow_subblock_mask = u32::from_le_bytes(bytes[4..8].try_into().expect("len 4"));
-        let mut cursor = 8;
+        let shadow_logical_byte_len = u32::from_le_bytes(bytes[8..12].try_into().expect("len 4"));
+        let shadow_truncate_seq = u32::from_le_bytes(bytes[12..16].try_into().expect("len 4"));
+        let mut cursor = 16;
         let shadow_single_addr = if has_single_addr {
             let slice = bytes
                 .get(cursor..cursor + PhysicalSlotAddr::ENCODED_LEN)
@@ -378,9 +382,9 @@ impl ShadowSlotDesc {
         };
 
         let runs_bytes = run_count * ExtentRun::ENCODED_LEN;
-        let runs_slice = bytes.get(cursor..cursor + runs_bytes).ok_or_else(|| {
-            ZulufsError::Codec("truncated ShadowSlotDesc extent runs".to_owned())
-        })?;
+        let runs_slice = bytes
+            .get(cursor..cursor + runs_bytes)
+            .ok_or_else(|| ZulufsError::Codec("truncated ShadowSlotDesc extent runs".to_owned()))?;
         cursor += runs_bytes;
 
         let mut shadow_extent_runs = Vec::with_capacity(run_count);
@@ -392,6 +396,8 @@ impl ShadowSlotDesc {
             Self {
                 shadow_tier,
                 shadow_subblock_mask,
+                shadow_logical_byte_len,
+                shadow_truncate_seq,
                 shadow_single_addr,
                 shadow_extent_runs,
             },
@@ -538,6 +544,16 @@ impl LocalChunkMeta {
 
         let mut cursor = LOCAL_CHUNK_META_FAST_PATH_LEN;
         let mut extent_runs = Vec::with_capacity(run_count);
+        if tier == SlotTier::Medium2M && has_single_addr {
+            return Err(ZulufsError::Codec(
+                "LocalChunkMeta Medium2M cannot set has_single_addr".to_owned(),
+            ));
+        }
+        if tier != SlotTier::Medium2M && run_count > 0 {
+            return Err(ZulufsError::Codec(format!(
+                "LocalChunkMeta tier {tier:?} cannot carry {run_count} extent_runs"
+            )));
+        }
         let single_slot_addr = if tier == SlotTier::Medium2M {
             if run_count >= 1 {
                 extent_runs.push(ExtentRun::from_bytes(bytes[52..58].try_into().expect("6")));

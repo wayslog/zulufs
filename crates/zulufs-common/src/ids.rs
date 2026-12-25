@@ -26,11 +26,15 @@ pub const DEFAULT_VIRTUAL_SLICES: u8 = 16;
 pub const MAX_LOCAL_INODE_SEQ: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// 16-bit Namespace Group home shard identifier embedded in [`InodeId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct HomeShardId(pub u16);
 
 /// 64-bit home-shard-encoded inode identifier: `[16-bit HomeShardId | 48-bit LocalSeq]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct InodeId(pub u64);
 
 impl InodeId {
@@ -79,31 +83,45 @@ impl fmt::Display for InodeId {
 }
 
 /// Physical NVMe `Storage Target` identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct TargetId(pub u32);
 
 /// Physical storage host identifier (used to enforce cross-host CRAQ placement).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct HostId(pub u32);
 
 /// Physical rack identifier (used for cross-rack witnessing and rack-bounce exemptions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct RackId(pub u16);
 
 /// Permanent virtual `CRAQ Chain` identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ChainId(pub u32);
 
 /// Dynamic `ColumnFamily` handle inside `zulufs-kv`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct CfId(pub u32);
 
 /// Virtual allocator slice identifier (`0..V`, default `V = 16`) within a `Storage Target`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct SliceId(pub u8);
 
 /// Logical Chunk address `(InodeId, chunk_index)` with an exact 12-byte big-endian key codec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ChunkId {
     pub inode_id: InodeId,
     pub chunk_index: u32,
@@ -163,15 +181,21 @@ impl ChunkId {
 }
 
 /// Monotonically increasing CRAQ membership fencing epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ChainEpoch(pub u64);
 
 /// Never-resetting per-slice 64-bit monotonic mutation sequence number stamped by `Head`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct SliceSeq(pub u64);
 
 /// Lexicographically ordered `(ChainEpoch, SliceSeq)` chunk mutation version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ChunkVersion {
     pub epoch: ChainEpoch,
     pub seq: SliceSeq,
@@ -227,15 +251,21 @@ impl ChunkVersion {
 }
 
 /// Mount-Daemon-injected tenant namespace identifier for `Chunk KV`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct KvNamespaceId(pub u64);
 
 /// Model weight/dtype/TP geometry layout salt for `Chunk KV`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ModelLayoutSalt(pub u64);
 
 /// 256-bit (`32 B`) composite content-addressed key for `Ephemeral1NoFsync` `Chunk KV`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct ChunkKvKey {
     pub namespace_id: KvNamespaceId,
     pub model_layout_salt: ModelLayoutSalt,

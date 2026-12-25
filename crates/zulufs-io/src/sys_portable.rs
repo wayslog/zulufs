@@ -12,9 +12,7 @@ use zulufs_common::{Result, ZulufsError};
 
 use crate::buffer_pool::{FixedBufMut, FixedBufSlice};
 use crate::core_affinity::available_cores;
-use crate::driver::{
-    IoCompletion, ReadFixedFuture, SendMutPtr, SyncDataFuture, WriteFixedFuture,
-};
+use crate::driver::{IoCompletion, ReadFixedFuture, SyncDataFuture, WriteFixedFuture};
 
 /// Configuration for [`PortableIoDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,20 +36,20 @@ enum IoTask {
     Read {
         file: Arc<File>,
         file_offset: u64,
-        ptr: SendMutPtr,
+        buf: FixedBufMut,
         len: usize,
-        completion: Arc<IoCompletion<usize>>,
+        completion: Arc<IoCompletion<(FixedBufMut, Result<usize>)>>,
     },
     Write {
         file: Arc<File>,
         file_offset: u64,
         buf: FixedBufSlice,
         len: usize,
-        completion: Arc<IoCompletion<()>>,
+        completion: Arc<IoCompletion<Result<()>>>,
     },
     SyncData {
         file: Arc<File>,
-        completion: Arc<IoCompletion<()>>,
+        completion: Arc<IoCompletion<Result<()>>>,
     },
 }
 
@@ -164,23 +162,22 @@ impl PortableIoDriver {
         })
     }
 
-    pub(crate) fn submit_read<'a>(
+    pub(crate) fn submit_read(
         &self,
         file: Arc<File>,
         file_offset: u64,
-        buf: &'a mut FixedBufMut,
+        buf: FixedBufMut,
         len: usize,
-    ) -> ReadFixedFuture<'a> {
+    ) -> ReadFixedFuture {
         let completion = IoCompletion::new();
-        let ptr = SendMutPtr(buf.as_mut_ptr());
         self.handle.shared.enqueue(IoTask::Read {
             file,
             file_offset,
-            ptr,
+            buf,
             len,
             completion: Arc::clone(&completion),
         });
-        ReadFixedFuture::pending(buf, completion)
+        ReadFixedFuture::pending(completion)
     }
 
     pub(crate) fn submit_write(
@@ -231,12 +228,12 @@ fn worker_loop(shared: Arc<PortableQueueShared>) {
             IoTask::Read {
                 file,
                 file_offset,
-                ptr,
+                mut buf,
                 len,
                 completion,
             } => {
-                let res = pread_exact_or_eof(&file, ptr, len, file_offset);
-                completion.complete(res);
+                let res = pread_exact_or_eof(&file, &mut buf, len, file_offset);
+                completion.complete((buf, res));
             }
             IoTask::Write {
                 file,
@@ -258,20 +255,25 @@ fn worker_loop(shared: Arc<PortableQueueShared>) {
     }
 }
 
-fn pread_exact_or_eof(file: &File, ptr: SendMutPtr, len: usize, file_offset: u64) -> Result<usize> {
+fn pread_exact_or_eof(
+    file: &File,
+    buf: &mut FixedBufMut,
+    len: usize,
+    file_offset: u64,
+) -> Result<usize> {
     let fd = file.as_raw_fd();
+    let ptr = buf.as_mut_ptr();
     let mut done = 0usize;
     while done < len {
         let off = i64::try_from(file_offset.saturating_add(done as u64)).map_err(|_| {
             ZulufsError::InvalidArgument("file offset exceeds libc::off_t range".into())
         })?;
-        // SAFETY: `ptr.0` points to a valid exclusive `FixedBufMut` allocation of at least `len`
-        // bytes whose borrow is held alive by `ReadFixedFuture` until `completion.complete(...)`
-        // runs; `done < len` guarantees `ptr.0.add(done)` and `len - done` stay in bounds.
+        // SAFETY: `buf` is exclusively owned by this worker for the full `pread` duration and
+        // `len <= buf.capacity()`, so `ptr.add(done)` and `len - done` stay strictly in bounds.
         let rc = unsafe {
             libc::pread(
                 fd,
-                ptr.0.add(done).cast::<libc::c_void>(),
+                ptr.add(done).cast::<libc::c_void>(),
                 len - done,
                 off as libc::off_t,
             )
@@ -381,7 +383,9 @@ mod tests {
         let driver = IoDriver::Portable(portable);
         let file = driver.open_segment(&path, 8192, false).unwrap();
 
-        let mut buf = pool.alloc(HopChannel::ClientHop1, BufClass::Size16K).unwrap();
+        let mut buf = pool
+            .alloc(HopChannel::ClientHop1, BufClass::Size16K)
+            .unwrap();
         buf[..4096].fill(0xCD);
         let slice = buf.freeze_len(4096).unwrap();
         file.write_fixed(0, &slice, 4096).await.unwrap();

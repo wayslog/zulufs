@@ -86,7 +86,9 @@ async fn bench_kv_engine(dir: &Path, cfg: &EngineBenchConfig) -> Result<KvBenchR
         };
         let kv = RocksDbEngine::open(&raw_kv_dir, rdb_cfg)?;
         let cf_meta = kv.create_cf(CF_CHUNK_META, CfOptions::point_meta()).await?;
-        let cf_tiny = kv.create_cf(CF_TINY_KV, CfOptions::isolated_payload()).await?;
+        let cf_tiny = kv
+            .create_cf(CF_TINY_KV, CfOptions::isolated_payload())
+            .await?;
 
         // Seed hot point keys so synchronous BlockCache/MemTable fast path is warmed.
         let num_keys = ops.clamp(64, 1024);
@@ -220,14 +222,19 @@ async fn bench_chunk_engine(dir: &Path, cfg: &EngineBenchConfig) -> Result<Chunk
         quotas: None,
     })?;
     let raw_read_path = dir.join("raw_rand_read.dat");
-    let raw_read_file = DirectFile::open_segment(&raw_read_path, RAND_READ_REGION_BYTES as u64, true)?;
+    let raw_read_file =
+        DirectFile::open_segment(&raw_read_path, RAND_READ_REGION_BYTES as u64, true)?;
     {
         let mut wbuf = pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)?;
         wbuf.fill(0x4Eu8);
         let wslice = wbuf.freeze();
         for blk in 0..(RAND_READ_REGION_BYTES / SUBBLOCK_SIZE_BYTES) {
             raw_read_file
-                .write_fixed((blk * SUBBLOCK_SIZE_BYTES) as u64, &wslice, SUBBLOCK_SIZE_BYTES)
+                .write_fixed(
+                    (blk * SUBBLOCK_SIZE_BYTES) as u64,
+                    &wslice,
+                    SUBBLOCK_SIZE_BYTES,
+                )
                 .await?;
         }
     }
@@ -273,9 +280,11 @@ async fn bench_chunk_engine(dir: &Path, cfg: &EngineBenchConfig) -> Result<Chunk
     let t_base_read = Instant::now();
     for &off in &offsets {
         let t0 = Instant::now();
-        let n = raw_read_file
-            .read_fixed(u64::from(off), &mut rbuf, CRC_BLOCK_SIZE_BYTES)
-            .await?;
+        let (returned, read_res) = raw_read_file
+            .read_fixed(u64::from(off), rbuf, CRC_BLOCK_SIZE_BYTES)
+            .await;
+        rbuf = returned;
+        let n = read_res?;
         base_read_samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
         if n != CRC_BLOCK_SIZE_BYTES {
             return Err(ZulufsError::InvalidArgument(

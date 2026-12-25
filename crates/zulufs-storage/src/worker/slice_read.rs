@@ -2,12 +2,13 @@
 //! `1.0x` single-I/O `CRC32C` verification, and strict `(logical_byte_len, subblock_valid_bitmap)`
 //! masking) plus `4 KiB`-aligned Ephemeral FIFO spill ring with whole-block `xxh3_64` verification.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use zulufs_common::{
-    CRC_BLOCK_SIZE_BYTES, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError,
-    ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
+    CRC_BLOCK_SIZE_BYTES, ChunkVersion, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier,
+    ZulufsError, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -35,7 +36,23 @@ pub(crate) async fn read_range<K: KvEngine>(
     let _ = validate_chunk_range(req.offset, req.len as usize)?;
 
     // ADR-0001 / ADR-0010 cold-SST `.await` epoch verification loop.
-    let (meta, _dma_lease) = acquire_epoch_verified_meta_and_pin(shared, slice, req.chunk_id).await?;
+    let (meta, _dma_lease) =
+        acquire_epoch_verified_meta_and_pin(shared, slice, req.chunk_id).await?;
+
+    // Uncommitted v==1 chunks (`committed_version == ZERO`) expose clean empty state consistently.
+    if meta.committed_version == ChunkVersion::ZERO {
+        shared
+            .counters
+            .durable_reads
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(ReadRangeResp {
+            chunk_id: req.chunk_id,
+            committed_version: ChunkVersion::ZERO,
+            tier: SlotTier::Empty,
+            logical_byte_len: 0,
+            data: Bytes::new(),
+        });
+    }
 
     let logical_len = meta.logical_byte_len;
     let start = (req.offset as usize).min(logical_len as usize);
@@ -44,7 +61,10 @@ pub(crate) async fn read_range<K: KvEngine>(
         .min(logical_len as usize);
 
     if start >= end || meta.tier == SlotTier::Empty {
-        shared.counters.durable_reads.fetch_add(1, Ordering::Relaxed);
+        shared
+            .counters
+            .durable_reads
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(ReadRangeResp {
             chunk_id: req.chunk_id,
             committed_version: meta.committed_version,
@@ -81,15 +101,16 @@ pub(crate) async fn read_range<K: KvEngine>(
                 let mut st = slice.state.lock().await;
                 shared.get_or_open_segment(&mut st, addr.segment_id).await?
             };
-            let mut rbuf = shared
+            let rbuf = shared
                 .pool
                 .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-            seg.read_blocks_verified(
-                subslot_256k_data_offset(addr) + aligned_start as u64,
-                &mut rbuf,
-                read_len,
-            )
-            .await?;
+            let rbuf = seg
+                .read_blocks_verified(
+                    subslot_256k_data_offset(addr) + aligned_start as u64,
+                    rbuf,
+                    read_len,
+                )
+                .await?;
             let inner_off = start - aligned_start;
             Bytes::copy_from_slice(&rbuf[inner_off..inner_off + out_len])
         }
@@ -127,15 +148,16 @@ pub(crate) async fn read_range<K: KvEngine>(
                     let mut st = slice.state.lock().await;
                     shared.get_or_open_segment(&mut st, seg_id).await?
                 };
-                let mut rbuf = shared
+                let rbuf = shared
                     .pool
                     .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-                seg.read_blocks_verified(
-                    unit_2m_data_offset(unit_2m) + aligned_start as u64,
-                    &mut rbuf,
-                    read_len,
-                )
-                .await?;
+                let rbuf = seg
+                    .read_blocks_verified(
+                        unit_2m_data_offset(unit_2m) + aligned_start as u64,
+                        rbuf,
+                        read_len,
+                    )
+                    .await?;
                 let inner_off = off_in_sb - aligned_start;
                 out[dst_start..dst_end]
                     .copy_from_slice(&rbuf[inner_off..inner_off + (dst_end - dst_start)]);
@@ -145,7 +167,10 @@ pub(crate) async fn read_range<K: KvEngine>(
         SlotTier::Empty | SlotTier::EphemeralFifo4K => Bytes::new(),
     };
 
-    shared.counters.durable_reads.fetch_add(1, Ordering::Relaxed);
+    shared
+        .counters
+        .durable_reads
+        .fetch_add(1, Ordering::Relaxed);
     Ok(ReadRangeResp {
         chunk_id: req.chunk_id,
         committed_version: meta.committed_version,
@@ -173,7 +198,12 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
 
         let meta_opt = match dirty_cached {
             Some(m) => Some(m),
-            None => shared.meta_store.get_chunk_meta(&*shared.kv, chunk_id).await?,
+            None => {
+                shared
+                    .meta_store
+                    .get_chunk_meta(&*shared.kv, chunk_id)
+                    .await?
+            }
         };
 
         let mut sync = slice.sync_state.lock();
@@ -197,7 +227,8 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
             return Err(ZulufsError::ChunkNotFound(chunk_id));
         };
         let pin_counter = sync.pin_counter(chunk_id);
-        let lease = ChunkDmaReadLease::acquire(chunk_id, pin_counter);
+        let lease =
+            ChunkDmaReadLease::acquire(chunk_id, pin_counter, Arc::downgrade(&slice.sync_state));
         return Ok((meta, lease));
     }
 
@@ -252,15 +283,17 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
         xxh3_64_digest: digest,
     };
 
-    {
+    let installed = {
         let mut st = slice.state.lock().await;
-        st.ephemeral_ring.record_entry(req.key, entry);
+        st.ephemeral_ring.record_entry(req.key, entry)
+    };
+    if installed {
+        // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
+        shared
+            .meta_store
+            .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+            .await?;
     }
-    // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
-    shared
-        .meta_store
-        .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
-        .await?;
     shared
         .counters
         .ephemeral_writes
@@ -291,12 +324,11 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
     };
 
     let read_len = (entry.block_count_4k as usize) * CRC_BLOCK_SIZE_BYTES;
-    let mut rbuf = shared
+    let rbuf = shared
         .pool
         .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-    let n = file
-        .read_fixed(entry.physical_offset, &mut rbuf, read_len)
-        .await?;
+    let (rbuf, read_res) = file.read_fixed(entry.physical_offset, rbuf, read_len).await;
+    let n = read_res?;
     shared
         .counters
         .ephemeral_reads

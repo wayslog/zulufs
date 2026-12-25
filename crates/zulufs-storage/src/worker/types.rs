@@ -1,10 +1,11 @@
 //! Public request, response, lease, and metrics types for [`crate::StorageTarget`].
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
     CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChunkDmaPinCounter, ChunkId, ChunkVersion, Result, SliceId,
@@ -13,6 +14,7 @@ use zulufs_common::{
 
 use crate::engine::meta_store::EphemeralKey;
 use crate::engine::slot_allocator::SliceAllocatorStats;
+use crate::worker::slice_state::SliceEpochTable;
 
 /// End-to-end client-originated checksums accompanying a durable write (`ADR-0002`, `ADR-0003`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,13 +139,18 @@ pub struct DurableWriteReq {
     pub checksums: WriteChecksums,
     /// When `true`, transitions `Dirty(v) -> CommitClean(v)` in one call.
     /// When `false`, leaves the write in `Dirty(v)` so callers can observe prior `Clean(v_old)`
-    /// concurrently and later call `commit_clean_chunk` or `abort_dirty_chunk`.
+    /// concurrently and later call `commit_clean_chunk` (or `delete_chunk`).
     pub commit_immediately: bool,
 }
 
 impl DurableWriteReq {
     /// Convenience constructor computing end-to-end `CRC32C`s automatically (`commit_immediately = true`).
-    pub fn new(chunk_id: ChunkId, chain_epoch: ChainEpoch, offset: u32, data: impl Into<Bytes>) -> Self {
+    pub fn new(
+        chunk_id: ChunkId,
+        chain_epoch: ChainEpoch,
+        offset: u32,
+        data: impl Into<Bytes>,
+    ) -> Self {
         let data = data.into();
         let checksums = WriteChecksums::compute(offset, &data);
         Self {
@@ -257,13 +264,22 @@ pub enum EphemeralReadOutcome {
 pub struct ChunkDmaReadLease {
     chunk_id: ChunkId,
     counter: Arc<ChunkDmaPinCounter>,
+    table: Weak<SyncMutex<SliceEpochTable>>,
 }
 
 impl ChunkDmaReadLease {
-    pub(crate) fn acquire(chunk_id: ChunkId, counter: Arc<ChunkDmaPinCounter>) -> Self {
+    pub(crate) fn acquire(
+        chunk_id: ChunkId,
+        counter: Arc<ChunkDmaPinCounter>,
+        table: Weak<SyncMutex<SliceEpochTable>>,
+    ) -> Self {
         let prev = counter.as_atomic().fetch_add(1, Ordering::AcqRel);
         assert!(prev != u32::MAX, "active_dma_pins overflow");
-        Self { chunk_id, counter }
+        Self {
+            chunk_id,
+            counter,
+            table,
+        }
     }
 
     /// Chunk guarded by this DMA Read Lease.
@@ -283,6 +299,18 @@ impl Drop for ChunkDmaReadLease {
     fn drop(&mut self) {
         let prev = self.counter.as_atomic().fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "active_dma_pins underflow");
+        if prev == 1
+            && let Some(table) = self.table.upgrade()
+        {
+            let mut sync = table.lock();
+            if let Some(entry) = sync.pins.get(&self.chunk_id)
+                && Arc::ptr_eq(entry, &self.counter)
+                && Arc::strong_count(entry) == 2
+                && entry.active_pins() == 0
+            {
+                sync.pins.remove(&self.chunk_id);
+            }
+        }
     }
 }
 

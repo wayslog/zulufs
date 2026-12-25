@@ -417,8 +417,15 @@ impl SliceAllocator {
         true
     }
 
-    fn claim_256k_from_carrier(&mut self, seg_id: u16, unit_2m: u32) -> Result<(PhysicalSlotAddr, SegDelta)> {
-        let seg = self.segments.get_mut(&seg_id).expect("carrier segment exists");
+    fn claim_256k_from_carrier(
+        &mut self,
+        seg_id: u16,
+        unit_2m: u32,
+    ) -> Result<(PhysicalSlotAddr, SegDelta)> {
+        let seg = self
+            .segments
+            .get_mut(&seg_id)
+            .expect("carrier segment exists");
         let old_pop = seg.unit_256k_popcount[unit_2m as usize];
         let bit_256k = seg
             .first_free_256k_in_unit(unit_2m)
@@ -442,7 +449,11 @@ impl SliceAllocator {
         ))
     }
 
-    fn init_new_256k_carrier(&mut self, seg_id: u16, unit_2m_u16: u16) -> Result<(PhysicalSlotAddr, SegDelta)> {
+    fn init_new_256k_carrier(
+        &mut self,
+        seg_id: u16,
+        unit_2m_u16: u16,
+    ) -> Result<(PhysicalSlotAddr, SegDelta)> {
         let unit_2m = u32::from(unit_2m_u16);
         let bit_256k = unit_2m * SUBSLOTS_256K_PER_UNIT;
         let delta_256k = SliceSegMetaDelta::SetBit256K(bit_256k);
@@ -504,11 +515,7 @@ impl SliceAllocator {
                 "alloc_medium_2m_units count {count} out of range 1..={SUBBLOCKS_PER_CHUNK}"
             )));
         }
-        self.check_capacity(
-            intent,
-            count as u32,
-            (count * SUBBLOCK_SIZE_BYTES) as u64,
-        )?;
+        self.check_capacity(intent, count as u32, (count * SUBBLOCK_SIZE_BYTES) as u64)?;
 
         let mut units = Vec::with_capacity(count);
         let mut deltas = Vec::with_capacity(count);
@@ -538,15 +545,12 @@ impl SliceAllocator {
         exclude_slab: (u16, u16),
     ) -> Result<Option<EvacDest2M>> {
         self.check_capacity(AllocIntent::CowTurnover, 1, SUBBLOCK_SIZE_BYTES as u64)?;
-        let candidate = (4..=31)
-            .rev()
-            .chain((1..=3).rev())
-            .find_map(|pop| {
-                self.partial_slabs[pop]
-                    .iter()
-                    .copied()
-                    .find(|&slab| slab != exclude_slab)
-            });
+        let candidate = (4..=31).rev().chain((1..=3).rev()).find_map(|pop| {
+            self.partial_slabs[pop]
+                .iter()
+                .copied()
+                .find(|&slab| slab != exclude_slab)
+        });
 
         let Some((seg_id, slab_idx)) = candidate else {
             return Ok(None);
@@ -561,10 +565,13 @@ impl SliceAllocator {
         exclude_slab: (u16, u16),
     ) -> Result<Option<EvacDest256K>> {
         let carrier = (1..=7).rev().find_map(|pop| {
-            self.partial_256k_carriers[pop].iter().copied().find(|&(s, u)| {
-                let slab = (u / UNITS_2M_PER_SLAB) as u16;
-                (s, slab) != exclude_slab
-            })
+            self.partial_256k_carriers[pop]
+                .iter()
+                .copied()
+                .find(|&(s, u)| {
+                    let slab = (u / UNITS_2M_PER_SLAB) as u16;
+                    (s, slab) != exclude_slab
+                })
         });
 
         if let Some((seg_id, unit_2m)) = carrier {
@@ -572,7 +579,8 @@ impl SliceAllocator {
             return Ok(Some((addr, vec![delta])));
         }
 
-        let Some(((seg_id, unit_2m_u16), delta_2m)) = self.alloc_evacuation_dest_2m(exclude_slab)?
+        let Some(((seg_id, unit_2m_u16), delta_2m)) =
+            self.alloc_evacuation_dest_2m(exclude_slab)?
         else {
             return Ok(None);
         };
@@ -689,7 +697,9 @@ impl SliceAllocator {
     ) -> Result<Vec<(u16, SliceSegMetaDelta)>> {
         let unit_2m = subslot_256k / SUBSLOTS_256K_PER_UNIT;
         let seg = self.segments.get_mut(&segment_id).ok_or_else(|| {
-            ZulufsError::InvalidArgument(format!("unknown segment {segment_id} in free_subslot_256k"))
+            ZulufsError::InvalidArgument(format!(
+                "unknown segment {segment_id} in free_subslot_256k"
+            ))
         })?;
         if !seg.meta.is_bit_256k_set(subslot_256k) {
             return Ok(Vec::new());
@@ -765,6 +775,77 @@ impl SliceAllocator {
         self.free_slabs.insert((segment_id, slab_idx));
         self.used_2m_units = self.used_2m_units.saturating_sub(UNITS_2M_PER_SLAB);
         Ok(vec![(segment_id, delta)])
+    }
+
+    /// Reverses tentative in-RAM slot allocations and unpersisted newly created segments when an
+    /// I/O or KV `commit_batch` step fails before durability, preventing slot leaks and RAM/KV
+    /// divergence.
+    pub fn rollback_tentative_alloc(
+        &mut self,
+        deltas: &[(u16, SliceSegMetaDelta)],
+        new_segments: &[NewlyCreatedSegment],
+    ) {
+        for &(seg_id, delta) in deltas.iter().rev() {
+            match delta {
+                SliceSegMetaDelta::SetBit256K(subslot_256k) => {
+                    let _ = self.free_subslot_256k(seg_id, subslot_256k);
+                }
+                SliceSegMetaDelta::SetBit2M(unit_2m) => {
+                    let _ = self.free_medium_2m_unit(seg_id, unit_2m as u16);
+                }
+                SliceSegMetaDelta::SetBit64M(slab_idx) => {
+                    let _ = self.free_large_64m(seg_id, slab_idx as u16);
+                }
+                _ => {}
+            }
+        }
+        for ns in new_segments.iter().rev() {
+            if let Some(seg) = self.segments.remove(&ns.segment_id) {
+                for slab in 0..seg.usable_slabs {
+                    self.free_slabs.remove(&(ns.segment_id, slab as u16));
+                    for pop in 1..32 {
+                        self.partial_slabs[pop].remove(&(ns.segment_id, slab as u16));
+                    }
+                }
+                self.created_slabs = self.created_slabs.saturating_sub(seg.usable_slabs);
+                if ns.segment_id.saturating_add(1) == self.next_segment_id {
+                    self.next_segment_id = ns.segment_id;
+                }
+            }
+        }
+    }
+
+    /// Validates and computes the `SliceSegMetaDelta`s for demoting a `Large64M` slab to
+    /// `Medium2M` units WITHOUT mutating in-RAM allocator state (paired with
+    /// [`Self::demote_large_64m_to_2m`] after `kv.commit_batch` succeeds).
+    pub fn plan_demote_large_64m_to_2m(
+        &self,
+        segment_id: u16,
+        slab_idx: u16,
+        keep_subblock_mask: u32,
+    ) -> Result<Vec<(u16, SliceSegMetaDelta)>> {
+        let seg = self.segments.get(&segment_id).ok_or_else(|| {
+            ZulufsError::InvalidArgument(format!(
+                "unknown segment {segment_id} in plan_demote_large_64m_to_2m"
+            ))
+        })?;
+        if !seg.meta.is_bit_64m_set(u32::from(slab_idx)) {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "slab ({segment_id}, {slab_idx}) is not allocated as Large64M"
+            )));
+        }
+        let mut deltas = Vec::with_capacity(1 + keep_subblock_mask.count_ones() as usize);
+        deltas.push((
+            segment_id,
+            SliceSegMetaDelta::ClearBit64M(u32::from(slab_idx)),
+        ));
+        let base_unit = u32::from(slab_idx) * UNITS_2M_PER_SLAB;
+        for sb in 0..UNITS_2M_PER_SLAB {
+            if (keep_subblock_mask & (1u32 << sb)) != 0 {
+                deltas.push((segment_id, SliceSegMetaDelta::SetBit2M(base_unit + sb)));
+            }
+        }
+        Ok(deltas)
     }
 
     /// `O(1)` zero-copy demotion of a `Large64M` slab `(segment_id, slab_idx)` into `Medium2M`
@@ -956,7 +1037,8 @@ impl EphemeralFifoRing {
         // Lazily prune evicted entries from the RAM map when cursor advances past ring capacity.
         let min_live = self.write_cursor_block.saturating_sub(self.total_4k_blocks);
         if min_live > 0 && self.entries.len() > 64 {
-            self.entries.retain(|_, v| v.ring_generation_block >= min_live);
+            self.entries
+                .retain(|_, v| v.ring_generation_block >= min_live);
         }
 
         Ok(EphemeralRingSlot {
@@ -967,9 +1049,16 @@ impl EphemeralFifoRing {
         })
     }
 
-    /// Records a newly written ephemeral entry in RAM.
-    pub fn record_entry(&mut self, key: EphemeralKey, meta: EphemeralEntryMeta) {
+    /// Records a newly written ephemeral entry in RAM if its ring generation is at least as new
+    /// as any existing entry for `key`. Returns `true` if `meta` was installed.
+    pub fn record_entry(&mut self, key: EphemeralKey, meta: EphemeralEntryMeta) -> bool {
+        if let Some(existing) = self.entries.get(&key)
+            && existing.ring_generation_block > meta.ring_generation_block
+        {
+            return false;
+        }
         self.entries.insert(key, meta);
+        true
     }
 
     /// Looks up a live (non-overwritten) ephemeral entry in RAM.
@@ -992,6 +1081,6 @@ impl EphemeralFifoRing {
     pub const fn is_entry_live(&self, meta: &EphemeralEntryMeta) -> bool {
         self.write_cursor_block
             .saturating_sub(meta.ring_generation_block)
-            < self.total_4k_blocks
+            <= self.total_4k_blocks
     }
 }

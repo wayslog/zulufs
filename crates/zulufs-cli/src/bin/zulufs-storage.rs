@@ -57,9 +57,7 @@ async fn main() -> ExitCode {
             init_storage_target(&args.data_dir, args.workers).await,
             false,
         ),
-        StorageCommand::Inspect(args) => {
-            (inspect_storage_target(&args.data_dir).await, args.json)
-        }
+        StorageCommand::Inspect(args) => (inspect_storage_target(&args.data_dir).await, args.json),
     };
 
     emit_cli_report(

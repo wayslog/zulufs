@@ -19,6 +19,5 @@ pub use traits::{
     SLICE_SEG_BITS_64M, SLICE_SEG_BITS_256K, SliceSegMeta, SliceSegMetaDelta, StagedWriteBatch,
     WalPolicy, apply_rmw_to_value, decode_chunk_stripe_key, decode_dentry_key,
     decode_purged_inode_bitmap, dentry_name_prefix_be4, encode_chunk_stripe_key,
-    encode_dentry_hash_prefix, encode_dentry_key, encode_purged_inode_bitmap,
-    validate_rmw_operand,
+    encode_dentry_hash_prefix, encode_dentry_key, encode_purged_inode_bitmap, validate_rmw_operand,
 };

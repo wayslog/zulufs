@@ -83,8 +83,7 @@ where
         return None;
     }
 
-    let count =
-        bits.len() + usize::from(max_frontier.is_some()) + usize::from(last_role.is_some());
+    let count = bits.len() + usize::from(max_frontier.is_some()) + usize::from(last_role.is_some());
     let mut out = Vec::with_capacity(count * SliceSegMetaDelta::ENCODED_LEN);
 
     if let Some(role) = last_role {
@@ -199,8 +198,9 @@ mod tests {
 
     #[test]
     fn purged_inode_delta_treemap_roundtrip() {
-        let d1 = PurgedInodeDelta::from_inodes([InodeId::from_raw(10), InodeId::from_raw(1 << 48 | 5)])
-            .encode();
+        let d1 =
+            PurgedInodeDelta::from_inodes([InodeId::from_raw(10), InodeId::from_raw(1 << 48 | 5)])
+                .encode();
         let mut map = RoaringTreemap::new();
         PurgedInodeDelta::apply_operand_to_treemap(&d1, &mut map).expect("decode");
         assert!(map.contains(10));

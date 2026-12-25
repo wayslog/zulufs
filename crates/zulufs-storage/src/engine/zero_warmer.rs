@@ -77,8 +77,8 @@ impl ProgressiveZeroWarmer {
 
         let remaining_in_seg = data_bytes - current_frontier;
         let target_bytes = budget_bytes.min(remaining_in_seg);
-        let aligned_target = (target_bytes / CRC_BLOCK_SIZE_BYTES as u64)
-            * CRC_BLOCK_SIZE_BYTES as u64;
+        let aligned_target =
+            (target_bytes / CRC_BLOCK_SIZE_BYTES as u64) * CRC_BLOCK_SIZE_BYTES as u64;
         if aligned_target == 0 {
             return Ok(0);
         }

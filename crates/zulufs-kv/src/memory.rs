@@ -93,11 +93,7 @@ impl MemoryEngine {
 impl KvEngine for MemoryEngine {
     type Batch = StagedWriteBatch;
 
-    fn create_cf(
-        &self,
-        name: &str,
-        opts: CfOptions,
-    ) -> impl Future<Output = Result<CfId>> + Send {
+    fn create_cf(&self, name: &str, opts: CfOptions) -> impl Future<Output = Result<CfId>> + Send {
         let res = (|| {
             if name.is_empty() {
                 return Err(ZulufsError::InvalidArgument(
@@ -139,9 +135,10 @@ impl KvEngine for MemoryEngine {
     fn drop_cf(&self, cf: CfId) -> impl Future<Output = Result<()>> + Send {
         let res = (|| {
             let _guard = self.commit_lock.lock();
-            let (_, removed) = self.cfs_by_id.remove(&cf).ok_or_else(|| {
-                ZulufsError::ColumnFamilyNotFound(format!("CfId({})", cf.0))
-            })?;
+            let (_, removed) = self
+                .cfs_by_id
+                .remove(&cf)
+                .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(format!("CfId({})", cf.0)))?;
             self.cf_ids_by_name.remove(&removed.name);
             Ok(())
         })();
@@ -419,7 +416,8 @@ impl DirIndexStore for MemoryEngine {
 
             let start_key = encode_dentry_hash_prefix(parent, seek_hash);
             let map = cf_ref.data.read();
-            for (k, v) in map.range::<[u8], _>((Bound::Included(&start_key[..]), Bound::Unbounded)) {
+            for (k, v) in map.range::<[u8], _>((Bound::Included(&start_key[..]), Bound::Unbounded))
+            {
                 if !collector.push_raw(k, v)? {
                     break;
                 }

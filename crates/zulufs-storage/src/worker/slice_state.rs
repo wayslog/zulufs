@@ -1,16 +1,16 @@
 //! Per-slice lock-free epoch/pin tables, segment handle cache, deferred DMA-pin reclaim queue,
 //! and shared target context used by `slice_write` and `slice_read`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use parking_lot::Mutex as SyncMutex;
 use tokio::sync::Mutex as AsyncMutex;
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, ChunkDmaPinCounter, ChunkId, ChunkVersion, ExtentRun,
-    LocalChunkMeta, PhysicalSlotAddr, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK,
-    SUBSLOT_256K_BYTES, SliceId, SlotTier, ZulufsError,
+    CHUNK_SIZE_BYTES, CHUNK_STATE_DIRTY, CRC_BLOCK_SIZE_BYTES, ChunkDmaPinCounter, ChunkId,
+    ChunkVersion, ExtentRun, LocalChunkMeta, PhysicalSlotAddr, Result, SUBBLOCK_SIZE_BYTES,
+    SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, SliceId, SlotTier, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, DirectFile, IoDriver};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
@@ -44,27 +44,50 @@ pub(crate) enum PendingReclaim {
     },
 }
 
+/// Fixed stripe count for bounded O(1)-memory mutation epochs (`32 KiB` per virtual slice).
+const EPOCH_STRIPES: usize = 4096;
+
+#[inline]
+fn epoch_stripe_idx(chunk_id: ChunkId) -> usize {
+    let mixed = chunk_id
+        .inode_id
+        .as_raw()
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (u64::from(chunk_id.chunk_index).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    ((mixed ^ (mixed >> 32)) as usize) & (EPOCH_STRIPES - 1)
+}
+
 /// Synchronous, never-held-across-`.await` per-slice coordination table (`ADR-0001`, `ADR-0010`).
 ///
 /// Mutations bump `chunk_mutation_epochs` synchronously BEFORE their first `.await`. Reads snapshot
 /// `epoch_before`, `.await` `kv.get(...)`, then re-verify `epoch == epoch_before` synchronously
 /// BEFORE incrementing `active_dma_pins`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SliceEpochTable {
-    pub(crate) epochs: HashMap<ChunkId, u64>,
+    pub(crate) epochs: Box<[u64; EPOCH_STRIPES]>,
     pub(crate) active_dirty: HashMap<ChunkId, LocalChunkMeta>,
     pub(crate) pins: HashMap<ChunkId, Arc<ChunkDmaPinCounter>>,
 }
 
+impl Default for SliceEpochTable {
+    fn default() -> Self {
+        Self {
+            epochs: Box::new([0u64; EPOCH_STRIPES]),
+            active_dirty: HashMap::new(),
+            pins: HashMap::new(),
+        }
+    }
+}
+
 impl SliceEpochTable {
     pub(crate) fn chunk_epoch(&self, chunk_id: ChunkId) -> u64 {
-        self.epochs.get(&chunk_id).copied().unwrap_or(0)
+        self.epochs[epoch_stripe_idx(chunk_id)]
     }
 
     /// Synchronously bumps `chunk_mutation_epoch` (used both pre-`.await` and post-commit
     /// before checking `active_pins == 0` for deferred reclamation).
     pub(crate) fn bump_epoch(&mut self, chunk_id: ChunkId) -> u64 {
-        let ep = self.epochs.entry(chunk_id).or_insert(0);
+        let ep = &mut self.epochs[epoch_stripe_idx(chunk_id)];
         *ep = ep.saturating_add(1);
         *ep
     }
@@ -81,6 +104,16 @@ impl SliceEpochTable {
         self.pins
             .get(&chunk_id)
             .map_or(0, |counter| counter.active_pins())
+    }
+
+    /// Prunes `chunk_id`'s pin counter entry if no live `ChunkDmaReadLease` holds a clone.
+    pub(crate) fn prune_pin_if_unheld(&mut self, chunk_id: ChunkId) {
+        if let Some(counter) = self.pins.get(&chunk_id)
+            && Arc::strong_count(counter) == 1
+            && counter.active_pins() == 0
+        {
+            self.pins.remove(&chunk_id);
+        }
     }
 }
 
@@ -100,15 +133,13 @@ pub(crate) struct SliceState {
     pub(crate) unit_owner_256k: HashMap<(u16, u32), ChunkId>,
     /// Tracks whether reverse ownership indexes have been hydrated after restart.
     pub(crate) owners_hydrated: bool,
-    /// Per-chunk pending `Dirty` metadata (mirrors `SliceEpochTable::active_dirty` for commit/abort).
-    pub(crate) dirty_new_logical_len: HashMap<ChunkId, (u32, u32)>,
 }
 
 /// Runtime container for one virtual slice (`sync_state` never held across `.await`).
 pub(crate) struct SliceRuntime {
     pub(crate) slice_id: SliceId,
     pub(crate) worker_id: usize,
-    pub(crate) sync_state: SyncMutex<SliceEpochTable>,
+    pub(crate) sync_state: Arc<SyncMutex<SliceEpochTable>>,
     pub(crate) state: AsyncMutex<SliceState>,
 }
 
@@ -206,13 +237,19 @@ impl<K: KvEngine> TargetShared<K> {
 
         let mut seg_deltas: Vec<(u16, SliceSegMetaDelta)> = Vec::new();
         let mut tiny_deletes: Vec<(ChunkId, ChunkVersion)> = Vec::new();
+        let mut seen_256k: HashSet<(u16, u32)> = HashSet::new();
+        let mut seen_2m: HashSet<(u16, u16)> = HashSet::new();
+        let mut seen_64m: HashSet<(u16, u16)> = HashSet::new();
+        let mut carrier_decrements: HashMap<(u16, u32), u8> = HashMap::new();
         let mut reaped = 0usize;
 
-        for cid in ready_chunks {
-            if let Some(items) = state.pending_reclaims.remove(&cid) {
+        // Pre-compute all KV deltas WITHOUT mutating in-RAM allocator or pending_reclaims so a
+        // failed `kv.commit_batch` leaves RAM and KV completely consistent.
+        for &cid in &ready_chunks {
+            if let Some(items) = state.pending_reclaims.get(&cid) {
                 for item in items {
                     reaped += 1;
-                    match item {
+                    match *item {
                         PendingReclaim::TinyKvVersion { chunk_id, version } => {
                             tiny_deletes.push((chunk_id, version));
                         }
@@ -220,27 +257,59 @@ impl<K: KvEngine> TargetShared<K> {
                             segment_id,
                             subslot_256k,
                         } => {
-                            state.unit_owner_256k.remove(&(segment_id, subslot_256k));
-                            seg_deltas.extend(
-                                state
-                                    .allocator
-                                    .free_subslot_256k(segment_id, subslot_256k)?,
-                            );
+                            if !seen_256k.insert((segment_id, subslot_256k)) {
+                                continue;
+                            }
+                            if let Some(seg) = state.allocator.segments().get(&segment_id)
+                                && seg.meta.is_bit_256k_set(subslot_256k)
+                            {
+                                seg_deltas.push((
+                                    segment_id,
+                                    SliceSegMetaDelta::ClearBit256K(subslot_256k),
+                                ));
+                                let unit_2m = subslot_256k / SUBSLOTS_256K_PER_UNIT;
+                                let dec =
+                                    carrier_decrements.entry((segment_id, unit_2m)).or_insert(0);
+                                *dec = dec.saturating_add(1);
+                                if seg.unit_256k_popcount[unit_2m as usize] == *dec
+                                    && seen_2m.insert((segment_id, unit_2m as u16))
+                                {
+                                    seg_deltas
+                                        .push((segment_id, SliceSegMetaDelta::ClearBit2M(unit_2m)));
+                                }
+                            }
                         }
                         PendingReclaim::Unit2M {
                             segment_id,
                             unit_2m,
                         } => {
-                            state.unit_owner_2m.remove(&(segment_id, unit_2m));
-                            seg_deltas
-                                .extend(state.allocator.free_medium_2m_unit(segment_id, unit_2m)?);
+                            if !seen_2m.insert((segment_id, unit_2m)) {
+                                continue;
+                            }
+                            if let Some(seg) = state.allocator.segments().get(&segment_id)
+                                && seg.meta.is_bit_2m_set(u32::from(unit_2m))
+                            {
+                                seg_deltas.push((
+                                    segment_id,
+                                    SliceSegMetaDelta::ClearBit2M(u32::from(unit_2m)),
+                                ));
+                            }
                         }
                         PendingReclaim::Large64M {
                             segment_id,
                             slab_idx,
                         } => {
-                            seg_deltas
-                                .extend(state.allocator.free_large_64m(segment_id, slab_idx)?);
+                            if !seen_64m.insert((segment_id, slab_idx)) {
+                                continue;
+                            }
+                            if let Some(seg) = state.allocator.segments().get(&segment_id)
+                                && seg.meta.is_bit_64m_set(u32::from(slab_idx))
+                            {
+                                seg_deltas.push((
+                                    segment_id,
+                                    SliceSegMetaDelta::ClearBit64M(u32::from(slab_idx)),
+                                ));
+                            }
                         }
                     }
                 }
@@ -255,6 +324,45 @@ impl<K: KvEngine> TargetShared<K> {
                 self.tiny_kv.stage_delete_version(&mut batch, cid, ver);
             }
             self.kv.commit_batch(batch, self.config.sync_wal).await?;
+        }
+
+        // KV commit succeeded: apply all in-RAM allocator releases and owner removals.
+        for &cid in &ready_chunks {
+            if let Some(items) = state.pending_reclaims.remove(&cid) {
+                for item in items {
+                    match item {
+                        PendingReclaim::TinyKvVersion { .. } => {}
+                        PendingReclaim::SubSlot256K {
+                            segment_id,
+                            subslot_256k,
+                        } => {
+                            state.unit_owner_256k.remove(&(segment_id, subslot_256k));
+                            let _ = state
+                                .allocator
+                                .free_subslot_256k(segment_id, subslot_256k)?;
+                        }
+                        PendingReclaim::Unit2M {
+                            segment_id,
+                            unit_2m,
+                        } => {
+                            state.unit_owner_2m.remove(&(segment_id, unit_2m));
+                            let _ = state.allocator.free_medium_2m_unit(segment_id, unit_2m)?;
+                        }
+                        PendingReclaim::Large64M {
+                            segment_id,
+                            slab_idx,
+                        } => {
+                            let _ = state.allocator.free_large_64m(segment_id, slab_idx)?;
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut sync = slice.sync_state.lock();
+            for cid in ready_chunks {
+                sync.prune_pin_if_unheld(cid);
+            }
         }
         Ok(reaped)
     }
@@ -350,9 +458,9 @@ pub(crate) fn touched_subblock_mask(offset: u32, len: usize) -> u32 {
 
 /// Validates `[offset, offset + len)` fits inside a `64 MiB` chunk.
 pub(crate) fn validate_chunk_range(offset: u32, len: usize) -> Result<u32> {
-    let end = (offset as usize)
-        .checked_add(len)
-        .ok_or_else(|| ZulufsError::InvalidArgument("chunk write offset+len overflow".to_owned()))?;
+    let end = (offset as usize).checked_add(len).ok_or_else(|| {
+        ZulufsError::InvalidArgument("chunk write offset+len overflow".to_owned())
+    })?;
     if end > CHUNK_SIZE_BYTES {
         return Err(ZulufsError::InvalidArgument(format!(
             "chunk range {offset}..{end} exceeds CHUNK_SIZE_BYTES ({CHUNK_SIZE_BYTES})"
@@ -409,19 +517,40 @@ pub(crate) fn collect_slot_reclaims(
     }
 }
 
-/// Collects all primary durable slot coordinates (or `TinyKv` version) owned by `meta`.
+/// Collects all primary durable slot coordinates (or `TinyKv` version(s)) owned by `meta`.
 pub(crate) fn collect_meta_reclaims(
     chunk_id: ChunkId,
     meta: &LocalChunkMeta,
 ) -> Vec<PendingReclaim> {
     if meta.tier == SlotTier::TinyKv {
-        return vec![PendingReclaim::TinyKvVersion {
-            chunk_id,
-            version: meta.committed_version,
-        }];
+        let mut out = Vec::new();
+        if meta.committed_version != ChunkVersion::ZERO {
+            out.push(PendingReclaim::TinyKvVersion {
+                chunk_id,
+                version: meta.committed_version,
+            });
+        }
+        // An uncommitted `v == 1` `TinyKv` chunk has `shadow_desc == None` and its payload lives
+        // under `dirty_version` in `tiny_kv`.
+        if (meta.state_flags & CHUNK_STATE_DIRTY) != 0
+            && meta.shadow_desc.is_none()
+            && meta.dirty_version != ChunkVersion::ZERO
+            && meta.dirty_version != meta.committed_version
+        {
+            out.push(PendingReclaim::TinyKvVersion {
+                chunk_id,
+                version: meta.dirty_version,
+            });
+        }
+        return out;
     }
     let mut out = Vec::new();
-    collect_slot_reclaims(meta.tier, meta.single_slot_addr, &meta.extent_runs, &mut out);
+    collect_slot_reclaims(
+        meta.tier,
+        meta.single_slot_addr,
+        &meta.extent_runs,
+        &mut out,
+    );
     out
 }
 

@@ -352,9 +352,10 @@ impl InodeAttr {
         out.extend_from_slice(&self.stripe_seed.to_be_bytes());
 
         if let Some(target) = &self.symlink_target {
-            let len: u32 = target.len().try_into().map_err(|_| {
-                ZulufsError::Codec("symlink_target exceeds u32 length".to_owned())
-            })?;
+            let len: u32 = target
+                .len()
+                .try_into()
+                .map_err(|_| ZulufsError::Codec("symlink_target exceeds u32 length".to_owned()))?;
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(target);
         }
@@ -395,8 +396,7 @@ impl InodeAttr {
         };
         let has_stripe_overrides = (opt_flags & (1 << 1)) != 0;
         let has_symlink_target = (opt_flags & (1 << 2)) != 0;
-        let stripe_seed =
-            StripeSeed::from_be_bytes(bytes[80..96].try_into().expect("16"));
+        let stripe_seed = StripeSeed::from_be_bytes(bytes[80..96].try_into().expect("16"));
 
         let mut cursor = FIXED_LEN;
         let symlink_target = if has_symlink_target {

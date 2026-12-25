@@ -106,12 +106,7 @@ pub enum BufClass {
 
 impl BufClass {
     /// All four size classes in ascending size order.
-    pub const ALL: [BufClass; 4] = [
-        Self::Size16K,
-        Self::Size64K,
-        Self::Size256K,
-        Self::Size2M,
-    ];
+    pub const ALL: [BufClass; 4] = [Self::Size16K, Self::Size64K, Self::Size256K, Self::Size2M];
 
     /// Exact byte capacity of a buffer in this size class.
     #[inline]
@@ -219,14 +214,29 @@ impl ChannelQuotas {
         }
     }
 
-    /// Sum of all hard channel quotas in `2 MiB` base pages.
+    /// Sum of all hard channel quotas in `2 MiB` base pages (saturates on overflow).
     #[inline]
     pub const fn total_pages(self) -> usize {
         self.client_hop1_pages
-            + self.chain_hop2_pages
-            + self.tail_hop3_pages
-            + self.read_staging_pages
-            + self.admin_bg_pages
+            .saturating_add(self.chain_hop2_pages)
+            .saturating_add(self.tail_hop3_pages)
+            .saturating_add(self.read_staging_pages)
+            .saturating_add(self.admin_bg_pages)
+    }
+
+    /// Checked sum of all hard channel quotas in `2 MiB` base pages (`None` on overflow).
+    #[inline]
+    pub const fn checked_total_pages(self) -> Option<usize> {
+        let Some(a) = self.client_hop1_pages.checked_add(self.chain_hop2_pages) else {
+            return None;
+        };
+        let Some(b) = a.checked_add(self.tail_hop3_pages) else {
+            return None;
+        };
+        let Some(c) = b.checked_add(self.read_staging_pages) else {
+            return None;
+        };
+        c.checked_add(self.admin_bg_pages)
     }
 }
 
@@ -473,12 +483,7 @@ impl PageMeta {
         }
     }
 
-    fn init_for_allocation(
-        &self,
-        channel: HopChannel,
-        owner_core: u16,
-        class: BufClass,
-    ) -> u32 {
+    fn init_for_allocation(&self, channel: HopChannel, owner_core: u16, class: BufClass) -> u32 {
         // Claim slot 0 and pre-set out-of-range bits to `1` before publishing `live_slots = 1`.
         let [w0, w1] = match class {
             BufClass::Size16K => [1, 0],
@@ -491,7 +496,10 @@ impl PageMeta {
         self.owner_channel.store(channel as u8, Ordering::Relaxed);
         self.owner_core.store(owner_core, Ordering::Relaxed);
         self.buf_class.store(class as u8, Ordering::Relaxed);
-        let new_gen = self.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let new_gen = self
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         // Release publishes owner metadata, class, generation, and initial bitmask to any thread that
         // subsequently acquires `live_slots`.
         self.live_slots.store(1, Ordering::Release);
@@ -566,18 +574,13 @@ impl CoreShard {
         let entry = Self::pack_slab(generation, page_idx);
         let slots = &self.active_slabs[channel.index()][sub_class_idx];
         for slot in slots {
-            if slot.load(Ordering::Relaxed) == entry {
+            if slot.load(Ordering::SeqCst) == entry {
                 return;
             }
         }
         for slot in slots {
             if slot
-                .compare_exchange(
-                    NONE_SLAB_ENTRY,
-                    entry,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
+                .compare_exchange(NONE_SLAB_ENTRY, entry, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
             {
                 return;
@@ -736,14 +739,31 @@ impl BufferPoolInner {
                 return Some((page_idx, sub_idx, entry_gen));
             }
 
-            // Page is currently full: release speculative pin and clear full entry from cache.
+            // Page looked full: clear the cache slot with SeqCst ordering BEFORE re-checking
+            // `try_alloc_bit` (paired with `SeqCst` fence in `free_slot`) so a concurrently
+            // freed sub-slot can never be orphaned unpublished.
+            let cleared = slot
+                .compare_exchange(entry, NONE_SLAB_ENTRY, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok();
+            if cleared {
+                // Complete the C++20/Rust Dekker SeqCst fence pairing with `free_slot`'s
+                // `clear_bit(Release) -> fence(SeqCst) -> publish_slab(SeqCst)` so a concurrently
+                // freed sub-slot can never be missed and orphaned unpublished.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if let Some(sub_idx) = page.try_alloc_bit(class) {
+                    let owner_core = page.owner_core.load(Ordering::Relaxed) as usize;
+                    self.cores[owner_core].publish_slab(
+                        channel,
+                        sub_class_idx,
+                        entry_gen,
+                        page_idx,
+                    );
+                    return Some((page_idx, sub_idx, entry_gen));
+                }
+            }
+
+            // Page is genuinely full: release speculative pin.
             self.release_live_pin(page_idx);
-            let _ = slot.compare_exchange(
-                entry,
-                NONE_SLAB_ENTRY,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
         }
         None
     }
@@ -880,6 +900,9 @@ impl BufferPoolInner {
 
         if let Some(sub_class_idx) = lease.buf_class.sub_class_index() {
             page.clear_bit(lease.buf_class, lease.sub_idx);
+            // Pairs with SeqCst clear + re-check in `try_alloc_from_core_slabs` so a concurrent
+            // eviction of a full slab entry cannot miss this newly freed bit.
+            std::sync::atomic::fence(Ordering::SeqCst);
             // While we STILL hold our `live_slots` pin, re-publish this page into its owner
             // core's active slab cache if other slots remain live so freed slots are immediately
             // reusable without allocating another 2 MiB base page.
@@ -963,10 +986,12 @@ impl AlignedBufferPool {
 
         let quotas = match config.quotas {
             Some(q) => {
-                if q.total_pages() > total_pages {
+                let sum = q.checked_total_pages().ok_or_else(|| {
+                    ZulufsError::InvalidArgument("sum of channel quotas overflows usize".into())
+                })?;
+                if sum > total_pages {
                     return Err(ZulufsError::InvalidArgument(format!(
-                        "sum of channel quotas ({}) exceeds total base pages ({total_pages})",
-                        q.total_pages()
+                        "sum of channel quotas ({sum}) exceeds total base pages ({total_pages})"
                     )));
                 }
                 q
@@ -1057,7 +1082,11 @@ impl AlignedBufferPool {
     /// Returns one `libc::iovec` per `SuperRegion` (`buf_index == super_region_id`) suitable
     /// for Linux `io_uring_register_buffers` and RDMA `ibv_reg_mr` registration.
     pub fn super_region_iovecs(&self) -> Vec<libc::iovec> {
-        self.inner.regions.iter().map(SuperRegion::as_iovec).collect()
+        self.inner
+            .regions
+            .iter()
+            .map(SuperRegion::as_iovec)
+            .collect()
     }
 
     /// Number of allocated Super-Regions (`== super_region_iovecs().len()`).
@@ -1310,10 +1339,7 @@ impl Deref for FixedBufSlice {
         // SAFETY: `self.shared.lease.ptr` points to `capacity` immutable initialized bytes
         // pinned by `self.shared`, and `self.shared.len <= self.shared.capacity`.
         unsafe {
-            std::slice::from_raw_parts(
-                self.shared.lease.ptr.as_ptr(),
-                self.shared.len as usize,
-            )
+            std::slice::from_raw_parts(self.shared.lease.ptr.as_ptr(), self.shared.len as usize)
         }
     }
 }
@@ -1382,15 +1408,27 @@ mod tests {
         let mut bufs = Vec::new();
         // Exhaust one full 2 MiB page of each sub-class + 1 whole 2 MiB page (4 pages total).
         for _ in 0..128 {
-            bufs.push(pool.alloc(HopChannel::ClientHop1, BufClass::Size16K).unwrap());
+            bufs.push(
+                pool.alloc(HopChannel::ClientHop1, BufClass::Size16K)
+                    .unwrap(),
+            );
         }
         for _ in 0..32 {
-            bufs.push(pool.alloc(HopChannel::ClientHop1, BufClass::Size64K).unwrap());
+            bufs.push(
+                pool.alloc(HopChannel::ClientHop1, BufClass::Size64K)
+                    .unwrap(),
+            );
         }
         for _ in 0..8 {
-            bufs.push(pool.alloc(HopChannel::ClientHop1, BufClass::Size256K).unwrap());
+            bufs.push(
+                pool.alloc(HopChannel::ClientHop1, BufClass::Size256K)
+                    .unwrap(),
+            );
         }
-        bufs.push(pool.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap());
+        bufs.push(
+            pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                .unwrap(),
+        );
 
         assert_eq!(pool.channel_pages_in_use(HopChannel::ClientHop1), 4);
         assert!(matches!(
@@ -1550,14 +1588,19 @@ mod tests {
         })
         .expect("create pool");
 
-        let mut buf = pool.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        let mut buf = pool
+            .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+            .unwrap();
         buf[..8].copy_from_slice(b"ZULU_DMA");
         let slice = buf.freeze();
         assert_eq!(slice.dma_pins(), 1);
         assert_eq!(&slice[..8], b"ZULU_DMA");
 
         // Channel quota (1 page) is now full.
-        assert!(pool.alloc(HopChannel::ClientHop1, BufClass::Size2M).is_err());
+        assert!(
+            pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                .is_err()
+        );
 
         // Clone and take an explicit DMA pin guard on another thread.
         let cloned = slice.clone();
@@ -1569,7 +1612,10 @@ mod tests {
         drop(slice);
         assert_eq!(cloned.dma_pins(), 2);
         assert_eq!(pool.channel_pages_in_use(HopChannel::ClientHop1), 1);
-        assert!(pool.alloc(HopChannel::ClientHop1, BufClass::Size2M).is_err());
+        assert!(
+            pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                .is_err()
+        );
 
         // Drop `cloned` and `guard` on separate worker threads to trigger cross-core returns.
         let t1 = std::thread::spawn(move || {
@@ -1633,7 +1679,10 @@ mod tests {
         // All write channels (ClientHop1, ChainHop2, TailHop3) still get 100% of their quotas!
         let mut writes = Vec::new();
         for _ in 0..2 {
-            writes.push(pool.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap());
+            writes.push(
+                pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                    .unwrap(),
+            );
             writes.push(pool.alloc(HopChannel::ChainHop2, BufClass::Size2M).unwrap());
             writes.push(pool.alloc(HopChannel::TailHop3, BufClass::Size2M).unwrap());
         }
@@ -1645,7 +1694,10 @@ mod tests {
         small_reads.truncate(64);
         assert_eq!(pool.channel_pages_in_use(HopChannel::ReadStaging), 1);
         for _ in 0..64 {
-            small_reads.push(pool.alloc(HopChannel::ReadStaging, BufClass::Size16K).unwrap());
+            small_reads.push(
+                pool.alloc(HopChannel::ReadStaging, BufClass::Size16K)
+                    .unwrap(),
+            );
         }
         assert_eq!(pool.channel_pages_in_use(HopChannel::ReadStaging), 1);
 

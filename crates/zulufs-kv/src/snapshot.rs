@@ -12,6 +12,9 @@ pub const SNAPSHOT_STREAM_MAGIC: [u8; 4] = *b"ZSNP";
 pub const SNAPSHOT_STREAM_VERSION: u16 = 1;
 /// Default uncompressed frame flush threshold (`64 KiB`).
 pub const DEFAULT_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024;
+/// Hard ceiling on compressed and uncompressed snapshot frame size (`64 MiB`) to prevent OOM
+/// from malformed or untrusted frame headers.
+pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 const FRAME_TYPE_EOF: u8 = 0;
 const FRAME_TYPE_DATA: u8 = 1;
@@ -56,48 +59,47 @@ impl SnapshotRecord {
     fn decode_from(slice: &[u8]) -> Result<(Self, usize)> {
         let mut pos = 0usize;
 
-        let cf_id_bytes = slice.get(pos..pos + 4).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord cf_id".to_owned())
-        })?;
+        let cf_id_bytes = slice
+            .get(pos..pos + 4)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord cf_id".to_owned()))?;
         let cf_id = CfId(u32::from_le_bytes(cf_id_bytes.try_into().expect("len 4")));
         pos += 4;
 
-        let cf_name_len_bytes = slice.get(pos..pos + 4).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord cf_name_len".to_owned())
-        })?;
-        let cf_name_len =
-            u32::from_le_bytes(cf_name_len_bytes.try_into().expect("len 4")) as usize;
+        let cf_name_len_bytes = slice
+            .get(pos..pos + 4)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord cf_name_len".to_owned()))?;
+        let cf_name_len = u32::from_le_bytes(cf_name_len_bytes.try_into().expect("len 4")) as usize;
         pos += 4;
 
-        let cf_name_raw = slice.get(pos..pos + cf_name_len).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord cf_name".to_owned())
-        })?;
+        let cf_name_raw = slice
+            .get(pos..pos + cf_name_len)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord cf_name".to_owned()))?;
         let cf_name = std::str::from_utf8(cf_name_raw)
             .map_err(|e| ZulufsError::Codec(format!("invalid UTF-8 SnapshotRecord cf_name: {e}")))?
             .to_owned();
         pos += cf_name_len;
 
-        let key_len_bytes = slice.get(pos..pos + 4).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord key_len".to_owned())
-        })?;
+        let key_len_bytes = slice
+            .get(pos..pos + 4)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord key_len".to_owned()))?;
         let key_len = u32::from_le_bytes(key_len_bytes.try_into().expect("len 4")) as usize;
         pos += 4;
 
-        let key_raw = slice.get(pos..pos + key_len).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord key".to_owned())
-        })?;
+        let key_raw = slice
+            .get(pos..pos + key_len)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord key".to_owned()))?;
         let key = Bytes::copy_from_slice(key_raw);
         pos += key_len;
 
-        let value_len_bytes = slice.get(pos..pos + 4).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord value_len".to_owned())
-        })?;
+        let value_len_bytes = slice
+            .get(pos..pos + 4)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord value_len".to_owned()))?;
         let value_len = u32::from_le_bytes(value_len_bytes.try_into().expect("len 4")) as usize;
         pos += 4;
 
-        let value_raw = slice.get(pos..pos + value_len).ok_or_else(|| {
-            ZulufsError::Codec("truncated SnapshotRecord value".to_owned())
-        })?;
+        let value_raw = slice
+            .get(pos..pos + value_len)
+            .ok_or_else(|| ZulufsError::Codec("truncated SnapshotRecord value".to_owned()))?;
         let value = Bytes::copy_from_slice(value_raw);
         pos += value_len;
 
@@ -130,7 +132,7 @@ impl<W: Write> SnapshotStreamEncoder<W> {
 
     /// Creates an encoder with a custom uncompressed frame flush threshold.
     pub fn with_frame_size(mut writer: W, max_frame_bytes: usize) -> Result<Self> {
-        let max_frame_bytes = max_frame_bytes.max(1024);
+        let max_frame_bytes = max_frame_bytes.clamp(1024, MAX_SNAPSHOT_FRAME_BYTES);
         let mut header = [0u8; STREAM_HEADER_LEN];
         header[0..4].copy_from_slice(&SNAPSHOT_STREAM_MAGIC);
         header[4..6].copy_from_slice(&SNAPSHOT_STREAM_VERSION.to_le_bytes());
@@ -148,6 +150,15 @@ impl<W: Write> SnapshotStreamEncoder<W> {
 
     /// Appends a [`SnapshotRecord`], flushing an LZ4 frame when the frame buffer reaches capacity.
     pub fn write_record(&mut self, record: &SnapshotRecord) -> Result<()> {
+        let estimated_len = 16usize
+            .saturating_add(record.cf_name.len())
+            .saturating_add(record.key.len())
+            .saturating_add(record.value.len());
+        if !self.raw_buf.is_empty()
+            && self.raw_buf.len().saturating_add(estimated_len) > MAX_SNAPSHOT_FRAME_BYTES
+        {
+            self.flush_frame()?;
+        }
         record.encode_into(&mut self.raw_buf)?;
         self.total_records += 1;
         if self.raw_buf.len() >= self.max_frame_bytes {
@@ -160,10 +171,22 @@ impl<W: Write> SnapshotStreamEncoder<W> {
         if self.raw_buf.is_empty() {
             return Ok(());
         }
+        if self.raw_buf.len() > MAX_SNAPSHOT_FRAME_BYTES {
+            return Err(ZulufsError::Codec(format!(
+                "snapshot frame uncompressed length {} exceeds limit {MAX_SNAPSHOT_FRAME_BYTES}",
+                self.raw_buf.len()
+            )));
+        }
         let uncompressed_len = u32::try_from(self.raw_buf.len()).map_err(|_| {
             ZulufsError::Codec("snapshot frame uncompressed length overflows u32".to_owned())
         })?;
         let compressed = lz4_flex::block::compress(&self.raw_buf);
+        if compressed.len() > MAX_SNAPSHOT_FRAME_BYTES {
+            return Err(ZulufsError::Codec(format!(
+                "snapshot frame compressed length {} exceeds limit {MAX_SNAPSHOT_FRAME_BYTES}",
+                compressed.len()
+            )));
+        }
         let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
             ZulufsError::Codec("snapshot frame compressed length overflows u32".to_owned())
         })?;
@@ -261,6 +284,17 @@ impl<R: Read> SnapshotStreamDecoder<R> {
                 let expected_compressed_crc =
                     u32::from_le_bytes(hdr[8..12].try_into().expect("len 4"));
 
+                if uncompressed_len > MAX_SNAPSHOT_FRAME_BYTES {
+                    return Err(ZulufsError::Codec(format!(
+                        "snapshot frame uncompressed_len {uncompressed_len} exceeds limit {MAX_SNAPSHOT_FRAME_BYTES}"
+                    )));
+                }
+                if compressed_len > MAX_SNAPSHOT_FRAME_BYTES {
+                    return Err(ZulufsError::Codec(format!(
+                        "snapshot frame compressed_len {compressed_len} exceeds limit {MAX_SNAPSHOT_FRAME_BYTES}"
+                    )));
+                }
+
                 let mut compressed = vec![0u8; compressed_len];
                 self.reader.read_exact(&mut compressed).map_err(|e| {
                     ZulufsError::Codec(format!("truncated snapshot compressed payload: {e}"))
@@ -275,8 +309,8 @@ impl<R: Read> SnapshotStreamDecoder<R> {
                     });
                 }
 
-                let uncompressed =
-                    lz4_flex::block::decompress(&compressed, uncompressed_len).map_err(|e| {
+                let uncompressed = lz4_flex::block::decompress(&compressed, uncompressed_len)
+                    .map_err(|e| {
                         ZulufsError::Codec(format!("snapshot LZ4 decompression failed: {e}"))
                     })?;
                 if uncompressed.len() != uncompressed_len {

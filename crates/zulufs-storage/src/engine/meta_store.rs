@@ -11,12 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use zulufs_common::{
-    CfId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError,
-};
-use zulufs_kv::{
-    CfOptions, KvEngine, KvWriteBatch, RmwOp, SliceSegMeta, SliceSegMetaDelta,
-};
+use zulufs_common::{CfId, ChunkId, ChunkKvKey, LocalChunkMeta, Result, SliceId, ZulufsError};
+use zulufs_kv::{CfOptions, KvEngine, KvWriteBatch, RmwOp, SliceSegMeta, SliceSegMetaDelta};
 
 /// Column family name for `LocalChunkMeta`, `SliceSegMeta`, and slice sequence watermarks.
 pub const CF_CHUNK_META: &str = "chunk_meta";
@@ -278,7 +274,9 @@ impl ChunkMetaStore {
         &self,
         kv: &K,
     ) -> Result<Vec<(ChunkId, LocalChunkMeta)>> {
-        let rows = kv.scan_prefix(self.cfs.chunk_meta, CHUNK_META_PREFIX).await?;
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, CHUNK_META_PREFIX)
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for (key, val) in rows {
             let chunk_id = decode_chunk_meta_key(&key)?;
@@ -343,12 +341,7 @@ impl ChunkMetaStore {
         }
         for (seg_id, packed) in by_seg {
             let key = encode_seg_meta_key(slice_id, seg_id);
-            batch.rmw(
-                self.cfs.chunk_meta,
-                &key,
-                RmwOp::SliceSegMetaDelta,
-                &packed,
-            );
+            batch.rmw(self.cfs.chunk_meta, &key, RmwOp::SliceSegMetaDelta, &packed);
         }
     }
 

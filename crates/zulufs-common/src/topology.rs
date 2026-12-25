@@ -44,7 +44,9 @@ impl TryFrom<u8> for TargetState {
             3 => Ok(Self::ProbationCatchUp),
             4 => Ok(Self::TailSyncing),
             5 => Ok(Self::EvictedRebuilding),
-            other => Err(ZulufsError::Codec(format!("unknown TargetState tag {other}"))),
+            other => Err(ZulufsError::Codec(format!(
+                "unknown TargetState tag {other}"
+            ))),
         }
     }
 }
@@ -221,8 +223,7 @@ impl AllocView {
                 bytes.len()
             )));
         }
-        let alloc_view_id =
-            u32::from_be_bytes(bytes[0..4].try_into().expect("slice len is 4"));
+        let alloc_view_id = u32::from_be_bytes(bytes[0..4].try_into().expect("slice len is 4"));
         let mut slots = Vec::with_capacity(ALLOC_VIEW_SLOTS);
         for chunk in bytes[4..].chunks_exact(4) {
             let id = u32::from_be_bytes(chunk.try_into().expect("chunk len is 4"));
@@ -278,7 +279,8 @@ impl LeaseWindow {
 
     #[inline]
     const fn local_deadline_ms(self) -> u64 {
-        self.send_monotonic_ms.saturating_add(self.local_duration_ms)
+        self.send_monotonic_ms
+            .saturating_add(self.local_duration_ms)
     }
 
     #[inline]
@@ -310,7 +312,11 @@ impl TargetLeaseAnchor {
         local_read_duration_ms: u64,
         coordinator_grace_ms: u64,
     ) -> Result<Self> {
-        LeaseWindow::validate("TargetLeaseAnchor", local_read_duration_ms, coordinator_grace_ms)?;
+        LeaseWindow::validate(
+            "TargetLeaseAnchor",
+            local_read_duration_ms,
+            coordinator_grace_ms,
+        )?;
         Ok(Self {
             target_id,
             boot_instance_id,

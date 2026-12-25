@@ -10,9 +10,9 @@ pub mod sys_linux_uring;
 pub mod sys_portable;
 
 pub use buffer_pool::{
-    AlignedBufferPool, BASE_PAGE_BYTES, BufClass, BufferPoolConfig, BufferPoolStats,
-    ChannelQuotas, DEFAULT_SUPER_REGION_BYTES, FixedBufDmaGuard, FixedBufMut, FixedBufSlice,
-    HopChannel, MIN_IO_ALIGN_BYTES, SUPER_REGION_ALIGN_BYTES,
+    AlignedBufferPool, BASE_PAGE_BYTES, BufClass, BufferPoolConfig, BufferPoolStats, ChannelQuotas,
+    DEFAULT_SUPER_REGION_BYTES, FixedBufDmaGuard, FixedBufMut, FixedBufSlice, HopChannel,
+    MIN_IO_ALIGN_BYTES, SUPER_REGION_ALIGN_BYTES,
 };
 pub use core_affinity::{available_cores, current_worker_id, pin_current_thread, pinned_core_id};
 pub use driver::{DirectFile, IoDriver, ReadFixedFuture, SyncDataFuture, WriteFixedFuture};

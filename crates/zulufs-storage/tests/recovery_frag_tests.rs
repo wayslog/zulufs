@@ -48,19 +48,39 @@ async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
             .expect("open rocksdb w=4");
 
         let r1 = target
-            .write_durable(DurableWriteReq::new(cid_tiny, ChainEpoch(5), 0, data_tiny.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid_tiny,
+                ChainEpoch(5),
+                0,
+                data_tiny.clone(),
+            ))
             .await
             .expect("tiny");
         let r2 = target
-            .write_durable(DurableWriteReq::new(cid_256k, ChainEpoch(5), 0, data_256k.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid_256k,
+                ChainEpoch(5),
+                0,
+                data_256k.clone(),
+            ))
             .await
             .expect("256k");
         let r3 = target
-            .write_durable(DurableWriteReq::new(cid_2m, ChainEpoch(5), 0, data_2m.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid_2m,
+                ChainEpoch(5),
+                0,
+                data_2m.clone(),
+            ))
             .await
             .expect("2m");
         let r4 = target
-            .write_durable(DurableWriteReq::new(cid_64m, ChainEpoch(5), 0, data_64m.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid_64m,
+                ChainEpoch(5),
+                0,
+                data_64m.clone(),
+            ))
             .await
             .expect("64m");
         max_pre_seq = r1
@@ -80,7 +100,13 @@ async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
         assert_eq!(warm.segments_advanced, 1);
         pre_warmed_frontier = 4 * 1024 * 1024u64;
 
-        assert!(target.verify_bitmaps_online().await.unwrap().is_consistent());
+        assert!(
+            target
+                .verify_bitmaps_online()
+                .await
+                .unwrap()
+                .is_consistent()
+        );
         assert_eq!(target.worker_for_slice(SliceId(3)), 3);
     }
 
@@ -108,7 +134,11 @@ async fn rocksdb_crash_restart_recovery_workers_resize_and_zero_warmer() {
 
     // Online bitmap check is 100% consistent after restart.
     let verify = reopened.verify_bitmaps_online().await.expect("verify");
-    assert!(verify.is_consistent(), "mismatches: {:?}", verify.mismatches);
+    assert!(
+        verify.is_consistent(),
+        "mismatches: {:?}",
+        verify.mismatches
+    );
     assert_eq!(verify.chunks_checked, 4);
 
     // Every pre-restart chunk reads back byte-for-byte with full CRC32C verification.
@@ -258,7 +288,10 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
             })
             .await
             .expect_err("PosixScratch corruption must return EphemeralDigestMismatch");
-        assert!(matches!(err_posix, ZulufsError::EphemeralDigestMismatch { .. }));
+        assert!(matches!(
+            err_posix,
+            ZulufsError::EphemeralDigestMismatch { .. }
+        ));
         assert_eq!(target.metrics().await.ephemeral_digest_mismatches, 2);
 
         // Write a fresh valid ephemeral entry before simulated restart.
@@ -276,7 +309,11 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
         .await
         .expect("reopen rocksdb");
     assert!(
-        restarted.recovery_stats().ephemeral_reset_duration.as_millis() < 100,
+        restarted
+            .recovery_stats()
+            .ephemeral_reset_duration
+            .as_millis()
+            < 100,
         "ephemeral reset took {:?}",
         restarted.recovery_stats().ephemeral_reset_duration
     );
@@ -326,7 +363,12 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
     for i in 0..total_chunks {
         let cid = ChunkId::new(InodeId::from_raw(900), i);
         target
-            .write_durable(DurableWriteReq::new(cid, ChainEpoch(1), 0, payload_2m.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid,
+                ChainEpoch(1),
+                0,
+                payload_2m.clone(),
+            ))
             .await
             .expect("fill 2M chunk");
     }
@@ -357,7 +399,12 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
     let big_payload = Bytes::from(vec![0x88u8; CHUNK_SIZE_BYTES]);
     let big_sg_1 = ChunkId::new(InodeId::from_raw(901), 0);
     let r_sg1 = target
-        .write_durable(DurableWriteReq::new(big_sg_1, ChainEpoch(1), 0, big_payload.clone()))
+        .write_durable(DurableWriteReq::new(
+            big_sg_1,
+            ChainEpoch(1),
+            0,
+            big_payload.clone(),
+        ))
         .await
         .expect("64M allocation MUST succeed via 32x2M scatter-gather fallback");
     assert_eq!(r_sg1.tier, SlotTier::Medium2M);
@@ -397,7 +444,12 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
     for j in 0..4u32 {
         let cid = ChunkId::new(InodeId::from_raw(902), j);
         let r = target
-            .write_durable(DurableWriteReq::new(cid, ChainEpoch(1), 0, big_payload.clone()))
+            .write_durable(DurableWriteReq::new(
+                cid,
+                ChainEpoch(1),
+                0,
+                big_payload.clone(),
+            ))
             .await
             .expect("contiguous 64M allocation after evacuation");
         assert_eq!(r.tier, SlotTier::Large64M);
@@ -417,7 +469,160 @@ async fn fragmentation_90_pct_random_2m_deletion_100_pct_64m_allocation() {
         assert!(rd.data.iter().all(|&b| b == 0x66));
     }
     let verify = target.verify_bitmaps_online().await.unwrap();
-    assert!(verify.is_consistent(), "mismatches: {:?}", verify.mismatches);
+    assert!(
+        verify.is_consistent(),
+        "mismatches: {:?}",
+        verify.mismatches
+    );
+}
+
+#[tokio::test]
+async fn dirty_chunk_commit_clean_survives_rocksdb_crash_restart() {
+    let dir = tempdir().expect("tempdir");
+    let cfg = StorageTargetConfig {
+        virtual_slices: 2,
+        workers: 2,
+        sync_wal: true,
+        sync_data_on_write: true,
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
+    let cid_256k = ChunkId::new(InodeId::from_raw(950), 0);
+    let cid_2m = ChunkId::new(InodeId::from_raw(951), 0);
+    let payload_256k = vec![0x4Au8; 90_000];
+    let payload_2m = vec![0x5Bu8; SUBBLOCK_SIZE_BYTES + 12_345];
+
+    let (v_256k, v_2m);
+    {
+        let target = StorageTarget::open_rocksdb(cfg.clone())
+            .await
+            .expect("open rocksdb");
+        let mut req1 = DurableWriteReq::new(cid_256k, ChainEpoch(3), 0, payload_256k.clone())
+            .with_commit_immediately(false);
+        req1.truncate_seq = 9;
+        v_256k = target
+            .write_durable(req1)
+            .await
+            .expect("stage dirty 256k")
+            .version;
+
+        let mut req2 = DurableWriteReq::new(cid_2m, ChainEpoch(3), 0, payload_2m.clone())
+            .with_commit_immediately(false);
+        req2.truncate_seq = 14;
+        v_2m = target
+            .write_durable(req2)
+            .await
+            .expect("stage dirty 2m")
+            .version;
+    }
+
+    // Reopen fresh StorageTarget (in-RAM state wiped) and commit both Dirty chunks!
+    let reopened = StorageTarget::open_rocksdb(cfg).await.expect("reopen");
+    let m1 = reopened
+        .commit_clean_chunk(cid_256k, v_256k)
+        .await
+        .expect("commit 256k after restart");
+    assert_eq!(m1.logical_byte_len, payload_256k.len() as u32);
+    assert_eq!(m1.truncate_seq, 9);
+
+    let m2 = reopened
+        .commit_clean_chunk(cid_2m, v_2m)
+        .await
+        .expect("commit 2m after restart");
+    assert_eq!(m2.logical_byte_len, payload_2m.len() as u32);
+    assert_eq!(m2.truncate_seq, 14);
+
+    let rd1 = reopened
+        .read_range(ReadRangeReq {
+            chunk_id: cid_256k,
+            offset: 0,
+            len: payload_256k.len() as u32,
+        })
+        .await
+        .expect("read 256k");
+    assert_eq!(&rd1.data[..], &payload_256k[..]);
+
+    let rd2 = reopened
+        .read_range(ReadRangeReq {
+            chunk_id: cid_2m,
+            offset: 0,
+            len: payload_2m.len() as u32,
+        })
+        .await
+        .expect("read 2m");
+    assert_eq!(&rd2.data[..], &payload_2m[..]);
+    assert!(
+        reopened
+            .verify_bitmaps_online()
+            .await
+            .unwrap()
+            .is_consistent()
+    );
+}
+
+#[tokio::test]
+async fn ephemeral_ring_exact_full_capacity_write_stays_live_until_overwritten() {
+    let dir = tempdir().expect("tempdir");
+    let cfg = StorageTargetConfig {
+        virtual_slices: 1,
+        ephemeral_segment_bytes: 64 * 1024, // exact 16 x 4 KiB blocks
+        ..StorageTargetConfig::miniaturized_for_test(dir.path())
+    };
+    let kv = Arc::new(MemoryEngine::new());
+    let driver = IoDriver::with_default_portable().expect("driver");
+    let target = StorageTarget::open_with_kv(cfg, kv, driver)
+        .await
+        .expect("open");
+
+    let k1 = EphemeralKey::PosixChunk(ChunkId::new(InodeId::from_raw(960), 0));
+    let k2 = EphemeralKey::PosixChunk(ChunkId::new(InodeId::from_raw(961), 0));
+    let full_ring_payload = Bytes::from(vec![0x7Du8; 64 * 1024]);
+
+    target
+        .write_ephemeral(EphemeralWriteReq {
+            key: k1,
+            data: full_ring_payload.clone(),
+        })
+        .await
+        .expect("write exact full-ring payload");
+
+    let rd1 = target
+        .read_ephemeral(EphemeralReadReq {
+            key: k1,
+            caller: EphemeralCaller::ChunkKv,
+        })
+        .await
+        .expect("read exact full-ring payload");
+    assert_eq!(rd1, EphemeralReadOutcome::Hit(full_ring_payload));
+
+    // Writing another 4 KiB entry wraps around and evicts k1 cleanly.
+    let small = Bytes::from(vec![0x12u8; 4096]);
+    target
+        .write_ephemeral(EphemeralWriteReq {
+            key: k2,
+            data: small.clone(),
+        })
+        .await
+        .expect("write second entry");
+    assert_eq!(
+        target
+            .read_ephemeral(EphemeralReadReq {
+                key: k1,
+                caller: EphemeralCaller::ChunkKv,
+            })
+            .await
+            .unwrap(),
+        EphemeralReadOutcome::CacheMiss
+    );
+    assert_eq!(
+        target
+            .read_ephemeral(EphemeralReadReq {
+                key: k2,
+                caller: EphemeralCaller::ChunkKv,
+            })
+            .await
+            .unwrap(),
+        EphemeralReadOutcome::Hit(small)
+    );
 }
 
 fn corrupt_single_byte(path: &std::path::Path, offset: u64) {

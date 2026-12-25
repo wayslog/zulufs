@@ -8,58 +8,39 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use zulufs_common::{Result, ZulufsError};
 
-use crate::buffer_pool::{FixedBufMut, FixedBufSlice};
+use crate::buffer_pool::{AlignedBufferPool, FixedBufMut, FixedBufSlice};
 use crate::sys_portable::{PortableDriverConfig, PortableIoDriver};
 
 #[cfg(all(target_os = "linux", feature = "linux-uring"))]
-use crate::buffer_pool::AlignedBufferPool;
-#[cfg(all(target_os = "linux", feature = "linux-uring"))]
 use crate::sys_linux_uring::{UringDriverConfig, UringIoDriver};
 
-/// Send-safe wrapper around a raw mutable buffer pointer used for zero-copy in-flight reads.
-///
-/// Lifetime and exclusivity are guaranteed by [`ReadFixedFuture`], which holds `&'a mut FixedBufMut`
-/// and blocks in `Drop` if cancelled before the worker completes.
-#[derive(Clone, Copy)]
-pub(crate) struct SendMutPtr(pub(crate) *mut u8);
-
-// SAFETY: Ownership/exclusivity of the target memory range is enforced by `ReadFixedFuture`'s
-// mutable borrow of `FixedBufMut` plus completion synchronization on cancellation.
-unsafe impl Send for SendMutPtr {}
-
 struct CompletionState<T> {
-    result: Option<Result<T>>,
+    value: Option<T>,
     waker: Option<Waker>,
-    done: bool,
 }
 
 /// Shared synchronization slot connecting an async I/O future with its background execution unit.
 pub(crate) struct IoCompletion<T> {
     state: Mutex<CompletionState<T>>,
-    done_cv: Condvar,
 }
 
 impl<T> IoCompletion<T> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CompletionState {
-                result: None,
+                value: None,
                 waker: None,
-                done: false,
             }),
-            done_cv: Condvar::new(),
         })
     }
 
-    pub(crate) fn complete(&self, res: Result<T>) {
+    pub(crate) fn complete(&self, value: T) {
         let waker = {
             let mut st = self.state.lock();
-            st.result = Some(res);
-            st.done = true;
-            self.done_cv.notify_all();
+            st.value = Some(value);
             st.waker.take()
         };
         if let Some(w) = waker {
@@ -67,34 +48,27 @@ impl<T> IoCompletion<T> {
         }
     }
 
-    pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
+    pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
         let mut st = self.state.lock();
-        if let Some(res) = st.result.take() {
-            Poll::Ready(res)
+        if let Some(value) = st.value.take() {
+            Poll::Ready(value)
         } else {
             st.waker = Some(cx.waker().clone());
             Poll::Pending
-        }
-    }
-
-    pub(crate) fn wait_until_done(&self) {
-        let mut st = self.state.lock();
-        while !st.done {
-            self.done_cv.wait(&mut st);
         }
     }
 }
 
 struct IoOpState<T> {
     completion: Option<Arc<IoCompletion<T>>>,
-    immediate: Option<Result<T>>,
+    immediate: Option<T>,
 }
 
 impl<T> IoOpState<T> {
-    fn ready(res: Result<T>) -> Self {
+    fn ready(value: T) -> Self {
         Self {
             completion: None,
-            immediate: Some(res),
+            immediate: Some(value),
         }
     }
 
@@ -105,66 +79,52 @@ impl<T> IoOpState<T> {
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        if let Some(res) = self.immediate.take() {
-            return Poll::Ready(res);
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        if let Some(value) = self.immediate.take() {
+            return Poll::Ready(value);
         }
         let comp = self
             .completion
             .as_ref()
             .expect("I/O future polled after completion");
         match comp.poll(cx) {
-            Poll::Ready(res) => {
+            Poll::Ready(value) => {
                 self.completion = None;
-                Poll::Ready(res)
+                Poll::Ready(value)
             }
             Poll::Pending => Poll::Pending,
         }
     }
-
-    fn wait_and_clear(&mut self) {
-        if let Some(comp) = self.completion.take() {
-            comp.wait_until_done();
-        }
-    }
 }
 
-/// Cancellation-safe zero-copy read future returned by [`DirectFile::read_fixed`].
+/// Ownership-safe zero-copy read future returned by [`DirectFile::read_fixed`].
 ///
-/// If dropped before completion, waits synchronously for the in-flight kernel/worker write to
-/// finish before releasing `&'a mut FixedBufMut`, preventing DMA/worker use-after-free.
-pub struct ReadFixedFuture<'a> {
-    _buf: &'a mut FixedBufMut,
-    state: IoOpState<usize>,
+/// The backend takes ownership of [`FixedBufMut`] for the lifetime of the kernel/worker read and
+/// returns `(FixedBufMut, Result<usize>)` on completion. Dropping or even `std::mem::forget`-ing
+/// this future can NEVER cause a DMA/worker use-after-free.
+pub struct ReadFixedFuture {
+    state: IoOpState<(FixedBufMut, Result<usize>)>,
 }
 
-impl<'a> ReadFixedFuture<'a> {
-    pub(crate) fn ready(buf: &'a mut FixedBufMut, res: Result<usize>) -> Self {
+impl ReadFixedFuture {
+    pub(crate) fn ready(buf: FixedBufMut, res: Result<usize>) -> Self {
         Self {
-            _buf: buf,
-            state: IoOpState::ready(res),
+            state: IoOpState::ready((buf, res)),
         }
     }
 
-    pub(crate) fn pending(buf: &'a mut FixedBufMut, completion: Arc<IoCompletion<usize>>) -> Self {
+    pub(crate) fn pending(completion: Arc<IoCompletion<(FixedBufMut, Result<usize>)>>) -> Self {
         Self {
-            _buf: buf,
             state: IoOpState::pending(completion),
         }
     }
 }
 
-impl Future for ReadFixedFuture<'_> {
-    type Output = Result<usize>;
+impl Future for ReadFixedFuture {
+    type Output = (FixedBufMut, Result<usize>);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().state.poll(cx)
-    }
-}
-
-impl Drop for ReadFixedFuture<'_> {
-    fn drop(&mut self) {
-        self.state.wait_and_clear();
     }
 }
 
@@ -173,7 +133,7 @@ impl Drop for ReadFixedFuture<'_> {
 /// The underlying [`FixedBufSlice`] is cloned (incrementing `dma_pins`) into the I/O backend so
 /// the buffer remains pinned until the write finishes even if this future is dropped early.
 pub struct WriteFixedFuture {
-    state: IoOpState<()>,
+    state: IoOpState<Result<()>>,
 }
 
 impl WriteFixedFuture {
@@ -183,7 +143,7 @@ impl WriteFixedFuture {
         }
     }
 
-    pub(crate) fn pending(completion: Arc<IoCompletion<()>>) -> Self {
+    pub(crate) fn pending(completion: Arc<IoCompletion<Result<()>>>) -> Self {
         Self {
             state: IoOpState::pending(completion),
         }
@@ -227,6 +187,16 @@ impl IoDriver {
         Ok(Self::LinuxUring(UringIoDriver::new(pool, config)?))
     }
 
+    /// Returns the [`AlignedBufferPool`] pre-registered with this driver, if any (`LinuxUring`).
+    #[inline]
+    pub fn registered_pool(&self) -> Option<&AlignedBufferPool> {
+        match self {
+            Self::Portable(_) => None,
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            Self::LinuxUring(drv) => Some(drv.pool()),
+        }
+    }
+
     /// Opens or lazily creates a segment file bound to this [`IoDriver`].
     pub fn open_segment(
         &self,
@@ -256,10 +226,7 @@ fn default_driver() -> Result<IoDriver> {
     }
     let created = IoDriver::with_default_portable()?;
     let _ = DEFAULT_PORTABLE_DRIVER.set(created.clone());
-    Ok(DEFAULT_PORTABLE_DRIVER
-        .get()
-        .cloned()
-        .unwrap_or(created))
+    Ok(DEFAULT_PORTABLE_DRIVER.get().cloned().unwrap_or(created))
 }
 
 /// Opens or lazily creates a contiguous segment file with optional direct I/O flags.
@@ -338,24 +305,31 @@ impl DirectFile {
         })
     }
 
-    /// Reads up to `len` bytes from `file_offset` directly into aligned `buf` with zero copies.
-    pub fn read_fixed<'a>(
-        &'a self,
-        file_offset: u64,
-        buf: &'a mut FixedBufMut,
-        len: usize,
-    ) -> ReadFixedFuture<'a> {
+    /// Reads up to `len` bytes from `file_offset` directly into owned aligned `buf` with zero
+    /// copies, returning `(buf, Result<usize>)` on completion.
+    pub fn read_fixed(&self, file_offset: u64, buf: FixedBufMut, len: usize) -> ReadFixedFuture {
         if len > buf.capacity() {
+            let cap = buf.capacity();
             return ReadFixedFuture::ready(
                 buf,
                 Err(ZulufsError::InvalidArgument(format!(
-                    "read_fixed len {len} exceeds buffer capacity {}",
-                    buf.capacity()
+                    "read_fixed len {len} exceeds buffer capacity {cap}"
                 ))),
             );
         }
         if len == 0 {
             return ReadFixedFuture::ready(buf, Ok(0));
+        }
+        if file_offset
+            .checked_add(len as u64)
+            .is_none_or(|end| i64::try_from(end).is_err())
+        {
+            return ReadFixedFuture::ready(
+                buf,
+                Err(ZulufsError::InvalidArgument(format!(
+                    "read_fixed range {file_offset}+{len} exceeds libc::off_t range"
+                ))),
+            );
         }
 
         match &self.driver {
@@ -384,6 +358,14 @@ impl DirectFile {
         }
         if len == 0 {
             return WriteFixedFuture::ready(Ok(()));
+        }
+        if file_offset
+            .checked_add(len as u64)
+            .is_none_or(|end| i64::try_from(end).is_err())
+        {
+            return WriteFixedFuture::ready(Err(ZulufsError::InvalidArgument(format!(
+                "write_fixed range {file_offset}+{len} exceeds libc::off_t range"
+            ))));
         }
 
         match &self.driver {
@@ -460,7 +442,9 @@ mod tests {
         assert_eq!(file.file_len().expect("file_len"), seg_size);
 
         // 1. Write and read back at 4 KiB offset using a 16 KiB aligned buffer.
-        let mut wbuf_4k = pool.alloc(HopChannel::ClientHop1, BufClass::Size16K).unwrap();
+        let mut wbuf_4k = pool
+            .alloc(HopChannel::ClientHop1, BufClass::Size16K)
+            .unwrap();
         for (i, byte) in wbuf_4k[..4096].iter_mut().enumerate() {
             *byte = ((i * 31 + 7) & 0xFF) as u8;
         }
@@ -482,29 +466,26 @@ mod tests {
         file.sync_data().await.expect("sync_data");
 
         // Read back the 4 KiB block.
-        let mut rbuf_4k = pool.alloc(HopChannel::ReadStaging, BufClass::Size16K).unwrap();
-        let n4k = file
-            .read_fixed(4096, &mut rbuf_4k, 4096)
-            .await
-            .expect("read_fixed 4 KiB");
-        assert_eq!(n4k, 4096);
+        let rbuf_4k = pool
+            .alloc(HopChannel::ReadStaging, BufClass::Size16K)
+            .unwrap();
+        let (rbuf_4k, res_4k) = file.read_fixed(4096, rbuf_4k, 4096).await;
+        assert_eq!(res_4k.expect("read_fixed 4 KiB"), 4096);
         assert_eq!(&rbuf_4k[..4096], &wslice_4k[..4096]);
 
         // Read back the 2 MiB block.
-        let mut rbuf_2m = pool.alloc(HopChannel::TailHop3, BufClass::Size2M).unwrap();
-        let n2m = file
-            .read_fixed(2 * 1024 * 1024, &mut rbuf_2m, 2 * 1024 * 1024)
-            .await
-            .expect("read_fixed 2 MiB");
-        assert_eq!(n2m, 2 * 1024 * 1024);
+        let rbuf_2m = pool.alloc(HopChannel::TailHop3, BufClass::Size2M).unwrap();
+        let (rbuf_2m, res_2m) = file
+            .read_fixed(2 * 1024 * 1024, rbuf_2m, 2 * 1024 * 1024)
+            .await;
+        assert_eq!(res_2m.expect("read_fixed 2 MiB"), 2 * 1024 * 1024);
         assert_eq!(&rbuf_2m[..], &wslice_2m[..]);
 
         // Zero-length operations succeed immediately; out-of-bounds lengths fail fast.
-        assert_eq!(file.read_fixed(0, &mut rbuf_4k, 0).await.unwrap(), 0);
-        assert!(matches!(
-            file.read_fixed(0, &mut rbuf_4k, 32 * 1024).await,
-            Err(ZulufsError::InvalidArgument(_))
-        ));
+        let (rbuf_4k, res_zero) = file.read_fixed(0, rbuf_4k, 0).await;
+        assert_eq!(res_zero.unwrap(), 0);
+        let (_rbuf_4k, res_oob) = file.read_fixed(0, rbuf_4k, 32 * 1024).await;
+        assert!(matches!(res_oob, Err(ZulufsError::InvalidArgument(_))));
         file.write_fixed(0, &wslice_4k, 0).await.unwrap();
         assert!(matches!(
             file.write_fixed(0, &wslice_4k, 8192).await,
@@ -556,18 +537,26 @@ mod tests {
         }
         file.sync_data().await.unwrap();
 
-        // Read back and verify every block, plus exercise dropping a pending ReadFixedFuture.
-        let mut rbuf = pool.alloc(HopChannel::ReadStaging, BufClass::Size64K).unwrap();
-        {
-            let fut = file.read_fixed(0, &mut rbuf, 64 * 1024);
-            // Drop without awaiting: Drop must wait for worker completion before releasing `rbuf`.
-            drop(fut);
-        }
-        // `rbuf` is safely usable immediately after cancelled future dropped.
+        // Exercise both dropping AND `std::mem::forget`-ing an in-flight ReadFixedFuture:
+        // because ownership of `FixedBufMut` moved into the I/O task, neither can cause UAF.
+        let dropped_buf = pool
+            .alloc(HopChannel::ReadStaging, BufClass::Size64K)
+            .unwrap();
+        drop(file.read_fixed(0, dropped_buf, 64 * 1024));
+
+        let forgotten_buf = pool
+            .alloc(HopChannel::ReadStaging, BufClass::Size64K)
+            .unwrap();
+        std::mem::forget(file.read_fixed(0, forgotten_buf, 64 * 1024));
+
+        let mut rbuf = pool
+            .alloc(HopChannel::ReadStaging, BufClass::Size64K)
+            .unwrap();
         for idx in 0..8usize {
             let off = (idx as u64) * 64 * 1024;
-            let n = file.read_fixed(off, &mut rbuf, 64 * 1024).await.unwrap();
-            assert_eq!(n, 64 * 1024);
+            let (returned, res) = file.read_fixed(off, rbuf, 64 * 1024).await;
+            rbuf = returned;
+            assert_eq!(res.unwrap(), 64 * 1024);
             let expected = (idx as u8).wrapping_add(0x21);
             assert!(rbuf.iter().all(|&b| b == expected));
         }

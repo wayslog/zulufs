@@ -85,7 +85,10 @@ async fn contract_dynamic_cf_lifecycle<E: KvEngine>(engine: &E) {
 
     let seq_before = engine.latest_sequence_number();
     engine.put(cf_meta, b"k1", b"v1").await.expect("put meta");
-    engine.put(cf_tiny, b"t1", b"payload").await.expect("put tiny");
+    engine
+        .put(cf_tiny, b"t1", b"payload")
+        .await
+        .expect("put tiny");
     engine
         .put(cf_ephem, b"e1", b"soft_state")
         .await
@@ -112,13 +115,25 @@ async fn contract_dynamic_cf_lifecycle<E: KvEngine>(engine: &E) {
         trunc_elapsed.as_millis() < 1000,
         "truncate_cf unexpectedly slow: {trunc_elapsed:?}"
     );
-    assert_eq!(engine.get(cf_tiny, b"t1").await.expect("get tiny after truncate"), None);
     assert_eq!(
-        engine.get(cf_meta, b"k1").await.expect("sibling chunk_meta intact"),
+        engine
+            .get(cf_tiny, b"t1")
+            .await
+            .expect("get tiny after truncate"),
+        None
+    );
+    assert_eq!(
+        engine
+            .get(cf_meta, b"k1")
+            .await
+            .expect("sibling chunk_meta intact"),
         Some(Bytes::from_static(b"v1"))
     );
     assert_eq!(
-        engine.get(cf_ephem, b"e1").await.expect("sibling ephem intact"),
+        engine
+            .get(cf_ephem, b"e1")
+            .await
+            .expect("sibling ephem intact"),
         Some(Bytes::from_static(b"soft_state"))
     );
 
@@ -128,7 +143,10 @@ async fn contract_dynamic_cf_lifecycle<E: KvEngine>(engine: &E) {
         .await
         .expect("put after truncate");
     assert_eq!(
-        engine.get(cf_tiny, b"t_new").await.expect("get after truncate"),
+        engine
+            .get(cf_tiny, b"t_new")
+            .await
+            .expect("get after truncate"),
         Some(Bytes::from_static(b"fresh"))
     );
 
@@ -140,7 +158,10 @@ async fn contract_dynamic_cf_lifecycle<E: KvEngine>(engine: &E) {
         Err(ZulufsError::ColumnFamilyNotFound(_))
     ));
     assert_eq!(
-        engine.get(cf_meta, b"k1").await.expect("chunk_meta still intact"),
+        engine
+            .get(cf_meta, b"k1")
+            .await
+            .expect("chunk_meta still intact"),
         Some(Bytes::from_static(b"v1"))
     );
 }
@@ -348,7 +369,12 @@ async fn contract_cross_cf_atomic_batch<E: KvEngine + DirIndexStore>(engine: &E)
         .expect("create g0_dir");
 
     let parent = InodeId::ROOT_INODE;
-    let dentry = make_dentry(0, 100, FileType::Regular, Bytes::from_static(b"checkpoint_0001.pt"));
+    let dentry = make_dentry(
+        0,
+        100,
+        FileType::Regular,
+        Bytes::from_static(b"checkpoint_0001.pt"),
+    );
     let hash16 = dir_name_hash16(&dentry.name);
 
     let mut batch = engine.write_batch();
@@ -367,7 +393,10 @@ async fn contract_cross_cf_atomic_batch<E: KvEngine + DirIndexStore>(engine: &E)
         .expect("commit atomic cross-CF batch");
 
     assert_eq!(
-        engine.get(cf_raft, b"log/00000001").await.expect("get raft"),
+        engine
+            .get(cf_raft, b"log/00000001")
+            .await
+            .expect("get raft"),
         Some(Bytes::from_static(b"raft_entry_1"))
     );
     assert_eq!(
@@ -399,7 +428,10 @@ async fn contract_cross_cf_atomic_batch<E: KvEngine + DirIndexStore>(engine: &E)
         None
     );
     assert_eq!(
-        engine.get(cf_state, b"inode/100").await.expect("state deleted"),
+        engine
+            .get(cf_state, b"inode/100")
+            .await
+            .expect("state deleted"),
         None
     );
 
@@ -605,7 +637,10 @@ async fn contract_dir_index_hash_range_and_concurrent_mutations<E: KvEngine + Di
             ins_name.as_bytes(),
             &ins_entry,
         );
-        engine.commit_batch(churn, false).await.expect("commit churn");
+        engine
+            .commit_batch(churn, false)
+            .await
+            .expect("commit churn");
         step += 1;
 
         match page.next_cursor {
@@ -640,8 +675,10 @@ async fn contract_purged_inode_compaction_filter<E: KvEngine>(engine: &E) {
 
     let mut batch = engine.write_batch();
     for chunk_idx in 0..8u32 {
-        let k_purged = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, chunk_idx));
-        let k_live = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(live_ino, chunk_idx));
+        let k_purged =
+            encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, chunk_idx));
+        let k_live =
+            encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(live_ino, chunk_idx));
         batch.put(cf_state, &k_purged, b"override_chain_9");
         batch.put(cf_state, &k_live, b"override_chain_3");
     }
@@ -656,7 +693,10 @@ async fn contract_purged_inode_compaction_filter<E: KvEngine>(engine: &E) {
     engine.commit_batch(batch, true).await.expect("seed");
 
     // Before marking purged, compaction preserves everything.
-    engine.compact_cf(cf_state).await.expect("compact before purge");
+    engine
+        .compact_cf(cf_state)
+        .await
+        .expect("compact before purge");
     assert!(
         engine
             .get(
@@ -670,11 +710,16 @@ async fn contract_purged_inode_compaction_filter<E: KvEngine>(engine: &E) {
 
     // Stage 2 graveyard completion: insert purged_ino into persisted PurgedInodeBitmap.
     purged_bitmap.write().insert(purged_ino.as_raw());
-    engine.compact_cf(cf_state).await.expect("compact after purge");
+    engine
+        .compact_cf(cf_state)
+        .await
+        .expect("compact after purge");
 
     for chunk_idx in 0..8u32 {
-        let k_purged = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, chunk_idx));
-        let k_live = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(live_ino, chunk_idx));
+        let k_purged =
+            encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(purged_ino, chunk_idx));
+        let k_live =
+            encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, ChunkId::new(live_ino, chunk_idx));
         assert_eq!(
             engine.get(cf_state, &k_purged).await.expect("get purged"),
             None,
@@ -709,10 +754,7 @@ async fn contract_purged_inode_compaction_filter<E: KvEngine>(engine: &E) {
     assert_eq!(engine.get(cf_state, &k).await.expect("get"), None);
 }
 
-async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
-    src: &E,
-    dst: &E,
-) {
+async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(src: &E, dst: &E) {
     // Source CFs (created in order: raft, state, dir, empty).
     let src_raft = src
         .create_cf("g0_raft", CfOptions::point_meta())
@@ -754,9 +796,7 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
             &entry,
         );
     }
-    src.commit_batch(src_batch, true)
-        .await
-        .expect("commit src");
+    src.commit_batch(src_batch, true).await.expect("commit src");
     // `src_empty` deliberately stays empty (0 records!).
 
     // Destination CFs created in a DIFFERENT order so numeric CfIds are permuted!
@@ -867,9 +907,14 @@ async fn contract_cf_scoped_snapshot_export_import<E: KvEngine + DirIndexStore>(
 
     // 4. Imported dir entries are queryable via DirIndexStore (both get_dentry & list_dir).
     assert_eq!(
-        dst.get_dentry(dst_dir, parent, dir_name_hash16(b"stale_dentry"), b"stale_dentry")
-            .await
-            .expect("stale dentry gone"),
+        dst.get_dentry(
+            dst_dir,
+            parent,
+            dir_name_hash16(b"stale_dentry"),
+            b"stale_dentry"
+        )
+        .await
+        .expect("stale dentry gone"),
         None
     );
     let listed = list_all_in_range(dst, dst_dir, parent, 0x0000..=0xFFFF, 10).await;
@@ -1003,7 +1048,9 @@ async fn rocksdb_sync_poll_ready_fast_path_and_cold_sst_pool_fallback() {
         let mut rewarmed_fut = pin!(engine.get(cf, cold_key));
         match rewarmed_fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(Some(got))) => assert_eq!(got.as_ref(), &[8u8; 128]),
-            other => panic!("expected synchronous Poll::Ready after BlockCache warm, got {other:?}"),
+            other => {
+                panic!("expected synchronous Poll::Ready after BlockCache warm, got {other:?}")
+            }
         }
     }
     assert_eq!(engine.cold_sst_offloads(), offloads_after_warm);
@@ -1028,7 +1075,12 @@ async fn rocksdb_sync_poll_ready_fast_path_and_cold_sst_pool_fallback() {
 async fn rocksdb_cross_cf_batch_reopen_crash_recovery() {
     let dir = TempDir::new().expect("tempdir");
     let parent = InodeId::new(HomeShardId(0), 42).expect("parent");
-    let dentry = make_dentry(0, 9001, FileType::Regular, Bytes::from_static(b"durable_model.safetensors"));
+    let dentry = make_dentry(
+        0,
+        9001,
+        FileType::Regular,
+        Bytes::from_static(b"durable_model.safetensors"),
+    );
     let hash16 = dir_name_hash16(&dentry.name);
 
     {
@@ -1048,7 +1100,11 @@ async fn rocksdb_cross_cf_batch_reopen_crash_recovery() {
 
         let mut batch = engine.write_batch();
         batch.put(cf_raft, b"vote", b"term_5_node_2");
-        batch.put(cf_state, b"seg_meta/0000", &SliceSegMeta::new(0, SegmentRole::Durable).encode());
+        batch.put(
+            cf_state,
+            b"seg_meta/0000",
+            &SliceSegMeta::new(0, SegmentRole::Durable).encode(),
+        );
         batch.rmw(
             cf_state,
             b"seg_meta/0000",
@@ -1138,5 +1194,131 @@ async fn snapshot_stream_multiframe_empty_and_truncation_guards() {
         .expect("open truncated decoder")
         .collect();
     assert!(matches!(res, Err(ZulufsError::Codec(_))));
+
+    // 4. Oversized compressed_len or uncompressed_len headers MUST be rejected without OOM.
+    for (uncomp, comp) in [(128 * 1024 * 1024u32, 16u32), (16u32, 128 * 1024 * 1024u32)] {
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(b"ZSNP");
+        crafted.extend_from_slice(&1u16.to_le_bytes());
+        crafted.extend_from_slice(&0u16.to_le_bytes());
+        crafted.push(1u8); // FRAME_TYPE_DATA
+        crafted.extend_from_slice(&uncomp.to_le_bytes());
+        crafted.extend_from_slice(&comp.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        let res: Result<Vec<_>, _> = SnapshotStreamDecoder::new(Cursor::new(crafted))
+            .expect("open oversized decoder")
+            .collect();
+        assert!(matches!(res, Err(ZulufsError::Codec(_))));
+    }
 }
 
+#[tokio::test]
+async fn rocksdb_concurrent_rmw_checkpoint_vs_put_delete_and_truncate() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = RocksDbConfig {
+        merge_checkpoint_interval: 16,
+        ..RocksDbConfig::default()
+    };
+    let engine = Arc::new(RocksDbEngine::open(dir.path(), config).expect("open rocksdb"));
+    let cf = engine
+        .create_cf("stress_cf", CfOptions::point_meta())
+        .await
+        .expect("create stress_cf");
+
+    let key = b"seg_meta/0000".to_vec();
+    engine
+        .put(
+            cf,
+            &key,
+            &SliceSegMeta::new(0, SegmentRole::Durable).encode(),
+        )
+        .await
+        .expect("seed");
+
+    let e1 = Arc::clone(&engine);
+    let k1 = key.clone();
+    let t_rmw = tokio::spawn(async move {
+        for bit in 0..80u32 {
+            let d = SliceSegMetaDelta::SetBit256K(bit).encode();
+            let _ = e1.rmw(cf, &k1, RmwOp::SliceSegMetaDelta, &d).await;
+        }
+    });
+
+    let e2 = Arc::clone(&engine);
+    let k2 = key.clone();
+    let t_put_del = tokio::spawn(async move {
+        for i in 0..20u32 {
+            let mut m = SliceSegMeta::new(0, SegmentRole::Durable);
+            let _ = m.apply_delta(SliceSegMetaDelta::SetBit64M(i % 4));
+            let _ = e2.put(cf, &k2, &m.encode()).await;
+            if i % 5 == 0 {
+                let _ = e2.delete(cf, b"untracked_key").await;
+                let _ = e2.put(cf, b"untracked_key", b"v").await;
+            }
+        }
+    });
+
+    let e3 = Arc::clone(&engine);
+    let t_trunc = tokio::spawn(async move {
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            e3.truncate_cf(cf).await.expect("concurrent truncate_cf");
+        }
+    });
+
+    t_rmw.await.expect("join rmw");
+    t_put_del.await.expect("join put_del");
+    t_trunc.await.expect("join trunc");
+
+    // Engine and CF remain completely healthy after concurrent stress.
+    engine
+        .put(cf, b"after_stress", b"ok")
+        .await
+        .expect("put after stress");
+    assert_eq!(
+        engine
+            .get(cf, b"after_stress")
+            .await
+            .expect("get after stress"),
+        Some(Bytes::from_static(b"ok"))
+    );
+
+    // Regression (M1 R3 P1): drop_cf + create_cf with the SAME name must isolate stale CfId.
+    let stale_cf = engine
+        .create_cf("reuse_name", CfOptions::point_meta())
+        .await
+        .expect("create reuse_name");
+    engine.put(stale_cf, b"k", b"old").await.expect("put old");
+    engine.drop_cf(stale_cf).await.expect("drop reuse_name");
+    let fresh_cf = engine
+        .create_cf("reuse_name", CfOptions::point_meta())
+        .await
+        .expect("recreate reuse_name");
+    assert_ne!(stale_cf, fresh_cf);
+    engine.put(fresh_cf, b"k", b"new").await.expect("put new");
+    assert!(matches!(
+        engine.get(stale_cf, b"k").await,
+        Err(ZulufsError::ColumnFamilyNotFound(_))
+    ));
+    assert_eq!(
+        engine.get(fresh_cf, b"k").await.expect("get new"),
+        Some(Bytes::from_static(b"new"))
+    );
+
+    // Regression (M1 R3 P1): duplicate CfIds passed to import_cfs_snapshot must NOT wipe data.
+    let iter = engine
+        .export_cfs_snapshot(&[fresh_cf])
+        .expect("export fresh_cf");
+    let (wire, _) = encode_snapshot_stream(iter, Vec::new()).expect("encode");
+    let mut dec = SnapshotStreamDecoder::new(Cursor::new(wire)).expect("decode");
+    engine
+        .import_cfs_snapshot(&[fresh_cf, fresh_cf], &mut dec)
+        .expect("import with duplicate cf id");
+    assert_eq!(
+        engine
+            .get(fresh_cf, b"k")
+            .await
+            .expect("get after dup import"),
+        Some(Bytes::from_static(b"new"))
+    );
+}

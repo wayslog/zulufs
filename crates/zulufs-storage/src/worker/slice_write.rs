@@ -29,7 +29,12 @@ pub(crate) async fn write_durable<K: KvEngine>(
     slice: &SliceRuntime,
     req: DurableWriteReq,
 ) -> Result<DurableWriteResp> {
-    let write_end = validate_chunk_range(req.offset, req.data.len())?;
+    let raw_write_end = validate_chunk_range(req.offset, req.data.len())?;
+    let write_end = if req.data.is_empty() {
+        0
+    } else {
+        raw_write_end
+    };
     req.checksums.verify(req.offset, &req.data)?;
 
     // ADR-0001 / ADR-0010: bump mutation epoch synchronously BEFORE the first `.await`.
@@ -46,10 +51,12 @@ pub(crate) async fn write_durable<K: KvEngine>(
         .cloned();
     let prior_meta = match cached_dirty {
         Some(m) => Some(m),
-        None => shared
-            .meta_store
-            .get_chunk_meta(&*shared.kv, req.chunk_id)
-            .await?,
+        None => {
+            shared
+                .meta_store
+                .get_chunk_meta(&*shared.kv, req.chunk_id)
+                .await?
+        }
     };
 
     if let Some(ref m) = prior_meta
@@ -67,8 +74,10 @@ pub(crate) async fn write_durable<K: KvEngine>(
     // Branch 1: Strict write-once `v == 1` TinyKV fast path (`prior_meta.is_none()`, `<= 64 KiB`).
     if prior_meta.is_none() && (write_end as usize) <= TINY_KV_MAX_BYTES {
         let mut payload = vec![0u8; write_end as usize];
-        let off = req.offset as usize;
-        payload[off..off + req.data.len()].copy_from_slice(&req.data);
+        if !req.data.is_empty() {
+            let off = req.offset as usize;
+            payload[off..off + req.data.len()].copy_from_slice(&req.data);
+        }
 
         let meta = LocalChunkMeta {
             committed_version: if req.commit_immediately {
@@ -115,7 +124,10 @@ pub(crate) async fn write_durable<K: KvEngine>(
         shared
             .meta_store
             .stage_slice_seq_watermark(&mut batch, state.slice_id, new_seq);
-        shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
+        shared
+            .kv
+            .commit_batch(batch, shared.config.sync_wal)
+            .await?;
 
         state.next_seq = new_seq.saturating_add(1);
         if !req.commit_immediately {
@@ -124,11 +136,11 @@ pub(crate) async fn write_durable<K: KvEngine>(
                 .lock()
                 .active_dirty
                 .insert(req.chunk_id, meta.clone());
-            state
-                .dirty_new_logical_len
-                .insert(req.chunk_id, (write_end, req.truncate_seq));
         }
-        shared.counters.durable_writes.fetch_add(1, Ordering::Relaxed);
+        shared
+            .counters
+            .durable_writes
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(DurableWriteResp {
             chunk_id: req.chunk_id,
             version: new_ver,
@@ -148,7 +160,7 @@ pub(crate) async fn write_durable<K: KvEngine>(
     let mut seg_deltas: Vec<(u16, SliceSegMetaDelta)> = Vec::new();
     let mut new_segments: Vec<NewlyCreatedSegment> = Vec::new();
 
-    let shadow_desc = stage_physical_shadow(
+    let shadow_desc = match stage_physical_shadow(
         shared,
         &mut state,
         req.chunk_id,
@@ -156,10 +168,23 @@ pub(crate) async fn write_durable<K: KvEngine>(
         req.offset,
         &req.data,
         new_logical_len,
+        new_truncate_seq,
         &mut seg_deltas,
         &mut new_segments,
     )
-    .await?;
+    .await
+    {
+        Ok(desc) => desc,
+        Err(err) => {
+            state
+                .allocator
+                .rollback_tentative_alloc(&seg_deltas, &new_segments);
+            for ns in &new_segments {
+                state.segments.remove(&ns.segment_id);
+            }
+            return Err(err);
+        }
+    };
 
     // Build Dirty(v_new) LocalChunkMeta keeping prior Clean(v_old) intact until CommitClean!
     let dirty_meta = match prior_meta {
@@ -205,12 +230,17 @@ pub(crate) async fn write_durable<K: KvEngine>(
     shared
         .meta_store
         .stage_slice_seq_watermark(&mut batch, state.slice_id, new_seq);
-    shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
+    if let Err(err) = shared.kv.commit_batch(batch, shared.config.sync_wal).await {
+        state
+            .allocator
+            .rollback_tentative_alloc(&seg_deltas, &new_segments);
+        for ns in &new_segments {
+            state.segments.remove(&ns.segment_id);
+        }
+        return Err(err);
+    }
 
     state.next_seq = new_seq.saturating_add(1);
-    state
-        .dirty_new_logical_len
-        .insert(req.chunk_id, (new_logical_len, new_truncate_seq));
     slice
         .sync_state
         .lock()
@@ -218,8 +248,12 @@ pub(crate) async fn write_durable<K: KvEngine>(
         .insert(req.chunk_id, dirty_meta);
 
     if req.commit_immediately {
-        let final_meta = commit_clean_locked(shared, slice, &mut state, req.chunk_id, new_ver).await?;
-        shared.counters.durable_writes.fetch_add(1, Ordering::Relaxed);
+        let final_meta =
+            commit_clean_locked(shared, slice, &mut state, req.chunk_id, new_ver).await?;
+        shared
+            .counters
+            .durable_writes
+            .fetch_add(1, Ordering::Relaxed);
         Ok(DurableWriteResp {
             chunk_id: req.chunk_id,
             version: new_ver,
@@ -228,7 +262,10 @@ pub(crate) async fn write_durable<K: KvEngine>(
             committed: true,
         })
     } else {
-        shared.counters.durable_writes.fetch_add(1, Ordering::Relaxed);
+        shared
+            .counters
+            .durable_writes
+            .fetch_add(1, Ordering::Relaxed);
         Ok(DurableWriteResp {
             chunk_id: req.chunk_id,
             version: new_ver,
@@ -249,6 +286,7 @@ async fn stage_physical_shadow<K: KvEngine>(
     offset: u32,
     data: &[u8],
     new_logical_len: u32,
+    new_truncate_seq: u32,
     seg_deltas: &mut Vec<(u16, SliceSegMetaDelta)>,
     new_segments: &mut Vec<NewlyCreatedSegment>,
 ) -> Result<ShadowSlotDesc> {
@@ -256,7 +294,7 @@ async fn stage_physical_shadow<K: KvEngine>(
 
     // Case 1: Target fits in a single `256 KiB` SubSlot (new > 64 KiB, TinyKV -> 256 KiB, or 256 KiB CoW).
     if (new_logical_len as usize) <= SUBSLOT_256K_BYTES {
-        let intent = if prior_meta.is_some() {
+        let intent = if prior_meta.is_some_and(|m| m.tier != SlotTier::Empty) {
             AllocIntent::CowTurnover
         } else {
             AllocIntent::NewChunk
@@ -275,7 +313,9 @@ async fn stage_physical_shadow<K: KvEngine>(
             hydrate_small_prefix_into(shared, state, chunk_id, prev, &mut buf[..aligned_len])
                 .await?;
         }
-        buf[offset as usize..write_end].copy_from_slice(data);
+        if !data.is_empty() {
+            buf[offset as usize..write_end].copy_from_slice(data);
+        }
         let crcs = compute_subblock_crc_vec(&buf[..aligned_len]);
         let slice_buf = buf.freeze_len(aligned_len)?;
 
@@ -295,6 +335,8 @@ async fn stage_physical_shadow<K: KvEngine>(
         return Ok(ShadowSlotDesc {
             shadow_tier: SlotTier::SubSlot256K,
             shadow_subblock_mask: 1,
+            shadow_logical_byte_len: new_logical_len,
+            shadow_truncate_seq: new_truncate_seq,
             shadow_single_addr: Some(alloc.addr),
             shadow_extent_runs: Vec::new(),
         });
@@ -329,6 +371,8 @@ async fn stage_physical_shadow<K: KvEngine>(
                 return Ok(ShadowSlotDesc {
                     shadow_tier: SlotTier::Large64M,
                     shadow_subblock_mask: u32::MAX,
+                    shadow_logical_byte_len: new_logical_len,
+                    shadow_truncate_seq: new_truncate_seq,
                     shadow_single_addr: Some(addr),
                     shadow_extent_runs: Vec::new(),
                 });
@@ -350,6 +394,8 @@ async fn stage_physical_shadow<K: KvEngine>(
                 return Ok(ShadowSlotDesc {
                     shadow_tier: SlotTier::Medium2M,
                     shadow_subblock_mask: u32::MAX,
+                    shadow_logical_byte_len: new_logical_len,
+                    shadow_truncate_seq: new_truncate_seq,
                     shadow_single_addr: None,
                     shadow_extent_runs: runs,
                 });
@@ -359,12 +405,29 @@ async fn stage_physical_shadow<K: KvEngine>(
 
     // Case 3: Composable `Medium2M` (`1..32 × 2 MiB`) write / growth / `64M -> 32x2M` CoW.
     let mut subblock_mask = touched_subblock_mask(offset, data.len());
-    // When promoting from TinyKV or SubSlot256K into Medium2M, always carry sub-block 0 forward.
-    if let Some(prev) = prior_meta
-        && matches!(prev.tier, SlotTier::TinyKv | SlotTier::SubSlot256K)
-        && prev.logical_byte_len > 0
-    {
-        subblock_mask |= 1;
+    if let Some(prev) = prior_meta {
+        // When promoting from TinyKV or SubSlot256K into Medium2M, always carry sub-block 0 forward.
+        if matches!(prev.tier, SlotTier::TinyKv | SlotTier::SubSlot256K)
+            && prev.logical_byte_len > 0
+        {
+            subblock_mask |= 1;
+        }
+        // When extending past a partially filled last sub-block (e.g. after unaligned write or
+        // truncate), CoW-hydrate that tail sub-block so `[old_len .. (old_last_sb+1)*2 MiB)` is
+        // guaranteed zero-filled with valid CRCs (zero recycled-slot bleed or data resurrection).
+        if matches!(prev.tier, SlotTier::Medium2M | SlotTier::Large64M) && prev.logical_byte_len > 0
+        {
+            let old_len = prev.logical_byte_len as usize;
+            let old_last_sb = (old_len - 1) / SUBBLOCK_SIZE_BYTES;
+            let old_rem = old_len % SUBBLOCK_SIZE_BYTES;
+            let new_last_sb = (new_logical_len as usize).saturating_sub(1) / SUBBLOCK_SIZE_BYTES;
+            if old_rem != 0
+                && new_last_sb > old_last_sb
+                && (prev.subblock_valid_bitmap & (1u32 << old_last_sb)) != 0
+            {
+                subblock_mask |= 1u32 << old_last_sb;
+            }
+        }
     }
 
     let mut shadow_map = [None; SUBBLOCKS_PER_CHUNK];
@@ -400,8 +463,9 @@ async fn stage_physical_shadow<K: KvEngine>(
             .alloc(HopChannel::ClientHop1, BufClass::for_len(write_aligned)?)?;
         buf[..write_aligned].fill(0);
 
-        let full_overwrite =
-            overlap_start == sb_start && overlap_end >= sb_start + new_sb_valid && overlap_end > overlap_start;
+        let full_overwrite = overlap_start == sb_start
+            && overlap_end >= sb_start + new_sb_valid
+            && overlap_end > overlap_start;
         if existed_before && !full_overwrite {
             if let Some(prev) = prior_meta {
                 hydrate_subblock_into(shared, state, chunk_id, prev, sb, &mut buf[..write_aligned])
@@ -434,6 +498,8 @@ async fn stage_physical_shadow<K: KvEngine>(
     Ok(ShadowSlotDesc {
         shadow_tier: SlotTier::Medium2M,
         shadow_subblock_mask: subblock_mask,
+        shadow_logical_byte_len: new_logical_len,
+        shadow_truncate_seq: new_truncate_seq,
         shadow_single_addr: None,
         shadow_extent_runs: coalesce_extent_runs(&shadow_map),
     })
@@ -445,7 +511,9 @@ async fn write_2m_bytes<K: KvEngine>(
     data_offset: u64,
     bytes: &[u8],
 ) -> Result<()> {
-    let mut buf = shared.pool.alloc(HopChannel::ClientHop1, BufClass::Size2M)?;
+    let mut buf = shared
+        .pool
+        .alloc(HopChannel::ClientHop1, BufClass::Size2M)?;
     buf[..SUBBLOCK_SIZE_BYTES].copy_from_slice(bytes);
     let crcs = compute_subblock_crc_vec(&buf[..SUBBLOCK_SIZE_BYTES]);
     let slice_buf = buf.freeze();
@@ -486,15 +554,31 @@ async fn hydrate_small_prefix_into<K: KvEngine>(
             if let Some(addr) = prev.single_slot_addr {
                 let seg = shared.get_or_open_segment(state, addr.segment_id).await?;
                 let read_len = align_up_4k(old_len);
-                let mut rbuf = shared
+                let rbuf = shared
                     .pool
                     .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-                seg.read_blocks_verified(subslot_256k_data_offset(addr), &mut rbuf, read_len)
+                let rbuf = seg
+                    .read_blocks_verified(subslot_256k_data_offset(addr), rbuf, read_len)
                     .await?;
                 dst[..old_len].copy_from_slice(&rbuf[..old_len]);
             }
         }
-        _ => {}
+        SlotTier::Medium2M | SlotTier::Large64M => {
+            if (prev.subblock_valid_bitmap & 1) != 0
+                && let Some((seg_id, unit_2m)) = resolve_subblock_unit(prev, 0)
+            {
+                let seg = shared.get_or_open_segment(state, seg_id).await?;
+                let read_len = align_up_4k(old_len);
+                let rbuf = shared
+                    .pool
+                    .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+                let rbuf = seg
+                    .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
+                    .await?;
+                dst[..old_len].copy_from_slice(&rbuf[..old_len]);
+            }
+        }
+        SlotTier::Empty | SlotTier::EphemeralFifo4K => {}
     }
     Ok(())
 }
@@ -519,10 +603,11 @@ async fn hydrate_subblock_into<K: KvEngine>(
     };
     let read_len = align_up_4k(old_sb_len);
     let seg = shared.get_or_open_segment(state, seg_id).await?;
-    let mut rbuf = shared
+    let rbuf = shared
         .pool
         .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-    seg.read_blocks_verified(unit_2m_data_offset(unit_2m), &mut rbuf, read_len)
+    let rbuf = seg
+        .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
         .await?;
     dst[..old_sb_len].copy_from_slice(&rbuf[..old_sb_len]);
     Ok(())
@@ -562,12 +647,8 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
         )));
     }
 
-    let (new_logical_len, new_truncate_seq) = state
-        .dirty_new_logical_len
-        .remove(&chunk_id)
-        .unwrap_or((dirty_meta.logical_byte_len, dirty_meta.truncate_seq));
-
-    // TinyKV uncommitted v=1 commit needs no slot swap.
+    // TinyKV uncommitted v=1 commit needs no slot swap (`logical_byte_len` & `truncate_seq`
+    // are already persisted directly in `dirty_meta`).
     if dirty_meta.tier == SlotTier::TinyKv && dirty_meta.shadow_desc.is_none() {
         let mut clean = dirty_meta;
         clean.committed_version = version;
@@ -578,7 +659,10 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
         shared
             .meta_store
             .stage_put_chunk_meta(&mut batch, chunk_id, &clean)?;
-        shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
+        shared
+            .kv
+            .commit_batch(batch, shared.config.sync_wal)
+            .await?;
         {
             let mut sync = slice.sync_state.lock();
             sync.active_dirty.remove(&chunk_id);
@@ -590,9 +674,12 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
     let shadow = dirty_meta.shadow_desc.clone().ok_or_else(|| {
         ZulufsError::Codec(format!("Dirty chunk {chunk_id:?} missing ShadowSlotDesc"))
     })?;
+    let new_logical_len = shadow.shadow_logical_byte_len;
+    let new_truncate_seq = shadow.shadow_truncate_seq;
 
     let mut seg_deltas: Vec<(u16, SliceSegMetaDelta)> = Vec::new();
     let mut deferred: Vec<PendingReclaim> = Vec::new();
+    let mut pending_demote: Option<(u16, u16, u32)> = None;
 
     let final_meta = match shadow.shadow_tier {
         SlotTier::SubSlot256K | SlotTier::Large64M => {
@@ -640,11 +727,12 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
                         }
                     }
 
-                    seg_deltas.extend(state.allocator.demote_large_64m_to_2m(
+                    seg_deltas.extend(state.allocator.plan_demote_large_64m_to_2m(
                         old_addr.segment_id,
                         old_slab,
                         keep_mask,
                     )?);
+                    pending_demote = Some((old_addr.segment_id, old_slab, keep_mask));
                 }
                 SlotTier::Medium2M => {
                     let old_map = expand_extent_runs(&dirty_meta.extent_runs);
@@ -696,8 +784,6 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
         }
     };
 
-    register_meta_owners(state, chunk_id, &final_meta);
-
     let mut batch = shared.kv.write_batch();
     shared
         .meta_store
@@ -705,7 +791,17 @@ pub(crate) async fn commit_clean_locked<K: KvEngine>(
     shared
         .meta_store
         .stage_seg_meta_deltas(&mut batch, state.slice_id, &seg_deltas);
-    shared.kv.commit_batch(batch, shared.config.sync_wal).await?;
+    shared
+        .kv
+        .commit_batch(batch, shared.config.sync_wal)
+        .await?;
+
+    if let Some((seg_id, slab, keep_mask)) = pending_demote {
+        let _ = state
+            .allocator
+            .demote_large_64m_to_2m(seg_id, slab, keep_mask)?;
+    }
+    register_meta_owners(state, chunk_id, &final_meta);
 
     // Bump epoch atomically with removing `active_dirty` BEFORE checking `active_pins == 0`
     // in `reap_unpinned_in_slice`, closing any reader-vs-reclaim window.

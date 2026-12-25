@@ -252,8 +252,11 @@ pub const MAX_DIR_CURSOR_TIE_IDX: u16 = 0x7FFF;
 
 /// 63-bit signed-safe directory listing cursor (`bit 63 == 0`).
 ///
-/// Bit layout: `[0 (1b) | hash_pos (15b) | name_prefix_be4 (32b) | hash_lsb (1b) | tie_idx (15b)]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+/// Bit layout: `[0 (1b) | hash16 (16b) | name_prefix_be4 (32b) | tie_idx (15b)]` — strictly
+/// preserves lexicographic ordering of `(hash16, name_prefix_be4, tie_idx)` in raw `u64` form.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct DirCursor(pub u64);
 
 impl DirCursor {
@@ -267,12 +270,8 @@ impl DirCursor {
                 "DirCursor tie_idx {tie_idx:#x} exceeds 15-bit maximum {MAX_DIR_CURSOR_TIE_IDX:#x}"
             )));
         }
-        let hash_pos = u64::from(hash16 >> 1);
-        let hash_lsb = u64::from(hash16 & 1);
-        let raw = (hash_pos << 48)
-            | (u64::from(name_prefix_be4) << 16)
-            | (hash_lsb << 15)
-            | u64::from(tie_idx);
+        let raw =
+            (u64::from(hash16) << 47) | (u64::from(name_prefix_be4) << 15) | u64::from(tie_idx);
         debug_assert_eq!(raw >> 63, 0);
         Ok(Self(raw))
     }
@@ -301,11 +300,9 @@ impl DirCursor {
                 self.0
             )));
         }
-        let hash_pos = ((self.0 >> 48) & 0x7FFF) as u16;
-        let name_prefix_be4 = ((self.0 >> 16) & 0xFFFF_FFFF) as u32;
-        let hash_lsb = ((self.0 >> 15) & 1) as u16;
+        let hash16 = ((self.0 >> 47) & 0xFFFF) as u16;
+        let name_prefix_be4 = ((self.0 >> 15) & 0xFFFF_FFFF) as u32;
         let tie_idx = (self.0 & 0x7FFF) as u16;
-        let hash16 = (hash_pos << 1) | hash_lsb;
         Ok((hash16, name_prefix_be4, tie_idx))
     }
 }

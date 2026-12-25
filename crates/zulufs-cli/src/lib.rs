@@ -13,8 +13,7 @@ pub use bench::{
     LatencyHistogramUs, format_engine_bench_table, run_engine_micro_bench,
 };
 pub use storage_admin::{
-    StorageInspectReport, format_storage_inspect_table, init_storage_target,
-    inspect_storage_target,
+    StorageInspectReport, format_storage_inspect_table, init_storage_target, inspect_storage_target,
 };
 
 /// Initializes `tracing_subscriber` writing filtered warnings/errors to stderr.

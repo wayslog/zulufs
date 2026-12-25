@@ -21,7 +21,7 @@ use std::io::Write as _;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
@@ -30,9 +30,9 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rocksdb::{
-    BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, CompactionDecision,
-    DBCompressionType, DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded,
-    Options, ReadOptions, ReadTier, SliceTransform, WriteBatch, WriteBufferManager, WriteOptions,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionDecision, DBCompressionType,
+    DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options, ReadOptions,
+    ReadTier, SliceTransform, WriteBatch, WriteBufferManager, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -134,62 +134,139 @@ pub(crate) struct CfMeta {
     pub(crate) name: String,
     pub(crate) opts: CfOptions,
     pub(crate) filter_slot: FilterSlot,
+    /// Per-CF operation lock: normal reads/writes take `.read()`, while `truncate_cf`, `drop_cf`,
+    /// SST ingestion, and 1-in-4096 RMW base-checkpointing take `.write()`.
+    pub(crate) op_lock: Arc<RwLock<()>>,
+    /// Set to `true` under `op_lock.write()` inside `drop_cf` so any stale `CfMeta` clone never
+    /// resolves a recreated CF of the same name.
+    pub(crate) dropped: Arc<AtomicBool>,
 }
 
-struct KeyMergeState {
-    lock: RwLock<()>,
-    pending_deltas: AtomicU32,
+enum SstPoolJob {
+    ColdGet {
+        db: Arc<RocksDb>,
+        op_lock: Arc<RwLock<()>>,
+        dropped: Arc<AtomicBool>,
+        cf_name: String,
+        key: Vec<u8>,
+        reply: oneshot::Sender<Result<Option<Bytes>>>,
+    },
+    ListDir {
+        db: Arc<RocksDb>,
+        op_lock: Arc<RwLock<()>>,
+        dropped: Arc<AtomicBool>,
+        cf_name: String,
+        is_dir_index: bool,
+        start_key: [u8; 10],
+        collector: DirPageCollector,
+        reply: oneshot::Sender<Result<DirPage>>,
+    },
 }
 
-impl KeyMergeState {
-    fn new() -> Self {
-        Self {
-            lock: RwLock::new(()),
-            pending_deltas: AtomicU32::new(0),
-        }
-    }
-}
-
-struct SstReadJob {
-    db: Arc<RocksDb>,
-    cf_name: String,
-    key: Vec<u8>,
-    reply: oneshot::Sender<Result<Option<Bytes>>>,
-}
-
-/// Dedicated per-engine bounded `std::thread` pool for cold SST disk reads (ADR-0001).
+/// Dedicated per-engine bounded `std::thread` pool for cold SST disk reads and directory scans
+/// (ADR-0001), preventing blocking I/O on async runtime worker threads.
 struct SstReaderPool {
-    sender: Option<mpsc::SyncSender<SstReadJob>>,
+    sender: Option<mpsc::SyncSender<SstPoolJob>>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl SstReaderPool {
     fn new(thread_count: usize, queue_capacity: usize) -> Result<Self> {
         let count = thread_count.max(1);
-        let (tx, rx) = mpsc::sync_channel::<SstReadJob>(queue_capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel::<SstPoolJob>(queue_capacity.max(1));
         let rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
             let rx = Arc::clone(&rx);
             let handle = thread::Builder::new()
                 .name(format!("zulufs-sst-rdr-{idx}"))
-                .spawn(move || loop {
-                    // Release receiver mutex immediately after `recv()` before touching RocksDB.
-                    let Ok(job) = rx.lock().recv() else {
-                        break;
-                    };
-                    let res = match job.db.cf_handle(&job.cf_name) {
-                        Some(cf) => match job.db.get_pinned_cf(&cf, &job.key) {
-                            Ok(Some(pinned)) => Ok(Some(Bytes::copy_from_slice(&pinned))),
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(ZulufsError::Kv(format!(
-                                "cold SST read failed on CF '{}': {e}",
-                                job.cf_name
-                            ))),
-                        },
-                        None => Err(ZulufsError::ColumnFamilyNotFound(job.cf_name)),
-                    };
-                    let _ = job.reply.send(res);
+                .spawn(move || {
+                    loop {
+                        // Release receiver mutex immediately after `recv()` before touching RocksDB.
+                        let Ok(job) = rx.lock().recv() else {
+                            break;
+                        };
+                        match job {
+                            SstPoolJob::ColdGet {
+                                db,
+                                op_lock,
+                                dropped,
+                                cf_name,
+                                key,
+                                reply,
+                            } => {
+                                let _cf_guard = op_lock.read();
+                                let res = if dropped.load(Ordering::Acquire) {
+                                    Err(ZulufsError::ColumnFamilyNotFound(cf_name))
+                                } else {
+                                    match db.cf_handle(&cf_name) {
+                                        Some(cf) => match db.get_pinned_cf(&cf, &key) {
+                                            Ok(Some(pinned)) => {
+                                                Ok(Some(Bytes::copy_from_slice(&pinned)))
+                                            }
+                                            Ok(None) => Ok(None),
+                                            Err(e) => Err(ZulufsError::Kv(format!(
+                                                "cold SST read failed on CF '{cf_name}': {e}"
+                                            ))),
+                                        },
+                                        None => Err(ZulufsError::ColumnFamilyNotFound(cf_name)),
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                            SstPoolJob::ListDir {
+                                db,
+                                op_lock,
+                                dropped,
+                                cf_name,
+                                is_dir_index,
+                                start_key,
+                                mut collector,
+                                reply,
+                            } => {
+                                let _cf_guard = op_lock.read();
+                                let res = if dropped.load(Ordering::Acquire) {
+                                    Err(ZulufsError::ColumnFamilyNotFound(cf_name))
+                                } else {
+                                    match db.cf_handle(&cf_name) {
+                                        Some(cf) => {
+                                            let mut read_opts = ReadOptions::default();
+                                            if is_dir_index {
+                                                read_opts.set_prefix_same_as_start(true);
+                                            }
+                                            let mut scan_res = Ok(());
+                                            let iter = db.iterator_cf_opt(
+                                                &cf,
+                                                read_opts,
+                                                IteratorMode::From(&start_key, Direction::Forward),
+                                            );
+                                            for item in iter {
+                                                match item {
+                                                    Ok((k, v)) => match collector.push_raw(&k, &v) {
+                                                        Ok(true) => {}
+                                                        Ok(false) => break,
+                                                        Err(e) => {
+                                                            scan_res = Err(e);
+                                                            break;
+                                                        }
+                                                    },
+                                                    Err(e) => {
+                                                        scan_res = Err(ZulufsError::Kv(format!(
+                                                            "list_dir iter failed on '{cf_name}': {e}"
+                                                        )));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            scan_res.map(|()| collector.finish())
+                                        }
+                                        None => Err(ZulufsError::ColumnFamilyNotFound(cf_name)),
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
                 })?;
             workers.push(handle);
         }
@@ -199,7 +276,7 @@ impl SstReaderPool {
         })
     }
 
-    fn submit(&self, job: SstReadJob) -> Result<()> {
+    fn submit(&self, job: SstPoolJob) -> Result<()> {
         let Some(tx) = self.sender.as_ref() else {
             return Err(ZulufsError::Kv(
                 "SST reader pool is shutting down".to_owned(),
@@ -252,6 +329,34 @@ impl Future for RocksDbGetFuture {
     }
 }
 
+/// Future returned by [`RocksDbEngine::list_dir`] (offloads SST range scans onto `sst_pool`).
+pub enum RocksDbListDirFuture {
+    Ready(Option<Result<DirPage>>),
+    Offloaded(oneshot::Receiver<Result<DirPage>>),
+}
+
+impl Future for RocksDbListDirFuture {
+    type Output = Result<DirPage>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(slot) => {
+                let res = slot
+                    .take()
+                    .expect("RocksDbListDirFuture polled after returning Poll::Ready");
+                Poll::Ready(res)
+            }
+            Self::Offloaded(rx) => match Pin::new(rx).poll(cx) {
+                Poll::Ready(Ok(res)) => Poll::Ready(res),
+                Poll::Ready(Err(_)) => Poll::Ready(Err(ZulufsError::Kv(
+                    "SST reader pool dropped list_dir response channel".to_owned(),
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
 /// Production single-instance multi-CF `RocksDB` engine implementing [`KvEngine`] + [`DirIndexStore`].
 pub struct RocksDbEngine {
     pub(crate) path: PathBuf,
@@ -265,8 +370,8 @@ pub struct RocksDbEngine {
     cfs_by_id: DashMap<CfId, CfMeta>,
     cf_ids_by_name: DashMap<String, CfId>,
     next_cf_id: AtomicU32,
-    cf_lifecycle_lock: Mutex<()>,
-    merge_states: DashMap<(CfId, Vec<u8>), Arc<KeyMergeState>>,
+    pub(crate) cf_lifecycle_lock: Mutex<()>,
+    merge_states: DashMap<(CfId, Vec<u8>), Arc<AtomicU32>>,
     fast_path_hits: AtomicU64,
     cold_sst_offloads: AtomicU64,
     merge_checkpoints_executed: AtomicU64,
@@ -350,6 +455,8 @@ impl RocksDbEngine {
                 name,
                 opts,
                 filter_slot,
+                op_lock: Arc::new(RwLock::new(())),
+                dropped: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -492,15 +599,6 @@ impl RocksDbEngine {
             .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(format!("CfId({})", cf.0)))
     }
 
-    pub(crate) fn cf_meta_and_handle(&self, cf: CfId) -> Result<(CfMeta, Arc<BoundColumnFamily<'_>>)> {
-        let meta = self.cf_meta(cf)?;
-        let handle = self
-            .db
-            .cf_handle(&meta.name)
-            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
-        Ok((meta, handle))
-    }
-
     fn write_opts_for(wal_policy: WalPolicy, sync_wal: bool) -> WriteOptions {
         let mut wo = WriteOptions::default();
         match wal_policy {
@@ -554,67 +652,84 @@ impl RocksDbEngine {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp_path, Self::catalog_path(&self.path))?;
+        if let Ok(dir_fd) = std::fs::File::open(&self.path) {
+            let _ = dir_fd.sync_all();
+        }
         Ok(())
     }
 
     fn clear_merge_states_for_cf(&self, cf: CfId) {
-        self.merge_states.retain(|(id, _), _| *id != cf);
+        self.merge_states.retain(|(id, _), counter| {
+            if *id == cf {
+                counter.store(0, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
     }
 
-    fn get_or_create_merge_state(&self, cf: CfId, key: &[u8]) -> Arc<KeyMergeState> {
+    fn get_or_create_merge_counter(&self, cf: CfId, key: &[u8]) -> Arc<AtomicU32> {
         if let Some(existing) = self.merge_states.get(&(cf, key.to_vec())) {
             return Arc::clone(existing.value());
         }
         Arc::clone(
             self.merge_states
                 .entry((cf, key.to_vec()))
-                .or_insert_with(|| Arc::new(KeyMergeState::new()))
+                .or_insert_with(|| Arc::new(AtomicU32::new(0)))
                 .value(),
         )
     }
 
     fn maybe_base_checkpoint_key(
         &self,
-        cf_name: &str,
-        wal_policy: WalPolicy,
+        meta: &CfMeta,
         sync_wal: bool,
         key: &[u8],
-        state: &KeyMergeState,
+        pending_deltas: &AtomicU32,
     ) -> Result<()> {
         let interval = self.config.merge_checkpoint_interval.max(1);
-        if state.pending_deltas.load(Ordering::Acquire) < interval {
+        if pending_deltas.load(Ordering::Acquire) < interval {
             return Ok(());
         }
-        let _write_guard = state.lock.write();
-        if state.pending_deltas.load(Ordering::Acquire) < interval {
+        // Exclusive CF write lock prevents concurrent Put/Delete/RMW/truncate_cf races while
+        // collapsing the merge delta chain into a single base Put.
+        let _cf_write = meta.op_lock.write();
+        if meta.dropped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if pending_deltas.load(Ordering::Acquire) < interval {
             return Ok(());
         }
         let handle = self
             .db
-            .cf_handle(cf_name)
-            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(cf_name.to_owned()))?;
+            .cf_handle(&meta.name)
+            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
         if let Some(full_val) = self
             .db
             .get_cf(&handle, key)
             .map_err(|e| ZulufsError::Kv(format!("base-checkpoint read failed: {e}")))?
         {
-            let wo = Self::write_opts_for(wal_policy, sync_wal);
+            let wo = Self::write_opts_for(meta.opts.wal_policy, sync_wal);
             self.db
                 .put_cf_opt(&handle, key, &full_val, &wo)
                 .map_err(|e| ZulufsError::Kv(format!("base-checkpoint put failed: {e}")))?;
         }
-        state.pending_deltas.store(0, Ordering::Release);
+        pending_deltas.store(0, Ordering::Release);
         self.merge_checkpoints_executed
             .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) fn truncate_cf_sync(&self, cf: CfId) -> Result<()> {
-        let _lifecycle = self.cf_lifecycle_lock.lock();
-        let meta = self.cf_meta(cf)?;
-        self.db
-            .drop_cf(&meta.name)
-            .map_err(|e| ZulufsError::Kv(format!("truncate_cf drop '{}' failed: {e}", meta.name)))?;
+    /// Drops and recreates a CF while caller ALREADY holds `cf_lifecycle_lock` and
+    /// `meta.op_lock.write()`.
+    pub(crate) fn recreate_cf_under_write_lock(&self, meta: &CfMeta) -> Result<()> {
+        if meta.dropped.load(Ordering::Acquire) {
+            return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+        }
+        self.db.drop_cf(&meta.name).map_err(|e| {
+            ZulufsError::Kv(format!("truncate_cf drop '{}' failed: {e}", meta.name))
+        })?;
         let cf_opts = {
             let meta_cache = self.meta_block_cache.lock();
             let payload_cache = self.payload_block_cache.lock();
@@ -626,20 +741,36 @@ impl RocksDbEngine {
                 &payload_cache,
             )
         };
-        self.db
-            .create_cf(&meta.name, &cf_opts)
-            .map_err(|e| {
-                ZulufsError::Kv(format!("truncate_cf create '{}' failed: {e}", meta.name))
-            })?;
-        self.clear_merge_states_for_cf(cf);
+        self.db.create_cf(&meta.name, &cf_opts).map_err(|e| {
+            ZulufsError::Kv(format!("truncate_cf create '{}' failed: {e}", meta.name))
+        })?;
+        self.clear_merge_states_for_cf(meta.id);
         Ok(())
+    }
+
+    pub(crate) fn truncate_cf_sync(&self, cf: CfId) -> Result<()> {
+        let _lifecycle = self.cf_lifecycle_lock.lock();
+        let meta = self.cf_meta(cf)?;
+        let _cf_write = meta.op_lock.write();
+        self.recreate_cf_under_write_lock(&meta)
     }
 
     /// Probes `BlockCache`/`MemTable` synchronously; offloads ONLY `ErrorKind::Incomplete` misses.
     fn get_with_fast_path(&self, cf: CfId, key: &[u8]) -> RocksDbGetFuture {
-        let (meta, handle) = match self.cf_meta_and_handle(cf) {
-            Ok(pair) => pair,
+        let meta = match self.cf_meta(cf) {
+            Ok(m) => m,
             Err(e) => return RocksDbGetFuture::Ready(Some(Err(e))),
+        };
+        let _cf_read = meta.op_lock.read();
+        if meta.dropped.load(Ordering::Acquire) {
+            return RocksDbGetFuture::Ready(Some(Err(ZulufsError::ColumnFamilyNotFound(
+                meta.name,
+            ))));
+        }
+        let Some(handle) = self.db.cf_handle(&meta.name) else {
+            return RocksDbGetFuture::Ready(Some(Err(ZulufsError::ColumnFamilyNotFound(
+                meta.name,
+            ))));
         };
 
         let mut read_opts = ReadOptions::default();
@@ -655,10 +786,13 @@ impl RocksDbEngine {
                 RocksDbGetFuture::Ready(Some(Ok(None)))
             }
             Err(e) if e.kind() == ErrorKind::Incomplete => {
+                drop(_cf_read);
                 self.cold_sst_offloads.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
-                let job = SstReadJob {
+                let job = SstPoolJob::ColdGet {
                     db: Arc::clone(&self.db),
+                    op_lock: Arc::clone(&meta.op_lock),
+                    dropped: Arc::clone(&meta.dropped),
                     cf_name: meta.name,
                     key: key.to_vec(),
                     reply: tx,
@@ -679,11 +813,7 @@ impl RocksDbEngine {
 impl KvEngine for RocksDbEngine {
     type Batch = StagedWriteBatch;
 
-    fn create_cf(
-        &self,
-        name: &str,
-        opts: CfOptions,
-    ) -> impl Future<Output = Result<CfId>> + Send {
+    fn create_cf(&self, name: &str, opts: CfOptions) -> impl Future<Output = Result<CfId>> + Send {
         let res = (|| {
             if name.is_empty() || name == DEFAULT_CF_NAME {
                 return Err(ZulufsError::InvalidArgument(format!(
@@ -724,6 +854,8 @@ impl KvEngine for RocksDbEngine {
                 name: name.to_owned(),
                 opts,
                 filter_slot,
+                op_lock: Arc::new(RwLock::new(())),
+                dropped: Arc::new(AtomicBool::new(false)),
             };
             self.cfs_by_id.insert(id, meta);
             self.cf_ids_by_name.insert(name.to_owned(), id);
@@ -741,9 +873,11 @@ impl KvEngine for RocksDbEngine {
         let res = (|| {
             let _lifecycle = self.cf_lifecycle_lock.lock();
             let meta = self.cf_meta(cf)?;
+            let _cf_write = meta.op_lock.write();
             self.db
                 .drop_cf(&meta.name)
                 .map_err(|e| ZulufsError::Kv(format!("drop_cf '{}' failed: {e}", meta.name)))?;
+            meta.dropped.store(true, Ordering::Release);
             self.cfs_by_id.remove(&cf);
             self.cf_ids_by_name.remove(&meta.name);
             self.clear_merge_states_for_cf(cf);
@@ -780,21 +914,27 @@ impl KvEngine for RocksDbEngine {
     ) -> impl Future<Output = Result<()>> + Send {
         let res = (|| {
             let delta_count = validate_rmw_operand(op, operand)?;
-            let (meta, handle) = self.cf_meta_and_handle(cf)?;
+            let meta = self.cf_meta(cf)?;
             let wo = Self::write_opts_for(meta.opts.wal_policy, false);
-            let merge_state = self.get_or_create_merge_state(cf, key);
 
-            {
-                let _read_guard = merge_state.lock.read();
+            let pending_deltas = {
+                let _cf_read = meta.op_lock.read();
+                if meta.dropped.load(Ordering::Acquire) {
+                    return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+                }
+                let handle = self
+                    .db
+                    .cf_handle(&meta.name)
+                    .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
                 self.db
                     .merge_cf_opt(&handle, key, operand, &wo)
                     .map_err(|e| ZulufsError::Kv(format!("rmw failed on '{}': {e}", meta.name)))?;
-                merge_state
-                    .pending_deltas
-                    .fetch_add(delta_count, Ordering::AcqRel);
-            }
+                let counter = self.get_or_create_merge_counter(cf, key);
+                counter.fetch_add(delta_count, Ordering::AcqRel);
+                counter
+            };
 
-            self.maybe_base_checkpoint_key(&meta.name, meta.opts.wal_policy, false, key, &merge_state)
+            self.maybe_base_checkpoint_key(&meta, false, key, &pending_deltas)
         })();
         ready(res)
     }
@@ -813,93 +953,103 @@ impl KvEngine for RocksDbEngine {
                 return Ok(());
             }
 
-            // Single pass: validate CFs & RMW operands, build native WriteBatch (discarded on
-            // error before write), and track per-key lock/reset/increment state in sorted order.
-            let mut metas = HashMap::<CfId, CfMeta>::new();
+            // Resolve distinct CFs in sorted `CfId` order and acquire per-CF `op_lock.read()`
+            // BEFORE opening handles or writing, preventing races with `truncate_cf`/`drop_cf`
+            // and 1-in-4096 RMW base-checkpointing without any lock-order inversion.
+            let mut metas = BTreeMap::<CfId, CfMeta>::new();
             let mut all_bypass_wal = true;
-            let mut wb = WriteBatch::default();
-            let mut tracked = BTreeMap::<(CfId, Vec<u8>), (bool, u32)>::new();
-
             for op in &batch.ops {
-                let (cf_id, key) = match op {
-                    StagedBatchOp::Put { cf, key, .. }
-                    | StagedBatchOp::Delete { cf, key }
-                    | StagedBatchOp::Rmw { cf, key, .. } => (*cf, key),
+                let cf_id = match op {
+                    StagedBatchOp::Put { cf, .. }
+                    | StagedBatchOp::Delete { cf, .. }
+                    | StagedBatchOp::Rmw { cf, .. } => *cf,
                 };
-                let (meta, handle) = self.cf_meta_and_handle(cf_id)?;
-                if meta.opts.wal_policy != WalPolicy::BypassWal {
-                    all_bypass_wal = false;
-                }
-                metas.entry(cf_id).or_insert(meta);
-                match op {
-                    StagedBatchOp::Put { value, .. } => {
-                        wb.put_cf(&handle, key, value);
-                        if self.merge_states.contains_key(&(cf_id, key.clone())) {
-                            tracked.entry((cf_id, key.clone())).or_default().0 = true;
-                        }
+                if let std::collections::btree_map::Entry::Vacant(e) = metas.entry(cf_id) {
+                    let meta = self.cf_meta(cf_id)?;
+                    if meta.opts.wal_policy != WalPolicy::BypassWal {
+                        all_bypass_wal = false;
                     }
-                    StagedBatchOp::Delete { .. } => {
-                        wb.delete_cf(&handle, key);
-                        if self.merge_states.contains_key(&(cf_id, key.clone())) {
-                            tracked.entry((cf_id, key.clone())).or_default().0 = true;
-                        }
-                    }
-                    StagedBatchOp::Rmw {
-                        op: rmw_op,
-                        operand,
-                        ..
-                    } => {
-                        let count = validate_rmw_operand(*rmw_op, operand)?;
-                        wb.merge_cf(&handle, key, operand);
-                        let entry = tracked.entry((cf_id, key.clone())).or_default();
-                        entry.1 = entry.1.saturating_add(count);
-                    }
+                    e.insert(meta);
                 }
             }
 
-            let merge_state_refs: Vec<_> = tracked
-                .into_iter()
-                .map(|((cf, k), (reset, inc))| {
-                    let st = self.get_or_create_merge_state(cf, &k);
-                    (cf, k, reset, inc, st)
-                })
-                .collect();
-
-            let wal_policy = if all_bypass_wal {
-                WalPolicy::BypassWal
-            } else {
-                WalPolicy::Syncable
-            };
-            let wo = Self::write_opts_for(wal_policy, sync_wal);
-
+            let mut checkpoint_candidates: Vec<(CfId, Vec<u8>, Arc<AtomicU32>)> = Vec::new();
             {
-                let _guards: Vec<_> = merge_state_refs
-                    .iter()
-                    .map(|(_, _, _, _, st)| st.lock.read())
-                    .collect();
+                let _cf_guards: Vec<_> = metas.values().map(|m| m.op_lock.read()).collect();
+                for meta in metas.values() {
+                    if meta.dropped.load(Ordering::Acquire) {
+                        return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+                    }
+                }
+                let mut wb = WriteBatch::default();
+                let mut tracked = BTreeMap::<(CfId, Vec<u8>), (bool, u32)>::new();
+
+                for op in &batch.ops {
+                    let (cf_id, key) = match op {
+                        StagedBatchOp::Put { cf, key, .. }
+                        | StagedBatchOp::Delete { cf, key }
+                        | StagedBatchOp::Rmw { cf, key, .. } => (*cf, key),
+                    };
+                    let meta = &metas[&cf_id];
+                    let handle = self
+                        .db
+                        .cf_handle(&meta.name)
+                        .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
+                    match op {
+                        StagedBatchOp::Put { value, .. } => {
+                            wb.put_cf(&handle, key, value);
+                            if self.merge_states.contains_key(&(cf_id, key.clone())) {
+                                tracked.entry((cf_id, key.clone())).or_default().0 = true;
+                            }
+                        }
+                        StagedBatchOp::Delete { .. } => {
+                            wb.delete_cf(&handle, key);
+                            if self.merge_states.contains_key(&(cf_id, key.clone())) {
+                                tracked.entry((cf_id, key.clone())).or_default().0 = true;
+                            }
+                        }
+                        StagedBatchOp::Rmw {
+                            op: rmw_op,
+                            operand,
+                            ..
+                        } => {
+                            let count = validate_rmw_operand(*rmw_op, operand)?;
+                            wb.merge_cf(&handle, key, operand);
+                            let entry = tracked.entry((cf_id, key.clone())).or_default();
+                            entry.1 = entry.1.saturating_add(count);
+                        }
+                    }
+                }
+
+                let wal_policy = if all_bypass_wal {
+                    WalPolicy::BypassWal
+                } else {
+                    WalPolicy::Syncable
+                };
+                let wo = Self::write_opts_for(wal_policy, sync_wal);
+
                 self.db
                     .write_opt(wb, &wo)
                     .map_err(|e| ZulufsError::Kv(format!("commit_batch failed: {e}")))?;
-                for (_, _, reset, inc, st) in &merge_state_refs {
-                    if *reset {
-                        st.pending_deltas.store(0, Ordering::Release);
+
+                for ((cf, k), (reset, inc)) in tracked {
+                    if reset {
+                        if let Some(st) = self.merge_states.get(&(cf, k.clone())) {
+                            st.store(0, Ordering::Release);
+                        }
                     }
-                    if *inc > 0 {
-                        st.pending_deltas.fetch_add(*inc, Ordering::AcqRel);
+                    if inc > 0 {
+                        let counter = self.get_or_create_merge_counter(cf, &k);
+                        counter.fetch_add(inc, Ordering::AcqRel);
+                        checkpoint_candidates.push((cf, k, counter));
                     }
                 }
             }
 
             // Trigger automatic base-Put truncation for any RMW key crossing the threshold.
-            for (cf, key, _, _, state) in merge_state_refs {
+            for (cf, key, counter) in checkpoint_candidates {
                 let meta = &metas[&cf];
-                self.maybe_base_checkpoint_key(
-                    &meta.name,
-                    meta.opts.wal_policy,
-                    sync_wal,
-                    &key,
-                    &state,
-                )?;
+                self.maybe_base_checkpoint_key(meta, sync_wal, &key, &counter)?;
             }
 
             Ok(())
@@ -913,7 +1063,15 @@ impl KvEngine for RocksDbEngine {
         prefix: &[u8],
     ) -> impl Future<Output = Result<Vec<(Bytes, Bytes)>>> + Send {
         let res = (|| {
-            let (meta, handle) = self.cf_meta_and_handle(cf)?;
+            let meta = self.cf_meta(cf)?;
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+            }
+            let handle = self
+                .db
+                .cf_handle(&meta.name)
+                .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
 
             let mut results = Vec::new();
             let mode = if prefix.is_empty() {
@@ -941,6 +1099,10 @@ impl KvEngine for RocksDbEngine {
         }
     }
 
+    /// Validates a non-negative background compaction rate limit.
+    ///
+    /// Note: `RocksDbConfig::compaction_rate_limit_bytes_per_sec` configures the RocksDB
+    /// `RateLimiter` at open time; live mid-flight FFI rate updates are scheduled for M5 (`#6`).
     fn set_compaction_rate_limit_bytes_per_sec(&self, bytes_per_sec: i64) -> Result<()> {
         if bytes_per_sec < 0 {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -956,7 +1118,15 @@ impl KvEngine for RocksDbEngine {
 
     fn flush_cf(&self, cf: CfId) -> impl Future<Output = Result<()>> + Send {
         let res = (|| {
-            let (meta, handle) = self.cf_meta_and_handle(cf)?;
+            let meta = self.cf_meta(cf)?;
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+            }
+            let handle = self
+                .db
+                .cf_handle(&meta.name)
+                .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
             self.db
                 .flush_cf(&handle)
                 .map_err(|e| ZulufsError::Kv(format!("flush_cf '{}' failed: {e}", meta.name)))
@@ -966,7 +1136,15 @@ impl KvEngine for RocksDbEngine {
 
     fn compact_cf(&self, cf: CfId) -> impl Future<Output = Result<()>> + Send {
         let res = (|| {
-            let (_, handle) = self.cf_meta_and_handle(cf)?;
+            let meta = self.cf_meta(cf)?;
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+            }
+            let handle = self
+                .db
+                .cf_handle(&meta.name)
+                .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
             self.db
                 .flush_cf(&handle)
                 .map_err(|e| ZulufsError::Kv(format!("flush before compact failed: {e}")))?;
@@ -995,13 +1173,16 @@ impl KvEngine for RocksDbEngine {
 
 impl RocksDbEngine {
     fn write_point(&self, cf: CfId, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-        let (meta, handle) = self.cf_meta_and_handle(cf)?;
+        let meta = self.cf_meta(cf)?;
+        let _cf_read = meta.op_lock.read();
+        if meta.dropped.load(Ordering::Acquire) {
+            return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+        }
+        let handle = self
+            .db
+            .cf_handle(&meta.name)
+            .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
         let wo = Self::write_opts_for(meta.opts.wal_policy, false);
-        let merge_state = self
-            .merge_states
-            .get(&(cf, key.to_vec()))
-            .map(|e| Arc::clone(e.value()));
-        let _guard = merge_state.as_ref().map(|s| s.lock.write());
         match value {
             Some(val) => self
                 .db
@@ -1012,8 +1193,8 @@ impl RocksDbEngine {
                 .delete_cf_opt(&handle, key, &wo)
                 .map_err(|e| ZulufsError::Kv(format!("delete failed on '{}': {e}", meta.name)))?,
         }
-        if let Some(st) = &merge_state {
-            st.pending_deltas.store(0, Ordering::Release);
+        if let Some(counter) = self.merge_states.get(&(cf, key.to_vec())) {
+            counter.store(0, Ordering::Release);
         }
         Ok(())
     }
@@ -1045,35 +1226,34 @@ impl DirIndexStore for RocksDbEngine {
         cursor: u64,
         limit: usize,
     ) -> impl Future<Output = Result<DirPage>> + Send {
-        let res = (|| {
-            let (meta, handle) = self.cf_meta_and_handle(dir_cf)?;
-            let Some((seek_hash, mut collector)) =
-                DirPageCollector::new(parent, &hash_range, cursor, limit)?
-            else {
-                return Ok(DirPageCollector::empty_page());
-            };
-
-            let start_key = encode_dentry_hash_prefix(parent, seek_hash);
-            let mut read_opts = ReadOptions::default();
-            if meta.opts.kind == CfKind::DirIndex {
-                read_opts.set_prefix_same_as_start(true);
+        let meta = match self.cf_meta(dir_cf) {
+            Ok(m) => m,
+            Err(e) => return RocksDbListDirFuture::Ready(Some(Err(e))),
+        };
+        let (seek_hash, collector) = match DirPageCollector::new(parent, &hash_range, cursor, limit)
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return RocksDbListDirFuture::Ready(Some(Ok(DirPageCollector::empty_page())));
             }
+            Err(e) => return RocksDbListDirFuture::Ready(Some(Err(e))),
+        };
 
-            let iter = self.db.iterator_cf_opt(
-                &handle,
-                read_opts,
-                IteratorMode::From(&start_key, Direction::Forward),
-            );
-            for item in iter {
-                let (k, v) = item.map_err(|e| {
-                    ZulufsError::Kv(format!("list_dir iter failed on '{}': {e}", meta.name))
-                })?;
-                if !collector.push_raw(&k, &v)? {
-                    break;
-                }
-            }
-            Ok(collector.finish())
-        })();
-        ready(res)
+        let start_key = encode_dentry_hash_prefix(parent, seek_hash);
+        let (tx, rx) = oneshot::channel();
+        let job = SstPoolJob::ListDir {
+            db: Arc::clone(&self.db),
+            op_lock: Arc::clone(&meta.op_lock),
+            dropped: Arc::clone(&meta.dropped),
+            cf_name: meta.name,
+            is_dir_index: meta.opts.kind == CfKind::DirIndex,
+            start_key,
+            collector,
+            reply: tx,
+        };
+        match self.sst_pool.submit(job) {
+            Ok(()) => RocksDbListDirFuture::Offloaded(rx),
+            Err(err) => RocksDbListDirFuture::Ready(Some(Err(err))),
+        }
     }
 }

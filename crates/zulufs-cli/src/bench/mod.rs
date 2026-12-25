@@ -142,11 +142,7 @@ pub fn format_engine_bench_table(r: &EngineBenchReport) -> String {
         "Metric", "P50 (us)", "P99 (us)", "P99.9 (us)", "P99.99(us)", "Samples"
     );
     let _ = writeln!(out, "{}", "-".repeat(88));
-    fmt_lat_row(
-        &mut out,
-        "BlockCache Point Get",
-        &r.kv.point_get_latency_us,
-    );
+    fmt_lat_row(&mut out, "BlockCache Point Get", &r.kv.point_get_latency_us);
     fmt_lat_row(
         &mut out,
         "Cross-CF WriteBatch Commit",
@@ -222,7 +218,11 @@ pub fn format_engine_bench_table(r: &EngineBenchReport) -> String {
         let status = if chk.passed { "PASS" } else { "FAIL" };
         let _ = writeln!(out, "{:<42} {:<6} {}", chk.name, status, chk.detail);
     }
-    let overall = if r.all_invariants_passed { "PASS" } else { "FAIL" };
+    let overall = if r.all_invariants_passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
     let _ = writeln!(
         out,
         "\nOverall M1 Self-Checks: [{}] (total elapsed: {:.1} ms)",
