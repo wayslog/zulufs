@@ -38,14 +38,14 @@ use zulufs_usrbio::{
 fn fd_holder_bin_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CARGO_BIN_EXE_zulufs-fd-holder") {
         let pb = PathBuf::from(p);
-        if pb.exists() {
+        if pb.is_file() {
             return pb;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
             let cand = ancestor.join("zulufs-fd-holder");
-            if cand.exists() {
+            if cand.is_file() {
                 return cand;
             }
         }
@@ -53,7 +53,7 @@ fn fd_holder_bin_path() -> PathBuf {
     let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
     for profile in ["debug", "release"] {
         let cand = workspace_target.join(profile).join("zulufs-fd-holder");
-        if cand.exists() {
+        if cand.is_file() {
             return cand;
         }
     }
