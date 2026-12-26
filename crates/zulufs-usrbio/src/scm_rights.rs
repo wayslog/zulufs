@@ -303,7 +303,6 @@ pub fn recv_with_fd(sock_fd: RawFd, max_payload: usize) -> Result<(Vec<u8>, Opti
                         if raw_fd >= 0 {
                             let owned = OwnedFd::from_raw_fd(raw_fd);
                             if received_fd.is_none() && !ctrunc_err && cloexec_err.is_none() {
-                                #[cfg(not(target_os = "linux"))]
                                 if let Err(e) = set_cloexec(raw_fd) {
                                     cloexec_err = Some(e);
                                     continue;
