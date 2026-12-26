@@ -371,6 +371,7 @@ impl NamespaceFsm {
                 let resp = InodeAttrResp {
                     file_type: attr.file_type,
                     attr,
+                    parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
                 serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
             }
@@ -482,6 +483,8 @@ impl NamespaceFsm {
                     alloc_map,
                     truncate_fence: InodeTruncateFence::default(),
                     write_mode: open_st.write_mode,
+                    writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
+                    dir_partition_epoch: 0,
                 };
                 serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
             }
@@ -553,6 +556,7 @@ impl NamespaceFsm {
                 let resp = InodeAttrResp {
                     file_type: attr.file_type,
                     attr,
+                    parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
                 serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
             }

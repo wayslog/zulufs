@@ -1,0 +1,329 @@
+//! `zulufs-mount` co-hosted Mount Daemon serving both POSIX FUSE (`/dev/fuse` on Linux) and
+//! session-isolated `/dev/shm` USRBIO IPC (`ADR-0004`, `ADR-0006`, `ADR-0007`).
+//!
+//! Supports two modes:
+//! - Production mode: connects to remote `zulufs-meta` / `zulufs-storage` endpoints via
+//!   `--meta-endpoints`, serves `--usrbio-sock`, and optionally mounts `--mountpoint` on Linux.
+//! - Embedded test cluster mode (`--embedded-test-cluster`): boots a self-contained in-process
+//!   `MetaServer` + `StorageRpcServer` + `ZulufsClient` + `UsrbioClientBridge` + `UsrbioDaemon`
+//!   for real out-of-process Python SDK (`bindings/zulufs-py`) integration and `SIGKILL` chaos tests.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use tempfile::TempDir;
+use zulufs_cli::init_cli_tracing;
+use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
+use zulufs_common::{HostId, TargetId};
+use zulufs_fuse::{UsrbioBridgeConfig, UsrbioClientBridge};
+use zulufs_io::IoDriver;
+use zulufs_kv::MemoryEngine;
+use zulufs_meta::{MetaServer, MetaServerConfig, PlacementConfig};
+use zulufs_storage::{
+    StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+};
+use zulufs_transport::EndpointAddr;
+use zulufs_usrbio::{UsrbioBackend, UsrbioDaemon, UsrbioDaemonConfig};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "zulufs-mount",
+    about = "ZuluFS co-hosted Mount Daemon (POSIX FUSE + session-isolated USRBIO IPC)"
+)]
+struct MountCli {
+    /// Comma-separated metadata server endpoints (`host:port`). Required unless `--embedded-test-cluster`.
+    #[arg(long, value_delimiter = ',')]
+    meta_endpoints: Vec<String>,
+    /// UNIX domain socket path for USRBIO client handshakes and doorbells.
+    #[arg(long)]
+    usrbio_sock: PathBuf,
+    /// Optional Linux FUSE mountpoint directory.
+    #[arg(long)]
+    mountpoint: Option<PathBuf>,
+    /// Optional directory for local NVMe L1 read disk cache (`256 KiB` aligned sub-chunks).
+    #[arg(long)]
+    l1_cache_dir: Option<PathBuf>,
+    /// Maximum L1 disk cache capacity in MiB.
+    #[arg(long, default_value_t = 1024)]
+    l1_cache_mb: u64,
+    /// Negative Dentry TTL in milliseconds (`ADR-0006` `import torch` storm protection).
+    #[arg(long, default_value_t = 3_000)]
+    negative_dentry_ttl_ms: u64,
+    /// Number of dedicated OS FUSE worker threads on Linux.
+    #[arg(long, default_value_t = 4)]
+    fuse_threads: usize,
+    /// Optional file path written atomically with `READY\n` once USRBIO/FUSE are accepting requests.
+    #[arg(long)]
+    ready_file: Option<PathBuf>,
+    /// Boot a self-contained in-process Meta + Storage test cluster (for out-of-process SDK tests).
+    #[arg(long, default_value_t = false)]
+    embedded_test_cluster: bool,
+}
+
+struct EmbeddedCluster {
+    _tmp: TempDir,
+    meta: Arc<MetaServer<MemoryEngine>>,
+    storage_srv: Arc<StorageRpcServer<MemoryEngine>>,
+}
+
+impl EmbeddedCluster {
+    async fn start() -> zulufs_common::Result<Self> {
+        let tmp = TempDir::new()?;
+        let kv = Arc::new(MemoryEngine::new());
+        let mcfg = MetaServerConfig {
+            placement: PlacementConfig {
+                replication_factor: 1,
+                target_grace_ms: 60_000,
+                ..PlacementConfig::default()
+            },
+            ..Default::default()
+        };
+        let meta = MetaServer::start(mcfg, kv).await?;
+        let mut members = BTreeMap::new();
+        members.insert(1, meta.endpoint().clone());
+        meta.initialize_cluster(members).await?;
+        for _ in 0..100 {
+            if meta.placement().is_leader() && meta.namespace().is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        meta.namespace().bootstrap_root().await?;
+
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable()?,
+            )
+            .await?,
+        );
+        let scfg = StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(250),
+        };
+        let storage_srv = StorageRpcServer::start(scfg, target).await?;
+        storage_srv.refresh_chain_table().await?;
+        Ok(Self {
+            _tmp: tmp,
+            meta,
+            storage_srv,
+        })
+    }
+
+    async fn shutdown(self) {
+        self.storage_srv.shutdown();
+        self.meta.shutdown().await;
+    }
+}
+
+fn write_ready_file_atomic(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    if let Err(err) = std::fs::write(&tmp, b"READY\n") {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_cli_tracing();
+    let args = MountCli::parse();
+
+    let (embedded, meta_endpoints): (Option<EmbeddedCluster>, Vec<EndpointAddr>) = if args
+        .embedded_test_cluster
+    {
+        match EmbeddedCluster::start().await {
+            Ok(cluster) => {
+                let ep = cluster.meta.endpoint().clone();
+                (Some(cluster), vec![ep])
+            }
+            Err(e) => {
+                eprintln!("zulufs-mount failed to start embedded test cluster: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        if args.meta_endpoints.is_empty() {
+            eprintln!("error: --meta-endpoints is required unless --embedded-test-cluster is set");
+            return ExitCode::FAILURE;
+        }
+        (
+            None,
+            args.meta_endpoints
+                .iter()
+                .map(|s| EndpointAddr::from(s.as_str()))
+                .collect(),
+        )
+    };
+
+    let l1_cache = args.l1_cache_dir.map(|cache_dir| {
+        L1CacheConfig::new(cache_dir, args.l1_cache_mb.saturating_mul(1024 * 1024))
+    });
+
+    let mut ccfg = ZulufsClientConfig::new(meta_endpoints);
+    ccfg.l1_cache = l1_cache;
+    ccfg.negative_dentry_ttl = Duration::from_millis(args.negative_dentry_ttl_ms);
+
+    let client = match ZulufsClient::connect(ccfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("zulufs-mount failed to connect ZulufsClient: {e}");
+            if let Some(emb) = embedded {
+                emb.shutdown().await;
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let canonical_mp = args
+        .mountpoint
+        .as_ref()
+        .map(|mp| mp.canonicalize().unwrap_or_else(|_| mp.clone()));
+
+    let bridge = UsrbioClientBridge::new(
+        Arc::clone(&client),
+        UsrbioBridgeConfig {
+            mountpoint: canonical_mp.clone(),
+            ..UsrbioBridgeConfig::default()
+        },
+    );
+
+    let dcfg = UsrbioDaemonConfig::new(args.usrbio_sock.clone());
+    let daemon = match UsrbioDaemon::start(
+        dcfg,
+        Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
+        Arc::clone(client.router().transport()),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("zulufs-mount failed to start UsrbioDaemon: {e}");
+            client.shutdown();
+            if let Some(emb) = embedded {
+                emb.shutdown().await;
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let fuse_handle = if let Some(ref mp) = args.mountpoint {
+        let vfs = zulufs_fuse::ZulufsVfs::new(
+            Arc::clone(&client),
+            zulufs_fuse::ZulufsVfsConfig {
+                mountpoint_prefix: canonical_mp.clone(),
+                ..zulufs_fuse::ZulufsVfsConfig::default()
+            },
+        );
+        match zulufs_fuse::mount_and_serve_fuse(
+            vfs,
+            mp,
+            args.fuse_threads,
+            tokio::runtime::Handle::current(),
+        ) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("zulufs-mount failed to mount FUSE at {}: {e}", mp.display());
+                daemon.shutdown().await;
+                client.shutdown();
+                if let Some(emb) = embedded {
+                    emb.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    if let Some(ref mp) = args.mountpoint {
+        eprintln!(
+            "zulufs-mount warning: kernel /dev/fuse mounting ({}) is Linux-only; serving USRBIO only",
+            mp.display()
+        );
+    }
+
+    if let Some(ref rf) = args.ready_file
+        && let Err(e) = write_ready_file_atomic(rf)
+    {
+        eprintln!(
+            "zulufs-mount failed to write ready file {}: {e}",
+            rf.display()
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(h) = fuse_handle {
+            let _ = h.unmount();
+        }
+        daemon.shutdown().await;
+        client.shutdown();
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
+    wait_for_shutdown_signal().await;
+
+    #[cfg(target_os = "linux")]
+    if let Some(h) = fuse_handle {
+        let _ = h.unmount();
+    }
+    daemon.shutdown().await;
+    client.shutdown();
+    if let Some(emb) = embedded {
+        emb.shutdown().await;
+    }
+    ExitCode::SUCCESS
+}

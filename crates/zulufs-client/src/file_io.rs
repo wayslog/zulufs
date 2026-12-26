@@ -3,6 +3,7 @@
 //! `pending_zero_offset` drain & read zero-masking, `StaleTruncateSeq` refresh-and-retry,
 //! and ordered partial-chunk `NoSpaceSoftWatermark` freeze -> hydrate -> override -> tombstone).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +24,24 @@ use crate::router_cache::RouterCache;
 use crate::session_agent::SessionAgent;
 
 static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Request-scoped hook recording every storage [`EndpointAddr`] BEFORE dispatching/spawning any
+/// storage RPC so USRBIO timeout/crash quarantine drains every attributed peer (`P1-2`, `P2-2`).
+pub type PeerRecorder = Arc<dyn Fn(&EndpointAddr) + Send + Sync>;
+
+tokio::task_local! {
+    static ACTIVE_PEER_RECORDER: PeerRecorder;
+}
+
+/// Runs `fut` with `recorder` installed as the task-local pre-dispatch storage peer recorder.
+pub async fn with_peer_recorder<F: Future>(recorder: PeerRecorder, fut: F) -> F::Output {
+    ACTIVE_PEER_RECORDER.scope(recorder, fut).await
+}
+
+/// Records `ep` into the active task-local [`PeerRecorder`] if one is installed.
+pub(crate) fn record_active_peer(ep: &EndpointAddr) {
+    let _ = ACTIVE_PEER_RECORDER.try_with(|rec| rec(ep));
+}
 
 /// Computes end-to-end client-originated `CRC32C` vectors (`ADR-0002`) matching `WriteChecksums`.
 pub(crate) fn compute_wire_write_checksums(offset: u32, data: &[u8]) -> WireWriteChecksums {
@@ -441,6 +460,7 @@ async fn send_chunk_write(
     min_valid_truncate_seq: u32,
 ) -> Result<StorageWriteChunkResp> {
     let transport = router.transport();
+    record_active_peer(head_ep);
 
     // Small writes (`<= 64 KiB`) travel inline over the Control lane with client-originated CRCs.
     if data.len() <= TINY_KV_MAX_BYTES {
@@ -898,6 +918,7 @@ async fn send_hydrate_redirect(
     truncate_seq: u32,
     min_valid_truncate_seq: u32,
 ) -> Result<CraqHydrateRedirectResp> {
+    record_active_peer(new_head_ep);
     let checksums = compute_wire_write_checksums(patch_offset, patch_data);
     let hdr = WireFrameHeader::new(
         RpcOpCode::CraqHydrateRedirect as u16,
@@ -980,6 +1001,7 @@ async fn send_tombstone(
     new_chain_id: ChainId,
     freeze_only: bool,
 ) -> Result<()> {
+    record_active_peer(head_ep);
     let req = StorageTombstoneRedirectedReq {
         chain_id,
         chain_epoch,

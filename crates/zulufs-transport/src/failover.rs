@@ -137,6 +137,7 @@ pub struct DualModeTransport {
     /// Coalesces concurrent per-peer QP drains so concurrent failover callers ALWAYS wait for
     /// the real hardware `QpDrainFenceToken` before releasing quarantined slabs (`ADR-0004`).
     in_flight_drains: Mutex<HashMap<EndpointAddr, watch::Receiver<Option<DrainOutcome>>>>,
+    tcp_fence_epoch: AtomicU64,
     failover_count: AtomicU64,
     rebuild_success_count: AtomicU64,
 }
@@ -151,6 +152,7 @@ impl DualModeTransport {
             config,
             peer_states: Mutex::new(HashMap::new()),
             in_flight_drains: Mutex::new(HashMap::new()),
+            tcp_fence_epoch: AtomicU64::new(1),
             failover_count: AtomicU64::new(0),
             rebuild_success_count: AtomicU64::new(0),
         })
@@ -169,6 +171,7 @@ impl DualModeTransport {
             config,
             peer_states: Mutex::new(HashMap::new()),
             in_flight_drains: Mutex::new(HashMap::new()),
+            tcp_fence_epoch: AtomicU64::new(1),
             failover_count: AtomicU64::new(0),
             rebuild_success_count: AtomicU64::new(0),
         })
@@ -200,6 +203,27 @@ impl DualModeTransport {
 
     pub fn rebuild_success_count(&self) -> u64 {
         self.rebuild_success_count.load(Ordering::Relaxed)
+    }
+
+    /// Drains BOTH the peer's RDMA QP (if an `RmaBackend` is attached) AND its TCP `BulkData`
+    /// reader task before returning an unforgeable [`QpDrainFenceToken`] proving zero in-flight
+    /// remote DMA or TCP bulk writes remain for `peer` (`ADR-0004`).
+    ///
+    /// Callers MUST place timed-out slabs into their quarantine queue and capture the pre-drain
+    /// watermark **before** invoking this method.
+    pub async fn request_qp_drain_fence(
+        self: &Arc<Self>,
+        peer: &EndpointAddr,
+    ) -> Result<QpDrainFenceToken> {
+        if let Some(ref rma) = self.rma {
+            let token = self.trip_and_drain_peer(peer, rma).await?;
+            self.tcp.drop_and_drain_peer(peer).await;
+            Ok(token)
+        } else {
+            self.tcp.drop_and_drain_peer(peer).await;
+            let epoch = self.tcp_fence_epoch.fetch_add(1, Ordering::AcqRel);
+            Ok(QpDrainFenceToken::mint_after_drain(peer.clone(), epoch, 0))
+        }
     }
 
     /// Sends a control RPC (no client RMA buffer attached) with automatic `< 500 ms` failover.

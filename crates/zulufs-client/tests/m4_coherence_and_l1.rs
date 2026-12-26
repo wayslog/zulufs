@@ -1,0 +1,471 @@
+//! M4 `zulufs-client` tests: Close-to-Open aligned `256 KiB` `L1DiskCache`, `Negative Dentry`
+//! `>= 90%` `import torch` ENOENT storm reduction, origin-tagged async `CoherenceBus`,
+//! `PeerRecorder` attribution, and `#D064` symlink mount-root sandbox.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tempfile::TempDir;
+use zulufs_client::{
+    FuseInvalidator, L1BlockKey, L1CacheConfig, MutationOrigin, ZulufsClient, ZulufsClientConfig,
+    normalize_subpath, validate_symlink_target, with_peer_recorder,
+};
+use zulufs_common::{HostId, InodeId, TargetId, ZulufsError};
+use zulufs_io::{BufferPoolConfig, IoDriver};
+use zulufs_kv::MemoryEngine;
+use zulufs_meta::{MetaServer, MetaServerConfig, PlacementConfig};
+use zulufs_storage::{
+    StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+};
+use zulufs_transport::EndpointAddr;
+
+struct RecordingFuseInvalidator {
+    entries: Mutex<Vec<(InodeId, String)>>,
+    inodes: Mutex<Vec<(InodeId, i64, i64)>>,
+}
+
+impl RecordingFuseInvalidator {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+            inodes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn clear(&self) {
+        self.entries.lock().clear();
+        self.inodes.lock().clear();
+    }
+}
+
+impl FuseInvalidator for RecordingFuseInvalidator {
+    fn invalidate_entry(
+        &self,
+        parent: InodeId,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.entries.lock().push((parent, name));
+        })
+    }
+
+    fn invalidate_inode(
+        &self,
+        inode: InodeId,
+        offset: i64,
+        len: i64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.inodes.lock().push((inode, offset, len));
+        })
+    }
+}
+
+struct MiniCluster {
+    _tmp: TempDir,
+    meta: Arc<MetaServer<MemoryEngine>>,
+    storage_srv: Arc<StorageRpcServer<MemoryEngine>>,
+    storage_ep: EndpointAddr,
+}
+
+impl MiniCluster {
+    async fn start() -> Self {
+        let tmp = TempDir::new().expect("tmp");
+        let kv = Arc::new(MemoryEngine::new());
+        let mcfg = MetaServerConfig {
+            placement: PlacementConfig {
+                replication_factor: 1,
+                target_grace_ms: 60_000,
+                ..PlacementConfig::default()
+            },
+            ..Default::default()
+        };
+        let meta = MetaServer::start(mcfg, kv).await.expect("meta start");
+        let mut members = BTreeMap::new();
+        members.insert(1, meta.endpoint().clone());
+        meta.initialize_cluster(members).await.expect("init meta");
+        for _ in 0..80 {
+            if meta.placement().is_leader() && meta.namespace().is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        meta.namespace().bootstrap_root().await.expect("root");
+
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("storage_t1"));
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let skv = Arc::new(MemoryEngine::new());
+        let driver = IoDriver::with_default_portable().expect("driver");
+        let target = Arc::new(
+            StorageTarget::open_with_kv(tcfg, skv, driver)
+                .await
+                .expect("open target"),
+        );
+        let scfg = StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(250),
+        };
+        let storage_srv = StorageRpcServer::start(scfg, target)
+            .await
+            .expect("start storage");
+        storage_srv
+            .refresh_chain_table()
+            .await
+            .expect("refresh chain table");
+        let storage_ep = storage_srv.endpoint().clone();
+
+        Self {
+            _tmp: tmp,
+            meta,
+            storage_srv,
+            storage_ep,
+        }
+    }
+
+    async fn connect_client(&self, l1_dir: Option<std::path::PathBuf>) -> Arc<ZulufsClient> {
+        let mut cfg = ZulufsClientConfig::new(vec![self.meta.endpoint().clone()]);
+        cfg.buffer_pool = BufferPoolConfig::default();
+        if let Some(dir) = l1_dir {
+            cfg.l1_cache = Some(L1CacheConfig::new(dir, 16 * 1024 * 1024));
+        }
+        ZulufsClient::connect(cfg).await.expect("connect client")
+    }
+
+    async fn shutdown(self) {
+        self.storage_srv.shutdown();
+        self.meta.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l1_close_to_open_writer_bypass_crc_evict_and_coherence_bus() {
+    let cluster = MiniCluster::start().await;
+    let l1_tmp = TempDir::new().expect("l1 tmp");
+    let client = cluster.connect_client(Some(l1_tmp.path().join("l1"))).await;
+    let fuse_rec = RecordingFuseInvalidator::new();
+    client
+        .coherence()
+        .register_fuse_invalidator(fuse_rec.clone());
+
+    // 1. Create a file (> 64 KiB -> DirectUnbuffered), write, and keep writer open (`writer_count == 1`).
+    let (wfh, _attr) = client
+        .create(InodeId::ROOT, "weights.bin", 0o644, Some(300 * 1024))
+        .await
+        .expect("create");
+    let data_v1: Vec<u8> = (0..(300 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    assert_eq!(
+        client.pwrite(&wfh, 0, &data_v1).await.expect("pwrite"),
+        data_v1.len()
+    );
+    client.fsync(&wfh).await.expect("fsync");
+
+    // While writer handle is open (`writer_count > 0`), reader handle MUST bypass `L1`!
+    let (rfh_open_writer, open_resp) = client
+        .open(wfh.inode_id, false, false, None)
+        .await
+        .expect("open rd while writing");
+    assert!(open_resp.writer_count >= 1);
+    let read_while_writing = client
+        .pread_handle(&rfh_open_writer, 0, data_v1.len())
+        .await
+        .expect("read while writing");
+    assert_eq!(read_while_writing, data_v1);
+    let st_bypass = client.l1_cache().unwrap().stats();
+    assert!(
+        st_bypass.bypasses_active_writer >= 1 && st_bypass.inserts == 0,
+        "L1 must bypass while writer_count > 0: {st_bypass:?}"
+    );
+    client.close(&rfh_open_writer).await.expect("close rfh1");
+
+    // 2. Close writer -> file is sealed (`writer_count == 0`, `data_generation` bumped!).
+    client.close(&wfh).await.expect("close wfh");
+    let (rfh_sealed, sealed_resp) = client
+        .open(wfh.inode_id, false, false, None)
+        .await
+        .expect("open sealed");
+    assert_eq!(sealed_resp.writer_count, 0);
+
+    // First read populates 2 aligned 256 KiB blocks (`256 KiB` + `44 KiB`), recording storage peer!
+    let recorded_peers = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = Arc::clone(&recorded_peers);
+    let got_miss = with_peer_recorder(
+        Arc::new(move |ep| rec_clone.lock().push(ep.clone())),
+        client.pread_handle(&rfh_sealed, 0, data_v1.len()),
+    )
+    .await
+    .expect("sealed miss");
+    assert_eq!(got_miss, data_v1);
+    assert!(
+        recorded_peers.lock().contains(&cluster.storage_ep),
+        "PeerRecorder must capture storage peer pre-dispatch"
+    );
+    let st_after_fill = client.l1_cache().unwrap().stats();
+    assert_eq!(st_after_fill.inserts, 2);
+
+    // Second read hits `L1DiskCache` (0 storage RPCs, 0 Meta RPCs)!
+    recorded_peers.lock().clear();
+    let got_hit = with_peer_recorder(
+        Arc::new({
+            let rp = Arc::clone(&recorded_peers);
+            move |ep| rp.lock().push(ep.clone())
+        }),
+        client.pread_handle(&rfh_sealed, 1024, 8192),
+    )
+    .await
+    .expect("sealed hit");
+    assert_eq!(got_hit, data_v1[1024..1024 + 8192]);
+    assert!(
+        recorded_peers.lock().is_empty(),
+        "L1 hit must issue 0 storage RPCs"
+    );
+    assert!(client.l1_cache().unwrap().stats().hits >= 1);
+
+    // 3. Corrupt local L1 cache file on disk -> CRC32C check detects, evicts, and falls back!
+    let blk0_path = client.l1_cache().unwrap().block_path(L1BlockKey {
+        inode_id: wfh.inode_id,
+        data_generation: rfh_sealed.open_data_generation,
+        chunk_idx: 0,
+        block_idx: 0,
+    });
+    let mut raw = std::fs::read(&blk0_path).expect("read l1 file");
+    raw[100] ^= 0xFF;
+    std::fs::write(&blk0_path, &raw).expect("corrupt l1 file");
+    let got_recovered = client
+        .pread_handle(&rfh_sealed, 0, 4096)
+        .await
+        .expect("crc fallback");
+    assert_eq!(got_recovered, data_v1[..4096]);
+    assert!(client.l1_cache().unwrap().stats().crc_corruptions >= 1);
+
+    // 4. Same-daemon `MutationOrigin::Fuse` vs `MutationOrigin::Usrbio` coherence!
+    fuse_rec.clear();
+    let (w2, _) = client
+        .open_with_origin(wfh.inode_id, true, false, None, MutationOrigin::Fuse)
+        .await
+        .expect("open fuse write");
+    let patch = vec![0xEE; 4096];
+    client
+        .pwrite_with_origin(&w2, 0, &patch, MutationOrigin::Fuse)
+        .await
+        .expect("fuse pwrite");
+    assert!(
+        fuse_rec.inodes.lock().is_empty() && fuse_rec.entries.lock().is_empty(),
+        "MutationOrigin::Fuse must NEVER emit FUSE_NOTIFY_INVAL_* (i_rwsem deadlock guard!)"
+    );
+    // Meanwhile `rfh_sealed` on the same daemon immediately bypasses L1 and sees `patch`!
+    let fresh_read = client
+        .pread_handle(&rfh_sealed, 0, 4096)
+        .await
+        .expect("read after same-daemon write");
+    assert_eq!(fresh_read, patch);
+    client
+        .close_with_origin(&w2, MutationOrigin::Fuse)
+        .await
+        .expect("close w2");
+    client.close(&rfh_sealed).await.expect("close rfh_sealed");
+
+    // 5. `CheckpointWriter` (`MutationOrigin::Usrbio`) MUST notify `FuseInvalidator` on atomic rename!
+    fuse_rec.clear();
+    let mut ckpt = client
+        .create_checkpoint_writer(InodeId::ROOT, "model.pt.tmp", 0o644, Some(4096), 2)
+        .await
+        .expect("ckpt writer");
+    ckpt.write(&[0x42; 4096]).await.expect("ckpt write");
+    let sealed_ckpt = ckpt
+        .seal_and_atomic_rename(InodeId::ROOT, "model.pt")
+        .await
+        .expect("seal rename");
+    assert!(
+        fuse_rec
+            .entries
+            .lock()
+            .iter()
+            .any(|(p, n)| *p == InodeId::ROOT && n == "model.pt"),
+        "CheckpointWriter atomic rename must fire FUSE invalidate_entry for dst"
+    );
+    assert!(
+        fuse_rec
+            .inodes
+            .lock()
+            .iter()
+            .any(|(i, _, _)| *i == sealed_ckpt.inode_id),
+        "CheckpointWriter atomic rename must fire FUSE invalidate_inode"
+    );
+
+    client.shutdown();
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_dentry_cuts_import_storm_rpcs_over_90_percent_and_invalidates_cleanly() {
+    let cluster = MiniCluster::start().await;
+    let client = cluster.connect_client(None).await;
+
+    let site_pkgs = client
+        .mkdir(InodeId::ROOT, "site-packages", 0o755)
+        .await
+        .expect("mkdir");
+    // Simulate 16 workers probing 40 missing module paths each = 640 ENOENT lookups (only 40 unique).
+    let mut handles = Vec::new();
+    for _worker in 0..16 {
+        let c = Arc::clone(&client);
+        let dir = site_pkgs.inode_id;
+        handles.push(tokio::spawn(async move {
+            for i in 0..40 {
+                let name = format!("missing_torch_mod_{i}.so");
+                let err = c.lookup(dir, &name).await.unwrap_err();
+                assert!(matches!(err, ZulufsError::EntryNotFound(_)));
+            }
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+
+    let stats = client.router().negative_dentry_stats();
+    let total_lookups = stats.lookup_meta_rpcs + stats.negative_dentry_hits;
+    assert_eq!(total_lookups, 640);
+    let reduction_pct = (stats.negative_dentry_hits as f64) * 100.0 / (total_lookups as f64);
+    assert!(
+        reduction_pct >= 90.0,
+        "Negative Dentry must cut import storm RPCs >= 90%, got {reduction_pct:.2}% ({stats:?})"
+    );
+
+    // Creating a previously negative-cached name MUST immediately invalidate it!
+    let (fh, _) = client
+        .create(site_pkgs.inode_id, "missing_torch_mod_0.so", 0o644, None)
+        .await
+        .expect("create previously missing");
+    let found = client
+        .lookup(site_pkgs.inode_id, "missing_torch_mod_0.so")
+        .await
+        .expect("lookup must immediately see newly created file");
+    assert_eq!(found.inode_id, fh.inode_id);
+    client.close(&fh).await.expect("close");
+
+    // Epoch bump invalidates all negative entries for `site_pkgs`!
+    client
+        .router()
+        .observe_dir_partition_epoch(site_pkgs.inode_id, 2);
+    let before = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    let _ = client
+        .lookup(site_pkgs.inode_id, "missing_torch_mod_1.so")
+        .await;
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        before + 1,
+        "dir_partition_epoch bump must force revalidation on Meta"
+    );
+
+    client.shutdown();
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn symlink_sandbox_enforces_d064_on_relative_absolute_prefix_and_eloop() {
+    // Pure unit checks for `#D064`:
+    assert!(validate_symlink_target(2, "../../blobs/sha256", None).is_ok());
+    assert!(matches!(
+        validate_symlink_target(2, "../../../etc/passwd", None),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    // Intermediate `..` escape caught even though final depth >= 0 (`P2-2`)!
+    assert!(matches!(
+        validate_symlink_target(0, "../mnt/safe", None),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    // Absolute symlink rejected when `mountpoint_prefix` is `None`.
+    assert!(matches!(
+        validate_symlink_target(3, "/etc/passwd", None),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    // Prefix-trick `/mnt/zulufs_evil/x` rejected for `/mnt/zulufs` (`P1-6`)!
+    let mp = Path::new("/mnt/zulufs");
+    assert!(validate_symlink_target(1, "/mnt/zulufs/models/a.bin", Some(mp)).is_ok());
+    assert!(matches!(
+        validate_symlink_target(1, "/mnt/zulufs_evil/a.bin", Some(mp)),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_symlink_target(1, "/mnt/zulufs/../etc/passwd", Some(mp)),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    // Subpath normalization rejects `..`.
+    assert_eq!(normalize_subpath("/").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        normalize_subpath("/tenant_a/sub").unwrap(),
+        vec!["tenant_a".to_owned(), "sub".to_owned()]
+    );
+    assert!(matches!(
+        normalize_subpath("/tenant_a/../../etc"),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // End-to-end `resolve_path_sandboxed` including HuggingFace relative symlink + `ELOOP`.
+    let cluster = MiniCluster::start().await;
+    let client = cluster.connect_client(None).await;
+    let blobs = client.mkdir(InodeId::ROOT, "blobs", 0o755).await.unwrap();
+    let snaps = client
+        .mkdir(InodeId::ROOT, "snapshots", 0o755)
+        .await
+        .unwrap();
+    let rev = client.mkdir(snaps.inode_id, "rev1", 0o755).await.unwrap();
+    let (bfh, _) = client
+        .create(blobs.inode_id, "sha_abc", 0o644, None)
+        .await
+        .unwrap();
+    client.close(&bfh).await.unwrap();
+
+    client
+        .symlink(rev.inode_id, "config.json", "../../blobs/sha_abc")
+        .await
+        .unwrap();
+    let (ino, _attr, _) = client
+        .resolve_path_sandboxed(InodeId::ROOT, "snapshots/rev1/config.json", None, true)
+        .await
+        .expect("valid relative HF symlink resolves");
+    assert_eq!(ino, bfh.inode_id);
+
+    // Symlink loop -> `SymlinkLoop` (`ELOOP`)!
+    client
+        .symlink(InodeId::ROOT, "loop_a", "loop_b")
+        .await
+        .unwrap();
+    client
+        .symlink(InodeId::ROOT, "loop_b", "loop_a")
+        .await
+        .unwrap();
+    let loop_err = client
+        .resolve_path_sandboxed(InodeId::ROOT, "loop_a", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(loop_err, ZulufsError::SymlinkLoop(_)));
+
+    // Escaping symlink stored directly -> rejected by `resolve_path_sandboxed`!
+    client
+        .symlink(InodeId::ROOT, "evil", "../../../etc/passwd")
+        .await
+        .unwrap();
+    let esc_err = client
+        .resolve_path_sandboxed(InodeId::ROOT, "evil", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(esc_err, ZulufsError::PermissionDenied(_)));
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

@@ -19,6 +19,7 @@ use zulufs_common::{
 };
 use zulufs_io::AlignedBufferPool;
 
+use crate::coherence::{CoherenceBus, MutationOrigin};
 use crate::file_io::{write_chunk_with_enospc_fallback, write_chunk_with_enospc_fallback_inner};
 use crate::router_cache::RouterCache;
 use crate::session_agent::SessionAgent;
@@ -31,6 +32,8 @@ pub struct CheckpointWriter {
     router: Arc<RouterCache>,
     session: Arc<SessionAgent>,
     pool: Arc<AlignedBufferPool>,
+    coherence: Arc<CoherenceBus>,
+    origin: MutationOrigin,
     tmp_parent: InodeId,
     tmp_name: String,
     inode_id: InodeId,
@@ -59,6 +62,8 @@ impl CheckpointWriter {
         router: Arc<RouterCache>,
         session: Arc<SessionAgent>,
         pool: Arc<AlignedBufferPool>,
+        coherence: Arc<CoherenceBus>,
+        origin: MutationOrigin,
         tmp_parent: InodeId,
         tmp_name: String,
         handle_id: u64,
@@ -72,6 +77,8 @@ impl CheckpointWriter {
             router,
             session,
             pool,
+            coherence,
+            origin,
             tmp_parent,
             tmp_name,
             inode_id,
@@ -330,6 +337,9 @@ impl CheckpointWriter {
                 },
             )
             .await?;
+        self.coherence
+            .on_data_mutated(self.origin, self.inode_id)
+            .await;
         Ok(max_end)
     }
 
@@ -365,7 +375,18 @@ impl CheckpointWriter {
                 },
             )
             .await?;
-        self.session.release_inode_handle(self.inode_id);
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
+        self.coherence
+            .on_entry_renamed(
+                self.origin,
+                self.tmp_parent,
+                &self.tmp_name,
+                dst_parent,
+                dst_name,
+                Some(self.inode_id),
+            )
+            .await;
+        self.session.release_inode_handle(self.inode_id, true);
         Ok(attr)
     }
 
@@ -406,7 +427,16 @@ impl CheckpointWriter {
                 },
             )
             .await;
-        self.session.release_inode_handle(self.inode_id);
+        self.coherence
+            .on_entry_removed(
+                self.origin,
+                self.tmp_parent,
+                &self.tmp_name,
+                Some(self.inode_id),
+                false,
+            )
+            .await;
+        self.session.release_inode_handle(self.inode_id, true);
         Ok(())
     }
 }

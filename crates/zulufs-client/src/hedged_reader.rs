@@ -373,6 +373,7 @@ impl HedgedReader {
         // Spawn primary task (NEVER dropped on hedge win so RDMA QPs stay 100% healthy!).
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, TargetId, Result<Vec<u8>>)>(2);
         let (p_tid, p_ep) = candidates[0].clone();
+        crate::file_io::record_active_peer(&p_ep);
         spawn_verified_read_task(
             Arc::clone(transport),
             Arc::clone(pool),
@@ -418,6 +419,7 @@ impl HedgedReader {
                 let hedged = candidates.len() >= 2 && self.budget.lock().try_acquire_hedge();
                 if hedged {
                     let (h_tid, h_ep) = candidates[1].clone();
+                    crate::file_io::record_active_peer(&h_ep);
                     next_fallback_idx = 2;
                     spawn_verified_read_task(
                         Arc::clone(transport),
@@ -495,6 +497,7 @@ impl HedgedReader {
             .skip(next_fallback_idx)
             .chain(degraded_fallback.iter())
         {
+            crate::file_io::record_active_peer(ep);
             let t0 = Instant::now();
             match execute_verified_replica_read(
                 transport,

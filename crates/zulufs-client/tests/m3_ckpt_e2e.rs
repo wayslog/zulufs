@@ -378,6 +378,8 @@ async fn e2e_4a_4b_serving_healing_and_readonly_degraded_hydrate_redirect() {
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(120),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();

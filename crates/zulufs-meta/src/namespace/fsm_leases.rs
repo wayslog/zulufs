@@ -493,11 +493,20 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             fsm.stage_session(cfs, batch, &sess)?;
 
             let fence = fsm.load_truncate_fence(kv, cfs, inode_id).await?;
+            let dir_partition_epoch = if attr.file_type == FileType::Directory {
+                fsm.load_dir_meta(kv, cfs, inode_id)
+                    .await?
+                    .map_or(1, |dm| dm.max_partition_epoch())
+            } else {
+                0
+            };
             let resp = OpenFileResp {
                 alloc_map: attr.alloc_map.clone(),
                 attr,
                 truncate_fence: fence,
                 write_mode: open_st.write_mode,
+                writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
+                dir_partition_epoch,
             };
             serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
         }
@@ -606,6 +615,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 attr,
                 truncate_fence: fence,
                 write_mode: open_st.write_mode,
+                writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
+                dir_partition_epoch: 0,
             };
             serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
         }

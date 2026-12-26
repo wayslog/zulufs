@@ -60,6 +60,7 @@ pub enum RpcOpCode {
     NsCheckUnsupportedOp = 0x0317,
     NsGetChunkRouting = 0x0318,
     NsBootstrapRoot = 0x0319,
+    NsLookupDentry = 0x031A,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -132,6 +133,7 @@ impl RpcOpCode {
             0x0317 => Some(Self::NsCheckUnsupportedOp),
             0x0318 => Some(Self::NsGetChunkRouting),
             0x0319 => Some(Self::NsBootstrapRoot),
+            0x031A => Some(Self::NsLookupDentry),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -226,6 +228,10 @@ pub enum WireRpcError {
     ClientLeaseExpired {
         session_id: u64,
     },
+    PermissionDenied(String),
+    SymlinkLoop(String),
+    Busy(String),
+    StaleHandle(String),
     RdmaUnavailable(String),
     TransportClosed(String),
     Io(String),
@@ -331,6 +337,10 @@ impl From<&ZulufsError> for WireRpcError {
             ZulufsError::ClientLeaseExpired { session_id } => Self::ClientLeaseExpired {
                 session_id: *session_id,
             },
+            ZulufsError::PermissionDenied(s) => Self::PermissionDenied(s.clone()),
+            ZulufsError::SymlinkLoop(s) => Self::SymlinkLoop(s.clone()),
+            ZulufsError::Busy(s) => Self::Busy(s.clone()),
+            ZulufsError::StaleHandle(s) => Self::StaleHandle(s.clone()),
             ZulufsError::RdmaUnavailable(s) => Self::RdmaUnavailable(s.clone()),
             ZulufsError::TransportClosed(s) => Self::TransportClosed(s.clone()),
             ZulufsError::Io(e) => Self::Io(e.to_string()),
@@ -437,6 +447,10 @@ impl From<WireRpcError> for ZulufsError {
             WireRpcError::ClientLeaseExpired { session_id } => {
                 Self::ClientLeaseExpired { session_id }
             }
+            WireRpcError::PermissionDenied(s) => Self::PermissionDenied(s),
+            WireRpcError::SymlinkLoop(s) => Self::SymlinkLoop(s),
+            WireRpcError::Busy(s) => Self::Busy(s),
+            WireRpcError::StaleHandle(s) => Self::StaleHandle(s),
             WireRpcError::RdmaUnavailable(s) => Self::RdmaUnavailable(s),
             WireRpcError::TransportClosed(s) => Self::TransportClosed(s),
             WireRpcError::Io(s) => Self::Io(std::io::Error::other(s)),
@@ -452,6 +466,17 @@ pub struct DirMeta {
     pub parent_ino: InodeId,
     pub local_dentry_count: u64,
     pub partitions: Vec<DirectoryPartitionRange>,
+}
+
+impl DirMeta {
+    /// Returns the highest active directory partition epoch (defaults to `1`).
+    pub fn max_partition_epoch(&self) -> u64 {
+        self.partitions
+            .iter()
+            .map(|p| p.partition_epoch)
+            .max()
+            .unwrap_or(1)
+    }
 }
 
 /// Sparse `ChunkStripe` override record stored under key tag `b'S'` (`CHUNK_STRIPE_KEY_TAG`).
@@ -739,6 +764,12 @@ pub struct OpenFileResp {
     pub alloc_map: ChunkAllocMap,
     pub truncate_fence: InodeTruncateFence,
     pub write_mode: WriteBufferMode,
+    /// Number of currently open writer handles across the cluster (`ADR-0004` `L1` cache gate).
+    #[serde(default)]
+    pub writer_count: u32,
+    /// Directory partition epoch when the opened inode is a directory (`0` for regular files).
+    #[serde(default)]
+    pub dir_partition_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,6 +798,20 @@ pub struct GetattrResp {
     pub attr: InodeAttr,
     pub alloc_map: ChunkAllocMap,
     pub truncate_fence: InodeTruncateFence,
+    /// Number of currently open writer handles across the cluster (`ADR-0004` `L1` cache gate).
+    #[serde(default)]
+    pub writer_count: u32,
+    /// Directory partition epoch when `attr.file_type == Directory` (`0` for regular/symlink).
+    #[serde(default)]
+    pub dir_partition_epoch: u64,
+}
+
+/// Partition-epoch-tagged lookup response (`NsLookupDentry`, `0x031A`) returning the parent
+/// directory's authoritative `parent_dir_partition_epoch` on BOTH hits and `None` (`ENOENT`) misses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookupDentryResp {
+    pub attr: Option<InodeAttr>,
+    pub parent_dir_partition_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1098,6 +1143,9 @@ pub struct RdmaQpConnectInfo {
 pub struct InodeAttrResp {
     pub attr: InodeAttr,
     pub file_type: FileType,
+    /// Parent directory's authoritative partition epoch at lookup/create time.
+    #[serde(default)]
+    pub parent_dir_partition_epoch: u64,
 }
 
 // ============================================================================

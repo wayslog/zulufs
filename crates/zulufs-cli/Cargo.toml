@@ -26,6 +26,10 @@ path = "src/bin/zulufs-storage.rs"
 name = "zulufs-meta"
 path = "src/bin/zulufs-meta.rs"
 
+[[bin]]
+name = "zulufs-mount"
+path = "src/bin/zulufs-mount.rs"
+
 [dependencies]
 zulufs-common.workspace = true
 zulufs-kv.workspace = true
@@ -34,6 +38,7 @@ zulufs-transport.workspace = true
 zulufs-meta.workspace = true
 zulufs-storage.workspace = true
 zulufs-client.workspace = true
+zulufs-usrbio.workspace = true
 zulufs-fuse.workspace = true
 bytes.workspace = true
 tokio.workspace = true

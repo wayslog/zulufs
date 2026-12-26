@@ -1,0 +1,1029 @@
+//! Layer-4 [`UsrbioClientBridge`] implementing [`zulufs_usrbio::UsrbioBackend`] over
+//! [`zulufs_client::ZulufsClient`] (`ADR-0004`, `ADR-0006`, `#D064`).
+//!
+//! Key guarantees:
+//! - Every USRBIO mutation uses `MutationOrigin::Usrbio` so `CoherenceBus` synchronously
+//!   invalidates `NegativeDentryCache`, `L1DiskCache`, this bridge's Read-Metadata Cache, AND
+//!   dispatches `FUSE_NOTIFY_INVAL_ENTRY`/`FUSE_NOTIFY_INVAL_INODE`.
+//! - Strict relative `ctx.mount_subpath` normalization (`normalize_subpath`) prevents
+//!   `Path::join("/") -> "/"` sandbox bypass (`P1-3`).
+//! - Bounded per-session `session_authorized_inodes` (always authorizing open `session_handles`)
+//!   rejects unauthorized raw `InodeId`s with `PermissionDenied` (`EACCES`, `P1-2`, `P2-4`).
+//! - Cancellation-safe un-aborted `tokio::spawn` + `oneshot` + self-pruning `closed_sessions`
+//!   for `Open`, `Create`, `Close`, `SealAndAtomicRename`, and handleless `writer_count > 0`
+//!   temporary `open(write=false)` so `EPOLLHUP` worker `SIGKILL` leaks **0** Meta handles (`R5 P1-1`, `R6 P2-1`).
+//! - Bounded LRU Read-Metadata Cache (never caching `writer_count > 0`, falling back to
+//!   `open(write=false)` to trigger `< 2 ms` `FlushWriteBuffer` per `ADR-0006`, `P1-5`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
+use zulufs_client::{
+    FileHandle, LocalCacheInvalidator, MutationOrigin, ZulufsClient, normalize_subpath,
+    validate_symlink_target, with_peer_recorder,
+};
+use zulufs_common::{FileType, InodeAttr, InodeId, InodeTruncateFence, Result, ZulufsError};
+use zulufs_usrbio::{
+    ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
+};
+
+const MAX_AUTHORIZED_INODES_PER_SESSION: usize = 8192;
+const MAX_READ_META_CACHE_ENTRIES: usize = 16_384;
+
+/// Configuration for [`UsrbioClientBridge`].
+#[derive(Debug, Clone)]
+pub struct UsrbioBridgeConfig {
+    /// Optional canonical host mountpoint (for validating in-mount absolute symlinks).
+    pub mountpoint: Option<PathBuf>,
+    /// Bounded TTL for handleless path-based `Pread`/`ReadRanges` read-metadata cache (`P1-5`).
+    pub read_meta_ttl: Duration,
+}
+
+impl Default for UsrbioBridgeConfig {
+    fn default() -> Self {
+        Self {
+            mountpoint: None,
+            read_meta_ttl: Duration::from_millis(250),
+        }
+    }
+}
+
+struct LruInodeSet {
+    set: HashSet<InodeId>,
+    order: VecDeque<InodeId>,
+    cap: usize,
+}
+
+impl LruInodeSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, ino: InodeId) {
+        if self.set.insert(ino) {
+            self.order.push_back(ino);
+            while self.set.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn contains(&self, ino: InodeId) -> bool {
+        self.set.contains(&ino)
+    }
+}
+
+#[derive(Clone)]
+struct CachedReadMeta {
+    attr: InodeAttr,
+    fence: InodeTruncateFence,
+    coherence_epoch: u64,
+    cached_at: Instant,
+    seq: u64,
+}
+
+struct ReadMetaCache {
+    ttl: Duration,
+    entries: HashMap<InodeId, CachedReadMeta>,
+    fifo: VecDeque<(InodeId, u64)>,
+    next_seq: u64,
+}
+
+impl ReadMetaCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn get(&mut self, ino: InodeId) -> Option<CachedReadMeta> {
+        let ent = self.entries.get(&ino)?.clone();
+        if ent.cached_at.elapsed() >= self.ttl {
+            self.entries.remove(&ino);
+            return None;
+        }
+        Some(ent)
+    }
+
+    fn put(&mut self, attr: InodeAttr, fence: InodeTruncateFence, coherence_epoch: u64) {
+        if self.entries.len() >= MAX_READ_META_CACHE_ENTRIES {
+            let now = Instant::now();
+            self.entries
+                .retain(|_, v| now.saturating_duration_since(v.cached_at) < self.ttl);
+            while self.entries.len() >= MAX_READ_META_CACHE_ENTRIES {
+                let Some((k, seq)) = self.fifo.pop_front() else {
+                    break;
+                };
+                if self.entries.get(&k).is_some_and(|e| e.seq == seq) {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let ino = attr.inode_id;
+        self.entries.insert(
+            ino,
+            CachedReadMeta {
+                attr,
+                fence,
+                coherence_epoch,
+                cached_at: Instant::now(),
+                seq,
+            },
+        );
+        self.fifo.push_back((ino, seq));
+        if self.fifo.len() > MAX_READ_META_CACHE_ENTRIES * 2 {
+            let entries = &self.entries;
+            self.fifo
+                .retain(|(k, s)| entries.get(k).is_some_and(|e| e.seq == *s));
+        }
+    }
+
+    fn invalidate(&mut self, ino: InodeId) {
+        self.entries.remove(&ino);
+    }
+}
+
+struct PerSessionTables {
+    root_ino: HashMap<u64, InodeId>,
+    handles: HashMap<u64, HashMap<u64, FileHandle>>,
+    authorized_inodes: HashMap<u64, LruInodeSet>,
+    in_flight_ops: HashMap<u64, usize>,
+    closed_sessions: HashSet<u64>,
+}
+
+impl PerSessionTables {
+    fn new() -> Self {
+        Self {
+            root_ino: HashMap::new(),
+            handles: HashMap::new(),
+            authorized_inodes: HashMap::new(),
+            in_flight_ops: HashMap::new(),
+            closed_sessions: HashSet::new(),
+        }
+    }
+
+    fn authorize(&mut self, session_id: u64, ino: InodeId) {
+        if self.closed_sessions.contains(&session_id) {
+            return;
+        }
+        self.authorized_inodes
+            .entry(session_id)
+            .or_insert_with(|| LruInodeSet::new(MAX_AUTHORIZED_INODES_PER_SESSION))
+            .insert(ino);
+    }
+
+    fn is_authorized(&self, session_id: u64, ino: InodeId) -> bool {
+        if self
+            .handles
+            .get(&session_id)
+            .is_some_and(|hmap| hmap.values().any(|fh| fh.inode_id == ino))
+        {
+            return true;
+        }
+        self.authorized_inodes
+            .get(&session_id)
+            .is_some_and(|set| set.contains(ino))
+    }
+
+    fn begin_in_flight(&mut self, session_id: u64) -> bool {
+        if self.closed_sessions.contains(&session_id) {
+            return false;
+        }
+        *self.in_flight_ops.entry(session_id).or_insert(0) += 1;
+        true
+    }
+
+    fn finish_in_flight(&mut self, session_id: u64) {
+        if let Some(cnt) = self.in_flight_ops.get_mut(&session_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.in_flight_ops.remove(&session_id);
+                self.closed_sessions.remove(&session_id);
+            }
+        }
+    }
+}
+
+struct ReadMetaCacheInvalidator(Arc<Mutex<ReadMetaCache>>);
+
+impl LocalCacheInvalidator for ReadMetaCacheInvalidator {
+    fn on_inode_invalidated(&self, inode: InodeId) {
+        self.0.lock().invalidate(inode);
+    }
+
+    fn on_entry_invalidated(&self, _parent: InodeId, _name: &str) {}
+}
+
+/// Layer-4 adapter bridging `UsrbioDaemon` sessions onto the shared `ZulufsClient`.
+pub struct UsrbioClientBridge {
+    client: Arc<ZulufsClient>,
+    config: UsrbioBridgeConfig,
+    tables: Arc<Mutex<PerSessionTables>>,
+    read_meta_cache: Arc<Mutex<ReadMetaCache>>,
+    next_usrbio_fh: AtomicU64,
+}
+
+impl UsrbioClientBridge {
+    pub fn new(client: Arc<ZulufsClient>, config: UsrbioBridgeConfig) -> Arc<Self> {
+        let read_meta_cache = Arc::new(Mutex::new(ReadMetaCache::new(config.read_meta_ttl)));
+        client
+            .coherence()
+            .register_local_invalidator(Arc::new(ReadMetaCacheInvalidator(Arc::clone(
+                &read_meta_cache,
+            ))));
+        Arc::new(Self {
+            client,
+            config,
+            tables: Arc::new(Mutex::new(PerSessionTables::new())),
+            read_meta_cache,
+            next_usrbio_fh: AtomicU64::new(1),
+        })
+    }
+
+    /// Computes `(session_root_ino, session_mount_prefix)` safely using strict relative subpath
+    /// normalization (`P1-3` — NEVER `Path::join("/") -> "/"`!).
+    async fn resolve_session_scope(
+        &self,
+        ctx: &SessionIsolationCtx,
+    ) -> Result<(InodeId, Option<PathBuf>)> {
+        let sub_segs = normalize_subpath(&ctx.mount_subpath)?;
+        let session_prefix = self.config.mountpoint.as_ref().map(|base| {
+            let mut pb = base.clone();
+            for s in &sub_segs {
+                pb.push(s);
+            }
+            pb
+        });
+
+        if let Some(root_ino) = self.tables.lock().root_ino.get(&ctx.session_id).copied() {
+            return Ok((root_ino, session_prefix));
+        }
+
+        let mut cur = InodeId::ROOT;
+        for seg in &sub_segs {
+            let attr = self.client.lookup(cur, seg).await?;
+            if attr.file_type != FileType::Directory {
+                return Err(ZulufsError::NotADirectory(seg.clone()));
+            }
+            cur = attr.inode_id;
+        }
+        {
+            let mut t = self.tables.lock();
+            if !t.closed_sessions.contains(&ctx.session_id) {
+                t.root_ino.insert(ctx.session_id, cur);
+                t.authorize(ctx.session_id, cur);
+            }
+        }
+        Ok((cur, session_prefix))
+    }
+
+    /// Reads `len` bytes from `ino` honoring `ADR-0004` & `ADR-0006`:
+    /// - Sealed (`writer_count == 0`): reads via `L1DiskCache` (0 Raft writes!).
+    /// - Active writer (`writer_count > 0`): runs a cancellation-safe temporary `open(write=false)`
+    ///   (triggering `< 2 ms` `FlushWriteBuffer`!) -> `pread` -> `close` (`R6 P2-1`).
+    async fn read_inode_data_close_to_open(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        len: usize,
+        force_refresh: bool,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let cached = if force_refresh {
+            None
+        } else {
+            self.read_meta_cache.lock().get(ino)
+        };
+        if let Some(meta) = cached
+            && self.client.session().local_writer_count(ino) == 0
+            && self.client.coherence().last_mutation_epoch(ino) <= meta.coherence_epoch
+        {
+            return self
+                .client
+                .pread_sealed_with_l1(
+                    &meta.attr,
+                    &meta.fence,
+                    0,
+                    meta.coherence_epoch,
+                    offset,
+                    len,
+                )
+                .await;
+        }
+
+        let coh_epoch = self.client.coherence().current_epoch();
+        let ga = self.client.getattr(ino).await?;
+        if ga.writer_count == 0 && self.client.session().local_writer_count(ino) == 0 {
+            self.read_meta_cache
+                .lock()
+                .put(ga.attr.clone(), ga.truncate_fence.clone(), coh_epoch);
+            return self
+                .client
+                .pread_sealed_with_l1(&ga.attr, &ga.truncate_fence, 0, coh_epoch, offset, len)
+                .await;
+        }
+
+        // `writer_count > 0`: MUST trigger `< 2 ms` `FlushWriteBuffer` via temporary read open,
+        // wrapped in an un-aborted spawn so `EPOLLHUP` abort can NEVER leak a Meta reader handle (`R6 P2-1`)!
+        let client = Arc::clone(&self.client);
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let open_res = client
+                .open_with_origin(ino, false, false, None, MutationOrigin::Usrbio)
+                .await;
+            let res = match open_res {
+                Ok((tmp_fh, _resp)) => {
+                    let read_res = client.pread_handle(&tmp_fh, offset, len).await;
+                    let _ = client
+                        .close_with_origin(&tmp_fh, MutationOrigin::Usrbio)
+                        .await;
+                    read_res
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx.await
+            .map_err(|_| ZulufsError::TransportClosed("temp open read task dropped".into()))?
+    }
+
+    async fn handle_open_or_create(
+        &self,
+        session_id: u64,
+        fut_factory: impl Future<Output = Result<(FileHandle, InodeAttr)>> + Send + 'static,
+    ) -> Result<(u64, InodeAttr)> {
+        if !self.tables.lock().begin_in_flight(session_id) {
+            return Err(ZulufsError::StaleHandle(format!(
+                "USRBIO session {session_id} closed"
+            )));
+        }
+        let tables = Arc::clone(&self.tables);
+        let client = Arc::clone(&self.client);
+        let next_fh = self.next_usrbio_fh.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = oneshot::channel();
+
+        // Un-aborted spawn guarantees `EPOLLHUP` abort of outer `handle_op` can NEVER leak a
+        // Meta `FileHandle` / `writer_count` / `OrphanInode` (`R5 P1-1`).
+        tokio::spawn(async move {
+            struct InFlightGuard {
+                tables: Arc<Mutex<PerSessionTables>>,
+                session_id: u64,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.tables.lock().finish_in_flight(self.session_id);
+                }
+            }
+            let _guard = InFlightGuard {
+                tables: Arc::clone(&tables),
+                session_id,
+            };
+
+            let res = fut_factory.await;
+            match res {
+                Ok((fh, attr)) => {
+                    let should_close = {
+                        let mut t = tables.lock();
+                        if t.closed_sessions.contains(&session_id) || tx.is_closed() {
+                            true
+                        } else {
+                            t.authorize(session_id, attr.inode_id);
+                            t.handles
+                                .entry(session_id)
+                                .or_default()
+                                .insert(next_fh, fh.clone());
+                            false
+                        }
+                    };
+                    if should_close {
+                        let _ = client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                        return;
+                    }
+                    if tx.send(Ok((next_fh, attr))).is_err() {
+                        // Outer receiver dropped right after insertion -> remove & close cleanly!
+                        let popped = tables
+                            .lock()
+                            .handles
+                            .get_mut(&session_id)
+                            .and_then(|m| m.remove(&next_fh));
+                        if let Some(leaked_fh) = popped {
+                            let _ = client
+                                .close_with_origin(&leaked_fh, MutationOrigin::Usrbio)
+                                .await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+
+        rx.await
+            .map_err(|_| ZulufsError::TransportClosed("USRBIO open task dropped".into()))?
+    }
+
+    async fn handle_op_inner(
+        &self,
+        ctx: &SessionIsolationCtx,
+        req: UsrbioRequest,
+    ) -> Result<UsrbioResponse> {
+        match req {
+            UsrbioRequest::Ping => Ok(UsrbioResponse::U64(ctx.session_id)),
+            UsrbioRequest::Stat { path } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (ino, _attr, _) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, ino);
+                let coh_epoch = self.client.coherence().current_epoch();
+                let ga = self.client.getattr(ino).await?;
+                if ga.writer_count == 0 {
+                    self.read_meta_cache.lock().put(
+                        ga.attr.clone(),
+                        ga.truncate_fence.clone(),
+                        coh_epoch,
+                    );
+                } else {
+                    self.read_meta_cache.lock().invalidate(ino);
+                }
+                Ok(UsrbioResponse::Attr(ga.attr))
+            }
+            UsrbioRequest::Mkdir { path, mode } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (parent_ino, leaf, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .await?;
+                let attr = self
+                    .client
+                    .mkdir_as(parent_ino, &leaf, mode, 0, 0, MutationOrigin::Usrbio)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, attr.inode_id);
+                Ok(UsrbioResponse::Attr(attr))
+            }
+            UsrbioRequest::Create {
+                path,
+                mode,
+                expected_size,
+            } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (parent_ino, leaf, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .await?;
+                let c = Arc::clone(&self.client);
+                let (handle_id, attr) = self
+                    .handle_open_or_create(ctx.session_id, async move {
+                        c.create_as(
+                            parent_ino,
+                            &leaf,
+                            mode,
+                            0,
+                            0,
+                            expected_size,
+                            MutationOrigin::Usrbio,
+                        )
+                        .await
+                    })
+                    .await?;
+                Ok(UsrbioResponse::HandleAttr { handle_id, attr })
+            }
+            UsrbioRequest::Open { path, write, trunc } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (ino, _attr, _) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .await?;
+                let c = Arc::clone(&self.client);
+                let rmc = Arc::clone(&self.read_meta_cache);
+                let (handle_id, attr) = self
+                    .handle_open_or_create(ctx.session_id, async move {
+                        let coh = c.coherence().current_epoch();
+                        let (fh, resp) = c
+                            .open_with_origin(ino, write, trunc, None, MutationOrigin::Usrbio)
+                            .await?;
+                        if !write && resp.writer_count == 0 {
+                            rmc.lock()
+                                .put(resp.attr.clone(), resp.truncate_fence.clone(), coh);
+                        } else {
+                            rmc.lock().invalidate(ino);
+                        }
+                        Ok((fh, resp.attr))
+                    })
+                    .await?;
+                Ok(UsrbioResponse::HandleAttr { handle_id, attr })
+            }
+            UsrbioRequest::Close { handle_id } => {
+                // Pop handle atomically + close inside un-aborted spawn (`R6 P2-1`).
+                let fh_opt = self
+                    .tables
+                    .lock()
+                    .handles
+                    .get_mut(&ctx.session_id)
+                    .and_then(|m| m.remove(&handle_id));
+                let Some(fh) = fh_opt else {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "unknown USRBIO handle {handle_id}"
+                    )));
+                };
+                let client = Arc::clone(&self.client);
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                    let _ = tx.send(res);
+                });
+                rx.await
+                    .map_err(|_| ZulufsError::TransportClosed("close task dropped".into()))??;
+                Ok(UsrbioResponse::Empty)
+            }
+            UsrbioRequest::Fsync { handle_id } => {
+                let fh = self
+                    .tables
+                    .lock()
+                    .handles
+                    .get(&ctx.session_id)
+                    .and_then(|m| m.get(&handle_id).cloned())
+                    .ok_or_else(|| {
+                        ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
+                    })?;
+                let attr = self
+                    .client
+                    .fsync_with_origin(&fh, MutationOrigin::Usrbio)
+                    .await?;
+                Ok(UsrbioResponse::U64(attr.size))
+            }
+            UsrbioRequest::PreadPath { path, offset, len } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (ino, _attr, _) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, ino);
+                let data = self
+                    .read_inode_data_close_to_open(ino, offset, len, false)
+                    .await?;
+                Ok(UsrbioResponse::Bytes(data))
+            }
+            UsrbioRequest::PreadHandle {
+                handle_id,
+                offset,
+                len,
+            } => {
+                let fh = self
+                    .tables
+                    .lock()
+                    .handles
+                    .get(&ctx.session_id)
+                    .and_then(|m| m.get(&handle_id).cloned())
+                    .ok_or_else(|| {
+                        ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
+                    })?;
+                let data = self.client.pread_handle(&fh, offset, len).await?;
+                Ok(UsrbioResponse::Bytes(data))
+            }
+            UsrbioRequest::PwriteHandle {
+                handle_id,
+                offset,
+                data,
+            } => {
+                let fh = self
+                    .tables
+                    .lock()
+                    .handles
+                    .get(&ctx.session_id)
+                    .and_then(|m| m.get(&handle_id).cloned())
+                    .ok_or_else(|| {
+                        ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
+                    })?;
+                let n = self
+                    .client
+                    .pwrite_with_origin(&fh, offset, &data, MutationOrigin::Usrbio)
+                    .await?;
+                Ok(UsrbioResponse::Written(n))
+            }
+            UsrbioRequest::PwritePath { path, offset, data } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let existing = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .await;
+                let client = Arc::clone(&self.client);
+                let (tx, rx) = oneshot::channel();
+                match existing {
+                    Ok((ino, _attr, _)) => {
+                        self.tables.lock().authorize(ctx.session_id, ino);
+                        tokio::spawn(async move {
+                            let res = match client
+                                .open_with_origin(ino, true, false, None, MutationOrigin::Usrbio)
+                                .await
+                            {
+                                Ok((fh, _)) => {
+                                    let wres = client
+                                        .pwrite_with_origin(
+                                            &fh,
+                                            offset,
+                                            &data,
+                                            MutationOrigin::Usrbio,
+                                        )
+                                        .await;
+                                    let _ =
+                                        client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                                    wres
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = tx.send(res);
+                        });
+                    }
+                    Err(ZulufsError::EntryNotFound(_)) => {
+                        let (parent_ino, leaf, _) = self
+                            .client
+                            .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                            .await?;
+                        tokio::spawn(async move {
+                            let res = match client
+                                .create_as(
+                                    parent_ino,
+                                    &leaf,
+                                    0o644,
+                                    0,
+                                    0,
+                                    None,
+                                    MutationOrigin::Usrbio,
+                                )
+                                .await
+                            {
+                                Ok((fh, _)) => {
+                                    let wres = client
+                                        .pwrite_with_origin(
+                                            &fh,
+                                            offset,
+                                            &data,
+                                            MutationOrigin::Usrbio,
+                                        )
+                                        .await;
+                                    let _ =
+                                        client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                                    wres
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = tx.send(res);
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
+                let n = rx
+                    .await
+                    .map_err(|_| ZulufsError::TransportClosed("pwrite task dropped".into()))??;
+                Ok(UsrbioResponse::Written(n))
+            }
+            UsrbioRequest::ReadRangesPath {
+                items,
+                total_slab_bytes,
+            } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let mut out = vec![0u8; total_slab_bytes];
+                let mut resolved_cache: HashMap<String, InodeId> = HashMap::new();
+                for it in items {
+                    let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
+                        cached_ino
+                    } else {
+                        let (ino, _attr, _) = self
+                            .client
+                            .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
+                            .await?;
+                        self.tables.lock().authorize(ctx.session_id, ino);
+                        resolved_cache.insert(it.path.clone(), ino);
+                        ino
+                    };
+                    let got = self
+                        .read_inode_data_close_to_open(ino, it.offset, it.len as usize, false)
+                        .await?;
+                    let dst_off = it.dst_offset as usize;
+                    let copy_len = got.len().min(it.len as usize);
+                    if dst_off + copy_len <= out.len() {
+                        out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                    }
+                }
+                Ok(UsrbioResponse::Bytes(out))
+            }
+            UsrbioRequest::ReadRangesInode {
+                specs,
+                total_slab_bytes,
+            } => {
+                // Enforce strict per-session raw `InodeId` authorization (`P1-2`)!
+                {
+                    let t = self.tables.lock();
+                    for sp in &specs {
+                        let ino = InodeId::from_raw(sp.inode_id);
+                        if !t.is_authorized(ctx.session_id, ino) {
+                            return Err(ZulufsError::PermissionDenied(format!(
+                                "inode {ino:?} not authorized for USRBIO session {}",
+                                ctx.session_id
+                            )));
+                        }
+                    }
+                }
+                let mut out = vec![0u8; total_slab_bytes];
+                for sp in specs {
+                    let ino = InodeId::from_raw(sp.inode_id);
+                    let got = self
+                        .read_inode_data_close_to_open(ino, sp.offset, sp.len as usize, false)
+                        .await?;
+                    let dst_off = sp.dst_offset as usize;
+                    let copy_len = got.len().min(sp.len as usize);
+                    if dst_off + copy_len <= out.len() {
+                        out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                    }
+                }
+                Ok(UsrbioResponse::Bytes(out))
+            }
+            UsrbioRequest::SealAndAtomicRename {
+                handle_id,
+                tmp_path,
+                dst_path,
+            } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (tmp_parent, tmp_name, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &tmp_path, prefix.as_deref())
+                    .await?;
+                let (dst_parent, dst_name, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &dst_path, prefix.as_deref())
+                    .await?;
+                let sid = ctx.session_id;
+                let fh = {
+                    let mut t = self.tables.lock();
+                    if !t.begin_in_flight(sid) {
+                        return Err(ZulufsError::TransportClosed(format!(
+                            "USRBIO session {sid} already closed"
+                        )));
+                    }
+                    match t.handles.get_mut(&sid).and_then(|m| m.remove(&handle_id)) {
+                        Some(fh) => fh,
+                        None => {
+                            t.finish_in_flight(sid);
+                            return Err(ZulufsError::StaleHandle(format!(
+                                "unknown USRBIO handle {handle_id}"
+                            )));
+                        }
+                    }
+                };
+
+                // Un-aborted spawn with `InFlightGuard` so `EPOLLHUP` mid-seal never races with
+                // `on_session_closed` or leaks `writer_count` (`R6 P2-1`, R1 Part B P1 #2).
+                let client = Arc::clone(&self.client);
+                let tables = Arc::clone(&self.tables);
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    struct SealInFlightGuard {
+                        tables: Arc<Mutex<PerSessionTables>>,
+                        sid: u64,
+                    }
+                    impl Drop for SealInFlightGuard {
+                        fn drop(&mut self) {
+                            self.tables.lock().finish_in_flight(self.sid);
+                        }
+                    }
+                    let _guard = SealInFlightGuard {
+                        tables: Arc::clone(&tables),
+                        sid,
+                    };
+
+                    let res = client
+                        .seal_and_atomic_rename_with_origin(
+                            &fh,
+                            tmp_parent,
+                            &tmp_name,
+                            dst_parent,
+                            &dst_name,
+                            MutationOrigin::Usrbio,
+                        )
+                        .await;
+                    if res.is_err() {
+                        // On failure, re-insert handle ONLY if session is alive & caller still waiting!
+                        let closed = {
+                            let mut t = tables.lock();
+                            if t.closed_sessions.contains(&sid) || tx.is_closed() {
+                                true
+                            } else {
+                                t.handles
+                                    .entry(sid)
+                                    .or_default()
+                                    .insert(handle_id, fh.clone());
+                                false
+                            }
+                        };
+                        if closed {
+                            let _ = client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                        }
+                    }
+                    let _ = tx.send(res);
+                });
+                let attr = rx
+                    .await
+                    .map_err(|_| ZulufsError::TransportClosed("seal task dropped".into()))??;
+                Ok(UsrbioResponse::Sealed {
+                    inode_id: attr.inode_id,
+                    size: attr.size,
+                })
+            }
+            UsrbioRequest::Unlink { path } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (parent_ino, leaf, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .await?;
+                let removed_ino = self
+                    .client
+                    .lookup(parent_ino, &leaf)
+                    .await
+                    .ok()
+                    .map(|a| a.inode_id);
+                self.client
+                    .unlink_with_origin(parent_ino, &leaf, removed_ino, MutationOrigin::Usrbio)
+                    .await?;
+                Ok(UsrbioResponse::Empty)
+            }
+            UsrbioRequest::Rmdir { path } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (parent_ino, leaf, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .await?;
+                let removed_ino = self
+                    .client
+                    .lookup(parent_ino, &leaf)
+                    .await
+                    .ok()
+                    .map(|a| a.inode_id);
+                self.client
+                    .rmdir_with_origin(parent_ino, &leaf, removed_ino, MutationOrigin::Usrbio)
+                    .await?;
+                Ok(UsrbioResponse::Empty)
+            }
+            UsrbioRequest::Rename { src, dst } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (src_parent, src_name, _) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &src, prefix.as_deref())
+                    .await?;
+                let (dst_parent, dst_name, dst_depth) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &dst, prefix.as_deref())
+                    .await?;
+                let src_attr = self.client.lookup(src_parent, &src_name).await?;
+                if src_attr.file_type == FileType::Symlink {
+                    let target = self.client.readlink(src_attr.inode_id).await?;
+                    validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
+                }
+                self.client
+                    .rename_with_origin(
+                        src_parent,
+                        &src_name,
+                        dst_parent,
+                        &dst_name,
+                        Some(src_attr.inode_id),
+                        MutationOrigin::Usrbio,
+                    )
+                    .await?;
+                Ok(UsrbioResponse::Empty)
+            }
+            UsrbioRequest::Symlink { target, link_path } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (parent_ino, leaf, parent_depth) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &link_path, prefix.as_deref())
+                    .await?;
+                validate_symlink_target(parent_depth, &target, prefix.as_deref())?;
+                let attr = self
+                    .client
+                    .symlink_as(parent_ino, &leaf, &target, 0, 0, MutationOrigin::Usrbio)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, attr.inode_id);
+                Ok(UsrbioResponse::Attr(attr))
+            }
+            UsrbioRequest::Readlink { path } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (ino, attr, parts) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), false)
+                    .await?;
+                if attr.file_type != FileType::Symlink {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "'{path}' is not a symlink"
+                    )));
+                }
+                let target = self.client.readlink(ino).await?;
+                let parent_depth = parts.len().saturating_sub(1);
+                validate_symlink_target(parent_depth, &target, prefix.as_deref())?;
+                Ok(UsrbioResponse::Text(target))
+            }
+            UsrbioRequest::Link { src, dst } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (src_ino, src_attr, _) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &src, prefix.as_deref(), false)
+                    .await?;
+                let (dst_parent, dst_leaf, dst_depth) = self
+                    .client
+                    .resolve_parent_sandboxed(root_ino, &dst, prefix.as_deref())
+                    .await?;
+                if src_attr.file_type == FileType::Symlink {
+                    let target = self.client.readlink(src_ino).await?;
+                    validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
+                }
+                let attr = self
+                    .client
+                    .link_with_origin(src_ino, dst_parent, &dst_leaf, MutationOrigin::Usrbio)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, attr.inode_id);
+                Ok(UsrbioResponse::Attr(attr))
+            }
+            UsrbioRequest::Truncate { path, new_size } => {
+                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                let (ino, _attr, _) = self
+                    .client
+                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .await?;
+                self.tables.lock().authorize(ctx.session_id, ino);
+                let _ = self
+                    .client
+                    .truncate_with_origin(ino, new_size, MutationOrigin::Usrbio)
+                    .await?;
+                Ok(UsrbioResponse::Empty)
+            }
+        }
+    }
+}
+
+impl UsrbioBackend for UsrbioClientBridge {
+    fn handle_op<'a>(
+        &'a self,
+        ctx: &'a SessionIsolationCtx,
+        req: UsrbioRequest,
+        active_peers: ActivePeersTracker,
+    ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let recorder = Arc::new(move |ep: &zulufs_transport::EndpointAddr| {
+                active_peers.record_peer(ep.clone());
+            });
+            with_peer_recorder(recorder, self.handle_op_inner(ctx, req)).await
+        })
+    }
+
+    fn on_session_closed<'a>(
+        &'a self,
+        session_id: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let leaked_handles: Vec<FileHandle> = {
+                let mut t = self.tables.lock();
+                t.closed_sessions.insert(session_id);
+                t.root_ino.remove(&session_id);
+                t.authorized_inodes.remove(&session_id);
+                let handles = t
+                    .handles
+                    .remove(&session_id)
+                    .map(|m| m.into_values().collect())
+                    .unwrap_or_default();
+                if t.in_flight_ops.get(&session_id).copied().unwrap_or(0) == 0 {
+                    t.closed_sessions.remove(&session_id);
+                }
+                handles
+            };
+            for fh in leaked_handles {
+                let _ = self
+                    .client
+                    .close_with_origin(&fh, MutationOrigin::Usrbio)
+                    .await;
+            }
+        })
+    }
+}

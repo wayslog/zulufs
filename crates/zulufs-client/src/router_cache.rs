@@ -1,22 +1,147 @@
 //! Leader-following Meta RPC router, `ChainTable` epoch cache, and lazy permanent `AllocView` cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::watch;
 use zulufs_common::{
     AllocView, ChainEntry, ChainEpoch, ChainId, ChainTable, ChunkId, ChunkVersion, GetAllocViewReq,
     GetAllocViewResp, GetChainTableReq, GetChainTableResp, GetChunkRoutingReq, GetChunkRoutingResp,
-    InodeAttr, InodeTruncateFence, Result, RpcOpCode, WIRE_FLAG_MUTATING, WireFrameHeader,
-    ZulufsError,
+    InodeAttr, InodeId, InodeTruncateFence, Result, RpcOpCode, WIRE_FLAG_MUTATING, WireFrameHeader,
+    WireRpcError, ZulufsError,
 };
 use zulufs_transport::{DualModeTransport, EndpointAddr};
 
 use crate::hedged_reader::HedgedReader;
+
+/// Default `Negative Dentry` TTL (`5 s`; set to `Duration::ZERO` to disable).
+pub const DEFAULT_NEGATIVE_DENTRY_TTL: Duration = Duration::from_secs(5);
+const MAX_NEGATIVE_DENTRY_ENTRIES: usize = 65_536;
+const MAX_KNOWN_DIR_ENTRIES: usize = 32_768;
+
+#[derive(Debug, Clone, Copy)]
+struct NegativeDentryEntry {
+    dir_partition_epoch: u64,
+    expires_at: Instant,
+    seq: u64,
+}
+
+struct NegativeDentryState {
+    ttl: Duration,
+    dir_epochs: HashMap<InodeId, u64>,
+    entries: HashMap<(InodeId, String), NegativeDentryEntry>,
+    fifo: VecDeque<((InodeId, String), u64)>,
+    next_seq: u64,
+    known_dirs: HashMap<(InodeId, String), InodeId>,
+}
+
+impl NegativeDentryState {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            dir_epochs: HashMap::new(),
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_seq: 1,
+            known_dirs: HashMap::new(),
+        }
+    }
+
+    fn current_dir_epoch(&self, parent: InodeId) -> u64 {
+        self.dir_epochs.get(&parent).copied().unwrap_or(1)
+    }
+
+    fn observe_dir_epoch(&mut self, parent: InodeId, epoch: u64) {
+        if epoch == 0 {
+            return;
+        }
+        let prev = self.dir_epochs.entry(parent).or_insert(epoch);
+        if epoch > *prev {
+            *prev = epoch;
+            self.entries
+                .retain(|(p, _), ent| *p != parent || ent.dir_partition_epoch >= epoch);
+        }
+    }
+
+    fn check_negative(&mut self, parent: InodeId, name: &str) -> bool {
+        if self.ttl.is_zero() {
+            return false;
+        }
+        let cur_epoch = self.current_dir_epoch(parent);
+        let key = (parent, name.to_owned());
+        if let Some(&ent) = self.entries.get(&key) {
+            if Instant::now() < ent.expires_at && ent.dir_partition_epoch == cur_epoch {
+                return true;
+            }
+            self.entries.remove(&key);
+        }
+        false
+    }
+
+    fn insert_negative(&mut self, parent: InodeId, name: &str, epoch: u64) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let eff_epoch = epoch.max(1);
+        self.observe_dir_epoch(parent, eff_epoch);
+        if eff_epoch < self.current_dir_epoch(parent) {
+            return;
+        }
+        let now = Instant::now();
+        if self.entries.len() >= MAX_NEGATIVE_DENTRY_ENTRIES {
+            self.entries.retain(|_, e| e.expires_at > now);
+            while self.entries.len() >= MAX_NEGATIVE_DENTRY_ENTRIES {
+                let Some((k, seq)) = self.fifo.pop_front() else {
+                    break;
+                };
+                if self.entries.get(&k).is_some_and(|e| e.seq == seq) {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let key = (parent, name.to_owned());
+        self.entries.insert(
+            key.clone(),
+            NegativeDentryEntry {
+                dir_partition_epoch: eff_epoch,
+                expires_at: now + self.ttl,
+                seq,
+            },
+        );
+        self.fifo.push_back((key, seq));
+        let compact_threshold = self.entries.len().max(512) * 2;
+        if self.fifo.len() > compact_threshold {
+            let entries = &self.entries;
+            self.fifo
+                .retain(|(k, s)| entries.get(k).is_some_and(|e| e.seq == *s));
+        }
+    }
+
+    fn invalidate_name(&mut self, parent: InodeId, name: &str) {
+        self.entries.remove(&(parent, name.to_owned()));
+    }
+
+    fn purge_dir(&mut self, dir_ino: InodeId) {
+        self.entries.retain(|(p, _), _| *p != dir_ino);
+        self.dir_epochs.remove(&dir_ino);
+    }
+}
+
+/// Snapshot metrics for `Negative Dentry` caching (`import torch` ENOENT storm reduction).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NegativeDentryStats {
+    pub lookup_meta_rpcs: u64,
+    pub negative_dentry_hits: u64,
+    pub cached_entries: usize,
+}
 
 struct RouterState {
     meta_endpoints: Vec<EndpointAddr>,
@@ -30,15 +155,80 @@ struct RouterState {
     chunk_overrides: HashMap<ChunkId, ChainId>,
 }
 
-/// Thread-safe topology, leader, `AllocView`, and `HedgedReader` cache shared across a `ZulufsClient`.
+type LookupFlightOutcome = std::result::Result<InodeAttr, WireRpcError>;
+type LookupFlightMap =
+    HashMap<(InodeId, String), (u64, watch::Receiver<Option<LookupFlightOutcome>>)>;
+
+/// Decision returned by [`RouterCache::begin_lookup_singleflight`].
+pub enum LookupFlightDecision {
+    Leader(LookupFlightGuard),
+    Follower(watch::Receiver<Option<LookupFlightOutcome>>),
+}
+
+/// RAII singleflight leader guard ensuring waiters are ALWAYS unblocked even on cancellation.
+pub struct LookupFlightGuard {
+    key: (InodeId, String),
+    flight_id: u64,
+    map: Arc<Mutex<LookupFlightMap>>,
+    tx: Option<watch::Sender<Option<LookupFlightOutcome>>>,
+}
+
+impl LookupFlightGuard {
+    pub fn finish(mut self, outcome: LookupFlightOutcome) {
+        let mut map = self.map.lock();
+        if map
+            .get(&self.key)
+            .is_some_and(|(id, _)| *id == self.flight_id)
+        {
+            map.remove(&self.key);
+        }
+        drop(map);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for LookupFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let mut map = self.map.lock();
+            if map
+                .get(&self.key)
+                .is_some_and(|(id, _)| *id == self.flight_id)
+            {
+                map.remove(&self.key);
+            }
+            drop(map);
+            let _ = tx.send(None);
+        }
+    }
+}
+
+/// Thread-safe topology, leader, `AllocView`, `NegativeDentry`, and `HedgedReader` cache.
 pub struct RouterCache {
     transport: Arc<DualModeTransport>,
     hedged_reader: Arc<HedgedReader>,
     state: RwLock<RouterState>,
+    neg_dentry: Mutex<NegativeDentryState>,
+    in_flight_lookups: Arc<Mutex<LookupFlightMap>>,
+    next_flight_id: AtomicU64,
+    /// Monotonic local namespace mutation sequence closing `lookup` vs `create` TOCTOU (`P1-5`).
+    mutation_seq: AtomicU64,
+    lookup_meta_rpcs: AtomicU64,
+    negative_dentry_hits: AtomicU64,
 }
 
 impl RouterCache {
     pub fn new(transport: Arc<DualModeTransport>, meta_endpoints: Vec<EndpointAddr>) -> Arc<Self> {
+        Self::with_negative_dentry_ttl(transport, meta_endpoints, DEFAULT_NEGATIVE_DENTRY_TTL)
+    }
+
+    pub fn with_negative_dentry_ttl(
+        transport: Arc<DualModeTransport>,
+        meta_endpoints: Vec<EndpointAddr>,
+        negative_dentry_ttl: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             transport,
             hedged_reader: HedgedReader::with_defaults(),
@@ -51,7 +241,121 @@ impl RouterCache {
                 alloc_views: HashMap::new(),
                 chunk_overrides: HashMap::new(),
             }),
+            neg_dentry: Mutex::new(NegativeDentryState::new(negative_dentry_ttl)),
+            in_flight_lookups: Arc::new(Mutex::new(HashMap::new())),
+            next_flight_id: AtomicU64::new(1),
+            mutation_seq: AtomicU64::new(1),
+            lookup_meta_rpcs: AtomicU64::new(0),
+            negative_dentry_hits: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn bump_mutation_seq(&self) -> u64 {
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn check_negative_dentry(&self, parent: InodeId, name: &str) -> bool {
+        let hit = self.neg_dentry.lock().check_negative(parent, name);
+        if hit {
+            self.negative_dentry_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    pub fn record_lookup_meta_rpc(&self) {
+        self.lookup_meta_rpcs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_negative_dentry_hit(&self) {
+        self.negative_dentry_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Joins or leads a per-`(parent, name)` singleflight lookup so simultaneous cold
+    /// `import torch` workers coalesce into a single Meta RPC instead of a thundering herd.
+    pub fn begin_lookup_singleflight(&self, parent: InodeId, name: &str) -> LookupFlightDecision {
+        let key = (parent, name.to_owned());
+        let mut map = self.in_flight_lookups.lock();
+        if let Some((_, rx)) = map.get(&key) {
+            return LookupFlightDecision::Follower(rx.clone());
+        }
+        let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(None);
+        map.insert(key.clone(), (flight_id, rx));
+        LookupFlightDecision::Leader(LookupFlightGuard {
+            key,
+            flight_id,
+            map: Arc::clone(&self.in_flight_lookups),
+            tx: Some(tx),
+        })
+    }
+
+    pub fn observe_dir_partition_epoch(&self, parent: InodeId, epoch: u64) {
+        self.neg_dentry.lock().observe_dir_epoch(parent, epoch);
+    }
+
+    /// Inserts a negative dentry ONLY if `mutation_seq` has not changed since before `NsLookupDentry`.
+    pub fn record_negative_dentry_if_unchanged(
+        &self,
+        parent: InodeId,
+        name: &str,
+        dir_partition_epoch: u64,
+        pre_mutation_seq: u64,
+    ) {
+        let mut neg = self.neg_dentry.lock();
+        neg.observe_dir_epoch(parent, dir_partition_epoch);
+        if self.mutation_seq.load(Ordering::Acquire) == pre_mutation_seq {
+            neg.insert_negative(parent, name, dir_partition_epoch);
+        }
+    }
+
+    pub fn invalidate_negative_name(&self, parent: InodeId, name: &str) {
+        let mut neg = self.neg_dentry.lock();
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
+        neg.invalidate_name(parent, name);
+        // Detach any pre-mutation in-flight singleflight lookup so post-create callers never
+        // coalesce onto a stale pre-create ENOENT!
+        self.in_flight_lookups
+            .lock()
+            .remove(&(parent, name.to_owned()));
+    }
+
+    pub fn purge_negative_dir(&self, dir_ino: InodeId) {
+        let mut neg = self.neg_dentry.lock();
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
+        neg.purge_dir(dir_ino);
+        self.in_flight_lookups
+            .lock()
+            .retain(|(p, _), _| *p != dir_ino);
+    }
+
+    pub fn record_known_dir(&self, parent: InodeId, name: &str, dir_ino: InodeId) {
+        let mut neg = self.neg_dentry.lock();
+        if neg.known_dirs.len() >= MAX_KNOWN_DIR_ENTRIES {
+            neg.known_dirs.clear();
+        }
+        neg.known_dirs.insert((parent, name.to_owned()), dir_ino);
+    }
+
+    pub fn take_known_dir(&self, parent: InodeId, name: &str) -> Option<InodeId> {
+        self.neg_dentry
+            .lock()
+            .known_dirs
+            .remove(&(parent, name.to_owned()))
+    }
+
+    pub fn negative_dentry_stats(&self) -> NegativeDentryStats {
+        let cached_entries = self.neg_dentry.lock().entries.len();
+        NegativeDentryStats {
+            lookup_meta_rpcs: self.lookup_meta_rpcs.load(Ordering::Relaxed),
+            negative_dentry_hits: self.negative_dentry_hits.load(Ordering::Relaxed),
+            cached_entries,
+        }
     }
 
     pub fn transport(&self) -> &Arc<DualModeTransport> {

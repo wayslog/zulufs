@@ -15,7 +15,7 @@ pub use checksum::{
     TINY_KV_MAX_CRC_BLOCKS, TinyKvHeader, compute_subblock_crc_vec, crc32c_block_4k, crc32c_exact,
     dir_name_hash16, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64, verify_subblock_crcs,
 };
-pub use error::{Result, ZulufsError};
+pub use error::{PosixErrorKind, Result, ZulufsError};
 pub use ids::{
     CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, CfId, ChainEpoch, ChainId, ChunkId, ChunkKvKey,
     ChunkVersion, DEFAULT_VIRTUAL_SLICES, HomeShardId, HostId, InodeId, KvNamespaceId,

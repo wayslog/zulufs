@@ -38,6 +38,8 @@ pub struct LocalInodeState {
     pub dirty_size_reported: bool,
     /// Reference count of currently open local handles to this inode.
     pub open_handles: u32,
+    /// Reference count of currently open local WRITER handles to this inode (`ADR-0004` `L1` gate).
+    pub writer_handles: u32,
 }
 
 /// Callback invoked by `SessionAgent` when `NamespaceGroup` sends `FlushWriteBuffer` or `RevokeWriteBuffer`.
@@ -275,12 +277,23 @@ impl SessionAgent {
         map.get_mut(&ino).map(f)
     }
 
-    /// Atomically decrements `open_handles` for `ino` and removes cached state + io lock when
-    /// it reaches `0`, preventing races with concurrent same-client `open(ino)`.
-    pub fn release_inode_handle(&self, ino: InodeId) {
+    /// Returns the number of currently open local writer handles on this Mount Daemon for `ino`.
+    pub fn local_writer_count(&self, ino: InodeId) -> u32 {
+        self.inodes
+            .lock()
+            .get(&ino)
+            .map_or(0, |st| st.writer_handles)
+    }
+
+    /// Atomically decrements `open_handles` (and `writer_handles` when `is_writer == true`) for
+    /// `ino` and removes cached state + io lock when `open_handles` reaches `0`.
+    pub fn release_inode_handle(&self, ino: InodeId, is_writer: bool) {
         let mut map = self.inodes.lock();
         let should_remove = if let Some(st) = map.get_mut(&ino) {
             st.open_handles = st.open_handles.saturating_sub(1);
+            if is_writer {
+                st.writer_handles = st.writer_handles.saturating_sub(1);
+            }
             st.open_handles == 0
         } else {
             false

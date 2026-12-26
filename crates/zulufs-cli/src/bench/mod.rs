@@ -1,6 +1,7 @@
 //! M1 engine micro-benchmark suite and structured reporting (`zulufs bench engine`).
 
 pub mod engine_micro;
+pub mod import_storm;
 pub mod invariants;
 
 use std::fmt::Write as _;
@@ -10,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::SUBBLOCK_SIZE_BYTES;
 
 pub use engine_micro::run_engine_micro_bench;
+pub use import_storm::{
+    ImportStormBenchConfig, ImportStormBenchReport, format_import_storm_table,
+    run_import_storm_bench,
+};
 
 /// Configuration for the M1 engine micro-benchmark suite.
 #[derive(Debug, Clone)]
