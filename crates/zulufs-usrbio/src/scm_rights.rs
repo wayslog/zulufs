@@ -329,3 +329,48 @@ pub fn recv_with_fd(sock_fd: RawFd, max_payload: usize) -> Result<(Vec<u8>, Opti
 
     Ok((payload, received_fd))
 }
+
+/// Sends a length-prefixed `[len: u32 LE][payload]` message with an optional `SCM_RIGHTS` FD
+/// over a `SOCK_STREAM` UNIX socket so back-to-back messages never coalesce on Linux.
+pub fn send_framed_with_fd(sock_fd: RawFd, payload: &[u8], fd: Option<RawFd>) -> Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| ZulufsError::InvalidArgument("framed SCM_RIGHTS payload > u32::MAX".into()))?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len.to_le_bytes());
+    framed.extend_from_slice(payload);
+    send_with_fd(sock_fd, &framed, fd)
+}
+
+/// Receives a length-prefixed `[len: u32 LE][payload]` message + optional `SCM_RIGHTS` FD
+/// without ever reading past the frame boundary on Linux or macOS `SOCK_STREAM` sockets.
+pub fn recv_framed_with_fd(
+    sock_fd: RawFd,
+    max_payload: usize,
+) -> Result<(Vec<u8>, Option<OwnedFd>)> {
+    let mut received_fd: Option<OwnedFd> = None;
+
+    let mut hdr = Vec::with_capacity(4);
+    while hdr.len() < 4 {
+        let (chunk, fd_opt) = recv_with_fd(sock_fd, 4 - hdr.len())?;
+        if received_fd.is_none() {
+            received_fd = fd_opt;
+        }
+        hdr.extend_from_slice(&chunk);
+    }
+    let len = u32::from_le_bytes(hdr[0..4].try_into().expect("4")) as usize;
+    if len > max_payload {
+        return Err(ZulufsError::Codec(format!(
+            "framed SCM_RIGHTS payload length {len} exceeds max_payload {max_payload}"
+        )));
+    }
+
+    let mut payload = Vec::with_capacity(len);
+    while payload.len() < len {
+        let (chunk, fd_opt) = recv_with_fd(sock_fd, len - payload.len())?;
+        if received_fd.is_none() {
+            received_fd = fd_opt;
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    Ok((payload, received_fd))
+}

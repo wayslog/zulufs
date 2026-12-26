@@ -16,7 +16,7 @@ use zulufs_common::{
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 use zulufs_usrbio::scm_rights::{
-    HandoffSessionCursor, PrewarmSessionMeta, SessionRingConfig, recv_with_fd,
+    HandoffSessionCursor, PrewarmSessionMeta, SessionRingConfig, recv_framed_with_fd,
 };
 use zulufs_usrbio::{
     ActivePeersTracker, ReadRangeItem, ReadRangeSpec, RingHeader, SessionIsolationCtx, ShmLayout,
@@ -457,9 +457,10 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
         .export_sessions_for_prewarm(&tx_sock)
         .expect("export prewarm");
     assert_eq!(exported, 1);
-    let (cnt_bytes, _) = recv_with_fd(rx_sock.as_raw_fd(), 64).expect("recv count");
+    let (cnt_bytes, _) = recv_framed_with_fd(rx_sock.as_raw_fd(), 64).expect("recv count");
     assert_eq!(u32::from_le_bytes(cnt_bytes[0..4].try_into().unwrap()), 1);
-    let (meta_bytes, shm_fd_opt) = recv_with_fd(rx_sock.as_raw_fd(), 4096).expect("recv prewarm");
+    let (meta_bytes, shm_fd_opt) =
+        recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("recv prewarm");
     let meta: PrewarmSessionMeta = serde_json::from_slice(&meta_bytes).expect("meta");
     assert_eq!(meta.session_id, orig_sid);
     let prewarm_shm_fd = shm_fd_opt.expect("received shm_fd via SCM_RIGHTS");
@@ -479,9 +480,9 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
         .handoff_sessions_cursors(&tx_sock)
         .expect("handoff cursors");
     assert_eq!(handed, 1);
-    let (hcnt, _) = recv_with_fd(rx_sock.as_raw_fd(), 64).expect("hcnt");
+    let (hcnt, _) = recv_framed_with_fd(rx_sock.as_raw_fd(), 64).expect("hcnt");
     assert_eq!(u32::from_le_bytes(hcnt[0..4].try_into().unwrap()), 1);
-    let (cur_bytes, sock_fd_opt) = recv_with_fd(rx_sock.as_raw_fd(), 4096).expect("cursor");
+    let (cur_bytes, sock_fd_opt) = recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("cursor");
     let cursor: HandoffSessionCursor = serde_json::from_slice(&cur_bytes).expect("cursor");
     assert_eq!(cursor.session_id, orig_sid);
     assert!(sock_fd_opt.is_some(), "must receive live session_sock_fd");

@@ -28,7 +28,8 @@ use crate::ring_abi::{
 };
 use crate::scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    configure_socket_nosigpipe, recv_with_fd, ring_doorbell_nonblocking, send_with_fd, set_cloexec,
+    configure_socket_nosigpipe, recv_with_fd, ring_doorbell_nonblocking, send_framed_with_fd,
+    send_with_fd, set_cloexec,
 };
 use crate::session_client::{
     ReadRangeItem, UsrbioCreatePayload, UsrbioMkdirPayload, UsrbioOpenPayload,
@@ -435,7 +436,7 @@ impl UsrbioDaemon {
         let sessions: Vec<Arc<ActiveSession>> = self.sessions.lock().values().cloned().collect();
         let count = sessions.len();
         let count_bytes = (count as u32).to_le_bytes();
-        send_with_fd(standby_sock.as_raw_fd(), &count_bytes, None)?;
+        send_framed_with_fd(standby_sock.as_raw_fd(), &count_bytes, None)?;
         for sess in sessions {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
@@ -445,7 +446,7 @@ impl UsrbioDaemon {
             };
             let payload =
                 serde_json::to_vec(&meta).map_err(|e| ZulufsError::Codec(e.to_string()))?;
-            send_with_fd(standby_sock.as_raw_fd(), &payload, Some(sess.shm.raw_fd()))?;
+            send_framed_with_fd(standby_sock.as_raw_fd(), &payload, Some(sess.shm.raw_fd()))?;
         }
         Ok(count)
     }
@@ -458,7 +459,7 @@ impl UsrbioDaemon {
     ) -> Result<usize> {
         let sessions: Vec<Arc<ActiveSession>> = self.sessions.lock().values().cloned().collect();
         let count = sessions.len();
-        send_with_fd(
+        send_framed_with_fd(
             standby_sock.as_raw_fd(),
             &(count as u32).to_le_bytes(),
             None,
@@ -478,10 +479,10 @@ impl UsrbioDaemon {
             drop(c);
             let payload =
                 serde_json::to_vec(&cursor).map_err(|e| ZulufsError::Codec(e.to_string()))?;
-            // Hold `sock_fd` guard across `send_with_fd` so disconnect cleanup cannot close
+            // Hold `sock_fd` guard across `send_framed_with_fd` so disconnect cleanup cannot close
             // and recycle `fd` concurrently with `SCM_RIGHTS` sendmsg!
             let fd_guard = sess.sock_fd.lock();
-            send_with_fd(standby_sock.as_raw_fd(), &payload, *fd_guard)?;
+            send_framed_with_fd(standby_sock.as_raw_fd(), &payload, *fd_guard)?;
             drop(fd_guard);
         }
         Ok(count)
