@@ -14,9 +14,14 @@ import os
 import weakref
 from typing import Any
 
-from ._zulufs import InodeAttr, ZulufsCheckpointWriter, ZulufsClient as _NativeZulufsClient
+from ._zulufs import (
+    InodeAttr,
+    ZulufsCheckpointWriter,
+    ZulufsChunkKv as _NativeZulufsChunkKv,
+    ZulufsClient as _NativeZulufsClient,
+)
 
-_LIVE_CLIENTS: "weakref.WeakSet[ZulufsClient]" = weakref.WeakSet()
+_LIVE_CLIENTS: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
 def _after_fork_in_child() -> None:
@@ -170,14 +175,110 @@ class ZulufsClient:
         return False
 
 
+class ZulufsChunkKv:
+    """Ergonomic, fork-safe wrapper around native zero-copy `_zulufs.ZulufsChunkKv`."""
+
+    def __init__(
+        self,
+        socket_path: str | os.PathLike[str],
+        kv_namespace_id: int = 0,
+        slab_size: int = 262_144,
+        op_timeout_ms: int = 10_000,
+        connect_immediately: bool = True,
+    ) -> None:
+        self._socket_path = os.fspath(socket_path)
+        self._native = _NativeZulufsChunkKv(
+            self._socket_path,
+            kv_namespace_id=kv_namespace_id,
+            slab_size=slab_size,
+            op_timeout_ms=op_timeout_ms,
+            connect_immediately=connect_immediately,
+        )
+        _LIVE_CLIENTS.add(self)
+
+    @property
+    def owner_pid(self) -> int:
+        return self._native.owner_pid
+
+    def session_id(self) -> int:
+        return self._native.session_id()
+
+    def close_session(self) -> None:
+        self._native.close_session()
+
+    def detach_after_fork(self) -> None:
+        self._native.detach_after_fork()
+
+    def put(
+        self,
+        model_layout_salt: int,
+        prefix_hash: bytes | int,
+        buf: Any,
+        replicas: int = 1,
+    ) -> int:
+        return self._native.put(
+            model_layout_salt, prefix_hash, ZulufsClient._unwrap_buffer(buf), replicas=replicas
+        )
+
+    def get_into(
+        self,
+        model_layout_salt: int,
+        prefix_hash: bytes | int,
+        dst_buf: Any,
+        replicas: int = 1,
+    ) -> int | None:
+        return self._native.get_into(
+            model_layout_salt,
+            prefix_hash,
+            ZulufsClient._unwrap_buffer(dst_buf),
+            replicas=replicas,
+        )
+
+    def batch_get_into(
+        self,
+        model_layout_salt: int,
+        prefix_hashes: list[bytes | int],
+        dst_bufs: list[Any],
+        replicas: int = 1,
+    ) -> list[int | None]:
+        unwrapped = [ZulufsClient._unwrap_buffer(b) for b in dst_bufs]
+        return self._native.batch_get_into(
+            model_layout_salt, prefix_hashes, unwrapped, replicas=replicas
+        )
+
+    def delete(
+        self,
+        model_layout_salt: int,
+        prefix_hash: bytes | int,
+        replicas: int = 1,
+    ) -> bool:
+        return self._native.delete(model_layout_salt, prefix_hash, replicas=replicas)
+
+    def __enter__(self) -> ZulufsChunkKv:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close_session()
+        return False
+
+
 from .checkpoint import ZulufsStorageReader, ZulufsStorageWriter
 from .dataset import ZulufsDataset
+from .kv_connector import (
+    ZulufsKvConnector,
+    compute_model_layout_salt,
+    compute_prefix_hash_128,
+)
 
 __all__ = [
     "InodeAttr",
     "ZulufsCheckpointWriter",
+    "ZulufsChunkKv",
     "ZulufsClient",
     "ZulufsDataset",
+    "ZulufsKvConnector",
     "ZulufsStorageReader",
     "ZulufsStorageWriter",
+    "compute_model_layout_salt",
+    "compute_prefix_hash_128",
 ]

@@ -137,39 +137,43 @@ pub(crate) fn import_cfs_snapshot_impl(
         sst_paths.insert(cf_id, Some(sst_path));
     }
 
-    // Atomically truncate + ingest ALL target CFs under a single `cf_lifecycle_lock` and
-    // ascending-`CfId` `op_lock.write()` guard set (matching `commit_batch` & `export_cfs_snapshot`
-    // lock hierarchy) so concurrent readers/writers never observe torn cross-CF state.
+    // Atomically truncate + ingest ALL target CFs under strict lock order:
+    // `cf_lifecycle_lock -> governor.transition_lock -> ascending-CfId op_lock.write()` (`R3 P0-1`)
+    // so concurrent readers/writers never observe torn cross-CF state and cannot AB-BA deadlock.
     let _lifecycle = engine.cf_lifecycle_lock.lock();
     let mut metas = Vec::with_capacity(unique_cfs.len());
     for &cf_id in &unique_cfs {
         metas.push(engine.cf_meta(cf_id)?);
     }
-    let _cf_guards: Vec<_> = metas.iter().map(|m| m.op_lock.write()).collect();
-    for meta in &metas {
-        if meta.dropped.load(Ordering::Acquire) {
-            return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
-        }
-    }
+    engine
+        .governor
+        .with_transition_lock(|paused| -> Result<()> {
+            let _cf_guards: Vec<_> = metas.iter().map(|m| m.op_lock.write()).collect();
+            for meta in &metas {
+                if meta.dropped.load(Ordering::Acquire) {
+                    return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
+                }
+            }
 
-    for meta in &metas {
-        engine.recreate_cf_under_write_lock(meta)?;
+            for meta in &metas {
+                engine.recreate_cf_under_write_lock(meta, paused)?;
 
-        if let Some(Some(sst_path)) = sst_paths.remove(&meta.id) {
-            let handle = engine
-                .db
-                .cf_handle(&meta.name)
-                .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
-            let mut ingest_opts = IngestExternalFileOptions::default();
-            ingest_opts.set_move_files(true);
-            engine
-                .db
-                .ingest_external_file_cf_opts(&handle, &ingest_opts, vec![&sst_path])
-                .map_err(|e| {
-                    ZulufsError::Kv(format!("ingest_external_file_cf_opts failed: {e}"))
-                })?;
-        }
-    }
+                if let Some(Some(sst_path)) = sst_paths.remove(&meta.id) {
+                    let handle = engine
+                        .db
+                        .cf_handle(&meta.name)
+                        .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
+                    let mut ingest_opts = IngestExternalFileOptions::default();
+                    ingest_opts.set_move_files(true);
+                    engine
+                        .db
+                        .ingest_external_file_cf_opts(&handle, &ingest_opts, vec![&sst_path])
+                        .map_err(|e| {
+                            ZulufsError::Kv(format!("ingest_external_file_cf_opts failed: {e}"))
+                        })?;
+                }
+            }
 
-    Ok(())
+            Ok(())
+        })
 }

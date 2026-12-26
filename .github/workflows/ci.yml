@@ -54,8 +54,24 @@ jobs:
       - name: Clippy zulufs-transport (rdma)
         run: cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 
-      - name: Clippy zulufs-cli (linux-uring + rdma)
-        run: cargo clippy -p zulufs-cli --features "linux-uring rdma" --all-targets -- -D warnings
+      - name: Clippy zulufs-cli (linux-uring + rdma + jemalloc)
+        run: cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+
+      - name: Clippy zulufs-usrbio (client-only --no-default-features)
+        run: cargo clippy -p zulufs-usrbio --no-default-features -- -D warnings
+
+      - name: Verify zulufs-fd-holder <300 lines & libc-only DAG
+        run: |
+          LINES=$(wc -l < crates/zulufs-fd-holder/src/main.rs)
+          echo "zulufs-fd-holder/src/main.rs lines: $LINES"
+          test "$LINES" -lt 300
+          TREE=$(cargo tree -p zulufs-fd-holder --depth 1 --prefix none)
+          echo "$TREE"
+          test "$(printf '%s\n' "$TREE" | wc -l | tr -d ' ')" -eq 2
+          printf '%s\n' "$TREE" | grep -q '^libc '
+
+      - name: Build daemon & sidecar binaries
+        run: cargo build --bin zulufs-mount --bin zulufs-fd-holder --bin zulufs-csi
 
       - name: Test workspace
         run: cargo test --workspace
@@ -100,6 +116,9 @@ jobs:
 
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build daemon & sidecar binaries
+        run: cargo build --bin zulufs-mount --bin zulufs-fd-holder --bin zulufs-csi
 
       - name: Test workspace
         run: cargo test --workspace

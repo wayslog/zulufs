@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use zulufs_client::{
     FileHandle, LocalCacheInvalidator, MutationOrigin, ZulufsClient, normalize_subpath,
@@ -234,6 +235,22 @@ impl LocalCacheInvalidator for ReadMetaCacheInvalidator {
     fn on_entry_invalidated(&self, _parent: InodeId, _name: &str) {}
 }
 
+/// Complete serializable snapshot of [`UsrbioClientBridge`] open handles & authorized inode
+/// sets transferred across `< 50 ms` `SIGHUP` graceful upgrade (`ADR-0007`, `R2 P0-1`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsrbioClientBridgeSnapshot {
+    pub next_usrbio_fh: u64,
+    pub sessions: Vec<UsrbioSessionBridgeSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsrbioSessionBridgeSnapshot {
+    pub session_id: u64,
+    pub root_ino: Option<InodeId>,
+    pub handles: Vec<(u64, FileHandle)>,
+    pub authorized_inodes: Vec<InodeId>,
+}
+
 /// Layer-4 adapter bridging `UsrbioDaemon` sessions onto the shared `ZulufsClient`.
 pub struct UsrbioClientBridge {
     client: Arc<ZulufsClient>,
@@ -258,6 +275,65 @@ impl UsrbioClientBridge {
             read_meta_cache,
             next_usrbio_fh: AtomicU64::new(1),
         })
+    }
+
+    /// Exports all open per-session `FileHandle`s, `root_ino`s, and `authorized_inodes` (`R2 P0-1`).
+    pub fn export_snapshot(&self) -> UsrbioClientBridgeSnapshot {
+        let tbl = self.tables.lock();
+        let mut sids: HashSet<u64> = tbl.root_ino.keys().copied().collect();
+        sids.extend(tbl.handles.keys().copied());
+        sids.extend(tbl.authorized_inodes.keys().copied());
+        let mut sessions = Vec::with_capacity(sids.len());
+        for sid in sids {
+            let root_ino = tbl.root_ino.get(&sid).copied();
+            let handles = tbl
+                .handles
+                .get(&sid)
+                .map(|m| m.iter().map(|(&fh, h)| (fh, h.clone())).collect())
+                .unwrap_or_default();
+            let authorized_inodes = tbl
+                .authorized_inodes
+                .get(&sid)
+                .map(|lru| lru.order.iter().copied().collect())
+                .unwrap_or_default();
+            sessions.push(UsrbioSessionBridgeSnapshot {
+                session_id: sid,
+                root_ino,
+                handles,
+                authorized_inodes,
+            });
+        }
+        UsrbioClientBridgeSnapshot {
+            next_usrbio_fh: self.next_usrbio_fh.load(Ordering::Acquire),
+            sessions,
+        }
+    }
+
+    /// Restores a [`UsrbioClientBridgeSnapshot`] on a standby Mount Daemon (`ADR-0007`, `R2 P0-1`).
+    pub fn import_snapshot(&self, snap: UsrbioClientBridgeSnapshot) {
+        self.next_usrbio_fh
+            .store(snap.next_usrbio_fh.max(1), Ordering::Release);
+        let mut tbl = self.tables.lock();
+        tbl.root_ino.clear();
+        tbl.handles.clear();
+        tbl.authorized_inodes.clear();
+        tbl.closed_sessions.clear();
+        for s in snap.sessions {
+            if let Some(root) = s.root_ino {
+                tbl.root_ino.insert(s.session_id, root);
+            }
+            if !s.handles.is_empty() {
+                tbl.handles
+                    .insert(s.session_id, s.handles.into_iter().collect());
+            }
+            if !s.authorized_inodes.is_empty() {
+                let mut lru = LruInodeSet::new(MAX_AUTHORIZED_INODES_PER_SESSION);
+                for ino in s.authorized_inodes {
+                    lru.insert(ino);
+                }
+                tbl.authorized_inodes.insert(s.session_id, lru);
+            }
+        }
     }
 
     /// Computes `(session_root_ino, session_mount_prefix)` safely using strict relative subpath
@@ -978,6 +1054,89 @@ impl UsrbioClientBridge {
                     .truncate_with_origin(ino, new_size, MutationOrigin::Usrbio)
                     .await?;
                 Ok(UsrbioResponse::Empty)
+            }
+            UsrbioRequest::ChunkKvPut {
+                model_layout_salt,
+                prefix_hash_128,
+                replicas,
+                data,
+            } => {
+                // ALWAYS stamp `ctx.kv_namespace_id` from daemon-private `SessionIsolationCtx`!
+                let key = zulufs_common::ChunkKvKey::new(
+                    ctx.kv_namespace_id,
+                    zulufs_common::ModelLayoutSalt(model_layout_salt),
+                    prefix_hash_128,
+                );
+                let written = self
+                    .client
+                    .chunk_kv()
+                    .put_chunk(key, &data, replicas)
+                    .await?;
+                Ok(UsrbioResponse::U64(written as u64))
+            }
+            UsrbioRequest::ChunkKvGet {
+                model_layout_salt,
+                prefix_hash_128,
+                max_len,
+                replicas,
+            } => {
+                let key = zulufs_common::ChunkKvKey::new(
+                    ctx.kv_namespace_id,
+                    zulufs_common::ModelLayoutSalt(model_layout_salt),
+                    prefix_hash_128,
+                );
+                let got = self
+                    .client
+                    .chunk_kv()
+                    .get_chunk(key, max_len, replicas)
+                    .await?;
+                Ok(UsrbioResponse::OptionalBytes(got.map(|b| b.to_vec())))
+            }
+            UsrbioRequest::ChunkKvBatchGet {
+                model_layout_salt,
+                prefix_hashes,
+                max_item_len,
+                replicas,
+            } => {
+                let salt = zulufs_common::ModelLayoutSalt(model_layout_salt);
+                let keys: Vec<zulufs_common::ChunkKvKey> = prefix_hashes
+                    .into_iter()
+                    .map(|ph| zulufs_common::ChunkKvKey::new(ctx.kv_namespace_id, salt, ph))
+                    .collect();
+                let items = self
+                    .client
+                    .chunk_kv()
+                    .batch_get_chunks(&keys, max_item_len, replicas)
+                    .await?;
+                let mut packed = Vec::new();
+                packed.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for opt in items {
+                    match opt {
+                        Some(b) => {
+                            packed.push(1);
+                            packed.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                            packed.extend_from_slice(&b);
+                        }
+                        None => {
+                            packed.push(0);
+                            packed.extend_from_slice(&0u32.to_le_bytes());
+                        }
+                    }
+                }
+                Ok(UsrbioResponse::Bytes(packed))
+            }
+            UsrbioRequest::ChunkKvDelete {
+                model_layout_salt,
+                prefix_hash_128,
+                replicas,
+            } => {
+                let key = zulufs_common::ChunkKvKey::new(
+                    ctx.kv_namespace_id,
+                    zulufs_common::ModelLayoutSalt(model_layout_salt),
+                    prefix_hash_128,
+                );
+                let existed = self.client.chunk_kv().delete_chunk(key, replicas).await?;
+                Ok(UsrbioResponse::Bool(existed))
             }
         }
     }

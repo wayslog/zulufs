@@ -10,6 +10,7 @@
 //!   bounded `<= 2 MiB` sliding-window RMA, `fsync` `CommitWriteBarrier`, `SealAndAtomicRename`,
 //!   `pending_zero_offset` drain & read zero-masking, and `ENOSPC` fallback.
 
+pub mod chunk_kv_client;
 pub mod ckpt_writer;
 pub mod coherence;
 pub mod file_io;
@@ -18,23 +19,28 @@ pub mod l1_disk_cache;
 pub mod router_cache;
 pub mod session_agent;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
 
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CloseFileReq, CommitWriteBarrierReq, CreateReq,
-    DrainPendingZeroReq, FileType, FlockMode, FlockReq, GetattrReq, GetattrResp, InodeAttr,
-    InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, LookupDentryResp, LookupReq, MkdirReq,
-    OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
-    ReserveChunksReq, ReserveChunksResp, Result, RmdirReq, RpcOpCode, SealAndAtomicRenameReq,
-    SetattrReq, SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind,
-    WriteBufferMode, ZulufsError,
+    DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, FileType, FlockMode, FlockReq,
+    GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId, InodeAttr,
+    InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
+    ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp,
+    PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq, PurgeTrashReq,
+    PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
+    ReserveChunksReq, ReserveChunksResp, RestoreTrashReq, Result, RmdirReq, RpcOpCode,
+    SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp,
+    SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode,
+    ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
+pub use chunk_kv_client::{ChunkKvClient, ChunkKvClientConfig};
 pub use ckpt_writer::{CheckpointWriter, DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS};
 pub use coherence::{CoherenceBus, FuseInvalidator, LocalCacheInvalidator, MutationOrigin};
 pub use file_io::{PeerRecorder, with_peer_recorder};
@@ -43,7 +49,7 @@ pub use l1_disk_cache::{
     L1_BLOCK_SIZE_BYTES, L1_BLOCKS_PER_CHUNK, L1BlockKey, L1CacheConfig, L1CacheStats, L1DiskCache,
 };
 pub use router_cache::{DEFAULT_NEGATIVE_DENTRY_TTL, NegativeDentryStats, RouterCache};
-pub use session_agent::{LocalInodeState, SessionAgent};
+pub use session_agent::{LocalInodeState, SessionAgent, SessionAgentSnapshot};
 
 /// Maximum symlink expansion depth (`POSIX SYMLOOP_MAX = 40`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -74,7 +80,7 @@ impl ZulufsClientConfig {
 
 /// Handle returned by [`ZulufsClient::create`] and [`ZulufsClient::open`], carrying Close-to-Open
 /// `L1` validation metadata snapshotted once on `open()` (`ADR-0004`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileHandle {
     pub inode_id: InodeId,
     pub handle_id: u64,
@@ -255,6 +261,7 @@ impl ZulufsClient {
             config.negative_dentry_ttl,
         );
         let _ = router.refresh_chain_table().await;
+        let _ = router.refresh_shard_map().await;
         let session = SessionAgent::start(Arc::clone(&router), config.heartbeat_interval).await?;
         let l1_cache = match config.l1_cache {
             Some(l1_cfg) => Some(Arc::new(L1DiskCache::open(l1_cfg)?)),
@@ -287,6 +294,86 @@ impl ZulufsClient {
         }))
     }
 
+    /// Connects a standby [`ZulufsClient`] adopting an outgoing daemon's [`SessionAgentSnapshot`]
+    /// (`S_old`, `next_handle_id`, `inodes`, `active_shards`) and immediately heartbeating all
+    /// active shards with standby's fresh callback listener (`ADR-0007`, `R2 P0-1`).
+    pub async fn connect_adopting_session(
+        config: ZulufsClientConfig,
+        snapshot: SessionAgentSnapshot,
+    ) -> Result<Arc<Self>> {
+        let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        Self::connect_adopting_session_with_transport(config, transport, snapshot).await
+    }
+
+    pub async fn connect_adopting_session_with_transport(
+        config: ZulufsClientConfig,
+        transport: Arc<DualModeTransport>,
+        snapshot: SessionAgentSnapshot,
+    ) -> Result<Arc<Self>> {
+        let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
+        let router = RouterCache::with_negative_dentry_ttl(
+            transport,
+            config.meta_endpoints,
+            config.negative_dentry_ttl,
+        );
+        let _ = router.refresh_chain_table().await;
+        let _ = router.refresh_shard_map().await;
+        let session =
+            SessionAgent::start_adopting(Arc::clone(&router), config.heartbeat_interval, snapshot)
+                .await?;
+        let l1_cache = match config.l1_cache {
+            Some(l1_cfg) => Some(Arc::new(L1DiskCache::open(l1_cfg)?)),
+            None => None,
+        };
+        let coherence = CoherenceBus::new(Arc::clone(&router), l1_cache.clone());
+
+        let r_cb = Arc::clone(&router);
+        let s_cb = Arc::clone(&session);
+        let p_cb = Arc::clone(&pool);
+        let c_cb = Arc::clone(&coherence);
+        session.set_flush_callback(Arc::new(move |ino, revoke| {
+            let r = Arc::clone(&r_cb);
+            let s = Arc::clone(&s_cb);
+            let p = Arc::clone(&p_cb);
+            let c = Arc::clone(&c_cb);
+            Box::pin(async move {
+                let res = file_io::flush_local_small_buffer(&r, &s, &p, ino, revoke).await?;
+                c.on_data_mutated(MutationOrigin::RemoteCallback, ino).await;
+                Ok(res)
+            })
+        }));
+
+        Ok(Arc::new(Self {
+            router,
+            session,
+            pool,
+            l1_cache,
+            coherence,
+        }))
+    }
+
+    /// Flushes all local `ExclusiveBuffered` small writes to storage and pushes dirty sizes via
+    /// heartbeat prior to `< 50 ms` graceful upgrade cutover (`ADR-0007`).
+    pub async fn flush_all_buffered_writes(&self) -> Result<()> {
+        for ino in self.session.tracked_inode_ids() {
+            let _ = file_io::flush_local_small_buffer(
+                &self.router,
+                &self.session,
+                &self.pool,
+                ino,
+                false,
+            )
+            .await?;
+        }
+        let _ = self.session.send_heartbeat_once().await;
+        Ok(())
+    }
+
+    /// Shuts down local heartbeat/callback tasks on outgoing exit after standby adoption (`ADR-0007`).
+    pub fn shutdown_for_handoff(&self) {
+        self.session.shutdown_for_handoff();
+    }
+
     #[inline]
     pub fn router(&self) -> &Arc<RouterCache> {
         &self.router
@@ -310,6 +397,17 @@ impl ZulufsClient {
     #[inline]
     pub fn session_id(&self) -> u64 {
         self.session.session_id()
+    }
+
+    /// Returns a zero-clone weighted HRW [`ChunkKvClient`] handle sharing this client's
+    /// `RouterCache`, `DualModeTransport`, and `AlignedBufferPool` (`ADR-0005`).
+    pub fn chunk_kv(&self) -> ChunkKvClient {
+        ChunkKvClient::new(
+            Arc::clone(&self.router),
+            Arc::clone(self.router.transport()),
+            Arc::clone(&self.pool),
+            ChunkKvClientConfig::default(),
+        )
     }
 
     /// Creates a double-buffered `2 MiB` pipelined [`CheckpointWriter`] writing into
@@ -396,21 +494,39 @@ impl ZulufsClient {
         gid: u32,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
-        let resp: InodeAttrResp = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsMkdir,
-                true,
-                &MkdirReq {
-                    parent,
-                    name: name.to_owned(),
-                    mode,
-                    uid,
-                    gid,
-                },
-            )
-            .await?;
+        let req = MkdirReq {
+            parent,
+            name: name.to_owned(),
+            mode,
+            uid,
+            gid,
+        };
+        let mut resp_opt: Option<InodeAttrResp> = None;
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(shard, RpcOpCode::NsMkdir, true, &req)
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| {
+            ZulufsError::Busy("mkdir exceeded dir partition epoch retries".into())
+        })?;
         self.router
             .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
         self.coherence
@@ -452,26 +568,47 @@ impl ZulufsClient {
         let open_coherence_epoch = self.coherence.current_epoch();
         let handle_id = self.session.alloc_handle_id();
         let alloc_view_id = self.router.active_alloc_view_id();
-        let resp: OpenFileResp = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsCreate,
-                true,
-                &CreateReq {
-                    parent,
-                    name: name.to_owned(),
-                    mode,
-                    uid,
-                    gid,
-                    session_id: self.session.session_id(),
-                    handle_id,
-                    callback_endpoint: Some(self.session.callback_endpoint()),
-                    expected_size,
-                    alloc_view_id,
-                },
-            )
-            .await?;
+        let req = CreateReq {
+            parent,
+            name: name.to_owned(),
+            mode,
+            uid,
+            gid,
+            session_id: self.session.session_id(),
+            handle_id,
+            callback_endpoint: Some(self.session.callback_endpoint()),
+            expected_size,
+            alloc_view_id,
+        };
+        let mut resp_opt: Option<OpenFileResp> = None;
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            self.session.ensure_shard_lease(shard).await?;
+            match self
+                .router
+                .call_meta_shard(shard, RpcOpCode::NsCreate, true, &req)
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| {
+            ZulufsError::Busy("create exceeded dir partition epoch retries".into())
+        })?;
+        self.router
+            .observe_dir_partition_epoch(parent, resp.dir_partition_epoch);
         let ino = resp.attr.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
@@ -538,10 +675,12 @@ impl ZulufsClient {
         // Capture daemon-local `open_coherence_epoch` STRICTLY BEFORE Meta `open()` (`P1-4`).
         let open_coherence_epoch = self.coherence.current_epoch();
         let handle_id = self.session.alloc_handle_id();
+        let shard = inode_id.home_shard();
+        self.session.ensure_shard_lease(shard).await?;
         let resp: OpenFileResp = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                shard,
                 RpcOpCode::NsOpenFile,
                 true,
                 &OpenFileReq {
@@ -653,8 +792,8 @@ impl ZulufsClient {
         };
         let _: () = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                handle.inode_id.home_shard(),
                 RpcOpCode::NsCloseFile,
                 true,
                 &CloseFileReq {
@@ -705,18 +844,38 @@ impl ZulufsClient {
                 router_cache::LookupFlightDecision::Leader(flight_guard) => {
                     let pre_seq = self.router.mutation_seq();
                     self.router.record_lookup_meta_rpc();
-                    let rpc_res: Result<LookupDentryResp> = self
-                        .router
-                        .call_meta(
-                            false,
-                            RpcOpCode::NsLookupDentry,
-                            false,
-                            &LookupReq {
-                                parent,
-                                name: name.to_owned(),
-                            },
-                        )
-                        .await;
+                    let lreq = LookupReq {
+                        parent,
+                        name: name.to_owned(),
+                    };
+                    let mut rpc_res: Result<LookupDentryResp> = Err(ZulufsError::Busy(
+                        "lookup exceeded dir partition epoch retries".into(),
+                    ));
+                    for attempt in 0..3u8 {
+                        let shard = self
+                            .router
+                            .resolve_dir_partition_shard(parent, name, attempt > 0)
+                            .await
+                            .unwrap_or_else(|_| parent.home_shard());
+                        match self
+                            .router
+                            .call_meta_shard(shard, RpcOpCode::NsLookupDentry, false, &lreq)
+                            .await
+                        {
+                            Ok(r) => {
+                                rpc_res = Ok(r);
+                                break;
+                            }
+                            Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                                self.router.invalidate_dir_meta(parent);
+                                continue;
+                            }
+                            Err(e) => {
+                                rpc_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
                     match rpc_res {
                         Ok(resp) => {
                             if let Some(attr) = resp.attr {
@@ -753,7 +912,12 @@ impl ZulufsClient {
     pub async fn getattr(&self, inode_id: InodeId) -> Result<GetattrResp> {
         let resp: GetattrResp = self
             .router
-            .call_meta(false, RpcOpCode::NsGetattr, false, &GetattrReq { inode_id })
+            .call_meta_shard(
+                inode_id.home_shard(),
+                RpcOpCode::NsGetattr,
+                false,
+                &GetattrReq { inode_id },
+            )
             .await?;
         if resp.attr.file_type == FileType::Directory && resp.dir_partition_epoch > 0 {
             self.router
@@ -788,7 +952,7 @@ impl ZulufsClient {
         }
         let attr: InodeAttr = self
             .router
-            .call_meta(false, RpcOpCode::NsSetattr, true, &req)
+            .call_meta_shard(ino.home_shard(), RpcOpCode::NsSetattr, true, &req)
             .await?;
         if has_size && let Ok(ga) = self.getattr(ino).await {
             let io_lock = self.session.inode_io_lock(ino);
@@ -817,18 +981,29 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
-        let _: () = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsUnlink,
-                true,
-                &UnlinkReq {
-                    parent,
-                    name: name.to_owned(),
-                },
-            )
-            .await?;
+        let req = UnlinkReq {
+            parent,
+            name: name.to_owned(),
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsUnlink, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, false)
             .await;
@@ -847,18 +1022,32 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
-        let _: () = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsRmdir,
-                true,
-                &RmdirReq {
-                    parent,
-                    name: name.to_owned(),
-                },
-            )
-            .await?;
+        let req = RmdirReq {
+            parent,
+            name: name.to_owned(),
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsRmdir, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(ino) = removed_inode {
+            self.router.invalidate_dir_meta(ino);
+        }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, true)
             .await;
@@ -889,8 +1078,8 @@ impl ZulufsClient {
         }
         let attr: InodeAttr = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                inode_id.home_shard(),
                 RpcOpCode::NsTruncate,
                 true,
                 &TruncateReq { inode_id, new_size },
@@ -927,23 +1116,150 @@ impl ZulufsClient {
         cursor: Option<u64>,
         limit: usize,
     ) -> Result<ReaddirResp> {
-        let resp: ReaddirResp = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsReaddir,
-                false,
-                &ReaddirReq {
-                    parent,
-                    partition_epoch,
-                    cursor,
-                    limit,
-                },
-            )
-            .await?;
-        self.router
-            .observe_dir_partition_epoch(parent, resp.partition_epoch);
-        Ok(resp)
+        for attempt in 0..2u8 {
+            let dm = self
+                .router
+                .get_or_fetch_dir_meta(parent, attempt > 0)
+                .await?;
+            if dm.partitions.len() <= 1 {
+                let part = dm.partitions.first();
+                let shard = part.map_or(parent.home_shard(), |p| p.owner_shard);
+                let req_epoch = partition_epoch.or_else(|| part.map(|p| p.partition_epoch));
+                let hash_range = part.map(|p| (p.start_hash, p.end_hash));
+                match self
+                    .router
+                    .call_meta_shard::<_, ReaddirResp>(
+                        shard,
+                        RpcOpCode::NsReaddir,
+                        false,
+                        &ReaddirReq {
+                            parent,
+                            partition_epoch: req_epoch,
+                            cursor,
+                            limit,
+                            hash_range,
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        let cached_ep = part.map_or(0, |p| p.partition_epoch);
+                        if partition_epoch.is_none()
+                            && attempt == 0
+                            && resp.partition_epoch > cached_ep
+                        {
+                            self.router.invalidate_dir_meta(parent);
+                            continue;
+                        }
+                        self.router
+                            .observe_dir_partition_epoch(parent, resp.partition_epoch);
+                        return Ok(resp);
+                    }
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                        if partition_epoch.is_none() && attempt == 0 =>
+                    {
+                        self.router.invalidate_dir_meta(parent);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            // When caller supplies an explicit directory `partition_epoch` on a multi-split
+            // directory, validate it against `dm.max_partition_epoch()` (refreshing once if stale)
+            // and pass each partition's own `part.partition_epoch` to its owning shard (`R2 P1-7`).
+            if let Some(caller_ep) = partition_epoch {
+                let dm_max = dm.max_partition_epoch();
+                if dm_max != caller_ep {
+                    if attempt == 0 {
+                        self.router.invalidate_dir_meta(parent);
+                        continue;
+                    }
+                    return Err(ZulufsError::StaleDirPartitionEpoch {
+                        expected: dm_max,
+                        actual: caller_ep,
+                    });
+                }
+            }
+
+            let mut parts = dm.partitions.clone();
+            parts.sort_by_key(|p| p.start_hash);
+            let eff_limit = limit.max(1);
+            let mut merged_entries = Vec::new();
+            let mut total_count = 0u64;
+            let mut counted_shards = HashSet::new();
+            let mut max_epoch = dm.max_partition_epoch();
+            let mut next_cursor: Option<u64> = None;
+            let mut needs_retry = false;
+
+            for part in &parts {
+                let remaining = eff_limit.saturating_sub(merged_entries.len());
+                let req_limit = if remaining > 0 { remaining } else { 1 };
+                let req_epoch = Some(part.partition_epoch);
+                let resp: ReaddirResp = match self
+                    .router
+                    .call_meta_shard(
+                        part.owner_shard,
+                        RpcOpCode::NsReaddir,
+                        false,
+                        &ReaddirReq {
+                            parent,
+                            partition_epoch: req_epoch,
+                            cursor,
+                            limit: req_limit,
+                            hash_range: Some((part.start_hash, part.end_hash)),
+                        },
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                        if partition_epoch.is_none() && attempt == 0 =>
+                    {
+                        self.router.invalidate_dir_meta(parent);
+                        needs_retry = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if partition_epoch.is_none()
+                    && attempt == 0
+                    && resp.partition_epoch > part.partition_epoch
+                {
+                    self.router.invalidate_dir_meta(parent);
+                    needs_retry = true;
+                    break;
+                }
+                max_epoch = max_epoch.max(resp.partition_epoch);
+                if counted_shards.insert(part.owner_shard) {
+                    total_count = total_count.saturating_add(resp.local_dentry_count);
+                }
+
+                if remaining > 0 {
+                    let take = resp.entries.len().min(remaining);
+                    merged_entries.extend(resp.entries.into_iter().take(take));
+                    if merged_entries.len() >= eff_limit && next_cursor.is_none() {
+                        next_cursor = resp.next_cursor;
+                    }
+                } else if next_cursor.is_none() && !resp.entries.is_empty() {
+                    next_cursor = Some(DirCursor::encode(part.start_hash, 0, 0)?.as_raw());
+                }
+            }
+            if needs_retry {
+                continue;
+            }
+            self.router.observe_dir_partition_epoch(parent, max_epoch);
+            return Ok(ReaddirResp {
+                partition_epoch: max_epoch,
+                entries: merged_entries,
+                next_cursor,
+                local_dentry_count: total_count,
+            });
+        }
+        Err(ZulufsError::StaleDirPartitionEpoch {
+            expected: 0,
+            actual: 0,
+        })
     }
 
     pub async fn rename(
@@ -973,20 +1289,32 @@ impl ZulufsClient {
         moved_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
-        let _: () = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsRename,
-                true,
-                &RenameReq {
-                    src_parent,
-                    src_name: src_name.to_owned(),
-                    dst_parent,
-                    dst_name: dst_name.to_owned(),
-                },
-            )
-            .await?;
+        let req = RenameReq {
+            src_parent,
+            src_name: src_name.to_owned(),
+            dst_parent,
+            dst_name: dst_name.to_owned(),
+        };
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(dst_shard, RpcOpCode::NsRename, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(src_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.coherence
             .on_entry_renamed(
                 origin,
@@ -1019,21 +1347,39 @@ impl ZulufsClient {
         gid: u32,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
-        let resp: InodeAttrResp = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsSymlink,
-                true,
-                &SymlinkReq {
-                    parent,
-                    name: name.to_owned(),
-                    target_path: target_path.to_owned(),
-                    uid,
-                    gid,
-                },
-            )
-            .await?;
+        let req = SymlinkReq {
+            parent,
+            name: name.to_owned(),
+            target_path: target_path.to_owned(),
+            uid,
+            gid,
+        };
+        let mut resp_opt: Option<InodeAttrResp> = None;
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(shard, RpcOpCode::NsSymlink, true, &req)
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| {
+            ZulufsError::Busy("symlink exceeded dir partition epoch retries".into())
+        })?;
         self.router
             .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
         self.coherence
@@ -1045,8 +1391,8 @@ impl ZulufsClient {
     pub async fn readlink(&self, inode_id: InodeId) -> Result<String> {
         let resp: ReadlinkResp = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                inode_id.home_shard(),
                 RpcOpCode::NsReadlink,
                 false,
                 &ReadlinkReq { inode_id },
@@ -1072,19 +1418,36 @@ impl ZulufsClient {
         new_name: &str,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
-        let attr: InodeAttr = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsLink,
-                true,
-                &LinkReq {
-                    inode_id,
-                    new_parent,
-                    new_name: new_name.to_owned(),
-                },
-            )
-            .await?;
+        let req = LinkReq {
+            inode_id,
+            new_parent,
+            new_name: new_name.to_owned(),
+        };
+        let mut attr_opt: Option<InodeAttr> = None;
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(new_parent, new_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| new_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(shard, RpcOpCode::NsLink, true, &req)
+                .await
+            {
+                Ok(a) => {
+                    attr_opt = Some(a);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(new_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let attr = attr_opt
+            .ok_or_else(|| ZulufsError::Busy("link exceeded dir partition epoch retries".into()))?;
         self.coherence
             .on_entry_created(origin, new_parent, new_name, inode_id, false)
             .await;
@@ -1098,14 +1461,18 @@ impl ZulufsClient {
         mode: FlockMode,
         nonblocking: bool,
     ) -> Result<()> {
-        if !matches!(mode, FlockMode::Unlock) && !self.session.is_locally_writable() {
-            return Err(ZulufsError::ClientLeaseExpired {
-                session_id: self.session.session_id(),
-            });
+        let shard = inode_id.home_shard();
+        if !matches!(mode, FlockMode::Unlock) {
+            self.session.ensure_shard_lease(shard).await?;
+            if !self.session.is_locally_writable_for(shard) {
+                return Err(ZulufsError::ClientLeaseExpired {
+                    session_id: self.session.session_id(),
+                });
+            }
         }
         self.router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                shard,
                 RpcOpCode::NsFlock,
                 true,
                 &FlockReq {
@@ -1150,8 +1517,8 @@ impl ZulufsClient {
         .await?;
         let attr: InodeAttr = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                handle.inode_id.home_shard(),
                 RpcOpCode::NsCommitWriteBarrier,
                 true,
                 &CommitWriteBarrierReq {
@@ -1209,24 +1576,43 @@ impl ZulufsClient {
             false,
         )
         .await?;
-        let res: InodeAttr = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsSealAndAtomicRename,
-                true,
-                &SealAndAtomicRenameReq {
-                    session_id: self.session.session_id(),
-                    handle_id: handle.handle_id,
-                    tmp_parent,
-                    tmp_name: tmp_name.to_owned(),
-                    dst_parent,
-                    dst_name: dst_name.to_owned(),
-                    final_size,
-                    observed_truncate_seq: obs_seq,
-                },
-            )
-            .await?;
+        let req = SealAndAtomicRenameReq {
+            session_id: self.session.session_id(),
+            handle_id: handle.handle_id,
+            tmp_parent,
+            tmp_name: tmp_name.to_owned(),
+            dst_parent,
+            dst_name: dst_name.to_owned(),
+            final_size,
+            observed_truncate_seq: obs_seq,
+        };
+        let mut res_opt: Option<InodeAttr> = None;
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(dst_shard, RpcOpCode::NsSealAndAtomicRename, true, &req)
+                .await
+            {
+                Ok(a) => {
+                    res_opt = Some(a);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(tmp_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let res = res_opt.ok_or_else(|| {
+            ZulufsError::Busy("seal_and_atomic_rename exceeded partition retries".into())
+        })?;
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
         self.coherence
             .on_entry_renamed(
@@ -1406,7 +1792,10 @@ impl ZulufsClient {
                 "file handle not opened for writing".into(),
             ));
         }
-        if !self.session.is_locally_writable() {
+        if !self
+            .session
+            .is_locally_writable_for(handle.inode_id.home_shard())
+        {
             return Err(ZulufsError::ClientLeaseExpired {
                 session_id: self.session.session_id(),
             });
@@ -1457,8 +1846,8 @@ impl ZulufsClient {
         if state.truncate_fence.pending_zero_offset.is_some() {
             let _: () = self
                 .router
-                .call_meta(
-                    false,
+                .call_meta_shard(
+                    ino.home_shard(),
                     RpcOpCode::NsDrainPendingZero,
                     true,
                     &DrainPendingZeroReq { inode_id: ino },
@@ -1533,8 +1922,8 @@ impl ZulufsClient {
                 let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
                 let res: ReserveChunksResp = self
                     .router
-                    .call_meta(
-                        false,
+                    .call_meta_shard(
+                        ino.home_shard(),
                         RpcOpCode::NsReserveChunks,
                         true,
                         &ReserveChunksReq {
@@ -1552,8 +1941,8 @@ impl ZulufsClient {
                     if cur_state.truncate_fence.pending_zero_offset.is_some() {
                         let _: () = self
                             .router
-                            .call_meta(
-                                false,
+                            .call_meta_shard(
+                                ino.home_shard(),
                                 RpcOpCode::NsDrainPendingZero,
                                 true,
                                 &DrainPendingZeroReq { inode_id: ino },
@@ -1843,5 +2232,157 @@ impl ZulufsClient {
             open_fence: fence.clone(),
         };
         self.pread_handle(&synthetic_fh, offset, len).await
+    }
+
+    // =========================================================================
+    // M5 Multi-Raft Sharding, Directory Split, Quota, Trash & Fsck Admin APIs
+    // =========================================================================
+
+    pub async fn get_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
+        self.router.refresh_shard_map().await
+    }
+
+    pub async fn register_shard(
+        &self,
+        shard_id: HomeShardId,
+        endpoints: Vec<String>,
+    ) -> Result<()> {
+        let _: PlacementGetShardMapResp = self
+            .router
+            .call_meta(
+                true,
+                RpcOpCode::PlacementRegisterShard,
+                true,
+                &PlacementRegisterShardReq {
+                    shard_id,
+                    endpoints,
+                },
+            )
+            .await?;
+        let _ = self.router.refresh_shard_map().await;
+        Ok(())
+    }
+
+    pub async fn get_dir_meta(&self, dir_ino: InodeId) -> Result<DirMeta> {
+        self.router.get_or_fetch_dir_meta(dir_ino, true).await
+    }
+
+    pub async fn pre_shard_dir(
+        &self,
+        dir_ino: InodeId,
+        shard_ids: Vec<HomeShardId>,
+    ) -> Result<DirMeta> {
+        let resp: zulufs_common::GetDirMetaResp = self
+            .router
+            .call_meta_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsPreShardDir,
+                true,
+                &PreShardDirReq { dir_ino, shard_ids },
+            )
+            .await?;
+        self.router.invalidate_dir_meta(dir_ino);
+        Ok(resp.dir_meta)
+    }
+
+    pub async fn split_dir_subrange(
+        &self,
+        dir_ino: InodeId,
+        dest_shard: HomeShardId,
+    ) -> Result<SplitDirSubrangeResp> {
+        let resp: SplitDirSubrangeResp = self
+            .router
+            .call_meta_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsSplitDirSubrange,
+                true,
+                &SplitDirSubrangeReq {
+                    dir_ino,
+                    dest_shard,
+                },
+            )
+            .await?;
+        self.router.invalidate_dir_meta(dir_ino);
+        Ok(resp)
+    }
+
+    pub async fn set_dir_quota(
+        &self,
+        dir_ino: InodeId,
+        max_bytes: u64,
+        max_inodes: u64,
+    ) -> Result<DirQuota> {
+        self.router
+            .call_meta_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsSetDirQuota,
+                true,
+                &SetDirQuotaReq {
+                    dir_ino,
+                    max_bytes,
+                    max_inodes,
+                },
+            )
+            .await
+    }
+
+    pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
+        let resp: GetDirQuotaResp = self
+            .router
+            .call_meta_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsGetDirQuota,
+                false,
+                &GetDirQuotaReq { dir_ino },
+            )
+            .await?;
+        Ok(resp.quota)
+    }
+
+    pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
+        self.router
+            .call_meta_shard(shard, RpcOpCode::NsListTrash, false, &ListTrashReq {})
+            .await
+    }
+
+    pub async fn restore_trash(&self, shard: HomeShardId, op_id: u64) -> Result<InodeId> {
+        let rec: zulufs_common::TrashRecord = self
+            .router
+            .call_meta_shard(
+                shard,
+                RpcOpCode::NsRestoreTrash,
+                true,
+                &RestoreTrashReq { op_id },
+            )
+            .await?;
+        self.coherence
+            .on_entry_created(
+                MutationOrigin::Usrbio,
+                rec.original_parent,
+                &rec.original_name,
+                rec.inode_id,
+                false,
+            )
+            .await;
+        Ok(rec.inode_id)
+    }
+
+    pub async fn purge_trash(&self, shard: HomeShardId, op_id: Option<u64>) -> Result<u64> {
+        let resp: PurgeTrashResp = self
+            .router
+            .call_meta_shard(
+                shard,
+                RpcOpCode::NsPurgeTrash,
+                true,
+                &PurgeTrashReq { op_id },
+            )
+            .await?;
+        Ok(resp.purged)
+    }
+
+    pub async fn list_inodes(&self, shard: HomeShardId) -> Result<ListInodesResp> {
+        self.router
+            .call_meta_shard(shard, RpcOpCode::NsListInodes, false, &ListInodesReq {})
+            .await
     }
 }

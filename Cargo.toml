@@ -10,6 +10,7 @@ members = [
     "crates/zulufs-storage",
     "crates/zulufs-client",
     "crates/zulufs-fuse",
+    "crates/zulufs-fd-holder",
     "crates/zulufs-cli",
 ]
 exclude = [

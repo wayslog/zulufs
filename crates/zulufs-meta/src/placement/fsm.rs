@@ -880,6 +880,21 @@ impl PlacementFsm {
                     serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
                 Ok((bytes, None))
             }
+            PlacementCmd::RegisterShard(req) => {
+                if req.endpoints.is_empty() {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "shard {:?} must register at least one endpoint",
+                        req.shard_id
+                    )));
+                }
+                st.shard_routes.insert(req.shard_id, req.endpoints);
+                let resp = zulufs_common::PlacementGetShardMapResp {
+                    shard_routes: st.shard_routes.clone(),
+                };
+                let bytes =
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                Ok((bytes, None))
+            }
         }
     }
 }

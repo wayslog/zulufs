@@ -53,6 +53,10 @@ pub enum UsrbioOp {
     Readlink = 17,
     Link = 18,
     Truncate = 19,
+    ChunkKvPut = 20,
+    ChunkKvGet = 21,
+    ChunkKvBatchGet = 22,
+    ChunkKvDelete = 23,
 }
 
 impl UsrbioOp {
@@ -77,6 +81,10 @@ impl UsrbioOp {
             17 => Some(Self::Readlink),
             18 => Some(Self::Link),
             19 => Some(Self::Truncate),
+            20 => Some(Self::ChunkKvPut),
+            21 => Some(Self::ChunkKvGet),
+            22 => Some(Self::ChunkKvBatchGet),
+            23 => Some(Self::ChunkKvDelete),
             _ => None,
         }
     }
@@ -908,6 +916,7 @@ pub fn error_to_errno(err: &ZulufsError) -> i32 {
         PosixErrorKind::Ebusy => libc::EBUSY,
         PosixErrorKind::Estale => libc::ESTALE,
         PosixErrorKind::Eio => libc::EIO,
+        PosixErrorKind::Edquot => libc::EDQUOT,
     }
 }
 
@@ -925,6 +934,7 @@ pub fn errno_to_error(errno: i32, ctx: &str) -> ZulufsError {
         libc::ENOSPC => ZulufsError::NoSpaceHard {
             reason: ctx.to_owned(),
         },
+        libc::EDQUOT => ZulufsError::QuotaExceeded(ctx.to_owned()),
         libc::EACCES => ZulufsError::PermissionDenied(ctx.to_owned()),
         libc::ELOOP => ZulufsError::SymlinkLoop(ctx.to_owned()),
         libc::EBUSY => ZulufsError::Busy(ctx.to_owned()),

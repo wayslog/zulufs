@@ -9,10 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, CloseFileReq, CommitWriteBarrierReq,
-    CreateReq, FlockReq, HomeShardId, InodeId, LinkReq, MkdirReq, RecordChunkStripeOverrideReq,
-    RenameReq, ReportedInodeSize, ReserveChunksReq, RmdirReq, SealAndAtomicRenameReq, SetattrReq,
-    StripeSeed, SymlinkReq, TruncateReq, UnlinkReq, WriteBufferMode,
+    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, CloseFileReq,
+    CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq, CrossShardRenameCommitReq, FlockReq,
+    FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
+    LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
+    ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq,
+    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq, UnfreezePartitionReq,
+    UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
@@ -25,6 +28,18 @@ pub const PREFIX_EVICTED_SESSION: &[u8] = b"Z/";
 pub const PREFIX_ORPHAN: &[u8] = b"R/";
 pub const PREFIX_GRAVEYARD: &[u8] = b"G/";
 pub const PREFIX_RECLAIM_TASK: &[u8] = b"Q/";
+/// Persisted cross-shard async outbox items (`b"U/{op_id_be8}"`, strictly avoids `b'S'`).
+pub const PREFIX_OUTBOX: &[u8] = b"U/";
+/// Raft-persisted outbox & cross-shard rename idempotency dedup markers (`b"V/{op_id_be8}"`).
+pub const PREFIX_OUTBOX_DEDUP: &[u8] = b"V/";
+/// Persisted short-lease cross-shard `RenameIntent` records (`b"M/{intent_id_be8}"`).
+pub const PREFIX_RENAME_INTENT: &[u8] = b"M/";
+/// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` records (`b"W/{dir_ino_be8}"`).
+pub const PREFIX_SPLIT_INTENT: &[u8] = b"W/";
+/// Persisted directory quota records (`b"K/{quota_root_ino_be8}"`).
+pub const PREFIX_QUOTA: &[u8] = b"K/";
+/// Persisted delayed-trash records (`b"H/{op_id_be8}"`).
+pub const PREFIX_TRASH: &[u8] = b"H/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
 
@@ -56,6 +71,10 @@ pub struct NamespaceConfig {
     pub home_shard: HomeShardId,
     /// Coordinator client-session grace window (`3_500 ms` > `2_500 ms` local client write lease).
     pub session_grace_ms: u64,
+    /// Automatic directory half-split threshold (`local_dentry_count >= split_threshold`).
+    pub split_threshold: u64,
+    /// Delayed trash retention in milliseconds (`0` = disabled; `--trash-hours * 3_600_000`).
+    pub trash_retention_ms: u64,
 }
 
 impl Default for NamespaceConfig {
@@ -63,8 +82,14 @@ impl Default for NamespaceConfig {
         Self {
             home_shard: HomeShardId(0),
             session_grace_ms: zulufs_common::DEFAULT_CLIENT_SESSION_COORDINATOR_GRACE_MS,
+            split_threshold: 65_536,
+            trash_retention_ms: 0,
         }
     }
+}
+
+fn default_one() -> u64 {
+    1
 }
 
 /// Persisted monotonic counters inside `g{gid}_state` (`b"X/meta"`).
@@ -72,6 +97,8 @@ impl Default for NamespaceConfig {
 pub struct NamespaceCounters {
     pub next_local_seq: u64,
     pub next_reclaim_task_id: u64,
+    #[serde(default = "default_one")]
+    pub next_outbox_op_id: u64,
 }
 
 impl Default for NamespaceCounters {
@@ -79,8 +106,34 @@ impl Default for NamespaceCounters {
         Self {
             next_local_seq: 2, // 1 is reserved for InodeId::ROOT
             next_reclaim_task_id: 1,
+            next_outbox_op_id: 1,
         }
     }
+}
+
+/// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` (`b"W/{dir_ino}"`, `ADR-0008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitIntentRecord {
+    pub dir_ino: InodeId,
+    pub freeze_start: u16,
+    pub freeze_end: u16,
+    pub dest_shard: HomeShardId,
+    pub expires_at_ms: u64,
+}
+
+/// Persisted short-lease cross-shard `RenameIntent` (`b"M/{intent_id}"`, `ADR-0013`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameIntentRecord {
+    pub intent_id: u64,
+    pub src_parent: InodeId,
+    pub src_name: String,
+    pub src_partition_shard: HomeShardId,
+    pub dst_parent: InodeId,
+    pub dst_name: String,
+    pub dst_partition_shard: HomeShardId,
+    pub moved_inode: InodeId,
+    pub moved_file_type: zulufs_common::FileType,
+    pub expires_at_ms: u64,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -265,5 +318,36 @@ pub enum NamespaceCmd {
     CompleteDeferredTask {
         task_id: u64,
         prune_cutoff: Option<(InodeId, u32, u32)>,
+    },
+    // --- M5 Multi-Raft Sharding, Split, Outbox, Quota & Trash commands ---
+    PreShardDir(PreShardDirReq),
+    FreezeSubrange(FreezeSubrangeReq),
+    InstallPartitionEntries(InstallPartitionEntriesReq),
+    CommitPartitionSplit(CommitPartitionSplitReq),
+    ExpireSplitFreeze {
+        dir_ino: InodeId,
+    },
+    ApplyOutboxOp(ApplyOutboxOpReq),
+    CompleteOutboxItem {
+        op_id: u64,
+    },
+    FreezeEmptyPartition(FreezeEmptyPartitionReq),
+    UnfreezePartition(UnfreezePartitionReq),
+    SetDirQuota(SetDirQuotaReq),
+    RestoreTrash(RestoreTrashReq),
+    PurgeTrash(PurgeTrashReq),
+    CrossShardRenameCommit(CrossShardRenameCommitReq),
+    RecordRenameIntent(RenameIntentRecord),
+    ClearRenameIntent {
+        intent_id: u64,
+    },
+    /// Unlinks an already-verified-empty split directory from its parent and enqueues
+    /// `CrossShardOutboxOp::DropEmptyPartition` for all `K` partition shards.
+    RmdirSplitDir {
+        parent: InodeId,
+        name: String,
+        target_dir_ino: InodeId,
+        partition_shards: Vec<HomeShardId>,
+        expected_partition_epoch: u64,
     },
 }

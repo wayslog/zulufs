@@ -74,6 +74,7 @@ impl InMemoryBackend {
             stripe_seed: StripeSeed::default(),
             has_stripe_overrides: false,
             symlink_target: None,
+            quota_root_ino: None,
             alloc_map: ChunkAllocMap::default(),
         }
     }

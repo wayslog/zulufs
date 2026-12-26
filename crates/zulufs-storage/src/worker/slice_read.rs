@@ -7,14 +7,14 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use zulufs_common::{
-    CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChainId, ChunkVersion, Result,
-    SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError, ephemeral_block_xxh3_64,
-    verify_ephemeral_block_xxh3_64,
+    CHUNK_SIZE_BYTES, CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChainId,
+    ChunkVersion, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError,
+    ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
 
-use crate::engine::meta_store::EphemeralEntryMeta;
+use crate::engine::meta_store::{EphemeralEntryMeta, EphemeralKey};
 use crate::worker::slice_state::{
     SliceRuntime, TargetShared, align_up_4k, resolve_subblock_unit, subslot_256k_data_offset,
     unit_2m_data_offset, validate_chunk_range,
@@ -273,8 +273,12 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
     Err(ZulufsError::ChunkNotFound(chunk_id))
 }
 
-/// Writes an `Ephemeral1NoFsync` block into the slice's `4 KiB`-aligned FIFO spill ring
-/// (`0` `RocksDB` WAL writes for bitmaps/cursors; whole-block `xxh3_64` anti-`NaN` digest).
+/// Writes an `Ephemeral1NoFsync` block into either:
+/// - `< 2 MiB`: the slice's `4 KiB`-aligned `Fifo4K` ring (`ephemeral_segment_path(slice_id, 0)`), OR
+/// - `>= 2 MiB`: the slice's segregated `Slot2M64M` ephemeral file (`ephemeral_segment_path(slice_id, 1+)`)
+///   written in `<= 2 MiB` `BufClass::Size2M` chunked I/Os.
+///
+/// Both paths incur `0` `RocksDB` WAL writes and store a whole-block `xxh3_64` anti-`NaN` digest.
 pub(crate) async fn write_ephemeral<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
@@ -285,52 +289,135 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             "ephemeral write payload cannot be empty".to_owned(),
         ));
     }
-    if req.data.len() > SUBBLOCK_SIZE_BYTES {
+    if req.data.len() > CHUNK_SIZE_BYTES {
         return Err(ZulufsError::InvalidArgument(format!(
-            "ephemeral FIFO ring payload {} B exceeds 2 MiB single-I/O limit",
+            "ephemeral payload {} B exceeds 64 MiB CHUNK_SIZE_BYTES limit",
             req.data.len()
         )));
     }
 
     let digest = ephemeral_block_xxh3_64(&req.data);
-    let aligned_len = align_up_4k(req.data.len());
-    let mut wbuf = shared
-        .pool
-        .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
-    wbuf[..aligned_len].fill(0);
-    wbuf[..req.data.len()].copy_from_slice(&req.data);
-    let wslice = wbuf.freeze_len(aligned_len)?;
+    if req.data.len() < SUBBLOCK_SIZE_BYTES {
+        let aligned_len = align_up_4k(req.data.len());
+        let mut wbuf = shared
+            .pool
+            .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
+        wbuf[..aligned_len].fill(0);
+        wbuf[..req.data.len()].copy_from_slice(&req.data);
+        let wslice = wbuf.freeze_len(aligned_len)?;
 
-    let (file, slot) = {
-        let mut st = slice.state.lock().await;
-        let slot = st.ephemeral_ring.allocate_contiguous(req.data.len())?;
-        let file = shared.get_or_open_ephemeral_file(&mut st)?;
-        (file, slot)
-    };
+        let (file, slot) = {
+            let mut st = slice.state.lock().await;
+            let _ = st.ephemeral_large_alloc.remove(&req.key);
+            let slot = st.ephemeral_ring.allocate_contiguous(req.data.len())?;
+            let file = shared.get_or_open_ephemeral_file(&mut st)?;
+            (file, slot)
+        };
 
-    // NoFsync direct write to segregated Ephemeral FIFO ring segment.
-    file.write_fixed(slot.physical_offset, &wslice, aligned_len)
-        .await?;
-
-    let entry = EphemeralEntryMeta {
-        segment_id: slot.segment_id,
-        ring_generation_block: slot.ring_generation_block,
-        physical_offset: slot.physical_offset,
-        byte_len: req.data.len() as u32,
-        block_count_4k: slot.block_count_4k,
-        xxh3_64_digest: digest,
-    };
-
-    let installed = {
-        let mut st = slice.state.lock().await;
-        st.ephemeral_ring.record_entry(req.key, entry)
-    };
-    if installed {
-        // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
-        shared
-            .meta_store
-            .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+        // NoFsync direct write to segregated Ephemeral FIFO ring segment (seg 0).
+        file.write_fixed(slot.physical_offset, &wslice, aligned_len)
             .await?;
+
+        let entry = EphemeralEntryMeta::Fifo4K {
+            segment_id: slot.segment_id,
+            ring_generation_block: slot.ring_generation_block,
+            physical_offset: slot.physical_offset,
+            byte_len: req.data.len() as u32,
+            block_count_4k: slot.block_count_4k,
+            xxh3_64_digest: digest,
+        };
+
+        let installed = {
+            let mut st = slice.state.lock().await;
+            let ok = st.ephemeral_ring.record_entry(req.key, entry.clone());
+            if ok {
+                // Re-remove any concurrent `Slot2M64M` entry installed while `write_fixed` was
+                // awaiting so ring wrap can never resurrect stale large-tier data (`R3 P1-2`).
+                let _ = st.ephemeral_large_alloc.remove(&req.key);
+            }
+            ok
+        };
+        if installed {
+            // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
+            shared
+                .meta_store
+                .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+                .await?;
+        }
+        shared
+            .counters
+            .ephemeral_writes
+            .fetch_add(1, Ordering::Relaxed);
+
+        return Ok(EphemeralWriteResp {
+            slice_id: slice.slice_id,
+            physical_offset: slot.physical_offset,
+            byte_len: entry.byte_len(),
+            xxh3_64_digest: digest,
+        });
+    }
+
+    // Large ephemeral path (`>= 2 MiB`, up to `64 MiB`): two-phase reserve -> write -> commit
+    // on segregated `Slot2M64M` file (seg 1+) so readers never see unwritten disk units (`R1 P0-2`).
+    let (file, seg_id, extents, evicted) = {
+        let mut st = slice.state.lock().await;
+        let (seg_id, extents, evicted) = st.ephemeral_large_alloc.reserve_units(req.data.len())?;
+        let file = match shared.get_or_open_ephemeral_large_file(&mut st, seg_id) {
+            Ok(f) => f,
+            Err(e) => {
+                st.ephemeral_large_alloc.abort_reserved_units(&extents);
+                return Err(e);
+            }
+        };
+        (file, seg_id, extents, evicted)
+    };
+
+    let units = crate::engine::slot_allocator::expand_extent_runs(&extents);
+    let mut first_off = 0u64;
+    let mut data_pos = 0usize;
+    let write_res: Result<()> = async {
+        for (idx, (_, unit_2m)) in units.into_iter().flatten().enumerate() {
+            let chunk_len = (req.data.len() - data_pos).min(SUBBLOCK_SIZE_BYTES);
+            let aligned_len = align_up_4k(chunk_len);
+            let mut wbuf = shared
+                .pool
+                .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
+            wbuf[..aligned_len].fill(0);
+            wbuf[..chunk_len].copy_from_slice(&req.data[data_pos..data_pos + chunk_len]);
+            let wslice = wbuf.freeze_len(aligned_len)?;
+            let phys_off = u64::from(unit_2m) * SUBBLOCK_SIZE_BYTES as u64;
+            if idx == 0 {
+                first_off = phys_off;
+            }
+            file.write_fixed(phys_off, &wslice, aligned_len).await?;
+            data_pos += chunk_len;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        let mut st = slice.state.lock().await;
+        st.ephemeral_large_alloc.abort_reserved_units(&extents);
+        return Err(err);
+    }
+
+    let entry = {
+        let mut st = slice.state.lock().await;
+        let _ = st.ephemeral_ring.remove_entry(&req.key);
+        st.ephemeral_large_alloc
+            .commit_entry(req.key, seg_id, extents, req.data.len(), digest)
+    };
+
+    shared
+        .meta_store
+        .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+        .await?;
+    for ev_key in evicted {
+        let _ = shared
+            .meta_store
+            .delete_ephemeral_meta(&*shared.kv, &ev_key)
+            .await;
     }
     shared
         .counters
@@ -339,14 +426,14 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
 
     Ok(EphemeralWriteResp {
         slice_id: slice.slice_id,
-        physical_offset: slot.physical_offset,
-        byte_len: entry.byte_len,
+        physical_offset: first_off,
+        byte_len: entry.byte_len(),
         xxh3_64_digest: digest,
     })
 }
 
-/// Reads an `Ephemeral1NoFsync` block in a single `1.0x` `DirectFile::read_fixed` I/O (`0` extra
-/// disk IOPS for digest) and verifies its whole-block `xxh3_64` anti-`NaN` digest.
+/// Reads an `Ephemeral1NoFsync` block (`Fifo4K` or `Slot2M64M`) and verifies its whole-block
+/// `xxh3_64` anti-`NaN` digest (`CacheMiss` on `ChunkKv`, `EIO` error on `PosixScratch`).
 pub(crate) async fn read_ephemeral<K: KvEngine>(
     shared: &TargetShared<K>,
     slice: &SliceRuntime,
@@ -354,37 +441,93 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
 ) -> Result<EphemeralReadOutcome> {
     let (file, entry) = {
         let mut st = slice.state.lock().await;
-        let Some(entry) = st.ephemeral_ring.get_live(&req.key) else {
+        if let Some(entry) = st.ephemeral_ring.get_live(&req.key) {
+            let file = shared.get_or_open_ephemeral_file(&mut st)?;
+            (file, entry)
+        } else if let Some(entry) = st.ephemeral_large_alloc.get(&req.key) {
+            let seg_id = match &entry {
+                EphemeralEntryMeta::Slot2M64M { segment_id, .. } => *segment_id,
+                EphemeralEntryMeta::Fifo4K { .. } => unreachable!(),
+            };
+            let file = shared.get_or_open_ephemeral_large_file(&mut st, seg_id)?;
+            (file, entry)
+        } else {
             return Ok(EphemeralReadOutcome::CacheMiss);
-        };
-        let file = shared.get_or_open_ephemeral_file(&mut st)?;
-        (file, entry)
+        }
     };
 
-    let read_len = (entry.block_count_4k as usize) * CRC_BLOCK_SIZE_BYTES;
-    let rbuf = shared
-        .pool
-        .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
-    let (rbuf, read_res) = file.read_fixed(entry.physical_offset, rbuf, read_len).await;
-    let n = read_res?;
-    shared
-        .counters
-        .ephemeral_reads
-        .fetch_add(1, Ordering::Relaxed);
+    let expected_digest = entry.xxh3_64_digest();
+    let payload: Bytes = match entry {
+        EphemeralEntryMeta::Fifo4K {
+            physical_offset,
+            byte_len,
+            block_count_4k,
+            ..
+        } => {
+            let read_len = (block_count_4k as usize) * CRC_BLOCK_SIZE_BYTES;
+            let rbuf = shared
+                .pool
+                .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+            let (rbuf, read_res) = file.read_fixed(physical_offset, rbuf, read_len).await;
+            let n = read_res?;
+            shared
+                .counters
+                .ephemeral_reads
+                .fetch_add(1, Ordering::Relaxed);
+            if n < byte_len as usize {
+                return match req.caller {
+                    EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
+                    EphemeralCaller::PosixScratch => Err(ZulufsError::EphemeralDigestMismatch {
+                        expected: expected_digest,
+                        actual: 0,
+                    }),
+                };
+            }
+            Bytes::copy_from_slice(&rbuf[..byte_len as usize])
+        }
+        EphemeralEntryMeta::Slot2M64M {
+            extents, byte_len, ..
+        } => {
+            let total_len = byte_len as usize;
+            let mut out = Vec::with_capacity(total_len);
+            for (_, unit_2m) in crate::engine::slot_allocator::expand_extent_runs(&extents)
+                .into_iter()
+                .flatten()
+            {
+                let want = (total_len - out.len()).min(SUBBLOCK_SIZE_BYTES);
+                if want == 0 {
+                    break;
+                }
+                let read_len = align_up_4k(want);
+                let rbuf = shared
+                    .pool
+                    .alloc(HopChannel::ReadStaging, BufClass::for_len(read_len)?)?;
+                let phys_off = u64::from(unit_2m) * SUBBLOCK_SIZE_BYTES as u64;
+                let (rbuf, read_res) = file.read_fixed(phys_off, rbuf, read_len).await;
+                let n = read_res?;
+                if n < want {
+                    return match req.caller {
+                        EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
+                        EphemeralCaller::PosixScratch => {
+                            Err(ZulufsError::EphemeralDigestMismatch {
+                                expected: expected_digest,
+                                actual: 0,
+                            })
+                        }
+                    };
+                }
+                out.extend_from_slice(&rbuf[..want]);
+            }
+            shared
+                .counters
+                .ephemeral_reads
+                .fetch_add(1, Ordering::Relaxed);
+            Bytes::from(out)
+        }
+    };
 
-    if n < entry.byte_len as usize {
-        return match req.caller {
-            EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
-            EphemeralCaller::PosixScratch => Err(ZulufsError::EphemeralDigestMismatch {
-                expected: entry.xxh3_64_digest,
-                actual: 0,
-            }),
-        };
-    }
-
-    let payload = &rbuf[..entry.byte_len as usize];
-    match verify_ephemeral_block_xxh3_64(payload, entry.xxh3_64_digest) {
-        Ok(()) => Ok(EphemeralReadOutcome::Hit(Bytes::copy_from_slice(payload))),
+    match verify_ephemeral_block_xxh3_64(&payload, expected_digest) {
+        Ok(()) => Ok(EphemeralReadOutcome::Hit(payload)),
         Err(err) => {
             shared
                 .counters
@@ -395,6 +538,7 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                     {
                         let mut st = slice.state.lock().await;
                         st.ephemeral_ring.remove_entry(&req.key);
+                        st.ephemeral_large_alloc.remove(&req.key);
                     }
                     let _ = shared
                         .meta_store
@@ -406,4 +550,23 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
             }
         }
     }
+}
+
+/// Deletes an ephemeral block (`Fifo4K` or `Slot2M64M`) from RAM allocators and `ephemeral_meta` CF.
+pub(crate) async fn delete_ephemeral<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    key: EphemeralKey,
+) -> Result<bool> {
+    let existed = {
+        let mut st = slice.state.lock().await;
+        let a = st.ephemeral_ring.remove_entry(&key).is_some();
+        let b = st.ephemeral_large_alloc.remove(&key).is_some();
+        a || b
+    };
+    let _ = shared
+        .meta_store
+        .delete_ephemeral_meta(&*shared.kv, &key)
+        .await;
+    Ok(existed)
 }

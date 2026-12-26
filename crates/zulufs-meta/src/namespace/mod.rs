@@ -4,9 +4,11 @@
 //! - Non-blocking Leader callbacks (`FlushWriteBuffer`, `RevokeWriteBuffer`, `DrainPendingZero`)
 //!   executed strictly OUTSIDE `RaftStateMachine::apply()` (`P0-1`).
 
+pub mod dir_partition;
 pub mod fsm;
 pub mod fsm_leases;
 pub mod graveyard_gc;
+pub mod m5_enterprise;
 pub mod types;
 
 use std::collections::HashMap;
@@ -80,6 +82,8 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// Serializes `session_heartbeat` lease renewals against `sweep_expired_sessions_once`
     /// expiry sweeps so an ACK can never race an in-flight `ExpireClientSession` (`ADR-0006`).
     lease_op_lock: tokio::sync::Mutex<()>,
+    /// Monotonic shard-local saga sequence counter for globally unique cross-shard `op_id`/`intent_id` (`R1 P0-5`).
+    next_saga_seq: std::sync::atomic::AtomicU64,
 }
 
 impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
@@ -91,6 +95,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         transport: Arc<DualModeTransport>,
         placement: Arc<PlacementService>,
     ) -> Arc<Self> {
+        // Seed `next_saga_seq` with a 31-bit restart/leader-unique salt shifted above 16-bit local
+        // sequence counter so leader failover or restart never collides with persisted remote
+        // `b"V/"`/`b"N/I/"`/`b"N/R/"` dedup keys (`R2 P0-2`).
+        static SAGA_BOOT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let boot_gen = SAGA_BOOT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut seed_buf = Vec::with_capacity(34);
+        seed_buf.extend_from_slice(&fsm.config().home_shard.0.to_le_bytes());
+        seed_buf.extend_from_slice(&std::process::id().to_le_bytes());
+        seed_buf.extend_from_slice(&boot_gen.to_le_bytes());
+        seed_buf.extend_from_slice(&now_nanos.to_le_bytes());
+        let boot_salt =
+            (zulufs_common::ephemeral_block_xxh3_64(&seed_buf) & 0x7FFF_FFFF).max(1) << 16;
         Arc::new(Self {
             raft,
             kv,
@@ -100,7 +119,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             placement,
             leases: Mutex::new(LeaderSessionLeases::new()),
             lease_op_lock: tokio::sync::Mutex::new(()),
+            next_saga_seq: std::sync::atomic::AtomicU64::new(boot_salt),
         })
+    }
+
+    fn alloc_saga_id(&self) -> u64 {
+        let seq = self
+            .next_saga_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Reserve top bit of low-48 for coordinator-minted sagas so they never collide with
+        // FSM `counters.next_outbox_op_id` (`R1 P0-5`).
+        m5_enterprise::make_scoped_op_id(
+            self.fsm.config().home_shard,
+            (1u64 << 47) | (seq & 0x0000_7FFF_FFFF_FFFF),
+        )
     }
 
     pub fn raft(&self) -> &Raft<MetaTypeConfig> {
@@ -556,20 +588,46 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     /// authoritative `parent_dir_partition_epoch` on BOTH hits and `None` (`ENOENT`) misses.
     pub async fn lookup_dentry(&self, req: LookupReq) -> zulufs_common::Result<LookupDentryResp> {
         let _ = self.ensure_linearizable_leader().await?;
-        let parent_attr = self
-            .fsm
-            .load_inode(self.kv.as_ref(), self.cfs, req.parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
-        if parent_attr.file_type != FileType::Directory {
-            return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
-        }
-        let parent_dir_partition_epoch = self
-            .fsm
-            .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
-            .await?
-            .map_or(1, |dm| dm.max_partition_epoch());
+        let self_shard = self.fsm.config().home_shard;
         let h16 = dir_name_hash16(req.name.as_bytes());
+        let dm = if req.parent.home_shard() == self_shard {
+            let parent_attr = self
+                .fsm
+                .load_inode(self.kv.as_ref(), self.cfs, req.parent)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+            if parent_attr.file_type != FileType::Directory {
+                return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
+            }
+            self.fsm
+                .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+                .await?
+        } else {
+            let Some(dm) = self
+                .fsm
+                .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+                .await?
+            else {
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: 2,
+                    actual: 1,
+                });
+            };
+            Some(dm)
+        };
+        let parent_dir_partition_epoch = dm.as_ref().map_or(1, |d| d.max_partition_epoch());
+        if let Some(ref d) = dm
+            && !d
+                .partitions
+                .iter()
+                .any(|p| p.owner_shard == self_shard && p.contains(h16))
+        {
+            return Err(ZulufsError::StaleDirPartitionEpoch {
+                expected: parent_dir_partition_epoch,
+                actual: 0,
+            });
+        }
+
         let Some(entry) = self
             .kv
             .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
@@ -580,10 +638,23 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 parent_dir_partition_epoch,
             });
         };
-        let attr = self
-            .fsm
-            .load_inode(self.kv.as_ref(), self.cfs, entry.inode_id)
-            .await?;
+        let attr = if entry.inode_id.home_shard() == self_shard {
+            self.fsm
+                .load_inode(self.kv.as_ref(), self.cfs, entry.inode_id)
+                .await?
+        } else {
+            let ga: GetattrResp = self
+                .call_remote_shard(
+                    entry.inode_id.home_shard(),
+                    RpcOpCode::NsGetattr,
+                    false,
+                    &GetattrReq {
+                        inode_id: entry.inode_id,
+                    },
+                )
+                .await?;
+            Some(ga.attr)
+        };
         Ok(LookupDentryResp {
             attr,
             parent_dir_partition_epoch,
@@ -673,7 +744,134 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn rmdir(&self, req: RmdirReq) -> zulufs_common::Result<()> {
-        let _ = self.propose_internal(NamespaceCmd::Rmdir(req)).await?;
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        let h16 = dir_name_hash16(req.name.as_bytes());
+        let entry = self
+            .kv
+            .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+        if entry.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(req.name));
+        }
+
+        let target_dm: DirMeta = if entry.inode_id.home_shard() == self_shard {
+            self.fsm
+                .load_dir_meta(self.kv.as_ref(), self.cfs, entry.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?
+        } else {
+            let resp: zulufs_common::GetDirMetaResp = self
+                .call_remote_shard(
+                    entry.inode_id.home_shard(),
+                    RpcOpCode::NsGetDirMeta,
+                    false,
+                    &zulufs_common::GetDirMetaReq {
+                        dir_ino: entry.inode_id,
+                    },
+                )
+                .await?;
+            resp.dir_meta
+        };
+
+        if entry.inode_id.home_shard() == self_shard
+            && target_dm.partitions.len() <= 1
+            && target_dm
+                .partitions
+                .iter()
+                .all(|p| p.owner_shard == self_shard)
+        {
+            let _ = self.propose_internal(NamespaceCmd::Rmdir(req)).await?;
+            return Ok(());
+        }
+
+        let expected_partition_epoch = target_dm.max_partition_epoch();
+        let mut shards: Vec<zulufs_common::HomeShardId> =
+            target_dm.partitions.iter().map(|p| p.owner_shard).collect();
+        shards.sort_by_key(|s| s.0);
+        shards.dedup();
+        let lease_ms = 3_000u64;
+        let start_ms = now_wall_ms();
+        let mut frozen_shards: Vec<zulufs_common::HomeShardId> = Vec::new();
+        let mut min_until_ms = u64::MAX;
+
+        for &sh in &shards {
+            let freeze_req = zulufs_common::FreezeEmptyPartitionReq {
+                dir_ino: entry.inode_id,
+                lease_ms,
+            };
+            let res: zulufs_common::Result<zulufs_common::FreezeEmptyPartitionResp> =
+                if sh == self_shard {
+                    self.freeze_empty_partition(freeze_req).await
+                } else {
+                    self.call_remote_shard(sh, RpcOpCode::NsFreezeEmptyPartition, true, &freeze_req)
+                        .await
+                };
+            match res {
+                Ok(resp) => {
+                    frozen_shards.push(sh);
+                    min_until_ms = min_until_ms.min(resp.frozen_until_ms);
+                }
+                Err(err) => {
+                    for fsh in frozen_shards {
+                        let un = zulufs_common::UnfreezePartitionReq {
+                            dir_ino: entry.inode_id,
+                        };
+                        if fsh == self_shard {
+                            let _ = self.unfreeze_partition(un).await;
+                        } else {
+                            let _: zulufs_common::Result<()> = self
+                                .call_remote_shard(fsh, RpcOpCode::NsUnfreezePartition, true, &un)
+                                .await;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // Re-verify `target_dm`'s partition epoch on its home shard AFTER freezing all known
+        // partitions so a concurrent split cannot sneak new entries onto an unfrozen shard (`R2 P1-5`).
+        let latest_target_dm = self.fetch_dir_meta_any_shard(entry.inode_id).await?;
+        let epoch_changed = latest_target_dm.max_partition_epoch() != expected_partition_epoch;
+        let elapsed = now_wall_ms().saturating_sub(start_ms);
+        if epoch_changed
+            || elapsed.saturating_add(500) >= lease_ms
+            || now_wall_ms().saturating_add(500) >= min_until_ms
+        {
+            for fsh in frozen_shards {
+                let un = zulufs_common::UnfreezePartitionReq {
+                    dir_ino: entry.inode_id,
+                };
+                if fsh == self_shard {
+                    let _ = self.unfreeze_partition(un).await;
+                } else {
+                    let _: zulufs_common::Result<()> = self
+                        .call_remote_shard(fsh, RpcOpCode::NsUnfreezePartition, true, &un)
+                        .await;
+                }
+            }
+            if epoch_changed {
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: latest_target_dm.max_partition_epoch(),
+                    actual: expected_partition_epoch,
+                });
+            }
+            return Err(ZulufsError::Busy(
+                "split-directory rmdir freeze lease margin < 500 ms".into(),
+            ));
+        }
+
+        let _ = self
+            .propose_internal(NamespaceCmd::RmdirSplitDir {
+                parent: req.parent,
+                name: req.name,
+                target_dir_ino: entry.inode_id,
+                partition_shards: shards,
+                expected_partition_epoch,
+            })
+            .await?;
         Ok(())
     }
 
@@ -802,15 +1000,36 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     pub async fn readdir(&self, req: ReaddirReq) -> zulufs_common::Result<ReaddirResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
         let dm: DirMeta = self
             .fsm
             .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
             .await?
             .ok_or_else(|| ZulufsError::NotADirectory(format!("{:?}", req.parent)))?;
-        let part = dm
+        let owned: Vec<_> = dm
             .partitions
-            .first()
-            .ok_or_else(|| ZulufsError::InvalidArgument("directory has no partition".into()))?;
+            .iter()
+            .filter(|p| p.owner_shard == self_shard)
+            .copied()
+            .collect();
+        if owned.is_empty() {
+            return Err(ZulufsError::StaleDirPartitionEpoch {
+                expected: dm.max_partition_epoch().saturating_add(1),
+                actual: req.partition_epoch.unwrap_or(0),
+            });
+        }
+        let part = if let Some((s, e)) = req.hash_range {
+            owned
+                .iter()
+                .find(|p| p.start_hash == s && p.end_hash == e)
+                .copied()
+                .ok_or(ZulufsError::StaleDirPartitionEpoch {
+                    expected: dm.max_partition_epoch(),
+                    actual: req.partition_epoch.unwrap_or(0),
+                })?
+        } else {
+            owned[0]
+        };
         if let Some(expected_ep) = req.partition_epoch
             && expected_ep != part.partition_epoch
         {
@@ -838,7 +1057,223 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn rename(&self, req: RenameReq) -> zulufs_common::Result<()> {
-        let _ = self.propose_internal(NamespaceCmd::Rename(req)).await?;
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        let src_h16 = dir_name_hash16(req.src_name.as_bytes());
+        let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
+
+        let src_dm = self.fetch_dir_meta_any_shard(req.src_parent).await?;
+        let dst_dm = self.fetch_dir_meta_any_shard(req.dst_parent).await?;
+        let src_part_shard = src_dm
+            .shard_for_hash16(src_h16)
+            .unwrap_or(req.src_parent.home_shard());
+        let dst_part_shard = dst_dm
+            .shard_for_hash16(dst_h16)
+            .unwrap_or(req.dst_parent.home_shard());
+
+        if src_part_shard == self_shard
+            && dst_part_shard == self_shard
+            && req.src_parent.home_shard() == self_shard
+            && req.dst_parent.home_shard() == self_shard
+        {
+            let _ = self.propose_internal(NamespaceCmd::Rename(req)).await?;
+            return Ok(());
+        }
+
+        let src_entry = if src_part_shard == self_shard {
+            self.kv
+                .get_dentry(
+                    self.cfs.dir_cf,
+                    req.src_parent,
+                    src_h16,
+                    req.src_name.as_bytes(),
+                )
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?
+        } else {
+            let lresp: LookupDentryResp = self
+                .call_remote_shard(
+                    src_part_shard,
+                    RpcOpCode::NsLookupDentry,
+                    false,
+                    &LookupReq {
+                        parent: req.src_parent,
+                        name: req.src_name.clone(),
+                    },
+                )
+                .await?;
+            let attr = lresp
+                .attr
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
+            zulufs_common::DirEntry {
+                inode_id: attr.inode_id,
+                file_type: attr.file_type,
+                name: Bytes::from(req.src_name.clone()),
+            }
+        };
+
+        if src_entry.file_type == FileType::Directory {
+            let mut cursor = req.dst_parent;
+            let mut steps = 0usize;
+            loop {
+                if cursor == src_entry.inode_id {
+                    return Err(ZulufsError::InvalidArgument(
+                        "cross-shard rename cycle detected".into(),
+                    ));
+                }
+                if cursor == InodeId::ROOT {
+                    break;
+                }
+                let cdm = self.fetch_dir_meta_any_shard(cursor).await?;
+                if cdm.parent_ino == cursor {
+                    break;
+                }
+                if steps > 256 {
+                    return Err(ZulufsError::InvalidArgument(
+                        "cross-shard rename ancestor cycle depth exceeded".into(),
+                    ));
+                }
+                cursor = cdm.parent_ino;
+                steps += 1;
+            }
+        }
+
+        // Pre-verify any existing destination entry across shards (POSIX type match + remote/split
+        // directory emptiness check, `R1 P0-4`) BEFORE installing destination dentry!
+        let existing_dst: Option<(InodeId, FileType)> = if dst_part_shard == self_shard {
+            self.kv
+                .get_dentry(
+                    self.cfs.dir_cf,
+                    req.dst_parent,
+                    dst_h16,
+                    req.dst_name.as_bytes(),
+                )
+                .await?
+                .map(|d| (d.inode_id, d.file_type))
+        } else {
+            let lresp: LookupDentryResp = self
+                .call_remote_shard(
+                    dst_part_shard,
+                    RpcOpCode::NsLookupDentry,
+                    false,
+                    &LookupReq {
+                        parent: req.dst_parent,
+                        name: req.dst_name.clone(),
+                    },
+                )
+                .await?;
+            lresp.attr.map(|a| (a.inode_id, a.file_type))
+        };
+        if let Some((ov_ino, ov_ft)) = existing_dst {
+            if ov_ino == src_entry.inode_id {
+                return Ok(());
+            }
+            match (src_entry.file_type, ov_ft) {
+                (FileType::Directory, FileType::Directory) => {
+                    let ov_dm = self.fetch_dir_meta_any_shard(ov_ino).await?;
+                    if ov_dm.local_dentry_count > 0 || ov_dm.partitions.len() > 1 {
+                        return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
+                    }
+                }
+                (FileType::Directory, _) => return Err(ZulufsError::NotADirectory(req.dst_name)),
+                (_, FileType::Directory) => return Err(ZulufsError::IsADirectory(req.dst_name)),
+                _ => {}
+            }
+        }
+
+        let intent_id = self.alloc_saga_id();
+        let intent = RenameIntentRecord {
+            intent_id,
+            src_parent: req.src_parent,
+            src_name: req.src_name.clone(),
+            src_partition_shard: src_part_shard,
+            dst_parent: req.dst_parent,
+            dst_name: req.dst_name.clone(),
+            dst_partition_shard: dst_part_shard,
+            moved_inode: src_entry.inode_id,
+            moved_file_type: src_entry.file_type,
+            expires_at_ms: now_wall_ms().saturating_add(5_000),
+        };
+        let _ = self
+            .propose_internal(NamespaceCmd::RecordRenameIntent(intent))
+            .await?;
+
+        let install_req = zulufs_common::CrossShardRenameCommitReq {
+            action: zulufs_common::CrossShardRenameAction::InstallDst {
+                intent_id,
+                dst_parent: req.dst_parent,
+                dst_name: req.dst_name.clone(),
+                entry: src_entry.clone(),
+            },
+        };
+        let install_res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
+            if dst_part_shard == self_shard {
+                self.cross_shard_rename_commit(install_req).await
+            } else {
+                self.call_remote_shard(
+                    dst_part_shard,
+                    RpcOpCode::NsCrossShardRenameCommit,
+                    true,
+                    &install_req,
+                )
+                .await
+            };
+        if let Err(err) = install_res {
+            let _ = self
+                .propose_internal(NamespaceCmd::ClearRenameIntent { intent_id })
+                .await;
+            return Err(err);
+        }
+
+        let remove_req = zulufs_common::CrossShardRenameCommitReq {
+            action: zulufs_common::CrossShardRenameAction::RemoveSrc {
+                intent_id,
+                src_parent: req.src_parent,
+                src_name: req.src_name.clone(),
+                expected_inode: src_entry.inode_id,
+            },
+        };
+        let _: zulufs_common::CrossShardRenameCommitResp = if src_part_shard == self_shard {
+            self.cross_shard_rename_commit(remove_req).await?
+        } else {
+            self.call_remote_shard(
+                src_part_shard,
+                RpcOpCode::NsCrossShardRenameCommit,
+                true,
+                &remove_req,
+            )
+            .await?
+        };
+
+        if src_entry.file_type == FileType::Directory {
+            let upd_op_id = self.alloc_saga_id();
+            let upd = zulufs_common::ApplyOutboxOpReq {
+                item: zulufs_common::CrossShardOutboxItem {
+                    op_id: upd_op_id,
+                    target_shard: src_entry.inode_id.home_shard(),
+                    op: zulufs_common::CrossShardOutboxOp::UpdateDirParent {
+                        dir_ino: src_entry.inode_id,
+                        new_parent: req.dst_parent,
+                    },
+                },
+            };
+            if src_entry.inode_id.home_shard() == self_shard {
+                self.apply_outbox_op(upd).await?;
+            } else {
+                let _: () = self
+                    .call_remote_shard(
+                        src_entry.inode_id.home_shard(),
+                        RpcOpCode::NsApplyOutboxOp,
+                        true,
+                        &upd,
+                    )
+                    .await?;
+            }
+        }
+
+        let _ = self
+            .propose_internal(NamespaceCmd::ClearRenameIntent { intent_id })
+            .await?;
         Ok(())
     }
 
@@ -869,8 +1304,118 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn link(&self, req: LinkReq) -> zulufs_common::Result<InodeAttr> {
-        let raw = self.propose_internal(NamespaceCmd::Link(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        let dst_h16 = dir_name_hash16(req.new_name.as_bytes());
+        let dst_dm = self.fetch_dir_meta_any_shard(req.new_parent).await?;
+        let dst_part_shard = dst_dm
+            .shard_for_hash16(dst_h16)
+            .unwrap_or(req.new_parent.home_shard());
+        if req.inode_id.home_shard() == self_shard
+            && dst_part_shard == self_shard
+            && req.new_parent.home_shard() == self_shard
+        {
+            let raw = self.propose_internal(NamespaceCmd::Link(req)).await?;
+            return serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()));
+        }
+
+        let ga: GetattrResp = if req.inode_id.home_shard() == self_shard {
+            self.getattr(GetattrReq {
+                inode_id: req.inode_id,
+            })
+            .await?
+        } else {
+            self.call_remote_shard(
+                req.inode_id.home_shard(),
+                RpcOpCode::NsGetattr,
+                false,
+                &GetattrReq {
+                    inode_id: req.inode_id,
+                },
+            )
+            .await?
+        };
+        if ga.attr.file_type == FileType::Directory {
+            return Err(ZulufsError::IsADirectory(req.new_name));
+        }
+
+        let op_id = self.alloc_saga_id();
+        let inc_req = zulufs_common::ApplyOutboxOpReq {
+            item: zulufs_common::CrossShardOutboxItem {
+                op_id,
+                target_shard: req.inode_id.home_shard(),
+                op: zulufs_common::CrossShardOutboxOp::IncrementNlink {
+                    inode_id: req.inode_id,
+                },
+            },
+        };
+        if req.inode_id.home_shard() == self_shard {
+            self.apply_outbox_op(inc_req).await?;
+        } else {
+            let _: () = self
+                .call_remote_shard(
+                    req.inode_id.home_shard(),
+                    RpcOpCode::NsApplyOutboxOp,
+                    true,
+                    &inc_req,
+                )
+                .await?;
+        }
+
+        let ins_req = zulufs_common::CrossShardRenameCommitReq {
+            action: zulufs_common::CrossShardRenameAction::InsertLink {
+                dst_parent: req.new_parent,
+                dst_name: req.new_name.clone(),
+                entry: zulufs_common::DirEntry {
+                    inode_id: req.inode_id,
+                    file_type: ga.attr.file_type,
+                    name: Bytes::from(req.new_name),
+                },
+            },
+        };
+        let ins_res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
+            if dst_part_shard == self_shard {
+                self.cross_shard_rename_commit(ins_req).await
+            } else {
+                self.call_remote_shard(
+                    dst_part_shard,
+                    RpcOpCode::NsCrossShardRenameCommit,
+                    true,
+                    &ins_req,
+                )
+                .await
+            };
+
+        if let Err(err) = ins_res {
+            let dec_op_id = self.alloc_saga_id();
+            let dec_req = zulufs_common::ApplyOutboxOpReq {
+                item: zulufs_common::CrossShardOutboxItem {
+                    op_id: dec_op_id,
+                    target_shard: req.inode_id.home_shard(),
+                    op: zulufs_common::CrossShardOutboxOp::DecrementNlink {
+                        inode_id: req.inode_id,
+                        quota_root_ino: ga.attr.quota_root_ino,
+                    },
+                },
+            };
+            if req.inode_id.home_shard() == self_shard {
+                let _ = self.apply_outbox_op(dec_req).await;
+            } else {
+                let _: zulufs_common::Result<()> = self
+                    .call_remote_shard(
+                        req.inode_id.home_shard(),
+                        RpcOpCode::NsApplyOutboxOp,
+                        true,
+                        &dec_req,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+
+        let mut updated = ga.attr;
+        updated.nlink = updated.nlink.saturating_add(1);
+        Ok(updated)
     }
 
     pub async fn reserve_chunks(
@@ -937,16 +1482,111 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: SealAndAtomicRenameReq,
     ) -> zulufs_common::Result<InodeAttr> {
-        let sess_id = req.session_id;
-        let raw = self
-            .propose_internal(NamespaceCmd::SealAndAtomicRename(req))
-            .await?;
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        let src_h16 = dir_name_hash16(req.tmp_name.as_bytes());
+        let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
+        let src_dm = self.fetch_dir_meta_any_shard(req.tmp_parent).await?;
+        let dst_dm = self.fetch_dir_meta_any_shard(req.dst_parent).await?;
+        let src_part_shard = src_dm
+            .shard_for_hash16(src_h16)
+            .unwrap_or(req.tmp_parent.home_shard());
+        let dst_part_shard = dst_dm
+            .shard_for_hash16(dst_h16)
+            .unwrap_or(req.dst_parent.home_shard());
+
+        if src_part_shard == self_shard
+            && dst_part_shard == self_shard
+            && req.tmp_parent.home_shard() == self_shard
+            && req.dst_parent.home_shard() == self_shard
         {
-            let _op_guard = self.lease_op_lock.lock().await;
-            let now_ms = self.ensure_term_seeded().await?;
-            self.refresh_existing_session_lease(sess_id, now_ms);
+            let sess_id = req.session_id;
+            let raw = self
+                .propose_internal(NamespaceCmd::SealAndAtomicRename(req))
+                .await?;
+            {
+                let _op_guard = self.lease_op_lock.lock().await;
+                let now_ms = self.ensure_term_seeded().await?;
+                self.refresh_existing_session_lease(sess_id, now_ms);
+            }
+            return serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()));
         }
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+
+        // Cross-shard / split-directory `SealAndAtomicRename` (`R2 P1-4`):
+        // 1. Resolve `.tmp` inode on `src_part_shard`.
+        let tmp_ino = if src_part_shard == self_shard {
+            self.kv
+                .get_dentry(
+                    self.cfs.dir_cf,
+                    req.tmp_parent,
+                    src_h16,
+                    req.tmp_name.as_bytes(),
+                )
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?
+                .inode_id
+        } else {
+            let lresp: LookupDentryResp = self
+                .call_remote_shard(
+                    src_part_shard,
+                    RpcOpCode::NsLookupDentry,
+                    false,
+                    &LookupReq {
+                        parent: req.tmp_parent,
+                        name: req.tmp_name.clone(),
+                    },
+                )
+                .await?;
+            lresp
+                .attr
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?
+                .inode_id
+        };
+
+        // 2. Seal & close writer handle on `tmp_ino.home_shard()`.
+        let close_req = CloseFileReq {
+            inode_id: tmp_ino,
+            session_id: req.session_id,
+            handle_id: req.handle_id,
+            write: true,
+            final_size: Some(req.final_size),
+            observed_truncate_seq: req.observed_truncate_seq,
+        };
+        if tmp_ino.home_shard() == self_shard {
+            self.close_file(close_req).await?;
+        } else {
+            let _: () = self
+                .call_remote_shard(
+                    tmp_ino.home_shard(),
+                    RpcOpCode::NsCloseFile,
+                    true,
+                    &close_req,
+                )
+                .await?;
+        }
+
+        // 3. Execute crash-safe cross-shard `RenameIntent` saga.
+        self.rename(RenameReq {
+            src_parent: req.tmp_parent,
+            src_name: req.tmp_name,
+            dst_parent: req.dst_parent,
+            dst_name: req.dst_name,
+        })
+        .await?;
+
+        // 4. Return sealed `InodeAttr` from `tmp_ino.home_shard()`.
+        let ga: GetattrResp = if tmp_ino.home_shard() == self_shard {
+            self.getattr(GetattrReq { inode_id: tmp_ino }).await?
+        } else {
+            self.call_remote_shard(
+                tmp_ino.home_shard(),
+                RpcOpCode::NsGetattr,
+                false,
+                &GetattrReq { inode_id: tmp_ino },
+            )
+            .await?
+        };
+        Ok(ga.attr)
     }
 
     /// Quorum-verified `SessionHeartbeat`: serializes with `sweep_expired_sessions_once` under
@@ -1066,5 +1706,627 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     /// Manually triggers one `Graveyard` & `DeferredReclaimTask` pass (also run periodically in background).
     pub async fn run_graveyard_pass(&self) -> zulufs_common::Result<usize> {
         graveyard_gc::run_reclaim_pass(self, &self.placement, &self.transport).await
+    }
+
+    // =========================================================================
+    // M5 Multi-Raft Sharding, Freeze-Ship-Switch, Outbox, Quota, Trash & Fsck
+    // =========================================================================
+
+    pub(crate) async fn call_remote_shard<
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    >(
+        &self,
+        target_shard: zulufs_common::HomeShardId,
+        op: RpcOpCode,
+        mutating: bool,
+        req: &Req,
+    ) -> zulufs_common::Result<Resp> {
+        let routes = self.placement.snapshot_shard_routes();
+        let eps = routes.get(&target_shard).ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!(
+                "no registered endpoints for NamespaceGroup shard {target_shard:?}"
+            ))
+        })?;
+        let payload =
+            Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let flags = if mutating {
+            zulufs_common::WIRE_FLAG_MUTATING
+        } else {
+            0
+        };
+        let mut last_err =
+            ZulufsError::TransportClosed(format!("shard {target_shard:?} unreachable"));
+        let mut leader_hint: Option<EndpointAddr> = None;
+        for attempt in 0..4u8 {
+            let mut candidates: Vec<EndpointAddr> = Vec::with_capacity(eps.len() + 1);
+            if let Some(ref lh) = leader_hint {
+                candidates.push(lh.clone());
+            }
+            for ep_str in eps {
+                let ep = EndpointAddr::from(ep_str.as_str());
+                if !candidates.contains(&ep) {
+                    candidates.push(ep);
+                }
+            }
+            for ep in candidates {
+                let hdr = WireFrameHeader::new(
+                    op as u16,
+                    flags,
+                    self.transport.tcp().next_request_id(),
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    payload.len() as u32,
+                    0,
+                )
+                .with_target_shard(target_shard);
+                match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
+                    Ok(bytes) => {
+                        if bytes.is_empty() {
+                            return serde_json::from_slice(b"null")
+                                .map_err(|e| ZulufsError::Codec(e.to_string()));
+                        }
+                        return serde_json::from_slice(&bytes)
+                            .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    }
+                    Err(ZulufsError::NotLeader {
+                        leader_addr: Some(addr),
+                        ..
+                    }) => {
+                        leader_hint = Some(EndpointAddr::from(addr.as_str()));
+                        last_err = ZulufsError::NotLeader {
+                            group_id: u32::from(target_shard.0) + 1,
+                            leader_id: None,
+                            leader_addr: Some(addr),
+                        };
+                    }
+                    Err(e @ ZulufsError::NotLeader { .. })
+                    | Err(e @ ZulufsError::TransportClosed(_)) => {
+                        last_err = e;
+                    }
+                    // Authoritative domain errors (`DirectoryNotEmpty`, `AlreadyExists`, `QuotaExceeded`, etc.)
+                    // must return immediately without being masked by follower `NotLeader` (`R1 P1-4`)!
+                    Err(other) => return Err(other),
+                }
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn fetch_dir_meta_any_shard(&self, dir_ino: InodeId) -> zulufs_common::Result<DirMeta> {
+        if dir_ino.home_shard() == self.fsm.config().home_shard {
+            self.fsm
+                .load_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {dir_ino:?} not found")))
+        } else {
+            let resp: zulufs_common::GetDirMetaResp = self
+                .call_remote_shard(
+                    dir_ino.home_shard(),
+                    RpcOpCode::NsGetDirMeta,
+                    false,
+                    &zulufs_common::GetDirMetaReq { dir_ino },
+                )
+                .await?;
+            Ok(resp.dir_meta)
+        }
+    }
+
+    pub async fn get_dir_meta(
+        &self,
+        req: zulufs_common::GetDirMetaReq,
+    ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let dir_meta = self
+            .fsm
+            .load_dir_meta(self.kv.as_ref(), self.cfs, req.dir_ino)
+            .await?
+            .ok_or_else(|| {
+                ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino))
+            })?;
+        Ok(zulufs_common::GetDirMetaResp { dir_meta })
+    }
+
+    pub async fn pre_shard_dir(
+        &self,
+        req: zulufs_common::PreShardDirReq,
+    ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        let raw = self
+            .propose_internal(NamespaceCmd::PreShardDir(req.clone()))
+            .await?;
+        let dir_meta: DirMeta =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let self_shard = self.fsm.config().home_shard;
+        for part in &dir_meta.partitions {
+            if part.owner_shard != self_shard {
+                let install = zulufs_common::InstallPartitionEntriesReq {
+                    dir_ino: req.dir_ino,
+                    parent_ino: dir_meta.parent_ino,
+                    partition: *part,
+                    quota_root_ino: dir_meta.quota_root_ino,
+                    entries: Vec::new(),
+                };
+                let _: DirMeta = self
+                    .call_remote_shard(
+                        part.owner_shard,
+                        RpcOpCode::NsInstallPartitionEntries,
+                        true,
+                        &install,
+                    )
+                    .await?;
+            }
+        }
+        Ok(zulufs_common::GetDirMetaResp { dir_meta })
+    }
+
+    pub async fn split_dir_subrange(
+        &self,
+        req: zulufs_common::SplitDirSubrangeReq,
+    ) -> zulufs_common::Result<zulufs_common::SplitDirSubrangeResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        if req.dest_shard == self_shard {
+            return Err(ZulufsError::InvalidArgument(
+                "dest_shard must differ from current partition owner shard".into(),
+            ));
+        }
+        let dm = self
+            .fsm
+            .load_dir_meta(self.kv.as_ref(), self.cfs, req.dir_ino)
+            .await?
+            .ok_or_else(|| {
+                ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino))
+            })?;
+        let owned = dm
+            .partitions
+            .iter()
+            .find(|p| p.owner_shard == self_shard && p.end_hash > p.start_hash)
+            .copied()
+            .ok_or_else(|| {
+                ZulufsError::InvalidArgument(format!(
+                    "shard {self_shard:?} has no splittable partition for {:?}",
+                    req.dir_ino
+                ))
+            })?;
+        let mid = owned.start_hash + (owned.end_hash - owned.start_hash) / 2;
+        let freeze_start = mid + 1;
+        let freeze_end = owned.end_hash;
+
+        let frozen_dm = self
+            .freeze_subrange(zulufs_common::FreezeSubrangeReq {
+                dir_ino: req.dir_ino,
+                freeze_start,
+                freeze_end,
+                dest_shard: req.dest_shard,
+                lease_ms: 10_000,
+            })
+            .await?;
+        let next_epoch = frozen_dm.max_partition_epoch().saturating_add(1);
+
+        let mut shipped_entries = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let page = self
+                .kv
+                .list_dir(
+                    self.cfs.dir_cf,
+                    req.dir_ino,
+                    freeze_start..=freeze_end,
+                    cursor,
+                    1024,
+                )
+                .await?;
+            shipped_entries.extend(page.entries);
+            match page.next_cursor {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        let migrated_names: Vec<String> = shipped_entries
+            .iter()
+            .filter_map(|e| std::str::from_utf8(&e.name).ok().map(ToOwned::to_owned))
+            .collect();
+        let migrated_count = shipped_entries.len() as u64;
+
+        let new_left = zulufs_common::DirectoryPartitionRange {
+            start_hash: owned.start_hash,
+            end_hash: mid,
+            owner_shard: self_shard,
+            partition_epoch: next_epoch,
+        };
+        let new_right = zulufs_common::DirectoryPartitionRange {
+            start_hash: freeze_start,
+            end_hash: freeze_end,
+            owner_shard: req.dest_shard,
+            partition_epoch: next_epoch,
+        };
+
+        let install_req = zulufs_common::InstallPartitionEntriesReq {
+            dir_ino: req.dir_ino,
+            parent_ino: dm.parent_ino,
+            partition: new_right,
+            quota_root_ino: dm.quota_root_ino,
+            entries: shipped_entries,
+        };
+        let _: DirMeta = self
+            .call_remote_shard(
+                req.dest_shard,
+                RpcOpCode::NsInstallPartitionEntries,
+                true,
+                &install_req,
+            )
+            .await?;
+
+        let updated_dm = self
+            .commit_partition_split(zulufs_common::CommitPartitionSplitReq {
+                dir_ino: req.dir_ino,
+                new_local_partition: new_left,
+                shipped_partition: new_right,
+                migrated_names,
+            })
+            .await?;
+
+        Ok(zulufs_common::SplitDirSubrangeResp {
+            dir_meta: updated_dm,
+            migrated_entries: migrated_count,
+        })
+    }
+
+    pub async fn freeze_subrange(
+        &self,
+        req: zulufs_common::FreezeSubrangeReq,
+    ) -> zulufs_common::Result<DirMeta> {
+        let raw = self
+            .propose_internal(NamespaceCmd::FreezeSubrange(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn install_partition_entries(
+        &self,
+        req: zulufs_common::InstallPartitionEntriesReq,
+    ) -> zulufs_common::Result<DirMeta> {
+        let raw = self
+            .propose_internal(NamespaceCmd::InstallPartitionEntries(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn commit_partition_split(
+        &self,
+        req: zulufs_common::CommitPartitionSplitReq,
+    ) -> zulufs_common::Result<DirMeta> {
+        let raw = self
+            .propose_internal(NamespaceCmd::CommitPartitionSplit(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn apply_outbox_op(
+        &self,
+        req: zulufs_common::ApplyOutboxOpReq,
+    ) -> zulufs_common::Result<()> {
+        let _ = self
+            .propose_internal(NamespaceCmd::ApplyOutboxOp(req))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn freeze_empty_partition(
+        &self,
+        req: zulufs_common::FreezeEmptyPartitionReq,
+    ) -> zulufs_common::Result<zulufs_common::FreezeEmptyPartitionResp> {
+        let raw = self
+            .propose_internal(NamespaceCmd::FreezeEmptyPartition(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn unfreeze_partition(
+        &self,
+        req: zulufs_common::UnfreezePartitionReq,
+    ) -> zulufs_common::Result<()> {
+        let _ = self
+            .propose_internal(NamespaceCmd::UnfreezePartition(req))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_dir_quota(
+        &self,
+        req: zulufs_common::SetDirQuotaReq,
+    ) -> zulufs_common::Result<zulufs_common::DirQuota> {
+        let dir_ino = req.dir_ino;
+        let raw = self
+            .propose_internal(NamespaceCmd::SetDirQuota(req))
+            .await?;
+        let quota: zulufs_common::DirQuota =
+            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        // Propagate `quota_root_ino` to all remote partitions of an already-split directory (`R1 P1-2`).
+        let self_shard = self.fsm.config().home_shard;
+        if let Ok(Some(dm)) = self
+            .fsm
+            .load_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
+            .await
+        {
+            let mut remote_shards: Vec<zulufs_common::HomeShardId> = dm
+                .partitions
+                .iter()
+                .map(|p| p.owner_shard)
+                .filter(|&sh| sh != self_shard)
+                .collect();
+            remote_shards.sort_by_key(|s| s.0);
+            remote_shards.dedup();
+            for sh in remote_shards {
+                let op_id = self.alloc_saga_id();
+                let prop_req = zulufs_common::ApplyOutboxOpReq {
+                    item: zulufs_common::CrossShardOutboxItem {
+                        op_id,
+                        target_shard: sh,
+                        op: zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot {
+                            dir_ino,
+                            quota_root_ino: Some(dir_ino),
+                        },
+                    },
+                };
+                let _: zulufs_common::Result<()> = self
+                    .call_remote_shard(sh, RpcOpCode::NsApplyOutboxOp, true, &prop_req)
+                    .await;
+            }
+        }
+        Ok(quota)
+    }
+
+    pub async fn get_dir_quota(
+        &self,
+        req: zulufs_common::GetDirQuotaReq,
+    ) -> zulufs_common::Result<zulufs_common::GetDirQuotaResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let quota = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, req.dir_ino).await?;
+        Ok(zulufs_common::GetDirQuotaResp { quota })
+    }
+
+    pub async fn list_trash(&self) -> zulufs_common::Result<zulufs_common::ListTrashResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let rows = self.kv.scan_prefix(self.cfs.state_cf, PREFIX_TRASH).await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (_k, v) in rows {
+            if let Ok(rec) = serde_json::from_slice::<zulufs_common::TrashRecord>(&v) {
+                items.push(rec);
+            }
+        }
+        Ok(zulufs_common::ListTrashResp { items })
+    }
+
+    pub async fn restore_trash(
+        &self,
+        req: zulufs_common::RestoreTrashReq,
+    ) -> zulufs_common::Result<zulufs_common::TrashRecord> {
+        let raw = self
+            .propose_internal(NamespaceCmd::RestoreTrash(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn purge_trash(
+        &self,
+        req: zulufs_common::PurgeTrashReq,
+    ) -> zulufs_common::Result<zulufs_common::PurgeTrashResp> {
+        let raw = self.propose_internal(NamespaceCmd::PurgeTrash(req)).await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn list_inodes(&self) -> zulufs_common::Result<zulufs_common::ListInodesResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let mut live_inodes = Vec::new();
+        for (k, _v) in self.kv.scan_prefix(self.cfs.state_cf, PREFIX_INODE).await? {
+            if k.len() == 10 {
+                live_inodes.push(InodeId::from_raw(u64::from_be_bytes(
+                    k[2..10].try_into().expect("8"),
+                )));
+            }
+        }
+        let mut graveyard_inodes = Vec::new();
+        for (k, _v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_GRAVEYARD)
+            .await?
+        {
+            if k.len() == 10 {
+                graveyard_inodes.push(InodeId::from_raw(u64::from_be_bytes(
+                    k[2..10].try_into().expect("8"),
+                )));
+            }
+        }
+        Ok(zulufs_common::ListInodesResp {
+            live_inodes,
+            graveyard_inodes,
+        })
+    }
+
+    pub async fn cross_shard_rename_commit(
+        &self,
+        req: zulufs_common::CrossShardRenameCommitReq,
+    ) -> zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> {
+        let raw = self
+            .propose_internal(NamespaceCmd::CrossShardRenameCommit(req))
+            .await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    pub async fn run_outbox_delivery_pass(&self) -> zulufs_common::Result<usize> {
+        if !self.is_leader() {
+            return Ok(0);
+        }
+        let rows = self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
+            .await?;
+        let mut delivered = 0usize;
+        for (_k, v) in rows {
+            let Ok(item) = serde_json::from_slice::<zulufs_common::CrossShardOutboxItem>(&v) else {
+                continue;
+            };
+            let op_id = item.op_id;
+            let target = item.target_shard;
+            let req = zulufs_common::ApplyOutboxOpReq { item };
+            let res: zulufs_common::Result<()> = if target == self.fsm.config().home_shard {
+                self.apply_outbox_op(req).await
+            } else {
+                self.call_remote_shard(target, RpcOpCode::NsApplyOutboxOp, true, &req)
+                    .await
+            };
+            if res.is_ok() {
+                let _ = self
+                    .propose_internal(NamespaceCmd::CompleteOutboxItem { op_id })
+                    .await;
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    pub async fn sweep_expired_freezes_and_trash(&self) -> zulufs_common::Result<usize> {
+        if !self.is_leader() {
+            return Ok(0);
+        }
+        let now_ms = now_wall_ms();
+        let mut swept = 0usize;
+        for (_k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_SPLIT_INTENT)
+            .await?
+        {
+            if let Ok(intent) = serde_json::from_slice::<SplitIntentRecord>(&v)
+                && now_ms >= intent.expires_at_ms
+            {
+                let _ = self
+                    .propose_internal(NamespaceCmd::ExpireSplitFreeze {
+                        dir_ino: intent.dir_ino,
+                    })
+                    .await;
+                swept += 1;
+            }
+        }
+        // Sweep expired cross-shard `RenameIntentRecord`s (`b"M/"`, `R1 P1-6`):
+        // if destination already holds `moved_inode`, roll forward `RemoveSrc` + `UpdateDirParent`;
+        // otherwise simply clear the aborted intent.
+        let self_shard = self.fsm.config().home_shard;
+        for (_k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_RENAME_INTENT)
+            .await?
+        {
+            if let Ok(intent) = serde_json::from_slice::<RenameIntentRecord>(&v)
+                && now_ms >= intent.expires_at_ms
+            {
+                let dst_h16 = dir_name_hash16(intent.dst_name.as_bytes());
+                let dst_installed = if intent.dst_partition_shard == self_shard {
+                    self.kv
+                        .get_dentry(
+                            self.cfs.dir_cf,
+                            intent.dst_parent,
+                            dst_h16,
+                            intent.dst_name.as_bytes(),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|e| e.inode_id == intent.moved_inode)
+                } else {
+                    self.call_remote_shard::<_, LookupDentryResp>(
+                        intent.dst_partition_shard,
+                        RpcOpCode::NsLookupDentry,
+                        false,
+                        &LookupReq {
+                            parent: intent.dst_parent,
+                            name: intent.dst_name.clone(),
+                        },
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.attr)
+                    .is_some_and(|a| a.inode_id == intent.moved_inode)
+                };
+
+                let mut can_clear = true;
+                if dst_installed {
+                    let rm_req = zulufs_common::CrossShardRenameCommitReq {
+                        action: zulufs_common::CrossShardRenameAction::RemoveSrc {
+                            intent_id: intent.intent_id,
+                            src_parent: intent.src_parent,
+                            src_name: intent.src_name.clone(),
+                            expected_inode: intent.moved_inode,
+                        },
+                    };
+                    let rm_ok = if intent.src_partition_shard == self_shard {
+                        self.cross_shard_rename_commit(rm_req).await.is_ok()
+                    } else {
+                        self.call_remote_shard::<_, zulufs_common::CrossShardRenameCommitResp>(
+                            intent.src_partition_shard,
+                            RpcOpCode::NsCrossShardRenameCommit,
+                            true,
+                            &rm_req,
+                        )
+                        .await
+                        .is_ok()
+                    };
+                    can_clear &= rm_ok;
+                    if rm_ok && intent.moved_file_type == FileType::Directory {
+                        let upd_req = zulufs_common::ApplyOutboxOpReq {
+                            item: zulufs_common::CrossShardOutboxItem {
+                                op_id: self.alloc_saga_id(),
+                                target_shard: intent.moved_inode.home_shard(),
+                                op: zulufs_common::CrossShardOutboxOp::UpdateDirParent {
+                                    dir_ino: intent.moved_inode,
+                                    new_parent: intent.dst_parent,
+                                },
+                            },
+                        };
+                        let upd_ok = if intent.moved_inode.home_shard() == self_shard {
+                            self.apply_outbox_op(upd_req).await.is_ok()
+                        } else {
+                            self.call_remote_shard::<_, ()>(
+                                intent.moved_inode.home_shard(),
+                                RpcOpCode::NsApplyOutboxOp,
+                                true,
+                                &upd_req,
+                            )
+                            .await
+                            .is_ok()
+                        };
+                        can_clear &= upd_ok;
+                    }
+                }
+                if can_clear {
+                    let _ = self
+                        .propose_internal(NamespaceCmd::ClearRenameIntent {
+                            intent_id: intent.intent_id,
+                        })
+                        .await;
+                    swept += 1;
+                }
+            }
+        }
+        let has_expired_trash = self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_TRASH)
+            .await?
+            .into_iter()
+            .any(|(_k, v)| {
+                serde_json::from_slice::<zulufs_common::TrashRecord>(&v)
+                    .is_ok_and(|r| now_ms >= r.expires_at_ms)
+            });
+        if has_expired_trash
+            && let Ok(resp) = self
+                .purge_trash(zulufs_common::PurgeTrashReq { op_id: None })
+                .await
+        {
+            swept += resp.purged as usize;
+        }
+        Ok(swept)
     }
 }

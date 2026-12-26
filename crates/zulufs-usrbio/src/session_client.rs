@@ -1829,6 +1829,270 @@ impl UsrbioClient {
         }
         Ok(total_bytes)
     }
+
+    /// Writes a `256-bit` `Chunk KV` block directly from raw pointer `src` (`src_len` bytes) into
+    /// USRBIO shared memory via volatile writes (`kv_namespace_id` is enforced daemon-side).
+    ///
+    /// # Safety
+    /// Caller must ensure `src` is valid for `src_len` readable bytes for the duration of this call.
+    pub unsafe fn chunk_kv_put_raw(
+        &self,
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        src: *const u8,
+        src_len: usize,
+        replicas: u8,
+    ) -> Result<usize> {
+        if src_len == 0 {
+            return Err(ZulufsError::InvalidArgument(
+                "chunk_kv_put_raw payload cannot be empty".into(),
+            ));
+        }
+        let slab_size = self.slab_size() as usize;
+        if src_len > slab_size {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "chunk_kv_put_raw len {src_len} exceeds USRBIO slab_size {slab_size}"
+            )));
+        }
+        let hi = (prefix_hash_128 >> 64) as u64;
+        let lo = prefix_hash_128 as u64;
+        let rep = u16::from(replicas.clamp(1, 3));
+        self.execute_op_with_writer(
+            UsrbioOp::ChunkKvPut,
+            rep,
+            model_layout_salt,
+            0,
+            src_len as u64,
+            hi,
+            lo,
+            Some(src_len),
+            |shm, slab_index| {
+                // SAFETY: caller guarantees `src` is readable for `src_len` bytes.
+                unsafe {
+                    shm.write_slab_from_raw_ptr_volatile(slab_index, 0, src, src_len)?;
+                }
+                Ok(src_len as u32)
+            },
+            |_shm, cqe| Ok(cqe.result_u64 as usize),
+        )
+    }
+
+    /// Reads a `256-bit` `Chunk KV` block directly into raw pointer `dst` (`dst_len` bytes) via
+    /// volatile reads (`0` Write slabs consumed!). Returns `Ok(Some(bytes_read))` or `Ok(None)` (`CacheMiss`).
+    ///
+    /// # Safety
+    /// Caller must ensure `dst` is valid for `dst_len` writable bytes for the duration of this call.
+    pub unsafe fn chunk_kv_get_into_raw(
+        &self,
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        dst: *mut u8,
+        dst_len: usize,
+        replicas: u8,
+    ) -> Result<Option<usize>> {
+        let slab_size = self.slab_size() as usize;
+        let max_len = dst_len.min(slab_size);
+        let hi = (prefix_hash_128 >> 64) as u64;
+        let lo = prefix_hash_128 as u64;
+        let rep = u16::from(replicas.clamp(1, 3));
+        self.execute_op(
+            UsrbioOp::ChunkKvGet,
+            rep,
+            model_layout_salt,
+            0,
+            max_len as u64,
+            hi,
+            lo,
+            None,
+            |shm, cqe| {
+                if cqe.aux_flags == 0 {
+                    return Ok(None);
+                }
+                let got = cqe.bytes_transferred as usize;
+                if got > dst_len {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "chunk_kv_get_into_raw payload {got} B exceeds dst_len {dst_len} B"
+                    )));
+                }
+                if got > 0 {
+                    // SAFETY: caller guarantees `dst` is writable for `dst_len >= got` bytes.
+                    unsafe {
+                        shm.read_slab_to_raw_ptr_volatile(cqe.slab_index, 0, dst, got)?;
+                    }
+                }
+                Ok(Some(got))
+            },
+        )
+    }
+
+    /// Batched `Chunk KV` lookup directly into per-item raw writable buffers (`dsts`).
+    ///
+    /// # Safety
+    /// Caller must ensure every `(ptr, len)` in `dsts` is valid for `len` writable bytes.
+    pub unsafe fn chunk_kv_batch_get_into_raw(
+        &self,
+        model_layout_salt: u64,
+        prefix_hashes: &[u128],
+        dsts: &[(*mut u8, usize)],
+        replicas: u8,
+    ) -> Result<Vec<Option<usize>>> {
+        if prefix_hashes.len() != dsts.len() {
+            return Err(ZulufsError::InvalidArgument(
+                "chunk_kv_batch_get_into_raw prefix_hashes and dsts length mismatch".into(),
+            ));
+        }
+        if prefix_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slab_size = self.slab_size() as usize;
+        let mut results = vec![None; prefix_hashes.len()];
+        let rep = u16::from(replicas.clamp(1, 3));
+
+        // Chunk batches so packed response (`sum(5 + dst_len)`) always fits inside `slab_size`.
+        let mut idx = 0usize;
+        while idx < prefix_hashes.len() {
+            let mut batch_end = idx;
+            let mut max_item_len = 0usize;
+            while batch_end < prefix_hashes.len() {
+                let item_len = dsts[batch_end].1;
+                let next_max = max_item_len.max(item_len);
+                let next_count = batch_end - idx + 1;
+                // Bridge fetches each item with `max_item_len`, so bound worst-case packed response
+                // `4 + next_count * (5 + next_max) <= slab_size` (`R1 P2-2`).
+                let worst_resp = 4usize
+                    .saturating_add(next_count.saturating_mul(5usize.saturating_add(next_max)));
+                let req_len = 4usize.saturating_add(next_count * 16);
+                if (worst_resp > slab_size || req_len > slab_size) && batch_end > idx {
+                    break;
+                }
+                if worst_resp > slab_size || req_len > slab_size {
+                    // Single item too large for batch framing -> dispatch direct `chunk_kv_get_into_raw`.
+                    break;
+                }
+                max_item_len = next_max;
+                batch_end += 1;
+            }
+            if batch_end == idx {
+                let (ptr, len) = dsts[idx];
+                // SAFETY: caller guarantees `(ptr, len)` is writable.
+                results[idx] = unsafe {
+                    self.chunk_kv_get_into_raw(
+                        model_layout_salt,
+                        prefix_hashes[idx],
+                        ptr,
+                        len,
+                        replicas,
+                    )?
+                };
+                idx += 1;
+                continue;
+            }
+
+            let count = batch_end - idx;
+            let mut req_buf = Vec::with_capacity(4 + count * 16);
+            req_buf.extend_from_slice(&(count as u32).to_le_bytes());
+            for &ph in &prefix_hashes[idx..batch_end] {
+                req_buf.extend_from_slice(&((ph >> 64) as u64).to_le_bytes());
+                req_buf.extend_from_slice(&(ph as u64).to_le_bytes());
+            }
+
+            let batch_dsts = &dsts[idx..batch_end];
+            let batch_res = self.execute_op(
+                UsrbioOp::ChunkKvBatchGet,
+                rep,
+                model_layout_salt,
+                0,
+                max_item_len as u64,
+                count as u64,
+                0,
+                Some(&req_buf),
+                |shm, cqe| {
+                    let total = cqe.bytes_transferred as usize;
+                    let mut raw = vec![0u8; total];
+                    if total > 0 {
+                        shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
+                    }
+                    if raw.len() < 4 {
+                        return Err(ZulufsError::Codec("short ChunkKvBatchGet resp".into()));
+                    }
+                    let resp_count = u32::from_le_bytes(raw[0..4].try_into().expect("4")) as usize;
+                    if resp_count != count {
+                        return Err(ZulufsError::Codec(format!(
+                            "ChunkKvBatchGet count {resp_count} != {count}"
+                        )));
+                    }
+                    let mut pos = 4usize;
+                    let mut out = Vec::with_capacity(count);
+                    for &(dst_ptr, dst_len) in batch_dsts {
+                        if pos + 5 > raw.len() {
+                            return Err(ZulufsError::Codec(
+                                "truncated ChunkKvBatchGet item header".into(),
+                            ));
+                        }
+                        let hit = raw[pos] != 0;
+                        let item_len =
+                            u32::from_le_bytes(raw[pos + 1..pos + 5].try_into().expect("4"))
+                                as usize;
+                        pos += 5;
+                        if !hit {
+                            out.push(None);
+                            continue;
+                        }
+                        if pos + item_len > raw.len() {
+                            return Err(ZulufsError::Codec(
+                                "truncated ChunkKvBatchGet item payload".into(),
+                            ));
+                        }
+                        if item_len > dst_len {
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "ChunkKvBatchGet item {item_len} B exceeds dst_len {dst_len} B"
+                            )));
+                        }
+                        if item_len > 0 {
+                            // SAFETY: caller guarantees `dst_ptr` is writable for `dst_len >= item_len`
+                            // bytes; volatile byte copy avoids creating `&mut [u8]` over GIL-released buffers.
+                            unsafe {
+                                for (k, &byte) in raw[pos..pos + item_len].iter().enumerate() {
+                                    std::ptr::write_volatile(dst_ptr.add(k), byte);
+                                }
+                            }
+                        }
+                        pos += item_len;
+                        out.push(Some(item_len));
+                    }
+                    Ok(out)
+                },
+            )?;
+            for (k, val) in batch_res.into_iter().enumerate() {
+                results[idx + k] = val;
+            }
+            idx = batch_end;
+        }
+        Ok(results)
+    }
+
+    /// Deletes a `256-bit` `Chunk KV` block (`0` Write slabs consumed!).
+    pub fn chunk_kv_delete(
+        &self,
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        replicas: u8,
+    ) -> Result<bool> {
+        let hi = (prefix_hash_128 >> 64) as u64;
+        let lo = prefix_hash_128 as u64;
+        let rep = u16::from(replicas.clamp(1, 3));
+        self.execute_op(
+            UsrbioOp::ChunkKvDelete,
+            rep,
+            model_layout_salt,
+            0,
+            0,
+            hi,
+            lo,
+            None,
+            |_shm, cqe| Ok(cqe.result_u64 != 0),
+        )
+    }
 }
 
 impl Drop for UsrbioClient {

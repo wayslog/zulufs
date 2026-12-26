@@ -64,10 +64,40 @@ pub struct PrewarmSessionMeta {
     pub ring_config: SessionRingConfig,
 }
 
+/// Hard partition separating Read slabs from Write slabs so a write burst can never starve reads.
+/// Defined in pure-`serde` `scm_rights` (zero `tokio`) so `--no-default-features` stays lean (`R2 P0-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SlabPoolKind {
+    Read,
+    Write,
+}
+
+/// Daemon-side lifecycle state of one shared-memory slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlabState {
+    Free { last_generation: u32 },
+    LeasedToClient { generation: u32 },
+    InFlight { generation: u32 },
+    CompletedAwaitingClientRelease { generation: u32 },
+    Quarantined { generation: u32, quarantine_id: u64 },
+}
+
+/// Serializable snapshot of a session's [`SlabAllocator`] transferred at cutover (`ADR-0007`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlabAllocatorSnapshot {
+    pub read_slab_count: u32,
+    pub write_slab_count: u32,
+    pub states: Vec<SlabState>,
+}
+
 /// Cursor snapshot transferred alongside live `session_sock_fd` at cutover (`ADR-0007`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffSessionCursor {
     pub session_id: u64,
+    #[serde(default)]
+    pub client_pid: u32,
+    #[serde(default)]
+    pub next_session_id: u64,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
     pub ring_config: SessionRingConfig,
@@ -75,6 +105,8 @@ pub struct HandoffSessionCursor {
     pub cq_tail: u64,
     pub free_write_tail: u64,
     pub return_read_head: u64,
+    #[serde(default)]
+    pub allocator_snapshot: SlabAllocatorSnapshot,
 }
 
 /// Marks `fd` with `FD_CLOEXEC`.

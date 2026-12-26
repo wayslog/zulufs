@@ -4,8 +4,10 @@
 //! (`ADR-0004`, `ADR-0006`, `P0-3`, `P0-4`, `P0-5`, `P1-7`).
 
 use std::ffi::CStr;
+use std::fs::File;
 use std::future::Future;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::pin::Pin;
@@ -690,9 +692,27 @@ impl FileSystem for ZulufsFuseFs {
     }
 }
 
+/// Pre-constructed Linux `FuseSession` created during the `Start-Before-Drain` pre-warm window
+/// while the outgoing Mount Daemon is still serving `/dev/fuse` (`R4 P0-1`), preventing any
+/// `canonicalize()`/`is_dir()` self-deadlock on the mountpoint during the `< 50 ms` cutover!
+pub struct StandbyFuseSession {
+    session: FuseSession,
+}
+
+impl StandbyFuseSession {
+    pub fn prepare_during_prewarm(mountpoint: &Path) -> Result<Self> {
+        let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false).map_err(|e| {
+            ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}")))
+        })?;
+        session.set_allow_other(false);
+        Ok(Self { session })
+    }
+}
+
 /// Live handle to a mounted Linux `/dev/fuse` filesystem and its dedicated OS worker threads.
 pub struct FuseMountHandle {
-    session: FuseSession,
+    session: ManuallyDrop<FuseSession>,
+    detached: bool,
     notifier: Arc<KernelFuseNotifier>,
     notify_thread: Option<JoinHandle<()>>,
     worker_threads: Vec<JoinHandle<()>>,
@@ -710,6 +730,28 @@ impl FuseMountHandle {
         }
     }
 
+    /// Clones `/dev/fuse` FD for registration with `zulufs-fd-holder` (`ADR-0007`).
+    pub fn try_clone_fuse_fd(&self) -> Result<OwnedFd> {
+        let f = self
+            .session
+            .get_fuse_file()
+            .ok_or_else(|| ZulufsError::Io(io::Error::other("FuseSession missing /dev/fuse fd")))?
+            .try_clone()?;
+        Ok(OwnedFd::from(f))
+    }
+
+    /// Detaches `/dev/fuse` for `< 50 ms` `SIGHUP` graceful handoff WITHOUT calling `umount()`!
+    /// Swaps the session's inner file to `/dev/null` so the outgoing daemon releases its `/dev/fuse`
+    /// descriptor immediately and `FuseSession::drop` never unmounts the live mountpoint (`R4 P2-2`).
+    pub fn detach_for_handoff(mut self) -> Result<OwnedFd> {
+        self.stop_threads();
+        let cloned = self.try_clone_fuse_fd()?;
+        let devnull = File::open("/dev/null")?;
+        self.session.set_fuse_file(devnull);
+        self.detached = true;
+        Ok(cloned)
+    }
+
     pub fn unmount(mut self) -> Result<()> {
         self.stop_threads();
         self.session
@@ -722,25 +764,21 @@ impl FuseMountHandle {
 impl Drop for FuseMountHandle {
     fn drop(&mut self) {
         self.stop_threads();
+        if !self.detached {
+            // SAFETY: `self.session` is never accessed again and is dropped at most once when `!detached`.
+            unsafe {
+                ManuallyDrop::drop(&mut self.session);
+            }
+        }
     }
 }
 
-/// Mounts `vfs` onto `mountpoint` via `/dev/fuse` (`fuse-backend-rs`), spawns `threads` dedicated
-/// OS worker threads (NEVER Tokio workers, `P1-7`), and registers [`KernelFuseNotifier`] on
-/// `vfs.client().coherence()`.
-pub fn mount_and_serve_fuse(
+fn spawn_fuse_workers(
     vfs: Arc<ZulufsVfs>,
-    mountpoint: &Path,
+    session: FuseSession,
     threads: usize,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
-    let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
-        .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
-    session.set_allow_other(false);
-    session.mount().map_err(|e| {
-        ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
-    })?;
-
     let notify_fd = session
         .get_fuse_file()
         .ok_or_else(|| {
@@ -753,7 +791,8 @@ pub fn mount_and_serve_fuse(
     let fs = ZulufsFuseFs::new(vfs, rt);
     let server = Arc::new(Server::new(fs));
     let mut handle = FuseMountHandle {
-        session,
+        session: ManuallyDrop::new(session),
+        detached: false,
         notifier,
         notify_thread: Some(notify_thread),
         worker_threads: Vec::with_capacity(threads.max(1)),
@@ -781,4 +820,47 @@ pub fn mount_and_serve_fuse(
         .register_fuse_invalidator(Arc::clone(&handle.notifier) as Arc<dyn FuseInvalidator>);
 
     Ok(handle)
+}
+
+/// Mounts `vfs` onto `mountpoint` via `/dev/fuse` (`fuse-backend-rs`), spawns `threads` dedicated
+/// OS worker threads (NEVER Tokio workers, `P1-7`), and registers [`KernelFuseNotifier`] on
+/// `vfs.client().coherence()`.
+pub fn mount_and_serve_fuse(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    threads: usize,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
+    let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
+        .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
+    session.set_allow_other(false);
+    session.mount().map_err(|e| {
+        ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
+    })?;
+    spawn_fuse_workers(vfs, session, threads, rt)
+}
+
+/// Adopts an already-mounted `/dev/fuse` FD claimed from `zulufs-fd-holder` onto a pre-warmed
+/// [`StandbyFuseSession`], enforcing `O_NONBLOCK` (`F_GETFL`/`F_SETFL | O_NONBLOCK`) before
+/// attaching worker channels (`ADR-0007`, `R4 P0-1`).
+pub fn adopt_and_serve_fuse(
+    vfs: Arc<ZulufsVfs>,
+    mut prepared: StandbyFuseSession,
+    fuse_fd: OwnedFd,
+    threads: usize,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
+    let raw = fuse_fd.as_raw_fd();
+    // SAFETY: `fcntl(F_GETFL/F_SETFL)` modifies file status flags on the owned `/dev/fuse` fd.
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL);
+        if flags < 0 {
+            return Err(ZulufsError::Io(io::Error::last_os_error()));
+        }
+        if libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(ZulufsError::Io(io::Error::last_os_error()));
+        }
+    }
+    prepared.session.set_fuse_file(File::from(fuse_fd));
+    spawn_fuse_workers(vfs, prepared.session, threads, rt)
 }

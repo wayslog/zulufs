@@ -19,7 +19,10 @@ use tempfile::TempDir;
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HostId, TargetId};
-use zulufs_fuse::{UsrbioBridgeConfig, UsrbioClientBridge};
+use zulufs_fuse::{
+    FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator, UsrbioBridgeConfig,
+    UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig, validate_fuse_uring_options,
+};
 use zulufs_io::IoDriver;
 use zulufs_kv::MemoryEngine;
 use zulufs_meta::{MetaServer, MetaServerConfig, PlacementConfig};
@@ -59,6 +62,21 @@ struct MountCli {
     /// Optional file path written atomically with `READY\n` once USRBIO/FUSE are accepting requests.
     #[arg(long)]
     ready_file: Option<PathBuf>,
+    /// Optional `zulufs-fd-holder` UNIX socket for live `/dev/fuse` FD handoff across `SIGHUP` upgrades.
+    #[arg(long)]
+    fd_holder_sock: Option<PathBuf>,
+    /// Optional standby upgrade UNIX socket: launch in standby mode adopting live state from outgoing.
+    #[arg(long)]
+    standby_upgrade_sock: Option<PathBuf>,
+    /// Optional outgoing upgrade UNIX socket used on `SIGHUP` to hand off live state to a standby daemon.
+    #[arg(long)]
+    outgoing_upgrade_sock: Option<PathBuf>,
+    /// Optional path to CRC32C-verified `GracefulHandoffMarker` file for `SIGHUP` upgrade handoff.
+    #[arg(long)]
+    handoff_marker: Option<PathBuf>,
+    /// Enable optional Linux 6.14+ `FUSE_URING` transport (mutually exclusive with `--fd-holder-sock`, `ADR-0007`).
+    #[arg(long, default_value_t = false)]
+    fuse_uring: bool,
     /// Boot a self-contained in-process Meta + Storage test cluster (for out-of-process SDK tests).
     #[arg(long, default_value_t = false)]
     embedded_test_cluster: bool,
@@ -152,25 +170,40 @@ fn write_ready_file_atomic(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonSignal {
+    Shutdown,
+    UpgradeHup,
+}
+
+async fn wait_for_daemon_signal() -> DaemonSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = tokio::signal::ctrl_c() => DaemonSignal::Shutdown,
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     let _ = s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            } => DaemonSignal::Shutdown,
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => DaemonSignal::UpgradeHup,
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        DaemonSignal::Shutdown
     }
 }
 
@@ -178,6 +211,11 @@ async fn wait_for_shutdown_signal() {
 async fn main() -> ExitCode {
     init_cli_tracing();
     let args = MountCli::parse();
+
+    if let Err(err) = validate_fuse_uring_options(args.fuse_uring, args.fd_holder_sock.as_deref()) {
+        eprintln!("zulufs-mount option error: {err}");
+        return ExitCode::FAILURE;
+    }
 
     let (embedded, meta_endpoints): (Option<EmbeddedCluster>, Vec<EndpointAddr>) = if args
         .embedded_test_cluster
@@ -214,79 +252,190 @@ async fn main() -> ExitCode {
     ccfg.l1_cache = l1_cache;
     ccfg.negative_dentry_ttl = Duration::from_millis(args.negative_dentry_ttl_ms);
 
-    let client = match ZulufsClient::connect(ccfg).await {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("zulufs-mount failed to connect ZulufsClient: {e}");
-            if let Some(emb) = embedded {
-                emb.shutdown().await;
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-
     let canonical_mp = args
         .mountpoint
         .as_ref()
         .map(|mp| mp.canonicalize().unwrap_or_else(|_| mp.clone()));
 
-    let bridge = UsrbioClientBridge::new(
-        Arc::clone(&client),
-        UsrbioBridgeConfig {
-            mountpoint: canonical_mp.clone(),
-            ..UsrbioBridgeConfig::default()
-        },
-    );
-
-    let dcfg = UsrbioDaemonConfig::new(args.usrbio_sock.clone());
-    let daemon = match UsrbioDaemon::start(
-        dcfg,
-        Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
-        Arc::clone(client.router().transport()),
-    )
-    .await
-    {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("zulufs-mount failed to start UsrbioDaemon: {e}");
-            client.shutdown();
-            if let Some(emb) = embedded {
-                emb.shutdown().await;
-            }
-            return ExitCode::FAILURE;
-        }
+    let vfs_cfg = ZulufsVfsConfig {
+        mountpoint_prefix: canonical_mp.clone(),
+        ..ZulufsVfsConfig::default()
     };
+    let bridge_cfg = UsrbioBridgeConfig {
+        mountpoint: canonical_mp.clone(),
+        ..UsrbioBridgeConfig::default()
+    };
+    let dcfg = UsrbioDaemonConfig::new(args.usrbio_sock.clone());
 
     #[cfg(target_os = "linux")]
-    let fuse_handle = if let Some(ref mp) = args.mountpoint {
-        let vfs = zulufs_fuse::ZulufsVfs::new(
-            Arc::clone(&client),
-            zulufs_fuse::ZulufsVfsConfig {
-                mountpoint_prefix: canonical_mp.clone(),
-                ..zulufs_fuse::ZulufsVfsConfig::default()
-            },
-        );
-        match zulufs_fuse::mount_and_serve_fuse(
-            vfs,
-            mp,
-            args.fuse_threads,
-            tokio::runtime::Handle::current(),
-        ) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("zulufs-mount failed to mount FUSE at {}: {e}", mp.display());
-                daemon.shutdown().await;
-                client.shutdown();
-                if let Some(emb) = embedded {
-                    emb.shutdown().await;
+    let mut fd_holder_client: Option<FdHolderClient> = None;
+    #[cfg(not(target_os = "linux"))]
+    let fd_holder_client: Option<FdHolderClient> = None;
+
+    #[cfg(target_os = "linux")]
+    let mut prewarmed_fuse_session: Option<zulufs_fuse::StandbyFuseSession> = None;
+
+    let (client, vfs, bridge, daemon, adopted_standby) =
+        if let Some(ref upg_sock) = args.standby_upgrade_sock {
+            #[cfg(target_os = "linux")]
+            if let Some(ref mp) = args.mountpoint {
+                match zulufs_fuse::StandbyFuseSession::prepare_during_prewarm(mp) {
+                    Ok(prep) => prewarmed_fuse_session = Some(prep),
+                    Err(e) => {
+                        eprintln!("zulufs-mount standby FuseSession prewarm failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
-                return ExitCode::FAILURE;
+            }
+
+            let stream = match std::os::unix::net::UnixStream::connect(upg_sock) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!(
+                        "zulufs-mount standby failed to connect upgrade socket {}: {e}",
+                        upg_sock.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            match MountUpgradeCoordinator::execute_standby_adopt(
+                &stream, ccfg, vfs_cfg, bridge_cfg, dcfg,
+            )
+            .await
+            {
+                Ok((c, v, b, d, _adopted)) => (c, v, b, d, true),
+                Err(e) => {
+                    eprintln!("zulufs-mount standby adoption failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            let client = match ZulufsClient::connect(ccfg).await {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("zulufs-mount failed to connect ZulufsClient: {e}");
+                    if let Some(emb) = embedded {
+                        emb.shutdown().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            let vfs = ZulufsVfs::new(Arc::clone(&client), vfs_cfg);
+            let bridge = UsrbioClientBridge::new(Arc::clone(&client), bridge_cfg);
+            let daemon = match UsrbioDaemon::start(
+                dcfg,
+                Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
+                Arc::clone(client.router().transport()),
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("zulufs-mount failed to start UsrbioDaemon: {e}");
+                    client.shutdown();
+                    if let Some(emb) = embedded {
+                        emb.shutdown().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            (client, vfs, bridge, daemon, false)
+        };
+
+    #[cfg(target_os = "linux")]
+    let mut fuse_handle = if let Some(ref mp) = args.mountpoint {
+        let resolved_marker = args.handoff_marker.clone().or_else(|| {
+            args.standby_upgrade_sock
+                .as_ref()
+                .map(|p| p.with_extension("handoff.marker"))
+        });
+        if adopted_standby
+            && let (Some(prep), Some(holder_sock), Some(marker)) = (
+                prewarmed_fuse_session.take(),
+                args.fd_holder_sock.as_deref(),
+                resolved_marker.as_deref(),
+            )
+        {
+            match FdHolderClient::claim_fuse_fd(holder_sock, marker).and_then(|(hc, fuse_fd)| {
+                fd_holder_client = Some(hc);
+                zulufs_fuse::adopt_and_serve_fuse(
+                    Arc::clone(&vfs),
+                    prep,
+                    fuse_fd,
+                    args.fuse_threads,
+                    tokio::runtime::Handle::current(),
+                )
+            }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("zulufs-mount standby FUSE adoption failed: {e}");
+                    daemon.shutdown().await;
+                    client.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            match zulufs_fuse::mount_and_serve_fuse(
+                Arc::clone(&vfs),
+                mp,
+                args.fuse_threads,
+                tokio::runtime::Handle::current(),
+            ) {
+                Ok(h) => {
+                    if let Some(holder_sock) = args.fd_holder_sock.as_deref() {
+                        use std::os::fd::AsRawFd;
+                        let reg_res = h.try_clone_fuse_fd().and_then(|dup_fd| {
+                            let mut last_err = None;
+                            for _ in 0..10 {
+                                match FdHolderClient::register_fuse_fd(
+                                    holder_sock,
+                                    dup_fd.as_raw_fd(),
+                                ) {
+                                    Ok(hc) => return Ok(hc),
+                                    Err(err) => {
+                                        last_err = Some(err);
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                }
+                            }
+                            Err(last_err.expect("at least one attempt"))
+                        });
+                        match reg_res {
+                            Ok(hc) => fd_holder_client = Some(hc),
+                            Err(err) => {
+                                eprintln!(
+                                    "zulufs-mount failed to register /dev/fuse with --fd-holder-sock {}: {err}",
+                                    holder_sock.display()
+                                );
+                                let _ = h.unmount();
+                                daemon.shutdown().await;
+                                client.shutdown();
+                                if let Some(emb) = embedded {
+                                    emb.shutdown().await;
+                                }
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("zulufs-mount failed to mount FUSE at {}: {e}", mp.display());
+                    daemon.shutdown().await;
+                    client.shutdown();
+                    if let Some(emb) = embedded {
+                        emb.shutdown().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
             }
         }
     } else {
         None
     };
 
+    #[cfg(not(target_os = "linux"))]
+    let _ = adopted_standby;
     #[cfg(not(target_os = "linux"))]
     if let Some(ref mp) = args.mountpoint {
         eprintln!(
@@ -314,7 +463,101 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    wait_for_shutdown_signal().await;
+    loop {
+        let sig = wait_for_daemon_signal().await;
+        if sig == DaemonSignal::Shutdown {
+            break;
+        }
+        let Some(ref upg_sock) = args.outgoing_upgrade_sock else {
+            continue;
+        };
+        let marker_path = args
+            .handoff_marker
+            .clone()
+            .unwrap_or_else(|| upg_sock.with_extension("handoff.marker"));
+        let _ = std::fs::remove_file(upg_sock);
+        let listener = match tokio::net::UnixListener::bind(upg_sock) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!(
+                    "zulufs-mount failed to bind outgoing upgrade socket {}: {err}",
+                    upg_sock.display()
+                );
+                continue;
+            }
+        };
+        let accept_stream = tokio::select! {
+            res = listener.accept() => match res {
+                Ok((s, _)) => Some(s),
+                Err(err) => {
+                    eprintln!("zulufs-mount upgrade accept failed: {err}");
+                    None
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                eprintln!("zulufs-mount timed out waiting for standby upgrade connection");
+                None
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = std::fs::remove_file(upg_sock);
+                break;
+            }
+        };
+        drop(listener);
+        let Some(tokio_stream) = accept_stream else {
+            let _ = std::fs::remove_file(upg_sock);
+            continue;
+        };
+        let std_stream = match tokio_stream.into_std() {
+            Ok(s) => {
+                let _ = s.set_nonblocking(false);
+                s
+            }
+            Err(err) => {
+                eprintln!("zulufs-mount upgrade socket conversion failed: {err}");
+                let _ = std::fs::remove_file(upg_sock);
+                continue;
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        let mut fuse_detached = false;
+        #[cfg(not(target_os = "linux"))]
+        let fuse_detached = false;
+        let handoff_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+            &std_stream,
+            &client,
+            &vfs,
+            &bridge,
+            &daemon,
+            Duration::from_secs(1),
+            || {
+                #[cfg(target_os = "linux")]
+                if let Some(h) = fuse_handle.take() {
+                    h.detach_for_handoff()?;
+                    fuse_detached = true;
+                }
+                let marker = GracefulHandoffMarker::new(client.session_id());
+                let (_, crc) = marker.write_atomic(&marker_path)?;
+                if let Some(ref hc) = fd_holder_client {
+                    hc.mark_graceful(crc, &marker_path)?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(upg_sock);
+        match handoff_res {
+            Ok(_) => return ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("zulufs-mount outgoing handoff failed: {err}");
+                if fuse_detached {
+                    break;
+                }
+                continue;
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     if let Some(h) = fuse_handle {

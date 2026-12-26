@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
     AllocView, BeginTailLearnerSyncReq, ChainTable, CompleteProbationReq, DecommissionTargetReq,
-    DetachTailLearnerReq, PromoteTailLearnerReq, RegisterTargetReq, ReportFatalIoReq,
-    ReportHealthAndWitnessReq, TargetId, TryPivotRebuildReq,
+    DetachTailLearnerReq, HomeShardId, PlacementRegisterShardReq, PromoteTailLearnerReq,
+    RegisterTargetReq, ReportFatalIoReq, ReportHealthAndWitnessReq, TargetId, TryPivotRebuildReq,
 };
 
 use crate::placement::fault_state::{FaultConfig, FaultTrackerState};
@@ -60,6 +60,7 @@ pub enum PlacementCmd {
     BeginTailLearnerSync(BeginTailLearnerSyncReq),
     PromoteTailLearner(PromoteTailLearnerReq),
     DecommissionTarget(DecommissionTargetReq),
+    RegisterShard(PlacementRegisterShardReq),
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.
@@ -74,6 +75,9 @@ pub struct PlacementState {
     /// Five-state fault isolation, `RFC 7196`, `Perseus`, `Panorama`, and `4-Gate` pivot state.
     #[serde(default)]
     pub fault: FaultTrackerState,
+    /// Multi-Raft `NamespaceGroup` shard routing map (`HomeShardId -> Vec<endpoint>`).
+    #[serde(default)]
+    pub shard_routes: BTreeMap<HomeShardId, Vec<String>>,
     /// Cached immutable `AllocView`s indexed by `alloc_view_id`.
     #[serde(skip)]
     pub alloc_views: BTreeMap<u32, AllocView>,

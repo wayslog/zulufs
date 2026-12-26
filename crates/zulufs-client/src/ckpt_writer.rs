@@ -111,7 +111,10 @@ impl CheckpointWriter {
                 "CheckpointWriter poisoned after prior error; call abort()".into(),
             ));
         }
-        if !self.session.is_locally_writable() {
+        if !self
+            .session
+            .is_locally_writable_for(self.inode_id.home_shard())
+        {
             return Err(ZulufsError::ClientLeaseExpired {
                 session_id: self.session.session_id(),
             });
@@ -160,8 +163,8 @@ impl CheckpointWriter {
         }
         let res: ReserveChunksResp = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                self.inode_id.home_shard(),
                 RpcOpCode::NsReserveChunks,
                 true,
                 &ReserveChunksReq {
@@ -325,8 +328,8 @@ impl CheckpointWriter {
         });
         let _: InodeAttr = self
             .router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                self.inode_id.home_shard(),
                 RpcOpCode::NsCommitWriteBarrier,
                 true,
                 &CommitWriteBarrierReq {
@@ -357,24 +360,38 @@ impl CheckpointWriter {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
-        let attr: InodeAttr = self
+        let dst_shard = self
             .router
-            .call_meta(
-                false,
-                RpcOpCode::NsSealAndAtomicRename,
-                true,
-                &SealAndAtomicRenameReq {
-                    session_id: self.session.session_id(),
-                    handle_id: self.handle_id,
-                    tmp_parent: self.tmp_parent,
-                    tmp_name: self.tmp_name.clone(),
-                    dst_parent,
-                    dst_name: dst_name.to_owned(),
-                    final_size,
-                    observed_truncate_seq: obs_tseq,
-                },
-            )
-            .await?;
+            .resolve_dir_partition_shard(dst_parent, dst_name, false)
+            .await
+            .unwrap_or_else(|_| dst_parent.home_shard());
+        let req = SealAndAtomicRenameReq {
+            session_id: self.session.session_id(),
+            handle_id: self.handle_id,
+            tmp_parent: self.tmp_parent,
+            tmp_name: self.tmp_name.clone(),
+            dst_parent,
+            dst_name: dst_name.to_owned(),
+            final_size,
+            observed_truncate_seq: obs_tseq,
+        };
+        let attr: InodeAttr = match self
+            .router
+            .call_meta_shard(dst_shard, RpcOpCode::NsSealAndAtomicRename, true, &req)
+            .await
+        {
+            Ok(a) => a,
+            Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
+                let fresh = self
+                    .router
+                    .resolve_dir_partition_shard(dst_parent, dst_name, true)
+                    .await?;
+                self.router
+                    .call_meta_shard(fresh, RpcOpCode::NsSealAndAtomicRename, true, &req)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
         self.coherence
             .on_entry_renamed(
@@ -401,8 +418,8 @@ impl CheckpointWriter {
         };
         let _ = self
             .router
-            .call_meta::<_, ()>(
-                false,
+            .call_meta_shard::<_, ()>(
+                self.inode_id.home_shard(),
                 RpcOpCode::NsCloseFile,
                 true,
                 &CloseFileReq {
@@ -415,10 +432,15 @@ impl CheckpointWriter {
                 },
             )
             .await;
+        let unlink_shard = self
+            .router
+            .resolve_dir_partition_shard(self.tmp_parent, &self.tmp_name, false)
+            .await
+            .unwrap_or_else(|_| self.tmp_parent.home_shard());
         let _ = self
             .router
-            .call_meta::<_, ()>(
-                false,
+            .call_meta_shard::<_, ()>(
+                unlink_shard,
                 RpcOpCode::NsUnlink,
                 true,
                 &UnlinkReq {

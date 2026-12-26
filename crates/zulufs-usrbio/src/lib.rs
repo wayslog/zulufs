@@ -26,6 +26,7 @@ pub use ring_abi::{
 };
 pub use scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
+    SlabAllocatorSnapshot, SlabPoolKind, SlabState, recv_framed_with_fd, send_framed_with_fd,
 };
 pub use session_client::{ReadRangeItem, UsrbioClient, UsrbioClientConfig};
 
@@ -37,4 +38,4 @@ pub use session_daemon::{
     UsrbioRequest, UsrbioResponse,
 };
 #[cfg(feature = "daemon")]
-pub use slab_lease::{SlabAllocator, SlabLease, SlabPoolKind, SlabState};
+pub use slab_lease::{SlabAllocator, SlabLease};

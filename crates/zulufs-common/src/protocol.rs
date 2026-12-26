@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZulufsError};
-use crate::ids::{ChainEpoch, ChainId, ChunkVersion, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq};
+use crate::ids::{
+    ChainEpoch, ChainId, ChunkVersion, HomeShardId, SUBBLOCKS_PER_CHUNK, SliceId, SliceSeq,
+};
 
 /// Wire frame magic bytes (`"ZULU"` = `0x5A55_4C55`).
 pub const WIRE_FRAME_MAGIC: u32 = 0x5A55_4C55;
@@ -25,6 +27,8 @@ pub const WIRE_FLAG_IS_ERROR: u32 = 1 << 3;
 pub const WIRE_FLAG_MUTATING: u32 = 1 << 4;
 /// Header flag: request was replayed over `TcpTransport` after RDMA circuit-breaker failover.
 pub const WIRE_FLAG_TCP_FALLBACK: u32 = 1 << 5;
+/// Header flag: upper 32 bits of `reserved` carry an explicit `HomeShardId` for Multi-Raft `Ns*` routing.
+pub const WIRE_FLAG_HAS_TARGET_SHARD: u32 = 1 << 6;
 
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
 pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;
@@ -123,6 +127,24 @@ impl WireFrameHeader {
             None
         } else {
             Some(ChainId((self.reserved & 0xFFFF_FFFF) as u32))
+        }
+    }
+
+    /// Attaches a Multi-Raft [`HomeShardId`] in the upper 32 bits of `reserved` for O(1) `Ns*` routing.
+    #[inline]
+    pub const fn with_target_shard(mut self, shard: HomeShardId) -> Self {
+        self.flags |= WIRE_FLAG_HAS_TARGET_SHARD;
+        self.reserved = (self.reserved & 0x0000_0000_FFFF_FFFF) | ((shard.0 as u64) << 32);
+        self
+    }
+
+    /// Returns the explicit [`HomeShardId`] carried in this frame header, if set.
+    #[inline]
+    pub const fn target_shard(&self) -> Option<HomeShardId> {
+        if (self.flags & WIRE_FLAG_HAS_TARGET_SHARD) == 0 {
+            None
+        } else {
+            Some(HomeShardId(((self.reserved >> 32) & 0xFFFF) as u16))
         }
     }
 

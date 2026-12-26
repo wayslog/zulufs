@@ -1056,7 +1056,7 @@ impl EphemeralFifoRing {
         let min_live = self.write_cursor_block.saturating_sub(self.total_4k_blocks);
         if min_live > 0 && self.entries.len() > 64 {
             self.entries
-                .retain(|_, v| v.ring_generation_block >= min_live);
+                .retain(|_, v| v.fifo_ring_gen().is_some_and(|g| g >= min_live));
         }
 
         Ok(EphemeralRingSlot {
@@ -1070,8 +1070,11 @@ impl EphemeralFifoRing {
     /// Records a newly written ephemeral entry in RAM if its ring generation is at least as new
     /// as any existing entry for `key`. Returns `true` if `meta` was installed.
     pub fn record_entry(&mut self, key: EphemeralKey, meta: EphemeralEntryMeta) -> bool {
+        let Some(new_gen) = meta.fifo_ring_gen() else {
+            return false;
+        };
         if let Some(existing) = self.entries.get(&key)
-            && existing.ring_generation_block > meta.ring_generation_block
+            && existing.fifo_ring_gen().is_some_and(|g| g > new_gen)
         {
             return false;
         }
@@ -1081,9 +1084,9 @@ impl EphemeralFifoRing {
 
     /// Looks up a live (non-overwritten) ephemeral entry in RAM.
     pub fn get_live(&self, key: &EphemeralKey) -> Option<EphemeralEntryMeta> {
-        let meta = *self.entries.get(key)?;
-        if self.is_entry_live(&meta) {
-            Some(meta)
+        let meta = self.entries.get(key)?;
+        if self.is_entry_live(meta) {
+            Some(meta.clone())
         } else {
             None
         }
@@ -1097,8 +1100,184 @@ impl EphemeralFifoRing {
     /// Checks whether `meta`'s ring blocks have not yet been overwritten by FIFO wrap-around.
     #[inline]
     pub const fn is_entry_live(&self, meta: &EphemeralEntryMeta) -> bool {
-        self.write_cursor_block
-            .saturating_sub(meta.ring_generation_block)
-            <= self.total_4k_blocks
+        match meta.fifo_ring_gen() {
+            Some(gen_blk) => {
+                self.write_cursor_block.saturating_sub(gen_blk) <= self.total_4k_blocks
+            }
+            None => false,
+        }
+    }
+}
+
+/// Pure-RAM `2 MiB` slot allocator for large (`>= 2 MiB`) ephemeral blocks on segregated
+/// `SegmentRole::Ephemeral` files (`ephemeral_segment_path(slice_id, 1+)`, `0` RocksDB WAL writes).
+#[derive(Debug)]
+pub struct EphemeralLargeSlotAllocator {
+    slice_id: SliceId,
+    segment_id: u16,
+    total_units_2m: u16,
+    used_units: Vec<bool>,
+    fifo_order: std::collections::VecDeque<(EphemeralKey, u64)>,
+    next_seq: u64,
+    entries: HashMap<EphemeralKey, (u64, EphemeralEntryMeta)>,
+}
+
+impl EphemeralLargeSlotAllocator {
+    /// Creates an empty RAM-only `2 MiB` ephemeral slot allocator backed by `segment_id >= 1`.
+    pub fn new(slice_id: SliceId, segment_bytes: u64) -> Self {
+        let units =
+            (segment_bytes / zulufs_common::SUBBLOCK_SIZE_BYTES as u64).clamp(4, 1024) as u16;
+        Self {
+            slice_id,
+            segment_id: 1,
+            total_units_2m: units,
+            used_units: vec![false; units as usize],
+            fifo_order: std::collections::VecDeque::new(),
+            next_seq: 1,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Total byte capacity of the segregated large-ephemeral segment file (`segment_id = 1`).
+    #[inline]
+    pub const fn segment_bytes(&self) -> u64 {
+        self.total_units_2m as u64 * zulufs_common::SUBBLOCK_SIZE_BYTES as u64
+    }
+
+    /// Segregated ephemeral segment ID (`>= 1`, distinct from `Fifo4K` segment `0`).
+    #[inline]
+    pub const fn segment_id(&self) -> u16 {
+        self.segment_id
+    }
+
+    /// Phase 1 of two-phase `Slot2M64M` write (`R1 P0-2`): reserves `ceil(byte_len / 2 MiB)` units
+    /// in pure RAM (FIFO-evicting oldest published entries if full) WITHOUT publishing `key` into
+    /// `self.entries`, so concurrent readers can NEVER read unwritten disk units!
+    pub fn reserve_units(
+        &mut self,
+        byte_len: usize,
+    ) -> Result<(u16, Vec<ExtentRun>, Vec<EphemeralKey>)> {
+        let need = byte_len.max(1).div_ceil(zulufs_common::SUBBLOCK_SIZE_BYTES);
+        if need > self.total_units_2m as usize {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ephemeral Slot2M64M payload {byte_len} B exceeds large ephemeral segment capacity {} B on slice {:?}",
+                self.segment_bytes(),
+                self.slice_id
+            )));
+        }
+
+        let mut evicted = Vec::new();
+        while self.free_units() < need {
+            let Some((victim_key, victim_seq)) = self.fifo_order.pop_front() else {
+                break;
+            };
+            let is_current = self
+                .entries
+                .get(&victim_key)
+                .is_some_and(|(seq, _)| *seq == victim_seq);
+            if is_current {
+                let _ = self.remove(&victim_key);
+                evicted.push(victim_key);
+            }
+        }
+
+        let mut chosen = Vec::with_capacity(need);
+        for (idx, used) in self.used_units.iter_mut().enumerate() {
+            if !*used {
+                *used = true;
+                chosen.push(idx as u16);
+                if chosen.len() == need {
+                    break;
+                }
+            }
+        }
+        if chosen.len() < need {
+            for idx in chosen {
+                self.used_units[idx as usize] = false;
+            }
+            return Err(ZulufsError::NoSpaceHard {
+                reason: format!(
+                    "ephemeral Slot2M64M pool exhausted on slice {:?}",
+                    self.slice_id
+                ),
+            });
+        }
+
+        let mut map = [None; SUBBLOCKS_PER_CHUNK];
+        for (sb_idx, &unit_2m) in chosen.iter().enumerate() {
+            if sb_idx < SUBBLOCKS_PER_CHUNK {
+                map[sb_idx] = Some((self.segment_id, unit_2m));
+            }
+        }
+        let extents = coalesce_extent_runs(&map);
+        Ok((self.segment_id, extents, evicted))
+    }
+
+    /// Phase 2 of two-phase `Slot2M64M` write (`R1 P0-2`): publishes `key` into `self.entries`
+    /// ONLY AFTER `file.write_fixed` has completed, reclaiming any prior units for `key`.
+    pub fn commit_entry(
+        &mut self,
+        key: EphemeralKey,
+        segment_id: u16,
+        extents: Vec<ExtentRun>,
+        byte_len: usize,
+        xxh3_64_digest: u64,
+    ) -> EphemeralEntryMeta {
+        let _ = self.remove(&key);
+        let meta = EphemeralEntryMeta::Slot2M64M {
+            segment_id,
+            extents,
+            byte_len: byte_len as u32,
+            xxh3_64_digest,
+        };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.entries.insert(key, (seq, meta.clone()));
+        self.fifo_order.push_back((key, seq));
+        meta
+    }
+
+    /// Releases previously reserved units if async `file.write_fixed` fails before commit (`R1 P0-2`).
+    pub fn abort_reserved_units(&mut self, extents: &[ExtentRun]) {
+        for (_, unit_idx) in expand_extent_runs(extents).into_iter().flatten() {
+            if let Some(slot) = self.used_units.get_mut(unit_idx as usize) {
+                *slot = false;
+            }
+        }
+    }
+
+    /// Allocates and immediately commits `ceil(byte_len / 2 MiB)` units (convenience helper for unit tests).
+    pub fn allocate(
+        &mut self,
+        key: EphemeralKey,
+        byte_len: usize,
+        xxh3_64_digest: u64,
+    ) -> Result<(EphemeralEntryMeta, Vec<EphemeralKey>)> {
+        let _ = self.remove(&key);
+        let (seg_id, extents, evicted) = self.reserve_units(byte_len)?;
+        let meta = self.commit_entry(key, seg_id, extents, byte_len, xxh3_64_digest);
+        Ok((meta, evicted))
+    }
+
+    /// Looks up a live `Slot2M64M` entry.
+    pub fn get(&self, key: &EphemeralKey) -> Option<EphemeralEntryMeta> {
+        self.entries.get(key).map(|(_, m)| m.clone())
+    }
+
+    /// Removes `key` and frees its `2 MiB` units back to the RAM bitmap.
+    pub fn remove(&mut self, key: &EphemeralKey) -> Option<EphemeralEntryMeta> {
+        let (_, meta) = self.entries.remove(key)?;
+        if let EphemeralEntryMeta::Slot2M64M { ref extents, .. } = meta {
+            for (_, unit_idx) in expand_extent_runs(extents).into_iter().flatten() {
+                if let Some(slot) = self.used_units.get_mut(unit_idx as usize) {
+                    *slot = false;
+                }
+            }
+        }
+        Some(meta)
+    }
+
+    fn free_units(&self) -> usize {
+        self.used_units.iter().filter(|&&u| !u).count()
     }
 }

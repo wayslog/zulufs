@@ -135,7 +135,12 @@ pub(crate) async fn flush_local_small_buffer_locked(
             session.mark_pending_revocation(inode_id);
         }
         let ga: GetattrResp = router
-            .call_meta(false, RpcOpCode::NsGetattr, false, &GetattrReq { inode_id })
+            .call_meta_shard(
+                inode_id.home_shard(),
+                RpcOpCode::NsGetattr,
+                false,
+                &GetattrReq { inode_id },
+            )
             .await?;
         return Ok((ga.attr.size, ga.attr.truncate_seq));
     };
@@ -145,15 +150,15 @@ pub(crate) async fn flush_local_small_buffer_locked(
     {
         // Enforce `2.5 s` local write-lease self-lock before flushing buffered RAM to storage
         // (`ADR-0006` `R4 P0-1`), and preserve `st.buffered_small` until storage write commits!
-        if !session.is_locally_writable() {
+        if !session.is_locally_writable_for(inode_id.home_shard()) {
             return Err(ZulufsError::ClientLeaseExpired {
                 session_id: session.session_id(),
             });
         }
         if fence.pending_zero_offset.is_some() {
             let _: () = router
-                .call_meta(
-                    false,
+                .call_meta_shard(
+                    inode_id.home_shard(),
                     RpcOpCode::NsDrainPendingZero,
                     true,
                     &DrainPendingZeroReq { inode_id },
@@ -168,8 +173,8 @@ pub(crate) async fn flush_local_small_buffer_locked(
         }
         if !attr.alloc_map.is_allocated(0) {
             let res: ReserveChunksResp = router
-                .call_meta(
-                    false,
+                .call_meta_shard(
+                    inode_id.home_shard(),
                     RpcOpCode::NsReserveChunks,
                     true,
                     &ReserveChunksReq {
@@ -402,8 +407,8 @@ async fn refresh_after_stale_truncate_seq(
     chunk_idx: u32,
 ) -> Result<()> {
     let ga: GetattrResp = router
-        .call_meta(
-            false,
+        .call_meta_shard(
+            attr.inode_id.home_shard(),
             RpcOpCode::NsGetattr,
             false,
             &GetattrReq {
@@ -415,8 +420,8 @@ async fn refresh_after_stale_truncate_seq(
     *fence = ga.truncate_fence;
     if fence.pending_zero_offset.is_some() {
         let _: () = router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                attr.inode_id.home_shard(),
                 RpcOpCode::NsDrainPendingZero,
                 true,
                 &DrainPendingZeroReq {
@@ -430,8 +435,8 @@ async fn refresh_after_stale_truncate_seq(
     if !attr.alloc_map.is_allocated(chunk_idx) {
         let sparse = chunk_idx > attr.alloc_map.reserved_upper_bound();
         let res: ReserveChunksResp = router
-            .call_meta(
-                false,
+            .call_meta_shard(
+                attr.inode_id.home_shard(),
                 RpcOpCode::NsReserveChunks,
                 true,
                 &ReserveChunksReq {
@@ -807,8 +812,8 @@ async fn execute_server_driven_redirect(
 
     // CAS commit `NsRecordChunkStripeOverride` fenced by `observed_truncate_seq` (`P0-4`, `P1-1`).
     match router
-        .call_meta::<_, ()>(
-            false,
+        .call_meta_shard::<_, ()>(
+            chunk_id.inode_id.home_shard(),
             RpcOpCode::NsRecordChunkStripeOverride,
             true,
             &RecordChunkStripeOverrideReq {

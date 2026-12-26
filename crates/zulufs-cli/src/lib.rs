@@ -1,18 +1,29 @@
 //! Layer 4 `zulufs` daemon, M1 engine micro-benchmark, and storage target CLI library.
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::process::ExitCode;
 
 use serde::Serialize;
 use zulufs_common::Result;
 
 pub mod bench;
+pub mod csi;
+pub mod fsck;
 pub mod storage_admin;
 
 pub use bench::{
-    ChunkBenchReport, EngineBenchConfig, EngineBenchReport, ImportStormBenchConfig,
-    ImportStormBenchReport, InvariantCheckResult, KvBenchReport, LatencyHistogramUs,
-    format_engine_bench_table, format_import_storm_table, run_engine_micro_bench,
-    run_import_storm_bench,
+    Acceptance4dConfig, Acceptance4dReport, Acceptance4dSuite, ChunkBenchReport,
+    ChunkKvChaosReport, DlioProfileResult, DlioReport, EngineBenchConfig, EngineBenchReport,
+    ImportStormBenchConfig, ImportStormBenchReport, InvariantCheckResult, KvBenchReport,
+    LatencyHistogramUs, MdtestReport, UsrbioFioReport, format_acceptance_4d_table,
+    format_engine_bench_table, format_import_storm_table, run_acceptance_4d_bench,
+    run_engine_micro_bench, run_import_storm_bench,
+};
+pub use fsck::{
+    FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,
 };
 pub use storage_admin::{
     StorageInspectReport, format_storage_inspect_table, init_storage_target, inspect_storage_target,

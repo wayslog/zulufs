@@ -16,7 +16,17 @@ use zulufs_kv::{
     DirIndexStore, KvEngine, KvWriteBatch, decode_purged_inode_bitmap, encode_dentry_key,
 };
 
+use crate::namespace::dir_partition::{
+    apply_commit_partition_split, apply_cross_shard_rename_commit, apply_expire_split_freeze,
+    apply_freeze_empty_partition, apply_freeze_subrange, apply_install_partition_entries,
+    apply_pre_shard_dir, apply_rmdir_split_dir, apply_unfreeze_partition,
+    validate_partition_writable,
+};
 use crate::namespace::fsm_leases;
+use crate::namespace::m5_enterprise::{
+    apply_outbox_op, apply_purge_trash, apply_restore_trash, apply_set_dir_quota,
+    check_and_charge_quota,
+};
 use crate::namespace::types::*;
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
 
@@ -285,13 +295,11 @@ impl NamespaceFsm {
                         stripe_seed: StripeSeed::default(),
                         has_stripe_overrides: false,
                         symlink_target: None,
+                        quota_root_ino: None,
                         alloc_map: ChunkAllocMap::default(),
                     };
-                    let root_dir = DirMeta {
-                        parent_ino: InodeId::ROOT,
-                        local_dentry_count: 0,
-                        partitions: vec![self.default_partition()],
-                    };
+                    let root_dir =
+                        DirMeta::single_partition(InodeId::ROOT, self.default_partition());
                     self.stage_inode(cfs, batch, &root_attr)?;
                     self.stage_dir_meta(cfs, batch, InodeId::ROOT, &root_dir)?;
                 }
@@ -299,14 +307,19 @@ impl NamespaceFsm {
             }
             NamespaceCmd::Mkdir(req) => {
                 validate_name(&req.name)?;
-                let mut parent_attr =
-                    self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
+                let h16 = dir_name_hash16(req.name.as_bytes());
+                let is_remote_parent = req.parent.home_shard() != self.config.home_shard;
+                let mut parent_attr = if is_remote_parent {
+                    None
+                } else {
+                    let pa = self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
                         ZulufsError::EntryNotFound(format!("parent {:?} not found", req.parent))
                     })?;
-                if parent_attr.file_type != FileType::Directory {
-                    return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
-                }
-                let h16 = dir_name_hash16(req.name.as_bytes());
+                    if pa.file_type != FileType::Directory {
+                        return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
+                    }
+                    Some(pa)
+                };
                 if kv
                     .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
                     .await?
@@ -314,15 +327,30 @@ impl NamespaceFsm {
                 {
                     return Err(ZulufsError::AlreadyExists(req.name));
                 }
-                let mut parent_dm = self
-                    .load_dir_meta(kv, cfs, req.parent)
-                    .await?
-                    .unwrap_or_else(|| DirMeta {
-                        parent_ino: req.parent,
-                        local_dentry_count: 0,
-                        partitions: vec![self.default_partition()],
-                    });
+                let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
+                    Some(dm) => dm,
+                    None if is_remote_parent => {
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 2,
+                            actual: 1,
+                        });
+                    }
+                    None => DirMeta::single_partition(req.parent, self.default_partition()),
+                };
+                validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+
                 let mut counters = self.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    parent_dm.quota_root_ino,
+                    0,
+                    1,
+                )
+                .await?;
                 let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
                 counters.next_local_seq = counters.next_local_seq.saturating_add(1);
 
@@ -344,16 +372,17 @@ impl NamespaceFsm {
                     stripe_seed: StripeSeed::default(),
                     has_stripe_overrides: false,
                     symlink_target: None,
+                    quota_root_ino: parent_dm.quota_root_ino,
                     alloc_map: ChunkAllocMap::default(),
                 };
-                let dm = DirMeta {
-                    parent_ino: req.parent,
-                    local_dentry_count: 0,
-                    partitions: vec![self.default_partition()],
-                };
-                parent_attr.nlink = parent_attr.nlink.saturating_add(1);
-                parent_attr.mtime_ns = now_ns;
-                parent_attr.ctime_ns = now_ns;
+                let mut dm = DirMeta::single_partition(req.parent, self.default_partition());
+                dm.quota_root_ino = parent_dm.quota_root_ino;
+                if let Some(ref mut pa) = parent_attr {
+                    pa.nlink = pa.nlink.saturating_add(1);
+                    pa.mtime_ns = now_ns;
+                    pa.ctime_ns = now_ns;
+                    self.stage_inode(cfs, batch, pa)?;
+                }
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_add(1);
 
                 let dentry = DirEntry {
@@ -364,7 +393,6 @@ impl NamespaceFsm {
                 self.stage_counters(cfs, batch, &counters)?;
                 self.stage_inode(cfs, batch, &attr)?;
                 self.stage_dir_meta(cfs, batch, ino, &dm)?;
-                self.stage_inode(cfs, batch, &parent_attr)?;
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.parent, &req.name, &dentry);
 
@@ -386,14 +414,19 @@ impl NamespaceFsm {
                     });
                 }
                 validate_name(&req.name)?;
-                let mut parent_attr =
-                    self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
+                let h16 = dir_name_hash16(req.name.as_bytes());
+                let is_remote_parent = req.parent.home_shard() != self.config.home_shard;
+                let mut parent_attr = if is_remote_parent {
+                    None
+                } else {
+                    let pa = self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
                         ZulufsError::EntryNotFound(format!("parent {:?} not found", req.parent))
                     })?;
-                if parent_attr.file_type != FileType::Directory {
-                    return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
-                }
-                let h16 = dir_name_hash16(req.name.as_bytes());
+                    if pa.file_type != FileType::Directory {
+                        return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
+                    }
+                    Some(pa)
+                };
                 if kv
                     .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
                     .await?
@@ -401,15 +434,30 @@ impl NamespaceFsm {
                 {
                     return Err(ZulufsError::AlreadyExists(req.name));
                 }
-                let mut parent_dm = self
-                    .load_dir_meta(kv, cfs, req.parent)
-                    .await?
-                    .unwrap_or_else(|| DirMeta {
-                        parent_ino: req.parent,
-                        local_dentry_count: 0,
-                        partitions: vec![self.default_partition()],
-                    });
+                let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
+                    Some(dm) => dm,
+                    None if is_remote_parent => {
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 2,
+                            actual: 1,
+                        });
+                    }
+                    None => DirMeta::single_partition(req.parent, self.default_partition()),
+                };
+                validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+
                 let mut counters = self.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    parent_dm.quota_root_ino,
+                    0,
+                    1,
+                )
+                .await?;
                 let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
                 counters.next_local_seq = counters.next_local_seq.saturating_add(1);
 
@@ -442,10 +490,14 @@ impl NamespaceFsm {
                     stripe_seed: seed,
                     has_stripe_overrides: false,
                     symlink_target: None,
+                    quota_root_ino: parent_dm.quota_root_ino,
                     alloc_map: alloc_map.clone(),
                 };
-                parent_attr.mtime_ns = now_ns;
-                parent_attr.ctime_ns = now_ns;
+                if let Some(ref mut pa) = parent_attr {
+                    pa.mtime_ns = now_ns;
+                    pa.ctime_ns = now_ns;
+                    self.stage_inode(cfs, batch, pa)?;
+                }
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_add(1);
 
                 let mut open_st = InodeOpenState::default();
@@ -474,7 +526,6 @@ impl NamespaceFsm {
                 self.stage_inode(cfs, batch, &attr)?;
                 self.stage_open_state(cfs, batch, ino, &open_st)?;
                 self.stage_session(cfs, batch, &sess)?;
-                self.stage_inode(cfs, batch, &parent_attr)?;
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.parent, &req.name, &dentry);
 
@@ -484,20 +535,25 @@ impl NamespaceFsm {
                     truncate_fence: InodeTruncateFence::default(),
                     write_mode: open_st.write_mode,
                     writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
-                    dir_partition_epoch: 0,
+                    dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
                 serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
             }
             NamespaceCmd::Symlink(req) => {
                 validate_name(&req.name)?;
-                let mut parent_attr =
-                    self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
+                let h16 = dir_name_hash16(req.name.as_bytes());
+                let is_remote_parent = req.parent.home_shard() != self.config.home_shard;
+                let mut parent_attr = if is_remote_parent {
+                    None
+                } else {
+                    let pa = self.load_inode(kv, cfs, req.parent).await?.ok_or_else(|| {
                         ZulufsError::EntryNotFound(format!("parent {:?} not found", req.parent))
                     })?;
-                if parent_attr.file_type != FileType::Directory {
-                    return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
-                }
-                let h16 = dir_name_hash16(req.name.as_bytes());
+                    if pa.file_type != FileType::Directory {
+                        return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
+                    }
+                    Some(pa)
+                };
                 if kv
                     .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
                     .await?
@@ -505,15 +561,30 @@ impl NamespaceFsm {
                 {
                     return Err(ZulufsError::AlreadyExists(req.name));
                 }
-                let mut parent_dm = self
-                    .load_dir_meta(kv, cfs, req.parent)
-                    .await?
-                    .unwrap_or_else(|| DirMeta {
-                        parent_ino: req.parent,
-                        local_dentry_count: 0,
-                        partitions: vec![self.default_partition()],
-                    });
+                let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
+                    Some(dm) => dm,
+                    None if is_remote_parent => {
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 2,
+                            actual: 1,
+                        });
+                    }
+                    None => DirMeta::single_partition(req.parent, self.default_partition()),
+                };
+                validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+
                 let mut counters = self.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    parent_dm.quota_root_ino,
+                    0,
+                    1,
+                )
+                .await?;
                 let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
                 counters.next_local_seq = counters.next_local_seq.saturating_add(1);
 
@@ -536,10 +607,14 @@ impl NamespaceFsm {
                     stripe_seed: StripeSeed::default(),
                     has_stripe_overrides: false,
                     symlink_target: Some(target_bytes),
+                    quota_root_ino: parent_dm.quota_root_ino,
                     alloc_map: ChunkAllocMap::default(),
                 };
-                parent_attr.mtime_ns = now_ns;
-                parent_attr.ctime_ns = now_ns;
+                if let Some(ref mut pa) = parent_attr {
+                    pa.mtime_ns = now_ns;
+                    pa.ctime_ns = now_ns;
+                    self.stage_inode(cfs, batch, pa)?;
+                }
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_add(1);
 
                 let dentry = DirEntry {
@@ -549,7 +624,6 @@ impl NamespaceFsm {
                 };
                 self.stage_counters(cfs, batch, &counters)?;
                 self.stage_inode(cfs, batch, &attr)?;
-                self.stage_inode(cfs, batch, &parent_attr)?;
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.parent, &req.name, &dentry);
 
@@ -595,11 +669,10 @@ impl NamespaceFsm {
                 let mut parent_dm = self
                     .load_dir_meta(kv, cfs, req.new_parent)
                     .await?
-                    .unwrap_or_else(|| DirMeta {
-                        parent_ino: req.new_parent,
-                        local_dentry_count: 0,
-                        partitions: vec![self.default_partition()],
+                    .unwrap_or_else(|| {
+                        DirMeta::single_partition(req.new_parent, self.default_partition())
                     });
+                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
                 target_attr.nlink = target_attr.nlink.saturating_add(1);
                 target_attr.ctime_ns = now_ns;
                 parent_attr.mtime_ns = now_ns;
@@ -633,21 +706,26 @@ impl NamespaceFsm {
                     return Err(ZulufsError::NotADirectory(req.name));
                 }
                 let target_dm = self.load_dir_meta(kv, cfs, entry.inode_id).await?;
-                if target_dm.as_ref().is_some_and(|d| d.local_dentry_count > 0) {
-                    return Err(ZulufsError::DirectoryNotEmpty(req.name));
+                if let Some(ref d) = target_dm {
+                    if d.frozen_subrange.is_some() && ts_ms < d.freeze_lease_expires_ms {
+                        return Err(ZulufsError::Busy(
+                            "directory is undergoing dynamic split".into(),
+                        ));
+                    }
+                    if d.local_dentry_count > 0
+                        || d.partitions.len() > 1
+                        || d.partitions
+                            .iter()
+                            .any(|p| p.owner_shard != self.config().home_shard)
+                    {
+                        return Err(ZulufsError::DirectoryNotEmpty(req.name));
+                    }
                 }
-                let mut parent_attr = self
-                    .load_inode(kv, cfs, req.parent)
-                    .await?
-                    .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
                 let mut parent_dm = self
                     .load_dir_meta(kv, cfs, req.parent)
                     .await?
                     .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
-
-                parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
-                parent_attr.mtime_ns = now_ns;
-                parent_attr.ctime_ns = now_ns;
+                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
 
                 self.stage_delete_dentry(cfs, batch, req.parent, &req.name);
@@ -655,17 +733,106 @@ impl NamespaceFsm {
                 batch.delete(cfs.state_cf, &encode_ino_key(b"D/", entry.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"O/", entry.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", entry.inode_id));
-                self.stage_inode(cfs, batch, &parent_attr)?;
+                if let Some(mut parent_attr) = self.load_inode(kv, cfs, req.parent).await? {
+                    parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
+                    parent_attr.mtime_ns = now_ns;
+                    parent_attr.ctime_ns = now_ns;
+                    self.stage_inode(cfs, batch, &parent_attr)?;
+                }
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
+                let mut counters = self.load_counters(kv, cfs).await?;
+                super::m5_enterprise::check_and_charge_quota(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    target_attr.quota_root_ino.or(parent_dm.quota_root_ino),
+                    0,
+                    -1,
+                )
+                .await?;
+                self.stage_counters(cfs, batch, &counters)?;
                 Ok(Vec::new())
             }
             NamespaceCmd::Unlink(req) => {
-                fsm_leases::apply_unlink(self, kv, cfs, batch, req, now_ns).await
+                fsm_leases::apply_unlink(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
             NamespaceCmd::Rename(req) => {
-                fsm_leases::apply_rename(self, kv, cfs, batch, req, now_ns).await
+                fsm_leases::apply_rename(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
-            other => fsm_leases::apply_lease_or_data_cmd(self, kv, cfs, batch, other, now_ns).await,
+            NamespaceCmd::PreShardDir(req) => apply_pre_shard_dir(self, kv, cfs, batch, req).await,
+            NamespaceCmd::FreezeSubrange(req) => {
+                apply_freeze_subrange(self, kv, cfs, batch, req, ts_ms).await
+            }
+            NamespaceCmd::InstallPartitionEntries(req) => {
+                apply_install_partition_entries(self, kv, cfs, batch, req).await
+            }
+            NamespaceCmd::CommitPartitionSplit(req) => {
+                apply_commit_partition_split(self, kv, cfs, batch, req, ts_ms).await
+            }
+            NamespaceCmd::ExpireSplitFreeze { dir_ino } => {
+                apply_expire_split_freeze(self, kv, cfs, batch, dir_ino, ts_ms).await
+            }
+            NamespaceCmd::ApplyOutboxOp(req) => {
+                apply_outbox_op(self, kv, cfs, batch, req, now_ns).await
+            }
+            NamespaceCmd::CompleteOutboxItem { op_id } => {
+                batch.delete(cfs.state_cf, &encode_u64_key(b"U/", op_id));
+                Ok(Vec::new())
+            }
+            NamespaceCmd::FreezeEmptyPartition(req) => {
+                apply_freeze_empty_partition(self, kv, cfs, batch, req, ts_ms).await
+            }
+            NamespaceCmd::UnfreezePartition(req) => {
+                apply_unfreeze_partition(self, kv, cfs, batch, req).await
+            }
+            NamespaceCmd::SetDirQuota(req) => apply_set_dir_quota(self, kv, cfs, batch, req).await,
+            NamespaceCmd::RestoreTrash(req) => {
+                apply_restore_trash(self, kv, cfs, batch, req, ts_ms).await
+            }
+            NamespaceCmd::PurgeTrash(req) => {
+                apply_purge_trash(self, kv, cfs, batch, req, ts_ms, now_ns).await
+            }
+            NamespaceCmd::CrossShardRenameCommit(req) => {
+                apply_cross_shard_rename_commit(self, kv, cfs, batch, req, ts_ms, now_ns).await
+            }
+            NamespaceCmd::RecordRenameIntent(rec) => {
+                let raw =
+                    serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                batch.put(cfs.state_cf, &encode_u64_key(b"M/", rec.intent_id), &raw);
+                Ok(Vec::new())
+            }
+            NamespaceCmd::ClearRenameIntent { intent_id } => {
+                batch.delete(cfs.state_cf, &encode_u64_key(b"M/", intent_id));
+                Ok(Vec::new())
+            }
+            NamespaceCmd::RmdirSplitDir {
+                parent,
+                name,
+                target_dir_ino,
+                partition_shards,
+                expected_partition_epoch,
+            } => {
+                apply_rmdir_split_dir(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    parent,
+                    &name,
+                    target_dir_ino,
+                    partition_shards,
+                    expected_partition_epoch,
+                    ts_ms,
+                    now_ns,
+                )
+                .await
+            }
+            other => {
+                fsm_leases::apply_lease_or_data_cmd(self, kv, cfs, batch, other, ts_ms, now_ns)
+                    .await
+            }
         }
     }
 }

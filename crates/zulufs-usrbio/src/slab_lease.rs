@@ -9,23 +9,7 @@ use tokio::sync::Notify;
 use zulufs_common::{Result, ZulufsError};
 
 use crate::ring_abi::{ShmRegion, SlabToken};
-
-/// Hard partition separating Read slabs from Write slabs so a write burst can never starve reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SlabPoolKind {
-    Read,
-    Write,
-}
-
-/// Daemon-side lifecycle state of one shared-memory slab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlabState {
-    Free { last_generation: u32 },
-    LeasedToClient { generation: u32 },
-    InFlight { generation: u32 },
-    CompletedAwaitingClientRelease { generation: u32 },
-    Quarantined { generation: u32, quarantine_id: u64 },
-}
+pub use crate::scm_rights::{SlabAllocatorSnapshot, SlabPoolKind, SlabState};
 
 /// Owned slab lease pinned to its `Arc<ShmRegion>` so `munmap` can NEVER execute while a
 /// quarantined slab awaits hardware `QpDrainFenceToken` completion (`P1-2`).
@@ -423,5 +407,58 @@ impl SlabAllocator {
             }
         }
         (free, leased, in_flight, quarantined)
+    }
+
+    /// Exports an exact snapshot of all slab states & generations for `< 50 ms` cutover (`ADR-0007`).
+    pub fn export_snapshot(&self) -> SlabAllocatorSnapshot {
+        let g = self.inner.lock();
+        SlabAllocatorSnapshot {
+            read_slab_count: self.read_slab_count,
+            write_slab_count: self.write_slab_count,
+            states: g.states.clone(),
+        }
+    }
+
+    /// Reconstructs a [`SlabAllocator`] on a standby Mount Daemon from a drained cutover snapshot.
+    /// Rejects any snapshot containing `InFlight` or `Quarantined` slabs (`Plan P2-1`).
+    pub fn from_snapshot(
+        session_id: u64,
+        shm: Arc<ShmRegion>,
+        snap: SlabAllocatorSnapshot,
+    ) -> Result<Self> {
+        let layout = shm.layout();
+        if snap.read_slab_count != layout.read_slab_count
+            || snap.write_slab_count != layout.write_slab_count
+            || snap.states.len() != layout.total_slabs() as usize
+        {
+            return Err(ZulufsError::InvalidArgument(
+                "SlabAllocatorSnapshot geometry does not match ShmLayout".into(),
+            ));
+        }
+        let mut free_read_indices = VecDeque::with_capacity(layout.read_slab_count as usize);
+        for (idx, st) in snap.states.iter().enumerate() {
+            match *st {
+                SlabState::InFlight { .. } | SlabState::Quarantined { .. } => {
+                    return Err(ZulufsError::Busy(format!(
+                        "refusing to adopt non-drained slab {idx} in state {st:?}"
+                    )));
+                }
+                SlabState::Free { .. } if (idx as u32) < layout.read_slab_count => {
+                    free_read_indices.push_back(idx as u32);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            session_id,
+            read_slab_count: layout.read_slab_count,
+            write_slab_count: layout.write_slab_count,
+            shm,
+            inner: Mutex::new(AllocatorInner {
+                states: snap.states,
+                free_read_indices,
+            }),
+            read_avail_notify: Notify::new(),
+        })
     }
 }

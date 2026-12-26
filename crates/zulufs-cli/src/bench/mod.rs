@@ -1,5 +1,6 @@
 //! M1 engine micro-benchmark suite and structured reporting (`zulufs bench engine`).
 
+pub mod acceptance_4d;
 pub mod engine_micro;
 pub mod import_storm;
 pub mod invariants;
@@ -10,6 +11,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use zulufs_common::SUBBLOCK_SIZE_BYTES;
 
+pub use acceptance_4d::{
+    Acceptance4dConfig, Acceptance4dReport, Acceptance4dSuite, ChunkKvChaosReport,
+    DlioProfileResult, DlioReport, MdtestReport, UsrbioFioReport, format_acceptance_4d_table,
+    run_acceptance_4d_bench,
+};
 pub use engine_micro::run_engine_micro_bench;
 pub use import_storm::{
     ImportStormBenchConfig, ImportStormBenchReport, format_import_storm_table,
