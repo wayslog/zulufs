@@ -36,13 +36,28 @@ use zulufs_usrbio::{
 };
 
 fn fd_holder_bin_path() -> PathBuf {
-    // Workspace binary target built next to `target/debug/deps/` test executables.
-    let exe = std::env::current_exe().expect("current_exe");
-    let target_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target debug dir");
-    target_dir.join("zulufs-fd-holder")
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_zulufs-fd-holder") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return pb;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            let cand = ancestor.join("zulufs-fd-holder");
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    for profile in ["debug", "release"] {
+        let cand = workspace_target.join(profile).join("zulufs-fd-holder");
+        if cand.exists() {
+            return cand;
+        }
+    }
+    workspace_target.join("debug/zulufs-fd-holder")
 }
 
 #[test]
