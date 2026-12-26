@@ -43,6 +43,7 @@ fn regular_and_directory_inodes_reject_inline_payload() {
         },
         has_stripe_overrides: false,
         symlink_target: Some(Bytes::from_static(b"forbidden inline payload")),
+        quota_root_ino: None,
         alloc_map: ChunkAllocMap::Dense { chunk_count: 1 },
     };
 
@@ -495,6 +496,7 @@ proptest! {
             } else {
                 None
             },
+            quota_root_ino: None,
             alloc_map,
         };
         let encoded = attr.encode().unwrap();

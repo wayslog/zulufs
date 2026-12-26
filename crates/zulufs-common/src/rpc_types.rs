@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ZulufsError;
 use crate::ids::{
-    ChainEpoch, ChainId, ChunkId, ChunkVersion, HostId, InodeId, RackId, SliceId, TargetId,
+    ChainEpoch, ChainId, ChunkId, ChunkKvKey, ChunkVersion, HomeShardId, HostId, InodeId, RackId,
+    SliceId, TargetId,
 };
 use crate::inode::{ChunkAllocMap, DirEntry, FileType, InodeAttr};
 use crate::protocol::{RmaWindowDesc, SlotTier};
@@ -33,6 +34,8 @@ pub enum RpcOpCode {
     PlacementTryPivotRebuild = 0x020A,
     PlacementCompleteProbation = 0x020B,
     PlacementDetachTailLearner = 0x020C,
+    PlacementGetShardMap = 0x020D,
+    PlacementRegisterShard = 0x020E,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -61,6 +64,22 @@ pub enum RpcOpCode {
     NsGetChunkRouting = 0x0318,
     NsBootstrapRoot = 0x0319,
     NsLookupDentry = 0x031A,
+    NsGetDirMeta = 0x0320,
+    NsPreShardDir = 0x0321,
+    NsSplitDirSubrange = 0x0322,
+    NsFreezeSubrange = 0x0323,
+    NsInstallPartitionEntries = 0x0324,
+    NsCommitPartitionSplit = 0x0325,
+    NsApplyOutboxOp = 0x0326,
+    NsFreezeEmptyPartition = 0x0327,
+    NsUnfreezePartition = 0x0328,
+    NsSetDirQuota = 0x0329,
+    NsGetDirQuota = 0x032A,
+    NsListTrash = 0x032B,
+    NsRestoreTrash = 0x032C,
+    NsPurgeTrash = 0x032D,
+    NsListInodes = 0x032E,
+    NsCrossShardRenameCommit = 0x032F,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -84,6 +103,11 @@ pub enum RpcOpCode {
     CraqHydrateRedirect = 0x050F,
     CraqForwardTruncate = 0x0510,
     CraqForwardDelete = 0x0511,
+    ChunkKvPut = 0x0520,
+    ChunkKvGet = 0x0521,
+    ChunkKvDelete = 0x0522,
+    ChunkKvBatchGet = 0x0523,
+    StorageListChunks = 0x0524,
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
@@ -108,6 +132,8 @@ impl RpcOpCode {
             0x020A => Some(Self::PlacementTryPivotRebuild),
             0x020B => Some(Self::PlacementCompleteProbation),
             0x020C => Some(Self::PlacementDetachTailLearner),
+            0x020D => Some(Self::PlacementGetShardMap),
+            0x020E => Some(Self::PlacementRegisterShard),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -134,6 +160,22 @@ impl RpcOpCode {
             0x0318 => Some(Self::NsGetChunkRouting),
             0x0319 => Some(Self::NsBootstrapRoot),
             0x031A => Some(Self::NsLookupDentry),
+            0x0320 => Some(Self::NsGetDirMeta),
+            0x0321 => Some(Self::NsPreShardDir),
+            0x0322 => Some(Self::NsSplitDirSubrange),
+            0x0323 => Some(Self::NsFreezeSubrange),
+            0x0324 => Some(Self::NsInstallPartitionEntries),
+            0x0325 => Some(Self::NsCommitPartitionSplit),
+            0x0326 => Some(Self::NsApplyOutboxOp),
+            0x0327 => Some(Self::NsFreezeEmptyPartition),
+            0x0328 => Some(Self::NsUnfreezePartition),
+            0x0329 => Some(Self::NsSetDirQuota),
+            0x032A => Some(Self::NsGetDirQuota),
+            0x032B => Some(Self::NsListTrash),
+            0x032C => Some(Self::NsRestoreTrash),
+            0x032D => Some(Self::NsPurgeTrash),
+            0x032E => Some(Self::NsListInodes),
+            0x032F => Some(Self::NsCrossShardRenameCommit),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -153,6 +195,11 @@ impl RpcOpCode {
             0x050F => Some(Self::CraqHydrateRedirect),
             0x0510 => Some(Self::CraqForwardTruncate),
             0x0511 => Some(Self::CraqForwardDelete),
+            0x0520 => Some(Self::ChunkKvPut),
+            0x0521 => Some(Self::ChunkKvGet),
+            0x0522 => Some(Self::ChunkKvDelete),
+            0x0523 => Some(Self::ChunkKvBatchGet),
+            0x0524 => Some(Self::StorageListChunks),
             0x0601 => Some(Self::RdmaExchangeQp),
             _ => None,
         }
@@ -194,6 +241,7 @@ pub enum WireRpcError {
     NoSpaceHard {
         reason: String,
     },
+    QuotaExceeded(String),
     ColumnFamilyNotFound(String),
     ChunkNotFound(ChunkId),
     ChunkEpochConflict {
@@ -289,6 +337,7 @@ impl From<&ZulufsError> for WireRpcError {
             ZulufsError::NoSpaceHard { reason } => Self::NoSpaceHard {
                 reason: reason.clone(),
             },
+            ZulufsError::QuotaExceeded(s) => Self::QuotaExceeded(s.clone()),
             ZulufsError::ColumnFamilyNotFound(s) => Self::ColumnFamilyNotFound(s.clone()),
             ZulufsError::ChunkNotFound(c) => Self::ChunkNotFound(*c),
             ZulufsError::ChunkEpochConflict {
@@ -391,6 +440,7 @@ impl From<WireRpcError> for ZulufsError {
                 required_bytes,
             },
             WireRpcError::NoSpaceHard { reason } => Self::NoSpaceHard { reason },
+            WireRpcError::QuotaExceeded(s) => Self::QuotaExceeded(s),
             WireRpcError::ColumnFamilyNotFound(s) => Self::ColumnFamilyNotFound(s),
             WireRpcError::ChunkNotFound(c) => Self::ChunkNotFound(c),
             WireRpcError::ChunkEpochConflict {
@@ -460,15 +510,40 @@ impl From<WireRpcError> for ZulufsError {
     }
 }
 
-/// Shared directory metadata record stored in `g{gid}_state` under `b"D/"` (`P1-4`).
+/// Shared directory metadata record stored in `g{gid}_state` under `b"D/"` (`P1-4`, `ADR-0008`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirMeta {
     pub parent_ino: InodeId,
     pub local_dentry_count: u64,
     pub partitions: Vec<DirectoryPartitionRange>,
+    /// Inherited directory quota root inode (`None` = no quota attached).
+    #[serde(default)]
+    pub quota_root_ino: Option<InodeId>,
+    /// Active narrow-range freeze subrange during Freeze-Ship-Switch dynamic half-split.
+    #[serde(default)]
+    pub frozen_subrange: Option<(u16, u16)>,
+    /// `true` while `FreezeEmptyPartition` fencing is held for split-directory `rmdir`.
+    #[serde(default)]
+    pub deleting: bool,
+    /// Deterministic Raft timestamp (`ms`) after which a crashed split/rmdir freeze auto-expires.
+    #[serde(default)]
+    pub freeze_lease_expires_ms: u64,
 }
 
 impl DirMeta {
+    /// Constructs a fresh single-partition [`DirMeta`] with default M5 split/quota fields.
+    pub fn single_partition(parent_ino: InodeId, partition: DirectoryPartitionRange) -> Self {
+        Self {
+            parent_ino,
+            local_dentry_count: 0,
+            partitions: vec![partition],
+            quota_root_ino: None,
+            frozen_subrange: None,
+            deleting: false,
+            freeze_lease_expires_ms: 0,
+        }
+    }
+
     /// Returns the highest active directory partition epoch (defaults to `1`).
     pub fn max_partition_epoch(&self) -> u64 {
         self.partitions
@@ -476,6 +551,14 @@ impl DirMeta {
             .map(|p| p.partition_epoch)
             .max()
             .unwrap_or(1)
+    }
+
+    /// Resolves the [`HomeShardId`] owning `hash16` in `self.partitions`.
+    pub fn shard_for_hash16(&self, hash16: u16) -> Option<HomeShardId> {
+        self.partitions
+            .iter()
+            .find(|p| p.contains(hash16))
+            .map(|p| p.owner_shard)
     }
 }
 
@@ -854,6 +937,10 @@ pub struct ReaddirReq {
     pub partition_epoch: Option<u64>,
     pub cursor: Option<u64>,
     pub limit: usize,
+    /// Optional explicit partition hash range `(start_hash, end_hash)` when a shard hosts > 1
+    /// non-contiguous partition for `parent` (`R1 P1-5`).
+    #[serde(default)]
+    pub hash_range: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1437,4 +1524,370 @@ pub struct CraqForwardDeleteReq {
 pub struct CraqForwardDeleteResp {
     pub deleted: bool,
     pub committed_version: ChunkVersion,
+}
+
+// ============================================================================
+// Chunk KV Ephemeral Data-Plane RPCs (`0x0520..=0x0523`, ADR-0005)
+// ============================================================================
+
+/// Writes a `256-bit` KVCache block into Tier-0 DRAM Ring (or NVMe Ephemeral spill) (`0x0520`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvPutReq {
+    pub key: ChunkKvKey,
+    pub byte_len: u32,
+    #[serde(default)]
+    pub inline_data: Option<Vec<u8>>,
+    #[serde(default)]
+    pub rma_window: Option<RmaWindowDesc>,
+    /// Multi-window `<= 2 MiB` RMA streaming offset for `Slot2M64M` payloads `> 2 MiB` (`R1 P0-9`).
+    #[serde(default)]
+    pub stream_offset: u32,
+    /// Total payload size across multi-window RMA transfers (`None` for single-shot puts).
+    #[serde(default)]
+    pub total_byte_len: Option<u32>,
+    /// When `total_byte_len.is_some()`, commits staged payload to `Tier0DramRing` on `Some(true)`.
+    #[serde(default)]
+    pub commit_final: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvPutResp {
+    pub stored_in_dram: bool,
+    pub byte_len: u32,
+    pub xxh3_64_digest: u64,
+}
+
+/// Reads a `256-bit` KVCache block from Tier-0 DRAM Ring (DMA-pinned) or NVMe spill (`0x0521`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvGetReq {
+    pub key: ChunkKvKey,
+    #[serde(default)]
+    pub rma_window: Option<RmaWindowDesc>,
+    /// Optional byte offset for windowed `<= 2 MiB` RMA reads of `Slot2M64M` payloads (`R1 P0-9`).
+    #[serde(default)]
+    pub offset: u32,
+    /// Optional byte cap for windowed `<= 2 MiB` RMA reads (`None` reads whole payload).
+    #[serde(default)]
+    pub max_len: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvGetResp {
+    pub hit: bool,
+    pub from_dram: bool,
+    pub byte_len: u32,
+    #[serde(default)]
+    pub inline_data: Option<Vec<u8>>,
+}
+
+/// Deletes a `256-bit` KVCache block from Tier-0 DRAM Ring and NVMe spill (`0x0522`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvDeleteReq {
+    pub key: ChunkKvKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvDeleteResp {
+    pub existed: bool,
+}
+
+/// One item in a [`ChunkKvBatchGetReq`] (`0x0523`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvBatchGetItemReq {
+    pub key: ChunkKvKey,
+    #[serde(default)]
+    pub rma_window: Option<RmaWindowDesc>,
+}
+
+/// Batched KVCache lookup RPC (`0x0523`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvBatchGetReq {
+    pub items: Vec<ChunkKvBatchGetItemReq>,
+}
+
+/// One item in a [`ChunkKvBatchGetResp`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvBatchGetItemResp {
+    pub hit: bool,
+    pub from_dram: bool,
+    pub byte_len: u32,
+    #[serde(default)]
+    pub inline_data: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkKvBatchGetResp {
+    pub items: Vec<ChunkKvBatchGetItemResp>,
+}
+
+// ============================================================================
+// M5 Multi-Raft Sharding, Directory Split, Outbox, Quota, Trash & Fsck RPCs
+// ============================================================================
+
+/// Registers a `NamespaceGroup` shard's Raft endpoints in `PlacementGroup` (`0x020E`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementRegisterShardReq {
+    pub shard_id: HomeShardId,
+    pub endpoints: Vec<String>,
+}
+
+/// Returns the cluster-wide `HomeShardId -> Vec<endpoint>` routing map (`0x020D`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlacementGetShardMapResp {
+    pub shard_routes: std::collections::BTreeMap<HomeShardId, Vec<String>>,
+}
+
+/// Fetches a directory's authoritative [`DirMeta`] (partition map, freeze state, quota root) (`0x0320`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirMetaReq {
+    pub dir_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirMetaResp {
+    pub dir_meta: DirMeta,
+}
+
+/// Explicitly pre-shards an empty directory across `shard_ids` (`K = 2^k`) (`0x0321`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreShardDirReq {
+    pub dir_ino: InodeId,
+    pub shard_ids: Vec<HomeShardId>,
+}
+
+/// Triggers a crash-safe Freeze-Ship-Switch narrow-range half-split of `dir_ino` onto `dest_shard` (`0x0322`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDirSubrangeReq {
+    pub dir_ino: InodeId,
+    pub dest_shard: HomeShardId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDirSubrangeResp {
+    pub dir_meta: DirMeta,
+    pub migrated_entries: u64,
+}
+
+/// Step 1 of Freeze-Ship-Switch: freezes `[freeze_start..=freeze_end]` on source shard (`0x0323`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreezeSubrangeReq {
+    pub dir_ino: InodeId,
+    pub freeze_start: u16,
+    pub freeze_end: u16,
+    pub dest_shard: HomeShardId,
+    pub lease_ms: u64,
+}
+
+/// Step 2 of Freeze-Ship-Switch: idempotently installs shipped dentries onto `dest_shard` (`0x0324`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallPartitionEntriesReq {
+    pub dir_ino: InodeId,
+    pub parent_ino: InodeId,
+    pub partition: DirectoryPartitionRange,
+    pub quota_root_ino: Option<InodeId>,
+    pub entries: Vec<DirEntry>,
+}
+
+/// Step 3 of Freeze-Ship-Switch: atomically shrinks source range, deletes migrated rows, and
+/// enqueues `UpdateDirPartitionTable` outbox if `source_shard != dir_ino.home_shard()` (`0x0325`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitPartitionSplitReq {
+    pub dir_ino: InodeId,
+    pub new_local_partition: DirectoryPartitionRange,
+    pub shipped_partition: DirectoryPartitionRange,
+    pub migrated_names: Vec<String>,
+}
+
+/// Durable cross-shard async outbox operation (`ADR-0013`, persisted under `b"U/"` in `g{gid}_state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossShardOutboxOp {
+    DecrementNlink {
+        inode_id: InodeId,
+        quota_root_ino: Option<InodeId>,
+    },
+    IncrementNlink {
+        inode_id: InodeId,
+    },
+    UpdateDirParent {
+        dir_ino: InodeId,
+        new_parent: InodeId,
+    },
+    UpdateDirPartitionTable {
+        dir_ino: InodeId,
+        old_range_start: u16,
+        old_range_end: u16,
+        new_left: DirectoryPartitionRange,
+        new_right: DirectoryPartitionRange,
+    },
+    DropEmptyPartition {
+        dir_ino: InodeId,
+    },
+    AdjustQuota {
+        quota_root_ino: InodeId,
+        delta_bytes: i64,
+        delta_inodes: i64,
+    },
+    SetPartitionQuotaRoot {
+        dir_ino: InodeId,
+        quota_root_ino: Option<InodeId>,
+    },
+}
+
+/// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossShardOutboxItem {
+    pub op_id: u64,
+    pub target_shard: HomeShardId,
+    pub op: CrossShardOutboxOp,
+}
+
+/// Executes an idempotent [`CrossShardOutboxItem`] on `target_shard` (deduped via `b"V/{op_id}"`) (`0x0326`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyOutboxOpReq {
+    pub item: CrossShardOutboxItem,
+}
+
+/// Short-lease empty-partition freeze for split-directory `rmdir` (`0x0327`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreezeEmptyPartitionReq {
+    pub dir_ino: InodeId,
+    pub lease_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreezeEmptyPartitionResp {
+    pub frozen_until_ms: u64,
+}
+
+/// Releases an empty-partition freeze on rollback (`0x0328`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnfreezePartitionReq {
+    pub dir_ino: InodeId,
+}
+
+/// Directory quota record stored under `b"K/{quota_root_ino}"` on `quota_root_ino.home_shard()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirQuota {
+    pub quota_root_ino: InodeId,
+    pub max_bytes: u64,
+    pub max_inodes: u64,
+    pub used_bytes: u64,
+    pub used_inodes: u64,
+}
+
+/// Sets or updates a directory quota (`0x0329`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetDirQuotaReq {
+    pub dir_ino: InodeId,
+    pub max_bytes: u64,
+    pub max_inodes: u64,
+}
+
+/// Queries a directory quota (`0x032A`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirQuotaReq {
+    pub dir_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirQuotaResp {
+    pub quota: Option<DirQuota>,
+}
+
+/// Delayed trash entry stored under `b"H/{op_id_be8}"` when `--trash-hours > 0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashRecord {
+    pub op_id: u64,
+    pub inode_id: InodeId,
+    pub file_type: FileType,
+    pub original_parent: InodeId,
+    pub original_name: String,
+    pub trash_name: String,
+    pub expires_at_ms: u64,
+}
+
+/// Lists active delayed-trash entries on a shard (`0x032B`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTrashReq {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTrashResp {
+    pub items: Vec<TrashRecord>,
+}
+
+/// Restores a trashed entry back to its original parent/name (`0x032C`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreTrashReq {
+    pub op_id: u64,
+}
+
+/// Immediately purges a trashed entry (or all expired entries when `op_id == None`) (`0x032D`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurgeTrashReq {
+    pub op_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PurgeTrashResp {
+    pub purged: u64,
+}
+
+/// Lists live + graveyard inodes on a shard for online `zulufs fsck` (`0x032E`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListInodesReq {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListInodesResp {
+    pub live_inodes: Vec<InodeId>,
+    pub graveyard_inodes: Vec<InodeId>,
+}
+
+/// Cross-shard rename helper RPC (`0x032F`): installs/removes a single dentry idempotently by `intent_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CrossShardRenameAction {
+    InstallDst {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+    },
+    RemoveSrc {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+    },
+    InsertLink {
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossShardRenameCommitReq {
+    pub action: CrossShardRenameAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossShardRenameCommitResp {
+    pub overwritten: Option<DirEntry>,
+}
+
+/// Scans durable chunks stored on a `StorageTarget` for online `zulufs fsck` (`0x0524`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageListChunksReq {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageChunkRecord {
+    pub chain_id: ChainId,
+    pub chunk_id: ChunkId,
+    pub logical_byte_len: u32,
+    pub truncate_seq: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageListChunksResp {
+    pub target_id: TargetId,
+    pub chunks: Vec<StorageChunkRecord>,
 }

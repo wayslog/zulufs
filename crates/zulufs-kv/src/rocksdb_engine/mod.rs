@@ -12,8 +12,14 @@
 //! - `< 2 ms` `O(1)` `truncate_cf` (drop + recreate preserving `CfOptions` and compaction filters).
 //! - CF-scoped `SstFileWriter` + `IngestExternalFile` snapshot import leaving sibling CFs intact.
 
+pub mod compaction_governor;
 pub mod merge_ops;
 mod sst_ingest;
+
+pub use compaction_governor::{
+    CompactionGovernorAction, CompactionGovernorConfig, DynamicCompactionGovernor,
+    RocksDbTelemetrySnapshot,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::{Future, ready};
@@ -30,9 +36,10 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionDecision, DBCompressionType,
-    DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options, ReadOptions,
-    ReadTier, SliceTransform, WriteBatch, WriteBufferManager, WriteOptions,
+    BlockBasedOptions, Cache, ColumnFamilyDescriptor, CompactionDecision, DBCompactionStyle,
+    DBCompressionType, DBWithThreadMode, Direction, ErrorKind, FifoCompactOptions, IteratorMode,
+    MultiThreaded, Options, ReadOptions, ReadTier, SliceTransform, WriteBatch, WriteBufferManager,
+    WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -70,6 +77,12 @@ pub struct RocksDbConfig {
     pub compaction_rate_limit_bytes_per_sec: i64,
     /// Automatic full-value `Put` base-checkpoint interval for bitmap `rmw` keys (default `4,096`).
     pub merge_checkpoint_interval: u32,
+    /// FIFO compaction byte ceiling for `ttl_fast_drop` (`ephemeral_meta`) column families.
+    pub ephemeral_fifo_max_bytes: u64,
+    /// Per-CF RocksDB TTL in seconds applied to `ttl_fast_drop` (`ephemeral_meta`) column families.
+    pub ephemeral_ttl_secs: u64,
+    /// Foreground-I/O-queue-aware dynamic compaction governor thresholds.
+    pub compaction_governor: CompactionGovernorConfig,
 }
 
 impl Default for RocksDbConfig {
@@ -83,6 +96,9 @@ impl Default for RocksDbConfig {
             sst_reader_queue_capacity: 1024,
             compaction_rate_limit_bytes_per_sec: 0,
             merge_checkpoint_interval: DEFAULT_MERGE_CHECKPOINT_INTERVAL,
+            ephemeral_fifo_max_bytes: 512 * 1024 * 1024,
+            ephemeral_ttl_secs: 3600,
+            compaction_governor: CompactionGovernorConfig::default(),
         }
     }
 }
@@ -365,6 +381,7 @@ pub struct RocksDbEngine {
     sst_pool: SstReaderPool,
     pub(crate) db: Arc<RocksDb>,
     config: RocksDbConfig,
+    governor: DynamicCompactionGovernor,
     meta_block_cache: Mutex<Cache>,
     payload_block_cache: Mutex<Cache>,
     cfs_by_id: DashMap<CfId, CfMeta>,
@@ -403,7 +420,14 @@ impl RocksDbEngine {
         db_opts.set_max_total_wal_size(config.max_total_wal_size);
         db_opts.set_compression_type(DBCompressionType::Lz4);
         if config.compaction_rate_limit_bytes_per_sec > 0 {
-            db_opts.set_ratelimiter(config.compaction_rate_limit_bytes_per_sec, 100_000, 10);
+            // `librocksdb-sys` C API does not expose runtime `rocksdb_ratelimiter_set_bytes_per_second`,
+            // so we enable RocksDB's native auto-tuned RateLimiter at open time and drive dynamic
+            // foreground burst throttling via `DynamicCompactionGovernor` (`disable_auto_compactions`).
+            db_opts.set_auto_tuned_ratelimiter(
+                config.compaction_rate_limit_bytes_per_sec,
+                100_000,
+                10,
+            );
         }
 
         let persisted = Self::load_catalog(&path)?;
@@ -430,6 +454,8 @@ impl RocksDbEngine {
                     Arc::new(RwLock::new(None)),
                     &meta_block_cache,
                     &payload_block_cache,
+                    config.ephemeral_fifo_max_bytes,
+                    false,
                 );
                 descriptors.push(ColumnFamilyDescriptor::new(name, cf_opts));
                 continue;
@@ -448,6 +474,8 @@ impl RocksDbEngine {
                 Arc::clone(&filter_slot),
                 &meta_block_cache,
                 &payload_block_cache,
+                config.ephemeral_fifo_max_bytes,
+                false,
             );
             descriptors.push(ColumnFamilyDescriptor::new(name.clone(), cf_opts));
             opened_metas.push(CfMeta {
@@ -468,16 +496,24 @@ impl RocksDbEngine {
         let cfs_by_id = DashMap::new();
         let cf_ids_by_name = DashMap::new();
         for meta in opened_metas {
+            if meta.opts.ttl_fast_drop {
+                Self::apply_ephemeral_ttl_cf(&db, &meta.name, config.ephemeral_ttl_secs)?;
+            }
             cf_ids_by_name.insert(meta.name.clone(), meta.id);
             cfs_by_id.insert(meta.id, meta);
         }
 
         let next_cf_id = persisted.next_cf_id.max(max_id.saturating_add(1)).max(1);
+        let governor = DynamicCompactionGovernor::new(
+            config.compaction_governor.clone(),
+            config.compaction_rate_limit_bytes_per_sec,
+        );
 
         let engine = Self {
             path,
             db: Arc::new(db),
             config,
+            governor,
             meta_block_cache: Mutex::new(meta_block_cache),
             payload_block_cache: Mutex::new(payload_block_cache),
             cfs_by_id,
@@ -509,6 +545,141 @@ impl RocksDbEngine {
         self.merge_checkpoints_executed.load(Ordering::Relaxed)
     }
 
+    /// Returns whether durable CF auto-compactions are currently paused by the governor.
+    pub fn is_compactions_paused(&self) -> bool {
+        self.governor.is_compactions_paused()
+    }
+
+    /// Evaluates foreground I/O queue pressure and dynamically pauses/resumes durable CF
+    /// background auto-compactions (with an automatic L0 emergency resume safety valve).
+    pub fn update_foreground_io_pressure(
+        &self,
+        in_flight_writes: u32,
+        in_flight_reads: u32,
+    ) -> Result<CompactionGovernorAction> {
+        let max_l0 = self.max_durable_l0_files();
+        self.governor
+            .evaluate_and_apply(in_flight_writes, in_flight_reads, max_l0, |pause| {
+                self.apply_durable_compaction_pause(pause)
+            })
+    }
+
+    /// Collects live RocksDB SST, MemTable, pending-compaction, L0, and WAF telemetry.
+    pub fn telemetry_snapshot(&self) -> RocksDbTelemetrySnapshot {
+        let mut total_sst_bytes = 0u64;
+        let mut cur_memtable_bytes = 0u64;
+        let mut pending_compaction_bytes = 0u64;
+        let mut max_l0_files = 0u64;
+
+        // Snapshot `CfMeta` clones first so DashMap shard locks are released before acquiring
+        // `meta.op_lock.read()` (eliminates AB-BA deadlock against `drop_cf`, `R1 P0-1`).
+        let metas: Vec<CfMeta> = self.cfs_by_id.iter().map(|e| e.value().clone()).collect();
+        for meta in &metas {
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(cf) = self.db.cf_handle(&meta.name) else {
+                continue;
+            };
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(&cf, "rocksdb.total-sst-files-size")
+            {
+                total_sst_bytes = total_sst_bytes.saturating_add(v);
+            }
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(&cf, "rocksdb.cur-size-all-mem-tables")
+            {
+                cur_memtable_bytes = cur_memtable_bytes.saturating_add(v);
+            }
+            if let Ok(Some(v)) = self
+                .db
+                .property_int_value_cf(&cf, "rocksdb.estimate-pending-compaction-bytes")
+            {
+                pending_compaction_bytes = pending_compaction_bytes.saturating_add(v);
+            }
+            if !meta.opts.ttl_fast_drop
+                && let Ok(Some(l0)) = self
+                    .db
+                    .property_int_value_cf(&cf, "rocksdb.num-files-at-level0")
+            {
+                max_l0_files = max_l0_files.max(l0);
+            }
+        }
+
+        self.governor.snapshot(
+            total_sst_bytes,
+            cur_memtable_bytes,
+            pending_compaction_bytes,
+            max_l0_files,
+        )
+    }
+
+    fn max_durable_l0_files(&self) -> u64 {
+        let mut max_l0 = 0u64;
+        let metas: Vec<CfMeta> = self.cfs_by_id.iter().map(|e| e.value().clone()).collect();
+        for meta in &metas {
+            if meta.opts.ttl_fast_drop {
+                continue;
+            }
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(cf) = self.db.cf_handle(&meta.name)
+                && let Ok(Some(l0)) = self
+                    .db
+                    .property_int_value_cf(&cf, "rocksdb.num-files-at-level0")
+            {
+                max_l0 = max_l0.max(l0);
+            }
+        }
+        max_l0
+    }
+
+    fn apply_durable_compaction_pause(&self, pause: bool) -> Result<()> {
+        let val = if pause { "true" } else { "false" };
+        let metas: Vec<CfMeta> = self.cfs_by_id.iter().map(|e| e.value().clone()).collect();
+        for meta in &metas {
+            if meta.opts.ttl_fast_drop {
+                continue;
+            }
+            let _cf_read = meta.op_lock.read();
+            if meta.dropped.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(cf) = self.db.cf_handle(&meta.name) {
+                self.db
+                    .set_options_cf(&cf, &[("disable_auto_compactions", val)])
+                    .map_err(|e| {
+                        ZulufsError::Kv(format!(
+                            "set disable_auto_compactions={val} on CF '{}' failed: {e}",
+                            meta.name
+                        ))
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_ephemeral_ttl_cf(db: &RocksDb, cf_name: &str, ttl_secs: u64) -> Result<()> {
+        if ttl_secs == 0 {
+            return Ok(());
+        }
+        let Some(cf) = db.cf_handle(cf_name) else {
+            return Err(ZulufsError::ColumnFamilyNotFound(cf_name.to_owned()));
+        };
+        let ttl_str = ttl_secs.to_string();
+        db.set_options_cf(&cf, &[("ttl", ttl_str.as_str())])
+            .map_err(|e| {
+                ZulufsError::Kv(format!(
+                    "set FIFO TTL={ttl_secs}s on ephemeral CF '{cf_name}' failed: {e}"
+                ))
+            })
+    }
+
     /// Evicts unreferenced entries from both LRU block caches (useful for deterministic cold-SST tests).
     pub fn clear_block_cache(&self) {
         {
@@ -529,6 +700,8 @@ impl RocksDbEngine {
         filter_slot: FilterSlot,
         meta_block_cache: &Cache,
         payload_block_cache: &Cache,
+        ephemeral_fifo_max_bytes: u64,
+        disable_auto_compactions: bool,
     ) -> Options {
         let mut cf_opts = Options::default();
         cf_opts.set_compression_type(DBCompressionType::Lz4);
@@ -560,21 +733,33 @@ impl RocksDbEngine {
         }
         cf_opts.set_block_based_table_factory(&bb_opts);
 
-        cf_opts.set_merge_operator(
-            "zulufs_bitmap_merge",
-            merge_ops::full_merge,
-            merge_ops::partial_merge,
-        );
-
-        cf_opts.set_compaction_filter("zulufs_compaction_filter", move |_level, key, value| {
-            let guard = filter_slot.read();
-            if let Some(filter) = guard.as_ref()
-                && filter.should_remove(cf_id, key, value)
-            {
-                return CompactionDecision::Remove;
+        if opts.ttl_fast_drop {
+            // Ephemeral FIFO/TTL compaction: whole-SST file drop with zero write-amplifying
+            // L0->L1 merge compactions, and no MergeOperator/CompactionFilter overhead.
+            cf_opts.set_compaction_style(DBCompactionStyle::Fifo);
+            let mut fco = FifoCompactOptions::default();
+            fco.set_max_table_files_size(ephemeral_fifo_max_bytes.max(1024 * 1024));
+            cf_opts.set_fifo_compaction_options(&fco);
+        } else {
+            if disable_auto_compactions {
+                cf_opts.set_disable_auto_compactions(true);
             }
-            CompactionDecision::Keep
-        });
+            cf_opts.set_merge_operator(
+                "zulufs_bitmap_merge",
+                merge_ops::full_merge,
+                merge_ops::partial_merge,
+            );
+
+            cf_opts.set_compaction_filter("zulufs_compaction_filter", move |_level, key, value| {
+                let guard = filter_slot.read();
+                if let Some(filter) = guard.as_ref()
+                    && filter.should_remove(cf_id, key, value)
+                {
+                    return CompactionDecision::Remove;
+                }
+                CompactionDecision::Keep
+            });
+        }
 
         cf_opts
     }
@@ -589,6 +774,8 @@ impl RocksDbEngine {
             Arc::clone(&meta.filter_slot),
             &meta_cache,
             &payload_cache,
+            self.config.ephemeral_fifo_max_bytes,
+            self.governor.is_compactions_paused(),
         ))
     }
 
@@ -721,9 +908,13 @@ impl RocksDbEngine {
         Ok(())
     }
 
-    /// Drops and recreates a CF while caller ALREADY holds `cf_lifecycle_lock` and
-    /// `meta.op_lock.write()`.
-    pub(crate) fn recreate_cf_under_write_lock(&self, meta: &CfMeta) -> Result<()> {
+    /// Drops and recreates a CF while caller ALREADY holds locks in strict order:
+    /// `cf_lifecycle_lock -> governor.transition_lock -> meta.op_lock.write()` (`R3 P0-1`).
+    pub(crate) fn recreate_cf_under_write_lock(
+        &self,
+        meta: &CfMeta,
+        compactions_paused: bool,
+    ) -> Result<()> {
         if meta.dropped.load(Ordering::Acquire) {
             return Err(ZulufsError::ColumnFamilyNotFound(meta.name.clone()));
         }
@@ -739,11 +930,16 @@ impl RocksDbEngine {
                 Arc::clone(&meta.filter_slot),
                 &meta_cache,
                 &payload_cache,
+                self.config.ephemeral_fifo_max_bytes,
+                compactions_paused,
             )
         };
         self.db.create_cf(&meta.name, &cf_opts).map_err(|e| {
             ZulufsError::Kv(format!("truncate_cf create '{}' failed: {e}", meta.name))
         })?;
+        if meta.opts.ttl_fast_drop {
+            Self::apply_ephemeral_ttl_cf(&self.db, &meta.name, self.config.ephemeral_ttl_secs)?;
+        }
         self.clear_merge_states_for_cf(meta.id);
         Ok(())
     }
@@ -751,8 +947,11 @@ impl RocksDbEngine {
     pub(crate) fn truncate_cf_sync(&self, cf: CfId) -> Result<()> {
         let _lifecycle = self.cf_lifecycle_lock.lock();
         let meta = self.cf_meta(cf)?;
-        let _cf_write = meta.op_lock.write();
-        self.recreate_cf_under_write_lock(&meta)
+        // Enforce strict lock order `cf_lifecycle_lock -> governor.transition_lock -> meta.op_lock` (`R3 P0-1`).
+        self.governor.with_transition_lock(|paused| {
+            let _cf_write = meta.op_lock.write();
+            self.recreate_cf_under_write_lock(&meta, paused)
+        })
     }
 
     /// Probes `BlockCache`/`MemTable` synchronously; offloads ONLY `ErrorKind::Incomplete` misses.
@@ -843,11 +1042,20 @@ impl KvEngine for RocksDbEngine {
                     Arc::clone(&filter_slot),
                     &meta_cache,
                     &payload_cache,
+                    self.config.ephemeral_fifo_max_bytes,
+                    self.governor.is_compactions_paused(),
                 )
             };
             self.db
                 .create_cf(name, &cf_opts)
                 .map_err(|e| ZulufsError::Kv(format!("create_cf '{name}' failed: {e}")))?;
+            if opts.ttl_fast_drop
+                && let Err(err) =
+                    Self::apply_ephemeral_ttl_cf(&self.db, name, self.config.ephemeral_ttl_secs)
+            {
+                let _ = self.db.drop_cf(name);
+                return Err(err);
+            }
 
             let meta = CfMeta {
                 id,
@@ -859,7 +1067,38 @@ impl KvEngine for RocksDbEngine {
             };
             self.cfs_by_id.insert(id, meta);
             self.cf_ids_by_name.insert(name.to_owned(), id);
-            self.persist_catalog_locked()?;
+            // Reconcile `disable_auto_compactions` under `governor.transition_lock` AFTER insertion
+            // into `cfs_by_id`, rolling back both in-memory maps and RocksDB CF on any failure (`R2 P1-9`).
+            let post_res = (|| -> Result<()> {
+                if !opts.ttl_fast_drop {
+                    self.governor.with_transition_lock(|paused| -> Result<()> {
+                        let val = if paused { "true" } else { "false" };
+                        if let Some(cf) = self.db.cf_handle(name) {
+                            self.db
+                                .set_options_cf(&cf, &[("disable_auto_compactions", val)])
+                                .map_err(|e| {
+                                    ZulufsError::Kv(format!(
+                                        "reconcile disable_auto_compactions={val} on CF '{name}' failed: {e}"
+                                    ))
+                                })?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                self.persist_catalog_locked()?;
+                Ok(())
+            })();
+            if let Err(err) = post_res {
+                self.cf_ids_by_name.remove(name);
+                if let Some((_, meta)) = self.cfs_by_id.remove(&id) {
+                    let _cf_write = meta.op_lock.write();
+                    meta.dropped.store(true, Ordering::Release);
+                    let _ = self.db.drop_cf(name);
+                } else {
+                    let _ = self.db.drop_cf(name);
+                }
+                return Err(err);
+            }
             Ok(id)
         })();
         ready(res)
@@ -929,6 +1168,8 @@ impl KvEngine for RocksDbEngine {
                 self.db
                     .merge_cf_opt(&handle, key, operand, &wo)
                     .map_err(|e| ZulufsError::Kv(format!("rmw failed on '{}': {e}", meta.name)))?;
+                self.governor
+                    .record_logical_bytes((key.len() + operand.len()) as u64);
                 let counter = self.get_or_create_merge_counter(cf, key);
                 counter.fetch_add(delta_count, Ordering::AcqRel);
                 counter
@@ -983,6 +1224,7 @@ impl KvEngine for RocksDbEngine {
                 }
                 let mut wb = WriteBatch::default();
                 let mut tracked = BTreeMap::<(CfId, Vec<u8>), (bool, u32)>::new();
+                let mut logical_bytes = 0u64;
 
                 for op in &batch.ops {
                     let (cf_id, key) = match op {
@@ -998,12 +1240,15 @@ impl KvEngine for RocksDbEngine {
                     match op {
                         StagedBatchOp::Put { value, .. } => {
                             wb.put_cf(&handle, key, value);
+                            logical_bytes =
+                                logical_bytes.saturating_add((key.len() + value.len()) as u64);
                             if self.merge_states.contains_key(&(cf_id, key.clone())) {
                                 tracked.entry((cf_id, key.clone())).or_default().0 = true;
                             }
                         }
                         StagedBatchOp::Delete { .. } => {
                             wb.delete_cf(&handle, key);
+                            logical_bytes = logical_bytes.saturating_add(key.len() as u64);
                             if self.merge_states.contains_key(&(cf_id, key.clone())) {
                                 tracked.entry((cf_id, key.clone())).or_default().0 = true;
                             }
@@ -1015,6 +1260,8 @@ impl KvEngine for RocksDbEngine {
                         } => {
                             let count = validate_rmw_operand(*rmw_op, operand)?;
                             wb.merge_cf(&handle, key, operand);
+                            logical_bytes =
+                                logical_bytes.saturating_add((key.len() + operand.len()) as u64);
                             let entry = tracked.entry((cf_id, key.clone())).or_default();
                             entry.1 = entry.1.saturating_add(count);
                         }
@@ -1031,6 +1278,7 @@ impl KvEngine for RocksDbEngine {
                 self.db
                     .write_opt(wb, &wo)
                     .map_err(|e| ZulufsError::Kv(format!("commit_batch failed: {e}")))?;
+                self.governor.record_logical_bytes(logical_bytes);
 
                 for ((cf, k), (reset, inc)) in tracked {
                     if reset && let Some(st) = self.merge_states.get(&(cf, k.clone())) {
@@ -1097,16 +1345,22 @@ impl KvEngine for RocksDbEngine {
         }
     }
 
-    /// Validates a non-negative background compaction rate limit.
+    /// Dynamically throttles background compaction rate via [`DynamicCompactionGovernor`].
     ///
-    /// Note: `RocksDbConfig::compaction_rate_limit_bytes_per_sec` configures the RocksDB
-    /// `RateLimiter` at open time; live mid-flight FFI rate updates are scheduled for M5 (`#6`).
+    /// Positive limits at or below `compaction_governor.throttle_threshold_bps` pause durable CF
+    /// auto-compactions (subject to the L0 emergency safety valve); `0` or higher limits resume.
     fn set_compaction_rate_limit_bytes_per_sec(&self, bytes_per_sec: i64) -> Result<()> {
         if bytes_per_sec < 0 {
             return Err(ZulufsError::InvalidArgument(format!(
                 "compaction rate limit must be non-negative, got {bytes_per_sec}"
             )));
         }
+        let max_l0 = self.max_durable_l0_files();
+        let _ = self
+            .governor
+            .set_rate_limit_and_evaluate(bytes_per_sec, max_l0, |paused| {
+                self.apply_durable_compaction_pause(paused)
+            })?;
         Ok(())
     }
 
@@ -1182,14 +1436,19 @@ impl RocksDbEngine {
             .ok_or_else(|| ZulufsError::ColumnFamilyNotFound(meta.name.clone()))?;
         let wo = Self::write_opts_for(meta.opts.wal_policy, false);
         match value {
-            Some(val) => self
-                .db
-                .put_cf_opt(&handle, key, val, &wo)
-                .map_err(|e| ZulufsError::Kv(format!("put failed on '{}': {e}", meta.name)))?,
-            None => self
-                .db
-                .delete_cf_opt(&handle, key, &wo)
-                .map_err(|e| ZulufsError::Kv(format!("delete failed on '{}': {e}", meta.name)))?,
+            Some(val) => {
+                self.db
+                    .put_cf_opt(&handle, key, val, &wo)
+                    .map_err(|e| ZulufsError::Kv(format!("put failed on '{}': {e}", meta.name)))?;
+                self.governor
+                    .record_logical_bytes((key.len() + val.len()) as u64);
+            }
+            None => {
+                self.db.delete_cf_opt(&handle, key, &wo).map_err(|e| {
+                    ZulufsError::Kv(format!("delete failed on '{}': {e}", meta.name))
+                })?;
+                self.governor.record_logical_bytes(key.len() as u64);
+            }
         }
         if let Some(counter) = self.merge_states.get(&(cf, key.to_vec())) {
             counter.store(0, Ordering::Release);

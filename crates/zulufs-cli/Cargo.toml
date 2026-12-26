@@ -17,6 +17,7 @@ rdma = [
     "zulufs-meta/rdma",
     "zulufs-client/rdma",
 ]
+jemalloc = ["dep:tikv-jemallocator"]
 
 [[bin]]
 name = "zulufs-storage"
@@ -30,6 +31,10 @@ path = "src/bin/zulufs-meta.rs"
 name = "zulufs-mount"
 path = "src/bin/zulufs-mount.rs"
 
+[[bin]]
+name = "zulufs-csi"
+path = "src/bin/zulufs-csi.rs"
+
 [dependencies]
 zulufs-common.workspace = true
 zulufs-kv.workspace = true
@@ -41,6 +46,7 @@ zulufs-client.workspace = true
 zulufs-usrbio.workspace = true
 zulufs-fuse.workspace = true
 bytes.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -48,3 +54,6 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true, features = ["unprefixed_malloc_on_supported_platforms"] }

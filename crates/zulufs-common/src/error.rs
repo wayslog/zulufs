@@ -60,6 +60,10 @@ pub enum ZulufsError {
     #[error("hard ENOSPC: {reason}")]
     NoSpaceHard { reason: String },
 
+    /// Directory quota exceeded (`EDQUOT`).
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
+
     /// Requested `ColumnFamily` was not found or has already been dropped.
     #[error("column family not found: {0}")]
     ColumnFamilyNotFound(String),
@@ -187,6 +191,7 @@ pub enum PosixErrorKind {
     Ebusy = 12,
     Estale = 13,
     Eio = 14,
+    Edquot = 15,
 }
 
 impl ZulufsError {
@@ -202,6 +207,7 @@ impl ZulufsError {
             Self::UnsupportedOperation(_) => PosixErrorKind::Eopnotsupp,
             Self::InvalidArgument(_) => PosixErrorKind::Einval,
             Self::NoSpaceHard { .. } | Self::NoSpaceSoftWatermark { .. } => PosixErrorKind::Enospc,
+            Self::QuotaExceeded(_) => PosixErrorKind::Edquot,
             Self::PermissionDenied(_) => PosixErrorKind::Eacces,
             Self::SymlinkLoop(_) => PosixErrorKind::Eloop,
             Self::Busy(_) | Self::DmaPinActive { .. } => PosixErrorKind::Ebusy,

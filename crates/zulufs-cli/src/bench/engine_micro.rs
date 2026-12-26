@@ -83,6 +83,7 @@ async fn bench_kv_engine(dir: &Path, cfg: &EngineBenchConfig) -> Result<KvBenchR
             sst_reader_queue_capacity: 256,
             compaction_rate_limit_bytes_per_sec: 0,
             merge_checkpoint_interval: zulufs_kv::DEFAULT_MERGE_CHECKPOINT_INTERVAL,
+            ..RocksDbConfig::default()
         };
         let kv = RocksDbEngine::open(&raw_kv_dir, rdb_cfg)?;
         let cf_meta = kv.create_cf(CF_CHUNK_META, CfOptions::point_meta()).await?;

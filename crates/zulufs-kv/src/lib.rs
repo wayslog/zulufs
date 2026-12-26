@@ -7,7 +7,10 @@ pub mod snapshot;
 pub mod traits;
 
 pub use memory::MemoryEngine;
-pub use rocksdb_engine::{RocksDbConfig, RocksDbEngine, RocksDbGetFuture};
+pub use rocksdb_engine::{
+    CompactionGovernorAction, CompactionGovernorConfig, DynamicCompactionGovernor, RocksDbConfig,
+    RocksDbEngine, RocksDbGetFuture, RocksDbTelemetrySnapshot,
+};
 pub use snapshot::{
     DEFAULT_SNAPSHOT_FRAME_BYTES, SNAPSHOT_STREAM_MAGIC, SNAPSHOT_STREAM_VERSION, SnapshotRecord,
     SnapshotStreamDecoder, SnapshotStreamEncoder, encode_snapshot_stream,

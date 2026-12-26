@@ -200,6 +200,7 @@ impl StorageTargetConfig {
                 sst_reader_queue_capacity: 128,
                 compaction_rate_limit_bytes_per_sec: 0,
                 merge_checkpoint_interval: zulufs_kv::DEFAULT_MERGE_CHECKPOINT_INTERVAL,
+                ..RocksDbConfig::default()
             },
         }
     }

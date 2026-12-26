@@ -18,8 +18,8 @@ use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 use crate::engine::meta_store::{ChainLogSeqTracker, ChunkMetaStore};
 use crate::engine::segment::{SegmentFile, SegmentLayout, StorageTargetConfig};
 use crate::engine::slot_allocator::{
-    EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator, UNITS_2M_PER_SLAB,
-    expand_extent_runs,
+    EphemeralFifoRing, EphemeralLargeSlotAllocator, SUBSLOTS_256K_PER_UNIT, SliceAllocator,
+    UNITS_2M_PER_SLAB, expand_extent_runs,
 };
 use crate::engine::tiny_kv_store::TinyKvStore;
 
@@ -124,6 +124,8 @@ pub(crate) struct SliceState {
     pub(crate) segments: BTreeMap<u16, Arc<SegmentFile>>,
     pub(crate) ephemeral_ring: EphemeralFifoRing,
     pub(crate) ephemeral_file: Option<DirectFile>,
+    pub(crate) ephemeral_large_alloc: EphemeralLargeSlotAllocator,
+    pub(crate) ephemeral_large_files: BTreeMap<u16, DirectFile>,
     /// Deferred reclaims keyed by `(ChainId, ChunkId)`, drained once `active_dma_pins == 0`.
     pub(crate) pending_reclaims: HashMap<ScopedChunkId, Vec<PendingReclaim>>,
     /// Reverse ownership index for Layer-4 sparse-slab evacuation (`(seg_id, unit_2m) -> ScopedChunkId`).
@@ -241,6 +243,34 @@ impl<K: KvEngine> TargetShared<K> {
             self.config.direct_io,
         )?;
         state.ephemeral_file = Some(file.clone());
+        Ok(file)
+    }
+
+    /// Lazily opens (or returns cached) segregated large-ephemeral `DirectFile` (`seg_id >= 1`).
+    pub(crate) fn get_or_open_ephemeral_large_file(
+        &self,
+        state: &mut SliceState,
+        segment_id: u16,
+    ) -> Result<DirectFile> {
+        debug_assert!(
+            segment_id >= 1,
+            "large ephemeral segment_id must be >= 1 to stay segregated from Fifo4K seg 0"
+        );
+        if let Some(file) = state.ephemeral_large_files.get(&segment_id) {
+            return Ok(file.clone());
+        }
+        let path = self
+            .config
+            .ephemeral_segment_path(state.slice_id, segment_id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = self.driver.open_segment(
+            &path,
+            state.ephemeral_large_alloc.segment_bytes(),
+            self.config.direct_io,
+        )?;
+        state.ephemeral_large_files.insert(segment_id, file.clone());
         Ok(file)
     }
 

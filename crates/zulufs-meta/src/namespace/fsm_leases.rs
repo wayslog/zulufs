@@ -13,7 +13,12 @@ use zulufs_kv::{
     encode_chunk_stripe_key,
 };
 
+use crate::namespace::dir_partition::validate_partition_writable;
 use crate::namespace::fsm::{NamespaceFsm, aligned_chunks_ceil, validate_name};
+use crate::namespace::m5_enterprise::{
+    check_and_charge_quota, check_and_charge_quota_cached, retired_quota_bytes, stage_outbox_item,
+    stage_trash_move,
+};
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
 
@@ -76,15 +81,17 @@ fn stage_deferred_task<B: KvWriteBatch>(
 /// Applies an `O(1)` shrink or expand on `attr` (`0` foreground storage RPCs, `ADR-0009`),
 /// trimming `alloc_map` on shrink, preserving `pending_zero_offset` across expand, and staging
 /// async `Graveyard` `DeleteChunkIfSeqLt` + boundary `TruncateBoundaryChunk` tasks.
+#[allow(clippy::too_many_arguments)]
 async fn apply_truncate_inner<K: KvEngine>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     attr: &mut InodeAttr,
+    quota_base_size: u64,
     new_size: u64,
     now_ns: i64,
-) -> Result<()> {
+) -> Result<zulufs_common::InodeTruncateFence> {
     if attr.file_type != FileType::Regular {
         return Err(ZulufsError::IsADirectory(
             "cannot truncate non-regular file".into(),
@@ -98,6 +105,8 @@ async fn apply_truncate_inner<K: KvEngine>(
         && u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(CHUNK_SIZE_BYTES as u64)
             > new_size;
 
+    let mut counters = fsm.load_counters(kv, cfs).await?;
+    let mut counters_dirty = false;
     if new_size < old_size || has_reserved_above_zero || has_unreported_writer_chunks {
         let new_seq = attr.truncate_seq.saturating_add(1);
         attr.truncate_seq = new_seq;
@@ -119,7 +128,6 @@ async fn apply_truncate_inner<K: KvEngine>(
             }
         };
 
-        let mut counters = fsm.load_counters(kv, cfs).await?;
         let mut scheduled_tail_delete = false;
         let tail_chunks: Vec<u32> = match &old_alloc {
             ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
@@ -128,6 +136,7 @@ async fn apply_truncate_inner<K: KvEngine>(
         for chunk_idx in tail_chunks {
             let tid = counters.next_reclaim_task_id;
             counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+            counters_dirty = true;
             stage_deferred_task(
                 cfs,
                 batch,
@@ -166,6 +175,7 @@ async fn apply_truncate_inner<K: KvEngine>(
                 attr.pending_zero_offset = Some(eff_pz);
                 let tid = counters.next_reclaim_task_id;
                 counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+                counters_dirty = true;
                 stage_deferred_task(
                     cfs,
                     batch,
@@ -180,10 +190,31 @@ async fn apply_truncate_inner<K: KvEngine>(
                 )?;
             }
         }
-        fsm.stage_counters(cfs, batch, &counters)?;
     }
     // On expand (`new_size > old_size`): preserve `fence.pending_zero_offset` unchanged and leave
     // expanded tail sparse/unallocated (`P1-1`).
+
+    // Charge or credit `DirQuota` delta relative to `quota_base_size` (the previously accounted
+    // persisted size before any uncharged `revoked_flushed` bump, `R4 P1-2`).
+    let byte_delta = (new_size as i128 - quota_base_size as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    if byte_delta != 0 {
+        check_and_charge_quota(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            &mut counters,
+            attr.quota_root_ino,
+            byte_delta,
+            0,
+        )
+        .await?;
+        counters_dirty = true;
+    }
+    if counters_dirty {
+        fsm.stage_counters(cfs, batch, &counters)?;
+    }
 
     attr.size = new_size;
     attr.mtime_ns = now_ns;
@@ -191,7 +222,7 @@ async fn apply_truncate_inner<K: KvEngine>(
     attr.data_generation = attr.data_generation.saturating_add(1);
     fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
     fsm.stage_inode(cfs, batch, attr)?;
-    Ok(())
+    Ok(fence)
 }
 
 pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
@@ -200,42 +231,92 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: UnlinkReq,
+    ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     validate_name(&req.name)?;
     let h16 = dir_name_hash16(req.name.as_bytes());
-    let entry = kv
-        .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
-    let mut attr = fsm
-        .load_inode(kv, cfs, entry.inode_id)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
-    if attr.file_type == FileType::Directory {
-        return Err(ZulufsError::IsADirectory(req.name));
-    }
-    let mut parent_attr = fsm
-        .load_inode(kv, cfs, req.parent)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
     let mut parent_dm = fsm
         .load_dir_meta(kv, cfs, req.parent)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+    validate_partition_writable(fsm.config().home_shard, &parent_dm, h16, ts_ms)?;
+
+    let entry = kv
+        .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+    if entry.file_type == FileType::Directory {
+        return Err(ZulufsError::IsADirectory(req.name));
+    }
 
     fsm.stage_delete_dentry(cfs, batch, req.parent, &req.name);
-    parent_attr.mtime_ns = now_ns;
-    parent_attr.ctime_ns = now_ns;
     parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
-    fsm.stage_inode(cfs, batch, &parent_attr)?;
     fsm.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
+    if let Some(mut parent_attr) = fsm.load_inode(kv, cfs, req.parent).await? {
+        parent_attr.mtime_ns = now_ns;
+        parent_attr.ctime_ns = now_ns;
+        fsm.stage_inode(cfs, batch, &parent_attr)?;
+    }
 
+    if fsm.config().trash_retention_ms > 0 {
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        let expires_at_ms = ts_ms.saturating_add(fsm.config().trash_retention_ms);
+        let _ = stage_trash_move(
+            cfs,
+            batch,
+            &mut counters,
+            &entry,
+            req.parent,
+            &req.name,
+            expires_at_ms,
+        )?;
+        fsm.stage_counters(cfs, batch, &counters)?;
+        return Ok(Vec::new());
+    }
+
+    if entry.inode_id.home_shard() != fsm.config().home_shard {
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        stage_outbox_item(
+            fsm.config().home_shard,
+            cfs,
+            batch,
+            &mut counters,
+            entry.inode_id.home_shard(),
+            zulufs_common::CrossShardOutboxOp::DecrementNlink {
+                inode_id: entry.inode_id,
+                quota_root_ino: parent_dm.quota_root_ino,
+            },
+        )?;
+        fsm.stage_counters(cfs, batch, &counters)?;
+        return Ok(Vec::new());
+    }
+
+    let mut attr = fsm
+        .load_inode(kv, cfs, entry.inode_id)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
     attr.nlink = attr.nlink.saturating_sub(1);
     attr.ctime_ns = now_ns;
-    fsm.stage_inode(cfs, batch, &attr)?;
     if attr.nlink == 0 {
+        let qroot = attr.quota_root_ino.take().or(parent_dm.quota_root_ino);
+        fsm.stage_inode(cfs, batch, &attr)?;
         retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        check_and_charge_quota(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            &mut counters,
+            qroot,
+            retired_quota_bytes(&attr),
+            -1,
+        )
+        .await?;
+        fsm.stage_counters(cfs, batch, &counters)?;
+    } else {
+        fsm.stage_inode(cfs, batch, &attr)?;
     }
     Ok(Vec::new())
 }
@@ -246,6 +327,37 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: RenameReq,
+    ts_ms: u64,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    let mut counters = fsm.load_counters(kv, cfs).await?;
+    let mut quota_cache = std::collections::HashMap::new();
+    let res = apply_rename_with_state(
+        fsm,
+        kv,
+        cfs,
+        batch,
+        &mut counters,
+        &mut quota_cache,
+        req,
+        ts_ms,
+        now_ns,
+    )
+    .await?;
+    fsm.stage_counters(cfs, batch, &counters)?;
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut std::collections::HashMap<InodeId, Option<zulufs_common::DirQuota>>,
+    req: RenameReq,
+    ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     validate_name(&req.src_name)?;
@@ -259,6 +371,11 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
     if src_parent_attr.file_type != FileType::Directory {
         return Err(ZulufsError::NotADirectory(format!("{:?}", req.src_parent)));
     }
+    let src_h16 = dir_name_hash16(req.src_name.as_bytes());
+    let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
+    if let Some(src_dm) = fsm.load_dir_meta(kv, cfs, req.src_parent).await? {
+        validate_partition_writable(fsm.config().home_shard, &src_dm, src_h16, ts_ms)?;
+    }
     if req.dst_parent != req.src_parent {
         let dst_parent_attr = fsm
             .load_inode(kv, cfs, req.dst_parent)
@@ -268,8 +385,10 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
             return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
         }
     }
+    if let Some(dst_dm) = fsm.load_dir_meta(kv, cfs, req.dst_parent).await? {
+        validate_partition_writable(fsm.config().home_shard, &dst_dm, dst_h16, ts_ms)?;
+    }
 
-    let src_h16 = dir_name_hash16(req.src_name.as_bytes());
     let src_entry = kv
         .get_dentry(cfs.dir_cf, req.src_parent, src_h16, req.src_name.as_bytes())
         .await?
@@ -279,7 +398,6 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
 
-    let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
     let dst_entry = kv
         .get_dentry(cfs.dir_cf, req.dst_parent, dst_h16, req.dst_name.as_bytes())
         .await?;
@@ -332,13 +450,28 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
         match (src_attr.file_type, dst_attr.file_type) {
             (FileType::Directory, FileType::Directory) => {
                 let dst_dm = fsm.load_dir_meta(kv, cfs, de.inode_id).await?;
-                if dst_dm.as_ref().is_some_and(|d| d.local_dentry_count > 0) {
+                if dst_dm
+                    .as_ref()
+                    .is_some_and(|d| d.local_dentry_count > 0 || d.partitions.len() > 1)
+                {
                     return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
                 }
                 batch.delete(cfs.state_cf, &encode_ino_key(b"I/", de.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"D/", de.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"O/", de.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", de.inode_id));
+                check_and_charge_quota_cached(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    counters,
+                    quota_cache,
+                    dst_attr.quota_root_ino,
+                    0,
+                    -1,
+                )
+                .await?;
                 replaced_dir = true;
             }
             (FileType::Directory, _) => {
@@ -350,9 +483,24 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
             _ => {
                 dst_attr.nlink = dst_attr.nlink.saturating_sub(1);
                 dst_attr.ctime_ns = now_ns;
-                fsm.stage_inode(cfs, batch, &dst_attr)?;
                 if dst_attr.nlink == 0 {
+                    let qroot = dst_attr.quota_root_ino.take();
+                    fsm.stage_inode(cfs, batch, &dst_attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
+                    check_and_charge_quota_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        quota_cache,
+                        qroot,
+                        retired_quota_bytes(&dst_attr),
+                        -1,
+                    )
+                    .await?;
+                } else {
+                    fsm.stage_inode(cfs, batch, &dst_attr)?;
                 }
             }
         }
@@ -453,6 +601,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     cmd: NamespaceCmd,
+    ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     match cmd {
@@ -472,6 +621,20 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
+                let delta = (flushed_sz - attr.size) as i64;
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    attr.quota_root_ino,
+                    delta,
+                    0,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
                 attr.size = flushed_sz;
                 attr.mtime_ns = now_ns;
                 attr.data_generation = attr.data_generation.saturating_add(1);
@@ -552,14 +715,43 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     "BUFFER_REVOKE_REQUIRED:{holder_session}"
                 )));
             }
+            let quota_base_size = attr.size;
             if let Some((flushed_sz, obs_seq)) = revoked_flushed
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
                 attr.size = flushed_sz;
             }
+            let mut updated_fence = None;
             if trunc && (attr.size > 0 || attr.alloc_map.reserved_upper_bound() > 0) {
-                apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, 0, now_ns).await?;
+                updated_fence = Some(
+                    apply_truncate_inner(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        &mut attr,
+                        quota_base_size,
+                        0,
+                        now_ns,
+                    )
+                    .await?,
+                );
+            } else if attr.size > quota_base_size {
+                let delta = (attr.size - quota_base_size) as i64;
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    attr.quota_root_ino,
+                    delta,
+                    0,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
             }
             if let Some(exp) = expected_size {
                 let need = aligned_chunks_ceil(exp);
@@ -609,7 +801,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             sess.open_inodes.insert(inode_id);
             fsm.stage_session(cfs, batch, &sess)?;
 
-            let fence = fsm.load_truncate_fence(kv, cfs, inode_id).await?;
+            let fence = match updated_fence {
+                Some(f) => f,
+                None => fsm.load_truncate_fence(kv, cfs, inode_id).await?,
+            };
             let resp = OpenFileResp {
                 alloc_map: attr.alloc_map.clone(),
                 attr,
@@ -621,6 +816,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
         }
         NamespaceCmd::CloseFile(req) => {
+            if req.write && req.final_size.is_some() {
+                ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+            }
             let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
             let prev_writers = open_st.total_writer_handles();
             if req.write {
@@ -664,10 +862,27 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if let Some(mut attr) = fsm.load_inode(kv, cfs, req.inode_id).await? {
                 let mut changed = false;
                 if req.write {
+                    let mut counters_opt: Option<NamespaceCounters> = None;
                     if let Some(fsz) = req.final_size
                         && req.observed_truncate_seq == attr.truncate_seq
                         && fsz > attr.size
                     {
+                        let delta = (fsz - attr.size) as i64;
+                        let counters = match counters_opt.as_mut() {
+                            Some(c) => c,
+                            None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                        };
+                        check_and_charge_quota(
+                            fsm,
+                            kv,
+                            cfs,
+                            batch,
+                            counters,
+                            attr.quota_root_ino,
+                            delta,
+                            0,
+                        )
+                        .await?;
                         attr.size = fsz;
                         attr.mtime_ns = now_ns;
                         changed = true;
@@ -693,7 +908,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 attr.truncate_seq = cutoff_seq;
                                 let mut fence =
                                     fsm.load_truncate_fence(kv, cfs, req.inode_id).await?;
-                                let mut counters = fsm.load_counters(kv, cfs).await?;
+                                let counters = match counters_opt.as_mut() {
+                                    Some(c) => c,
+                                    None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                                };
                                 if !over.is_empty() {
                                     fence.cutoffs.push((kept, cutoff_seq));
                                     for chunk_idx in over {
@@ -739,7 +957,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                         )?;
                                     }
                                 }
-                                fsm.stage_counters(cfs, batch, &counters)?;
                                 fsm.stage_truncate_fence(cfs, batch, req.inode_id, &fence)?;
                             }
                         }
@@ -757,6 +974,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         }
                         attr.data_generation = attr.data_generation.saturating_add(1);
                         changed = true;
+                    }
+                    if let Some(counters) = counters_opt.as_ref() {
+                        fsm.stage_counters(cfs, batch, counters)?;
                     }
                 }
                 if changed {
@@ -803,6 +1023,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         "BUFFER_REVOKE_REQUIRED:{holder_session}"
                     )));
                 }
+                let quota_base_size = attr.size;
                 if let Some((flushed_sz, obs_seq)) = revoked_flushed
                     && obs_seq == attr.truncate_seq
                     && flushed_sz > attr.size
@@ -826,7 +1047,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     };
                     fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
                 }
-                apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, sz, now_ns).await?;
+                let _ = apply_truncate_inner(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut attr,
+                    quota_base_size,
+                    sz,
+                    now_ns,
+                )
+                .await?;
             } else {
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
@@ -850,6 +1081,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     "BUFFER_REVOKE_REQUIRED:{holder_session}"
                 )));
             }
+            let quota_base_size = attr.size;
             if let Some((flushed_sz, obs_seq)) = revoked_flushed
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
@@ -873,7 +1105,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 };
                 fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
             }
-            apply_truncate_inner(fsm, kv, cfs, batch, &mut attr, req.new_size, now_ns).await?;
+            let _ = apply_truncate_inner(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                &mut attr,
+                quota_base_size,
+                req.new_size,
+                now_ns,
+            )
+            .await?;
             serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
         }
         NamespaceCmd::ClearPendingZero {
@@ -1009,6 +1251,20 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
             if req.observed_truncate_seq == attr.truncate_seq && req.min_size > attr.size {
+                let delta = (req.min_size - attr.size) as i64;
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    attr.quota_root_ino,
+                    delta,
+                    0,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
                 attr.size = req.min_size;
                 attr.mtime_ns = now_ns;
                 attr.ctime_ns = now_ns;
@@ -1030,7 +1286,22 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if attr.file_type != FileType::Regular {
                 return Err(ZulufsError::IsADirectory(req.tmp_name));
             }
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut quota_cache = std::collections::HashMap::new();
             if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
+                let delta = (req.final_size - attr.size) as i64;
+                check_and_charge_quota_cached(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    delta,
+                    0,
+                )
+                .await?;
                 attr.size = req.final_size;
             }
 
@@ -1076,7 +1347,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         let cutoff_seq = attr.truncate_seq.saturating_add(1);
                         attr.truncate_seq = cutoff_seq;
                         let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
                         if !over.is_empty() {
                             fence.cutoffs.push((kept, cutoff_seq));
                             for chunk_idx in over {
@@ -1122,7 +1392,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 )?;
                             }
                         }
-                        fsm.stage_counters(cfs, batch, &counters)?;
                         fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
                     }
                 }
@@ -1144,23 +1413,26 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             attr.ctime_ns = now_ns;
             fsm.stage_inode(cfs, batch, &attr)?;
 
-            // Perform atomic rename in the same single KvWriteBatch first, then stage the sealed
-            // `attr` (`final_size`, trimmed `alloc_map`, bumped `data_generation`) LAST so
-            // `apply_rename`'s pre-batch KV reload cannot overwrite the sealed attributes!
-            let _ = apply_rename(
+            // Perform atomic rename in the same single KvWriteBatch sharing `counters` and
+            // `quota_cache` (`R2 P0-3`), then stage `counters` and sealed `attr` LAST!
+            let _ = apply_rename_with_state(
                 fsm,
                 kv,
                 cfs,
                 batch,
+                &mut counters,
+                &mut quota_cache,
                 RenameReq {
                     src_parent: req.tmp_parent,
                     src_name: req.tmp_name,
                     dst_parent: req.dst_parent,
                     dst_name: req.dst_name,
                 },
+                ts_ms,
                 now_ns,
             )
             .await?;
+            fsm.stage_counters(cfs, batch, &counters)?;
             fsm.stage_inode(cfs, batch, &attr)?;
             serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
         }
@@ -1175,15 +1447,43 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 sess.callback_endpoint = callback_endpoint;
             }
             fsm.stage_session(cfs, batch, &sess)?;
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut quota_cache = std::collections::HashMap::new();
+            let mut inode_cache: std::collections::HashMap<InodeId, Option<InodeAttr>> =
+                std::collections::HashMap::new();
+            let mut any_updated = false;
             for rep in reported_sizes {
-                if let Some(mut attr) = fsm.load_inode(kv, cfs, rep.inode_id).await?
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    inode_cache.entry(rep.inode_id)
+                {
+                    let loaded = fsm.load_inode(kv, cfs, rep.inode_id).await?;
+                    e.insert(loaded);
+                }
+                if let Some(attr) = inode_cache.get_mut(&rep.inode_id).and_then(Option::as_mut)
                     && rep.observed_truncate_seq == attr.truncate_seq
                     && rep.size > attr.size
                 {
+                    let delta = (rep.size - attr.size) as i64;
+                    check_and_charge_quota_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                        delta,
+                        0,
+                    )
+                    .await?;
                     attr.size = rep.size;
                     attr.mtime_ns = now_ns;
-                    fsm.stage_inode(cfs, batch, &attr)?;
+                    fsm.stage_inode(cfs, batch, attr)?;
+                    any_updated = true;
                 }
+            }
+            if any_updated {
+                fsm.stage_counters(cfs, batch, &counters)?;
             }
             Ok(Vec::new())
         }

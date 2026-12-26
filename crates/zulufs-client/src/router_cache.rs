@@ -1,6 +1,6 @@
 //! Leader-following Meta RPC router, `ChainTable` epoch cache, and lazy permanent `AllocView` cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -11,10 +11,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 use zulufs_common::{
-    AllocView, ChainEntry, ChainEpoch, ChainId, ChainTable, ChunkId, ChunkVersion, GetAllocViewReq,
-    GetAllocViewResp, GetChainTableReq, GetChainTableResp, GetChunkRoutingReq, GetChunkRoutingResp,
-    InodeAttr, InodeId, InodeTruncateFence, Result, RpcOpCode, WIRE_FLAG_MUTATING, WireFrameHeader,
-    WireRpcError, ZulufsError,
+    AllocView, ChainEntry, ChainEpoch, ChainId, ChainTable, ChunkId, ChunkVersion, DirMeta,
+    GetAllocViewReq, GetAllocViewResp, GetChainTableReq, GetChainTableResp, GetChunkRoutingReq,
+    GetChunkRoutingResp, GetDirMetaReq, GetDirMetaResp, HomeShardId, InodeAttr, InodeId,
+    InodeTruncateFence, PlacementGetShardMapResp, Result, RpcOpCode, WIRE_FLAG_MUTATING,
+    WireFrameHeader, WireRpcError, ZulufsError, dir_name_hash16,
 };
 use zulufs_transport::{DualModeTransport, EndpointAddr};
 
@@ -146,8 +147,11 @@ pub struct NegativeDentryStats {
 struct RouterState {
     meta_endpoints: Vec<EndpointAddr>,
     placement_leader: Option<EndpointAddr>,
-    namespace_leader: Option<EndpointAddr>,
+    namespace_leaders: HashMap<HomeShardId, EndpointAddr>,
+    shard_routes: BTreeMap<HomeShardId, Vec<EndpointAddr>>,
+    dir_partition_cache: HashMap<InodeId, DirMeta>,
     chain_table: ChainTable,
+    chain_table_arc: Arc<ChainTable>,
     active_alloc_view_id: u32,
     /// Content-immutable `AllocView` cache keyed by `alloc_view_id` (permanent once loaded).
     alloc_views: HashMap<u32, Arc<AllocView>>,
@@ -235,8 +239,11 @@ impl RouterCache {
             state: RwLock::new(RouterState {
                 meta_endpoints,
                 placement_leader: None,
-                namespace_leader: None,
+                namespace_leaders: HashMap::new(),
+                shard_routes: BTreeMap::new(),
+                dir_partition_cache: HashMap::new(),
                 chain_table: ChainTable::default(),
+                chain_table_arc: Arc::new(ChainTable::default()),
                 active_alloc_view_id: 1,
                 alloc_views: HashMap::new(),
                 chunk_overrides: HashMap::new(),
@@ -297,6 +304,16 @@ impl RouterCache {
 
     pub fn observe_dir_partition_epoch(&self, parent: InodeId, epoch: u64) {
         self.neg_dentry.lock().observe_dir_epoch(parent, epoch);
+        if epoch > 0 {
+            let mut st = self.state.write();
+            if st
+                .dir_partition_cache
+                .get(&parent)
+                .is_some_and(|dm| dm.max_partition_epoch() < epoch)
+            {
+                st.dir_partition_cache.remove(&parent);
+            }
+        }
     }
 
     /// Inserts a negative dentry ONLY if `mutation_seq` has not changed since before `NsLookupDentry`.
@@ -381,11 +398,46 @@ impl RouterCache {
             .insert(chunk_id, chain_id);
     }
 
-    /// Calls a `PlacementGroup` (`is_placement = true`) or `NamespaceGroup` (`false`) RPC,
-    /// automatically following `NotLeader` hints and surviving transient leader failovers.
+    /// Calls a `PlacementGroup` (`is_placement = true`) or default `NamespaceGroup(HomeShardId(0))`
+    /// (`false`) RPC, automatically following `NotLeader` hints and surviving transient failovers.
     pub async fn call_meta<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         is_placement: bool,
+        op: RpcOpCode,
+        mutating: bool,
+        req: &Req,
+    ) -> Result<Resp> {
+        if is_placement {
+            self.call_meta_inner(None, op, mutating, req).await
+        } else {
+            self.call_meta_shard(HomeShardId(0), op, mutating, req)
+                .await
+        }
+    }
+
+    /// Calls a `NamespaceGroup` RPC routed explicitly to `shard` via `WireFrameHeader::with_target_shard`
+    /// and `PlacementGroup`'s `shard_routes`, refreshing the shard map once if a cached endpoint no
+    /// longer hosts `shard`.
+    pub async fn call_meta_shard<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        shard: HomeShardId,
+        op: RpcOpCode,
+        mutating: bool,
+        req: &Req,
+    ) -> Result<Resp> {
+        match self.call_meta_inner(Some(shard), op, mutating, req).await {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::EntryNotFound(msg)) if msg.contains("is not hosted on this") => {
+                let _ = self.refresh_shard_map().await;
+                self.call_meta_inner(Some(shard), op, mutating, req).await
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn call_meta_inner<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        target_shard: Option<HomeShardId>,
         op: RpcOpCode,
         mutating: bool,
         req: &Req,
@@ -394,23 +446,36 @@ impl RouterCache {
             Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
         let req_id = self.transport.tcp().next_request_id();
         let flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+        let is_placement = target_shard.is_none();
 
         let mut last_err: Option<ZulufsError> = None;
         for attempt in 0..35u64 {
             let candidates = {
                 let st = self.state.read();
                 let mut list = Vec::new();
-                let cached = if is_placement {
-                    st.placement_leader.clone()
-                } else {
-                    st.namespace_leader.clone()
-                };
-                if let Some(c) = cached {
+                let mut has_shard_route = false;
+                if let Some(sh) = target_shard {
+                    if let Some(c) = st.namespace_leaders.get(&sh) {
+                        list.push(c.clone());
+                    }
+                    if let Some(eps) = st.shard_routes.get(&sh)
+                        && !eps.is_empty()
+                    {
+                        has_shard_route = true;
+                        for ep in eps {
+                            if !list.contains(ep) {
+                                list.push(ep.clone());
+                            }
+                        }
+                    }
+                } else if let Some(c) = st.placement_leader.clone() {
                     list.push(c);
                 }
-                for ep in &st.meta_endpoints {
-                    if !list.contains(ep) {
-                        list.push(ep.clone());
+                if !has_shard_route {
+                    for ep in &st.meta_endpoints {
+                        if !list.contains(ep) {
+                            list.push(ep.clone());
+                        }
                     }
                 }
                 list
@@ -420,7 +485,7 @@ impl RouterCache {
             let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
             for ep in candidates {
                 tried_in_round.push(ep.clone());
-                let hdr = WireFrameHeader::new(
+                let mut hdr = WireFrameHeader::new(
                     op as u16,
                     flags,
                     req_id,
@@ -429,14 +494,17 @@ impl RouterCache {
                     0,
                     0,
                 );
+                if let Some(sh) = target_shard {
+                    hdr = hdr.with_target_shard(sh);
+                }
                 match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
                     Ok(bytes) => {
                         {
                             let mut st = self.state.write();
-                            if is_placement {
-                                st.placement_leader = Some(ep);
+                            if let Some(sh) = target_shard {
+                                st.namespace_leaders.insert(sh, ep);
                             } else {
-                                st.namespace_leader = Some(ep);
+                                st.placement_leader = Some(ep);
                             }
                         }
                         if bytes.is_empty() {
@@ -454,14 +522,18 @@ impl RouterCache {
                         let already_tried = tried_in_round.contains(&lep);
                         {
                             let mut st = self.state.write();
-                            if is_placement {
-                                st.placement_leader = Some(lep);
+                            if let Some(sh) = target_shard {
+                                st.namespace_leaders.insert(sh, lep);
                             } else {
-                                st.namespace_leader = Some(lep);
+                                st.placement_leader = Some(lep);
                             }
                         }
                         let nl = ZulufsError::NotLeader {
-                            group_id: if is_placement { 0 } else { 1 },
+                            group_id: if is_placement {
+                                0
+                            } else {
+                                target_shard.map_or(1, |s| u32::from(s.0) + 1)
+                            },
                             leader_id: None,
                             leader_addr: Some(addr),
                         };
@@ -479,6 +551,14 @@ impl RouterCache {
                     | Err(e @ ZulufsError::TransportClosed(_)) => {
                         last_err = Some(e);
                     }
+                    Err(ZulufsError::EntryNotFound(msg))
+                        if target_shard.is_some() && msg.contains("is not hosted on this") =>
+                    {
+                        if let Some(sh) = target_shard {
+                            self.state.write().namespace_leaders.remove(&sh);
+                        }
+                        last_err = Some(ZulufsError::EntryNotFound(msg));
+                    }
                     Err(other) => return Err(other),
                 }
             }
@@ -489,6 +569,69 @@ impl RouterCache {
         }
         Err(last_err
             .unwrap_or_else(|| ZulufsError::TransportClosed("no meta endpoints configured".into())))
+    }
+
+    /// Refreshes the Multi-Raft `HomeShardId -> Vec<EndpointAddr>` route map from `PlacementGroup`.
+    pub async fn refresh_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
+        let resp: PlacementGetShardMapResp = self
+            .call_meta_inner(None, RpcOpCode::PlacementGetShardMap, false, &())
+            .await?;
+        let mut routes: BTreeMap<HomeShardId, Vec<EndpointAddr>> = BTreeMap::new();
+        for (sh, eps) in resp.shard_routes {
+            routes.insert(
+                sh,
+                eps.into_iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect(),
+            );
+        }
+        self.state.write().shard_routes = routes.clone();
+        Ok(routes)
+    }
+
+    /// Returns cached or freshly fetched [`DirMeta`] for `dir_ino` from `dir_ino.home_shard()`.
+    pub async fn get_or_fetch_dir_meta(
+        &self,
+        dir_ino: InodeId,
+        force_refresh: bool,
+    ) -> Result<DirMeta> {
+        if !force_refresh
+            && let Some(cached) = self.state.read().dir_partition_cache.get(&dir_ino).cloned()
+        {
+            return Ok(cached);
+        }
+        let resp: GetDirMetaResp = self
+            .call_meta_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsGetDirMeta,
+                false,
+                &GetDirMetaReq { dir_ino },
+            )
+            .await?;
+        let ep = resp.dir_meta.max_partition_epoch();
+        self.observe_dir_partition_epoch(dir_ino, ep);
+        self.state
+            .write()
+            .dir_partition_cache
+            .insert(dir_ino, resp.dir_meta.clone());
+        Ok(resp.dir_meta)
+    }
+
+    /// Evicts cached [`DirMeta`] for `dir_ino` (e.g. after split or `StaleDirPartitionEpoch`).
+    pub fn invalidate_dir_meta(&self, dir_ino: InodeId) {
+        self.state.write().dir_partition_cache.remove(&dir_ino);
+    }
+
+    /// Resolves the authoritative partition `HomeShardId` owning `(parent, name)` (`xxh3` 16-bit hash).
+    pub async fn resolve_dir_partition_shard(
+        &self,
+        parent: InodeId,
+        name: &str,
+        force_refresh: bool,
+    ) -> Result<HomeShardId> {
+        let dm = self.get_or_fetch_dir_meta(parent, force_refresh).await?;
+        let h16 = dir_name_hash16(name.as_bytes());
+        Ok(dm.shard_for_hash16(h16).unwrap_or(parent.home_shard()))
     }
 
     /// Refreshes the cached `ChainTable` and `active_alloc_view_id` from `PlacementGroup`.
@@ -503,10 +646,17 @@ impl RouterCache {
             .await?;
         let mut st = self.state.write();
         st.chain_table = resp.chain_table.clone();
+        st.chain_table_arc = Arc::new(resp.chain_table.clone());
         if resp.active_alloc_view_id > 0 {
             st.active_alloc_view_id = resp.active_alloc_view_id;
         }
         Ok(resp.chain_table)
+    }
+
+    /// Zero-clone `Arc<ChainTable>` snapshot for `< 10 µs` hot-path `ChunkKv` HRW routing (`ADR-0005`).
+    #[inline]
+    pub fn chain_table_arc(&self) -> Arc<ChainTable> {
+        Arc::clone(&self.state.read().chain_table_arc)
     }
 
     /// Permanently caches immutable `AllocView` by `alloc_view_id` (fetching lazily once on miss).
@@ -547,8 +697,8 @@ impl RouterCache {
                     cached
                 } else {
                     let routing: GetChunkRoutingResp = self
-                        .call_meta(
-                            false,
+                        .call_meta_shard(
+                            attr.inode_id.home_shard(),
                             RpcOpCode::NsGetChunkRouting,
                             false,
                             &GetChunkRoutingReq { chunk_id },
@@ -567,8 +717,8 @@ impl RouterCache {
                 }
             } else {
                 let routing: GetChunkRoutingResp = self
-                    .call_meta(
-                        false,
+                    .call_meta_shard(
+                        attr.inode_id.home_shard(),
                         RpcOpCode::NsGetChunkRouting,
                         false,
                         &GetChunkRoutingReq { chunk_id },

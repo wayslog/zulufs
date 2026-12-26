@@ -323,6 +323,8 @@ pub struct InodeAttr {
     pub stripe_seed: StripeSeed,
     pub has_stripe_overrides: bool,
     pub symlink_target: Option<Bytes>,
+    /// Inherited directory quota root inode (`None` = no directory quota attached).
+    pub quota_root_ino: Option<InodeId>,
     pub alloc_map: ChunkAllocMap,
 }
 
@@ -355,6 +357,9 @@ impl InodeAttr {
         if self.symlink_target.is_some() {
             opt_flags |= 1 << 2;
         }
+        if self.quota_root_ino.is_some() {
+            opt_flags |= 1 << 3;
+        }
         out.push(opt_flags);
         out.push(0); // reserved alignment byte
         out.extend_from_slice(&self.mode.to_be_bytes());
@@ -377,6 +382,9 @@ impl InodeAttr {
                 .map_err(|_| ZulufsError::Codec("symlink_target exceeds u32 length".to_owned()))?;
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(target);
+        }
+        if let Some(qroot) = self.quota_root_ino {
+            out.extend_from_slice(&qroot.as_raw().to_be_bytes());
         }
 
         self.alloc_map.encode_into(&mut out)?;
@@ -415,6 +423,7 @@ impl InodeAttr {
         };
         let has_stripe_overrides = (opt_flags & (1 << 1)) != 0;
         let has_symlink_target = (opt_flags & (1 << 2)) != 0;
+        let has_quota_root = (opt_flags & (1 << 3)) != 0;
         let stripe_seed = StripeSeed::from_be_bytes(bytes[80..96].try_into().expect("16"));
 
         let mut cursor = FIXED_LEN;
@@ -429,6 +438,17 @@ impl InodeAttr {
             })?;
             cursor += len;
             Some(Bytes::copy_from_slice(target_slice))
+        } else {
+            None
+        };
+        let quota_root_ino = if has_quota_root {
+            let qslice = bytes.get(cursor..cursor + 8).ok_or_else(|| {
+                ZulufsError::Codec("truncated InodeAttr quota_root_ino".to_owned())
+            })?;
+            cursor += 8;
+            Some(InodeId::from_raw(u64::from_be_bytes(
+                qslice.try_into().expect("8"),
+            )))
         } else {
             None
         };
@@ -453,6 +473,7 @@ impl InodeAttr {
             stripe_seed,
             has_stripe_overrides,
             symlink_target,
+            quota_root_ino,
             alloc_map,
         };
         attr.validate()?;

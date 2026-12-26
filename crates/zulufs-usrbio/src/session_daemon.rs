@@ -2,14 +2,14 @@
 //! instant crash cleanup, multi-peer watermarked `QuarantineQueue` + `DualModeTransport` drain,
 //! `SCM_RIGHTS` standby pre-warm & cutover handoff foundation (`ADR-0004`, `ADR-0007`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::io::Interest;
@@ -28,8 +28,8 @@ use crate::ring_abi::{
 };
 use crate::scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    configure_socket_nosigpipe, recv_with_fd, ring_doorbell_nonblocking, send_framed_with_fd,
-    send_with_fd, set_cloexec,
+    configure_socket_nosigpipe, recv_framed_with_fd, recv_with_fd, ring_doorbell_nonblocking,
+    send_framed_with_fd, send_with_fd, set_cloexec,
 };
 use crate::session_client::{
     ReadRangeItem, UsrbioCreatePayload, UsrbioMkdirPayload, UsrbioOpenPayload,
@@ -179,6 +179,33 @@ pub enum UsrbioRequest {
         path: String,
         new_size: u64,
     },
+    /// `256-bit` `Chunk KV` put (`kv_namespace_id` ALWAYS injected from daemon `SessionIsolationCtx`).
+    ChunkKvPut {
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        replicas: u8,
+        data: Vec<u8>,
+    },
+    /// `256-bit` `Chunk KV` get (`0` Write slab consumed — 24 B inline in `SqEntry`).
+    ChunkKvGet {
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        max_len: usize,
+        replicas: u8,
+    },
+    /// Batched `Chunk KV` get across multiple `128-bit` prefix hashes under one `model_layout_salt`.
+    ChunkKvBatchGet {
+        model_layout_salt: u64,
+        prefix_hashes: Vec<u128>,
+        max_item_len: usize,
+        replicas: u8,
+    },
+    /// `256-bit` `Chunk KV` delete (`0` Write slab consumed — 24 B inline in `SqEntry`).
+    ChunkKvDelete {
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        replicas: u8,
+    },
 }
 
 /// Response returned by [`UsrbioBackend::handle_op`].
@@ -186,10 +213,19 @@ pub enum UsrbioRequest {
 pub enum UsrbioResponse {
     Empty,
     U64(u64),
+    Bool(bool),
     Attr(InodeAttr),
-    HandleAttr { handle_id: u64, attr: InodeAttr },
-    Sealed { inode_id: InodeId, size: u64 },
+    HandleAttr {
+        handle_id: u64,
+        attr: InodeAttr,
+    },
+    Sealed {
+        inode_id: InodeId,
+        size: u64,
+    },
     Bytes(Vec<u8>),
+    /// `Some(bytes)` on `ChunkKv` hit (`aux_flags = 1`) or `None` on `CacheMiss` (`aux_flags = 0`).
+    OptionalBytes(Option<Vec<u8>>),
     Written(usize),
     Text(String),
 }
@@ -251,7 +287,12 @@ struct ActiveSession {
     shm: Arc<ShmRegion>,
     allocator: Arc<SlabAllocator>,
     cursors: Mutex<DaemonCursors>,
+    in_flight_tasks: InFlightTasksMap,
     alive: AtomicBool,
+    handoff_paused: AtomicBool,
+    loop_paused: AtomicBool,
+    handoff_frozen: AtomicBool,
+    handoff_exit: AtomicBool,
     sock_fd: Mutex<Option<std::os::fd::RawFd>>,
     ring_notify: Notify,
 }
@@ -313,6 +354,12 @@ impl ActiveSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BoundListenerScope {
+    enforced_mount_subpath: String,
+    enforced_kv_namespace_id: KvNamespaceId,
+}
+
 /// Node-shared Mount Daemon USRBIO server managing per-session isolated `/dev/shm` rings.
 pub struct UsrbioDaemon {
     config: UsrbioDaemonConfig,
@@ -320,38 +367,59 @@ pub struct UsrbioDaemon {
     transport: Arc<DualModeTransport>,
     quarantine: Arc<UsrbioQuarantineQueue>,
     sessions: Arc<Mutex<HashMap<u64, Arc<ActiveSession>>>>,
+    /// Standby-side pre-warmed `shm_fd` mappings keyed by `session_id` awaiting cutover (`ADR-0007`).
+    prewarmed_shms: Mutex<HashMap<u64, (PrewarmSessionMeta, Arc<ShmRegion>)>>,
+    /// Outgoing-side `session_id`s already exported during `export_sessions_for_prewarm`.
+    exported_prewarm_ids: Mutex<HashSet<u64>>,
     upgrading: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    /// Per-Pod tenant-bound listeners whose sockets enforce daemon-side `mount_subpath` +
+    /// `kv_namespace_id` regardless of untrusted client `HandshakeReq` values (`ADR-0005`).
+    bound_listeners: Mutex<HashMap<PathBuf, (BoundListenerScope, JoinHandle<()>)>>,
 }
 
 impl UsrbioDaemon {
-    /// Starts the UNIX domain socket USRBIO listener and background session loops.
-    pub async fn start(
+    /// Starts a standby [`UsrbioDaemon`] that binds ZERO production listener sockets during
+    /// the `Start-Before-Drain` pre-warm window so the outgoing daemon stays 100% live (`ADR-0007`).
+    pub fn start_standby(
         config: UsrbioDaemonConfig,
         backend: Arc<dyn UsrbioBackend>,
         transport: Arc<DualModeTransport>,
-    ) -> Result<Arc<Self>> {
-        if let Some(parent) = config.socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&config.socket_path);
-        let listener = UnixListener::bind(&config.socket_path)?;
-        set_cloexec(listener.as_raw_fd())?;
-
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let daemon = Arc::new(Self {
+    ) -> Arc<Self> {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
             config,
             backend,
             transport,
             quarantine: Arc::new(UsrbioQuarantineQueue::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            prewarmed_shms: Mutex::new(HashMap::new()),
+            exported_prewarm_ids: Mutex::new(HashSet::new()),
             upgrading: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             accept_task: Mutex::new(None),
-        });
+            bound_listeners: Mutex::new(HashMap::new()),
+        })
+    }
 
-        let d = Arc::clone(&daemon);
+    /// Activates the primary UNIX domain socket listener on a standby daemon AFTER outgoing
+    /// has stopped accepting new handshakes (`ADR-0007`).
+    pub fn activate_listeners_after_cutover(self: &Arc<Self>) -> Result<()> {
+        if self.accept_task.lock().is_some() {
+            return Ok(());
+        }
+        if let Some(parent) = self.config.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&self.config.socket_path);
+        let listener = UnixListener::bind(&self.config.socket_path)?;
+        set_cloexec(listener.as_raw_fd())?;
+
+        let d = Arc::clone(self);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -362,7 +430,7 @@ impl UsrbioDaemon {
                                 let d2 = Arc::clone(&d);
                                 let sd_rx = shutdown_rx.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = d2.handle_new_connection(stream, sd_rx).await {
+                                    if let Err(err) = d2.handle_new_connection_with_scope(stream, sd_rx, None).await {
                                         tracing::debug!(error = %err, "USRBIO connection ended");
                                     }
                                 });
@@ -376,8 +444,116 @@ impl UsrbioDaemon {
                 }
             }
         });
-        *daemon.accept_task.lock() = Some(handle);
+        *self.accept_task.lock() = Some(handle);
+        Ok(())
+    }
+
+    /// Starts the UNIX domain socket USRBIO listener and background session loops.
+    pub async fn start(
+        config: UsrbioDaemonConfig,
+        backend: Arc<dyn UsrbioBackend>,
+        transport: Arc<DualModeTransport>,
+    ) -> Result<Arc<Self>> {
+        let daemon = Self::start_standby(config, backend, transport);
+        daemon.activate_listeners_after_cutover()?;
         Ok(daemon)
+    }
+
+    /// Registers an additional CSI / per-Pod UNIX listener at `sock_path` whose handshakes
+    /// unconditionally stamp `enforced_mount_subpath` and `enforced_kv_namespace_id` into
+    /// daemon-private `SessionIsolationCtx` (ignoring untrusted client `HandshakeReq` values, `ADR-0005`).
+    pub fn add_bound_listener(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        enforced_mount_subpath: String,
+        enforced_kv_namespace_id: KvNamespaceId,
+    ) -> Result<()> {
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        set_cloexec(listener.as_raw_fd())?;
+
+        let scope = BoundListenerScope {
+            enforced_mount_subpath,
+            enforced_kv_namespace_id,
+        };
+        let scope_for_map = scope.clone();
+        let d = Arc::clone(self);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => break,
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, _addr)) => {
+                                let d2 = Arc::clone(&d);
+                                let sd_rx = shutdown_rx.clone();
+                                let sc = scope.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = d2
+                                        .handle_new_connection_with_scope(stream, sd_rx, Some(sc))
+                                        .await
+                                    {
+                                        tracing::debug!(error = %err, "USRBIO bound connection ended");
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "USRBIO bound listener accept failed");
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if let Some((_, old)) = self
+            .bound_listeners
+            .lock()
+            .insert(sock_path, (scope_for_map, handle))
+        {
+            old.abort();
+        }
+        Ok(())
+    }
+
+    /// Stops and unlinks a per-Pod bound USRBIO listener registered via [`Self::add_bound_listener`].
+    pub fn remove_bound_listener(&self, sock_path: &std::path::Path) -> bool {
+        let removed = self.bound_listeners.lock().remove(sock_path);
+        let _ = std::fs::remove_file(sock_path);
+        if let Some((_, handle)) = removed {
+            handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Exports all registered per-Pod bound listener specs so standby re-binds them after cutover (`R1 P1-3`).
+    pub fn export_bound_listener_specs(&self) -> Vec<(PathBuf, String, KvNamespaceId)> {
+        self.bound_listeners
+            .lock()
+            .iter()
+            .map(|(path, (scope, _))| {
+                (
+                    path.clone(),
+                    scope.enforced_mount_subpath.clone(),
+                    scope.enforced_kv_namespace_id,
+                )
+            })
+            .collect()
+    }
+
+    /// Registers a pre-warmed `ShmRegion` directly on standby (avoiding single-threaded socketpair replay).
+    pub fn insert_prewarmed_shm(&self, meta: PrewarmSessionMeta, shm: Arc<ShmRegion>) {
+        self.prewarmed_shms
+            .lock()
+            .insert(meta.session_id, (meta, shm));
     }
 
     pub fn socket_path(&self) -> &PathBuf {
@@ -426,6 +602,75 @@ impl UsrbioDaemon {
         }
     }
 
+    /// Rejects ONLY *new* client handshakes (`HandshakeResp { upgrading: true }`) across default +
+    /// bound listeners without setting `RING_FLAG_DAEMON_UPGRADING` on already-live sessions (`ADR-0007`).
+    pub fn set_reject_new_handshakes(&self, reject: bool) {
+        let _guard = self.sessions.lock();
+        self.upgrading.store(reject, Ordering::SeqCst);
+    }
+
+    /// Cleanly resumes all sessions and re-enables handshakes if a handoff aborts before cutover.
+    pub fn resume_after_aborted_handoff(&self) {
+        let live: Vec<Arc<ActiveSession>> = {
+            let map = self.sessions.lock();
+            self.upgrading.store(false, Ordering::SeqCst);
+            map.values().cloned().collect()
+        };
+        for sess in live {
+            sess.handoff_frozen.store(false, Ordering::Release);
+            sess.handoff_paused.store(false, Ordering::Release);
+            sess.ring_notify.notify_waiters();
+        }
+    }
+
+    /// Pauses SQE popping & socket reads across all active sessions while CONTINUING to drain
+    /// `return_read_ring()` so in-flight read tasks never starve on `acquire_read_slab().await`,
+    /// waiting for every session loop to park (`loop_paused == true`) AND both `in_flight_tasks`
+    /// and `quarantine` to empty before freezing cursors (`handoff_frozen = true`).
+    pub async fn pause_and_drain_for_handoff(&self, drain_deadline: Instant) -> Result<()> {
+        let sessions: Vec<Arc<ActiveSession>> = self.sessions.lock().values().cloned().collect();
+        for sess in &sessions {
+            sess.handoff_paused.store(true, Ordering::Release);
+            sess.ring_notify.notify_waiters();
+        }
+        loop {
+            let mut in_flight = 0usize;
+            let mut all_paused = true;
+            {
+                let map = self.sessions.lock();
+                for sess in map.values() {
+                    if !sess.handoff_paused.load(Ordering::Acquire) {
+                        sess.handoff_paused.store(true, Ordering::Release);
+                    }
+                    sess.drain_return_read_ring();
+                    if !sess.loop_paused.load(Ordering::Acquire) {
+                        all_paused = false;
+                        // Re-notify on every tick until the idle session loop observes `handoff_paused`
+                        // so a lost-wakeup before `select!` can never stall until deadline (`R2 P1-2`).
+                        sess.ring_notify.notify_waiters();
+                    }
+                    in_flight += sess.in_flight_tasks.lock().len();
+                }
+            }
+            if all_paused && in_flight == 0 && self.quarantine.is_empty() {
+                let map = self.sessions.lock();
+                for sess in map.values() {
+                    sess.handoff_frozen.store(true, Ordering::Release);
+                    sess.drain_return_read_ring();
+                }
+                return Ok(());
+            }
+            if Instant::now() >= drain_deadline {
+                self.resume_after_aborted_handoff();
+                return Err(ZulufsError::Busy(format!(
+                    "USRBIO handoff drain deadline exceeded (all_paused={all_paused}, in_flight={in_flight}, quarantined={})",
+                    self.quarantine.len()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Pre-warm export (`ADR-0004`/`ADR-0007`): transfers every active session's `shm_fd` +
     /// metadata via `SCM_RIGHTS` over `standby_sock` so the standby Mount Daemon can complete
     /// background `ibv_reg_mr` pinning at `0 ms` pause.
@@ -437,7 +682,43 @@ impl UsrbioDaemon {
         let count = sessions.len();
         let count_bytes = (count as u32).to_le_bytes();
         send_framed_with_fd(standby_sock.as_raw_fd(), &count_bytes, None)?;
+        let mut exported = self.exported_prewarm_ids.lock();
+        exported.clear();
         for sess in sessions {
+            let meta = PrewarmSessionMeta {
+                session_id: sess.ctx.session_id,
+                mount_subpath: sess.ctx.mount_subpath.clone(),
+                kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                ring_config: sess.ring_config,
+            };
+            let payload =
+                serde_json::to_vec(&meta).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            send_framed_with_fd(standby_sock.as_raw_fd(), &payload, Some(sess.shm.raw_fd()))?;
+            exported.insert(sess.ctx.session_id);
+        }
+        Ok(count)
+    }
+
+    /// Exports ONLY delta `shm_fd`s for sessions accepted DURING the pre-warm window (`ADR-0007`).
+    pub fn export_delta_sessions_for_cutover(
+        &self,
+        standby_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let exported = self.exported_prewarm_ids.lock().clone();
+        let delta: Vec<Arc<ActiveSession>> = self
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| !exported.contains(&s.ctx.session_id))
+            .cloned()
+            .collect();
+        let count = delta.len();
+        send_framed_with_fd(
+            standby_sock.as_raw_fd(),
+            &(count as u32).to_le_bytes(),
+            None,
+        )?;
+        for sess in delta {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
@@ -451,14 +732,15 @@ impl UsrbioDaemon {
         Ok(count)
     }
 
-    /// Cutover export (`ADR-0007`): transfers live `session_sock_fd` + ring cursors over
-    /// `standby_sock` via `SCM_RIGHTS`.
+    /// Cutover export (`ADR-0007`): transfers live `session_sock_fd` + ring cursors +
+    /// `SlabAllocatorSnapshot` over `standby_sock` via `SCM_RIGHTS`.
     pub fn handoff_sessions_cursors(
         &self,
         standby_sock: &std::os::unix::net::UnixStream,
     ) -> Result<usize> {
         let sessions: Vec<Arc<ActiveSession>> = self.sessions.lock().values().cloned().collect();
         let count = sessions.len();
+        let next_session_id = NEXT_USRBIO_SESSION_ID.load(Ordering::Acquire);
         send_framed_with_fd(
             standby_sock.as_raw_fd(),
             &(count as u32).to_le_bytes(),
@@ -468,6 +750,8 @@ impl UsrbioDaemon {
             let c = sess.cursors.lock();
             let cursor = HandoffSessionCursor {
                 session_id: sess.ctx.session_id,
+                client_pid: sess.ctx.client_pid,
+                next_session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 ring_config: sess.ring_config,
@@ -475,6 +759,7 @@ impl UsrbioDaemon {
                 cq_tail: c.cq_tail,
                 free_write_tail: c.free_write_tail,
                 return_read_head: c.return_read_head,
+                allocator_snapshot: sess.allocator.export_snapshot(),
             };
             drop(c);
             let payload =
@@ -486,6 +771,162 @@ impl UsrbioDaemon {
             drop(fd_guard);
         }
         Ok(count)
+    }
+
+    /// Standby-side pre-warm receiver: maps all incoming `shm_fd`s without pausing outgoing I/O.
+    pub fn import_prewarm_sessions(
+        &self,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let (cnt_bytes, _) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64)?;
+        if cnt_bytes.len() != 4 {
+            return Err(ZulufsError::Codec("bad prewarm count frame".into()));
+        }
+        let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+        for _ in 0..count {
+            let (meta_bytes, fd_opt) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64 * 1024)?;
+            let meta: PrewarmSessionMeta = serde_json::from_slice(&meta_bytes)
+                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let shm_fd = fd_opt
+                .ok_or_else(|| ZulufsError::Codec("missing shm_fd in prewarm frame".into()))?;
+            let layout = ShmLayout::compute(
+                meta.ring_config.sq_capacity,
+                meta.ring_config.cq_capacity,
+                meta.ring_config.read_slab_count,
+                meta.ring_config.write_slab_count,
+                meta.ring_config.slab_size,
+            )?;
+            let shm = Arc::new(ShmRegion::from_fd(shm_fd, layout)?);
+            self.prewarmed_shms
+                .lock()
+                .insert(meta.session_id, (meta, shm));
+        }
+        Ok(count)
+    }
+
+    /// Standby-side cutover adopter: receives delta `shm_fd`s + `HandoffSessionCursor`s + live
+    /// `session_sock_fd`s, prunes any pre-warmed `shm_fd` absent from the final cursor list,
+    /// restores exact `SlabAllocator` + ring cursors, and spawns live polling loops with 0 errors!
+    pub fn adopt_handoff_sessions(
+        self: &Arc<Self>,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let _delta = self.import_prewarm_sessions(outgoing_sock)?;
+        let (cnt_bytes, _) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64)?;
+        if cnt_bytes.len() != 4 {
+            return Err(ZulufsError::Codec("bad cursor count frame".into()));
+        }
+        let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+        let mut prewarmed = self.prewarmed_shms.lock();
+        let mut adopted = 0usize;
+
+        for _ in 0..count {
+            let (cur_bytes, sock_fd_opt) =
+                recv_framed_with_fd(outgoing_sock.as_raw_fd(), 256 * 1024)?;
+            let cursor: HandoffSessionCursor = serde_json::from_slice(&cur_bytes)
+                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let Some((_, shm)) = prewarmed.remove(&cursor.session_id) else {
+                return Err(ZulufsError::EntryNotFound(format!(
+                    "missing prewarmed shm_fd for session {}",
+                    cursor.session_id
+                )));
+            };
+            let Some(sock_owned) = sock_fd_opt else {
+                continue;
+            };
+            let std_stream = std::os::unix::net::UnixStream::from(sock_owned);
+            set_cloexec(std_stream.as_raw_fd())?;
+            configure_socket_nosigpipe(std_stream.as_raw_fd());
+            std_stream.set_nonblocking(true)?;
+            let tokio_stream = UnixStream::from_std(std_stream)?;
+
+            if cursor.next_session_id > 0 {
+                let mut prev = NEXT_USRBIO_SESSION_ID.load(Ordering::Acquire);
+                while cursor.next_session_id > prev {
+                    match NEXT_USRBIO_SESSION_ID.compare_exchange_weak(
+                        prev,
+                        cursor.next_session_id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+            }
+
+            let allocator = Arc::new(SlabAllocator::from_snapshot(
+                cursor.session_id,
+                Arc::clone(&shm),
+                cursor.allocator_snapshot,
+            )?);
+            shm.daemon_epoch().fetch_add(1, Ordering::AcqRel);
+            shm.flags()
+                .fetch_and(!RING_FLAG_DAEMON_UPGRADING, Ordering::AcqRel);
+
+            let session = Arc::new(ActiveSession {
+                ctx: SessionIsolationCtx {
+                    session_id: cursor.session_id,
+                    client_pid: cursor.client_pid,
+                    mount_subpath: cursor.mount_subpath,
+                    kv_namespace_id: KvNamespaceId(cursor.kv_namespace_id),
+                },
+                ring_config: cursor.ring_config,
+                shm: Arc::clone(&shm),
+                allocator,
+                cursors: Mutex::new(DaemonCursors {
+                    sq_head: cursor.sq_head,
+                    cq_tail: cursor.cq_tail,
+                    free_write_tail: cursor.free_write_tail,
+                    return_read_head: cursor.return_read_head,
+                }),
+                in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
+                alive: AtomicBool::new(true),
+                handoff_paused: AtomicBool::new(false),
+                loop_paused: AtomicBool::new(false),
+                handoff_frozen: AtomicBool::new(false),
+                handoff_exit: AtomicBool::new(false),
+                sock_fd: Mutex::new(Some(tokio_stream.as_raw_fd())),
+                ring_notify: Notify::new(),
+            });
+            self.sessions
+                .lock()
+                .insert(cursor.session_id, Arc::clone(&session));
+            session.ring_client_doorbell();
+
+            let d = Arc::clone(self);
+            let sd_rx = self.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let _ = d.run_session_loop(session, tokio_stream, sd_rx).await;
+            });
+            adopted += 1;
+        }
+
+        // Prune any pre-warmed `shm_fd` absent from the final cursor list so disconnected
+        // pre-warm sessions never leak mappings on standby (`ADR-0007`)!
+        prewarmed.clear();
+        Ok(adopted)
+    }
+
+    /// Outgoing-side handoff teardown: stops outgoing loops & listeners WITHOUT setting
+    /// `RING_FLAG_SESSION_CLOSED`, WITHOUT calling `on_session_closed`, and WITHOUT unlinking
+    /// UNIX socket files handed over to standby (`ADR-0007`)!
+    pub async fn shutdown_for_handoff(&self) {
+        let sessions: Vec<Arc<ActiveSession>> = self.sessions.lock().values().cloned().collect();
+        for sess in &sessions {
+            sess.handoff_exit.store(true, Ordering::Release);
+            sess.ring_notify.notify_waiters();
+        }
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.accept_task.lock().take() {
+            h.abort();
+        }
+        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+            self.bound_listeners.lock().drain().collect();
+        for (_sock_path, (_, h)) in bound {
+            h.abort();
+        }
+        self.sessions.lock().clear();
     }
 
     /// Quarantines a timed-out/cancelled `InFlight` slab and spawns a retry-hardened background
@@ -568,13 +1009,20 @@ impl UsrbioDaemon {
         if let Some(h) = self.accept_task.lock().take() {
             h.abort();
         }
+        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+            self.bound_listeners.lock().drain().collect();
+        for (sock_path, (_, h)) in bound {
+            h.abort();
+            let _ = std::fs::remove_file(sock_path);
+        }
         let _ = std::fs::remove_file(&self.config.socket_path);
     }
 
-    async fn handle_new_connection(
+    async fn handle_new_connection_with_scope(
         self: Arc<Self>,
         stream: UnixStream,
-        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        enforced_scope: Option<BoundListenerScope>,
     ) -> Result<()> {
         set_cloexec(stream.as_raw_fd())?;
         configure_socket_nosigpipe(stream.as_raw_fd());
@@ -648,11 +1096,15 @@ impl UsrbioDaemon {
             clamped_cfg.slab_size,
         )?;
         let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
-        let mount_root_hash = ephemeral_block_xxh3_64(req.mount_subpath.as_bytes());
+        let (eff_mount_subpath, eff_kv_namespace_id) = match enforced_scope {
+            Some(scope) => (scope.enforced_mount_subpath, scope.enforced_kv_namespace_id),
+            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id)),
+        };
+        let mount_root_hash = ephemeral_block_xxh3_64(eff_mount_subpath.as_bytes());
         let shm = Arc::new(ShmRegion::create_isolated(
             &self.config.shm_dir,
             session_id,
-            req.kv_namespace_id,
+            eff_kv_namespace_id.0,
             mount_root_hash,
             layout,
         )?);
@@ -662,8 +1114,8 @@ impl UsrbioDaemon {
             ctx: SessionIsolationCtx {
                 session_id,
                 client_pid: req.client_pid,
-                mount_subpath: req.mount_subpath,
-                kv_namespace_id: KvNamespaceId(req.kv_namespace_id),
+                mount_subpath: eff_mount_subpath,
+                kv_namespace_id: eff_kv_namespace_id,
             },
             ring_config: clamped_cfg,
             shm: Arc::clone(&shm),
@@ -674,7 +1126,12 @@ impl UsrbioDaemon {
                 free_write_tail: 0,
                 return_read_head: 0,
             }),
+            in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
             alive: AtomicBool::new(true),
+            handoff_paused: AtomicBool::new(false),
+            loop_paused: AtomicBool::new(false),
+            handoff_frozen: AtomicBool::new(false),
+            handoff_exit: AtomicBool::new(false),
             sock_fd: Mutex::new(Some(stream.as_raw_fd())),
             ring_notify: Notify::new(),
         });
@@ -682,6 +1139,28 @@ impl UsrbioDaemon {
         // Pre-populate `free_write_ring` with daemon-authorized Write slabs BEFORE sending handshake ACK!
         for tok in allocator.lease_all_initial_write_slabs() {
             session.push_free_write_token(tok);
+        }
+
+        // Atomically check `upgrading` under `self.sessions.lock()` before registering so a
+        // concurrent `set_reject_new_handshakes(true)` can never race with a new session (`R1 P1-2`).
+        {
+            let mut map = self.sessions.lock();
+            if self.upgrading.load(Ordering::SeqCst) {
+                drop(map);
+                let resp = HandshakeResp {
+                    accepted: false,
+                    upgrading: true,
+                    error_message: Some("daemon upgrading".into()),
+                    session_id: 0,
+                    daemon_epoch: 0,
+                    ring_config: clamped_cfg,
+                };
+                let bytes =
+                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let _ = send_with_fd_async(&stream, &bytes, None).await;
+                return Ok(());
+            }
+            map.insert(session_id, Arc::clone(&session));
         }
 
         let resp = HandshakeResp {
@@ -694,22 +1173,51 @@ impl UsrbioDaemon {
         };
         let resp_bytes =
             serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
-        send_with_fd_async(&stream, &resp_bytes, Some(shm.raw_fd())).await?;
+        if let Err(err) = send_with_fd_async(&stream, &resp_bytes, Some(shm.raw_fd())).await {
+            self.sessions.lock().remove(&session_id);
+            return Err(err);
+        }
 
-        self.sessions
-            .lock()
-            .insert(session_id, Arc::clone(&session));
+        self.run_session_loop(session, stream, shutdown_rx).await
+    }
 
-        let in_flight_tasks: InFlightTasksMap = Arc::new(Mutex::new(HashMap::new()));
+    async fn run_session_loop(
+        self: Arc<Self>,
+        session: Arc<ActiveSession>,
+        stream: UnixStream,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let session_id = session.ctx.session_id;
+        let layout = session.shm.layout();
+        let in_flight_tasks = Arc::clone(&session.in_flight_tasks);
 
         // Main per-session polling & `EPOLLHUP`/EOF crash-detection loop.
         loop {
-            // Drain both consumer rings: `return_read_ring` and `sq_ring`.
-            session.drain_return_read_ring();
+            // Drain `return_read_ring` while active or draining so in-flight read tasks awaiting
+            // `acquire_read_slab().await` never starve; stop touching rings once `handoff_frozen`
+            // is set so standby cursor export is 100% deterministic (`R1 P0-3`).
+            if !session.handoff_frozen.load(Ordering::Acquire) {
+                session.drain_return_read_ring();
+            }
+
+            if session.handoff_paused.load(Ordering::Acquire) {
+                session.loop_paused.store(true, Ordering::Release);
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => break,
+                    _ = session.ring_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+                continue;
+            }
+            session.loop_paused.store(false, Ordering::Release);
 
             let mut protocol_violation = false;
             let mut cq_backpressured = false;
             loop {
+                if session.handoff_paused.load(Ordering::Acquire) {
+                    break;
+                }
                 let sq_tail = session.shm.sq_tail().load(Ordering::Acquire);
                 let (sq_head, cq_tail) = {
                     let c = session.cursors.lock();
@@ -834,6 +1342,12 @@ impl UsrbioDaemon {
             if sock_eof {
                 break;
             }
+        }
+
+        // --- Graceful Handoff Exit: preserve client SHM & Meta handles for standby! ---
+        if session.handoff_exit.load(Ordering::Acquire) {
+            *session.sock_fd.lock() = None;
+            return Ok(());
         }
 
         // --- Instant `EPOLLHUP`/EOF / Shutdown Cleanup ---
@@ -1073,6 +1587,24 @@ impl UsrbioDaemon {
                 result_u64: v,
                 ..CqEntry::default()
             }),
+            UsrbioResponse::Bool(b) => sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: 0,
+                slab_index: NO_SLAB_INDEX,
+                result_u64: u64::from(b),
+                ..CqEntry::default()
+            }),
+            UsrbioResponse::OptionalBytes(None) => sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: 0,
+                slab_index: NO_SLAB_INDEX,
+                aux_flags: 0,
+                ..CqEntry::default()
+            }),
+            UsrbioResponse::OptionalBytes(Some(bytes)) => {
+                self.send_read_slab_cqe_with_flags(sess, req_id, &bytes, 0, 0, 1)
+                    .await;
+            }
             UsrbioResponse::Written(n) => sess.post_cq_entry(CqEntry {
                 req_id,
                 status_errno: 0,
@@ -1190,6 +1722,68 @@ impl UsrbioDaemon {
             bytes_transferred: bytes.len() as u32,
             result_u64,
             result2_u64,
+            ..CqEntry::default()
+        });
+    }
+
+    async fn send_read_slab_cqe_with_flags(
+        &self,
+        sess: &Arc<ActiveSession>,
+        req_id: u64,
+        bytes: &[u8],
+        result_u64: u64,
+        result2_u64: u64,
+        aux_flags: u32,
+    ) {
+        if bytes.len() > sess.shm.layout().slab_size as usize {
+            sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: libc::EMSGSIZE,
+                slab_index: NO_SLAB_INDEX,
+                ..CqEntry::default()
+            });
+            return;
+        }
+        let read_lease = sess.allocator.acquire_read_slab().await;
+        if !sess.alive.load(Ordering::Acquire) {
+            sess.allocator.abort_read_slab_to_free(&read_lease);
+            return;
+        }
+        if let Err(err) = sess
+            .shm
+            .write_slab_bytes_volatile(read_lease.slab_index, 0, bytes)
+        {
+            sess.allocator.abort_read_slab_to_free(&read_lease);
+            sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: error_to_errno(&err),
+                slab_index: NO_SLAB_INDEX,
+                ..CqEntry::default()
+            });
+            return;
+        }
+        if let Err(err) = sess
+            .allocator
+            .mark_read_completed_awaiting_client(&read_lease)
+        {
+            sess.allocator.abort_read_slab_to_free(&read_lease);
+            sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: error_to_errno(&err),
+                slab_index: NO_SLAB_INDEX,
+                ..CqEntry::default()
+            });
+            return;
+        }
+        sess.post_cq_entry(CqEntry {
+            req_id,
+            status_errno: 0,
+            slab_index: read_lease.slab_index,
+            slab_generation: read_lease.generation,
+            bytes_transferred: bytes.len() as u32,
+            result_u64,
+            result2_u64,
+            aux_flags,
             ..CqEntry::default()
         });
     }
@@ -1418,6 +2012,83 @@ fn decode_sqe_request(
             Ok(UsrbioRequest::Truncate {
                 path: p.path,
                 new_size: p.new_size,
+            })
+        }
+        UsrbioOp::ChunkKvPut => {
+            let p = require_payload()?;
+            let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
+            let replicas = (sqe.flags as u8).clamp(1, 3);
+            Ok(UsrbioRequest::ChunkKvPut {
+                model_layout_salt: sqe.inode_id,
+                prefix_hash_128,
+                replicas,
+                data: p.to_vec(),
+            })
+        }
+        UsrbioOp::ChunkKvGet => {
+            let max_len = usize::try_from(sqe.length)
+                .map_err(|_| ZulufsError::InvalidArgument("ChunkKvGet length overflow".into()))?;
+            if max_len > slab_size {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvGet max_len {max_len} exceeds session slab_size {slab_size}"
+                )));
+            }
+            let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
+            let replicas = (sqe.flags as u8).clamp(1, 3);
+            Ok(UsrbioRequest::ChunkKvGet {
+                model_layout_salt: sqe.inode_id,
+                prefix_hash_128,
+                max_len,
+                replicas,
+            })
+        }
+        UsrbioOp::ChunkKvBatchGet => {
+            let p = require_payload()?;
+            if p.len() < 4 {
+                return Err(ZulufsError::InvalidArgument(
+                    "short ChunkKvBatchGet payload".into(),
+                ));
+            }
+            let count = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
+            let expected = 4usize
+                .checked_add(count.saturating_mul(16))
+                .ok_or_else(|| ZulufsError::InvalidArgument("ChunkKvBatchGet overflow".into()))?;
+            if p.len() != expected {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvBatchGet payload len {} != expected {expected}",
+                    p.len()
+                )));
+            }
+            let mut prefix_hashes = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 4 + i * 16;
+                let hi = u64::from_le_bytes(p[off..off + 8].try_into().expect("8"));
+                let lo = u64::from_le_bytes(p[off + 8..off + 16].try_into().expect("8"));
+                prefix_hashes.push((u128::from(hi) << 64) | u128::from(lo));
+            }
+            let max_item_len = usize::try_from(sqe.length).map_err(|_| {
+                ZulufsError::InvalidArgument("ChunkKvBatchGet max_item_len overflow".into())
+            })?;
+            if max_item_len > slab_size {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvBatchGet max_item_len {max_item_len} exceeds slab_size {slab_size}"
+                )));
+            }
+            let replicas = (sqe.flags as u8).clamp(1, 3);
+            Ok(UsrbioRequest::ChunkKvBatchGet {
+                model_layout_salt: sqe.inode_id,
+                prefix_hashes,
+                max_item_len,
+                replicas,
+            })
+        }
+        UsrbioOp::ChunkKvDelete => {
+            let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
+            let replicas = (sqe.flags as u8).clamp(1, 3);
+            Ok(UsrbioRequest::ChunkKvDelete {
+                model_layout_salt: sqe.inode_id,
+                prefix_hash_128,
+                replicas,
             })
         }
     }

@@ -11,7 +11,7 @@ use zulufs_client::FileHandle;
 use zulufs_common::{DirEntry, InodeId};
 
 /// Open regular-file handle tracked by `ZulufsVfs`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFileEntry {
     pub fh: u64,
     pub file_handle: FileHandle,
@@ -22,7 +22,7 @@ pub struct OpenFileEntry {
 }
 
 /// Open directory handle holding a consistent `partition_epoch` snapshot of entries.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDirEntry {
     pub dh: u64,
     pub parent: InodeId,
@@ -30,22 +30,18 @@ pub struct OpenDirEntry {
     pub entries: Vec<DirEntry>,
 }
 
-/// Serializable handle-table snapshot exported during M5 planned `SIGHUP` graceful handoff (`ADR-0007`).
+/// Complete serializable handle-table snapshot exported during M5 planned `SIGHUP` graceful
+/// handoff (`ADR-0007`, `R2 P0-1`), preserving full `FileHandle`s, `open_dirs`, and `#D064` parent maps!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandleTableSnapshot {
     pub next_fh: u64,
-    pub open_files: Vec<SerializableOpenFile>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SerializableOpenFile {
-    pub fh: u64,
-    pub inode_id: InodeId,
-    pub meta_handle_id: u64,
-    pub writable: bool,
-    pub open_flags: u32,
-    pub lock_owner: Option<u64>,
-    pub holds_flock: bool,
+    pub open_files: Vec<OpenFileEntry>,
+    #[serde(default)]
+    pub open_dirs: Vec<OpenDirEntry>,
+    #[serde(default)]
+    pub dir_parent: Vec<(InodeId, InodeId)>,
+    #[serde(default)]
+    pub inode_parents: Vec<(InodeId, Vec<(InodeId, String)>)>,
 }
 
 /// Thread-safe FUSE handle table + dynamic `#D064` parent-link topology tracker.
@@ -144,24 +140,62 @@ impl HandleTable {
         self.dirs.lock().remove(&dh)
     }
 
-    /// Exports a serializable snapshot of open handles (M5 `Start-Before-Drain` foundation).
+    /// Exports a complete serializable snapshot of open handles & `#D064` parent topology (`ADR-0007`).
     pub fn export_snapshot(&self) -> HandleTableSnapshot {
-        let files = self.files.lock();
-        let open_files = files
-            .values()
-            .map(|e| SerializableOpenFile {
-                fh: e.fh,
-                inode_id: e.file_handle.inode_id,
-                meta_handle_id: e.file_handle.handle_id,
-                writable: e.file_handle.writable,
-                open_flags: e.open_flags,
-                lock_owner: e.lock_owner,
-                holds_flock: e.holds_flock,
-            })
+        let open_files: Vec<OpenFileEntry> = self.files.lock().values().cloned().collect();
+        let open_dirs: Vec<OpenDirEntry> = self.dirs.lock().values().cloned().collect();
+        let dir_parent: Vec<(InodeId, InodeId)> = self
+            .dir_parent
+            .read()
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let inode_parents: Vec<(InodeId, Vec<(InodeId, String)>)> = self
+            .inode_parents
+            .read()
+            .iter()
+            .map(|(&k, set)| (k, set.iter().cloned().collect()))
             .collect();
         HandleTableSnapshot {
             next_fh: self.next_fh.load(Ordering::Acquire),
             open_files,
+            open_dirs,
+            dir_parent,
+            inode_parents,
+        }
+    }
+
+    /// Restores a complete [`HandleTableSnapshot`] onto a standby Mount Daemon (`ADR-0007`, `R2 P0-1`).
+    pub fn import_snapshot(&self, snap: HandleTableSnapshot) {
+        self.next_fh.store(snap.next_fh.max(1), Ordering::Release);
+        {
+            let mut files = self.files.lock();
+            files.clear();
+            for ent in snap.open_files {
+                files.insert(ent.fh, ent);
+            }
+        }
+        {
+            let mut dirs = self.dirs.lock();
+            dirs.clear();
+            for ent in snap.open_dirs {
+                dirs.insert(ent.dh, ent);
+            }
+        }
+        {
+            let mut dp = self.dir_parent.write();
+            dp.clear();
+            dp.insert(InodeId::ROOT, InodeId::ROOT);
+            for (k, v) in snap.dir_parent {
+                dp.insert(k, v);
+            }
+        }
+        {
+            let mut ip = self.inode_parents.write();
+            ip.clear();
+            for (k, list) in snap.inode_parents {
+                ip.insert(k, list.into_iter().collect());
+            }
         }
     }
 

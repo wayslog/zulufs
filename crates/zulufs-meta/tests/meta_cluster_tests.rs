@@ -58,6 +58,7 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
             heartbeat_interval_ms: 50,
             snapshot_logs_since_last: 200,
             background_sweep_interval: Duration::from_millis(80),
+            ..MetaServerConfig::default()
         };
         let srv = MetaServer::start(cfg, kv).await.expect("start meta");
         members.insert(nid, srv.endpoint().clone());
@@ -301,6 +302,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         heartbeat_interval_ms: 50,
         snapshot_logs_since_last: 12,
         background_sweep_interval: Duration::from_secs(60),
+        ..MetaServerConfig::default()
     };
 
     let s1 = MetaServer::start(make_cfg(1), kv1).await.unwrap();

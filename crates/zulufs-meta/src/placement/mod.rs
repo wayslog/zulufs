@@ -446,6 +446,32 @@ impl PlacementService {
         serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
     }
 
+    /// Registers a `NamespaceGroup` shard's Raft endpoints in `PlacementGroup`.
+    pub async fn register_shard(
+        &self,
+        req: zulufs_common::PlacementRegisterShardReq,
+    ) -> Result<zulufs_common::PlacementGetShardMapResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self.propose(PlacementCmd::RegisterShard(req)).await?;
+        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+    }
+
+    /// Returns the cluster-wide `NamespaceGroup` shard routing map.
+    pub async fn get_shard_map(&self) -> Result<zulufs_common::PlacementGetShardMapResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let st = self.fsm.snapshot_state();
+        Ok(zulufs_common::PlacementGetShardMapResp {
+            shard_routes: st.shard_routes,
+        })
+    }
+
+    /// Returns a lock-free snapshot of `shard_routes` for intra-cluster Meta routing.
+    pub fn snapshot_shard_routes(
+        &self,
+    ) -> std::collections::BTreeMap<zulufs_common::HomeShardId, Vec<String>> {
+        self.fsm.snapshot_state().shard_routes
+    }
+
     /// Sweeps any `StorageTarget` whose Leader-anchored `2.5 s` coordinator grace window elapsed,
     /// and escalates `TransientSuspect` targets offline `>= evict_after_offline_ms` (`10 min`) to
     /// `EvictedRebuilding`.

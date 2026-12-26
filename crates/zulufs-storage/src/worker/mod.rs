@@ -23,7 +23,9 @@ use zulufs_kv::{KvEngine, RocksDbEngine, SliceSegMeta, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{ChainLogSeqTracker, ChunkMetaStore, EphemeralKey};
 use crate::engine::segment::StorageTargetConfig;
-use crate::engine::slot_allocator::{EphemeralFifoRing, SUBSLOTS_256K_PER_UNIT, SliceAllocator};
+use crate::engine::slot_allocator::{
+    EphemeralFifoRing, EphemeralLargeSlotAllocator, SUBSLOTS_256K_PER_UNIT, SliceAllocator,
+};
 use crate::engine::tiny_kv_store::TinyKvStore;
 use crate::engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
 use crate::worker::slice_state::{
@@ -115,6 +117,10 @@ impl<K: KvEngine> StorageTarget<K> {
                 recovered,
             )?;
             let ephemeral_ring = EphemeralFifoRing::new(slice_id, config.ephemeral_segment_bytes);
+            let ephemeral_large_alloc = EphemeralLargeSlotAllocator::new(
+                slice_id,
+                config.ephemeral_segment_bytes.max(16 * 1024 * 1024),
+            );
 
             let initial_free_2m = allocator.stats().available_new_chunk_2m_units;
             let slice_state = SliceState {
@@ -124,6 +130,8 @@ impl<K: KvEngine> StorageTarget<K> {
                 segments: BTreeMap::new(),
                 ephemeral_ring,
                 ephemeral_file: None,
+                ephemeral_large_alloc,
+                ephemeral_large_files: BTreeMap::new(),
                 pending_reclaims: HashMap::new(),
                 unit_owner_2m: HashMap::new(),
                 unit_owner_256k: HashMap::new(),
@@ -617,6 +625,12 @@ impl<K: KvEngine> StorageTarget<K> {
     pub async fn read_ephemeral(&self, req: EphemeralReadReq) -> Result<EphemeralReadOutcome> {
         let slice = self.slice_runtime(self.slice_for_ephemeral(&req.key))?;
         slice_read::read_ephemeral(&self.shared, slice, req).await
+    }
+
+    /// Deletes an `Ephemeral1NoFsync` block (`Fifo4K` or `Slot2M64M`), freeing RAM bitmaps.
+    pub async fn delete_ephemeral(&self, key: EphemeralKey) -> Result<bool> {
+        let slice = self.slice_runtime(self.slice_for_ephemeral(&key))?;
+        slice_read::delete_ephemeral(&self.shared, slice, key).await
     }
 
     /// Acquires an epoch-verified [`ChunkDmaReadLease`] on default `ChainId(0)`.

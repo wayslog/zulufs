@@ -7,6 +7,7 @@
 //!   multi-threaded Python callers (`frozen` pyclass with GIL-only slot mutex, R1 Part B P1 #1).
 
 mod buffer_bridge;
+mod chunk_kv_py;
 mod ckpt_stream;
 
 use std::path::PathBuf;
@@ -512,5 +513,6 @@ fn _zulufs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyZulufsClient>()?;
     m.add_class::<PyInodeAttr>()?;
     m.add_class::<PyZulufsCheckpointWriter>()?;
+    m.add_class::<chunk_kv_py::PyZulufsChunkKv>()?;
     Ok(())
 }

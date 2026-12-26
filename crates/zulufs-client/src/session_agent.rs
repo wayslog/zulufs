@@ -11,11 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    ClientSessionLeaseAnchor, FlushWriteBufferReq, FlushWriteBufferResp, InodeAttr, InodeId,
-    InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq, RevokeWriteBufferResp,
-    RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp, WriteBufferMode, ZulufsError,
-    ephemeral_block_xxh3_64,
+    ClientSessionLeaseAnchor, FlushWriteBufferReq, FlushWriteBufferResp, HomeShardId, InodeAttr,
+    InodeId, InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq,
+    RevokeWriteBufferResp, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp, WriteBufferMode,
+    ZulufsError, ephemeral_block_xxh3_64,
 };
 use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
 
@@ -24,7 +25,7 @@ use crate::router_cache::RouterCache;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Per-inode local client write-buffer and cached lease state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalInodeState {
     pub attr: InodeAttr,
     pub truncate_fence: InodeTruncateFence,
@@ -42,6 +43,16 @@ pub struct LocalInodeState {
     pub writer_handles: u32,
 }
 
+/// Serializable `SessionAgent` snapshot transferred across `< 50 ms` `SIGHUP` graceful upgrade (`ADR-0007`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionAgentSnapshot {
+    pub session_id: u64,
+    pub next_handle_id: u64,
+    pub heartbeat_seq: u64,
+    pub active_shards: Vec<HomeShardId>,
+    pub inodes: Vec<LocalInodeState>,
+}
+
 /// Callback invoked by `SessionAgent` when `NamespaceGroup` sends `FlushWriteBuffer` or `RevokeWriteBuffer`.
 pub type FlushCallback = Arc<
     dyn Fn(InodeId, bool) -> Pin<Box<dyn Future<Output = Result<(u64, u32)>> + Send>> + Send + Sync,
@@ -49,11 +60,13 @@ pub type FlushCallback = Arc<
 
 struct LeaseClock {
     origin: Instant,
-    anchor: ClientSessionLeaseAnchor,
+    /// Per-shard `ClientSessionLeaseAnchor` updated strictly on each shard's own heartbeat ACK
+    /// so a partial partition on `Shard s` still fences writes to `Shard s` at `2.5 s < 3.5 s`.
+    shard_anchors: HashMap<HomeShardId, ClientSessionLeaseAnchor>,
 }
 
-/// Manages one compute-node `ClientSessionLease` (`1 s` heartbeats, `2.5 s` local write self-lock,
-/// and inbound Meta callback RPC listener).
+/// Manages one compute-node `ClientSessionLease` (`1 s` heartbeats, `2.5 s` per-shard local write
+/// self-lock, and inbound Meta callback RPC listener across Multi-Raft `NamespaceGroup` shards).
 pub struct SessionAgent {
     session_id: u64,
     callback_tcp: Arc<TcpTransport>,
@@ -70,7 +83,8 @@ pub struct SessionAgent {
     flush_cb: Mutex<Option<FlushCallback>>,
     heartbeat_seq: AtomicU64,
     next_handle_id: AtomicU64,
-    callback_registered: AtomicBool,
+    callback_registered_shards: Mutex<HashSet<HomeShardId>>,
+    active_shards: Mutex<HashSet<HomeShardId>>,
     paused: AtomicBool,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
@@ -82,7 +96,7 @@ impl SessionAgent {
         heartbeat_interval: Duration,
     ) -> Result<Arc<Self>> {
         let callback_tcp = TcpTransport::new();
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         // Bind callback listener first so its unique OS-assigned address + PID + monotonic counter
         // + high-res clock mint a globally unique non-zero `u64` `session_id` across compute nodes!
@@ -98,21 +112,31 @@ impl SessionAgent {
         let session_id = ephemeral_block_xxh3_64(&seed_buf).max(1);
 
         let origin = Instant::now();
-        let anchor = ClientSessionLeaseAnchor::with_defaults(session_id, 0);
+        let mut shard_anchors = HashMap::new();
+        shard_anchors.insert(
+            HomeShardId(0),
+            ClientSessionLeaseAnchor::with_defaults(session_id, 0),
+        );
+        let mut active_shards = HashSet::new();
+        active_shards.insert(HomeShardId(0));
 
         let agent = Arc::new(Self {
             session_id,
             callback_tcp: Arc::clone(&callback_tcp),
             callback_endpoint: Mutex::new(EndpointAddr::from("127.0.0.1:0")),
             router,
-            lease: Mutex::new(LeaseClock { origin, anchor }),
+            lease: Mutex::new(LeaseClock {
+                origin,
+                shard_anchors,
+            }),
             inodes: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
             next_handle_id: AtomicU64::new(1),
-            callback_registered: AtomicBool::new(false),
+            callback_registered_shards: Mutex::new(HashSet::new()),
+            active_shards: Mutex::new(active_shards),
             paused: AtomicBool::new(false),
             shutdown_tx,
         });
@@ -126,7 +150,78 @@ impl SessionAgent {
         // Initial quorum-verified heartbeat anchors local `2.5 s` write lease cleanly.
         agent.send_heartbeat_once().await?;
 
-        let bg = Arc::clone(&agent);
+        Self::spawn_heartbeat_loop(&agent, heartbeat_interval, shutdown_rx);
+        Ok(agent)
+    }
+
+    /// Starts a standby [`SessionAgent`] adopting `snapshot` (`session_id`, `next_handle_id`,
+    /// `inodes`, `active_shards`) and immediately heartbeating EVERY shard in `active_shards`
+    /// with the standby daemon's fresh `callback_endpoint` (`ADR-0007`, `R2 P0-1`).
+    pub async fn start_adopting(
+        router: Arc<RouterCache>,
+        heartbeat_interval: Duration,
+        snapshot: SessionAgentSnapshot,
+    ) -> Result<Arc<Self>> {
+        let callback_tcp = TcpTransport::new();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let origin = Instant::now();
+        let mut active_shards: HashSet<HomeShardId> = snapshot.active_shards.into_iter().collect();
+        active_shards.insert(HomeShardId(0));
+        let mut shard_anchors = HashMap::new();
+        for &sh in &active_shards {
+            shard_anchors.insert(
+                sh,
+                ClientSessionLeaseAnchor::with_defaults(snapshot.session_id, 0),
+            );
+        }
+        let mut inodes = HashMap::with_capacity(snapshot.inodes.len());
+        for st in snapshot.inodes {
+            active_shards.insert(st.attr.inode_id.home_shard());
+            inodes.insert(st.attr.inode_id, st);
+        }
+
+        let agent = Arc::new(Self {
+            session_id: snapshot.session_id,
+            callback_tcp: Arc::clone(&callback_tcp),
+            callback_endpoint: Mutex::new(EndpointAddr::from("127.0.0.1:0")),
+            router,
+            lease: Mutex::new(LeaseClock {
+                origin,
+                shard_anchors,
+            }),
+            inodes: Mutex::new(inodes),
+            pending_revocations: Mutex::new(HashSet::new()),
+            inode_io_locks: Mutex::new(HashMap::new()),
+            flush_cb: Mutex::new(None),
+            heartbeat_seq: AtomicU64::new(snapshot.heartbeat_seq.max(1)),
+            next_handle_id: AtomicU64::new(snapshot.next_handle_id.max(1)),
+            // Empty so every shard immediately receives standby's new `callback_endpoint`!
+            callback_registered_shards: Mutex::new(HashSet::new()),
+            active_shards: Mutex::new(active_shards),
+            paused: AtomicBool::new(false),
+            shutdown_tx,
+        });
+
+        let handler: Arc<dyn RpcHandler> = Arc::new(CallbackHandler(Arc::clone(&agent)));
+        let bound_ep = callback_tcp
+            .bind_and_serve("127.0.0.1:0", handler, None)
+            .await?;
+        *agent.callback_endpoint.lock() = bound_ep;
+
+        // Immediately renew & update `callback_endpoint` on EVERY active shard!
+        agent.send_heartbeat_once().await?;
+
+        Self::spawn_heartbeat_loop(&agent, heartbeat_interval, shutdown_rx);
+        Ok(agent)
+    }
+
+    fn spawn_heartbeat_loop(
+        agent: &Arc<Self>,
+        heartbeat_interval: Duration,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let bg = Arc::clone(agent);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -143,8 +238,32 @@ impl SessionAgent {
                 }
             }
         });
+    }
 
-        Ok(agent)
+    /// Exports a serializable snapshot of this compute node's session state for live upgrade (`ADR-0007`).
+    pub fn export_snapshot(&self) -> SessionAgentSnapshot {
+        let active_shards: Vec<HomeShardId> = self.active_shards.lock().iter().copied().collect();
+        let inodes: Vec<LocalInodeState> = self.inodes.lock().values().cloned().collect();
+        SessionAgentSnapshot {
+            session_id: self.session_id,
+            next_handle_id: self.next_handle_id.load(Ordering::Acquire),
+            heartbeat_seq: self.heartbeat_seq.load(Ordering::Acquire),
+            active_shards,
+            inodes,
+        }
+    }
+
+    /// Returns all currently tracked open inode IDs (for `flush_all_buffered_writes`).
+    pub fn tracked_inode_ids(&self) -> Vec<InodeId> {
+        self.inodes.lock().keys().copied().collect()
+    }
+
+    /// Stops local heartbeat and callback listener cleanly during graceful handoff without
+    /// mutating any Meta open handles (standby has already adopted `session_id`).
+    pub fn shutdown_for_handoff(&self) {
+        self.paused.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.callback_tcp.shutdown();
     }
 
     #[inline]
@@ -175,20 +294,44 @@ impl SessionAgent {
     }
 
     pub fn is_locally_writable(&self) -> bool {
-        let g = self.lease.lock();
-        let now_ms = g.origin.elapsed().as_millis() as u64;
-        g.anchor.is_locally_writable_at(now_ms)
+        self.is_locally_writable_for(HomeShardId(0))
     }
 
-    /// Sends one `SessionHeartbeat` piggybacking only storage-persisted dirty file sizes
-    /// (`persisted_size`, never unflushed RAM `buffered_small` lengths). Sends `callback_endpoint`
-    /// only until registered once so steady-state heartbeats stay on Meta's read-only fast path.
-    pub async fn send_heartbeat_once(&self) -> Result<()> {
+    /// Checks whether this node holds an unexpired `2.5 s` local write lease specifically anchored
+    /// by `shard`'s own `SessionHeartbeat` ACK (`ADR-0006` Multi-Raft isolation).
+    pub fn is_locally_writable_for(&self, shard: HomeShardId) -> bool {
+        let g = self.lease.lock();
+        let now_ms = g.origin.elapsed().as_millis() as u64;
+        g.shard_anchors
+            .get(&shard)
+            .is_some_and(|a| a.is_locally_writable_at(now_ms))
+    }
+
+    /// Ensures `shard` is registered in `active_shards`, has an active `callback_endpoint`, and
+    /// holds a freshly anchored local write lease before a cold first mutation/open/flock on `shard`.
+    pub async fn ensure_shard_lease(&self, shard: HomeShardId) -> Result<()> {
+        self.active_shards.lock().insert(shard);
+        let registered = self.callback_registered_shards.lock().contains(&shard);
+        if registered && self.is_locally_writable_for(shard) {
+            return Ok(());
+        }
+        if self.paused.load(Ordering::Acquire) {
+            return Err(ZulufsError::ClientLeaseExpired {
+                session_id: self.session_id,
+            });
+        }
+        self.send_heartbeat_to_shard(shard).await
+    }
+
+    /// Sends one `SessionHeartbeat` to `shard`, piggybacking ONLY storage-persisted dirty file
+    /// sizes belonging to `shard` and clearing `dirty_size_reported` strictly upon `shard`'s ACK.
+    pub async fn send_heartbeat_to_shard(&self, shard: HomeShardId) -> Result<()> {
+        self.active_shards.lock().insert(shard);
         let reported_sizes: Vec<ReportedInodeSize> = {
             let map = self.inodes.lock();
             map.iter()
                 .filter_map(|(&ino, st)| {
-                    if !st.dirty_size_reported {
+                    if !st.dirty_size_reported && ino.home_shard() == shard {
                         Some(ReportedInodeSize {
                             inode_id: ino,
                             size: st.persisted_size,
@@ -205,8 +348,8 @@ impl SessionAgent {
             let g = self.lease.lock();
             g.origin.elapsed().as_millis() as u64
         };
-        let cb_ep =
-            (!self.callback_registered.load(Ordering::Acquire)).then(|| self.callback_endpoint());
+        let needs_cb = !self.callback_registered_shards.lock().contains(&shard);
+        let cb_ep = needs_cb.then(|| self.callback_endpoint());
         let req = SessionHeartbeatReq {
             session_id: self.session_id,
             heartbeat_seq: seq,
@@ -215,13 +358,16 @@ impl SessionAgent {
         };
         let resp: SessionHeartbeatResp = self
             .router
-            .call_meta(false, RpcOpCode::NsSessionHeartbeat, false, &req)
+            .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
             .await?;
         if resp.heartbeat_seq == seq {
-            self.callback_registered.store(true, Ordering::Release);
+            self.callback_registered_shards.lock().insert(shard);
             {
                 let mut g = self.lease.lock();
-                g.anchor = ClientSessionLeaseAnchor::with_defaults(self.session_id, t_send);
+                g.shard_anchors.insert(
+                    shard,
+                    ClientSessionLeaseAnchor::with_defaults(self.session_id, t_send),
+                );
             }
             if !reported_sizes.is_empty() {
                 let mut map = self.inodes.lock();
@@ -234,6 +380,68 @@ impl SessionAgent {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
+    /// with dirty sizes), keeping each shard's anchor and dirty-size ACK state isolated so a
+    /// partitioned shard never stalls lease renewal for healthy shards (`R1 P0-10`).
+    pub async fn send_heartbeat_once(self: &Arc<Self>) -> Result<()> {
+        let mut target_shards: HashSet<HomeShardId> = self.active_shards.lock().clone();
+        {
+            let map = self.inodes.lock();
+            for (&ino, st) in map.iter() {
+                if !st.dirty_size_reported {
+                    target_shards.insert(ino.home_shard());
+                }
+            }
+        }
+        if target_shards.is_empty() {
+            target_shards.insert(HomeShardId(0));
+        }
+        if target_shards.len() == 1 {
+            let shard = target_shards.into_iter().next().unwrap();
+            return self.send_heartbeat_to_shard(shard).await;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for shard in target_shards {
+            let me = Arc::clone(self);
+            join_set.spawn(async move {
+                match tokio::time::timeout(
+                    Duration::from_millis(800),
+                    me.send_heartbeat_to_shard(shard),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(ZulufsError::TransportClosed(format!(
+                        "SessionHeartbeat to shard {} timed out",
+                        shard.0
+                    ))),
+                }
+            });
+        }
+        let mut first_err: Option<ZulufsError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(ZulufsError::Io(std::io::Error::other(format!(
+                            "SessionHeartbeat task join error: {join_err}"
+                        ))));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }

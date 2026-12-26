@@ -77,6 +77,7 @@ impl MiniCluster {
                 heartbeat_interval_ms: 50,
                 snapshot_logs_since_last: 500,
                 background_sweep_interval: Duration::from_millis(60),
+                ..MetaServerConfig::default()
             };
             let srv = MetaServer::start(cfg, kv).await.expect("start meta");
             members.insert(nid, srv.endpoint().clone());

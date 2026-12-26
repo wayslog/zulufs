@@ -474,50 +474,162 @@ impl EphemeralKey {
     }
 }
 
-/// Persisted WAL-bypass metadata for a block stored in an Ephemeral `4 KiB` FIFO spill ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EphemeralEntryMeta {
-    pub segment_id: u16,
-    pub ring_generation_block: u64,
-    pub physical_offset: u64,
-    pub byte_len: u32,
-    pub block_count_4k: u32,
-    pub xxh3_64_digest: u64,
+/// Persisted WAL-bypass metadata for a block stored in Ephemeral NVMe spill (`ADR-0005`):
+/// - `Fifo4K`: `< 2 MiB` blocks coalesced in `4 KiB`-aligned FIFO ring (`ephemeral_segment_path(slice_id, 0)`).
+/// - `Slot2M64M`: `>= 2 MiB` blocks stored in segregated ephemeral `2 MiB` slot files (`ephemeral_segment_path(slice_id, 1+)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EphemeralEntryMeta {
+    Fifo4K {
+        segment_id: u16,
+        ring_generation_block: u64,
+        physical_offset: u64,
+        byte_len: u32,
+        block_count_4k: u32,
+        xxh3_64_digest: u64,
+    },
+    Slot2M64M {
+        segment_id: u16,
+        extents: Vec<ExtentRun>,
+        byte_len: u32,
+        xxh3_64_digest: u64,
+    },
 }
 
 impl EphemeralEntryMeta {
-    /// Exact encoded length (`2 + 8 + 8 + 4 + 4 + 8 = 34 B`).
-    pub const ENCODED_LEN: usize = 34;
+    const TAG_FIFO_4K: u8 = 1;
+    const TAG_SLOT_2M_64M: u8 = 2;
 
-    /// Encodes into a 34-byte little-endian array.
-    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
-        let mut out = [0u8; Self::ENCODED_LEN];
-        out[0..2].copy_from_slice(&self.segment_id.to_le_bytes());
-        out[2..10].copy_from_slice(&self.ring_generation_block.to_le_bytes());
-        out[10..18].copy_from_slice(&self.physical_offset.to_le_bytes());
-        out[18..22].copy_from_slice(&self.byte_len.to_le_bytes());
-        out[22..26].copy_from_slice(&self.block_count_4k.to_le_bytes());
-        out[26..34].copy_from_slice(&self.xxh3_64_digest.to_le_bytes());
-        out
+    /// Returns the `xxh3_64` whole-block anti-`NaN` digest.
+    #[inline]
+    pub const fn xxh3_64_digest(&self) -> u64 {
+        match self {
+            Self::Fifo4K { xxh3_64_digest, .. } | Self::Slot2M64M { xxh3_64_digest, .. } => {
+                *xxh3_64_digest
+            }
+        }
     }
 
-    /// Decodes from a 34-byte slice.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != Self::ENCODED_LEN {
-            return Err(ZulufsError::Codec(format!(
-                "EphemeralEntryMeta expects {} bytes, got {}",
-                Self::ENCODED_LEN,
-                bytes.len()
-            )));
+    /// Returns the exact logical payload byte length.
+    #[inline]
+    pub const fn byte_len(&self) -> u32 {
+        match self {
+            Self::Fifo4K { byte_len, .. } | Self::Slot2M64M { byte_len, .. } => *byte_len,
         }
-        Ok(Self {
-            segment_id: u16::from_le_bytes(bytes[0..2].try_into().expect("2")),
-            ring_generation_block: u64::from_le_bytes(bytes[2..10].try_into().expect("8")),
-            physical_offset: u64::from_le_bytes(bytes[10..18].try_into().expect("8")),
-            byte_len: u32::from_le_bytes(bytes[18..22].try_into().expect("4")),
-            block_count_4k: u32::from_le_bytes(bytes[22..26].try_into().expect("4")),
-            xxh3_64_digest: u64::from_le_bytes(bytes[26..34].try_into().expect("8")),
-        })
+    }
+
+    /// Returns `Some(ring_generation_block)` if this entry belongs to the `Fifo4K` ring.
+    #[inline]
+    pub const fn fifo_ring_gen(&self) -> Option<u64> {
+        match self {
+            Self::Fifo4K {
+                ring_generation_block,
+                ..
+            } => Some(*ring_generation_block),
+            Self::Slot2M64M { .. } => None,
+        }
+    }
+
+    /// Encodes into a compact tagged binary buffer.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Fifo4K {
+                segment_id,
+                ring_generation_block,
+                physical_offset,
+                byte_len,
+                block_count_4k,
+                xxh3_64_digest,
+            } => {
+                let mut out = Vec::with_capacity(35);
+                out.push(Self::TAG_FIFO_4K);
+                out.extend_from_slice(&segment_id.to_le_bytes());
+                out.extend_from_slice(&ring_generation_block.to_le_bytes());
+                out.extend_from_slice(&physical_offset.to_le_bytes());
+                out.extend_from_slice(&byte_len.to_le_bytes());
+                out.extend_from_slice(&block_count_4k.to_le_bytes());
+                out.extend_from_slice(&xxh3_64_digest.to_le_bytes());
+                out
+            }
+            Self::Slot2M64M {
+                segment_id,
+                extents,
+                byte_len,
+                xxh3_64_digest,
+            } => {
+                let mut out = Vec::with_capacity(17 + extents.len() * ExtentRun::ENCODED_LEN);
+                out.push(Self::TAG_SLOT_2M_64M);
+                out.extend_from_slice(&segment_id.to_le_bytes());
+                out.extend_from_slice(&byte_len.to_le_bytes());
+                out.extend_from_slice(&xxh3_64_digest.to_le_bytes());
+                out.extend_from_slice(&(extents.len() as u16).to_le_bytes());
+                for run in extents {
+                    out.extend_from_slice(&run.to_bytes());
+                }
+                out
+            }
+        }
+    }
+
+    /// Decodes from a tagged binary slice.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let Some((&tag, rest)) = bytes.split_first() else {
+            return Err(ZulufsError::Codec("empty EphemeralEntryMeta".to_owned()));
+        };
+        match tag {
+            Self::TAG_FIFO_4K => {
+                if rest.len() != 34 {
+                    return Err(ZulufsError::Codec(format!(
+                        "EphemeralEntryMeta::Fifo4K expects 34 payload bytes, got {}",
+                        rest.len()
+                    )));
+                }
+                Ok(Self::Fifo4K {
+                    segment_id: u16::from_le_bytes(rest[0..2].try_into().expect("2")),
+                    ring_generation_block: u64::from_le_bytes(rest[2..10].try_into().expect("8")),
+                    physical_offset: u64::from_le_bytes(rest[10..18].try_into().expect("8")),
+                    byte_len: u32::from_le_bytes(rest[18..22].try_into().expect("4")),
+                    block_count_4k: u32::from_le_bytes(rest[22..26].try_into().expect("4")),
+                    xxh3_64_digest: u64::from_le_bytes(rest[26..34].try_into().expect("8")),
+                })
+            }
+            Self::TAG_SLOT_2M_64M => {
+                if rest.len() < 16 {
+                    return Err(ZulufsError::Codec(format!(
+                        "EphemeralEntryMeta::Slot2M64M header truncated ({} bytes)",
+                        rest.len()
+                    )));
+                }
+                let segment_id = u16::from_le_bytes(rest[0..2].try_into().expect("2"));
+                let byte_len = u32::from_le_bytes(rest[2..6].try_into().expect("4"));
+                let xxh3_64_digest = u64::from_le_bytes(rest[6..14].try_into().expect("8"));
+                let count = u16::from_le_bytes(rest[14..16].try_into().expect("2")) as usize;
+                let expected = 16 + count * ExtentRun::ENCODED_LEN;
+                if rest.len() != expected {
+                    return Err(ZulufsError::Codec(format!(
+                        "EphemeralEntryMeta::Slot2M64M expects {expected} bytes, got {}",
+                        rest.len()
+                    )));
+                }
+                let mut extents = Vec::with_capacity(count);
+                let mut pos = 16;
+                for _ in 0..count {
+                    let raw: [u8; ExtentRun::ENCODED_LEN] = rest[pos..pos + ExtentRun::ENCODED_LEN]
+                        .try_into()
+                        .expect("len 6");
+                    extents.push(ExtentRun::from_bytes(&raw));
+                    pos += ExtentRun::ENCODED_LEN;
+                }
+                Ok(Self::Slot2M64M {
+                    segment_id,
+                    extents,
+                    byte_len,
+                    xxh3_64_digest,
+                })
+            }
+            other => Err(ZulufsError::Codec(format!(
+                "unknown EphemeralEntryMeta tag {other}"
+            ))),
+        }
     }
 }
 

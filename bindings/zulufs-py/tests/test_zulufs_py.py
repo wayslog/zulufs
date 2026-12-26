@@ -361,3 +361,52 @@ def test_multithreaded_shared_client_and_dataset_slice_bounds(
     assert scratch[:128] == seed[256:384]
     assert scratch[128:] == b"\xAA" * (512 - 128)
     ds.close()
+
+
+def test_chunk_kv_and_vllm_kv_connector_zero_copy(mount_daemon_sock: str) -> None:
+    from zulufs import ZulufsChunkKv, ZulufsKvConnector, compute_prefix_hash_128
+
+    p1 = compute_prefix_hash_128([101, 202, 303, 404])
+    p2 = compute_prefix_hash_128([101, 202, 303, 999])
+    p_miss = compute_prefix_hash_128([7, 8, 9])
+
+    block1 = bytes((i * 13 + 5) & 0xFF for i in range(40_960))
+    block2 = bytes((i * 29 + 7) & 0xFF for i in range(40_960))
+
+    with ZulufsKvConnector(
+        mount_daemon_sock,
+        model_id="deepseek-v3-mla",
+        dtype="bf16",
+        tp_size=8,
+        kv_namespace_id=77,
+    ) as conn:
+        assert conn.store_kv_block(p1, memoryview(block1)) == 1
+        assert conn.store_kv_block(p2, block2) == 1
+
+        dst1 = bytearray(40_960)
+        assert conn.load_kv_block(p1, dst1) == 40_960
+        assert dst1 == block1
+
+        # CacheMiss returns None cleanly without raising!
+        dst_miss = bytearray(40_960)
+        assert conn.load_kv_block(p_miss, dst_miss) is None
+
+        # Batch load into pre-allocated writable bytearrays!
+        b1, b2, bm = bytearray(40_960), bytearray(40_960), bytearray(40_960)
+        res = conn.batch_load_kv_blocks([p1, p2, p_miss], [b1, b2, bm])
+        assert res == [40_960, 40_960, None]
+        assert b1 == block1
+        assert b2 == block2
+
+        assert conn.evict_kv_block(p1) is True
+        assert conn.load_kv_block(p1, dst1) is None
+
+    # Direct `ZulufsChunkKv` check with 128-bit integer prefix hash.
+    with ZulufsChunkKv(mount_daemon_sock, kv_namespace_id=88) as kv:
+        raw = bytes([0x3C] * 8192)
+        assert kv.put(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210, raw) == 1
+        out = bytearray(8192)
+        assert kv.get_into(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210, out) == 8192
+        assert out == raw
+        assert kv.delete(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210) is True
+
