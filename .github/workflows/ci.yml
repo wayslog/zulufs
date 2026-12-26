@@ -68,6 +68,19 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited || true
           cargo test -p zulufs-transport --features rdma
 
+      - name: Check formatting & Clippy (bindings/zulufs-py)
+        run: |
+          cargo fmt --manifest-path bindings/zulufs-py/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/zulufs-py/Cargo.toml -- -D warnings
+
+      - name: Build zulufs-mount & test Python SDK (bindings/zulufs-py)
+        run: |
+          cargo build --bin zulufs-mount
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path bindings/zulufs-py/Cargo.toml
+          .venv/bin/pytest -v bindings/zulufs-py/tests
+
   rust-macos:
     name: Rust Lint & Test (macOS)
     runs-on: macos-latest

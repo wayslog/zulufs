@@ -92,6 +92,7 @@ struct ServerBulkPeer {
 struct BulkConnHandle {
     token: Arc<()>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 struct MuxWaiterGuard<'a> {
@@ -131,6 +132,9 @@ pub struct TcpTransport {
     rma_registry: Arc<ExportedRmaRegistry>,
     control_conns: AsyncMutex<HashMap<EndpointAddr, Arc<ClientControlConn>>>,
     bulk_conns_ready: AsyncMutex<HashMap<EndpointAddr, BulkConnHandle>>,
+    /// Tracks bulk reader tasks currently shutting down so concurrent `drop_and_drain_peer`
+    /// callers NEVER observe a premature drain fence while an earlier bulk task is still running.
+    draining_bulk_tasks: Mutex<HashMap<EndpointAddr, Vec<tokio::sync::watch::Receiver<bool>>>>,
     server_bulk_peers: Arc<Mutex<HashMap<u128, Arc<ServerBulkPeer>>>>,
     peer_fence_hook: Mutex<Option<PeerFenceHook>>,
     shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
@@ -145,6 +149,7 @@ impl TcpTransport {
             rma_registry: Arc::new(ExportedRmaRegistry::new()),
             control_conns: AsyncMutex::new(HashMap::new()),
             bulk_conns_ready: AsyncMutex::new(HashMap::new()),
+            draining_bulk_tasks: Mutex::new(HashMap::new()),
             server_bulk_peers: Arc::new(Mutex::new(HashMap::new())),
             peer_fence_hook: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
@@ -374,94 +379,126 @@ impl TcpTransport {
         let token = Arc::new(());
         let token_clone = Arc::clone(&token);
         let (bulk_sd_tx, mut bulk_sd_rx) = tokio::sync::watch::channel(false);
+        let (bulk_done_tx, bulk_done_rx) = tokio::sync::watch::channel(false);
 
         tokio::spawn(async move {
-            loop {
-                let header = tokio::select! {
-                    _ = bulk_sd_rx.changed() => {
-                        if *bulk_sd_rx.borrow() {
-                            break;
-                        }
-                        continue;
+            // Scope `BulkTaskDoneGuard` and socket halves STRICTLY around the bulk I/O loop so
+            // `bulk_done_tx.send(true)` fires immediately on loop exit/abort (before acquiring
+            // `bulk_conns_ready.lock().await` for cleanup, preventing unrelated connect stalls).
+            {
+                struct BulkTaskDoneGuard {
+                    tx: tokio::sync::watch::Sender<bool>,
+                }
+                impl Drop for BulkTaskDoneGuard {
+                    fn drop(&mut self) {
+                        let _ = self.tx.send(true);
                     }
-                    res = read_wire_header(&mut reader) => {
-                        match res {
-                            Ok(Some(h)) => h,
-                            _ => break,
+                }
+                let _done_guard = BulkTaskDoneGuard { tx: bulk_done_tx };
+                loop {
+                    let header = tokio::select! {
+                        biased;
+                        _ = bulk_sd_rx.wait_for(|&sd| sd) => break,
+                        res = read_wire_header(&mut reader) => {
+                            match res {
+                                Ok(Some(h)) => h,
+                                _ => break,
+                            }
                         }
-                    }
-                };
-                let Ok(body) = read_wire_body(&mut reader, &header, MAX_BULK_FRAME_BYTES).await
-                else {
-                    break;
-                };
-                let (resp_hdr, resp_body) = match header.op_code {
-                    BULK_OP_RMA_WRITE => {
-                        if body.len() < 20 {
-                            (
-                                make_response_header(&header, true),
-                                encode_wire_error(&ZulufsError::Codec(
-                                    "short BULK_OP_RMA_WRITE frame".into(),
-                                )),
-                            )
-                        } else {
-                            let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
-                            let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
-                            let offset = u32::from_le_bytes(body[12..16].try_into().expect("4"));
-                            let len =
-                                u32::from_le_bytes(body[16..20].try_into().expect("4")) as usize;
-                            if body.len() != 20 + len {
+                    };
+                    let body = tokio::select! {
+                        biased;
+                        _ = bulk_sd_rx.wait_for(|&sd| sd) => break,
+                        res = read_wire_body(&mut reader, &header, MAX_BULK_FRAME_BYTES) => {
+                            match res {
+                                Ok(b) => b,
+                                Err(_) => break,
+                            }
+                        }
+                    };
+                    let (resp_hdr, resp_body) = match header.op_code {
+                        BULK_OP_RMA_WRITE => {
+                            if body.len() < 20 {
                                 (
                                     make_response_header(&header, true),
                                     encode_wire_error(&ZulufsError::Codec(
-                                        "BULK_OP_RMA_WRITE len mismatch".into(),
+                                        "short BULK_OP_RMA_WRITE frame".into(),
                                     )),
                                 )
                             } else {
-                                match registry.apply_remote_write(rkey, iova, offset, &body[20..]) {
-                                    Ok(()) => (make_response_header(&header, false), Bytes::new()),
+                                let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
+                                let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
+                                let offset =
+                                    u32::from_le_bytes(body[12..16].try_into().expect("4"));
+                                let len = u32::from_le_bytes(body[16..20].try_into().expect("4"))
+                                    as usize;
+                                if body.len() != 20 + len {
+                                    (
+                                        make_response_header(&header, true),
+                                        encode_wire_error(&ZulufsError::Codec(
+                                            "BULK_OP_RMA_WRITE len mismatch".into(),
+                                        )),
+                                    )
+                                } else {
+                                    match registry.apply_remote_write(
+                                        rkey,
+                                        iova,
+                                        offset,
+                                        &body[20..],
+                                    ) {
+                                        Ok(()) => {
+                                            (make_response_header(&header, false), Bytes::new())
+                                        }
+                                        Err(e) => (
+                                            make_response_header(&header, true),
+                                            encode_wire_error(&e),
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                        BULK_OP_RMA_READ => {
+                            if body.len() != 20 {
+                                (
+                                    make_response_header(&header, true),
+                                    encode_wire_error(&ZulufsError::Codec(
+                                        "invalid BULK_OP_RMA_READ frame".into(),
+                                    )),
+                                )
+                            } else {
+                                let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
+                                let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
+                                let offset =
+                                    u32::from_le_bytes(body[12..16].try_into().expect("4"));
+                                let len = u32::from_le_bytes(body[16..20].try_into().expect("4"));
+                                match registry.apply_remote_read(rkey, iova, offset, len) {
+                                    Ok(bytes) => (make_response_header(&header, false), bytes),
                                     Err(e) => {
                                         (make_response_header(&header, true), encode_wire_error(&e))
                                     }
                                 }
                             }
                         }
+                        other => (
+                            make_response_header(&header, true),
+                            encode_wire_error(&ZulufsError::Codec(format!(
+                                "unknown bulk op_code {other:#x}"
+                            ))),
+                        ),
+                    };
+                    let mut w = writer.lock().await;
+                    let write_ok = tokio::select! {
+                        biased;
+                        _ = bulk_sd_rx.wait_for(|&sd| sd) => false,
+                        res = write_wire_frame(&mut *w, resp_hdr, &resp_body) => res.is_ok(),
+                    };
+                    if !write_ok {
+                        let _ = w.shutdown().await;
+                        break;
                     }
-                    BULK_OP_RMA_READ => {
-                        if body.len() != 20 {
-                            (
-                                make_response_header(&header, true),
-                                encode_wire_error(&ZulufsError::Codec(
-                                    "invalid BULK_OP_RMA_READ frame".into(),
-                                )),
-                            )
-                        } else {
-                            let rkey = u32::from_le_bytes(body[0..4].try_into().expect("4"));
-                            let iova = u64::from_le_bytes(body[4..12].try_into().expect("8"));
-                            let offset = u32::from_le_bytes(body[12..16].try_into().expect("4"));
-                            let len = u32::from_le_bytes(body[16..20].try_into().expect("4"));
-                            match registry.apply_remote_read(rkey, iova, offset, len) {
-                                Ok(bytes) => (make_response_header(&header, false), bytes),
-                                Err(e) => {
-                                    (make_response_header(&header, true), encode_wire_error(&e))
-                                }
-                            }
-                        }
-                    }
-                    other => (
-                        make_response_header(&header, true),
-                        encode_wire_error(&ZulufsError::Codec(format!(
-                            "unknown bulk op_code {other:#x}"
-                        ))),
-                    ),
-                };
-                let mut w = writer.lock().await;
-                if write_wire_frame(&mut *w, resp_hdr, &resp_body)
-                    .await
-                    .is_err()
-                {
-                    break;
                 }
+                drop(reader);
+                drop(writer);
             }
             let mut map = transport.bulk_conns_ready.lock().await;
             if let Some(cur) = map.get(&peer_clone)
@@ -476,6 +513,7 @@ impl TcpTransport {
             BulkConnHandle {
                 token,
                 shutdown_tx: bulk_sd_tx,
+                done_rx: bulk_done_rx,
             },
         );
         Ok(())
@@ -641,17 +679,43 @@ impl TcpTransport {
         }
     }
 
-    /// Drops cached client connections to `peer` (e.g., on forced reconnect) and closes both
-    /// `Control` and `BulkData` socket tasks promptly.
-    pub async fn drop_peer(&self, peer: &EndpointAddr) {
+    /// Drops cached client connections to `peer` and awaits full termination of ALL active and
+    /// previously-draining `BulkData` reader tasks for `peer` so zero stale remote RMA callbacks
+    /// can still execute after return (`ADR-0004`).
+    pub async fn drop_and_drain_peer(&self, peer: &EndpointAddr) {
         if let Some(conn) = self.control_conns.lock().await.remove(peer) {
             conn.poisoned.store(true, Ordering::Release);
             let _ = conn.shutdown_tx.send(true);
             let _ = conn.writer.lock().await.shutdown().await;
         }
-        if let Some(handle) = self.bulk_conns_ready.lock().await.remove(peer) {
-            let _ = handle.shutdown_tx.send(true);
+        let waiters: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let mut bulk_map = self.bulk_conns_ready.lock().await;
+            let removed = bulk_map.remove(peer);
+            let mut draining = self.draining_bulk_tasks.lock();
+            let list = draining.entry(peer.clone()).or_default();
+            if let Some(handle) = removed {
+                let _ = handle.shutdown_tx.send(true);
+                list.push(handle.done_rx);
+            }
+            list.retain(|rx| !*rx.borrow());
+            list.clone()
+        };
+        for mut rx in waiters {
+            let _ = rx.wait_for(|&done| done).await;
         }
+        let mut draining = self.draining_bulk_tasks.lock();
+        if let Some(list) = draining.get_mut(peer) {
+            list.retain(|rx| !*rx.borrow());
+            if list.is_empty() {
+                draining.remove(peer);
+            }
+        }
+    }
+
+    /// Drops cached client connections to `peer` (delegating to [`Self::drop_and_drain_peer`] so
+    /// no caller can bypass `draining_bulk_tasks`).
+    pub async fn drop_peer(&self, peer: &EndpointAddr) {
+        self.drop_and_drain_peer(peer).await;
     }
 
     /// Allocates a strictly monotonic non-zero `request_id` independent of TCP reconnects (`P0-5`).

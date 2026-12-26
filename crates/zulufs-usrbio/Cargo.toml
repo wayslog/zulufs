@@ -8,6 +8,26 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["daemon"]
+daemon = ["dep:zulufs-io", "dep:zulufs-transport", "dep:tokio", "dep:tracing"]
+
 [dependencies]
 zulufs-common.workspace = true
-zulufs-io.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+zulufs-io = { workspace = true, optional = true }
+zulufs-transport = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[[test]]
+name = "usrbio_chaos"
+required-features = ["daemon"]

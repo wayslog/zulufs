@@ -3,12 +3,24 @@ name = "zulufs-py"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.88"
 
 [lib]
 name = "_zulufs"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
 
 [dependencies]
+# Strict Layer-4 lean Python SDK DAG: ONLY zulufs-common + zulufs-usrbio (client-only, NO tokio/ibverbs/zulufs-client) + pyo3!
 zulufs-common = { path = "../../crates/zulufs-common" }
-zulufs-client = { path = "../../crates/zulufs-client" }
-zulufs-usrbio = { path = "../../crates/zulufs-usrbio" }
+zulufs-usrbio = { path = "../../crates/zulufs-usrbio", default-features = false }
+pyo3 = "0.30"

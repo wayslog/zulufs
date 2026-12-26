@@ -132,6 +132,22 @@ pub enum ZulufsError {
     #[error("client session lease expired for session {session_id}")]
     ClientLeaseExpired { session_id: u64 },
 
+    /// Caller lacks permission or attempted a mount-root / tenant sandbox escape (`EACCES`).
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// Too many levels of symbolic links during path resolution (`ELOOP`).
+    #[error("too many levels of symbolic links: {0}")]
+    SymlinkLoop(String),
+
+    /// Resource or handle is currently busy (`EBUSY`).
+    #[error("resource busy: {0}")]
+    Busy(String),
+
+    /// File handle or session state is stale (`ESTALE`).
+    #[error("stale file handle: {0}")]
+    StaleHandle(String),
+
     /// RDMA hardware or user-space verbs provider is unavailable; transport should use TCP fallback.
     #[error("RDMA unavailable: {0}")]
     RdmaUnavailable(String),
@@ -151,4 +167,51 @@ pub enum ZulufsError {
     /// Binary wire or on-disk encoding/decoding error.
     #[error("codec error: {0}")]
     Codec(String),
+}
+
+/// Platform-neutral POSIX error category (Layer 0 remains strictly FFI/`libc`-free).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PosixErrorKind {
+    Enoent = 1,
+    Eexist = 2,
+    Enotdir = 3,
+    Eisdir = 4,
+    Enotempty = 5,
+    Eagain = 6,
+    Eopnotsupp = 7,
+    Einval = 8,
+    Enospc = 9,
+    Eacces = 10,
+    Eloop = 11,
+    Ebusy = 12,
+    Estale = 13,
+    Eio = 14,
+}
+
+impl ZulufsError {
+    /// Classifies this error into a platform-neutral [`PosixErrorKind`].
+    pub fn posix_error_kind(&self) -> PosixErrorKind {
+        match self {
+            Self::EntryNotFound(_) | Self::ChunkNotFound(_) => PosixErrorKind::Enoent,
+            Self::AlreadyExists(_) => PosixErrorKind::Eexist,
+            Self::NotADirectory(_) => PosixErrorKind::Enotdir,
+            Self::IsADirectory(_) => PosixErrorKind::Eisdir,
+            Self::DirectoryNotEmpty(_) => PosixErrorKind::Enotempty,
+            Self::LockConflict(_) | Self::BufferPoolExhausted { .. } => PosixErrorKind::Eagain,
+            Self::UnsupportedOperation(_) => PosixErrorKind::Eopnotsupp,
+            Self::InvalidArgument(_) => PosixErrorKind::Einval,
+            Self::NoSpaceHard { .. } | Self::NoSpaceSoftWatermark { .. } => PosixErrorKind::Enospc,
+            Self::PermissionDenied(_) => PosixErrorKind::Eacces,
+            Self::SymlinkLoop(_) => PosixErrorKind::Eloop,
+            Self::Busy(_) | Self::DmaPinActive { .. } => PosixErrorKind::Ebusy,
+            Self::StaleHandle(_)
+            | Self::ClientLeaseExpired { .. }
+            | Self::TargetLeaseExpired { .. }
+            | Self::StaleChainEpoch { .. }
+            | Self::StaleDirPartitionEpoch { .. }
+            | Self::StaleTruncateSeq { .. } => PosixErrorKind::Estale,
+            _ => PosixErrorKind::Eio,
+        }
+    }
 }

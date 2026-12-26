@@ -21,11 +21,12 @@ use zulufs_common::{
     CloseFileReq, CommitWriteBarrierReq, CreateReq, DirMeta, DrainPendingZeroReq, FileType,
     FlockMode, FlockReq, FlushWriteBufferReq, FlushWriteBufferResp, GetChunkRoutingReq,
     GetChunkRoutingResp, GetattrReq, GetattrResp, InodeAttr, InodeAttrResp, InodeId, LinkReq,
-    LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp, ReadlinkReq,
-    ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq, ReserveChunksReq, ReserveChunksResp,
-    RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq, RpcOpCode, SealAndAtomicRenameReq,
-    SessionHeartbeatReq, SessionHeartbeatResp, SetattrReq, SymlinkReq, TruncateReq, UnlinkReq,
-    UnsupportedOpKind, WireFrameHeader, WriteBufferMode, ZulufsError, dir_name_hash16,
+    LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp,
+    ReadlinkReq, ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq, ReserveChunksReq,
+    ReserveChunksResp, RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq, RpcOpCode,
+    SealAndAtomicRenameReq, SessionHeartbeatReq, SessionHeartbeatResp, SetattrReq, SymlinkReq,
+    TruncateReq, UnlinkReq, UnsupportedOpKind, WireFrameHeader, WriteBufferMode, ZulufsError,
+    dir_name_hash16,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -542,21 +543,50 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn lookup(&self, req: LookupReq) -> zulufs_common::Result<InodeAttrResp> {
-        let _ = self.ensure_linearizable_leader().await?;
-        let h16 = dir_name_hash16(req.name.as_bytes());
-        let entry = self
-            .kv
-            .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
-            .await?
-            .ok_or(ZulufsError::EntryNotFound(req.name))?;
-        let attr = self
-            .fsm
-            .load_inode(self.kv.as_ref(), self.cfs, entry.inode_id)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", entry.inode_id)))?;
+        let resp = self.lookup_dentry(req.clone()).await?;
+        let attr = resp.attr.ok_or(ZulufsError::EntryNotFound(req.name))?;
         Ok(InodeAttrResp {
             file_type: attr.file_type,
             attr,
+            parent_dir_partition_epoch: resp.parent_dir_partition_epoch,
+        })
+    }
+
+    /// Partition-epoch-tagged lookup (`NsLookupDentry`) returning the parent directory's
+    /// authoritative `parent_dir_partition_epoch` on BOTH hits and `None` (`ENOENT`) misses.
+    pub async fn lookup_dentry(&self, req: LookupReq) -> zulufs_common::Result<LookupDentryResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let parent_attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, req.parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+        if parent_attr.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(format!("{:?}", req.parent)));
+        }
+        let parent_dir_partition_epoch = self
+            .fsm
+            .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+            .await?
+            .map_or(1, |dm| dm.max_partition_epoch());
+        let h16 = dir_name_hash16(req.name.as_bytes());
+        let Some(entry) = self
+            .kv
+            .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+            .await?
+        else {
+            return Ok(LookupDentryResp {
+                attr: None,
+                parent_dir_partition_epoch,
+            });
+        };
+        let attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, entry.inode_id)
+            .await?;
+        Ok(LookupDentryResp {
+            attr,
+            parent_dir_partition_epoch,
         })
     }
 
@@ -571,10 +601,24 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .fsm
             .load_truncate_fence(self.kv.as_ref(), self.cfs, req.inode_id)
             .await?;
+        let open_st = self
+            .fsm
+            .load_open_state(self.kv.as_ref(), self.cfs, req.inode_id)
+            .await?;
+        let dir_partition_epoch = if attr.file_type == FileType::Directory {
+            self.fsm
+                .load_dir_meta(self.kv.as_ref(), self.cfs, req.inode_id)
+                .await?
+                .map_or(1, |dm| dm.max_partition_epoch())
+        } else {
+            0
+        };
         Ok(GetattrResp {
             alloc_map: attr.alloc_map.clone(),
             attr,
             truncate_fence: fence,
+            writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
+            dir_partition_epoch,
         })
     }
 

@@ -340,6 +340,8 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(150),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();
@@ -347,6 +349,8 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(150),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();
@@ -441,6 +445,8 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(150),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();
@@ -615,6 +621,8 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(120),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();
@@ -622,6 +630,8 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(120),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();
@@ -737,6 +747,8 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         meta_endpoints: cluster.meta_addrs.clone(),
         heartbeat_interval: Duration::from_millis(120),
         buffer_pool: BufferPoolConfig::default(),
+        l1_cache: None,
+        negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
     })
     .await
     .unwrap();

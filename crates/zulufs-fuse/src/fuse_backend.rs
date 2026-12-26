@@ -1,0 +1,784 @@
+//! Linux `/dev/fuse` `fuse-backend-rs` driver running `FuseSession` reader loops on dedicated
+//! OS threads (`std::thread::Builder`) and kernel `FUSE_NOTIFY_INVAL_INODE (2)` /
+//! `FUSE_NOTIFY_INVAL_ENTRY (3)` writes on a dedicated non-Tokio OS notifier thread
+//! (`ADR-0004`, `ADR-0006`, `P0-3`, `P0-4`, `P0-5`, `P1-7`).
+
+use std::ffi::CStr;
+use std::future::Future;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuse_backend_rs::abi::fuse_abi::{
+    CreateIn, FsOptions, OpenOptions, SetattrValid, stat64, statvfs64,
+};
+use fuse_backend_rs::api::filesystem::{
+    Context, DirEntry as FuseDirEntry, Entry, FileLock, FileSystem, ROOT_ID, ZeroCopyReader,
+    ZeroCopyWriter,
+};
+use fuse_backend_rs::api::server::Server;
+use fuse_backend_rs::transport::FuseSession;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use zulufs_client::FuseInvalidator;
+use zulufs_common::{FileType, FlockMode, InodeAttr, InodeId, Result, ZulufsError};
+use zulufs_usrbio::error_to_errno;
+
+use crate::notify_wire::{encode_fuse_notify_inval_entry, encode_fuse_notify_inval_inode};
+use crate::vfs_ops::{VfsContext, VfsLookupOutcome, VfsSetattr, ZulufsVfs};
+
+// Compile-time guarantee that `InodeId::ROOT` maps identically to Linux FUSE `ROOT_ID == 1`!
+const _: () = assert!(InodeId::ROOT.as_raw() == ROOT_ID);
+
+fn to_io_err(err: ZulufsError) -> io::Error {
+    io::Error::from_raw_os_error(error_to_errno(&err))
+}
+
+fn attr_to_stat64(attr: &InodeAttr) -> stat64 {
+    // SAFETY: `stat64` is a plain POD C struct safe to zero-initialize.
+    let mut st: stat64 = unsafe { std::mem::zeroed() };
+    st.st_ino = attr.inode_id.as_raw();
+    let ftype_bits = match attr.file_type {
+        FileType::Regular => libc::S_IFREG,
+        FileType::Directory => libc::S_IFDIR,
+        FileType::Symlink => libc::S_IFLNK,
+    };
+    st.st_mode = ftype_bits | (attr.mode & 0o7777);
+    st.st_nlink = attr.nlink as _;
+    st.st_uid = attr.uid;
+    st.st_gid = attr.gid;
+    st.st_size = attr.size as _;
+    st.st_blksize = 65536;
+    st.st_blocks = attr.size.div_ceil(512) as _;
+    st.st_atime = attr.atime_ns.div_euclid(1_000_000_000);
+    st.st_atime_nsec = attr.atime_ns.rem_euclid(1_000_000_000);
+    st.st_mtime = attr.mtime_ns.div_euclid(1_000_000_000);
+    st.st_mtime_nsec = attr.mtime_ns.rem_euclid(1_000_000_000);
+    st.st_ctime = attr.ctime_ns.div_euclid(1_000_000_000);
+    st.st_ctime_nsec = attr.ctime_ns.rem_euclid(1_000_000_000);
+    st
+}
+
+fn file_type_to_dt(ft: FileType) -> u32 {
+    match ft {
+        FileType::Regular => libc::DT_REG as u32,
+        FileType::Directory => libc::DT_DIR as u32,
+        FileType::Symlink => libc::DT_LNK as u32,
+    }
+}
+
+fn ctx_to_vfs(ctx: &Context) -> VfsContext {
+    VfsContext {
+        uid: ctx.uid,
+        gid: ctx.gid,
+        pid: ctx.pid as u32,
+    }
+}
+
+fn cstr_to_str(s: &CStr) -> io::Result<&str> {
+    s.to_str()
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+enum KernelNotifyMsg {
+    InvalEntry {
+        parent: u64,
+        name: String,
+        done_tx: oneshot::Sender<()>,
+    },
+    InvalInode {
+        ino: u64,
+        off: i64,
+        len: i64,
+        done_tx: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+/// Async [`FuseInvalidator`] dispatching positive Linux `FUSE_NOTIFY_INVAL_INODE (2)` /
+/// `FUSE_NOTIFY_INVAL_ENTRY (3)` frames on a dedicated non-Tokio OS thread (`P0-3`, `P0-4`).
+pub struct KernelFuseNotifier {
+    tx: mpsc::Sender<KernelNotifyMsg>,
+    notify_timeout: Duration,
+}
+
+impl KernelFuseNotifier {
+    pub fn start(fuse_fd: OwnedFd) -> (Arc<Self>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel::<KernelNotifyMsg>();
+        let handle = std::thread::Builder::new()
+            .name("zulufs-fuse-notify".into())
+            .spawn(move || {
+                let raw_fd = fuse_fd.as_raw_fd();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        KernelNotifyMsg::InvalEntry {
+                            parent,
+                            name,
+                            done_tx,
+                        } => {
+                            let frame = encode_fuse_notify_inval_entry(parent, &name);
+                            write_fuse_notify(raw_fd, &frame);
+                            let _ = done_tx.send(());
+                        }
+                        KernelNotifyMsg::InvalInode {
+                            ino,
+                            off,
+                            len,
+                            done_tx,
+                        } => {
+                            let frame = encode_fuse_notify_inval_inode(ino, off, len);
+                            write_fuse_notify(raw_fd, &frame);
+                            let _ = done_tx.send(());
+                        }
+                        KernelNotifyMsg::Shutdown => break,
+                    }
+                }
+            })
+            .expect("spawn zulufs-fuse-notify thread");
+        (
+            Arc::new(Self {
+                tx,
+                notify_timeout: Duration::from_millis(200),
+            }),
+            handle,
+        )
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(KernelNotifyMsg::Shutdown);
+    }
+}
+
+fn write_fuse_notify(fuse_fd: libc::c_int, frame: &[u8]) {
+    // SAFETY: `fuse_fd` is an open `/dev/fuse` fd owned by the notifier thread; `frame` is valid.
+    let rc = unsafe { libc::write(fuse_fd, frame.as_ptr().cast::<libc::c_void>(), frame.len()) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        // Kernel returns `ENOENT` when the entry/inode wasn't cached in dcache/icache (benign!).
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            tracing::debug!(error = %err, "FUSE kernel notify returned non-ENOENT status");
+        }
+    }
+}
+
+impl FuseInvalidator for KernelFuseNotifier {
+    fn invalidate_entry(
+        &self,
+        parent: InodeId,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let (done_tx, done_rx) = oneshot::channel();
+            if self
+                .tx
+                .send(KernelNotifyMsg::InvalEntry {
+                    parent: parent.as_raw(),
+                    name,
+                    done_tx,
+                })
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(self.notify_timeout, done_rx).await;
+            }
+        })
+    }
+
+    fn invalidate_inode(
+        &self,
+        inode: InodeId,
+        offset: i64,
+        len: i64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let (done_tx, done_rx) = oneshot::channel();
+            if self
+                .tx
+                .send(KernelNotifyMsg::InvalInode {
+                    ino: inode.as_raw(),
+                    off: offset,
+                    len,
+                    done_tx,
+                })
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(self.notify_timeout, done_rx).await;
+            }
+        })
+    }
+}
+
+/// `fuse-backend-rs` `FileSystem` implementation backed by [`ZulufsVfs`] on a multi-threaded Tokio handle.
+pub struct ZulufsFuseFs {
+    vfs: Arc<ZulufsVfs>,
+    rt: Handle,
+}
+
+impl ZulufsFuseFs {
+    pub fn new(vfs: Arc<ZulufsVfs>, rt: Handle) -> Arc<Self> {
+        Arc::new(Self { vfs, rt })
+    }
+
+    fn make_entry(&self, attr: &InodeAttr) -> Entry {
+        Entry {
+            inode: attr.inode_id.as_raw(),
+            generation: attr.data_generation,
+            attr: attr_to_stat64(attr),
+            attr_flags: 0,
+            attr_timeout: self.vfs.config().attr_timeout,
+            entry_timeout: self.vfs.config().entry_timeout,
+        }
+    }
+}
+
+impl FileSystem for ZulufsFuseFs {
+    type Inode = u64;
+    type Handle = u64;
+
+    fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
+        let mut opts = FsOptions::empty();
+        for opt in [
+            FsOptions::ASYNC_READ,
+            FsOptions::BIG_WRITES,
+            FsOptions::MAX_PAGES,
+            FsOptions::PARALLEL_DIROPS,
+            FsOptions::DO_READDIRPLUS,
+            FsOptions::READDIRPLUS_AUTO,
+            FsOptions::FLOCK_LOCKS,
+            FsOptions::POSIX_LOCKS,
+        ] {
+            if capable.contains(opt) {
+                opts |= opt;
+            }
+        }
+        Ok(opts)
+    }
+
+    fn lookup(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
+        let name = cstr_to_str(name)?;
+        match self
+            .rt
+            .block_on(self.vfs.lookup(InodeId::from_raw(parent), name))
+            .map_err(to_io_err)?
+        {
+            VfsLookupOutcome::Found(attr) => Ok(self.make_entry(&attr)),
+            VfsLookupOutcome::Negative { entry_timeout } => Ok(Entry {
+                inode: 0,
+                entry_timeout,
+                ..Entry::default()
+            }),
+        }
+    }
+
+    fn getattr(
+        &self,
+        _ctx: &Context,
+        inode: u64,
+        _handle: Option<u64>,
+    ) -> io::Result<(stat64, Duration)> {
+        let attr = self
+            .rt
+            .block_on(self.vfs.getattr(InodeId::from_raw(inode)))
+            .map_err(to_io_err)?;
+        Ok((attr_to_stat64(&attr), self.vfs.config().attr_timeout))
+    }
+
+    fn setattr(
+        &self,
+        _ctx: &Context,
+        inode: u64,
+        attr: stat64,
+        _handle: Option<u64>,
+        valid: SetattrValid,
+    ) -> io::Result<(stat64, Duration)> {
+        let now_ns = || -> i64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0)
+        };
+        let atime_ns = if valid.contains(SetattrValid::ATIME_NOW) {
+            Some(now_ns())
+        } else if valid.contains(SetattrValid::ATIME) {
+            Some(
+                attr.st_atime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(attr.st_atime_nsec),
+            )
+        } else {
+            None
+        };
+        let mtime_ns = if valid.contains(SetattrValid::MTIME_NOW) {
+            Some(now_ns())
+        } else if valid.contains(SetattrValid::MTIME) {
+            Some(
+                attr.st_mtime
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(attr.st_mtime_nsec),
+            )
+        } else {
+            None
+        };
+        let set = VfsSetattr {
+            mode: valid.contains(SetattrValid::MODE).then_some(attr.st_mode),
+            uid: valid.contains(SetattrValid::UID).then_some(attr.st_uid),
+            gid: valid.contains(SetattrValid::GID).then_some(attr.st_gid),
+            size: valid
+                .contains(SetattrValid::SIZE)
+                .then_some(attr.st_size as u64),
+            atime_ns,
+            mtime_ns,
+        };
+        let out = self
+            .rt
+            .block_on(self.vfs.setattr(InodeId::from_raw(inode), set))
+            .map_err(to_io_err)?;
+        Ok((attr_to_stat64(&out), self.vfs.config().attr_timeout))
+    }
+
+    fn readlink(&self, _ctx: &Context, inode: u64) -> io::Result<Vec<u8>> {
+        let target = self
+            .rt
+            .block_on(self.vfs.readlink(InodeId::from_raw(inode)))
+            .map_err(to_io_err)?;
+        Ok(target.into_bytes())
+    }
+
+    fn symlink(
+        &self,
+        ctx: &Context,
+        linkname: &CStr,
+        parent: u64,
+        name: &CStr,
+    ) -> io::Result<Entry> {
+        let target = cstr_to_str(linkname)?;
+        let name = cstr_to_str(name)?;
+        let attr = self
+            .rt
+            .block_on(
+                self.vfs
+                    .symlink(ctx_to_vfs(ctx), InodeId::from_raw(parent), name, target),
+            )
+            .map_err(to_io_err)?;
+        Ok(self.make_entry(&attr))
+    }
+
+    fn mkdir(
+        &self,
+        ctx: &Context,
+        parent: u64,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+    ) -> io::Result<Entry> {
+        let name = cstr_to_str(name)?;
+        let attr = self
+            .rt
+            .block_on(self.vfs.mkdir(
+                ctx_to_vfs(ctx),
+                InodeId::from_raw(parent),
+                name,
+                mode & !umask,
+            ))
+            .map_err(to_io_err)?;
+        Ok(self.make_entry(&attr))
+    }
+
+    fn unlink(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
+        let name = cstr_to_str(name)?;
+        self.rt
+            .block_on(self.vfs.unlink(InodeId::from_raw(parent), name))
+            .map_err(to_io_err)
+    }
+
+    fn rmdir(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
+        let name = cstr_to_str(name)?;
+        self.rt
+            .block_on(self.vfs.rmdir(InodeId::from_raw(parent), name))
+            .map_err(to_io_err)
+    }
+
+    fn rename(
+        &self,
+        _ctx: &Context,
+        olddir: u64,
+        oldname: &CStr,
+        newdir: u64,
+        newname: &CStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        if flags != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let oldname = cstr_to_str(oldname)?;
+        let newname = cstr_to_str(newname)?;
+        self.rt
+            .block_on(self.vfs.rename(
+                InodeId::from_raw(olddir),
+                oldname,
+                InodeId::from_raw(newdir),
+                newname,
+            ))
+            .map_err(to_io_err)
+    }
+
+    fn link(
+        &self,
+        _ctx: &Context,
+        inode: u64,
+        newparent: u64,
+        newname: &CStr,
+    ) -> io::Result<Entry> {
+        let newname = cstr_to_str(newname)?;
+        let attr = self
+            .rt
+            .block_on(self.vfs.link(
+                InodeId::from_raw(inode),
+                InodeId::from_raw(newparent),
+                newname,
+            ))
+            .map_err(to_io_err)?;
+        Ok(self.make_entry(&attr))
+    }
+
+    fn open(
+        &self,
+        _ctx: &Context,
+        inode: u64,
+        flags: u32,
+        _fuse_flags: u32,
+    ) -> io::Result<(Option<u64>, OpenOptions, Option<u32>)> {
+        let acc = (flags as i32) & libc::O_ACCMODE;
+        let write = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+        let trunc = ((flags as i32) & libc::O_TRUNC) != 0;
+        let (fh, _attr) = self
+            .rt
+            .block_on(self.vfs.open(InodeId::from_raw(inode), write, trunc, flags))
+            .map_err(to_io_err)?;
+        Ok((Some(fh), OpenOptions::empty(), None))
+    }
+
+    fn create(
+        &self,
+        ctx: &Context,
+        parent: u64,
+        name: &CStr,
+        args: CreateIn,
+    ) -> io::Result<(Entry, Option<u64>, OpenOptions, Option<u32>)> {
+        let name = cstr_to_str(name)?;
+        let (fh, attr) = self
+            .rt
+            .block_on(self.vfs.create(
+                ctx_to_vfs(ctx),
+                InodeId::from_raw(parent),
+                name,
+                args.mode & !args.umask,
+                args.flags,
+            ))
+            .map_err(to_io_err)?;
+        Ok((self.make_entry(&attr), Some(fh), OpenOptions::empty(), None))
+    }
+
+    fn read(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        w: &mut dyn ZeroCopyWriter,
+        size: u32,
+        offset: u64,
+        _lock_owner: Option<u64>,
+        _flags: u32,
+    ) -> io::Result<usize> {
+        let data = self
+            .rt
+            .block_on(self.vfs.read(handle, offset, size as usize))
+            .map_err(to_io_err)?;
+        w.write_all(&data)?;
+        Ok(data.len())
+    }
+
+    fn write(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        r: &mut dyn ZeroCopyReader,
+        size: u32,
+        offset: u64,
+        _lock_owner: Option<u64>,
+        _delayed_write: bool,
+        _flags: u32,
+        _fuse_flags: u32,
+    ) -> io::Result<usize> {
+        let mut buf = vec![0u8; size as usize];
+        let mut read_n = 0usize;
+        while read_n < buf.len() {
+            let n = r.read(&mut buf[read_n..])?;
+            if n == 0 {
+                break;
+            }
+            read_n += n;
+        }
+        self.rt
+            .block_on(self.vfs.write(handle, offset, &buf[..read_n]))
+            .map_err(to_io_err)
+    }
+
+    fn flush(&self, _ctx: &Context, _inode: u64, handle: u64, lock_owner: u64) -> io::Result<()> {
+        self.rt
+            .block_on(self.vfs.flush_with_owner(handle, Some(lock_owner)))
+            .map_err(to_io_err)
+    }
+
+    fn fsync(&self, _ctx: &Context, _inode: u64, datasync: bool, handle: u64) -> io::Result<()> {
+        let _ = self
+            .rt
+            .block_on(self.vfs.fsync(handle, datasync))
+            .map_err(to_io_err)?;
+        Ok(())
+    }
+
+    fn release(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        _flags: u32,
+        handle: u64,
+        _flush: bool,
+        _flock_release: bool,
+        _lock_owner: Option<u64>,
+    ) -> io::Result<()> {
+        self.rt
+            .block_on(self.vfs.release(handle))
+            .map_err(to_io_err)
+    }
+
+    fn statfs(&self, _ctx: &Context, _inode: u64) -> io::Result<statvfs64> {
+        let s = self.vfs.statfs();
+        // SAFETY: `statvfs64` is a plain POD C struct safe to zero-initialize.
+        let mut out: statvfs64 = unsafe { std::mem::zeroed() };
+        out.f_blocks = s.blocks;
+        out.f_bfree = s.bfree;
+        out.f_bavail = s.bavail;
+        out.f_files = s.files;
+        out.f_ffree = s.ffree;
+        out.f_bsize = s.bsize as _;
+        out.f_namemax = s.namelen as _;
+        out.f_frsize = s.frsize as _;
+        Ok(out)
+    }
+
+    fn opendir(
+        &self,
+        _ctx: &Context,
+        inode: u64,
+        _flags: u32,
+    ) -> io::Result<(Option<u64>, OpenOptions)> {
+        let dh = self
+            .rt
+            .block_on(self.vfs.opendir(InodeId::from_raw(inode)))
+            .map_err(to_io_err)?;
+        Ok((Some(dh), OpenOptions::empty()))
+    }
+
+    fn readdir(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        _size: u32,
+        offset: u64,
+        add_entry: &mut dyn FnMut(FuseDirEntry) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let items = self.vfs.readdir(handle, offset, 256).map_err(to_io_err)?;
+        for (next_off, de) in items {
+            let entry = FuseDirEntry {
+                ino: de.inode_id.as_raw(),
+                offset: next_off,
+                type_: file_type_to_dt(de.file_type),
+                name: de.name.as_ref(),
+            };
+            if add_entry(entry)? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn readdirplus(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        _size: u32,
+        offset: u64,
+        add_entry: &mut dyn FnMut(FuseDirEntry, Entry) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let items = self
+            .rt
+            .block_on(self.vfs.readdirplus(handle, offset, 128))
+            .map_err(to_io_err)?;
+        for (next_off, de, attr) in items {
+            let fde = FuseDirEntry {
+                ino: de.inode_id.as_raw(),
+                offset: next_off,
+                type_: file_type_to_dt(de.file_type),
+                name: de.name.as_ref(),
+            };
+            if add_entry(fde, self.make_entry(&attr))? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn releasedir(&self, _ctx: &Context, _inode: u64, _flags: u32, handle: u64) -> io::Result<()> {
+        self.vfs.releasedir(handle);
+        Ok(())
+    }
+
+    fn getlk(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        _handle: u64,
+        _owner: u64,
+        _lock: FileLock,
+        _flags: u32,
+    ) -> io::Result<FileLock> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+
+    fn setlk(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        owner: u64,
+        lock: FileLock,
+        _flags: u32,
+    ) -> io::Result<()> {
+        let mode = match lock.lock_type as i32 {
+            libc::F_RDLCK => FlockMode::Shared,
+            libc::F_WRLCK => FlockMode::Exclusive,
+            libc::F_UNLCK => FlockMode::Unlock,
+            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        };
+        self.rt
+            .block_on(
+                self.vfs
+                    .setlk(handle, owner, lock.start, lock.end, mode, true),
+            )
+            .map_err(to_io_err)
+    }
+
+    fn setlkw(
+        &self,
+        ctx: &Context,
+        inode: u64,
+        handle: u64,
+        owner: u64,
+        lock: FileLock,
+        flags: u32,
+    ) -> io::Result<()> {
+        self.setlk(ctx, inode, handle, owner, lock, flags)
+    }
+}
+
+/// Live handle to a mounted Linux `/dev/fuse` filesystem and its dedicated OS worker threads.
+pub struct FuseMountHandle {
+    session: FuseSession,
+    notifier: Arc<KernelFuseNotifier>,
+    notify_thread: Option<JoinHandle<()>>,
+    worker_threads: Vec<JoinHandle<()>>,
+}
+
+impl FuseMountHandle {
+    fn stop_threads(&mut self) {
+        self.notifier.shutdown();
+        let _ = self.session.wake();
+        for w in self.worker_threads.drain(..) {
+            let _ = w.join();
+        }
+        if let Some(nt) = self.notify_thread.take() {
+            let _ = nt.join();
+        }
+    }
+
+    pub fn unmount(mut self) -> Result<()> {
+        self.stop_threads();
+        self.session
+            .umount()
+            .map_err(|e| ZulufsError::Io(io::Error::other(format!("FUSE umount failed: {e}"))))?;
+        Ok(())
+    }
+}
+
+impl Drop for FuseMountHandle {
+    fn drop(&mut self) {
+        self.stop_threads();
+    }
+}
+
+/// Mounts `vfs` onto `mountpoint` via `/dev/fuse` (`fuse-backend-rs`), spawns `threads` dedicated
+/// OS worker threads (NEVER Tokio workers, `P1-7`), and registers [`KernelFuseNotifier`] on
+/// `vfs.client().coherence()`.
+pub fn mount_and_serve_fuse(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    threads: usize,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
+    let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
+        .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
+    session.set_allow_other(false);
+    session.mount().map_err(|e| {
+        ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
+    })?;
+
+    let notify_fd = session
+        .get_fuse_file()
+        .ok_or_else(|| {
+            ZulufsError::Io(io::Error::other("mounted FuseSession missing /dev/fuse fd"))
+        })?
+        .try_clone()?;
+    let (notifier, notify_thread) = KernelFuseNotifier::start(OwnedFd::from(notify_fd));
+    let client_for_coherence = Arc::clone(vfs.client());
+
+    let fs = ZulufsFuseFs::new(vfs, rt);
+    let server = Arc::new(Server::new(fs));
+    let mut handle = FuseMountHandle {
+        session,
+        notifier,
+        notify_thread: Some(notify_thread),
+        worker_threads: Vec::with_capacity(threads.max(1)),
+    };
+    for idx in 0..threads.max(1) {
+        let mut chan = handle.session.new_channel().map_err(|e| {
+            ZulufsError::Io(io::Error::other(format!("FuseSession::new_channel: {e}")))
+        })?;
+        let srv = Arc::clone(&server);
+        let h = std::thread::Builder::new()
+            .name(format!("zulufs-fuse-worker-{idx}"))
+            .spawn(move || {
+                while let Ok(Some((reader, writer))) = chan.get_request() {
+                    let _ = srv.handle_message(reader, writer.into(), None, None);
+                }
+            })
+            .map_err(ZulufsError::Io)?;
+        handle.worker_threads.push(h);
+    }
+
+    // Register notifier ONLY once all worker threads have spawned so partial-startup errors
+    // cleanly drop `handle` (stopping started threads & unmounting) with zero leaked Arcs!
+    client_for_coherence
+        .coherence()
+        .register_fuse_invalidator(Arc::clone(&handle.notifier) as Arc<dyn FuseInvalidator>);
+
+    Ok(handle)
+}

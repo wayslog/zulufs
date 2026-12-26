@@ -1,35 +1,52 @@
 //! Layer 3 distributed client SDK (`ZulufsClient`):
-//! - Leader-following Meta RPC routing (`RouterCache`) + lazy permanent `AllocView` cache
+//! - Leader-following Meta RPC routing (`RouterCache`) + lazy permanent `AllocView` cache +
+//!   partition-generation-validated `Negative Dentry` cache
 //! - Node-aggregated `ClientSessionLease` (`1 s` heartbeat, `2.5 s` self-lock, `< 2 ms`
 //!   `FlushWriteBuffer` & `< 5 ms` `RevokeWriteBuffer` callbacks)
+//! - Optional node-local NVMe `L1` read cache keyed by `(InodeId, data_generation, chunk_idx, block_idx)`
+//! - Origin-tagged async cross-plane `USRBIO <-> FUSE` invalidation bus (`CoherenceBus`)
+//! - 3-boundary `#D064` mount-root symlink traversal sandbox (`validate_symlink_target` + `resolve_path_sandboxed`)
 //! - Full POSIX metadata operations, `ExclusiveBuffered` `<= 64 KiB` `v == 1` `TinyKV` coalescing,
-//!   bounded `<= 2 MiB` sliding-window RMA for `4 MiB..64 MiB` chunks, `fsync` `CommitWriteBarrier`,
-//!   `SealAndAtomicRename`, `pending_zero_offset` drain & read zero-masking, and `ENOSPC` fallback.
+//!   bounded `<= 2 MiB` sliding-window RMA, `fsync` `CommitWriteBarrier`, `SealAndAtomicRename`,
+//!   `pending_zero_offset` drain & read zero-masking, and `ENOSPC` fallback.
 
 pub mod ckpt_writer;
+pub mod coherence;
 pub mod file_io;
 pub mod hedged_reader;
+pub mod l1_disk_cache;
 pub mod router_cache;
 pub mod session_agent;
 
+use std::collections::VecDeque;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
 
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CloseFileReq, CommitWriteBarrierReq, CreateReq,
-    DrainPendingZeroReq, FlockMode, FlockReq, GetattrReq, GetattrResp, InodeAttr, InodeAttrResp,
-    InodeId, LinkReq, LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp,
-    ReadlinkReq, ReadlinkResp, RenameReq, ReserveChunksReq, ReserveChunksResp, Result, RmdirReq,
-    RpcOpCode, SealAndAtomicRenameReq, SetattrReq, SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq,
-    UnlinkReq, UnsupportedOpKind, WriteBufferMode, ZulufsError,
+    DrainPendingZeroReq, FileType, FlockMode, FlockReq, GetattrReq, GetattrResp, InodeAttr,
+    InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, LookupDentryResp, LookupReq, MkdirReq,
+    OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
+    ReserveChunksReq, ReserveChunksResp, Result, RmdirReq, RpcOpCode, SealAndAtomicRenameReq,
+    SetattrReq, SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind,
+    WriteBufferMode, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
 pub use ckpt_writer::{CheckpointWriter, DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS};
+pub use coherence::{CoherenceBus, FuseInvalidator, LocalCacheInvalidator, MutationOrigin};
+pub use file_io::{PeerRecorder, with_peer_recorder};
 pub use hedged_reader::{HedgedReader, HedgedReaderConfig, HedgedReaderStats};
-pub use router_cache::RouterCache;
+pub use l1_disk_cache::{
+    L1_BLOCK_SIZE_BYTES, L1_BLOCKS_PER_CHUNK, L1BlockKey, L1CacheConfig, L1CacheStats, L1DiskCache,
+};
+pub use router_cache::{DEFAULT_NEGATIVE_DENTRY_TTL, NegativeDentryStats, RouterCache};
 pub use session_agent::{LocalInodeState, SessionAgent};
+
+/// Maximum symlink expansion depth (`POSIX SYMLOOP_MAX = 40`).
+pub const MAX_SYMLINK_DEPTH: usize = 40;
 
 /// Configuration for [`ZulufsClient`].
 #[derive(Debug, Clone)]
@@ -37,6 +54,10 @@ pub struct ZulufsClientConfig {
     pub meta_endpoints: Vec<EndpointAddr>,
     pub heartbeat_interval: Duration,
     pub buffer_pool: BufferPoolConfig,
+    /// Optional node-local NVMe `L1` read cache (`ADR-0004`).
+    pub l1_cache: Option<L1CacheConfig>,
+    /// Partition-generation-validated `Negative Dentry` TTL (`Duration::ZERO` disables).
+    pub negative_dentry_ttl: Duration,
 }
 
 impl ZulufsClientConfig {
@@ -45,24 +66,174 @@ impl ZulufsClientConfig {
             meta_endpoints,
             heartbeat_interval: Duration::from_secs(1),
             buffer_pool: BufferPoolConfig::default(),
+            l1_cache: None,
+            negative_dentry_ttl: DEFAULT_NEGATIVE_DENTRY_TTL,
         }
     }
 }
 
-/// Handle returned by [`ZulufsClient::create`] and [`ZulufsClient::open`].
+/// Handle returned by [`ZulufsClient::create`] and [`ZulufsClient::open`], carrying Close-to-Open
+/// `L1` validation metadata snapshotted once on `open()` (`ADR-0004`).
 #[derive(Debug, Clone)]
 pub struct FileHandle {
     pub inode_id: InodeId,
     pub handle_id: u64,
     pub writable: bool,
     pub write_mode: WriteBufferMode,
+    pub open_data_generation: u64,
+    pub open_writer_count: u32,
+    pub open_coherence_epoch: u64,
+    pub open_attr: InodeAttr,
+    pub open_fence: InodeTruncateFence,
 }
 
-/// End-to-end `zulufs` distributed client.
+/// Normalizes a relative mount subpath (`""` / `"/"` -> empty vec, `"/a/b"` -> `["a", "b"]`),
+/// strictly rejecting `..` or OS path prefixes (`#D064`, `P1-3`).
+pub fn normalize_subpath(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| ZulufsError::InvalidArgument("non-UTF-8 path segment".into()))?;
+                if !s.is_empty() {
+                    parts.push(s.to_owned());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "subpath '{raw}' escapes mount root"
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// Validates a symlink `target` placed inside a directory at `parent_depth` hops below the
+/// mount root (`#D064`):
+/// - Rejects any relative target whose depth drops `< 0` at **any intermediate `..` step**.
+/// - Rejects **all** absolute symlink targets when `mountpoint_prefix` is `None`.
+/// - When `mountpoint_prefix` is `Some(prefix)`, accepts an absolute target ONLY if every
+///   intermediate component stays strictly within `prefix`'s normalized component vector (never
+///   using raw `str::starts_with`, so `/mnt/zulufs_evil` is rejected for `/mnt/zulufs`).
+pub fn validate_symlink_target(
+    parent_depth: usize,
+    target: &str,
+    mountpoint_prefix: Option<&Path>,
+) -> Result<()> {
+    if target.is_empty() {
+        return Err(ZulufsError::InvalidArgument(
+            "symlink target cannot be empty".into(),
+        ));
+    }
+    if target.starts_with('/') {
+        let Some(prefix) = mountpoint_prefix else {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "absolute symlink target '{target}' rejected outside mount root"
+            )));
+        };
+        let prefix_segs = normalize_abs_components(prefix)?;
+        if prefix_segs.is_empty() {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "absolute symlink '{target}' rejected when mountpoint prefix is root '/'"
+            )));
+        }
+        let mut cur: Vec<String> = Vec::new();
+        let mut saw_prefix = false;
+        for seg in target.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    if !saw_prefix || cur.len() <= prefix_segs.len() {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "absolute symlink '{target}' traverses above mount root {}",
+                            prefix.display()
+                        )));
+                    }
+                    cur.pop();
+                }
+                normal => {
+                    cur.push(normal.to_owned());
+                    if !saw_prefix && cur.len() == prefix_segs.len() {
+                        if cur == prefix_segs {
+                            saw_prefix = true;
+                        } else {
+                            return Err(ZulufsError::PermissionDenied(format!(
+                                "absolute symlink '{target}' escapes mount root {}",
+                                prefix.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if cur.len() < prefix_segs.len() || cur[..prefix_segs.len()] != prefix_segs[..] {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "absolute symlink '{target}' escapes mount root {}",
+                prefix.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    let mut depth = parent_depth as isize;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "relative symlink '{target}' traverses above mount root (parent_depth={parent_depth})"
+                    )));
+                }
+            }
+            _ => {
+                depth += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_abs_components(path: &Path) -> Result<Vec<String>> {
+    let mut segs = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => {
+                segs.push(
+                    s.to_str()
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("non-UTF-8 mountpoint path".into())
+                        })?
+                        .to_owned(),
+                );
+            }
+            Component::ParentDir => {
+                segs.pop();
+            }
+            Component::Prefix(_) => {
+                return Err(ZulufsError::InvalidArgument(
+                    "unsupported path prefix".into(),
+                ));
+            }
+        }
+    }
+    Ok(segs)
+}
+
+/// End-to-end `zulufs` distributed client (node-shared Mount Daemon engine).
 pub struct ZulufsClient {
     router: Arc<RouterCache>,
     session: Arc<SessionAgent>,
     pool: Arc<AlignedBufferPool>,
+    l1_cache: Option<Arc<L1DiskCache>>,
+    coherence: Arc<CoherenceBus>,
 }
 
 impl ZulufsClient {
@@ -72,33 +243,47 @@ impl ZulufsClient {
         Self::connect_with_transport(config, transport).await
     }
 
-    /// Connects a [`ZulufsClient`] with an explicit [`DualModeTransport`] (e.g., with RDMA /
-    /// `SimulatedRdmaBackend` for `< 500 ms` failover testing).
+    /// Connects a [`ZulufsClient`] with an explicit [`DualModeTransport`].
     pub async fn connect_with_transport(
         config: ZulufsClientConfig,
         transport: Arc<DualModeTransport>,
     ) -> Result<Arc<Self>> {
         let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
-        let router = RouterCache::new(transport, config.meta_endpoints);
+        let router = RouterCache::with_negative_dentry_ttl(
+            transport,
+            config.meta_endpoints,
+            config.negative_dentry_ttl,
+        );
         let _ = router.refresh_chain_table().await;
         let session = SessionAgent::start(Arc::clone(&router), config.heartbeat_interval).await?;
+        let l1_cache = match config.l1_cache {
+            Some(l1_cfg) => Some(Arc::new(L1DiskCache::open(l1_cfg)?)),
+            None => None,
+        };
+        let coherence = CoherenceBus::new(Arc::clone(&router), l1_cache.clone());
 
         let r_cb = Arc::clone(&router);
         let s_cb = Arc::clone(&session);
         let p_cb = Arc::clone(&pool);
+        let c_cb = Arc::clone(&coherence);
         session.set_flush_callback(Arc::new(move |ino, revoke| {
             let r = Arc::clone(&r_cb);
             let s = Arc::clone(&s_cb);
             let p = Arc::clone(&p_cb);
-            Box::pin(
-                async move { file_io::flush_local_small_buffer(&r, &s, &p, ino, revoke).await },
-            )
+            let c = Arc::clone(&c_cb);
+            Box::pin(async move {
+                let res = file_io::flush_local_small_buffer(&r, &s, &p, ino, revoke).await?;
+                c.on_data_mutated(MutationOrigin::RemoteCallback, ino).await;
+                Ok(res)
+            })
         }));
 
         Ok(Arc::new(Self {
             router,
             session,
             pool,
+            l1_cache,
+            coherence,
         }))
     }
 
@@ -113,14 +298,22 @@ impl ZulufsClient {
     }
 
     #[inline]
+    pub fn l1_cache(&self) -> Option<&Arc<L1DiskCache>> {
+        self.l1_cache.as_ref()
+    }
+
+    #[inline]
+    pub fn coherence(&self) -> &Arc<CoherenceBus> {
+        &self.coherence
+    }
+
+    #[inline]
     pub fn session_id(&self) -> u64 {
         self.session.session_id()
     }
 
     /// Creates a double-buffered `2 MiB` pipelined [`CheckpointWriter`] writing into
     /// `(tmp_parent, tmp_name)` for high-throughput burst checkpoints (`ADR-0003`, `ADR-0006`).
-    /// Requests `DirectUnbuffered` from Meta (`expected_size > 64 KiB`) so `CheckpointWriter`'s
-    /// private `active_buf` never conflicts with `ExclusiveBuffered` callbacks (`P1-9`).
     pub async fn create_checkpoint_writer(
         &self,
         tmp_parent: InodeId,
@@ -129,12 +322,34 @@ impl ZulufsClient {
         expected_size: Option<u64>,
         max_in_flight_subblocks: usize,
     ) -> Result<CheckpointWriter> {
+        self.create_checkpoint_writer_with_origin(
+            tmp_parent,
+            tmp_name,
+            mode,
+            expected_size,
+            max_in_flight_subblocks,
+            MutationOrigin::Usrbio,
+        )
+        .await
+    }
+
+    pub async fn create_checkpoint_writer_with_origin(
+        &self,
+        tmp_parent: InodeId,
+        tmp_name: &str,
+        mode: u32,
+        expected_size: Option<u64>,
+        max_in_flight_subblocks: usize,
+        origin: MutationOrigin,
+    ) -> Result<CheckpointWriter> {
         let direct_hint = Some(
             expected_size
                 .unwrap_or(CHUNK_SIZE_BYTES as u64)
                 .max(TINY_KV_MAX_BYTES as u64 + 1),
         );
-        let (fh, attr) = self.create(tmp_parent, tmp_name, mode, direct_hint).await?;
+        let (fh, attr) = self
+            .create_as(tmp_parent, tmp_name, mode, 0, 0, direct_hint, origin)
+            .await?;
         self.session.with_inode_state_mut(fh.inode_id, |st| {
             st.write_mode = WriteBufferMode::DirectUnbuffered;
         });
@@ -147,6 +362,8 @@ impl ZulufsClient {
             Arc::clone(&self.router),
             Arc::clone(&self.session),
             Arc::clone(&self.pool),
+            Arc::clone(&self.coherence),
+            origin,
             tmp_parent,
             tmp_name.to_owned(),
             fh.handle_id,
@@ -162,10 +379,23 @@ impl ZulufsClient {
     }
 
     // =========================================================================
-    // POSIX Metadata Operations
+    // POSIX Metadata Operations (Origin-Tagged Coherence + Negative Dentry)
     // =========================================================================
 
     pub async fn mkdir(&self, parent: InodeId, name: &str, mode: u32) -> Result<InodeAttr> {
+        self.mkdir_as(parent, name, mode, 0, 0, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn mkdir_as(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
         let resp: InodeAttrResp = self
             .router
             .call_meta(
@@ -176,11 +406,16 @@ impl ZulufsClient {
                     parent,
                     name: name.to_owned(),
                     mode,
-                    uid: 0,
-                    gid: 0,
+                    uid,
+                    gid,
                 },
             )
             .await?;
+        self.router
+            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.coherence
+            .on_entry_created(origin, parent, name, resp.attr.inode_id, true)
+            .await;
         Ok(resp.attr)
     }
 
@@ -191,6 +426,30 @@ impl ZulufsClient {
         mode: u32,
         expected_size: Option<u64>,
     ) -> Result<(FileHandle, InodeAttr)> {
+        self.create_as(
+            parent,
+            name,
+            mode,
+            0,
+            0,
+            expected_size,
+            MutationOrigin::Usrbio,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_as(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        expected_size: Option<u64>,
+        origin: MutationOrigin,
+    ) -> Result<(FileHandle, InodeAttr)> {
+        let open_coherence_epoch = self.coherence.current_epoch();
         let handle_id = self.session.alloc_handle_id();
         let alloc_view_id = self.router.active_alloc_view_id();
         let resp: OpenFileResp = self
@@ -203,8 +462,8 @@ impl ZulufsClient {
                     parent,
                     name: name.to_owned(),
                     mode,
-                    uid: 0,
-                    gid: 0,
+                    uid,
+                    gid,
                     session_id: self.session.session_id(),
                     handle_id,
                     callback_endpoint: Some(self.session.callback_endpoint()),
@@ -224,18 +483,28 @@ impl ZulufsClient {
         self.session.upsert_inode_state(LocalInodeState {
             persisted_size: resp.attr.size,
             attr: resp.attr.clone(),
-            truncate_fence: resp.truncate_fence,
+            truncate_fence: resp.truncate_fence.clone(),
             write_mode: effective_mode,
             buffered_small: None,
             dirty_size_reported: true,
             open_handles: 1,
+            writer_handles: 1,
         });
+        drop(_io_guard);
+        self.coherence
+            .on_entry_created(origin, parent, name, ino, false)
+            .await;
         Ok((
             FileHandle {
                 inode_id: ino,
                 handle_id,
                 writable: true,
                 write_mode: effective_mode,
+                open_data_generation: resp.attr.data_generation,
+                open_writer_count: resp.writer_count.max(1),
+                open_coherence_epoch,
+                open_attr: resp.attr.clone(),
+                open_fence: resp.truncate_fence,
             },
             resp.attr,
         ))
@@ -248,6 +517,26 @@ impl ZulufsClient {
         trunc: bool,
         expected_size: Option<u64>,
     ) -> Result<(FileHandle, OpenFileResp)> {
+        self.open_with_origin(
+            inode_id,
+            write,
+            trunc,
+            expected_size,
+            MutationOrigin::Usrbio,
+        )
+        .await
+    }
+
+    pub async fn open_with_origin(
+        &self,
+        inode_id: InodeId,
+        write: bool,
+        trunc: bool,
+        expected_size: Option<u64>,
+        origin: MutationOrigin,
+    ) -> Result<(FileHandle, OpenFileResp)> {
+        // Capture daemon-local `open_coherence_epoch` STRICTLY BEFORE Meta `open()` (`P1-4`).
+        let open_coherence_epoch = self.coherence.current_epoch();
         let handle_id = self.session.alloc_handle_id();
         let resp: OpenFileResp = self
             .router
@@ -266,8 +555,6 @@ impl ZulufsClient {
                 },
             )
             .await?;
-        // Preserve any existing unflushed `buffered_small` on same-client re-open (dropping it
-        // ONLY on `trunc == true`) and track open handle count so `close()` cleans up cleanly.
         let io_lock = self.session.inode_io_lock(inode_id);
         let _io_guard = io_lock.lock().await;
         let pre_revoked = if write {
@@ -283,9 +570,10 @@ impl ZulufsClient {
         let updated = self.session.with_inode_state_mut(inode_id, |st| {
             let had_handles = st.open_handles > 0;
             st.open_handles = st.open_handles.saturating_add(1);
+            if write {
+                st.writer_handles = st.writer_handles.saturating_add(1);
+            }
             st.truncate_fence = resp.truncate_fence.clone();
-            // Never revert a local `DirectUnbuffered` downgrade (applied by a concurrent
-            // `ClientRevokeWriteBuffer` callback) back to `ExclusiveBuffered` (`R5 P2-2`).
             if !(had_handles
                 && st.write_mode == WriteBufferMode::DirectUnbuffered
                 && matches!(resp_mode, WriteBufferMode::ExclusiveBuffered { .. }))
@@ -314,7 +602,12 @@ impl ZulufsClient {
                 buffered_small: None,
                 dirty_size_reported: true,
                 open_handles: 1,
+                writer_handles: u32::from(write),
             });
+        }
+        drop(_io_guard);
+        if trunc {
+            self.coherence.on_data_mutated(origin, inode_id).await;
         }
         Ok((
             FileHandle {
@@ -322,12 +615,25 @@ impl ZulufsClient {
                 handle_id,
                 writable: write,
                 write_mode: resp_mode,
+                open_data_generation: resp.attr.data_generation,
+                open_writer_count: resp.writer_count,
+                open_coherence_epoch,
+                open_attr: resp.attr.clone(),
+                open_fence: resp.truncate_fence.clone(),
             },
             resp,
         ))
     }
 
     pub async fn close(&self, handle: &FileHandle) -> Result<()> {
+        self.close_with_origin(handle, MutationOrigin::Usrbio).await
+    }
+
+    pub async fn close_with_origin(
+        &self,
+        handle: &FileHandle,
+        origin: MutationOrigin,
+    ) -> Result<()> {
         let (final_size, obs_seq) = if handle.writable {
             let (sz, seq) = file_io::flush_local_small_buffer(
                 &self.router,
@@ -361,33 +667,110 @@ impl ZulufsClient {
                 },
             )
             .await?;
-        self.session.release_inode_handle(handle.inode_id);
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
+        if handle.writable {
+            self.coherence
+                .on_data_mutated(origin, handle.inode_id)
+                .await;
+        }
+        self.session
+            .release_inode_handle(handle.inode_id, handle.writable);
         Ok(())
     }
 
+    /// Partition-generation-validated `lookup` utilizing `NegativeDentryCache` + per-`(parent, name)`
+    /// singleflight coalescing (`>= 90%` ENOENT Meta RPC reduction even on cold thundering herds)
+    /// with `mutation_seq` anti-TOCTOU protection (`P1-5`).
     pub async fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr> {
-        let resp: InodeAttrResp = self
-            .router
-            .call_meta(
-                false,
-                RpcOpCode::NsLookup,
-                false,
-                &LookupReq {
-                    parent,
-                    name: name.to_owned(),
-                },
-            )
-            .await?;
-        Ok(resp.attr)
+        loop {
+            if self.router.check_negative_dentry(parent, name) {
+                return Err(ZulufsError::EntryNotFound(name.to_owned()));
+            }
+            match self.router.begin_lookup_singleflight(parent, name) {
+                router_cache::LookupFlightDecision::Follower(mut rx) => {
+                    let _ = rx.wait_for(|opt| opt.is_some()).await;
+                    let outcome = rx.borrow().clone();
+                    match outcome {
+                        Some(Ok(attr)) => return Ok(attr),
+                        Some(Err(werr)) => {
+                            let err = ZulufsError::from(werr);
+                            if matches!(err, ZulufsError::EntryNotFound(_)) {
+                                self.router.record_negative_dentry_hit();
+                            }
+                            return Err(err);
+                        }
+                        None => continue, // Leader cancelled; retry cleanly.
+                    }
+                }
+                router_cache::LookupFlightDecision::Leader(flight_guard) => {
+                    let pre_seq = self.router.mutation_seq();
+                    self.router.record_lookup_meta_rpc();
+                    let rpc_res: Result<LookupDentryResp> = self
+                        .router
+                        .call_meta(
+                            false,
+                            RpcOpCode::NsLookupDentry,
+                            false,
+                            &LookupReq {
+                                parent,
+                                name: name.to_owned(),
+                            },
+                        )
+                        .await;
+                    match rpc_res {
+                        Ok(resp) => {
+                            if let Some(attr) = resp.attr {
+                                self.router.observe_dir_partition_epoch(
+                                    parent,
+                                    resp.parent_dir_partition_epoch,
+                                );
+                                if attr.file_type == FileType::Directory {
+                                    self.router.record_known_dir(parent, name, attr.inode_id);
+                                }
+                                flight_guard.finish(Ok(attr.clone()));
+                                return Ok(attr);
+                            }
+                            self.router.record_negative_dentry_if_unchanged(
+                                parent,
+                                name,
+                                resp.parent_dir_partition_epoch,
+                                pre_seq,
+                            );
+                            let err = ZulufsError::EntryNotFound(name.to_owned());
+                            flight_guard.finish(Err(zulufs_common::WireRpcError::from(&err)));
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            flight_guard.finish(Err(zulufs_common::WireRpcError::from(&err)));
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub async fn getattr(&self, inode_id: InodeId) -> Result<GetattrResp> {
-        self.router
+        let resp: GetattrResp = self
+            .router
             .call_meta(false, RpcOpCode::NsGetattr, false, &GetattrReq { inode_id })
-            .await
+            .await?;
+        if resp.attr.file_type == FileType::Directory && resp.dir_partition_epoch > 0 {
+            self.router
+                .observe_dir_partition_epoch(inode_id, resp.dir_partition_epoch);
+        }
+        Ok(resp)
     }
 
     pub async fn setattr(&self, req: SetattrReq) -> Result<InodeAttr> {
+        self.setattr_with_origin(req, MutationOrigin::Usrbio).await
+    }
+
+    pub async fn setattr_with_origin(
+        &self,
+        req: SetattrReq,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
         let ino = req.inode_id;
         let has_size = req.size.is_some();
         if let Some(sz) = req.size {
@@ -418,11 +801,24 @@ impl ZulufsClient {
                 st.dirty_size_reported = true;
             });
         }
+        self.coherence.on_data_mutated(origin, ino).await;
         Ok(attr)
     }
 
     pub async fn unlink(&self, parent: InodeId, name: &str) -> Result<()> {
-        self.router
+        self.unlink_with_origin(parent, name, None, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn unlink_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let _: () = self
+            .router
             .call_meta(
                 false,
                 RpcOpCode::NsUnlink,
@@ -432,11 +828,27 @@ impl ZulufsClient {
                     name: name.to_owned(),
                 },
             )
-            .await
+            .await?;
+        self.coherence
+            .on_entry_removed(origin, parent, name, removed_inode, false)
+            .await;
+        Ok(())
     }
 
     pub async fn rmdir(&self, parent: InodeId, name: &str) -> Result<()> {
-        self.router
+        self.rmdir_with_origin(parent, name, None, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn rmdir_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let _: () = self
+            .router
             .call_meta(
                 false,
                 RpcOpCode::NsRmdir,
@@ -446,12 +858,24 @@ impl ZulufsClient {
                     name: name.to_owned(),
                 },
             )
-            .await
+            .await?;
+        self.coherence
+            .on_entry_removed(origin, parent, name, removed_inode, true)
+            .await;
+        Ok(())
     }
 
     pub async fn truncate(&self, inode_id: InodeId, new_size: u64) -> Result<InodeAttr> {
-        // Flush own local small buffer and RELEASE `io_lock` BEFORE sending `NsTruncate` so an
-        // inbound `ClientRevokeWriteBuffer` callback from Meta on this same client never deadlocks!
+        self.truncate_with_origin(inode_id, new_size, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn truncate_with_origin(
+        &self,
+        inode_id: InodeId,
+        new_size: u64,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
         let flush_res = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,
@@ -483,6 +907,7 @@ impl ZulufsClient {
                 st.dirty_size_reported = true;
             });
         }
+        self.coherence.on_data_mutated(origin, inode_id).await;
         Ok(attr)
     }
 
@@ -502,7 +927,8 @@ impl ZulufsClient {
         cursor: Option<u64>,
         limit: usize,
     ) -> Result<ReaddirResp> {
-        self.router
+        let resp: ReaddirResp = self
+            .router
             .call_meta(
                 false,
                 RpcOpCode::NsReaddir,
@@ -514,7 +940,10 @@ impl ZulufsClient {
                     limit,
                 },
             )
-            .await
+            .await?;
+        self.router
+            .observe_dir_partition_epoch(parent, resp.partition_epoch);
+        Ok(resp)
     }
 
     pub async fn rename(
@@ -524,7 +953,28 @@ impl ZulufsClient {
         dst_parent: InodeId,
         dst_name: &str,
     ) -> Result<()> {
-        self.router
+        self.rename_with_origin(
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+            None,
+            MutationOrigin::Usrbio,
+        )
+        .await
+    }
+
+    pub async fn rename_with_origin(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        moved_inode: Option<InodeId>,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let _: () = self
+            .router
             .call_meta(
                 false,
                 RpcOpCode::NsRename,
@@ -536,7 +986,18 @@ impl ZulufsClient {
                     dst_name: dst_name.to_owned(),
                 },
             )
-            .await
+            .await?;
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                src_parent,
+                src_name,
+                dst_parent,
+                dst_name,
+                moved_inode,
+            )
+            .await;
+        Ok(())
     }
 
     pub async fn symlink(
@@ -544,6 +1005,19 @@ impl ZulufsClient {
         parent: InodeId,
         name: &str,
         target_path: &str,
+    ) -> Result<InodeAttr> {
+        self.symlink_as(parent, name, target_path, 0, 0, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn symlink_as(
+        &self,
+        parent: InodeId,
+        name: &str,
+        target_path: &str,
+        uid: u32,
+        gid: u32,
+        origin: MutationOrigin,
     ) -> Result<InodeAttr> {
         let resp: InodeAttrResp = self
             .router
@@ -555,11 +1029,16 @@ impl ZulufsClient {
                     parent,
                     name: name.to_owned(),
                     target_path: target_path.to_owned(),
-                    uid: 0,
-                    gid: 0,
+                    uid,
+                    gid,
                 },
             )
             .await?;
+        self.router
+            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.coherence
+            .on_entry_created(origin, parent, name, resp.attr.inode_id, false)
+            .await;
         Ok(resp.attr)
     }
 
@@ -582,7 +1061,19 @@ impl ZulufsClient {
         new_parent: InodeId,
         new_name: &str,
     ) -> Result<InodeAttr> {
-        self.router
+        self.link_with_origin(inode_id, new_parent, new_name, MutationOrigin::Usrbio)
+            .await
+    }
+
+    pub async fn link_with_origin(
+        &self,
+        inode_id: InodeId,
+        new_parent: InodeId,
+        new_name: &str,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
+        let attr: InodeAttr = self
+            .router
             .call_meta(
                 false,
                 RpcOpCode::NsLink,
@@ -593,7 +1084,11 @@ impl ZulufsClient {
                     new_name: new_name.to_owned(),
                 },
             )
-            .await
+            .await?;
+        self.coherence
+            .on_entry_created(origin, new_parent, new_name, inode_id, false)
+            .await;
+        Ok(attr)
     }
 
     pub async fn flock(
@@ -635,8 +1130,16 @@ impl ZulufsClient {
             .await
     }
 
-    /// Flushes local buffered writes and commits an explicit `fsync` `CommitWriteBarrier` on Meta.
     pub async fn fsync(&self, handle: &FileHandle) -> Result<InodeAttr> {
+        self.fsync_with_origin(handle, MutationOrigin::Usrbio).await
+    }
+
+    /// Flushes local buffered writes and commits an explicit `fsync` `CommitWriteBarrier` on Meta.
+    pub async fn fsync_with_origin(
+        &self,
+        handle: &FileHandle,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
         let (flushed_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,
@@ -663,10 +1166,12 @@ impl ZulufsClient {
             st.attr.size = st.attr.size.max(attr.size);
             st.dirty_size_reported = true;
         });
+        self.coherence
+            .on_data_mutated(origin, handle.inode_id)
+            .await;
         Ok(attr)
     }
 
-    /// Flushes `.tmp` checkpoint writes and atomically seals + renames to destination in 1 Raft commit.
     pub async fn seal_and_atomic_rename(
         &self,
         handle: &FileHandle,
@@ -674,6 +1179,27 @@ impl ZulufsClient {
         tmp_name: &str,
         dst_parent: InodeId,
         dst_name: &str,
+    ) -> Result<InodeAttr> {
+        self.seal_and_atomic_rename_with_origin(
+            handle,
+            tmp_parent,
+            tmp_name,
+            dst_parent,
+            dst_name,
+            MutationOrigin::Usrbio,
+        )
+        .await
+    }
+
+    /// Flushes `.tmp` checkpoint writes and atomically seals + renames to destination in 1 Raft commit.
+    pub async fn seal_and_atomic_rename_with_origin(
+        &self,
+        handle: &FileHandle,
+        tmp_parent: InodeId,
+        tmp_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        origin: MutationOrigin,
     ) -> Result<InodeAttr> {
         let (final_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
@@ -701,18 +1227,180 @@ impl ZulufsClient {
                 },
             )
             .await?;
-        self.session.release_inode_handle(handle.inode_id);
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                tmp_parent,
+                tmp_name,
+                dst_parent,
+                dst_name,
+                Some(handle.inode_id),
+            )
+            .await;
+        self.session
+            .release_inode_handle(handle.inode_id, handle.writable);
         Ok(res)
     }
 
     // =========================================================================
-    // Data-Plane Read / Write (`0 B` inline on Meta)
+    // Mount-Root-Sandboxed Path Resolution (`#D064`)
     // =========================================================================
+
+    /// Resolves `rel_path` strictly within `root_ino` (and optional `mountpoint_prefix` for
+    /// in-mount absolute symlinks), expanding symlinks up to `MAX_SYMLINK_DEPTH` (`ELOOP`) and
+    /// rejecting any traversal above `root_ino` with `PermissionDenied` (`EACCES`).
+    pub async fn resolve_path_sandboxed(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+        follow_last: bool,
+    ) -> Result<(InodeId, InodeAttr, Vec<String>)> {
+        let prefix_segs = match mountpoint_prefix {
+            Some(p) => Some(normalize_abs_components(p)?),
+            None => None,
+        };
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for seg in rel_path.split('/') {
+            if !seg.is_empty() && seg != "." {
+                queue.push_back(seg.to_owned());
+            }
+        }
+
+        let root_attr = self.getattr(root_ino).await?.attr;
+        let mut dir_stack: Vec<(InodeId, InodeAttr, String)> = Vec::new();
+        let mut cur_ino = root_ino;
+        let mut cur_attr = root_attr;
+        let mut symlink_hops = 0usize;
+
+        while let Some(seg) = queue.pop_front() {
+            if seg == ".." {
+                if let Some((parent_ino, parent_attr, _)) = dir_stack.pop() {
+                    cur_ino = parent_ino;
+                    cur_attr = parent_attr;
+                    continue;
+                }
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "path '{rel_path}' escapes mount root"
+                )));
+            }
+            if cur_attr.file_type != FileType::Directory {
+                return Err(ZulufsError::NotADirectory(seg));
+            }
+            let child_attr = self.lookup(cur_ino, &seg).await?;
+            let is_last = queue.is_empty();
+            if child_attr.file_type == FileType::Symlink && (follow_last || !is_last) {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_DEPTH {
+                    return Err(ZulufsError::SymlinkLoop(format!(
+                        "symlink expansion exceeded {MAX_SYMLINK_DEPTH} hops for '{rel_path}'"
+                    )));
+                }
+                let target = self.readlink(child_attr.inode_id).await?;
+                validate_symlink_target(dir_stack.len(), &target, mountpoint_prefix)?;
+                if target.starts_with('/') {
+                    let Some(ref p_segs) = prefix_segs else {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "absolute symlink '{target}' disallowed"
+                        )));
+                    };
+                    let mut norm_target = Vec::new();
+                    for tseg in target.split('/') {
+                        match tseg {
+                            "" | "." => continue,
+                            ".." => {
+                                if norm_target.len() <= p_segs.len() {
+                                    return Err(ZulufsError::PermissionDenied(format!(
+                                        "absolute symlink '{target}' escapes mount root"
+                                    )));
+                                }
+                                norm_target.pop();
+                            }
+                            n => norm_target.push(n.to_owned()),
+                        }
+                    }
+                    let rel_suffix = &norm_target[p_segs.len()..];
+                    // Reset walk to `root_ino` with the stripped in-mount suffix prepended.
+                    dir_stack.clear();
+                    cur_ino = root_ino;
+                    cur_attr = self.getattr(root_ino).await?.attr;
+                    for s in rel_suffix.iter().rev() {
+                        queue.push_front(s.clone());
+                    }
+                } else {
+                    // Relative symlink evaluated in `cur_ino`: prepend segments onto front of `queue`.
+                    let target_segs: Vec<String> = target
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    for s in target_segs.into_iter().rev() {
+                        queue.push_front(s);
+                    }
+                }
+            } else {
+                dir_stack.push((cur_ino, cur_attr, seg));
+                cur_ino = child_attr.inode_id;
+                cur_attr = child_attr;
+            }
+        }
+
+        let resolved_parts: Vec<String> = dir_stack.into_iter().map(|(_, _, name)| name).collect();
+        Ok((cur_ino, cur_attr, resolved_parts))
+    }
+
+    /// Resolves `(parent_ino, leaf_name, parent_depth)` for creating/unlinking/renaming `rel_path`
+    /// strictly inside `root_ino`.
+    pub async fn resolve_parent_sandboxed(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+    ) -> Result<(InodeId, String, usize)> {
+        let trimmed = rel_path.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return Err(ZulufsError::InvalidArgument(
+                "path must name a child entry, not root".into(),
+            ));
+        }
+        let (parent_rel, leaf) = match trimmed.rfind('/') {
+            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+            None => ("", trimmed),
+        };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "invalid leaf segment '{leaf}' in '{rel_path}'"
+            )));
+        }
+        let (parent_ino, parent_attr, parts) = self
+            .resolve_path_sandboxed(root_ino, parent_rel, mountpoint_prefix, true)
+            .await?;
+        if parent_attr.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(parent_rel.to_owned()));
+        }
+        Ok((parent_ino, leaf.to_owned(), parts.len()))
+    }
+
+    // =========================================================================
+    // Data-Plane Read / Write (`0 B` inline on Meta + Close-to-Open `L1` Cache)
+    // =========================================================================
+
+    pub async fn pwrite(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<usize> {
+        self.pwrite_with_origin(handle, offset, data, MutationOrigin::Usrbio)
+            .await
+    }
 
     /// Writes `data` at file byte `offset` using `ExclusiveBuffered` small-file coalescing
     /// (`<= 64 KiB` -> `v == 1` `TinyKV`) or bounded `<= 2 MiB` RMA windows, serialized per-inode
     /// against concurrent `FlushWriteBuffer` / `RevokeWriteBuffer` callbacks.
-    pub async fn pwrite(&self, handle: &FileHandle, offset: u64, data: &[u8]) -> Result<usize> {
+    pub async fn pwrite_with_origin(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        data: &[u8],
+        origin: MutationOrigin,
+    ) -> Result<usize> {
         if !handle.writable {
             return Err(ZulufsError::InvalidArgument(
                 "file handle not opened for writing".into(),
@@ -735,8 +1423,6 @@ impl ZulufsClient {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
             _ => {
                 let ga = self.getattr(ino).await?;
-                // Update existing map entry in place so concurrent `close()` `open_handles`
-                // decrements are NEVER clobbered by a stale clone (`R4 P2-2`).
                 if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
                     let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
                     if seq_changed {
@@ -760,6 +1446,7 @@ impl ZulufsClient {
                         buffered_small: None,
                         dirty_size_reported: true,
                         open_handles: 1,
+                        writer_handles: 1,
                     };
                     self.session.upsert_inode_state(st.clone());
                     st
@@ -767,7 +1454,6 @@ impl ZulufsClient {
             }
         };
 
-        // Drain any active `pending_zero_offset` BEFORE writing (`ADR-0009`).
         if state.truncate_fence.pending_zero_offset.is_some() {
             let _: () = self
                 .router
@@ -788,8 +1474,6 @@ impl ZulufsClient {
             .checked_add(data.len() as u64)
             .ok_or_else(|| ZulufsError::InvalidArgument("pwrite offset overflow".into()))?;
 
-        // Re-check `write_mode` under `io_lock` after `.await` so a concurrent `RevokeWriteBuffer`
-        // callback can NEVER race into re-buffering data after downgrade to `DirectUnbuffered`!
         let coalesced = self
             .session
             .with_inode_state_mut(ino, |st| {
@@ -810,9 +1494,6 @@ impl ZulufsClient {
                     if end > st.attr.size {
                         st.attr.size = end;
                     }
-                    // Do NOT advance `persisted_size` or mark `dirty_size_reported = false` for
-                    // unflushed RAM bytes — `SessionHeartbeat` must NEVER inflate Meta EOF ahead
-                    // of durable storage persistence!
                     true
                 } else {
                     false
@@ -821,10 +1502,11 @@ impl ZulufsClient {
             .unwrap_or(false);
 
         if coalesced {
+            drop(_io_guard);
+            self.coherence.on_data_mutated(origin, ino).await;
             return Ok(data.len());
         }
 
-        // Flush any prior small buffer first before transitioning to direct/large chunk writes.
         let _ = file_io::flush_local_small_buffer_locked(
             &self.router,
             &self.session,
@@ -918,8 +1600,151 @@ impl ZulufsClient {
                 st.attr.size = end;
             }
         });
+        drop(_io_guard);
+        self.coherence.on_data_mutated(origin, ino).await;
 
         Ok(data.len())
+    }
+
+    /// Close-to-Open handle read (`ADR-0004`):
+    /// - Serves sealed files (`writer_count == 0`, no concurrent local writer, no post-open local
+    ///   mutation, no active `pending_zero_offset` straddling the chunk) from the aligned `256 KiB`
+    ///   node-local `L1DiskCache` keyed by `(InodeId, open_data_generation, chunk_idx, block_idx)`
+    ///   with **0 Meta revalidation RPCs**!
+    /// - Automatically bypasses `L1` and refreshes fresh data from Meta + storage whenever any
+    ///   remote or local writer is active or the inode was mutated locally after `open()`.
+    pub async fn pread_handle(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ino = handle.inode_id;
+        let has_active_writer = handle.open_writer_count > 0
+            || handle.writable
+            || self.session.local_writer_count(ino) > 0;
+        let mutated_since_open =
+            self.coherence.last_mutation_epoch(ino) > handle.open_coherence_epoch;
+
+        let Some(ref l1) = self.l1_cache else {
+            return self.pread(ino, offset, len).await;
+        };
+
+        if has_active_writer || mutated_since_open {
+            if has_active_writer {
+                l1.record_bypass_active_writer();
+            }
+            return self.pread(ino, offset, len).await;
+        }
+
+        // Sealed file fast path (0 Meta revalidation RPCs per read!).
+        let file_size = handle.open_attr.size;
+        if offset >= file_size {
+            return Ok(Vec::new());
+        }
+        let read_end = offset.saturating_add(len as u64).min(file_size);
+        let total = (read_end - offset) as usize;
+        let mut out = vec![0u8; total];
+
+        let mut done = 0usize;
+        while done < total {
+            let file_off = offset + done as u64;
+            let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
+            let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
+            let block_idx = (chunk_off as usize / L1_BLOCK_SIZE_BYTES) as u16;
+            let block_in_chunk_off = (block_idx as usize) * L1_BLOCK_SIZE_BYTES;
+            let in_block_off = (chunk_off as usize) - block_in_chunk_off;
+            let step = (total - done).min(L1_BLOCK_SIZE_BYTES - in_block_off);
+
+            if !handle.open_attr.alloc_map.is_allocated(chunk_idx) {
+                // Sparse unallocated hole -> zeros, never cached into L1 (`P2-3`).
+                done += step;
+                continue;
+            }
+
+            // Never insert into L1 on any chunk straddling active `pending_zero_offset` (`P0-4`).
+            let pz_on_chunk = handle
+                .open_fence
+                .pending_zero_offset
+                .is_some_and(|pz| (pz / CHUNK_SIZE_BYTES as u64) as u32 == chunk_idx);
+            if pz_on_chunk {
+                l1.record_bypass_pending_zero();
+                let got = file_io::read_chunk_with_refresh(
+                    &self.router,
+                    &self.pool,
+                    &handle.open_attr,
+                    &handle.open_fence,
+                    chunk_idx,
+                    chunk_off,
+                    step as u32,
+                )
+                .await?;
+                let copy_len = got.len().min(step);
+                out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                if let Some(pz) = handle.open_fence.pending_zero_offset {
+                    let pz_chunk_end = ((pz / CHUNK_SIZE_BYTES as u64) + 1)
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64);
+                    let mask_start = pz.max(file_off);
+                    let mask_end = (file_off + step as u64).min(pz_chunk_end);
+                    if mask_end > mask_start {
+                        let from = done + (mask_start - file_off) as usize;
+                        let to = done + (mask_end - file_off) as usize;
+                        out[from..to].fill(0);
+                    }
+                }
+                done += step;
+                continue;
+            }
+
+            let key = L1BlockKey {
+                inode_id: ino,
+                data_generation: handle.open_data_generation,
+                chunk_idx,
+                block_idx,
+            };
+            let block_bytes = if let Some(hit) = l1.get_block(key) {
+                hit
+            } else {
+                let block_file_start =
+                    u64::from(chunk_idx) * CHUNK_SIZE_BYTES as u64 + block_in_chunk_off as u64;
+                let block_valid_len = file_size
+                    .saturating_sub(block_file_start)
+                    .min(L1_BLOCK_SIZE_BYTES as u64) as u32;
+                let mut fetched = file_io::read_chunk_with_refresh(
+                    &self.router,
+                    &self.pool,
+                    &handle.open_attr,
+                    &handle.open_fence,
+                    chunk_idx,
+                    block_in_chunk_off as u32,
+                    block_valid_len,
+                )
+                .await?;
+                if fetched.len() < block_valid_len as usize {
+                    fetched.resize(block_valid_len as usize, 0);
+                }
+                // Post-fetch re-check before inserting into L1 (`R6 P2-4`)!
+                if !fetched.is_empty()
+                    && self.session.local_writer_count(ino) == 0
+                    && self.coherence.last_mutation_epoch(ino) <= handle.open_coherence_epoch
+                {
+                    let _ = l1.put_block(key, &fetched);
+                }
+                fetched
+            };
+
+            let avail = block_bytes.len().saturating_sub(in_block_off).min(step);
+            if avail > 0 {
+                out[done..done + avail]
+                    .copy_from_slice(&block_bytes[in_block_off..in_block_off + avail]);
+            }
+            done += step;
+        }
+
+        Ok(out)
     }
 
     /// Reads `[offset, offset + len)` from `inode_id` (clamped to `attr.size` merged with own
@@ -929,7 +1754,6 @@ impl ZulufsClient {
         if len == 0 {
             return Ok(Vec::new());
         }
-        // Serve directly from own local `ExclusiveBuffered` write buffer if present!
         if let Some(st) = self.session.get_inode_state(inode_id)
             && let Some(ref buf) = st.buffered_small
         {
@@ -980,8 +1804,6 @@ impl ZulufsClient {
             done += step;
         }
 
-        // Mask ONLY the straddled boundary chunk's unzeroed tail `[pz .. next_chunk_boundary)`
-        // to `0x00` so valid post-truncate writes in higher chunks are never blanked!
         if let Some(pz) = fence.pending_zero_offset {
             let pz_chunk_end =
                 ((pz / CHUNK_SIZE_BYTES as u64) + 1).saturating_mul(CHUNK_SIZE_BYTES as u64);
@@ -995,5 +1817,31 @@ impl ZulufsClient {
         }
 
         Ok(out)
+    }
+
+    /// Reads a sealed snapshot `(attr, fence, writer_count)` directly through `L1DiskCache`
+    /// without opening a Meta Raft read handle (used by `UsrbioClientBridge` for handleless
+    /// sealed-file reads; falls back to `pread` if `writer_count > 0` or local writer active).
+    pub async fn pread_sealed_with_l1(
+        &self,
+        attr: &InodeAttr,
+        fence: &InodeTruncateFence,
+        writer_count: u32,
+        snapshot_coherence_epoch: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let synthetic_fh = FileHandle {
+            inode_id: attr.inode_id,
+            handle_id: 0,
+            writable: false,
+            write_mode: WriteBufferMode::None,
+            open_data_generation: attr.data_generation,
+            open_writer_count: writer_count,
+            open_coherence_epoch: snapshot_coherence_epoch,
+            open_attr: attr.clone(),
+            open_fence: fence.clone(),
+        };
+        self.pread_handle(&synthetic_fh, offset, len).await
     }
 }

@@ -9,8 +9,10 @@ pub mod bench;
 pub mod storage_admin;
 
 pub use bench::{
-    ChunkBenchReport, EngineBenchConfig, EngineBenchReport, InvariantCheckResult, KvBenchReport,
-    LatencyHistogramUs, format_engine_bench_table, run_engine_micro_bench,
+    ChunkBenchReport, EngineBenchConfig, EngineBenchReport, ImportStormBenchConfig,
+    ImportStormBenchReport, InvariantCheckResult, KvBenchReport, LatencyHistogramUs,
+    format_engine_bench_table, format_import_storm_table, run_engine_micro_bench,
+    run_import_storm_bench,
 };
 pub use storage_admin::{
     StorageInspectReport, format_storage_inspect_table, init_storage_target, inspect_storage_target,

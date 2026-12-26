@@ -365,6 +365,11 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
                 encode_ok(&self.namespace.lookup(req).await?)
             }
+            RpcOpCode::NsLookupDentry => {
+                let req = serde_json::from_slice(&payload)
+                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                encode_ok(&self.namespace.lookup_dentry(req).await?)
+            }
             RpcOpCode::NsGetattr => {
                 let req = serde_json::from_slice(&payload)
                     .map_err(|e| ZulufsError::Codec(e.to_string()))?;
