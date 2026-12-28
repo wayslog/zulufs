@@ -36,11 +36,8 @@ pub struct OpenDirEntry {
 pub struct HandleTableSnapshot {
     pub next_fh: u64,
     pub open_files: Vec<OpenFileEntry>,
-    #[serde(default)]
     pub open_dirs: Vec<OpenDirEntry>,
-    #[serde(default)]
     pub dir_parent: Vec<(InodeId, InodeId)>,
-    #[serde(default)]
     pub inode_parents: Vec<(InodeId, Vec<(InodeId, String)>)>,
 }
 

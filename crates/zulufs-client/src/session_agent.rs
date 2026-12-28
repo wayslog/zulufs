@@ -546,30 +546,24 @@ impl RpcHandler for CallbackHandler {
             })?;
             match op {
                 RpcOpCode::ClientFlushWriteBuffer => {
-                    let req: FlushWriteBufferReq = serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let req: FlushWriteBufferReq = zulufs_common::decode_compact(&payload)?;
                     let (flushed_size, observed_truncate_seq) = cb(req.inode_id, false).await?;
                     let resp = FlushWriteBufferResp {
                         inode_id: req.inode_id,
                         flushed_size,
                         observed_truncate_seq,
                     };
-                    Ok(Bytes::from(
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                    ))
+                    zulufs_common::encode_compact_bytes(&resp)
                 }
                 RpcOpCode::ClientRevokeWriteBuffer => {
-                    let req: RevokeWriteBufferReq = serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let req: RevokeWriteBufferReq = zulufs_common::decode_compact(&payload)?;
                     let (flushed_size, observed_truncate_seq) = cb(req.inode_id, true).await?;
                     let resp = RevokeWriteBufferResp {
                         inode_id: req.inode_id,
                         flushed_size,
                         observed_truncate_seq,
                     };
-                    Ok(Bytes::from(
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                    ))
+                    zulufs_common::encode_compact_bytes(&resp)
                 }
                 other => Err(ZulufsError::InvalidArgument(format!(
                     "unexpected callback op {other:?}"

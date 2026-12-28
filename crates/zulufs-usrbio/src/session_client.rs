@@ -342,12 +342,11 @@ impl UsrbioClient {
             kv_namespace_id: config.kv_namespace_id,
             ring_config: config.ring_config,
         };
-        let req_bytes = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req_bytes = zulufs_common::encode_compact(&req)?;
         send_with_fd(sock.as_raw_fd(), &req_bytes, None)?;
 
         let (resp_bytes, fd_opt) = recv_with_fd(sock.as_raw_fd(), 8192)?;
-        let resp: HandshakeResp =
-            serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes)?;
         if resp.upgrading {
             return Err(ZulufsError::Busy(
                 "Mount Daemon upgrading (RING_FLAG_DAEMON_UPGRADING); retrying".into(),
@@ -891,17 +890,16 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::decode_compact(&raw)
             },
         )
     }
 
     pub fn mkdir(&self, path: &str, mode: u32) -> Result<InodeAttr> {
-        let payload = serde_json::to_vec(&UsrbioMkdirPayload {
+        let payload = zulufs_common::encode_compact(&UsrbioMkdirPayload {
             path: path.to_owned(),
             mode,
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Mkdir,
             0,
@@ -916,7 +914,7 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::decode_compact(&raw)
             },
         )
     }
@@ -927,12 +925,11 @@ impl UsrbioClient {
         mode: u32,
         expected_size: Option<u64>,
     ) -> Result<(u64, InodeAttr)> {
-        let payload = serde_json::to_vec(&UsrbioCreatePayload {
+        let payload = zulufs_common::encode_compact(&UsrbioCreatePayload {
             path: path.to_owned(),
             mode,
             expected_size,
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Create,
             0,
@@ -947,20 +944,18 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                let attr: InodeAttr =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
                 Ok((cqe.result_u64, attr))
             },
         )
     }
 
     pub fn open(&self, path: &str, write: bool, trunc: bool) -> Result<(u64, InodeAttr)> {
-        let payload = serde_json::to_vec(&UsrbioOpenPayload {
+        let payload = zulufs_common::encode_compact(&UsrbioOpenPayload {
             path: path.to_owned(),
             write,
             trunc,
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Open,
             0,
@@ -975,8 +970,7 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                let attr: InodeAttr =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
                 Ok((cqe.result_u64, attr))
             },
         )
@@ -1016,12 +1010,11 @@ impl UsrbioClient {
         tmp_path: &str,
         dst_path: &str,
     ) -> Result<(InodeId, u64)> {
-        let payload = serde_json::to_vec(&UsrbioSealRenamePayload {
+        let payload = zulufs_common::encode_compact(&UsrbioSealRenamePayload {
             handle_id,
             tmp_path: tmp_path.to_owned(),
             dst_path: dst_path.to_owned(),
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::SealAndAtomicRename,
             0,
@@ -1064,11 +1057,10 @@ impl UsrbioClient {
     }
 
     pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
-        let payload = serde_json::to_vec(&UsrbioTwoPathPayload {
+        let payload = zulufs_common::encode_compact(&UsrbioTwoPathPayload {
             src: src.to_owned(),
             dst: dst.to_owned(),
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Rename,
             0,
@@ -1083,11 +1075,10 @@ impl UsrbioClient {
     }
 
     pub fn symlink(&self, target: &str, link_path: &str) -> Result<InodeAttr> {
-        let payload = serde_json::to_vec(&UsrbioTwoPathPayload {
+        let payload = zulufs_common::encode_compact(&UsrbioTwoPathPayload {
             src: target.to_owned(),
             dst: link_path.to_owned(),
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Symlink,
             0,
@@ -1102,7 +1093,7 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::decode_compact(&raw)
             },
         )
     }
@@ -1128,11 +1119,10 @@ impl UsrbioClient {
     }
 
     pub fn link(&self, src: &str, dst: &str) -> Result<InodeAttr> {
-        let payload = serde_json::to_vec(&UsrbioTwoPathPayload {
+        let payload = zulufs_common::encode_compact(&UsrbioTwoPathPayload {
             src: src.to_owned(),
             dst: dst.to_owned(),
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Link,
             0,
@@ -1147,17 +1137,16 @@ impl UsrbioClient {
                 if !raw.is_empty() {
                     shm.read_slab_bytes_volatile(cqe.slab_index, 0, &mut raw)?;
                 }
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::decode_compact(&raw)
             },
         )
     }
 
     pub fn truncate(&self, path: &str, new_size: u64) -> Result<()> {
-        let payload = serde_json::to_vec(&UsrbioTruncatePayload {
+        let payload = zulufs_common::encode_compact(&UsrbioTruncatePayload {
             path: path.to_owned(),
             new_size,
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         self.execute_op(
             UsrbioOp::Truncate,
             0,
@@ -1391,8 +1380,7 @@ impl UsrbioClient {
             if batch.is_empty() {
                 continue;
             }
-            let req_bytes =
-                serde_json::to_vec(&batch).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let req_bytes = zulufs_common::encode_compact(&batch)?;
             if req_bytes.len() > slab_size {
                 // Fallback: issue each item individually if serialized metadata exceeds slab_size.
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
@@ -1779,8 +1767,7 @@ impl UsrbioClient {
             if batch.is_empty() {
                 continue;
             }
-            let req_bytes =
-                serde_json::to_vec(&batch).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let req_bytes = zulufs_common::encode_compact(&batch)?;
             if req_bytes.len() > slab_size {
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
                     // SAFETY: `*dst_off + *len <= dst_len` verified above.

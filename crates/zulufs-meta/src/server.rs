@@ -259,9 +259,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
                 shard_id,
                 endpoints: ep_list.clone(),
             };
-            let payload = Bytes::from(
-                serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            );
+            let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
             let mut registered = false;
             for _attempt in 0..40 {
                 if self.placement.is_leader()
@@ -340,9 +338,7 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
 }
 
 fn encode_ok<T: Serialize>(val: &T) -> Result<Bytes> {
-    serde_json::to_vec(val)
-        .map(Bytes::from)
-        .map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact_bytes(val)
 }
 
 impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
@@ -379,8 +375,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             // --- Multi-Raft consensus RPCs (preserve `Result<Resp, RaftError>` losslessly!) ---
             RpcOpCode::RaftAppendEntries => {
                 let req: RaftGroupWireReq<AppendEntriesRequest<MetaTypeConfig>> =
-                    serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    zulufs_common::decode_compact(&payload)?;
                 let res = self
                     .raft_for_group(req.group_id)?
                     .append_entries(req.rpc)
@@ -388,15 +383,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 encode_ok(&res)
             }
             RpcOpCode::RaftVote => {
-                let req: RaftGroupWireReq<VoteRequest<u64>> = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: RaftGroupWireReq<VoteRequest<u64>> =
+                    zulufs_common::decode_compact(&payload)?;
                 let res = self.raft_for_group(req.group_id)?.vote(req.rpc).await;
                 encode_ok(&res)
             }
             RpcOpCode::RaftInstallSnapshot => {
                 let req: RaftGroupWireReq<InstallSnapshotRequest<MetaTypeConfig>> =
-                    serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    zulufs_common::decode_compact(&payload)?;
                 let res = self
                     .raft_for_group(req.group_id)?
                     .install_snapshot(req.rpc)
@@ -406,186 +400,156 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
 
             // --- PlacementGroup RPCs ---
             RpcOpCode::PlacementRegisterTarget => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.register_target(req).await?)
             }
             RpcOpCode::PlacementTargetHeartbeat => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.target_heartbeat(req).await?)
             }
             RpcOpCode::PlacementGetChainTable => {
                 encode_ok(&self.placement.get_chain_table().await?)
             }
             RpcOpCode::PlacementGetAllocView => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.get_alloc_view(req).await?)
             }
             RpcOpCode::PlacementBeginTailLearnerSync => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.begin_tail_learner_sync(req).await?)
             }
             RpcOpCode::PlacementPromoteTailLearner => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.promote_tail_learner(req).await?)
             }
             RpcOpCode::PlacementDecommissionTarget => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.decommission_target(req).await?)
             }
             RpcOpCode::PlacementReportHealthAndWitness => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.report_health_and_witness(req).await?)
             }
             RpcOpCode::PlacementReportFatalIo => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.report_fatal_io(req).await?)
             }
             RpcOpCode::PlacementTryPivotRebuild => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.try_pivot_rebuild(req).await?)
             }
             RpcOpCode::PlacementCompleteProbation => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.complete_probation(req).await?)
             }
             RpcOpCode::PlacementDetachTailLearner => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.detach_tail_learner(req).await?)
             }
             RpcOpCode::PlacementGetShardMap => encode_ok(&self.placement.get_shard_map().await?),
             RpcOpCode::PlacementRegisterShard => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.register_shard(req).await?)
             }
 
             // --- NamespaceGroup RPCs ---
             RpcOpCode::NsMkdir => {
-                let req: zulufs_common::MkdirReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::MkdirReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.mkdir(req).await?)
             }
             RpcOpCode::NsCreate => {
-                let req: zulufs_common::CreateReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::CreateReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.create(req).await?)
             }
             RpcOpCode::NsOpenFile => {
-                let req: zulufs_common::OpenFileReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::OpenFileReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.open_file(req).await?)
             }
             RpcOpCode::NsCloseFile => {
-                let req: zulufs_common::CloseFileReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::CloseFileReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 self.ns_for_shard(sh)?.close_file(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsLookup => {
-                let req: zulufs_common::LookupReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.lookup(req).await?)
             }
             RpcOpCode::NsLookupDentry => {
-                let req: zulufs_common::LookupReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.lookup_dentry(req).await?)
             }
             RpcOpCode::NsGetattr => {
-                let req: zulufs_common::GetattrReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::GetattrReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.getattr(req).await?)
             }
             RpcOpCode::NsSetattr => {
-                let req: zulufs_common::SetattrReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::SetattrReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.setattr(req).await?)
             }
             RpcOpCode::NsUnlink => {
-                let req: zulufs_common::UnlinkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::UnlinkReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 self.ns_for_shard(sh)?.unlink(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsRmdir => {
-                let req: zulufs_common::RmdirReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::RmdirReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 self.ns_for_shard(sh)?.rmdir(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsTruncate => {
-                let req: zulufs_common::TruncateReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::TruncateReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.truncate(req).await?)
             }
             RpcOpCode::NsDrainPendingZero => {
-                let req: zulufs_common::DrainPendingZeroReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::DrainPendingZeroReq =
+                    zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 self.ns_for_shard(sh)?.drain_pending_zero(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsReaddir => {
-                let req: zulufs_common::ReaddirReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::ReaddirReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.readdir(req).await?)
             }
             RpcOpCode::NsRename => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 self.ns_for_shard(target_shard)?.rename(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsSymlink => {
-                let req: zulufs_common::SymlinkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::SymlinkReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.symlink(req).await?)
             }
             RpcOpCode::NsReadlink => {
-                let req: zulufs_common::ReadlinkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::ReadlinkReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.readlink(req).await?)
             }
             RpcOpCode::NsLink => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.ns_for_shard(target_shard)?.link(req).await?)
             }
             RpcOpCode::NsReserveChunks => {
-                let req: zulufs_common::ReserveChunksReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::ReserveChunksReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.reserve_chunks(req).await?)
             }
             RpcOpCode::NsRecordChunkStripeOverride => {
                 let req: zulufs_common::RecordChunkStripeOverrideReq =
-                    serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.chunk_id.inode_id.home_shard()));
                 self.ns_for_shard(sh)?
                     .record_chunk_stripe_override(req)
@@ -593,20 +557,19 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 Ok(Bytes::new())
             }
             RpcOpCode::NsGetChunkRouting => {
-                let req: zulufs_common::GetChunkRoutingReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::GetChunkRoutingReq =
+                    zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.chunk_id.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.get_chunk_routing(req).await?)
             }
             RpcOpCode::NsCommitWriteBarrier => {
-                let req: zulufs_common::CommitWriteBarrierReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::CommitWriteBarrierReq =
+                    zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.commit_write_barrier(req).await?)
             }
             RpcOpCode::NsSealAndAtomicRename => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -615,8 +578,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsSessionHeartbeat => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -625,15 +587,13 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsFlock => {
-                let req: zulufs_common::FlockReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::FlockReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 self.ns_for_shard(sh)?.flock(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsCheckUnsupportedOp => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 self.ns_for_shard(target_shard)?.check_unsupported_op(req)?;
                 Ok(Bytes::new())
             }
@@ -642,26 +602,23 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 Ok(Bytes::new())
             }
             RpcOpCode::NsGetDirMeta => {
-                let req: zulufs_common::GetDirMetaReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::GetDirMetaReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.get_dir_meta(req).await?)
             }
             RpcOpCode::NsPreShardDir => {
-                let req: zulufs_common::PreShardDirReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::PreShardDirReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.pre_shard_dir(req).await?)
             }
             RpcOpCode::NsSplitDirSubrange => {
-                let req: zulufs_common::SplitDirSubrangeReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::SplitDirSubrangeReq =
+                    zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.split_dir_subrange(req).await?)
             }
             RpcOpCode::NsFreezeSubrange => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -670,8 +627,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsInstallPartitionEntries => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -680,8 +636,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsCommitPartitionSplit => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -690,16 +645,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsApplyOutboxOp => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 self.ns_for_shard(target_shard)?
                     .apply_outbox_op(req)
                     .await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsFreezeEmptyPartition => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?
@@ -708,22 +661,19 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsUnfreezePartition => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 self.ns_for_shard(target_shard)?
                     .unfreeze_partition(req)
                     .await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsSetDirQuota => {
-                let req: zulufs_common::SetDirQuotaReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::SetDirQuotaReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.set_dir_quota(req).await?)
             }
             RpcOpCode::NsGetDirQuota => {
-                let req: zulufs_common::GetDirQuotaReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: zulufs_common::GetDirQuotaReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.dir_ino.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.get_dir_quota(req).await?)
             }
@@ -731,21 +681,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 encode_ok(&self.ns_for_shard(target_shard)?.list_trash().await?)
             }
             RpcOpCode::NsRestoreTrash => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.ns_for_shard(target_shard)?.restore_trash(req).await?)
             }
             RpcOpCode::NsPurgeTrash => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.ns_for_shard(target_shard)?.purge_trash(req).await?)
             }
             RpcOpCode::NsListInodes => {
                 encode_ok(&self.ns_for_shard(target_shard)?.list_inodes().await?)
             }
             RpcOpCode::NsCrossShardRenameCommit => {
-                let req = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(
                     &self
                         .ns_for_shard(target_shard)?

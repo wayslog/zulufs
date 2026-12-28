@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use zulufs_client::{RouterCache, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{
@@ -85,10 +84,7 @@ pub async fn run_online_fsck(
             continue;
         }
         let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-        let req_bytes = Bytes::from(
-            serde_json::to_vec(&StorageListChunksReq::default())
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        );
+        let req_bytes = zulufs_common::encode_compact_bytes(&StorageListChunksReq::default())?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageListChunks as u16,
             0,
@@ -99,8 +95,7 @@ pub async fn run_online_fsck(
             0,
         );
         let resp_bytes = transport.call_rpc(&ep, hdr, req_bytes).await?;
-        let list_resp: StorageListChunksResp =
-            serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let list_resp: StorageListChunksResp = zulufs_common::decode_compact(&resp_bytes)?;
         targets_scanned += 1;
         storage_chunks_scanned += list_resp.chunks.len();
 
@@ -193,8 +188,8 @@ pub async fn run_online_fsck(
                         chunk_id,
                         cutoff_truncate_seq: None,
                     };
-                    let payload = match serde_json::to_vec(&del_req) {
-                        Ok(v) => Bytes::from(v),
+                    let payload = match zulufs_common::encode_compact_bytes(&del_req) {
+                        Ok(v) => v,
                         Err(_) => return false,
                     };
                     let hdr = WireFrameHeader::new(
@@ -207,7 +202,8 @@ pub async fn run_online_fsck(
                         0,
                     );
                     if let Ok(bytes) = transport.call_rpc(&ep, hdr, payload).await
-                        && let Ok(resp) = serde_json::from_slice::<StorageDeleteChunkResp>(&bytes)
+                        && let Ok(resp) =
+                            zulufs_common::decode_compact::<StorageDeleteChunkResp>(&bytes)
                     {
                         return resp.deleted;
                     }

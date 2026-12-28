@@ -1024,8 +1024,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             RpcOpCode::StoragePing => Ok(payload),
             RpcOpCode::StorageReadChunk => {
                 // Never cache StorageReadChunk in RpcDedupCache!
-                let req: StorageReadChunkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: StorageReadChunkReq = zulufs_common::decode_compact(&payload)?;
                 self.exec_read_chunk(&ctx, req).await
             }
             RpcOpCode::StorageWriteChunk => {
@@ -1042,8 +1041,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 Ok(bytes)
             }
             RpcOpCode::StorageDeleteChunk => {
-                let req: StorageDeleteChunkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: StorageDeleteChunkReq = zulufs_common::decode_compact(&payload)?;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
                 let is_head = self
                     .state
@@ -1059,22 +1057,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     });
                 }
                 let resp = self.replicate_delete_as_head(&req).await?;
-                Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ))
+                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
             }
             RpcOpCode::StorageTruncateChunk => {
-                let req: StorageTruncateChunkReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: StorageTruncateChunkReq = zulufs_common::decode_compact(&payload)?;
                 self.validate_head_write(req.chain_id, req.chain_epoch)?;
                 let resp = self.replicate_truncate_as_head(&req).await?;
-                Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ))
+                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
             }
             RpcOpCode::StorageTombstoneRedirected => {
-                let req: StorageTombstoneRedirectedReq = serde_json::from_slice(&payload)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let req: StorageTombstoneRedirectedReq = zulufs_common::decode_compact(&payload)?;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
                 let _guard = self
                     .head_coord()
@@ -1161,8 +1153,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn handle_craq_query_committed_version(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqQueryCommittedVersionReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqQueryCommittedVersionReq = zulufs_common::decode_compact(&payload)?;
         // P0-6: Only the authoritative `Tail` at exact `chain_epoch` may answer VersionArbiter!
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -1228,9 +1219,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             chain_epoch: active_ep,
             items,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn exec_read_chunk(&self, ctx: &RpcContext, req: StorageReadChunkReq) -> Result<Bytes> {
@@ -1426,9 +1415,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             inline_data,
             checksums,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1504,8 +1491,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn exec_stream_subblock(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: StorageWriteChunkReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_bytes(ctx, &req).await?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
@@ -1615,9 +1601,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 .replicate_write_as_head(&synth_req, full_bytes, full_cs)
                 .await?;
             self.stream_staging.lock().remove(&key);
-            return Ok(Bytes::from(
-                serde_json::to_vec(&wresp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&wresp)?));
         }
         Ok(Bytes::new())
     }
@@ -1670,22 +1654,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn exec_write_chunk(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: StorageWriteChunkReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_bytes(ctx, &req).await?;
         // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before write!
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
         let wresp = self.replicate_write_as_head(&req, data, checksums).await?;
-        Ok(Bytes::from(
-            serde_json::to_vec(&wresp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&wresp)?))
     }
 
     async fn handle_chunk_kv_put(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: ChunkKvPutReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: ChunkKvPutReq = zulufs_common::decode_compact(&payload)?;
         let slice_len = req.byte_len as usize;
         if slice_len == 0 || slice_len > CHUNK_SIZE_BYTES {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -1814,9 +1794,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     byte_len: req.byte_len,
                     xxh3_64_digest: 0,
                 };
-                return Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ));
+                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
         } else {
             slice_bytes
@@ -1831,9 +1809,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             byte_len: outcome.byte_len,
             xxh3_64_digest: outcome.xxh3_64_digest,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn serve_chunk_kv_item(
@@ -1930,8 +1906,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn handle_chunk_kv_get(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: ChunkKvGetReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: ChunkKvGetReq = zulufs_common::decode_compact(&payload)?;
         let (hit, from_dram, byte_len, inline_data) = self
             .serve_chunk_kv_item(ctx, req.key, req.rma_window, req.offset, req.max_len)
             .await?;
@@ -1941,24 +1916,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
             byte_len,
             inline_data,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn handle_chunk_kv_delete(&self, payload: Bytes) -> Result<Bytes> {
-        let req: ChunkKvDeleteReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: ChunkKvDeleteReq = zulufs_common::decode_compact(&payload)?;
         let existed = self.dram_ring.delete(&self.target, req.key).await?;
         let resp = ChunkKvDeleteResp { existed };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn handle_chunk_kv_batch_get(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: ChunkKvBatchGetReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: ChunkKvBatchGetReq = zulufs_common::decode_compact(&payload)?;
         let mut items = Vec::with_capacity(req.items.len());
         for item in req.items {
             let (hit, from_dram, byte_len, inline_data) = self
@@ -1972,9 +1941,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             });
         }
         let resp = ChunkKvBatchGetResp { items };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn handle_storage_list_chunks(&self) -> Result<Bytes> {
@@ -2002,9 +1969,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             target_id: self.config.target_id,
             chunks,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 }
 
@@ -2017,8 +1982,7 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
     op: RpcOpCode,
     req: &Req,
 ) -> Result<Resp> {
-    let payload =
-        Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+    let payload = Bytes::from(zulufs_common::encode_compact(req)?);
     let mut candidates = Vec::new();
     if let Some(cached) = state.read().cached_meta_leader.clone() {
         candidates.push(cached);
@@ -2037,8 +2001,7 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
             match meta_client.call_rpc(&ep, hdr, payload.clone()).await {
                 Ok(bytes) => {
                     state.write().cached_meta_leader = Some(ep);
-                    return serde_json::from_slice(&bytes)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    return zulufs_common::decode_compact(&bytes);
                 }
                 Err(ZulufsError::NotLeader {
                     leader_addr: Some(addr),
@@ -2212,7 +2175,7 @@ mod tests {
             .call_rpc(
                 srv.endpoint(),
                 hdr,
-                Bytes::from(serde_json::to_vec(&rd_req).unwrap()),
+                Bytes::from(zulufs_common::encode_compact(&rd_req).unwrap()),
             )
             .await
             .expect_err("initial boot read must reject with TargetLeaseExpired");
@@ -2271,7 +2234,7 @@ mod tests {
                     0,
                     0,
                 ),
-                Bytes::from(serde_json::to_vec(&stale_del).unwrap()),
+                Bytes::from(zulufs_common::encode_compact(&stale_del).unwrap()),
             )
             .await
             .expect_err("stale StorageDeleteChunk must fail");
@@ -2296,7 +2259,7 @@ mod tests {
                     0,
                     0,
                 ),
-                Bytes::from(serde_json::to_vec(&ok_tomb).unwrap()),
+                Bytes::from(zulufs_common::encode_compact(&ok_tomb).unwrap()),
             )
             .await
             .expect("Mid replica must accept StorageTombstoneRedirected at active epoch");
@@ -2322,7 +2285,7 @@ mod tests {
                     0,
                     0,
                 ),
-                Bytes::from(serde_json::to_vec(&cond_del).unwrap()),
+                Bytes::from(zulufs_common::encode_compact(&cond_del).unwrap()),
             )
             .await
             .expect_err("non-Head StorageDeleteChunk must be rejected with StaleChainEpoch");
@@ -2424,7 +2387,7 @@ mod tests {
                     0,
                     0,
                 ),
-                Bytes::from(serde_json::to_vec(&wreq_deg).unwrap()),
+                Bytes::from(zulufs_common::encode_compact(&wreq_deg).unwrap()),
             )
             .await
             .expect_err("ReadOnlyDegraded Head write must return NoSpaceSoftWatermark");

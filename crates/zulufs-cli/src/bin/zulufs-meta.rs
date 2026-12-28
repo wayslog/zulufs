@@ -1,6 +1,10 @@
 //! `zulufs-meta` co-located Multi-Raft metadata daemon (`PlacementGroup` `gid = 0` +
 //! `NamespaceGroup(HomeShardId(0))` `gid = 1`) backed by RocksDB.
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;

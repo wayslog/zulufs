@@ -145,9 +145,7 @@ pub struct BounceEvent {
     pub target_id: TargetId,
     pub rack_id: RackId,
     pub ts_ms: u64,
-    #[serde(default)]
     pub penalty_added: u64,
-    #[serde(default)]
     pub was_suppressed_before: bool,
 }
 
@@ -163,25 +161,18 @@ pub struct ChainPivotState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultTrackerState {
     /// Per-`(chain_id, target_id)` recovery stage (`chain_id -> target_id -> stage`).
-    #[serde(default)]
     pub chain_stages: BTreeMap<u32, BTreeMap<u32, ChainMemberStage>>,
     /// Per-target `RFC 7196` penalty & timestamps (`target_id -> record`).
-    #[serde(default)]
     pub flap: BTreeMap<u32, TargetFlapRecord>,
     /// Recent bounce events within `correlated_bounce_window_ms` for `+0` storm exemption.
-    #[serde(default)]
     pub recent_bounces: Vec<BounceEvent>,
     /// Per-target `Perseus` latency samples (`target_id -> sample`).
-    #[serde(default)]
     pub perseus: BTreeMap<u32, PerseusTargetSample>,
     /// `Panorama` directed witness matrix (`observer_id -> target_id -> observation`).
-    #[serde(default)]
     pub witnesses: BTreeMap<u32, BTreeMap<u32, WitnessObservation>>,
     /// Recent fencing/eviction timestamps (ms) for `<= 1%/min` rate-limit circuit breaker.
-    #[serde(default)]
     pub recent_eviction_ts_ms: Vec<u64>,
     /// Per-chain `4-Gate` single-shot pivot state (`chain_id -> state`).
-    #[serde(default)]
     pub chain_pivots: BTreeMap<u32, ChainPivotState>,
 }
 

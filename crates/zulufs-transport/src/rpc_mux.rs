@@ -136,12 +136,15 @@ pub fn make_response_header(req_header: &WireFrameHeader, is_error: bool) -> Wir
 /// Serializes a [`ZulufsError`] into a wire error payload (`WireRpcError`).
 pub fn encode_wire_error(err: &ZulufsError) -> Bytes {
     let wire = WireRpcError::from(err);
-    Bytes::from(serde_json::to_vec(&wire).unwrap_or_else(|_| b"{\"Codec\":\"error\"}".to_vec()))
+    zulufs_common::encode_compact_bytes(&wire).unwrap_or_else(|_| {
+        zulufs_common::encode_compact_bytes(&WireRpcError::Codec("error".to_owned()))
+            .unwrap_or_default()
+    })
 }
 
 /// Deserializes a wire error payload (`WireRpcError`) back into a typed [`ZulufsError`].
 pub fn decode_wire_error(payload: &[u8]) -> ZulufsError {
-    match serde_json::from_slice::<WireRpcError>(payload) {
+    match zulufs_common::decode_compact::<WireRpcError>(payload) {
         Ok(wire) => ZulufsError::from(wire),
         Err(e) => ZulufsError::Codec(format!("invalid WireRpcError payload: {e}")),
     }

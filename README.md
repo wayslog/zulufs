@@ -85,7 +85,7 @@ flowchart TD
 
 | 层级 | Crate / 路径 | 核心职责 |
 | :--- | :--- | :--- |
-| L0 | `crates/zulufs-common` | 领域 ID、Wire 协议头、Inode/Chunk 结构、错误码与 `CRC32C`（零 `libc`） |
+| L0 | `crates/zulufs-common` | 领域 ID、Wire 协议头、`1-Byte` 版本化紧凑二进制编解码器、Inode/Chunk 结构、错误码与 `CRC32C`（零 `libc`） |
 | L1 | `crates/zulufs-kv` | 多列族 `RocksDB` 引擎、位图 MergeOperator、SST 快照与 `DynamicCompactionGovernor` |
 | L1 | `crates/zulufs-io` | `64 MiB` Super-Region `AlignedBufferPool`、`io_uring` 与便携异步 I/O 驱动 |
 | L2 | `crates/zulufs-transport` | TCP 与 Linux RDMA Verbs (`rdma-mummy-sys`) 双模控制/批量数据通道与 RPC 去重 |
@@ -113,7 +113,7 @@ flowchart TD
 - 系统架构图集与核心机制：[docs/architecture.md](docs/architecture.md)
 - 总体工程蓝图：[docs/master-plan.md](docs/master-plan.md)
 - 模块开发计划：[docs/module-development-plan.md](docs/module-development-plan.md)
-- 架构决策记录（ADR 0001–0013）：[docs/adr/](docs/adr/)
+- 架构决策记录（ADR 0001–0014）：[docs/adr/](docs/adr/)
 
 ---
 
@@ -152,6 +152,8 @@ brew install cmake llvm pkg-config python@3.13
 
 #### 1. 默认跨平台构建（Linux / macOS，TCP + Portable I/O）
 
+> 注：在 Linux（`*-linux-gnu`）上，`zulufs-cli` 默认已开启 `jemalloc` feature（统一 Rust 与 `RocksDB` C++ FFI Arena）；如需关闭（例如运行 Sanitizer），可传 `--no-default-features`。
+
 ```bash
 # 构建全部 6 个二进制（zulufs, zulufs-meta, zulufs-storage, zulufs-mount, zulufs-fd-holder, zulufs-csi）
 cargo build --release --workspace --bins
@@ -170,7 +172,7 @@ cargo build --release -p zulufs-fd-holder
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | 启用 Linux `io_uring` 异步直写与固定缓冲区 I/O 后端 | Linux |
 | `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | 启用基于 `rdma-mummy-sys` 的 RDMA Verbs 单边 `RDMA_WRITE` 数据通道 | Linux |
-| `zulufs-cli` | `jemalloc` | 启用 `tikv-jemallocator` 全局内存分配器，降低多线程内存碎片 | Linux |
+| `zulufs-cli` | `jemalloc`（Linux 默认开启） | 在全部 5 个 `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）中以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`）：`*-linux-gnu` 去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存分配并降低 glibc 多 Arena 碎片；`*-linux-musl` 保留 `_rjem_` 前缀（仅接管 Rust 分配） | Linux |
 | `zulufs-usrbio` | `daemon`（默认开启） | 开启服务端 `UsrbioDaemon`；关闭 `--no-default-features` 仅保留轻量同步客户端 | Linux / macOS |
 
 ### 编译与安装 Python SDK (`bindings/zulufs-py`)
@@ -322,6 +324,9 @@ zulufs bench import-storm --workers 16 --missing-names 16 --rounds 4 --rand-read
 
 # 4D 全维度验收基准套件（可选 all | usrbio-fio | mdtest | dlio | chunkkv-chaos）
 zulufs bench acceptance-4d --suite all
+
+# 1-Byte 版本化紧凑二进制编解码器 vs JSON（CPU 延迟与 RocksDB SST/BlockCache 空间对比）
+zulufs bench codec --iterations 2000 --rocksdb-records 2000
 ```
 
 ### 4. Python 零拷贝 USRBIO SDK 用法 (`zulufs`)
@@ -417,6 +422,7 @@ RUST_LOG=info,zulufs_meta=debug,zulufs_storage=info zulufs-meta --data-dir /tmp/
    - `zulufs-common` (L0) 禁止引入 `libc`、`tokio`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `zulufs-usrbio --no-default-features` 与 `bindings/zulufs-py` 严禁引入 `tokio`、`zulufs-transport`、`zulufs-io`、`zulufs-client`、`zulufs-storage`、`zulufs-meta`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `crates/zulufs-fd-holder` 必须保持为**仅依赖 `libc`** 的独立 crate，且格式化后 `crates/zulufs-fd-holder/src/main.rs` 严格 **`< 300` 行**。
+   - 全部 10 个核心热路径 crate（`zulufs-common`、`zulufs-kv`、`zulufs-io`、`zulufs-transport`、`zulufs-storage`、`zulufs-meta`、`zulufs-client`、`zulufs-usrbio`、`zulufs-fuse`、`zulufs-fd-holder`）与 `bindings/zulufs-py` 严禁在正常依赖中引入 `serde_json`（仅 `zulufs-cli` 保留用于人类可读 `--json` 输出、诊断报告与 CSI JSON-RPC）。
 2. **`unsafe` 代码规范**：
    - Workspace 强制开启 `unsafe_op_in_unsafe_fn = "deny"` 与 `clippy::undocumented_unsafe_blocks = "deny"`；每个 `unsafe` 块必须附带严谨的 `// SAFETY:` 注释。
 3. **纯 `RocksDB` 与存储不变量**：
@@ -445,10 +451,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 cargo clippy -p zulufs-io --features linux-uring --all-targets -- -D warnings
 cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
 
 # 4. 全部 Rust 测试与 Python SDK 测试
 cargo build --workspace --bins
 cargo test --workspace
+cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 .venv/bin/pytest -v bindings/zulufs-py/tests
 ```
 
@@ -459,10 +467,10 @@ cargo test --workspace
 - **`rust-linux` (`ubuntu-latest`)**：
   - 安装系统依赖并加载软 RDMA（`rdma_rxe` / `siw`）；
   - 校验 Workspace 与 `bindings/zulufs-py` 代码格式；
-  - 执行架构红线与 L0–L4 Cargo DAG 门禁（`zulufs-fd-holder` `< 300` 行且纯 `libc`、`zulufs-common` 零 FFI/运行时依赖、`zulufs-usrbio --no-default-features` 与 `zulufs-py` 轻量依赖树、禁止标识符扫描）；
+  - 执行架构红线与 L0–L4 Cargo DAG 门禁（`zulufs-fd-holder` `< 300` 行且纯 `libc`、`zulufs-common` 零 FFI/运行时依赖、`zulufs-usrbio --no-default-features` 与 `zulufs-py` 轻量依赖树、核心热路径 crate 与 `bindings/zulufs-py` 零 `serde_json` 依赖校验、禁止标识符扫描）；
   - 运行默认 + `linux-uring` + `rdma` + `jemalloc` + `--no-default-features` + `zulufs-py` 全特性 `clippy -D warnings` 与 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`；
   - 编译全部 6 个二进制并执行 CLI `--help` / `zulufs-csi render-manifests` 冒烟检查；
-  - 运行全量 `cargo test --workspace`、`zulufs-io --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
+  - 运行全量 `cargo test --workspace`、`zulufs-cli --no-default-features --test codec_bench_tests`、`zulufs-io --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
 - **`rust-macos` (`macos-latest`)**：
   - 运行 Workspace、轻量 `zulufs-usrbio` 与 `bindings/zulufs-py` 的 `clippy -D warnings`；
   - 编译全部 6 个二进制并执行 `cargo test --workspace` 及 Python SDK `pytest`。
@@ -501,7 +509,7 @@ cargo test --workspace
 | `USRBIO` UNIX 域套接字零拷贝 IPC 与 Python SDK (`bindings/zulufs-py`) | 完整支持 | 完整支持 |
 | `zulufs-fd-holder` `SCM_RIGHTS` 描述符托管协议 | 完整支持 | 完整支持 |
 | POSIX `/dev/fuse` 内核挂载（`fuse-backend-rs`）与 `FUSE_URING` (`>= 6.14`) | 完整支持 | 不支持（仅用户态 USRBIO） |
-| `linux-uring` (`io_uring`)、`rdma` (`ibverbs`)、`jemalloc` | 完整支持 | 不支持（自动使用便携异步 I/O 与 TCP） |
+| `linux-uring` (`io_uring`)、`rdma` (`ibverbs`)、`jemalloc` | 完整支持 | 不支持（自动使用便携异步 I/O、TCP 与系统分配器） |
 
 ---
 

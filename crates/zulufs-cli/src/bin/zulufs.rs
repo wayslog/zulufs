@@ -1,13 +1,18 @@
 //! `zulufs` administrative and M1 engine micro-benchmark CLI.
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
-    Acceptance4dConfig, Acceptance4dSuite, EngineBenchConfig, ImportStormBenchConfig,
-    connect_admin_client, emit_cli_report, format_acceptance_4d_table, format_engine_bench_table,
-    format_fsck_table, format_import_storm_table, init_cli_tracing, run_acceptance_4d_bench,
+    Acceptance4dConfig, Acceptance4dSuite, CodecBenchConfig, EngineBenchConfig,
+    ImportStormBenchConfig, connect_admin_client, emit_cli_report, format_acceptance_4d_table,
+    format_codec_bench_table, format_engine_bench_table, format_fsck_table,
+    format_import_storm_table, init_cli_tracing, run_acceptance_4d_bench, run_codec_micro_bench,
     run_engine_micro_bench, run_import_storm_bench, run_online_fsck,
 };
 use zulufs_common::{HomeShardId, InodeId};
@@ -117,6 +122,21 @@ enum BenchCommand {
     /// Run M5 4D Acceptance Benchmark Suite (`usrbio-fio`, `mdtest`, `dlio`, `chunkkv-chaos`).
     #[command(name = "acceptance-4d")]
     Acceptance4d(Acceptance4dArgs),
+    /// Run compact binary codec vs `serde_json` CPU and `RocksDB` SST/`BlockCache` micro-benchmark.
+    Codec(CodecBenchArgs),
+}
+
+#[derive(Debug, Args)]
+struct CodecBenchArgs {
+    /// Iterations per hot-path RPC/metadata encode+decode loop.
+    #[arg(long, default_value_t = 2_000)]
+    iterations: usize,
+    /// Number of metadata records inserted into `RocksDbEngine` for SST/`BlockCache` comparison.
+    #[arg(long, default_value_t = 2_000)]
+    rocksdb_records: usize,
+    /// Emit structured JSON instead of a human-readable table.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -224,6 +244,22 @@ async fn main() -> ExitCode {
                 |r| r.all_passed,
                 "4D acceptance benchmark failed",
                 "one or more 4D acceptance suites FAILED",
+            )
+        }
+        TopCommand::Bench {
+            target: BenchCommand::Codec(args),
+        } => {
+            let cfg = CodecBenchConfig {
+                iterations: args.iterations,
+                rocksdb_records: args.rocksdb_records,
+            };
+            emit_cli_report(
+                run_codec_micro_bench(&cfg).await,
+                args.json,
+                format_codec_bench_table,
+                |r| r.all_passed,
+                "codec benchmark failed",
+                "compact binary codec did not beat JSON on CPU or RocksDB footprint",
             )
         }
         TopCommand::Fsck(args) => {

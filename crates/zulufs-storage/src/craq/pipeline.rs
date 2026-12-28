@@ -186,12 +186,9 @@ pub async fn fetch_chunk_raw_from_peer(
                     min_valid_truncate_seq,
                     rma_window: None,
                 };
-                let payload = Bytes::from(
-                    serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                );
+                let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
                 let raw = transport.call_rpc(peer_ep, hdr, payload).await?;
-                let resp: CraqFetchChunkRawResp =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
                 let bytes = resp.inline_data.clone().unwrap_or_default();
                 (resp, bytes)
             } else {
@@ -212,14 +209,11 @@ pub async fn fetch_chunk_raw_from_peer(
                                 min_valid_truncate_seq,
                                 rma_window: Some(win),
                             };
-                            serde_json::to_vec(&req)
-                                .map(Bytes::from)
-                                .map_err(|e| ZulufsError::Codec(e.to_string()))
+                            zulufs_common::encode_compact_bytes(&req)
                         },
                     )
                     .await?;
-                let resp: CraqFetchChunkRawResp =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
                 let RmaBufferOwner::WriteOnly(filled) = owner else {
                     unreachable!("WriteOnly owner returned");
                 };
@@ -519,9 +513,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             inline_data,
                             rma_window,
                         };
-                        serde_json::to_vec(&fwd_req)
-                            .map(Bytes::from)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()))
+                        zulufs_common::encode_compact_bytes(&fwd_req)
                     },
                 )
                 .await
@@ -548,8 +540,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     }
                     Err(e) => return Err(e),
                 };
-                let fwd_resp: CraqForwardWriteResp = serde_json::from_slice(&resp_bytes)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let fwd_resp: CraqForwardWriteResp = zulufs_common::decode_compact(&resp_bytes)?;
 
                 if commit_immediately && !fwd_resp.committed {
                     // Downstream Tail timed out or was rolled back by a sibling failure: drive
@@ -678,8 +669,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let req: CraqForwardWriteReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqForwardWriteReq = zulufs_common::decode_compact(&payload)?;
         let data = receive_craq_payload(ctx, req.len, &req.inline_data, req.rma_window).await?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
         checksums.verify(req.offset, &data)?;
@@ -745,9 +735,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     logical_byte_len: installed.logical_byte_len,
                     committed: true,
                 };
-                return Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ));
+                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
 
             let wreq = DurableWriteReq {
@@ -772,9 +760,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 logical_byte_len: wresp.logical_byte_len,
                 committed: true,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         // Role B: Active chain member (`Mid` or `Tail`).
@@ -828,9 +814,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     logical_byte_len: local_dirty.logical_byte_len,
                     committed: false,
                 };
-                return Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ));
+                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
             // Tail: strictly ordered prefix-complete CommitClean retirement!
             let fresh = self
@@ -1101,9 +1085,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 logical_byte_len: logical_len,
                 committed,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         // Mid: forward to `members[pos + 1]`, then commit prefix-complete clean on ACK!
@@ -1131,9 +1113,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let mut next_req = req.clone();
                 next_req.inline_data = inline_data;
                 next_req.rma_window = rma_window;
-                serde_json::to_vec(&next_req)
-                    .map(Bytes::from)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact_bytes(&next_req)
             },
         )
         .await
@@ -1160,8 +1140,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             Err(e) => return Err(e),
         };
-        let downstream: CraqForwardWriteResp =
-            serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let downstream: CraqForwardWriteResp = zulufs_common::decode_compact(&resp_bytes)?;
 
         if downstream.committed && downstream.committed_version != ChunkVersion::ZERO {
             let _ = self
@@ -1254,9 +1233,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     inline_data,
                     rma_window,
                 };
-                serde_json::to_vec(&fwd)
-                    .map(Bytes::from)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact_bytes(&fwd)
             },
         );
         match tokio::time::timeout(TAIL_LEARNER_CB_TIMEOUT, fut).await {
@@ -1325,11 +1302,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(chain_id, chain_epoch, false);
-        let payload =
-            Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
         let raw = self.peer_client().call_rpc(next_ep, hdr, payload).await?;
-        let resp: CraqCommitCleanResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
         Ok(resp.committed_version)
     }
 
@@ -1533,8 +1508,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// uncommitted-shadow rollback (`req.rollback_uncommitted_above == true`, `B-P0-1`) forwarded
     /// `Mid -> Tail` with commit-then-rollback reconciliation on the return path!
     pub(crate) async fn handle_craq_commit_clean(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqCommitCleanReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqCommitCleanReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -1664,8 +1638,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
             let raw = self.peer_client().call_rpc(&next_ep, hdr, payload).await?;
-            let downstream: CraqCommitCleanResp =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let downstream: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
             let target_ver = if downstream.committed_version != ChunkVersion::ZERO {
                 downstream.committed_version
             } else {
@@ -1728,9 +1701,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             applied: true,
             committed_version,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     /// Replicates `StorageTruncateChunk` (`Head -> Mid -> Tail` + `4b` `250 ms` CB).
@@ -1891,9 +1862,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 .call_rpc(
                     &next_ep,
                     hdr,
-                    Bytes::from(
-                        serde_json::to_vec(&fwd).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                    ),
+                    Bytes::from(zulufs_common::encode_compact(&fwd)?),
                 )
                 .await
             {
@@ -1920,8 +1889,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 }
                 Err(e) => return Err(e),
             };
-            let resp: CraqForwardTruncateResp =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: CraqForwardTruncateResp = zulufs_common::decode_compact(&raw)?;
             let _ = self
                 .target()
                 .commit_clean_up_to_scoped(
@@ -2033,8 +2001,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     pub(crate) async fn handle_craq_forward_truncate(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqForwardTruncateReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqForwardTruncateReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
@@ -2093,10 +2060,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             zeroed_4k_sectors: 0,
                             committed_version: installed.committed_version,
                         };
-                        return Ok(Bytes::from(
-                            serde_json::to_vec(&resp)
-                                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                        ));
+                        return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
                     }
                     Err(ZulufsError::ChunkNotFound(_)) => {
                         let _ = self
@@ -2110,10 +2074,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             zeroed_4k_sectors: 0,
                             committed_version: req.assigned_version,
                         };
-                        return Ok(Bytes::from(
-                            serde_json::to_vec(&resp)
-                                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                        ));
+                        return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
                     }
                     Err(e) => return Err(e),
                 }
@@ -2145,9 +2106,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 zeroed_4k_sectors: 0,
                 committed_version: clean.committed_version,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
@@ -2241,9 +2200,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 zeroed_4k_sectors: 0,
                 committed_version: clean.committed_version,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         let next_ep = self.target_endpoint(members[pos + 1])?;
@@ -2279,8 +2236,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             Err(e) => return Err(e),
         };
-        let downstream: CraqForwardTruncateResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let downstream: CraqForwardTruncateResp = zulufs_common::decode_compact(&raw)?;
         let _ = self
             .target()
             .commit_clean_up_to_scoped(
@@ -2310,7 +2266,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             );
             return;
         };
-        let Ok(payload) = serde_json::to_vec(req) else {
+        let Ok(payload) = zulufs_common::encode_compact(req) else {
             return;
         };
         let hdr = WireFrameHeader::new(
@@ -2502,9 +2458,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 .call_rpc(
                     &next_ep,
                     hdr,
-                    Bytes::from(
-                        serde_json::to_vec(&fwd).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                    ),
+                    Bytes::from(zulufs_common::encode_compact(&fwd)?),
                 )
                 .await
             {
@@ -2531,8 +2485,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 }
                 Err(e) => return Err(e),
             };
-            let resp: CraqForwardDeleteResp =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: CraqForwardDeleteResp = zulufs_common::decode_compact(&raw)?;
             let _ = self
                 .target()
                 .commit_clean_up_to_scoped(
@@ -2652,8 +2605,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     pub(crate) async fn handle_craq_forward_delete(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqForwardDeleteReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqForwardDeleteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
@@ -2675,9 +2627,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     deleted: false,
                     committed_version: req.assigned_version,
                 };
-                return Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ));
+                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
             let deleted = self
                 .target()
@@ -2687,9 +2637,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 deleted,
                 committed_version: req.assigned_version,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
@@ -2779,9 +2727,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 deleted: actually_deleted,
                 committed_version: req.assigned_version,
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         let next_ep = self.target_endpoint(members[pos + 1])?;
@@ -2817,8 +2763,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             Err(e) => return Err(e),
         };
-        let downstream: CraqForwardDeleteResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let downstream: CraqForwardDeleteResp = zulufs_common::decode_compact(&raw)?;
         let _ = self
             .target()
             .commit_clean_up_to_scoped(
@@ -2848,7 +2793,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             );
             return;
         };
-        let Ok(payload) = serde_json::to_vec(req) else {
+        let Ok(payload) = zulufs_common::encode_compact(req) else {
             return;
         };
         let hdr = WireFrameHeader::new(
@@ -2890,8 +2835,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let req: CraqHydrateRedirectReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
 
         // Fetch and verify patch bytes BEFORE acquiring chunk lock.
@@ -3077,8 +3021,6 @@ impl<K: KvEngine> StorageRpcServer<K> {
             logical_byte_len: wresp.logical_byte_len,
             committed: wresp.committed,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 }

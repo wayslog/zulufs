@@ -65,6 +65,7 @@ flowchart TB
 ### 核心架构要点
 * **控制流不在大块 I/O 热路径上**：文件打开或 Checkpoint 预分配完成后，客户端在本地缓存文件的 `StripeLayout`（每个 `64 MiB` Chunk 对应的 CRAQ 3 副本节点列表与链版本号），后续成千上万次随机读直接由客户端与存储节点点对点通过 RDMA 完成，零元数据节点开销。
 * **网卡与传输容错**：所有节点间连接均由 `zulufs-transport` 统一管理；控制面小报文走双边 RPC（RDMA Send/Recv 或 TCP），`>= 64 KiB` 的数据块走预注册内存单边 DMA，并在 RoCEv2 链路异常时自动透明降级至 `TcpTransport`。
+* **`1-Byte` 版本化紧凑二进制编解码（[`ADR-0014`](./adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）**：全链路热路径 wire RPC 载荷（含每 `2 MiB` Pipeline Sub-block `512 × u32` 定长小端 `CRC32C` 向量与 `opt_bytes`/`bytes_vec` 整块拷贝）统一采用 `COMPACT_CODEC_VERSION_V1 (0x01)` 紧凑二进制编码，核心 crate 零 `serde_json` 依赖（仅 `zulufs-cli` 保留面向人类 `--json`、诊断报告、清单与 CSI JSON-RPC）。
 
 ---
 
@@ -109,6 +110,7 @@ flowchart TD
 传统文件系统常将文件的 Extent 存为区间树并在删除/截断时向 `RocksDB` 刷入海量删除墓碑或执行重型范围扫描。`zulufs` 采用固定 **`64 MiB` Chunk** 切分文件并在 `InodeAttr` 内嵌 `16 Bytes` **`Stripe Seed`（`{ alloc_view_id, stripe_width, flags, seed }`，引用 `Chain Table` 内不可变的余量加权分配视图 `AllocView`）**（[`ADR-0011`](./adr/0011-algorithmic-stripe-seeds-and-write-reservation-watermarks.md)）：
 * `99.99%` 的正常文件直接通过 `(StripeSeed, chunk_index) -> ChainId` 在本地 `O(1)` 算出终身虚拟链号（再经 `Chain Table` 映射至跨物理机的 `Storage Target` 三元组），**哪怕 `10 TiB` 超大文件在 `ChunkStripe` 中也是 `0` 条 KV 记录**；`AllocView` 仅在新增虚拟链或 `>= 20%` 容量偏斜时门控签发并由客户端按 `alloc_view_id` 懒加载永久缓存（不随高频切链广播），`1~2` 台扩容与旧机退役均复用 `Tail Learner` 后台平滑迁副本而不删除虚拟 `ChainId`，确保历史老文件永久可解析；
 * 仅当某条虚拟链满盘（`ENOSPC`）或处于 3 坏 2 `ReadOnlyDegraded` 触发单块改道时，才以 **`(inode_id_be8, chunk_index_be4)`** 定长点键在 `g{gid}_state`（`ChunkStripe` 子表）记录稀疏覆盖项，并在两阶段 `Graveyard` 释放完物理盘位后由 `CompactionFilter` 静默清理——**彻底根除了大文件删除与 Checkpoint 轮转在 `RocksDB` 中引发的百万级墓碑写放大与 `Seek` 读延迟雪崩**。
+* **紧凑二进制 KV 编码与 Linux 默认 `tikv-jemallocator` 跨 FFI 内存治理（[`ADR-0014`](./adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）**：除既有专属定长二进制记录（`InodeAttr`、`DirEntry`、`AllocView`、`LocalChunkMeta`、`SliceSegMeta`、`PurgedInodeBitmap`）保持原布局外，所有 `serde` 持久化的 `RocksDB` 状态与 Raft 日志记录（`DirMeta`、`ClientSessionRecord`、`InodeOpenState`、`InodeLockState`、`PlacementState`、`AppliedSysState`、Raft `Vote`/`LogId`/`Entry`、`DirtyShadowRecord`、`PendingDirtyEntry`、`ChainMutationEntry`、`PersistedCfCatalog` 等）统一采用 `COMPACT_CODEC_VERSION_V1 (0x01)` 紧凑二进制编码；全部 5 个 Linux `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）默认以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`），在 `*-linux-gnu` 上去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存 Arena 管理（`*-linux-musl` 保留 `_rjem_` 仅接管 Rust 分配）。
 
 ### 2.2 `zulufs-kv` 原生动态列族（`ColumnFamily`）核心 Rust Trait 接口规范
 

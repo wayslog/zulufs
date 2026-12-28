@@ -484,8 +484,7 @@ async fn send_chunk_write(
             inline_data: Some(data.to_vec()),
             rma_window: None,
         };
-        let payload =
-            Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = zulufs_common::encode_compact_bytes(&req)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageWriteChunk as u16,
             WIRE_FLAG_MUTATING,
@@ -497,7 +496,7 @@ async fn send_chunk_write(
         )
         .with_chain_scope(chain_id, chain_epoch, false);
         let resp_bytes = transport.call_rpc(head_ep, hdr, payload).await?;
-        return serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()));
+        return zulufs_common::decode_compact(&resp_bytes);
     }
 
     // Medium writes (`64 KiB < len <= 2 MiB`): single server-initiated RMA ReadOnly window.
@@ -538,13 +537,11 @@ async fn send_chunk_write(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    serde_json::to_vec(&req)
-                        .map(Bytes::from)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    zulufs_common::encode_compact_bytes(&req)
                 },
             )
             .await?;
-        return serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()));
+        return zulufs_common::decode_compact(&resp_bytes);
     }
 
     // Large writes (`> 2 MiB`, up to `64 MiB`): stream in `<= 2 MiB` bounded RMA windows tagged
@@ -593,17 +590,14 @@ async fn send_chunk_write(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    serde_json::to_vec(&req)
-                        .map(Bytes::from)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    zulufs_common::encode_compact_bytes(&req)
                 },
             )
             .await?;
         if is_last {
-            final_resp = Some(
-                serde_json::from_slice::<StorageWriteChunkResp>(&resp_bytes)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            );
+            final_resp = Some(zulufs_common::decode_compact::<StorageWriteChunkResp>(
+                &resp_bytes,
+            )?);
         }
         sent += step;
     }
@@ -792,7 +786,7 @@ async fn execute_server_driven_redirect(
             chunk_id,
             cutoff_truncate_seq: None,
         };
-        if let Ok(payload) = serde_json::to_vec(&del_req) {
+        if let Ok(payload) = zulufs_common::encode_compact(&del_req) {
             let hdr = WireFrameHeader::new(
                 RpcOpCode::StorageDeleteChunk as u16,
                 WIRE_FLAG_MUTATING,
@@ -952,8 +946,7 @@ async fn send_hydrate_redirect(
             inline_data: Some(patch_data.to_vec()),
             rma_window: None,
         };
-        let payload =
-            Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = zulufs_common::encode_compact_bytes(&req)?;
         router
             .transport()
             .call_rpc(new_head_ep, hdr, payload)
@@ -985,16 +978,14 @@ async fn send_hydrate_redirect(
                         inline_data: None,
                         rma_window: Some(win),
                     };
-                    serde_json::to_vec(&req)
-                        .map(Bytes::from)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    zulufs_common::encode_compact_bytes(&req)
                 },
             )
             .await?;
         bytes
     };
 
-    serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::decode_compact(&resp_bytes)
 }
 
 async fn send_tombstone(
@@ -1014,8 +1005,7 @@ async fn send_tombstone(
         new_chain_id,
         freeze_only,
     };
-    let payload =
-        Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+    let payload = zulufs_common::encode_compact_bytes(&req)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageTombstoneRedirected as u16,
         0,

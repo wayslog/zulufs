@@ -154,7 +154,7 @@ async fn rpc_write(
             inline_data: Some(data.to_vec()),
             rma_window: None,
         };
-        let payload = Bytes::from(serde_json::to_vec(&req).unwrap());
+        let payload = Bytes::from(zulufs_common::encode_compact(&req).unwrap());
         client.call_rpc(ep, hdr, payload).await?
     } else {
         let mut buf = pool
@@ -184,13 +184,13 @@ async fn rpc_write(
                         inline_data: None,
                         rma_window: Some(win),
                     };
-                    Ok(Bytes::from(serde_json::to_vec(&req).unwrap()))
+                    Ok(Bytes::from(zulufs_common::encode_compact(&req).unwrap()))
                 },
             )
             .await?;
         raw
     };
-    Ok(serde_json::from_slice(&resp_bytes).unwrap())
+    Ok(zulufs_common::decode_compact(&resp_bytes).unwrap())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,9 +226,13 @@ async fn rpc_read(
             rma_window: None,
         };
         let raw = client
-            .call_rpc(ep, hdr, Bytes::from(serde_json::to_vec(&req).unwrap()))
+            .call_rpc(
+                ep,
+                hdr,
+                Bytes::from(zulufs_common::encode_compact(&req).unwrap()),
+            )
             .await?;
-        let resp: StorageReadChunkResp = serde_json::from_slice(&raw).unwrap();
+        let resp: StorageReadChunkResp = zulufs_common::decode_compact(&raw).unwrap();
         let bytes = resp.inline_data.clone().unwrap_or_default();
         Ok((resp, bytes))
     } else {
@@ -246,10 +250,10 @@ async fn rpc_read(
                     min_valid_truncate_seq,
                     rma_window: Some(win),
                 };
-                Ok(Bytes::from(serde_json::to_vec(&req).unwrap()))
+                Ok(Bytes::from(zulufs_common::encode_compact(&req).unwrap()))
             })
             .await?;
-        let resp: StorageReadChunkResp = serde_json::from_slice(&raw).unwrap();
+        let resp: StorageReadChunkResp = zulufs_common::decode_compact(&raw).unwrap();
         let RmaBufferOwner::WriteOnly(filled) = owner else {
             unreachable!();
         };
@@ -285,7 +289,11 @@ async fn rpc_truncate(
     )
     .with_chain_scope(chain_id, chain_epoch, false);
     let _ = client
-        .call_rpc(ep, hdr, Bytes::from(serde_json::to_vec(&req).unwrap()))
+        .call_rpc(
+            ep,
+            hdr,
+            Bytes::from(zulufs_common::encode_compact(&req).unwrap()),
+        )
         .await?;
     Ok(())
 }
@@ -315,9 +323,13 @@ async fn rpc_delete(
     )
     .with_chain_scope(chain_id, chain_epoch, false);
     let raw = client
-        .call_rpc(ep, hdr, Bytes::from(serde_json::to_vec(&req).unwrap()))
+        .call_rpc(
+            ep,
+            hdr,
+            Bytes::from(zulufs_common::encode_compact(&req).unwrap()),
+        )
         .await?;
-    Ok(serde_json::from_slice(&raw).unwrap())
+    Ok(zulufs_common::decode_compact(&raw).unwrap())
 }
 
 #[tokio::test]
@@ -386,7 +398,7 @@ async fn craq_disjoint_2m_parallel_pipeline_post_crc_stamping_and_hop_isolation(
         .call_rpc(
             r1.srv.endpoint(),
             bad_hdr,
-            Bytes::from(serde_json::to_vec(&bad_req).unwrap()),
+            Bytes::from(zulufs_common::encode_compact(&bad_req).unwrap()),
         )
         .await
         .expect_err("corrupted CRC write must fail before stamping");
@@ -1115,7 +1127,7 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
             r3.srv.endpoint(),
             dig_hdr,
             Bytes::from(
-                serde_json::to_vec(&CraqFetchChunkDigestReq {
+                zulufs_common::encode_compact(&CraqFetchChunkDigestReq {
                     chain_id: ChainId(1),
                     chain_epoch: ChainEpoch(2),
                 })
@@ -1124,7 +1136,7 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
         )
         .await
         .unwrap();
-    let dig: CraqFetchChunkDigestResp = serde_json::from_slice(&dig_raw).unwrap();
+    let dig: CraqFetchChunkDigestResp = zulufs_common::decode_compact(&dig_raw).unwrap();
     assert_eq!(dig.entries.len(), oracle.len());
     assert!(dig.digest_base_seq >= oracle.len() as u64);
 
@@ -1144,7 +1156,7 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
             r3.srv.endpoint(),
             log_hdr,
             Bytes::from(
-                serde_json::to_vec(&CraqFetchMutationLogReq {
+                zulufs_common::encode_compact(&CraqFetchMutationLogReq {
                     chain_id: ChainId(1),
                     chain_epoch: ChainEpoch(2),
                     from_seq: 1,
@@ -1156,7 +1168,7 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
         )
         .await
         .unwrap();
-    let log_resp: CraqFetchMutationLogResp = serde_json::from_slice(&log_raw).unwrap();
+    let log_resp: CraqFetchMutationLogResp = zulufs_common::decode_compact(&log_raw).unwrap();
     assert!(!log_resp.log_expired);
     assert!(log_resp.e4b_cut_seq.is_some());
     assert!(!log_resp.entries.is_empty());
@@ -1211,11 +1223,11 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
         .call_rpc(
             r4.srv.endpoint(),
             hyd_hdr,
-            Bytes::from(serde_json::to_vec(&hyd_req).unwrap()),
+            Bytes::from(zulufs_common::encode_compact(&hyd_req).unwrap()),
         )
         .await
         .unwrap();
-    let hyd_resp: CraqHydrateRedirectResp = serde_json::from_slice(&hyd_raw).unwrap();
+    let hyd_resp: CraqHydrateRedirectResp = zulufs_common::decode_compact(&hyd_raw).unwrap();
     assert!(hyd_resp.committed);
     assert_eq!(hyd_resp.logical_byte_len, patch_off + patch.len() as u32);
 
@@ -1225,7 +1237,7 @@ async fn craq_chaos_linearizability_splice_tail_delete_non_resurrection_and_4a_4
         .call_rpc(
             r4.srv.endpoint(),
             hyd_hdr,
-            Bytes::from(serde_json::to_vec(&hyd_req).unwrap()),
+            Bytes::from(zulufs_common::encode_compact(&hyd_req).unwrap()),
         )
         .await
         .expect_err("duplicate CraqHydrateRedirect must be refused once chunk exists");
@@ -1616,7 +1628,7 @@ async fn craq_4b_slow_learner_250ms_cb_detach_without_blocking_foreground() {
             r2.srv.endpoint(),
             log_hdr,
             Bytes::from(
-                serde_json::to_vec(&CraqFetchMutationLogReq {
+                zulufs_common::encode_compact(&CraqFetchMutationLogReq {
                     chain_id: ChainId(1),
                     chain_epoch: ChainEpoch(1),
                     from_seq: 1,
@@ -1628,7 +1640,7 @@ async fn craq_4b_slow_learner_250ms_cb_detach_without_blocking_foreground() {
         )
         .await
         .unwrap();
-    let log_resp: CraqFetchMutationLogResp = serde_json::from_slice(&log_raw).unwrap();
+    let log_resp: CraqFetchMutationLogResp = zulufs_common::decode_compact(&log_raw).unwrap();
     assert!(
         log_resp.log_expired && log_resp.e4b_cut_seq.is_none(),
         "locally detached 4b learner must be fenced from promotion via log_expired=true"
@@ -1729,7 +1741,7 @@ async fn craq_multihop_overwrite_subslot256k_mid_splice_and_post_delete_recreate
                         inline_data: None,
                         rma_window: Some(win),
                     };
-                    Ok(Bytes::from(serde_json::to_vec(&req).unwrap()))
+                    Ok(Bytes::from(zulufs_common::encode_compact(&req).unwrap()))
                 },
             )
             .await
@@ -2187,11 +2199,11 @@ async fn craq_r4_predecessor_gap_delete_truncate_dup_phase2c_and_torn_multihop_h
         .call_rpc(
             r3.srv.endpoint(),
             hyd_hdr,
-            Bytes::from(serde_json::to_vec(&hyd_req).unwrap()),
+            Bytes::from(zulufs_common::encode_compact(&hyd_req).unwrap()),
         )
         .await
         .expect("retry after torn multi-hop hydration must recover cleanly instead of livelocking");
-    let hyd_resp: CraqHydrateRedirectResp = serde_json::from_slice(&hyd_raw).unwrap();
+    let hyd_resp: CraqHydrateRedirectResp = zulufs_common::decode_compact(&hyd_raw).unwrap();
     assert!(hyd_resp.committed);
     assert_eq!(
         hyd_resp.logical_byte_len,

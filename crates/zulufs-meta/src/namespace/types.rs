@@ -88,16 +88,11 @@ impl Default for NamespaceConfig {
     }
 }
 
-fn default_one() -> u64 {
-    1
-}
-
 /// Persisted monotonic counters inside `g{gid}_state` (`b"X/meta"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamespaceCounters {
     pub next_local_seq: u64,
     pub next_reclaim_task_id: u64,
-    #[serde(default = "default_one")]
     pub next_outbox_op_id: u64,
 }
 
@@ -144,7 +139,6 @@ pub struct InodeOpenState {
     pub write_mode: WriteBufferMode,
     /// Set when a concurrent writer expired while another writer remained open, so the final
     /// writer's `CloseFile`/`SealAndAtomicRename` enqueues `cutoff_seq`-fenced tail cleanup!
-    #[serde(default)]
     pub crashed_writer_pending_trim: bool,
 }
 
@@ -272,24 +266,19 @@ pub enum NamespaceCmd {
         callback_endpoint: Option<String>,
         expected_size: Option<u64>,
         revoked_flushed: Option<(u64, u32)>,
-        #[serde(default)]
         revoked_holder: Option<u64>,
     },
     CloseFile(CloseFileReq),
     Setattr {
         req: SetattrReq,
-        #[serde(default)]
         revoked_flushed: Option<(u64, u32)>,
-        #[serde(default)]
         revoked_holder: Option<u64>,
     },
     Unlink(UnlinkReq),
     Rmdir(RmdirReq),
     Truncate {
         req: TruncateReq,
-        #[serde(default)]
         revoked_flushed: Option<(u64, u32)>,
-        #[serde(default)]
         revoked_holder: Option<u64>,
     },
     ClearPendingZero {

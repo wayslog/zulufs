@@ -298,8 +298,7 @@ impl<'de> Deserialize<'de> for ChunkAllocMap {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::decode(&bytes).map_err(serde::de::Error::custom)
+        crate::codec::deserialize_bytes_with(deserializer, Self::decode)
     }
 }
 
@@ -495,8 +494,7 @@ impl<'de> Deserialize<'de> for InodeAttr {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::decode(&bytes).map_err(serde::de::Error::custom)
+        crate::codec::deserialize_bytes_with(deserializer, Self::decode)
     }
 }
 
@@ -558,7 +556,6 @@ impl<'de> Deserialize<'de> for DirEntry {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::decode(&bytes).map_err(serde::de::Error::custom)
+        crate::codec::deserialize_bytes_with(deserializer, Self::decode)
     }
 }

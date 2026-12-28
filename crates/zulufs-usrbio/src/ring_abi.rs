@@ -26,7 +26,7 @@ pub const DEFAULT_SQ_CAPACITY: u32 = 128;
 pub const DEFAULT_CQ_CAPACITY: u32 = 128;
 pub const DEFAULT_READ_SLABS: u32 = 16;
 pub const DEFAULT_WRITE_SLABS: u32 = 16;
-/// Default per-slab payload size (`256 KiB` — fits control JSON + `64 KiB`/`256 KiB` data bursts
+/// Default per-slab payload size (`256 KiB` — fits compact control payloads + `64 KiB`/`256 KiB` data bursts
 /// while keeping per-session `/dev/shm` footprint lean under 16-worker chaos tests).
 pub const DEFAULT_SLAB_SIZE: u32 = 256 * 1024;
 

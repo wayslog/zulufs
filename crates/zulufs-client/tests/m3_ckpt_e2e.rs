@@ -692,7 +692,7 @@ async fn e2e_hedged_reader_slow_replica_hedging_degraded_avoidance_and_crc_failo
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let req: StorageReadChunkReq = serde_json::from_slice(&raw).unwrap();
+                let req: StorageReadChunkReq = zulufs_common::decode_compact(&raw).unwrap();
                 let mut cs = zulufs_common::WireWriteChecksums {
                     head_edge_crc32c: None,
                     interior_block_crc32c: zulufs_common::compute_subblock_crc_vec(&payload),
@@ -710,7 +710,7 @@ async fn e2e_hedged_reader_slow_replica_hedging_degraded_avoidance_and_crc_failo
                     inline_data: Some(payload),
                     checksums: Some(cs),
                 };
-                Ok(Bytes::from(serde_json::to_vec(&resp).unwrap()))
+                Ok(zulufs_common::encode_compact_bytes(&resp).unwrap())
             })
         }
     }

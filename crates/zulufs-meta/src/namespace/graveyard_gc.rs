@@ -41,8 +41,7 @@ pub(crate) async fn fetch_chain_table(
         return Ok(local_ct);
     }
     if let Some(ep) = placement.leader_endpoint() {
-        let payload = serde_json::to_vec(&GetChainTableReq { min_epoch: None })
-            .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let payload = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::PlacementGetChainTable as u16,
             0,
@@ -53,7 +52,7 @@ pub(crate) async fn fetch_chain_table(
             0,
         );
         if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = serde_json::from_slice::<GetChainTableResp>(&bytes)
+            && let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(&bytes)
         {
             return Ok(resp.chain_table);
         }
@@ -77,10 +76,9 @@ pub(crate) async fn fetch_alloc_view(
         return Ok(view);
     }
     if let Some(ep) = placement.leader_endpoint() {
-        let payload = serde_json::to_vec(&GetAllocViewReq {
+        let payload = zulufs_common::encode_compact(&GetAllocViewReq {
             alloc_view_id: view_id,
-        })
-        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        })?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::PlacementGetAllocView as u16,
             0,
@@ -91,7 +89,7 @@ pub(crate) async fn fetch_alloc_view(
             0,
         );
         if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = serde_json::from_slice::<GetAllocViewResp>(&bytes)
+            && let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(&bytes)
         {
             return Ok(resp.alloc_view);
         }
@@ -116,8 +114,7 @@ pub(crate) async fn resolve_current_chain<K: KvEngine>(
     if check_override {
         let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);
         if let Some(raw) = kv.get(state_cf, &key).await? {
-            let rec: ChunkStripeRecord =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let rec: ChunkStripeRecord = zulufs_common::decode_compact(&raw)?;
             return Ok(rec.current_chain);
         }
     }
@@ -140,8 +137,7 @@ async fn resolve_all_chunk_chains<K: KvEngine>(
     if has_overrides {
         let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);
         if let Some(raw) = kv.get(state_cf, &key).await? {
-            let rec: ChunkStripeRecord =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let rec: ChunkStripeRecord = zulufs_common::decode_compact(&raw)?;
             chains.push(rec.current_chain);
             for h in rec.historical_chains {
                 if !chains.contains(&h) {
@@ -193,7 +189,7 @@ pub(crate) async fn send_storage_delete(
         chunk_id,
         cutoff_truncate_seq,
     };
-    let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let payload = zulufs_common::encode_compact(&req)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageDeleteChunk as u16,
         0,
@@ -246,7 +242,7 @@ pub(crate) async fn send_storage_truncate(
         new_len,
         truncate_seq,
     };
-    let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let payload = zulufs_common::encode_compact(&req)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageTruncateChunk as u16,
         0,
@@ -299,7 +295,7 @@ async fn send_storage_tombstone(
             new_chain_id: new_chain,
             freeze_only: false,
         };
-        let payload = serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let payload = zulufs_common::encode_compact(&req)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageTombstoneRedirected as u16,
             0,
@@ -346,8 +342,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
 
     // 1. Drain `GraveyardInode` records (`b"G/"`).
     for (_k, v) in grave_rows {
-        let rec: GraveyardInodeRecord =
-            serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let rec: GraveyardInodeRecord = zulufs_common::decode_compact(&v)?;
         let chunk_indices: Vec<u32> = match &rec.alloc_map {
             ChunkAllocMap::Dense { chunk_count } => (0..*chunk_count).collect(),
             ChunkAllocMap::Sparse(bm) => bm.iter().collect(),
@@ -410,8 +405,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
     let mut remaining_by_cutoff: std::collections::HashMap<(zulufs_common::InodeId, u32), usize> =
         std::collections::HashMap::new();
     for (_k, v) in task_rows {
-        let task: DeferredReclaimTask =
-            serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let task: DeferredReclaimTask = zulufs_common::decode_compact(&v)?;
         if let DeferredReclaimTask::DeleteChunkIfSeqLt {
             inode_id,
             cutoff_truncate_seq,

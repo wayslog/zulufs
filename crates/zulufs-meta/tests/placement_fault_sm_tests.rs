@@ -81,7 +81,7 @@ fn rfc7196_fixed_point_decay_stagger_and_correlated_bounce() {
             3_000,
         )
         .unwrap();
-    let resp: CompleteProbationResp = serde_json::from_slice(&raw).unwrap();
+    let resp: CompleteProbationResp = zulufs_common::decode_compact(&raw).unwrap();
     assert!(!resp.attached);
     assert!(resp.retry_after_ms > 0);
 
@@ -96,7 +96,7 @@ fn rfc7196_fixed_point_decay_stagger_and_correlated_bounce() {
             303_000,
         )
         .unwrap();
-    let resp2: CompleteProbationResp = serde_json::from_slice(&raw2).unwrap();
+    let resp2: CompleteProbationResp = zulufs_common::decode_compact(&raw2).unwrap();
     assert!(resp2.attached);
     assert_eq!(
         resp2.chain_table.chains[&ChainId(1)].tail_learner,
@@ -175,7 +175,7 @@ fn lastsrv_preemption_and_zero_active_head_reformation() {
             11_500,
         )
         .unwrap();
-    let resp_big: CompleteProbationResp = serde_json::from_slice(&raw_big).unwrap();
+    let resp_big: CompleteProbationResp = zulufs_common::decode_compact(&raw_big).unwrap();
     assert!(!resp_big.attached);
 
     // Once residual < 64 MiB, `< 2`-replica `LASTSRV` preemption skips cooldown and attaches `4b`!
@@ -189,7 +189,7 @@ fn lastsrv_preemption_and_zero_active_head_reformation() {
             11_600,
         )
         .unwrap();
-    let resp_ok: CompleteProbationResp = serde_json::from_slice(&raw_ok).unwrap();
+    let resp_ok: CompleteProbationResp = zulufs_common::decode_compact(&raw_ok).unwrap();
     assert!(resp_ok.attached);
     assert_eq!(
         resp_ok.chain_table.chains[&ChainId(1)].tail_learner,
@@ -525,7 +525,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
             2_000,
         )
         .unwrap();
-    let resp_enospc: ReportFatalIoResp = serde_json::from_slice(&raw_enospc).unwrap();
+    let resp_enospc: ReportFatalIoResp = zulufs_common::decode_compact(&raw_enospc).unwrap();
     assert!(!resp_enospc.fenced);
     assert_eq!(
         resp_enospc.chain_table.targets[&TargetId(1)].state,
@@ -544,7 +544,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
             2_500,
         )
         .unwrap();
-    let resp_eio: ReportFatalIoResp = serde_json::from_slice(&raw_eio).unwrap();
+    let resp_eio: ReportFatalIoResp = zulufs_common::decode_compact(&raw_eio).unwrap();
     assert!(resp_eio.fenced);
     assert_eq!(
         resp_eio.chain_table.targets[&TargetId(5)].state,
@@ -613,7 +613,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        !serde_json::from_slice::<TryPivotRebuildResp>(&g3_raw)
+        !zulufs_common::decode_compact::<TryPivotRebuildResp>(&g3_raw)
             .unwrap()
             .pivoted
     );
@@ -633,7 +633,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        !serde_json::from_slice::<TryPivotRebuildResp>(&g2_raw)
+        !zulufs_common::decode_compact::<TryPivotRebuildResp>(&g2_raw)
             .unwrap()
             .pivoted
     );
@@ -653,7 +653,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        !serde_json::from_slice::<TryPivotRebuildResp>(&g4_raw)
+        !zulufs_common::decode_compact::<TryPivotRebuildResp>(&g4_raw)
             .unwrap()
             .pivoted
     );
@@ -673,7 +673,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        serde_json::from_slice::<TryPivotRebuildResp>(&ok_raw)
+        zulufs_common::decode_compact::<TryPivotRebuildResp>(&ok_raw)
             .unwrap()
             .pivoted
     );
@@ -703,7 +703,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        !serde_json::from_slice::<TryPivotRebuildResp>(&g1_raw)
+        !zulufs_common::decode_compact::<TryPivotRebuildResp>(&g1_raw)
             .unwrap()
             .pivoted
     );
@@ -720,7 +720,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        serde_json::from_slice::<CompleteProbationResp>(&cp1)
+        zulufs_common::decode_compact::<CompleteProbationResp>(&cp1)
             .unwrap()
             .attached
     );
@@ -736,7 +736,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
             672_000,
         )
         .unwrap();
-    let det: DetachTailLearnerResp = serde_json::from_slice(&det_raw).unwrap();
+    let det: DetachTailLearnerResp = zulufs_common::decode_compact(&det_raw).unwrap();
     assert!(det.detached);
     assert!(det.chain_table.chains[&ChainId(1)].chain_epoch > ep_before_detach);
     assert_eq!(
@@ -762,7 +762,7 @@ fn fatal_io_escalation_detach_and_four_gate_pivot() {
         )
         .unwrap();
     assert!(
-        serde_json::from_slice::<CompleteProbationResp>(&cp2)
+        zulufs_common::decode_compact::<CompleteProbationResp>(&cp2)
             .unwrap()
             .attached
     );
@@ -1130,7 +1130,7 @@ async fn worker_stall_withholds_lease_and_cas_override_rejects_conflict() {
             4_000,
         )
         .unwrap();
-    let cp_resp: CompleteProbationResp = serde_json::from_slice(&cp_raw).unwrap();
+    let cp_resp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
     assert!(cp_resp.attached);
     assert_eq!(
         fsm_zero.snapshot_state().chain_table.chains[&ChainId(1)].tail_learner,

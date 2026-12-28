@@ -188,7 +188,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 leases.seeded_term = term;
                 leases.expiries_ms.clear();
                 for (_k, v) in persisted_sessions {
-                    if let Ok(rec) = serde_json::from_slice::<ClientSessionRecord>(&v) {
+                    if let Ok(rec) = zulufs_common::decode_compact::<ClientSessionRecord>(&v) {
                         leases
                             .expiries_ms
                             .insert(rec.session_id, now_ms.saturating_add(grace));
@@ -237,7 +237,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         cmd: NamespaceCmd,
     ) -> zulufs_common::Result<Vec<u8>> {
-        let payload = serde_json::to_vec(&cmd).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let payload = zulufs_common::encode_compact(&cmd)?;
         let req = MetaRaftRequest {
             proposed_ts_ms: now_wall_ms(),
             payload,
@@ -260,7 +260,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     pub async fn mkdir(&self, req: MkdirReq) -> zulufs_common::Result<InodeAttrResp> {
         let raw = self.propose_internal(NamespaceCmd::Mkdir(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn create(&self, req: CreateReq) -> zulufs_common::Result<OpenFileResp> {
@@ -271,7 +271,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let now_ms = self.ensure_term_seeded().await?;
             self.touch_session_lease(sess_id, now_ms);
         }
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     /// Executes `OpenFile` with non-blocking Leader-side `FlushWriteBuffer` / `RevokeWriteBuffer`
@@ -308,7 +308,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let post_ms = self.leases.lock().now_mono_ms();
                 self.touch_session_lease(req.session_id, post_ms.max(now_ms));
             }
-            return serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()));
+            return zulufs_common::decode_compact(&raw);
         }
 
         // Write open: loop to close any TOCTOU window where another session acquired
@@ -356,8 +356,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         let post_ms = self.leases.lock().now_mono_ms();
                         self.touch_session_lease(req.session_id, post_ms.max(now_ms));
                     }
-                    return serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    return zulufs_common::decode_compact(&raw);
                 }
                 Err(ZulufsError::LockConflict(msg))
                     if msg.starts_with("BUFFER_REVOKE_REQUIRED:") =>
@@ -433,14 +432,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let (op, payload) = if revoke {
                 (
                     RpcOpCode::ClientRevokeWriteBuffer,
-                    serde_json::to_vec(&RevokeWriteBufferReq { inode_id })
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    zulufs_common::encode_compact(&RevokeWriteBufferReq { inode_id })?,
                 )
             } else {
                 (
                     RpcOpCode::ClientFlushWriteBuffer,
-                    serde_json::to_vec(&FlushWriteBufferReq { inode_id })
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                    zulufs_common::encode_compact(&FlushWriteBufferReq { inode_id })?,
                 )
             };
             let hdr =
@@ -453,10 +450,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .unwrap_or_else(|_| Err(ZulufsError::TransportClosed("callback timeout".into())))
             {
                 if revoke {
-                    if let Ok(r) = serde_json::from_slice::<RevokeWriteBufferResp>(&resp_bytes) {
+                    if let Ok(r) =
+                        zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
+                    {
                         return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                     }
-                } else if let Ok(r) = serde_json::from_slice::<FlushWriteBufferResp>(&resp_bytes) {
+                } else if let Ok(r) =
+                    zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
+                {
                     return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                 }
             }
@@ -529,14 +530,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let (op, payload) = if revoke {
                     (
                         RpcOpCode::ClientRevokeWriteBuffer,
-                        serde_json::to_vec(&RevokeWriteBufferReq { inode_id })
-                            .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                        zulufs_common::encode_compact(&RevokeWriteBufferReq { inode_id })?,
                     )
                 } else {
                     (
                         RpcOpCode::ClientFlushWriteBuffer,
-                        serde_json::to_vec(&FlushWriteBufferReq { inode_id })
-                            .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                        zulufs_common::encode_compact(&FlushWriteBufferReq { inode_id })?,
                     )
                 };
                 let hdr =
@@ -549,12 +548,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .unwrap_or_else(|_| Err(ZulufsError::TransportClosed("callback timeout".into())))
                 {
                     if revoke {
-                        if let Ok(r) = serde_json::from_slice::<RevokeWriteBufferResp>(&resp_bytes)
+                        if let Ok(r) =
+                            zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
                         {
                             return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                         }
                     } else if let Ok(r) =
-                        serde_json::from_slice::<FlushWriteBufferResp>(&resp_bytes)
+                        zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
                     {
                         return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                     }
@@ -709,8 +709,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
-                    return serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    return zulufs_common::decode_compact(&raw);
                 }
                 Err(ZulufsError::LockConflict(msg)) => {
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
@@ -888,8 +887,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
-                    return serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    return zulufs_common::decode_compact(&raw);
                 }
                 Err(ZulufsError::LockConflict(msg)) => {
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
@@ -1279,7 +1277,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     pub async fn symlink(&self, req: SymlinkReq) -> zulufs_common::Result<InodeAttrResp> {
         let raw = self.propose_internal(NamespaceCmd::Symlink(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn readlink(&self, req: ReadlinkReq) -> zulufs_common::Result<ReadlinkResp> {
@@ -1316,7 +1314,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             && req.new_parent.home_shard() == self_shard
         {
             let raw = self.propose_internal(NamespaceCmd::Link(req)).await?;
-            return serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()));
+            return zulufs_common::decode_compact(&raw);
         }
 
         let ga: GetattrResp = if req.inode_id.home_shard() == self_shard {
@@ -1425,7 +1423,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::ReserveChunks(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn record_chunk_stripe_override(
@@ -1446,8 +1444,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
         let override_chain = match self.kv.get(self.cfs.state_cf, &key).await? {
             Some(raw) => {
-                let rec: ChunkStripeRecord =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let rec: ChunkStripeRecord = zulufs_common::decode_compact(&raw)?;
                 Some(rec.current_chain)
             }
             None => None,
@@ -1475,7 +1472,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let now_ms = self.ensure_term_seeded().await?;
             self.refresh_existing_session_lease(sess_id, now_ms);
         }
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn seal_and_atomic_rename(
@@ -1509,7 +1506,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let now_ms = self.ensure_term_seeded().await?;
                 self.refresh_existing_session_lease(sess_id, now_ms);
             }
-            return serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()));
+            return zulufs_common::decode_compact(&raw);
         }
 
         // Cross-shard / split-directory `SealAndAtomicRename` (`R2 P1-4`):
@@ -1728,8 +1725,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 "no registered endpoints for NamespaceGroup shard {target_shard:?}"
             ))
         })?;
-        let payload =
-            Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = Bytes::from(zulufs_common::encode_compact(req)?);
         let flags = if mutating {
             zulufs_common::WIRE_FLAG_MUTATING
         } else {
@@ -1762,12 +1758,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .with_target_shard(target_shard);
                 match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
                     Ok(bytes) => {
-                        if bytes.is_empty() {
-                            return serde_json::from_slice(b"null")
-                                .map_err(|e| ZulufsError::Codec(e.to_string()));
-                        }
-                        return serde_json::from_slice(&bytes)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()));
+                        return zulufs_common::decode_compact_or_empty_unit(&bytes);
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),
@@ -1837,8 +1828,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::PreShardDir(req.clone()))
             .await?;
-        let dir_meta: DirMeta =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let dir_meta: DirMeta = zulufs_common::decode_compact(&raw)?;
         let self_shard = self.fsm.config().home_shard;
         for part in &dir_meta.partitions {
             if part.owner_shard != self_shard {
@@ -1982,7 +1972,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::FreezeSubrange(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn install_partition_entries(
@@ -1992,7 +1982,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::InstallPartitionEntries(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn commit_partition_split(
@@ -2002,7 +1992,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::CommitPartitionSplit(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn apply_outbox_op(
@@ -2022,7 +2012,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::FreezeEmptyPartition(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn unfreeze_partition(
@@ -2043,8 +2033,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::SetDirQuota(req))
             .await?;
-        let quota: zulufs_common::DirQuota =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let quota: zulufs_common::DirQuota = zulufs_common::decode_compact(&raw)?;
         // Propagate `quota_root_ino` to all remote partitions of an already-split directory (`R1 P1-2`).
         let self_shard = self.fsm.config().home_shard;
         if let Ok(Some(dm)) = self
@@ -2094,7 +2083,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let rows = self.kv.scan_prefix(self.cfs.state_cf, PREFIX_TRASH).await?;
         let mut items = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            if let Ok(rec) = serde_json::from_slice::<zulufs_common::TrashRecord>(&v) {
+            if let Ok(rec) = zulufs_common::decode_compact::<zulufs_common::TrashRecord>(&v) {
                 items.push(rec);
             }
         }
@@ -2108,7 +2097,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::RestoreTrash(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn purge_trash(
@@ -2116,7 +2105,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::PurgeTrashReq,
     ) -> zulufs_common::Result<zulufs_common::PurgeTrashResp> {
         let raw = self.propose_internal(NamespaceCmd::PurgeTrash(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn list_inodes(&self) -> zulufs_common::Result<zulufs_common::ListInodesResp> {
@@ -2154,7 +2143,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::CrossShardRenameCommit(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn run_outbox_delivery_pass(&self) -> zulufs_common::Result<usize> {
@@ -2167,7 +2156,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?;
         let mut delivered = 0usize;
         for (_k, v) in rows {
-            let Ok(item) = serde_json::from_slice::<zulufs_common::CrossShardOutboxItem>(&v) else {
+            let Ok(item) = zulufs_common::decode_compact::<zulufs_common::CrossShardOutboxItem>(&v)
+            else {
                 continue;
             };
             let op_id = item.op_id;
@@ -2200,7 +2190,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .scan_prefix(self.cfs.state_cf, PREFIX_SPLIT_INTENT)
             .await?
         {
-            if let Ok(intent) = serde_json::from_slice::<SplitIntentRecord>(&v)
+            if let Ok(intent) = zulufs_common::decode_compact::<SplitIntentRecord>(&v)
                 && now_ms >= intent.expires_at_ms
             {
                 let _ = self
@@ -2220,7 +2210,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .scan_prefix(self.cfs.state_cf, PREFIX_RENAME_INTENT)
             .await?
         {
-            if let Ok(intent) = serde_json::from_slice::<RenameIntentRecord>(&v)
+            if let Ok(intent) = zulufs_common::decode_compact::<RenameIntentRecord>(&v)
                 && now_ms >= intent.expires_at_ms
             {
                 let dst_h16 = dir_name_hash16(intent.dst_name.as_bytes());
@@ -2317,7 +2307,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?
             .into_iter()
             .any(|(_k, v)| {
-                serde_json::from_slice::<zulufs_common::TrashRecord>(&v)
+                zulufs_common::decode_compact::<zulufs_common::TrashRecord>(&v)
                     .is_ok_and(|r| now_ms >= r.expires_at_ms)
             });
         if has_expired_trash

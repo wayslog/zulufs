@@ -47,8 +47,7 @@ impl RpcHandler for TestStorageHandler {
                         DedupDecision::Replay(cached) => return Ok(cached),
                         DedupDecision::Execute(g) => g,
                     };
-                    let desc: RmaWindowDesc = serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let desc: RmaWindowDesc = zulufs_common::decode_compact(&payload)?;
                     let pulled = ctx
                         .rma
                         .rma_read_from_remote(ctx.peer_instance_id, desc, 0, desc.len)
@@ -60,8 +59,7 @@ impl RpcHandler for TestStorageHandler {
                     Ok(resp)
                 }
                 Some(RpcOpCode::StorageReadChunk) => {
-                    let desc: RmaWindowDesc = serde_json::from_slice(&payload)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let desc: RmaWindowDesc = zulufs_common::decode_compact(&payload)?;
                     let pattern = vec![0xA5u8; desc.len as usize];
                     ctx.rma
                         .rma_write_to_remote(ctx.peer_instance_id, desc, 0, Bytes::from(pattern))
@@ -219,7 +217,7 @@ async fn dual_mode_rma_to_tcp_failover_under_500ms_quarantines_both_read_and_wri
             hdr_w,
             RmaBufferOwner::ReadOnly(wslice),
             65536,
-            |desc| Ok(Bytes::from(serde_json::to_vec(&desc).unwrap())),
+            |desc| Ok(zulufs_common::encode_compact_bytes(&desc).unwrap()),
         )
         .await
         .expect("healthy RMA write");
@@ -269,7 +267,7 @@ async fn dual_mode_rma_to_tcp_failover_under_500ms_quarantines_both_read_and_wri
                 hdr,
                 RmaBufferOwner::ReadOnly(wslice2),
                 128 * 1024,
-                |desc| Ok(Bytes::from(serde_json::to_vec(&desc).unwrap())),
+                |desc| Ok(zulufs_common::encode_compact_bytes(&desc).unwrap()),
             )
             .await
     });
@@ -292,7 +290,7 @@ async fn dual_mode_rma_to_tcp_failover_under_500ms_quarantines_both_read_and_wri
                 hdr,
                 RmaBufferOwner::WriteOnly(rbuf),
                 64 * 1024,
-                |desc| Ok(Bytes::from(serde_json::to_vec(&desc).unwrap())),
+                |desc| Ok(zulufs_common::encode_compact_bytes(&desc).unwrap()),
             )
             .await
     });
@@ -406,7 +404,7 @@ async fn tcp_reconnect_preserves_monotonic_request_ids_without_dedup_collision()
     );
     let (r1, _) = dual
         .call_rpc_with_rma(&addr1, hdr, RmaBufferOwner::ReadOnly(s1), 4096, |desc| {
-            Ok(Bytes::from(serde_json::to_vec(&desc).unwrap()))
+            Ok(zulufs_common::encode_compact_bytes(&desc).unwrap())
         })
         .await
         .expect("write 1");
@@ -433,7 +431,7 @@ async fn tcp_reconnect_preserves_monotonic_request_ids_without_dedup_collision()
     let s2 = b2.freeze_len(4096).unwrap();
     let (r2, _) = dual
         .call_rpc_with_rma(&addr2, hdr, RmaBufferOwner::ReadOnly(s2), 4096, |desc| {
-            Ok(Bytes::from(serde_json::to_vec(&desc).unwrap()))
+            Ok(zulufs_common::encode_compact_bytes(&desc).unwrap())
         })
         .await
         .expect("write 2");
@@ -487,7 +485,7 @@ async fn dual_lane_control_latency_not_blocked_by_bulk_rma() {
                 hdr,
                 RmaBufferOwner::WriteOnly(rbuf),
                 2 * 1024 * 1024,
-                |desc| Ok(Bytes::from(serde_json::to_vec(&desc).unwrap())),
+                |desc| Ok(zulufs_common::encode_compact_bytes(&desc).unwrap()),
             )
             .await
     });
@@ -607,7 +605,7 @@ async fn cancelled_rma_rpc_releases_quarantined_slab_after_async_fence() {
                 hdr,
                 RmaBufferOwner::WriteOnly(rbuf),
                 64 * 1024,
-                |desc| Ok(Bytes::from(serde_json::to_vec(&desc).unwrap())),
+                |desc| Ok(zulufs_common::encode_compact_bytes(&desc).unwrap()),
             )
             .await;
     });

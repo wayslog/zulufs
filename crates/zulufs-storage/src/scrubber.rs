@@ -88,8 +88,7 @@ impl<K: KvEngine> BackgroundScrubber<K> {
                 chunks_checked += 1;
                 apply_chunk_bits(&mut expected_live, SliceId(meta.slice_id), &meta)?;
             } else if key.starts_with(DIRTY_SHADOW_PREFIX) {
-                let dsh: DirtyShadowRecord =
-                    serde_json::from_slice(val).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let dsh: DirtyShadowRecord = zulufs_common::decode_compact(val)?;
                 apply_slot_bits(
                     &mut expected_live,
                     SliceId(dsh.slice_id),

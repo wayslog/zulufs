@@ -132,7 +132,7 @@ async fn flush_batch(
         chain_epoch,
         chunk_ids: unique_ids,
     };
-    let payload = match serde_json::to_vec(&req) {
+    let payload = match zulufs_common::encode_compact(&req) {
         Ok(b) => Bytes::from(b),
         Err(e) => {
             let msg = e.to_string();
@@ -154,7 +154,7 @@ async fn flush_batch(
     .with_chain_scope(chain_id, chain_epoch, false);
 
     match transport.call_rpc(&tail_ep, hdr, payload).await {
-        Ok(raw) => match serde_json::from_slice::<CraqQueryCommittedVersionResp>(&raw) {
+        Ok(raw) => match zulufs_common::decode_compact::<CraqQueryCommittedVersionResp>(&raw) {
             Ok(resp) => {
                 let by_id: HashMap<ChunkId, CraqCommittedVersionItem> =
                     resp.items.into_iter().map(|it| (it.chunk_id, it)).collect();
