@@ -22,6 +22,8 @@ use tokio::task::JoinHandle;
 use zulufs_common::{KvNamespaceId, Result, ZulufsError};
 use zulufs_usrbio::UsrbioDaemon;
 
+use crate::csi::node::{validate_clean_absolute_path, validate_mount_subpath};
+
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const SERVER_CONN_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
@@ -169,9 +171,12 @@ impl MountControlServer {
                         match res {
                             Ok((stream, _addr)) => {
                                 let d = Arc::clone(&daemon);
-                                let flight = Arc::clone(&in_flight_bg);
+                                // Acquire the owned read guard BEFORE spawning so `stop_without_unlink`
+                                // and `shutdown` strictly wait for EVERY accepted connection even if
+                                // shutdown fires before the spawned task is first polled.
+                                let guard = Arc::clone(&in_flight_bg).read_owned().await;
                                 tokio::spawn(async move {
-                                    let _guard = flight.read().await;
+                                    let _guard = guard;
                                     let _ = tokio::time::timeout(
                                         SERVER_CONN_IO_TIMEOUT,
                                         handle_control_conn(stream, d),
@@ -250,25 +255,48 @@ async fn handle_control_conn(
                 mount_subpath,
                 kv_namespace_id,
                 readonly,
-            }) => match daemon.add_bound_listener_with_readonly(
-                sock_path,
-                mount_subpath,
-                kv_namespace_id,
-                readonly,
-            ) {
-                Ok(()) => MountControlResponse::Ok { removed: None },
-                Err(err) => {
-                    let (code, message) = error_code_and_message(&err);
-                    MountControlResponse::Err {
-                        code: code.into(),
-                        message,
+            }) => {
+                let res =
+                    validate_clean_absolute_path(&sock_path, "sock_path").and_then(|clean_sock| {
+                        let _ = validate_mount_subpath(&mount_subpath)?;
+                        if kv_namespace_id.0 == 0 {
+                            return Err(ZulufsError::InvalidArgument(
+                                "kv_namespace_id must be non-zero".into(),
+                            ));
+                        }
+                        daemon.add_bound_listener_with_readonly(
+                            clean_sock,
+                            mount_subpath,
+                            kv_namespace_id,
+                            readonly,
+                        )
+                    });
+                match res {
+                    Ok(()) => MountControlResponse::Ok { removed: None },
+                    Err(err) => {
+                        let (code, message) = error_code_and_message(&err);
+                        MountControlResponse::Err {
+                            code: code.into(),
+                            message,
+                        }
                     }
                 }
-            },
+            }
             Ok(MountControlRequest::RemoveBoundListener { sock_path }) => {
-                let removed = UsrbioDaemon::remove_bound_listener(&daemon, &sock_path);
-                MountControlResponse::Ok {
-                    removed: Some(removed),
+                match validate_clean_absolute_path(&sock_path, "sock_path") {
+                    Ok(clean_sock) => {
+                        let removed = UsrbioDaemon::remove_bound_listener(&daemon, &clean_sock);
+                        MountControlResponse::Ok {
+                            removed: Some(removed),
+                        }
+                    }
+                    Err(err) => {
+                        let (code, message) = error_code_and_message(&err);
+                        MountControlResponse::Err {
+                            code: code.into(),
+                            message,
+                        }
+                    }
                 }
             }
             Err(err) => MountControlResponse::Err {
@@ -304,7 +332,9 @@ impl MountControlClient {
         Self {
             ctl_sock,
             add_retry_window: Duration::from_secs(5),
-            remove_retry_window: Duration::from_millis(500),
+            // Must exceed `zulufs-mount`'s 1 s SIGHUP drain window so `RemoveBoundListener`
+            // never prematurely assumes a crash during a planned live upgrade.
+            remove_retry_window: Duration::from_secs(2),
             io_timeout: Duration::from_secs(5),
         }
     }
@@ -367,6 +397,12 @@ impl MountControlClient {
                     }
                 }
                 Err(err) if Self::is_transient_connect_err(&err) => err,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "permission denied connecting zulufs-mount control socket {}: {err}",
+                        self.ctl_sock.display()
+                    )));
+                }
                 Err(err) => {
                     return Err(ZulufsError::TransportClosed(format!(
                         "failed to connect zulufs-mount control socket {}: {err}",

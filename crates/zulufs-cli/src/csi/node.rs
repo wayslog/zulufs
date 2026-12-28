@@ -441,23 +441,36 @@ impl CsiNodeService {
         let _in_flight = self.acquire_in_flight(&req.staging_target_path)?;
         let clean_subpath = validate_mount_subpath(&req.mount_subpath)?;
 
-        if let Some(existing) = self.staged.lock().get(&req.volume_id).cloned()
-            && (existing.staging_target_path != req.staging_target_path
-                || existing.mount_subpath != req.mount_subpath
-                || existing.kv_namespace_id != req.kv_namespace_id)
         {
-            return Err(ZulufsError::AlreadyExists(format!(
-                "volume '{}' is already staged at {} with conflicting path or volume context",
-                req.volume_id,
-                existing.staging_target_path.display()
-            )));
+            let staged = self.staged.lock();
+            if let Some(existing) = staged.get(&req.volume_id)
+                && (existing.staging_target_path != req.staging_target_path
+                    || existing.mount_subpath != req.mount_subpath
+                    || existing.kv_namespace_id != req.kv_namespace_id)
+            {
+                return Err(ZulufsError::AlreadyExists(format!(
+                    "volume '{}' is already staged at {} with conflicting path or volume context",
+                    req.volume_id,
+                    existing.staging_target_path.display()
+                )));
+            }
+            if let Some(other) = staged.values().find(|e| {
+                e.staging_target_path == req.staging_target_path && e.volume_id != req.volume_id
+            }) {
+                return Err(ZulufsError::AlreadyExists(format!(
+                    "staging_target_path {} is already staged for volume '{}'",
+                    req.staging_target_path.display(),
+                    other.volume_id
+                )));
+            }
         }
 
+        let mut stage_was_mounted = false;
         if let Some(ctx) = &self.bind_ctx {
             ensure_shared_fuse_mounted(ctx)?;
             let source_subpath =
                 ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
-            let stage_was_mounted = ctx.mounter.is_mountpoint(&req.staging_target_path)?;
+            stage_was_mounted = ctx.mounter.is_mountpoint(&req.staging_target_path)?;
             if stage_was_mounted {
                 if !ctx
                     .mounter
@@ -485,7 +498,29 @@ impl CsiNodeService {
             ensure_unmounted_target_dir(&req.staging_target_path)?;
         }
 
-        self.staged.lock().insert(req.volume_id.clone(), req);
+        let conflict = {
+            let mut staged = self.staged.lock();
+            if let Some(existing) = staged.get(&req.volume_id)
+                && (existing.staging_target_path != req.staging_target_path
+                    || existing.mount_subpath != req.mount_subpath
+                    || existing.kv_namespace_id != req.kv_namespace_id)
+            {
+                Some(format!(
+                    "volume '{}' is already staged at {} with conflicting path or volume context",
+                    req.volume_id,
+                    existing.staging_target_path.display()
+                ))
+            } else {
+                staged.insert(req.volume_id.clone(), req.clone());
+                None
+            }
+        };
+        if let Some(msg) = conflict {
+            if !stage_was_mounted && let Some(ctx) = &self.bind_ctx {
+                let _ = ctx.mounter.unmount(&req.staging_target_path);
+            }
+            return Err(ZulufsError::AlreadyExists(msg));
+        }
         Ok(())
     }
 
@@ -513,7 +548,13 @@ impl CsiNodeService {
         }
 
         if let Some(ctx) = &self.bind_ctx {
-            ctx.mounter.unmount(&staging_path)?;
+            match ctx.mounter.unmount(&staging_path) {
+                Ok(()) => {}
+                Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+                    ctx.mounter.detach_unmount(&staging_path)?;
+                }
+                Err(err) => return Err(err),
+            }
         }
         {
             let mut staged = self.staged.lock();
@@ -793,6 +834,16 @@ impl CsiNodeService {
         let _in_flight = self.acquire_in_flight(&target_path)?;
 
         let rec = self.published.lock().get(&target_path).cloned();
+        if let Some(ref r) = rec
+            && r.volume_id != req.volume_id
+        {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "target_path {} is published for volume '{}', not '{}'",
+                target_path.display(),
+                r.volume_id,
+                req.volume_id
+            )));
+        }
 
         if let Some(ctx) = &self.bind_ctx {
             let (target_sock_mount, host_sock) = match rec {
@@ -824,7 +875,13 @@ impl CsiNodeService {
             if need_detach {
                 ctx.mounter.detach_unmount(&target_path)?;
             } else {
-                ctx.mounter.unmount(&target_path)?;
+                match ctx.mounter.unmount(&target_path) {
+                    Ok(()) => {}
+                    Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+                        ctx.mounter.detach_unmount(&target_path)?;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             self.published.lock().remove(&target_path);
             let _ = std::fs::remove_dir(&target_path);

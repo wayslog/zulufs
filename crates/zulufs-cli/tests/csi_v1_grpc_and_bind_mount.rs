@@ -2851,6 +2851,38 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
                 eprintln!("unmount on trailing symlink unmounted parent dst_rw!");
                 return 34;
             }
+            let _ = std::fs::remove_file(&spoof_link);
+
+            // 3b. Single-file bind-mount of a real AF_UNIX socket (`S_IFSOCK`) onto a 0-byte
+            //     regular placeholder via `O_PATH | O_NOFOLLOW` + clean `UMOUNT_NOFOLLOW` unmount.
+            let real_sock = tmp.path().join("pod.sock");
+            let _unix_listener = match std::os::unix::net::UnixListener::bind(&real_sock) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("UnixListener::bind failed: {e}");
+                    return 35;
+                }
+            };
+            let placeholder = dst_rw.join("usrbio.sock");
+            if std::fs::write(&placeholder, b"").is_err() {
+                return 36;
+            }
+            if let Err(e) = m.bind_mount(&real_sock, &placeholder, false) {
+                eprintln!("bind_mount AF_UNIX socket failed: {e}");
+                return 37;
+            }
+            if m.is_mountpoint(&placeholder).ok() != Some(true) {
+                eprintln!("bound socket placeholder not detected as mountpoint");
+                return 38;
+            }
+            if let Err(e) = m.unmount(&placeholder) {
+                eprintln!("unmount socket placeholder failed: {e}");
+                return 39;
+            }
+            if m.is_mountpoint(&placeholder).ok() != Some(false) {
+                eprintln!("socket placeholder still mounted after unmount");
+                return 44;
+            }
 
             // 4. Clean unmount + detach_unmount + idempotency.
             if let Err(e) = m.unmount(&dst_ro) {
@@ -3083,9 +3115,117 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     .unwrap()
     .expect("unpublish RW via standby ctl");
 
-    // 3. When `zulufs-mount` is dead (`ctl_srv_standby` shut down), `RemoveBoundListener` degrades
+    // 3. Control server rejects malformed/traversal paths and zero kv_namespace_id without
+    //    touching the filesystem, and drains in-flight requests cleanly on `stop_without_unlink`.
+    let reg_bad = Arc::clone(&registrar);
+    let bad_add_res = tokio::task::spawn_blocking(move || {
+        reg_bad.add_bound_listener_with_readonly(
+            PathBuf::from("relative/bad.sock"),
+            "csi_ctl/pvc-unified".into(),
+            KvNamespaceId(1),
+            false,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(bad_add_res, Err(ZulufsError::InvalidArgument(_))));
+
+    let reg_bad2 = Arc::clone(&registrar);
+    let bad_ns_sock = pod_socks.join("zero-ns.sock");
+    let bad_ns_res = tokio::task::spawn_blocking(move || {
+        reg_bad2.add_bound_listener_with_readonly(
+            bad_ns_sock,
+            "csi_ctl/pvc-unified".into(),
+            KvNamespaceId(0),
+            false,
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(bad_ns_res, Err(ZulufsError::InvalidArgument(_))));
+
+    // Verify `stop_without_unlink` drains an already-accepted in-flight control connection!
+    let drain_sock = pod_socks.join("drained-in-flight.sock");
+    let ctl_sock_raw = ctl_sock.clone();
+    let drain_sock_req = drain_sock.clone();
+    let vol_sub_drain = vol.mount_subpath.clone();
+    let vol_ns_drain = vol.kv_namespace_id;
+    let mut raw_stream = tokio::net::UnixStream::connect(&ctl_sock_raw)
+        .await
+        .expect("connect raw ctl stream");
+    // Yield briefly so accept_task accepts the connection and acquires the owned read guard.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let stop_task = tokio::spawn(async move {
+        ctl_srv_standby.stop_without_unlink().await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !stop_task.is_finished(),
+        "stop_without_unlink must wait for accepted in-flight control connections"
+    );
+    let req_json = serde_json::to_string(&zulufs_cli::csi::MountControlRequest::AddBoundListener {
+        sock_path: drain_sock_req,
+        mount_subpath: vol_sub_drain,
+        kv_namespace_id: vol_ns_drain,
+        readonly: false,
+    })
+    .unwrap();
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    raw_stream
+        .write_all(format!("{req_json}\n").as_bytes())
+        .await
+        .unwrap();
+    raw_stream.flush().await.unwrap();
+    let mut resp_line = String::new();
+    let mut raw_reader = tokio::io::BufReader::new(raw_stream);
+    raw_reader.read_line(&mut resp_line).await.unwrap();
+    assert!(
+        resp_line.contains(r#""status":"ok""#),
+        "in-flight control request must complete cleanly before stop_without_unlink returns: {resp_line}"
+    );
+    stop_task.await.unwrap();
+    assert!(
+        zulufs_usrbio::UsrbioDaemon::remove_bound_listener(&standby_daemon, &drain_sock),
+        "listener registered by drained in-flight request must exist on standby_daemon"
+    );
+
+    // 4. PermissionDenied on `mount-ctl.sock` (when non-root) MUST propagate as PermissionDenied
+    //    rather than being silently swallowed as a crashed `zulufs-mount`.
+    // SAFETY: `geteuid` is always safe to call.
+    if unsafe { libc::geteuid() } != 0 {
+        let eacces_sock = cluster.root.join("eacces-ctl.sock");
+        let eacces_srv =
+            MountControlServer::start(eacces_sock.clone(), Arc::clone(&standby_daemon))
+                .expect("start eacces ctl");
+        std::fs::set_permissions(&eacces_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let eacces_client = MountControlClient::with_timeouts(
+            eacces_sock.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        let probe_sock = pod_socks.join("should-not-unlink.sock");
+        std::fs::write(&probe_sock, b"").unwrap();
+        let probe_sock_rm = probe_sock.clone();
+        let err = tokio::task::spawn_blocking(move || {
+            eacces_client.remove_bound_listener(&probe_sock_rm)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(err, Err(ZulufsError::PermissionDenied(_))),
+            "EACCES on ctl socket must return PermissionDenied, got {err:?}"
+        );
+        assert!(
+            probe_sock.exists(),
+            "EACCES must NOT silently unlink pod socket as if zulufs-mount crashed"
+        );
+        let _ = std::fs::set_permissions(&eacces_sock, std::fs::Permissions::from_mode(0o600));
+        eacces_srv.shutdown().await;
+    }
+
+    // 5. When `zulufs-mount` is dead (`ctl_sock` has no listener), `RemoveBoundListener` degrades
     //    gracefully by unlinking stale pod socket files locally so `NodeUnpublishVolume` never wedges.
-    ctl_srv_standby.shutdown().await;
     let stale_sock = pod_socks.join("stale-after-crash.sock");
     std::fs::write(&stale_sock, b"").unwrap();
     let reg_dead = Arc::clone(&registrar);
@@ -3148,6 +3288,22 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
         !parse_mountinfo_has_target(&fake_mountinfo, &spoof_sock, Some(&canon_parent)),
         "trailing symlink usrbio.sock -> . must NOT match parent mountpoint in mountinfo"
     );
+
+    // Ancestor fallback: when host kubelet root is symlinked (`/sym_kube -> /real_kube`) and the
+    // immediate parent directory is inaccessible/dead (simulating `ENOTCONN` on a crashed FUSE
+    // mount), `canonicalize_mount_target_parent_only` still resolves the symlinked ancestor while
+    // preserving the leaf component verbatim!
+    let real_kube = cluster.root.join("real-kube");
+    std::fs::create_dir_all(&real_kube).unwrap();
+    let sym_kube = cluster.root.join("sym-kube");
+    std::os::unix::fs::symlink(&real_kube, &sym_kube).unwrap();
+    let dead_mount_sock = sym_kube.join("dead-fuse-mount/usrbio.sock");
+    let resolved_dead = canonicalize_mount_target_parent_only(&dead_mount_sock).unwrap();
+    let expected_dead = real_kube
+        .canonicalize()
+        .unwrap()
+        .join("dead-fuse-mount/usrbio.sock");
+    assert_eq!(resolved_dead, expected_dead);
 
     // --- Fix #1, #3, #5, #10: Node stage/unstage/publish/unpublish regressions ---
     let mounter = Arc::new(RecordingMounter::default());
@@ -3295,7 +3451,18 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
         Err(ZulufsError::AlreadyExists(_))
     ));
 
-    // Fix #3: `ENOTCONN` on unmounting `target_path/usrbio.sock` falls back to `detach_unmount(target_path)`!
+    // Fix #3 & #10: Mismatched `volume_id` on `node_unpublish_volume` is rejected without unmounting,
+    // and `ENOTCONN` on `target_path/usrbio.sock`, `target_path`, or `staging_target_path` falls
+    // back to `detach_unmount`.
+    assert!(matches!(
+        node.node_unpublish_volume(NodeUnpublishVolumeReq {
+            volume_id: "wrong-volume-id".into(),
+            target_path: direct_target.clone(),
+        }),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert_eq!(node.published_count(), 1);
+
     mounter.set_fail_on_unmount_suffix_with_errno(Some(POD_USRBIO_SOCK_FILENAME), libc::ENOTCONN);
     node.node_unpublish_volume(NodeUnpublishVolumeReq {
         volume_id: "v-direct".into(),
@@ -3309,6 +3476,22 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
             |op| matches!(op, MountOpLog::DetachUnmount { target } if target == &direct_target)
         ),
         "expected detach_unmount on target_path after ENOTCONN on usrbio.sock"
+    );
+
+    // Direct `ENOTCONN` on `node_unstage_volume` falls back to `detach_unmount(staging_target_path)`.
+    mounter.set_fail_on_unmount_suffix_with_errno(Some("stage-v1"), libc::ENOTCONN);
+    node.node_unstage_volume(NodeUnstageVolumeReq {
+        volume_id: "v1".into(),
+        staging_target_path: stage_1.clone(),
+    })
+    .expect("ENOTCONN on staging_target_path must fall back to detach_unmount");
+    mounter.set_fail_on_unmount_suffix(None);
+    assert_eq!(node.staged_count(), 0);
+    assert!(
+        mounter
+            .ops()
+            .iter()
+            .any(|op| matches!(op, MountOpLog::DetachUnmount { target } if target == &stage_1))
     );
 
     // Fix #2: Existing directory at `usrbio.sock` placeholder rejected with InvalidArgument.
@@ -3440,6 +3623,32 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
         .await,
         Err(ZulufsError::NotADirectory(_))
     ));
+
+    // --- Fix #6: Paginated recursive DeleteVolume (> 256 files across multiple readdir pages) ---
+    let paged_vol = ctrl
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-many-files".into(),
+            capacity_bytes: 0,
+            max_inodes: 0,
+            dir_shards: vec![],
+            tenant_namespace: None,
+        })
+        .await
+        .expect("create pvc-many-files");
+    for idx in 0..270u32 {
+        let (fh, _) = cluster
+            .client
+            .create(paged_vol.dir_ino, &format!("f-{idx:03}.dat"), 0o644, None)
+            .await
+            .expect("create paginated file");
+        cluster.client.close(&fh).await.expect("close");
+    }
+    ctrl.delete_volume(DeleteVolumeReq {
+        volume_id: "pvc-many-files".into(),
+    })
+    .await
+    .expect("recursive DeleteVolume must paginate across > 256 entries");
+    assert!(!ctrl.volume_exists("pvc-many-files").await.unwrap());
 
     // --- Fix #11: USRBIO `Fsync` is mutating & `ZulufsClient::fsync` short-circuits RO handles ---
     assert!(UsrbioRequest::Fsync { handle_id: 1 }.is_mutating());

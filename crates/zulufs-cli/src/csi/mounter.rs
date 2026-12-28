@@ -132,12 +132,34 @@ fn normalize_mount_path(path: &Path) -> String {
 /// Resolves symlinks in `target`'s parent directory ONLY, preserving `target`'s final path
 /// component verbatim so a trailing symlink (e.g. `<target_path>/usrbio.sock -> .`) is NEVER
 /// followed into a mounted parent directory during `/proc/self/mountinfo` lookups.
+///
+/// If `target`'s immediate parent cannot be canonicalized (for example, when the parent is a dead
+/// aborted FUSE mount returning `ENOTCONN`), walks up to the deepest canonicalizable ancestor so
+/// symlinked host prefixes (e.g. `/var/lib/kubelet -> /data/kubelet`) still match
+/// `/proc/self/mountinfo` without ever following `target`'s trailing component.
 pub fn canonicalize_mount_target_parent_only(target: &Path) -> Option<PathBuf> {
     let norm = normalize_path(target);
     let file_name = norm.file_name()?;
     let parent = norm.parent()?;
-    let canon_parent = parent.canonicalize().ok()?;
-    Some(canon_parent.join(file_name))
+    if let Ok(canon_parent) = parent.canonicalize() {
+        return Some(canon_parent.join(file_name));
+    }
+    let mut tail = vec![file_name.to_os_string()];
+    let mut cur = parent;
+    while let Some(seg) = cur.file_name() {
+        tail.push(seg.to_os_string());
+        let Some(next) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon_anc) = next.canonicalize() {
+            for part in tail.iter().rev() {
+                canon_anc.push(part);
+            }
+            return Some(canon_anc);
+        }
+        cur = next;
+    }
+    None
 }
 
 /// Parses Linux `/proc/self/mountinfo` content and returns the VFS per-mount options (field 6,
