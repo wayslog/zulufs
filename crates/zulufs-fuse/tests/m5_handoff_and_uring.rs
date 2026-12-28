@@ -496,6 +496,9 @@ fn fuse_uring_uapi_layouts_sqe128_encoding_and_cpu_mask_parsing() {
     assert_eq!(parse_possible_cpu_count(""), None);
     assert_eq!(parse_possible_cpu_count("7-3"), None);
     assert_eq!(parse_possible_cpu_count("0-abc"), None);
+    assert_eq!(parse_possible_cpu_count("0,0"), None);
+    assert_eq!(parse_possible_cpu_count("0-3,2-5"), None);
+    assert_eq!(parse_possible_cpu_count("4,2"), None);
     assert!(detect_fuse_uring_queue_count() >= 1);
 
     // Mount option validation guards.
@@ -784,6 +787,22 @@ fn fuse_uring_init_handshake_negotiates_flags2_and_fails_fast_when_unsupported()
         .expect_err("EOF must fail");
         assert!(matches!(err, ZulufsError::Io(_)));
     }
+    // 6. Malformed `unique == 0` in `FUSE_INIT` header must be rejected so `oh.unique == 0`
+    // (kernel notify sentinel) is never written back as an init reply.
+    {
+        let zero_unique = build_init_in_frame(
+            0,
+            FUSE_OPCODE_INIT,
+            7,
+            42,
+            FUSE_INIT_EXT_FLAG | (wanted as u32),
+            FUSE_OVER_IO_URING_FLAGS2,
+            true,
+        );
+        let err = zulufs_fuse::negotiate_fuse_uring_init(&zero_unique, wanted, 4096)
+            .expect_err("unique == 0 must fail Codec validation");
+        assert!(matches!(err, ZulufsError::Codec(_)));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -868,12 +887,28 @@ fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse
     let mut rrh = FuseUringReqHeader::default();
     let mut payload = vec![0u8; 64 * 1024];
 
-    // 0. Invalid `commit_id == 0` MUST return `Err(Codec)`.
+    // 0. Invalid `commit_id == 0` or `in_header.unique == 0` MUST return `Err(Codec)` without
+    // executing the VFS operation.
     prepare_entry::<u8>(
         &mut rrh,
         &mut payload,
         1,
         0,
+        Opcode::Statfs as u32,
+        InodeId::ROOT.as_raw(),
+        None,
+        &[],
+    );
+    assert!(matches!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload),
+        Err(ZulufsError::Codec(_))
+    ));
+
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        0,
+        1,
         Opcode::Statfs as u32,
         InodeId::ROOT.as_raw(),
         None,

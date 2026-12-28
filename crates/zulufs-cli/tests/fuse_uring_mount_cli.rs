@@ -3,7 +3,7 @@
 //! live end-to-end mount verification when running on Linux `>= 6.14` with `FUSE_OVER_IO_URING`
 //! enabled.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -178,7 +178,8 @@ fn zulufs_mount_cli_fuse_uring_never_silently_falls_back_to_dev_fuse() {
     }
 
     // Host is Linux >= 6.14 with `/sys/module/fuse/parameters/enable_uring == Y`:
-    // attempt a live end-to-end mount (skipping only if unprivileged container lacks mount caps).
+    // attempt a live end-to-end mount (skipping ONLY if an unprivileged container lacks mount caps;
+    // any FUSE_OVER_IO_URING negotiation/register error, startup hang, or unclean teardown MUST fail).
     let mut child = Command::new(bin)
         .arg("--embedded-test-cluster")
         .arg("--usrbio-sock")
@@ -190,32 +191,58 @@ fn zulufs_mount_cli_fuse_uring_never_silently_falls_back_to_dev_fuse() {
         .arg("--fuse-uring")
         .arg("--fuse-uring-queue-depth")
         .arg("2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn zulufs-mount --fuse-uring");
 
     let mut became_ready = false;
-    for _ in 0..150 {
+    for _ in 0..750 {
         if ready_file.exists() {
             became_ready = true;
             break;
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(_status)) = child.try_wait() {
+            let out = child
+                .wait_with_output()
+                .expect("collect early-exited zulufs-mount output");
             assert!(
-                !status.success(),
+                !out.status.success(),
                 "daemon exited 0 without writing ready_file"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let is_unprivileged_mount_denial = stderr.contains("FuseSession::mount failed")
+                && (stderr.contains("Operation not permitted")
+                    || stderr.contains("Permission denied")
+                    || stderr.contains("EPERM")
+                    || stderr.contains("EACCES")
+                    || stderr.contains("fusermount")
+                    || stderr.contains("/dev/fuse"));
+            assert!(
+                is_unprivileged_mount_denial,
+                "zulufs-mount --fuse-uring failed unexpectedly on Linux >= 6.14 (enable_uring=Y): {stderr}"
             );
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    if became_ready {
-        let test_file = mp.join("uring_live.txt");
-        std::fs::write(&test_file, b"hello-fuse-over-io-uring").expect("write via FUSE_URING");
-        let got = std::fs::read(&test_file).expect("read via FUSE_URING");
-        assert_eq!(got, b"hello-fuse-over-io-uring");
-        std::fs::remove_file(&test_file).expect("unlink via FUSE_URING");
+    if !became_ready {
+        let _ = child.kill();
+        let out = child
+            .wait_with_output()
+            .expect("collect timed-out zulufs-mount output");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        panic!(
+            "zulufs-mount --fuse-uring timed out (15s) before writing ready_file on Linux >= 6.14 (enable_uring=Y); stderr: {stderr}"
+        );
     }
+
+    let test_file = mp.join("uring_live.txt");
+    std::fs::write(&test_file, b"hello-fuse-over-io-uring").expect("write via FUSE_URING");
+    let got = std::fs::read(&test_file).expect("read via FUSE_URING");
+    assert_eq!(got, b"hello-fuse-over-io-uring");
+    std::fs::remove_file(&test_file).expect("unlink via FUSE_URING");
 
     #[cfg(unix)]
     {
@@ -227,5 +254,14 @@ fn zulufs_mount_cli_fuse_uring_never_silently_falls_back_to_dev_fuse() {
     {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    let out = child
+        .wait_with_output()
+        .expect("wait for zulufs-mount graceful SIGTERM exit");
+    #[cfg(unix)]
+    assert!(
+        out.status.success(),
+        "zulufs-mount --fuse-uring exited non-zero on SIGTERM ({:?}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

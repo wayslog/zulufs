@@ -17,7 +17,7 @@
 //!    positive `FUSE_NOTIFY_INVAL_*` invalidations through [`KernelFuseNotifier`].
 
 use std::ffi::CStr;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::mem::{ManuallyDrop, size_of};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
@@ -33,11 +33,11 @@ use fuse_backend_rs::abi::fuse_abi::{
     GetattrIn, GetxattrIn, GetxattrOut, IoctlIn, IoctlOut, Kstatfs, LinkIn, LkIn, LkOut, LseekIn,
     LseekOut, MkdirIn, MknodIn, Opcode, OpenIn, OpenOut, PollIn, PollOut, READ_LOCKOWNER,
     RELEASE_FLOCK_UNLOCK, RELEASE_FLUSH, ReadIn, ReleaseIn, Rename2In, RenameIn, SetattrIn,
-    SetattrValid, SetxattrIn, WRITE_CACHE, WRITE_LOCKOWNER, WriteIn, WriteOut, stat64,
+    SetattrValid, SetxattrIn, WriteIn, WriteOut, stat64,
 };
 use fuse_backend_rs::api::filesystem::{
     Context, DirEntry as FuseDirEntry, Entry, FileSystem, GetxattrReply, IoctlData, ListxattrReply,
-    ZeroCopyReader, ZeroCopyWriter,
+    ZeroCopyWriter,
 };
 use fuse_backend_rs::api::server::Server;
 use fuse_backend_rs::file_buf::FileVolatileSlice;
@@ -51,8 +51,8 @@ use zulufs_common::{Result, ZulufsError};
 use crate::fuse_backend::{FuseMountHandle, KernelFuseNotifier, ZulufsFuseFs};
 use crate::uring_proto::{
     FUSE_BUFFER_HEADER_SZ, FUSE_OPCODE_BATCH_FORGET, FUSE_OPCODE_DESTROY, FUSE_OPCODE_FORGET,
-    FUSE_OPCODE_INTERRUPT, FUSE_URING_IOV_SEGS, FUSE_URING_OP_IN_OUT_SZ, FuseUringCmd,
-    FuseUringCmdReq, FuseUringConfig, FuseUringReqHeader, FuseWireInHeader,
+    FUSE_OPCODE_INIT, FUSE_OPCODE_INTERRUPT, FUSE_URING_IOV_SEGS, FUSE_URING_OP_IN_OUT_SZ,
+    FuseUringCmd, FuseUringCmdReq, FuseUringConfig, FuseUringReqHeader, FuseWireInHeader,
     complete_fuse_uring_init_fd, detect_fuse_uring_queue_count, io_error_to_fuse_reply_errno,
     op_in_byte_len,
 };
@@ -237,54 +237,6 @@ fn try_pin_uring_thread_to_cpu(qid: usize) {
                 "best-effort sched_setaffinity skipped for FUSE_URING queue thread"
             );
         }
-    }
-}
-
-struct SliceZcReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SliceZcReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-}
-
-impl Read for SliceZcReader<'_> {
-    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        let rem = &self.buf[self.pos..];
-        let n = dst.len().min(rem.len());
-        dst[..n].copy_from_slice(&rem[..n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-impl ZeroCopyReader for SliceZcReader<'_> {
-    fn read_to(
-        &mut self,
-        f: &mut dyn FileReadWriteVolatile,
-        count: usize,
-        off: u64,
-    ) -> io::Result<usize> {
-        let rem = &self.buf[self.pos..];
-        let to_write = count.min(rem.len());
-        if to_write == 0 {
-            return Ok(0);
-        }
-        // SAFETY: `rem[..to_write]` is valid for the duration of `write_at_volatile`, which only
-        // reads from `slice` to write into `f`.
-        let slice = unsafe { FileVolatileSlice::from_raw_ptr(rem.as_ptr().cast_mut(), to_write) };
-        let written = f.write_at_volatile(slice, off)?;
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "zero-byte write in SliceZcReader::read_to",
-            ));
-        }
-        self.pos += written;
-        Ok(written)
     }
 }
 
@@ -620,23 +572,7 @@ fn dispatch_fs_opcode(
             if write_sz > req_payload_len {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
-            let owner = ((arg.fuse_flags & WRITE_LOCKOWNER) != 0).then_some(arg.lock_owner);
-            let delayed_write = (arg.fuse_flags & WRITE_CACHE) != 0;
-            let written = {
-                let mut reader = SliceZcReader::new(&payload[..write_sz]);
-                fs.write(
-                    &ctx,
-                    nodeid,
-                    arg.fh,
-                    &mut reader,
-                    arg.size,
-                    arg.offset,
-                    owner,
-                    delayed_write,
-                    arg.flags,
-                    arg.fuse_flags,
-                )?
-            };
+            let written = fs.write_bytes(&ctx, nodeid, arg.fh, arg.offset, &payload[..write_sz])?;
             let out = WriteOut {
                 size: written as u32,
                 padding: 0,
@@ -900,6 +836,11 @@ pub fn dispatch_fuse_uring_entry(
     }
 
     let in_hdr = req_hdr.read_in_header();
+    if in_hdr.unique == 0 {
+        return Err(ZulufsError::Codec(
+            "FUSE_URING kernel entry delivered invalid in_header.unique=0".into(),
+        ));
+    }
     let req_payload_sz = req_hdr.ring_ent_in_out.payload_sz;
     if (req_payload_sz as usize) > payload.len() {
         req_hdr.write_reply_headers(in_hdr.unique, -libc::EIO, 0);
@@ -951,23 +892,16 @@ fn build_poll_wake_sqe(wake_fd: RawFd) -> squeue::Entry128 {
     )
 }
 
-fn build_register_sqe(
-    qid: u16,
-    slot_idx: usize,
-    slot: &mut QueueEntrySlot,
-    fixed_buf_index: Option<u16>,
-) -> squeue::Entry128 {
+fn build_register_sqe(qid: u16, slot_idx: usize, slot: &mut QueueEntrySlot) -> squeue::Entry128 {
     slot.last_cmd = FuseUringCmd::Register;
     slot.last_commit_id = 0;
     let cmd_bytes = FuseUringCmdReq::register(qid).to_sqe128_cmd_bytes();
-    let mut op = opcode::UringCmd80::new(types::Fixed(0), FuseUringCmd::Register as u32)
+    opcode::UringCmd80::new(types::Fixed(0), FuseUringCmd::Register as u32)
         .cmd(cmd_bytes)
         .addr(Some(slot.iov.as_ptr() as u64))
-        .len(FUSE_URING_IOV_SEGS);
-    if let Some(buf_idx) = fixed_buf_index {
-        op = op.buf_index(Some(buf_idx));
-    }
-    op.build().user_data(slot_idx as u64)
+        .len(FUSE_URING_IOV_SEGS)
+        .build()
+        .user_data(slot_idx as u64)
 }
 
 fn build_commit_and_fetch_sqe(
@@ -975,33 +909,23 @@ fn build_commit_and_fetch_sqe(
     slot_idx: usize,
     slot: &mut QueueEntrySlot,
     commit_id: u64,
-    fixed_buf_index: Option<u16>,
 ) -> squeue::Entry128 {
     slot.last_cmd = FuseUringCmd::CommitAndFetch;
     slot.last_commit_id = commit_id;
     let cmd_bytes = FuseUringCmdReq::commit_and_fetch(qid, commit_id).to_sqe128_cmd_bytes();
-    let mut op = opcode::UringCmd80::new(types::Fixed(0), FuseUringCmd::CommitAndFetch as u32)
-        .cmd(cmd_bytes);
-    if let Some(buf_idx) = fixed_buf_index {
-        op = op.buf_index(Some(buf_idx));
-    }
-    op.build().user_data(slot_idx as u64)
+    opcode::UringCmd80::new(types::Fixed(0), FuseUringCmd::CommitAndFetch as u32)
+        .cmd(cmd_bytes)
+        .build()
+        .user_data(slot_idx as u64)
 }
 
-fn build_resubmit_sqe(
-    qid: u16,
-    slot_idx: usize,
-    slot: &mut QueueEntrySlot,
-    fixed_buf_index: Option<u16>,
-) -> squeue::Entry128 {
+fn build_resubmit_sqe(qid: u16, slot_idx: usize, slot: &mut QueueEntrySlot) -> squeue::Entry128 {
     match slot.last_cmd {
         FuseUringCmd::CommitAndFetch => {
             let cid = slot.last_commit_id;
-            build_commit_and_fetch_sqe(qid, slot_idx, slot, cid, fixed_buf_index)
+            build_commit_and_fetch_sqe(qid, slot_idx, slot, cid)
         }
-        FuseUringCmd::Register | FuseUringCmd::Invalid => {
-            build_register_sqe(qid, slot_idx, slot, fixed_buf_index)
-        }
+        FuseUringCmd::Register | FuseUringCmd::Invalid => build_register_sqe(qid, slot_idx, slot),
     }
 }
 
@@ -1042,6 +966,7 @@ fn run_per_cpu_uring_queue(
     stopping: Arc<AtomicBool>,
     wake_fd: Arc<EventFd>,
     all_wake_fds: Arc<Vec<Arc<EventFd>>>,
+    forget_wake_fd: Arc<EventFd>,
     startup_tx: mpsc::Sender<Result<()>>,
 ) {
     try_pin_uring_thread_to_cpu(qid as usize);
@@ -1100,20 +1025,22 @@ fn run_per_cpu_uring_queue(
         }
     };
 
-    // Best-effort fixed-buffer registration (`IORING_REGISTER_BUFFERS` + `IORING_URING_CMD_FIXED`).
-    // If unprivileged container `RLIMIT_MEMLOCK` refuses pinning, `FUSE_IO_URING_CMD_REGISTER`
-    // continues cleanly over the page-aligned `[header_iov, payload_iov]` addresses.
+    // Best-effort fixed-buffer registration (`IORING_REGISTER_BUFFERS`) pins the per-CPU
+    // `[headers, payloads]` arena pages in RAM so kernel `copy_to_user`/`copy_from_user` never
+    // encounters swap faults. Per-entry `UringCmd80` SQEs intentionally omit
+    // `IORING_URING_CMD_FIXED` (`uring_cmd_flags = 0`) to match `libfuse` per-entry mode (avoiding
+    // per-SQE `io_rsrc_node` refcounting and `FUSE_PAYLOAD_BUFPOOL` flag semantics).
     let arena_iov = [arena.as_iovec()];
     // SAFETY: `arena` outlives `ring` (explicitly dropped after `ring` below).
-    let fixed_buf_index = match unsafe { ring.submitter().register_buffers(&arena_iov) } {
-        Ok(()) => Some(0u16),
+    let has_registered_buffers = match unsafe { ring.submitter().register_buffers(&arena_iov) } {
+        Ok(()) => true,
         Err(err) => {
             tracing::debug!(
                 qid,
                 error = %err,
-                "FUSE_URING fixed-buffer registration skipped (RLIMIT_MEMLOCK); using dynamic user iovecs"
+                "FUSE_URING fixed-buffer registration skipped (RLIMIT_MEMLOCK); using pre-faulted user iovecs"
             );
-            None
+            false
         }
     };
 
@@ -1152,11 +1079,11 @@ fn run_per_cpu_uring_queue(
     {
         let mut sq = ring.submission();
         for idx in 0..entries.len() {
-            let sqe = build_register_sqe(qid, idx, &mut entries[idx], fixed_buf_index);
+            let sqe = build_register_sqe(qid, idx, &mut entries[idx]);
             // SAFETY: `entries[idx].iov` and its target `arena` memory stay valid until after `ring` drops.
             if unsafe { sq.push(&sqe) }.is_err() {
                 drop(sq);
-                if fixed_buf_index.is_some() {
+                if has_registered_buffers {
                     let _ = ring.submitter().unregister_buffers();
                 }
                 let _ = ring.submitter().unregister_files();
@@ -1170,7 +1097,7 @@ fn run_per_cpu_uring_queue(
         // SAFETY: `wake_fd` remains open until after `ring` drops.
         if unsafe { sq.push(&wake_sqe) }.is_err() {
             drop(sq);
-            if fixed_buf_index.is_some() {
+            if has_registered_buffers {
                 let _ = ring.submitter().unregister_buffers();
             }
             let _ = ring.submitter().unregister_files();
@@ -1182,7 +1109,7 @@ fn run_per_cpu_uring_queue(
     }
 
     if let Err(err) = submit_with_retry(&ring, 0) {
-        if fixed_buf_index.is_some() {
+        if has_registered_buffers {
             let _ = ring.submitter().unregister_buffers();
         }
         let _ = ring.submitter().unregister_files();
@@ -1225,7 +1152,7 @@ fn run_per_cpu_uring_queue(
             }
         }
         if let Some(errno) = fatal_errno {
-            if fixed_buf_index.is_some() {
+            if has_registered_buffers {
                 let _ = ring.submitter().unregister_buffers();
             }
             let _ = ring.submitter().unregister_files();
@@ -1243,15 +1170,14 @@ fn run_per_cpu_uring_queue(
             let mut sq = ring.submission();
             for slot_idx in retry_slots {
                 if slot_idx < entries.len() {
-                    let sqe =
-                        build_register_sqe(qid, slot_idx, &mut entries[slot_idx], fixed_buf_index);
+                    let sqe = build_register_sqe(qid, slot_idx, &mut entries[slot_idx]);
                     // SAFETY: `entries[slot_idx]` and `arena` outlive `ring`.
                     let _ = unsafe { sq.push(&sqe) };
                 }
             }
         }
         if let Err(err) = submit_with_retry(&ring, 0) {
-            if fixed_buf_index.is_some() {
+            if has_registered_buffers {
                 let _ = ring.submitter().unregister_buffers();
             }
             let _ = ring.submitter().unregister_files();
@@ -1269,7 +1195,7 @@ fn run_per_cpu_uring_queue(
     let mut pending_batch = initial_cqes;
     let mut cqe_buf: Vec<(u64, i32)> = Vec::with_capacity(queue_depth + 2);
 
-    'reactor: loop {
+    loop {
         if !pending_batch.is_empty() {
             cqe_buf.append(&mut pending_batch);
         } else {
@@ -1284,6 +1210,7 @@ fn run_per_cpu_uring_queue(
                     tracing::warn!(qid, error = %err, "FUSE_URING submit_and_wait exited");
                 }
                 stopping.store(true, Ordering::Release);
+                forget_wake_fd.signal();
                 for wf in all_wake_fds.iter() {
                     wf.signal();
                 }
@@ -1334,13 +1261,7 @@ fn run_per_cpu_uring_queue(
                 };
                 match dispatch_fuse_uring_entry(&fs, req_hdr, payload_slice) {
                     Ok(commit_id) => {
-                        let sqe = build_commit_and_fetch_sqe(
-                            qid,
-                            slot_idx,
-                            slot,
-                            commit_id,
-                            fixed_buf_index,
-                        );
+                        let sqe = build_commit_and_fetch_sqe(qid, slot_idx, slot, commit_id);
                         let mut sq = ring.submission();
                         // SAFETY: `slot` buffers in `arena` outlive `ring`.
                         if unsafe { sq.push(&sqe) }.is_ok() {
@@ -1357,16 +1278,17 @@ fn run_per_cpu_uring_queue(
                     Err(err) => {
                         tracing::error!(qid, slot_idx, error = %err, "fatal FUSE_URING ring entry protocol violation");
                         stopping.store(true, Ordering::Release);
+                        forget_wake_fd.signal();
                         for wf in all_wake_fds.iter() {
                             wf.signal();
                         }
-                        break 'reactor;
+                        exit_after_batch = true;
+                        break;
                     }
                 }
             } else if res == -libc::EINTR || res == -libc::EAGAIN {
                 if !exit_after_batch {
-                    let sqe =
-                        build_resubmit_sqe(qid, slot_idx, &mut entries[slot_idx], fixed_buf_index);
+                    let sqe = build_resubmit_sqe(qid, slot_idx, &mut entries[slot_idx]);
                     let mut sq = ring.submission();
                     // SAFETY: `entries[slot_idx]` and `arena` outlive `ring`.
                     if unsafe { sq.push(&sqe) }.is_ok() {
@@ -1388,6 +1310,7 @@ fn run_per_cpu_uring_queue(
                     );
                 }
                 stopping.store(true, Ordering::Release);
+                forget_wake_fd.signal();
                 for wf in all_wake_fds.iter() {
                     wf.signal();
                 }
@@ -1414,7 +1337,7 @@ fn run_per_cpu_uring_queue(
     // Strict teardown order: unregister resources and drop `ring` FIRST (canceling all parked
     // `FRRS_AVAILABLE` commands in the kernel) while `queue_fuse_fd`, `entries`, and `arena`
     // (`mmap`) are still live.
-    if fixed_buf_index.is_some() {
+    if has_registered_buffers {
         let _ = ring.submitter().unregister_buffers();
     }
     let _ = ring.submitter().unregister_files();
@@ -1508,54 +1431,63 @@ fn run_forget_drain_loop(
                 return;
             }
             let n = n as usize;
-            if n < size_of::<FuseWireInHeader>() {
-                break;
-            }
-            let in_hdr = FuseWireInHeader::from_ne_slice(&buf[..40]);
-            let mut ctx = Context {
-                uid: in_hdr.uid,
-                gid: in_hdr.gid,
-                pid: in_hdr.pid as libc::pid_t,
-            };
-            let body = &buf[40..n];
-            match in_hdr.opcode {
-                FUSE_OPCODE_FORGET if body.len() >= size_of::<ForgetIn>() => {
-                    if fs.id_remap(&mut ctx).is_ok() {
-                        // SAFETY: `body.len() >= size_of::<ForgetIn>()`.
-                        let arg = unsafe { ptr::read_unaligned(body.as_ptr().cast::<ForgetIn>()) };
-                        fs.forget(&ctx, in_hdr.nodeid, arg.nlookup);
-                    }
+            let mut off = 0usize;
+            while off + size_of::<FuseWireInHeader>() <= n {
+                let in_hdr = FuseWireInHeader::from_ne_slice(&buf[off..off + 40]);
+                let pkt_len = in_hdr.len as usize;
+                if pkt_len < size_of::<FuseWireInHeader>() || off.saturating_add(pkt_len) > n {
+                    break;
                 }
-                FUSE_OPCODE_BATCH_FORGET if body.len() >= size_of::<BatchForgetIn>() => {
-                    if fs.id_remap(&mut ctx).is_ok() {
-                        // SAFETY: `body.len() >= size_of::<BatchForgetIn>()`.
-                        let arg =
-                            unsafe { ptr::read_unaligned(body.as_ptr().cast::<BatchForgetIn>()) };
-                        let rest = &body[size_of::<BatchForgetIn>()..];
-                        let max_items = rest.len() / size_of::<ForgetOne>();
-                        let count = (arg.count as usize).min(max_items);
-                        let mut items = Vec::with_capacity(count);
-                        for idx in 0..count {
-                            let base = idx * size_of::<ForgetOne>();
-                            // SAFETY: `base + size_of::<ForgetOne>() <= rest.len()`.
-                            let one = unsafe {
-                                ptr::read_unaligned(rest[base..].as_ptr().cast::<ForgetOne>())
-                            };
-                            items.push((one.nodeid, one.nlookup));
+                let frame = &mut buf[off..off + pkt_len];
+                off += pkt_len;
+
+                let mut ctx = Context {
+                    uid: in_hdr.uid,
+                    gid: in_hdr.gid,
+                    pid: in_hdr.pid as libc::pid_t,
+                };
+                let body = &frame[40..];
+                match in_hdr.opcode {
+                    FUSE_OPCODE_FORGET if body.len() >= size_of::<ForgetIn>() => {
+                        if fs.id_remap(&mut ctx).is_ok() {
+                            // SAFETY: `body.len() >= size_of::<ForgetIn>()`.
+                            let arg =
+                                unsafe { ptr::read_unaligned(body.as_ptr().cast::<ForgetIn>()) };
+                            fs.forget(&ctx, in_hdr.nodeid, arg.nlookup);
                         }
-                        fs.batch_forget(&ctx, items);
                     }
-                }
-                FUSE_OPCODE_INTERRUPT => {}
-                _ => {
-                    let (srv, write_buf) = fallback_server.get_or_insert_with(|| {
-                        (Server::new(Arc::clone(&fs)), vec![0u8; read_buf_size])
-                    });
-                    if let (Ok(reader), Ok(writer)) = (
-                        Reader::<()>::from_fuse_buffer(FuseBuf::new(&mut buf[..n])),
-                        FuseDevWriter::<()>::new(fuse_raw, write_buf),
-                    ) {
-                        let _ = srv.handle_message(reader, writer.into(), None, None);
+                    FUSE_OPCODE_BATCH_FORGET if body.len() >= size_of::<BatchForgetIn>() => {
+                        if fs.id_remap(&mut ctx).is_ok() {
+                            // SAFETY: `body.len() >= size_of::<BatchForgetIn>()`.
+                            let arg = unsafe {
+                                ptr::read_unaligned(body.as_ptr().cast::<BatchForgetIn>())
+                            };
+                            let rest = &body[size_of::<BatchForgetIn>()..];
+                            let max_items = rest.len() / size_of::<ForgetOne>();
+                            let count = (arg.count as usize).min(max_items);
+                            let mut items = Vec::with_capacity(count);
+                            for idx in 0..count {
+                                let base = idx * size_of::<ForgetOne>();
+                                // SAFETY: `base + size_of::<ForgetOne>() <= rest.len()`.
+                                let one = unsafe {
+                                    ptr::read_unaligned(rest[base..].as_ptr().cast::<ForgetOne>())
+                                };
+                                items.push((one.nodeid, one.nlookup));
+                            }
+                            fs.batch_forget(&ctx, items);
+                        }
+                    }
+                    FUSE_OPCODE_INTERRUPT | FUSE_OPCODE_INIT => {}
+                    _ => {
+                        let (srv, write_buf) = fallback_server.get_or_insert_with(|| {
+                            (Server::new(Arc::clone(&fs)), vec![0u8; read_buf_size])
+                        });
+                        if let (Ok(reader), Ok(writer)) = (
+                            Reader::<()>::from_fuse_buffer(FuseBuf::new(frame)),
+                            FuseDevWriter::<()>::new(fuse_raw, write_buf),
+                        ) {
+                            let _ = srv.handle_message(reader, writer.into(), None, None);
+                        }
                     }
                 }
             }
@@ -1712,6 +1644,7 @@ pub fn mount_and_serve_fuse_uring(
         let stop_c = Arc::clone(&stopping);
         let wake_c = Arc::clone(&queue_wake_fds[qid]);
         let all_wakes_c = Arc::clone(&queue_wake_fds);
+        let forget_wake_c = Arc::clone(&forget_wake_fd);
         let tx_c = startup_tx.clone();
         let q_depth = config.queue_depth as usize;
 
@@ -1728,6 +1661,7 @@ pub fn mount_and_serve_fuse_uring(
                     stop_c,
                     wake_c,
                     all_wakes_c,
+                    forget_wake_c,
                     tx_c,
                 );
             }) {
@@ -1830,6 +1764,8 @@ pub fn mount_and_serve_fuse_uring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
     use zulufs_client::{ZulufsClient, ZulufsClientConfig};
@@ -1843,6 +1779,42 @@ mod tests {
 
     use crate::uring_proto::FuseWireOutHeader;
     use crate::vfs_ops::ZulufsVfsConfig;
+
+    fn make_seqpacket_pair() -> (std::fs::File, OwnedFd) {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a writable 2-element int array; intentionally omit `SOCK_NONBLOCK` so
+        // `daemon_end` starts blocking and tests `run_forget_drain_loop`'s `O_NONBLOCK` enforcement.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "AF_UNIX SOCK_SEQPACKET socketpair failed");
+        let tv = libc::timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        // SAFETY: `fds[0]` is a valid newly created socket descriptor and `tv` is an initialized `timeval`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fds[0],
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&tv as *const libc::timeval).cast::<libc::c_void>(),
+                size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are uniquely owned fresh file descriptors from `socketpair`.
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                OwnedFd::from_raw_fd(fds[1]),
+            )
+        }
+    }
 
     #[test]
     fn page_aligned_arena_prefaults_and_forget_drainer_enforces_nonblock_and_wakes_cleanly() {
@@ -1923,21 +1895,6 @@ mod tests {
             (meta, st_srv, client, fs)
         });
 
-        // Intentionally leave `daemon_end` in blocking mode to verify `run_forget_drain_loop`
-        // enforces `O_NONBLOCK` itself and never stalls after draining a single FORGET packet!
-        let (mut kern_end, daemon_end) = UnixStream::pair().expect("socketpair");
-        let stopping = Arc::new(AtomicBool::new(false));
-        let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
-
-        let stop_c = Arc::clone(&stopping);
-        let wake_c = Arc::clone(&wake_fd);
-        let fs_c = Arc::clone(&fs);
-        let drainer = std::thread::spawn(move || {
-            run_forget_drain_loop(OwnedFd::from(daemon_end), fs_c, 16 * 1024, stop_c, wake_c);
-        });
-
-        // 1. Send a single `FUSE_FORGET` packet; if `O_NONBLOCK` were missing, the second `read()`
-        // iteration would deadlock indefinitely.
         let forget_hdr = FuseWireInHeader {
             len: (size_of::<FuseWireInHeader>() + size_of::<ForgetIn>()) as u32,
             opcode: FUSE_OPCODE_FORGET,
@@ -1946,17 +1903,15 @@ mod tests {
             ..FuseWireInHeader::default()
         };
         let forget_in = ForgetIn { nlookup: 1 };
-        let mut pkt = Vec::from(forget_hdr.to_ne_bytes());
+        let mut forget_pkt = Vec::from(forget_hdr.to_ne_bytes());
         // SAFETY: `ForgetIn` is an 8-byte POD struct.
-        pkt.extend_from_slice(unsafe {
+        forget_pkt.extend_from_slice(unsafe {
             std::slice::from_raw_parts(
                 (&forget_in as *const ForgetIn).cast::<u8>(),
                 size_of::<ForgetIn>(),
             )
         });
-        kern_end.write_all(&pkt).expect("write forget");
 
-        // 2. Send a fallback `/dev/fuse` `FUSE_STATFS` packet and verify reply arrives.
         let statfs_hdr = FuseWireInHeader {
             len: size_of::<FuseWireInHeader>() as u32,
             opcode: Opcode::Statfs as u32,
@@ -1964,23 +1919,77 @@ mod tests {
             nodeid: 1,
             ..FuseWireInHeader::default()
         };
-        kern_end
-            .write_all(&statfs_hdr.to_ne_bytes())
-            .expect("write fallback statfs");
-        let mut statfs_reply = vec![0u8; size_of::<FuseWireOutHeader>() + size_of::<Kstatfs>()];
-        kern_end
-            .read_exact(&mut statfs_reply)
-            .expect("read fallback statfs reply");
-        let oh = FuseWireOutHeader::from_ne_slice(&statfs_reply[..16]);
-        assert_eq!(oh.unique, 77);
-        assert_eq!(oh.error, 0);
 
-        // 3. Signal shutdown via `EventFd` while `kern_end` is still open — drainer must wake and exit!
-        stopping.store(true, Ordering::Release);
-        wake_fd.signal();
-        drainer
-            .join()
-            .expect("drainer must exit cleanly on wake_fd");
+        // Case A: Packet-preserving `SOCK_SEQPACKET` (matching `/dev/fuse` 1-packet-per-read)
+        // left in blocking mode to verify `run_forget_drain_loop` enforces `O_NONBLOCK` itself.
+        {
+            let (mut kern_end, daemon_fd) = make_seqpacket_pair();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
+
+            let stop_c = Arc::clone(&stopping);
+            let wake_c = Arc::clone(&wake_fd);
+            let fs_c = Arc::clone(&fs);
+            let drainer = std::thread::spawn(move || {
+                run_forget_drain_loop(daemon_fd, fs_c, 16 * 1024, stop_c, wake_c);
+            });
+
+            kern_end.write_all(&forget_pkt).expect("write forget");
+            kern_end
+                .write_all(&statfs_hdr.to_ne_bytes())
+                .expect("write fallback statfs");
+            let mut statfs_reply = vec![0u8; size_of::<FuseWireOutHeader>() + size_of::<Kstatfs>()];
+            kern_end
+                .read_exact(&mut statfs_reply)
+                .expect("read fallback statfs reply");
+            let oh = FuseWireOutHeader::from_ne_slice(&statfs_reply[..16]);
+            assert_eq!(oh.unique, 77);
+            assert_eq!(oh.error, 0);
+
+            stopping.store(true, Ordering::Release);
+            wake_fd.signal();
+            drainer
+                .join()
+                .expect("drainer must exit cleanly on wake_fd");
+        }
+
+        // Case B: Coalesced multi-frame `SOCK_STREAM` burst (`[FORGET || STATFS]` in a single
+        // read buffer) — drainer must walk every frame in `buf[..n]` without dropping trailing ops!
+        {
+            let (mut kern_end, daemon_end) = UnixStream::pair().expect("socketpair");
+            kern_end
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let stopping = Arc::new(AtomicBool::new(false));
+            let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
+
+            let mut coalesced = forget_pkt.clone();
+            coalesced.extend_from_slice(&statfs_hdr.to_ne_bytes());
+            kern_end
+                .write_all(&coalesced)
+                .expect("write coalesced forget+statfs before spawning drainer");
+
+            let stop_c = Arc::clone(&stopping);
+            let wake_c = Arc::clone(&wake_fd);
+            let fs_c = Arc::clone(&fs);
+            let drainer = std::thread::spawn(move || {
+                run_forget_drain_loop(OwnedFd::from(daemon_end), fs_c, 16 * 1024, stop_c, wake_c);
+            });
+
+            let mut statfs_reply = vec![0u8; size_of::<FuseWireOutHeader>() + size_of::<Kstatfs>()];
+            kern_end
+                .read_exact(&mut statfs_reply)
+                .expect("read fallback statfs reply after coalesced FORGET");
+            let oh = FuseWireOutHeader::from_ne_slice(&statfs_reply[..16]);
+            assert_eq!(oh.unique, 77);
+            assert_eq!(oh.error, 0);
+
+            stopping.store(true, Ordering::Release);
+            wake_fd.signal();
+            drainer
+                .join()
+                .expect("stream drainer must exit cleanly on wake_fd");
+        }
 
         rt.block_on(async {
             client.shutdown();

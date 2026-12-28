@@ -588,6 +588,11 @@ pub fn negotiate_fuse_uring_init(
             in_hdr.opcode
         )));
     }
+    if in_hdr.unique == 0 {
+        return Err(ZulufsError::Codec(
+            "FUSE_INIT header has invalid unique=0 (reserved for kernel notifications)".into(),
+        ));
+    }
 
     let body = &frame[40..in_hdr.len as usize];
     let major = u32::from_ne_bytes(body[0..4].try_into().unwrap());
@@ -703,6 +708,12 @@ fn poll_fd_ready(raw_fd: libc::c_int, events: libc::c_short, deadline: Instant) 
         if rc > 0 {
             if (pfd.revents & libc::POLLNVAL) != 0 {
                 return Err(ZulufsError::Io(io::Error::from_raw_os_error(libc::EBADF)));
+            }
+            if (events & libc::POLLOUT) != 0
+                && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+                && (pfd.revents & libc::POLLOUT) == 0
+            {
+                return Err(ZulufsError::Io(io::Error::from_raw_os_error(libc::EPIPE)));
             }
             return Ok(());
         }
@@ -845,29 +856,40 @@ pub fn complete_fuse_uring_init_fd(
 
 /// Parses a Linux cpumask range string (such as `/sys/devices/system/cpu/possible`, e.g.
 /// `"0-15\n"`, `"0"`, or `"0-3,8-11"`) into the exact total CPU count (`num_possible_cpus()`).
+///
+/// Requires strictly ascending, disjoint CPU intervals matching the Linux kernel `%*pbl` bitmap
+/// formatter so duplicate or overlapping ranges cannot inflate `nr_queues`.
 pub fn parse_possible_cpu_count(spec: &str) -> Option<usize> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return None;
     }
     let mut total: usize = 0;
+    let mut prev_end: Option<usize> = None;
     for segment in trimmed.split(',') {
         let seg = segment.trim();
         if seg.is_empty() {
             return None;
         }
-        if let Some((start_s, end_s)) = seg.split_once('-') {
+        let (start, end) = if let Some((start_s, end_s)) = seg.split_once('-') {
             let start = start_s.trim().parse::<usize>().ok()?;
             let end = end_s.trim().parse::<usize>().ok()?;
             if end < start {
                 return None;
             }
-            let count = end.checked_sub(start)?.checked_add(1)?;
-            total = total.checked_add(count)?;
+            (start, end)
         } else {
-            let _single = seg.parse::<usize>().ok()?;
-            total = total.checked_add(1)?;
+            let single = seg.parse::<usize>().ok()?;
+            (single, single)
+        };
+        if let Some(prev) = prev_end
+            && start <= prev
+        {
+            return None;
         }
+        let count = end.checked_sub(start)?.checked_add(1)?;
+        total = total.checked_add(count)?;
+        prev_end = Some(end);
     }
     (total > 0).then_some(total)
 }

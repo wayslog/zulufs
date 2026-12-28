@@ -225,6 +225,22 @@ impl ZulufsFuseFs {
         Arc::new(Self { vfs, rt })
     }
 
+    /// Writes `data` directly to `handle` at `offset` without allocating an intermediate staging
+    /// `Vec<u8>` when the transport layer already owns a contiguous request buffer (e.g.
+    /// `FUSE_OVER_IO_URING` per-CPU payload arenas).
+    pub(crate) fn write_bytes(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<usize> {
+        self.rt
+            .block_on(self.vfs.write(handle, offset, data))
+            .map_err(to_io_err)
+    }
+
     fn make_entry(&self, attr: &InodeAttr) -> Entry {
         Entry {
             inode: attr.inode_id.as_raw(),
@@ -506,8 +522,8 @@ impl FileSystem for ZulufsFuseFs {
 
     fn write(
         &self,
-        _ctx: &Context,
-        _inode: u64,
+        ctx: &Context,
+        inode: u64,
         handle: u64,
         r: &mut dyn ZeroCopyReader,
         size: u32,
@@ -526,9 +542,7 @@ impl FileSystem for ZulufsFuseFs {
             }
             read_n += n;
         }
-        self.rt
-            .block_on(self.vfs.write(handle, offset, &buf[..read_n]))
-            .map_err(to_io_err)
+        self.write_bytes(ctx, inode, handle, offset, &buf[..read_n])
     }
 
     fn flush(&self, _ctx: &Context, _inode: u64, handle: u64, lock_owner: u64) -> io::Result<()> {
