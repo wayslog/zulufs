@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use zulufs_cli::csi::{
-    CsiControllerService, CsiNodeConfig, CsiNodeService, normalize_unix_endpoint,
-    render_kubernetes_manifests, serve_controller_unix, serve_node_unix,
+    CsiControllerService, CsiNodeConfig, CsiNodeService, MountControlClient,
+    normalize_unix_endpoint, render_kubernetes_manifests, serve_controller_unix, serve_node_unix,
 };
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
@@ -53,11 +53,18 @@ enum CsiCommand {
     Node {
         #[arg(long)]
         node_id: String,
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// Comma-separated metadata endpoints (required only when `--mount-ctl-sock` is omitted).
+        #[arg(long, value_delimiter = ',')]
         meta_endpoints: Vec<String>,
         /// UNIX domain socket path (accepts `/csi/csi.sock` or `unix:///csi/csi.sock`).
         #[arg(long)]
         endpoint: String,
+        /// Control socket exposed by co-hosted `zulufs-mount --csi-ctl-sock`. When set, per-Pod
+        /// bound USRBIO listeners are registered on `zulufs-mount`'s single `UsrbioDaemon` without
+        /// booting a second `ZulufsClient`/`UsrbioDaemon`.
+        #[arg(long)]
+        mount_ctl_sock: Option<PathBuf>,
+        /// Fallback primary USRBIO socket path (used only when `--mount-ctl-sock` is omitted).
         #[arg(long, default_value = "/var/run/zulufs/csi-usrbio.sock")]
         usrbio_sock: PathBuf,
         /// Shared Mount Daemon FUSE mountpoint on the worker node whose subpaths are bind-mounted into Pods.
@@ -139,10 +146,37 @@ async fn main() -> ExitCode {
             node_id,
             meta_endpoints,
             endpoint,
+            mount_ctl_sock,
             usrbio_sock,
             fuse_mountpoint,
             pod_socket_dir,
         } => {
+            let node_cfg = CsiNodeConfig {
+                node_id,
+                shared_fuse_mountpoint: fuse_mountpoint.clone(),
+                pod_socket_dir,
+            };
+            let sock_path = normalize_unix_endpoint(&endpoint);
+
+            if let Some(ctl_sock) = mount_ctl_sock {
+                let registrar = Arc::new(MountControlClient::new(ctl_sock));
+                let svc = Arc::new(CsiNodeService::new_with_registrar(node_cfg, registrar));
+                let res = serve_node_unix(&sock_path, svc, shutdown_signal()).await;
+                return match res {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("zulufs-csi node serve failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            if meta_endpoints.is_empty() {
+                eprintln!(
+                    "error: --meta-endpoints is required when --mount-ctl-sock is not provided"
+                );
+                return ExitCode::FAILURE;
+            }
             let eps = meta_endpoints
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
@@ -179,14 +213,9 @@ async fn main() -> ExitCode {
                 }
             };
             let svc = Arc::new(CsiNodeService::new_with_platform_mounter(
-                CsiNodeConfig {
-                    node_id,
-                    shared_fuse_mountpoint: fuse_mountpoint,
-                    pod_socket_dir,
-                },
+                node_cfg,
                 Arc::clone(&daemon),
             ));
-            let sock_path = normalize_unix_endpoint(&endpoint);
             let res = serve_node_unix(&sock_path, svc, shutdown_signal()).await;
             daemon.shutdown().await;
             client.shutdown();

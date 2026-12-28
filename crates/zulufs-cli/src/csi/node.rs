@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{KvNamespaceId, Result, ZulufsError};
 use zulufs_usrbio::UsrbioDaemon;
 
+use crate::csi::ctl::BoundListenerRegistrar;
 use crate::csi::mounter::{
     MountOps, default_platform_mounter, deterministic_pod_socket_path, normalize_path,
 };
@@ -97,6 +99,36 @@ struct BindMountContext {
     shared_fuse_mountpoint: PathBuf,
     pod_socket_dir: PathBuf,
     mounter: Arc<dyn MountOps>,
+}
+
+/// Validates that `path` is a non-empty, clean absolute path without NUL bytes or parent
+/// directory traversal (`..`), returning its lexically normalized form.
+pub fn validate_clean_absolute_path(path: &Path, field_name: &str) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "{field_name} must be a non-empty absolute path"
+        )));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "{field_name} must not contain NUL bytes"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "{field_name} must be an absolute path: {}",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{field_name} must not contain parent traversal ('..'): {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(normalize_path(path))
 }
 
 /// Validates that `mount_subpath` is a non-empty relative path without parent traversal (`..`),
@@ -227,27 +259,32 @@ fn ensure_unmounted_target_dir(path: &Path) -> Result<()> {
     }
 }
 
+fn validate_placeholder_metadata(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    if meta.file_type().is_symlink() {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "refusing to bind-mount usrbio.sock onto symlink {}",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "cannot bind-mount usrbio.sock onto existing directory {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_placeholder_file(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ZulufsError::PermissionDenied(format!(
-                    "refusing to bind-mount usrbio.sock onto symlink {}",
-                    path.display()
-                )));
-            }
-            if meta.is_dir() {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "cannot bind-mount usrbio.sock onto existing directory {}",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
+        Ok(meta) => validate_placeholder_metadata(path, &meta),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(_) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(path)?;
+                    validate_placeholder_metadata(path, &meta)
+                }
                 Err(e) => Err(ZulufsError::Io(e)),
             }
         }
@@ -288,11 +325,12 @@ impl Drop for NodeInFlightGuard<'_> {
     }
 }
 
-/// Node-resident CSI NodePlugin backed by ONE shared [`UsrbioDaemon`] and (in production mode)
-/// one node-shared `Mount Daemon` FUSE mountpoint.
+/// Node-resident CSI NodePlugin backed by ONE node-shared `UsrbioDaemon` (either in-process or
+/// via [`crate::csi::MountControlClient`]) and (in production mode) one node-shared `Mount Daemon`
+/// FUSE mountpoint.
 pub struct CsiNodeService {
     node_id: String,
-    daemon: Arc<UsrbioDaemon>,
+    registrar: Arc<dyn BoundListenerRegistrar>,
     bind_ctx: Option<BindMountContext>,
     staged: Mutex<HashMap<String, NodeStageVolumeReq>>,
     published: Mutex<HashMap<PathBuf, PublishedPodMount>>,
@@ -301,11 +339,12 @@ pub struct CsiNodeService {
 
 impl CsiNodeService {
     /// Creates a lightweight USRBIO-only `CsiNodeService` (without host FUSE bind-mounting).
-    /// Production deployments should use [`Self::new_with_platform_mounter`] or [`Self::with_mounter`].
+    /// Production deployments should use [`Self::new_with_registrar`] or
+    /// [`Self::new_with_platform_mounter`].
     pub fn new(node_id: impl Into<String>, daemon: Arc<UsrbioDaemon>) -> Self {
         Self {
             node_id: node_id.into(),
-            daemon,
+            registrar: Arc::new(daemon),
             bind_ctx: None,
             staged: Mutex::new(HashMap::new()),
             published: Mutex::new(HashMap::new()),
@@ -314,20 +353,41 @@ impl CsiNodeService {
     }
 
     /// Creates a production `CsiNodeService` backed by the platform [`MountOps`]
-    /// (`LinuxMounter` on Linux) and the node-shared `Mount Daemon` FUSE mountpoint.
+    /// (`LinuxMounter` on Linux) and an in-process [`UsrbioDaemon`].
     pub fn new_with_platform_mounter(config: CsiNodeConfig, daemon: Arc<UsrbioDaemon>) -> Self {
         Self::with_mounter(config, daemon, default_platform_mounter())
     }
 
-    /// Creates a `CsiNodeService` with an explicit [`CsiNodeConfig`] and [`MountOps`] backend.
+    /// Creates a production `CsiNodeService` backed by the platform [`MountOps`] and a
+    /// [`BoundListenerRegistrar`] (typically [`crate::csi::MountControlClient`] talking to
+    /// `zulufs-mount --csi-ctl-sock`).
+    pub fn new_with_registrar(
+        config: CsiNodeConfig,
+        registrar: Arc<dyn BoundListenerRegistrar>,
+    ) -> Self {
+        Self::with_registrar_and_mounter(config, registrar, default_platform_mounter())
+    }
+
+    /// Creates a `CsiNodeService` with an explicit [`CsiNodeConfig`], in-process [`UsrbioDaemon`],
+    /// and [`MountOps`] backend.
     pub fn with_mounter(
         config: CsiNodeConfig,
         daemon: Arc<UsrbioDaemon>,
         mounter: Arc<dyn MountOps>,
     ) -> Self {
+        Self::with_registrar_and_mounter(config, Arc::new(daemon), mounter)
+    }
+
+    /// Creates a `CsiNodeService` with an explicit [`CsiNodeConfig`], [`BoundListenerRegistrar`],
+    /// and [`MountOps`] backend.
+    pub fn with_registrar_and_mounter(
+        config: CsiNodeConfig,
+        registrar: Arc<dyn BoundListenerRegistrar>,
+        mounter: Arc<dyn MountOps>,
+    ) -> Self {
         Self {
             node_id: config.node_id,
-            daemon,
+            registrar,
             bind_ctx: Some(BindMountContext {
                 shared_fuse_mountpoint: normalize_path(&config.shared_fuse_mountpoint),
                 pod_socket_dir: config.pod_socket_dir,
@@ -369,28 +429,36 @@ impl CsiNodeService {
     }
 
     /// Ensures the tenant subpath exists under the shared `Mount Daemon` FUSE mountpoint and
-    /// bind-mounts it onto `staging_target_path` (idempotent).
+    /// bind-mounts it onto `staging_target_path` as `MS_SLAVE` (idempotent).
     pub fn node_stage_volume(&self, mut req: NodeStageVolumeReq) -> Result<()> {
         if req.volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.staging_target_path.as_os_str().is_empty() || !req.staging_target_path.is_absolute()
-        {
-            return Err(ZulufsError::InvalidArgument(
-                "staging_target_path must be a non-empty absolute path".into(),
-            ));
-        }
-        req.staging_target_path = normalize_path(&req.staging_target_path);
+        req.staging_target_path =
+            validate_clean_absolute_path(&req.staging_target_path, "staging_target_path")?;
         let _in_flight = self.acquire_in_flight(&req.staging_target_path)?;
         let clean_subpath = validate_mount_subpath(&req.mount_subpath)?;
+
+        if let Some(existing) = self.staged.lock().get(&req.volume_id).cloned()
+            && (existing.staging_target_path != req.staging_target_path
+                || existing.mount_subpath != req.mount_subpath
+                || existing.kv_namespace_id != req.kv_namespace_id)
+        {
+            return Err(ZulufsError::AlreadyExists(format!(
+                "volume '{}' is already staged at {} with conflicting path or volume context",
+                req.volume_id,
+                existing.staging_target_path.display()
+            )));
+        }
 
         if let Some(ctx) = &self.bind_ctx {
             ensure_shared_fuse_mounted(ctx)?;
             let source_subpath =
                 ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
-            if ctx.mounter.is_mountpoint(&req.staging_target_path)? {
+            let stage_was_mounted = ctx.mounter.is_mountpoint(&req.staging_target_path)?;
+            if stage_was_mounted {
                 if !ctx
                     .mounter
                     .is_bind_mount_of(&source_subpath, &req.staging_target_path)?
@@ -404,6 +472,14 @@ impl CsiNodeService {
                 ensure_unmounted_target_dir(&req.staging_target_path)?;
                 ctx.mounter
                     .bind_mount(&source_subpath, &req.staging_target_path, false)?;
+            }
+            // Break peer-group sharing with the shared FUSE mount so downstream per-Pod bind mounts
+            // and their `usrbio.sock` child submounts never propagate across co-located RWX Pods.
+            if let Err(err) = ctx.mounter.make_slave(&req.staging_target_path) {
+                if !stage_was_mounted {
+                    let _ = ctx.mounter.unmount(&req.staging_target_path);
+                }
+                return Err(err);
             }
         } else {
             ensure_unmounted_target_dir(&req.staging_target_path)?;
@@ -421,19 +497,33 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.staging_target_path.as_os_str().is_empty() || !req.staging_target_path.is_absolute()
-        {
-            return Err(ZulufsError::InvalidArgument(
-                "staging_target_path must be a non-empty absolute path".into(),
-            ));
-        }
-        let staging_path = normalize_path(&req.staging_target_path);
+        let staging_path =
+            validate_clean_absolute_path(&req.staging_target_path, "staging_target_path")?;
         let _in_flight = self.acquire_in_flight(&staging_path)?;
+
+        if let Some(existing) = self.staged.lock().get(&req.volume_id).cloned()
+            && existing.staging_target_path != staging_path
+        {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "volume '{}' is staged at {}, not {}",
+                req.volume_id,
+                existing.staging_target_path.display(),
+                staging_path.display()
+            )));
+        }
 
         if let Some(ctx) = &self.bind_ctx {
             ctx.mounter.unmount(&staging_path)?;
         }
-        self.staged.lock().remove(&req.volume_id);
+        {
+            let mut staged = self.staged.lock();
+            if staged
+                .get(&req.volume_id)
+                .is_some_and(|e| e.staging_target_path == staging_path)
+            {
+                staged.remove(&req.volume_id);
+            }
+        }
         let _ = std::fs::remove_dir(&staging_path);
         Ok(())
     }
@@ -463,20 +553,13 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.target_path.as_os_str().is_empty() || !req.target_path.is_absolute() {
-            return Err(ZulufsError::InvalidArgument(
-                "target_path must be a non-empty absolute path".into(),
-            ));
+        req.target_path = validate_clean_absolute_path(&req.target_path, "target_path")?;
+        if let Some(ref sock) = req.pod_usrbio_sock {
+            req.pod_usrbio_sock = Some(validate_clean_absolute_path(sock, "pod_usrbio_sock")?);
         }
-        req.target_path = normalize_path(&req.target_path);
         let normalized_staging = match staging_target_path {
             Some(p) => {
-                if p.as_os_str().is_empty() || !p.is_absolute() {
-                    return Err(ZulufsError::InvalidArgument(
-                        "staging_target_path must be an absolute path".into(),
-                    ));
-                }
-                let norm = normalize_path(&p);
+                let norm = validate_clean_absolute_path(&p, "staging_target_path")?;
                 if norm == req.target_path {
                     return Err(ZulufsError::InvalidArgument(
                         "staging_target_path must not equal target_path".into(),
@@ -489,9 +572,13 @@ impl CsiNodeService {
         let _in_flight = self.acquire_in_flight(&req.target_path)?;
 
         if let Some(existing) = self.published.lock().get(&req.target_path).cloned() {
-            if existing.volume_id != req.volume_id || existing.readonly != readonly {
+            if existing.volume_id != req.volume_id
+                || existing.readonly != readonly
+                || existing.mount_subpath != req.mount_subpath
+                || existing.kv_namespace_id != req.kv_namespace_id
+            {
                 return Err(ZulufsError::AlreadyExists(format!(
-                    "target_path {} already published with conflicting volume or readonly flag",
+                    "target_path {} already published with conflicting volume, context, or readonly flag",
                     req.target_path.display()
                 )));
             }
@@ -504,24 +591,40 @@ impl CsiNodeService {
             let source_subpath =
                 ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
 
-            let candidate_stage = normalized_staging.or_else(|| {
-                self.staged
+            let (mount_source, used_staging) = if let Some(ref stage) = normalized_staging {
+                if !ctx.mounter.is_mountpoint(stage)? {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "staging_target_path {} is not mounted; stage volume before publishing",
+                        stage.display()
+                    )));
+                }
+                if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "staging_target_path {} is not bound to volume subpath {}",
+                        stage.display(),
+                        source_subpath.display()
+                    )));
+                }
+                (stage.clone(), true)
+            } else {
+                let cached_stage = self
+                    .staged
                     .lock()
                     .get(&req.volume_id)
-                    .map(|s| s.staging_target_path.clone())
-            });
-            let mount_source = match candidate_stage {
-                Some(ref stage) if ctx.mounter.is_mountpoint(stage)? => {
-                    if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
-                        return Err(ZulufsError::PermissionDenied(format!(
-                            "staging_target_path {} is not bound to volume subpath {}",
-                            stage.display(),
-                            source_subpath.display()
-                        )));
+                    .map(|s| s.staging_target_path.clone());
+                match cached_stage {
+                    Some(ref stage) if ctx.mounter.is_mountpoint(stage)? => {
+                        if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
+                            return Err(ZulufsError::PermissionDenied(format!(
+                                "staging_target_path {} is not bound to volume subpath {}",
+                                stage.display(),
+                                source_subpath.display()
+                            )));
+                        }
+                        (stage.clone(), true)
                     }
-                    stage.clone()
+                    _ => (source_subpath.clone(), false),
                 }
-                _ => source_subpath.clone(),
             };
 
             let target_was_mounted = ctx.mounter.is_mountpoint(&req.target_path)?;
@@ -562,7 +665,7 @@ impl CsiNodeService {
                         ctx.mounter
                             .bind_mount(&mount_source, &req.target_path, readonly)?;
                     }
-                    if let Err(err) = self.daemon.add_bound_listener_with_readonly(
+                    if let Err(err) = self.registrar.add_bound_listener_with_readonly(
                         explicit_sock.clone(),
                         req.mount_subpath.clone(),
                         req.kv_namespace_id,
@@ -590,13 +693,25 @@ impl CsiNodeService {
                         ctx.mounter
                             .bind_mount(&mount_source, &req.target_path, readonly)?;
                     }
+                    // When `staging_target_path` was omitted (direct Rust helper without an
+                    // `MS_SLAVE` stage mount), mark `target_path` `MS_SLAVE` before binding child
+                    // `usrbio.sock` so submounts cannot propagate back into the shared FUSE mount.
+                    if !used_staging && let Err(err) = ctx.mounter.make_slave(&req.target_path) {
+                        rollback_target(ctx, &req.target_path);
+                        return Err(err);
+                    }
 
-                    if let Err(err) = std::fs::create_dir_all(&ctx.pod_socket_dir) {
+                    if let Err(err) = std::fs::create_dir_all(&ctx.pod_socket_dir).and_then(|()| {
+                        std::fs::set_permissions(
+                            &ctx.pod_socket_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        )
+                    }) {
                         rollback_target(ctx, &req.target_path);
                         return Err(ZulufsError::Io(err));
                     }
 
-                    if let Err(err) = self.daemon.add_bound_listener_with_readonly(
+                    if let Err(err) = self.registrar.add_bound_listener_with_readonly(
                         host_sock.clone(),
                         req.mount_subpath.clone(),
                         req.kv_namespace_id,
@@ -610,13 +725,13 @@ impl CsiNodeService {
                     // created in `source_subpath`; on non-kernel test mounters where `target_path` is a
                     // distinct local directory, ensure the placeholder exists at `target_sock` too.
                     if let Err(err) = ensure_placeholder_file(&target_sock) {
-                        self.daemon.remove_bound_listener(&host_sock);
+                        let _ = self.registrar.remove_bound_listener(&host_sock);
                         rollback_target(ctx, &req.target_path);
                         return Err(err);
                     }
 
                     if let Err(err) = ctx.mounter.bind_mount(&host_sock, &target_sock, false) {
-                        self.daemon.remove_bound_listener(&host_sock);
+                        let _ = self.registrar.remove_bound_listener(&host_sock);
                         rollback_target(ctx, &req.target_path);
                         return Err(err);
                     }
@@ -641,7 +756,7 @@ impl CsiNodeService {
                 .pod_usrbio_sock
                 .unwrap_or_else(|| req.target_path.join(POD_USRBIO_SOCK_FILENAME));
 
-            self.daemon.add_bound_listener_with_readonly(
+            self.registrar.add_bound_listener_with_readonly(
                 pod_usrbio_sock.clone(),
                 req.mount_subpath.clone(),
                 req.kv_namespace_id,
@@ -667,19 +782,14 @@ impl CsiNodeService {
 
     /// Unpublishes a Pod mount, cleanly unmounts both the `usrbio.sock` file bind-mount and the
     /// volume directory bind-mount, and stops/unlinks the bound USRBIO listener (idempotent,
-    /// including across CSI Node restarts).
+    /// including across CSI Node restarts and unexpected `Mount Daemon` crashes).
     pub fn node_unpublish_volume(&self, req: NodeUnpublishVolumeReq) -> Result<()> {
         if req.volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.target_path.as_os_str().is_empty() || !req.target_path.is_absolute() {
-            return Err(ZulufsError::InvalidArgument(
-                "target_path must be a non-empty absolute path".into(),
-            ));
-        }
-        let target_path = normalize_path(&req.target_path);
+        let target_path = validate_clean_absolute_path(&req.target_path, "target_path")?;
         let _in_flight = self.acquire_in_flight(&target_path)?;
 
         let rec = self.published.lock().get(&target_path).cloned();
@@ -696,19 +806,35 @@ impl CsiNodeService {
                 ),
             };
 
+            let mut need_detach = false;
             if let Some(ts) = target_sock_mount {
-                ctx.mounter.unmount(&ts)?;
+                match ctx.mounter.unmount(&ts) {
+                    Ok(()) => {}
+                    Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+                        // Unexpected `Mount Daemon` crash aborted `/dev/fuse` (`ADR-0007`), causing
+                        // `fuse_dentry_revalidate` on `<target_path>/usrbio.sock` to fail with
+                        // `ENOTCONN`. Fall back to `detach_unmount(&target_path)` so Pod teardown
+                        // does not wedge on `ENOTCONN` / `EBUSY`.
+                        need_detach = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            self.daemon.remove_bound_listener(&host_sock);
-            ctx.mounter.unmount(&target_path)?;
+            let _ = self.registrar.remove_bound_listener(&host_sock)?;
+            if need_detach {
+                ctx.mounter.detach_unmount(&target_path)?;
+            } else {
+                ctx.mounter.unmount(&target_path)?;
+            }
             self.published.lock().remove(&target_path);
             let _ = std::fs::remove_dir(&target_path);
         } else if let Some(r) = rec {
-            self.daemon.remove_bound_listener(&r.pod_usrbio_sock);
+            let _ = self.registrar.remove_bound_listener(&r.pod_usrbio_sock)?;
             self.published.lock().remove(&target_path);
         } else {
-            self.daemon
-                .remove_bound_listener(&target_path.join(POD_USRBIO_SOCK_FILENAME));
+            let _ = self
+                .registrar
+                .remove_bound_listener(&target_path.join(POD_USRBIO_SOCK_FILENAME))?;
         }
 
         Ok(())

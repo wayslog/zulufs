@@ -1502,11 +1502,15 @@ impl ZulufsClient {
     }
 
     /// Flushes local buffered writes and commits an explicit `fsync` `CommitWriteBarrier` on Meta.
+    /// Read-only handles short-circuit without issuing Raft write barriers or cache invalidations.
     pub async fn fsync_with_origin(
         &self,
         handle: &FileHandle,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
+        if !handle.writable {
+            return Ok(handle.open_attr.clone());
+        }
         let (flushed_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,

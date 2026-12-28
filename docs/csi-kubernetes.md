@@ -4,11 +4,11 @@
 
 ## Architecture Overview
 
-Each Kubernetes worker node runs a single `zulufs-csi-node` DaemonSet Pod co-hosting:
+Each Kubernetes worker node runs a single `zulufs-csi-node` DaemonSet Pod (`hostNetwork: true`, `dnsPolicy: ClusterFirstWithHostNet`) co-hosting:
 
 1. **`zulufs-fd-holder` (`FD Holder`)** — holds `/dev/fuse` across planned `SIGHUP` `Mount Daemon` upgrades and closes it immediately on unexpected crashes (`ADR-0007`).
-2. **`zulufs-mount` (`Mount Daemon`)** — mounts the cluster-wide ZuluFS POSIX FUSE filesystem once at `/var/lib/zulufs/mnt` with `mountPropagation: Bidirectional`.
-3. **`zulufs-csi-node`** — serves `csi.v1.Identity` + `csi.v1.Node` over `unix:///csi/csi.sock`, manages Linux `mount --bind` volume subpaths into Pod `target_path`s, and hosts a shared `UsrbioDaemon` that creates daemon-enforced per-Pod bound `usrbio.sock` listeners (`ADR-0005`).
+2. **`zulufs-mount` (`Mount Daemon`)** — mounts the cluster-wide ZuluFS POSIX FUSE filesystem once at `/var/lib/zulufs/mnt` (`--allow-other`, `mountPropagation: Bidirectional`, backed by an `emptyDir: { medium: Memory }` `/dev/shm` volume for USRBIO rings), hosts the node's single `ZulufsClient` (`ClientSessionLease`) + `CoherenceBus` + `UsrbioDaemon`, and exposes a local `0o600` CSI control socket (`--csi-ctl-sock=/var/run/zulufs/mount-ctl.sock`) that hands off seamlessly across `< 50 ms` `SIGHUP` upgrades. On non-standby startup, it automatically detaches any stale aborted FUSE mount (`ENOTCONN`) left behind by a prior crash before remounting.
+3. **`zulufs-csi-node`** — serves `csi.v1.Identity` + `csi.v1.Node` over `unix:///csi/csi.sock`, reads `/var/lib/zulufs/mnt` with `mountPropagation: HostToContainer` (avoiding `MS_SHARED` peer-group propagation across co-located RWX Pods), manages Linux `mount --bind` + `MS_SLAVE` volume subpaths into `/var/lib/kubelet` (`mountPropagation: Bidirectional`), and delegates per-Pod bound `usrbio.sock` listener registration to `zulufs-mount` over `--mount-ctl-sock=/var/run/zulufs/mount-ctl.sock` without booting a second `ZulufsClient` or `UsrbioDaemon` (`ADR-0004`, `ADR-0005`, `ADR-0006`, `ADR-0007`).
 4. **Official Kubernetes CSI sidecars** — `csi-node-driver-registrar` and `livenessprobe` (and on the Controller `StatefulSet`: `csi-provisioner`, `csi-resizer`, `livenessprobe`).
 
 ## Supported CSI v1 gRPC Services & RPCs
@@ -26,10 +26,10 @@ Each Kubernetes worker node runs a single `zulufs-csi-node` DaemonSet Pod co-hos
 | RPC | Behavior |
 | :--- | :--- |
 | `ControllerGetCapabilities` | Advertises `CREATE_DELETE_VOLUME` and `EXPAND_VOLUME`. |
-| `CreateVolume` | Idempotently creates `<volumes_root>/<volume_id>`, applies `DirQuota` (`capacity_bytes` / `maxInodes`), optionally pre-shards across `dirShards` `Namespace Group`s, and returns `volume_context` (`mountSubpath`, `kvNamespaceId`, `dirIno`, `volumesRoot`). Rejects `Block` volumes and conflicting larger capacities with `AlreadyExists`. |
-| `DeleteVolume` | Idempotently removes `<volumes_root>/<volume_id>` (automatically removing the CSI-created 0-byte `usrbio.sock` placeholder when no user files remain; returns `FailedPrecondition` if user data remains). |
-| `ValidateVolumeCapabilities` | Verifies the volume exists in metadata and confirms `Mount` capabilities (rejects `Block` with `confirmed: None` and malformed capabilities with `InvalidArgument`). |
-| `ControllerExpandVolume` | Updates `DirQuota` online (`node_expansion_required: false`), preserving persisted `maxInodes` across Controller restarts. |
+| `CreateVolume` | Idempotently creates `<volumes_root>/<volume_id>` (mode `0o777` under `0o755` `<volumes_root>` for non-root Pod compatibility), applies `DirQuota` (`capacity_bytes` / `maxInodes`), optionally pre-shards across `dirShards` `Namespace Group`s, and returns `volume_context` (`mountSubpath`, `kvNamespaceId`, `dirIno`, `volumesRoot`). Rejects `Block` volumes and conflicting capacities, `maxInodes`, or `tenantNamespace` with `AlreadyExists`. |
+| `DeleteVolume` | Recursively deletes all files, symlinks, and subdirectories inside `<volumes_root>/<volume_id>` bottom-up and removes the volume directory idempotently (compatible with `reclaimPolicy: Delete`, including opaque non-existent `volume_id`s). |
+| `ValidateVolumeCapabilities` | Verifies the volume exists as a directory in metadata (returning `NotFound` for absent or opaque non-existent `volume_id`s) and confirms `Mount` capabilities (rejects `Block` with `confirmed: None` and malformed capabilities with `InvalidArgument`). |
+| `ControllerExpandVolume` | Updates `DirQuota` online (`node_expansion_required: false`), rejecting `{ required_bytes: 0, limit_bytes: 0 }` with `InvalidArgument` and preserving persisted `maxInodes` across Controller restarts without caching fabricated namespaces. |
 
 Supported `StorageClass.parameters`:
 
@@ -43,10 +43,10 @@ Supported `StorageClass.parameters`:
 | :--- | :--- |
 | `NodeGetInfo` | Returns `--node-id`. |
 | `NodeGetCapabilities` | Advertises `STAGE_UNSTAGE_VOLUME`. |
-| `NodeStageVolume` | Validates `mountSubpath` (rejects traversal/absolute paths), verifies `<fuse_mountpoint>` is actively mounted via `/proc/self/mountinfo` (returning `Unavailable` if not mounted to prevent host rootfs writes), ensures `<fuse_mountpoint>/<mountSubpath>` exists, and Linux `mount --bind`s it onto `staging_target_path` (idempotent). |
-| `NodePublishVolume` | Verifies the shared `Mount Daemon` FUSE mountpoint is active and accessible, rejects symlinks at any component of `mountSubpath` or unrelated `staging_target_path` mounts, bind-mounts the staged/subpath directory onto the Pod's `target_path` (remounting `MS_BIND \| MS_REMOUNT \| MS_RDONLY` while preserving existing VFS flags when `readonly` or a read-only access mode is set), and injects a daemon-enforced bound `usrbio.sock` listener (enforcing `mount_subpath`, `kv_namespace_id`, and `readonly` on USRBIO ops). |
-| `NodeUnpublishVolume` | Cleanly unmounts `<target_path>/usrbio.sock`, stops and unlinks the host-local bound listener, unmounts `target_path`, and removes the empty mount directory (idempotent, including across CSI Node restarts). |
-| `NodeUnstageVolume` | Idempotently unmounts `staging_target_path` and removes the empty staging directory. |
+| `NodeStageVolume` | Validates clean absolute paths and `mountSubpath`, verifies `<fuse_mountpoint>` is actively mounted via `/proc/self/mountinfo` (returning `Unavailable` if not mounted to prevent host rootfs writes), ensures `<fuse_mountpoint>/<mountSubpath>` exists, bind-mounts it onto `staging_target_path` via `O_PATH \| O_NOFOLLOW` fds, and applies `MS_SLAVE` propagation (idempotent; rejects conflicting staging paths/context with `AlreadyExists`). |
+| `NodePublishVolume` | Requires a non-empty staged `staging_target_path` (`InvalidArgument` if empty, `FailedPrecondition` if not mounted), verifies the shared `Mount Daemon` FUSE mountpoint is active and accessible, rejects symlinks at any component of `mountSubpath` or `usrbio.sock` placeholder, bind-mounts the staged directory onto the Pod's `target_path` (remounting `MS_BIND \| MS_REMOUNT \| MS_RDONLY` via a fresh post-bind `O_PATH \| O_NOFOLLOW` fd preserving `nosuid`/`nodev`/`noexec`/`nosymfollow`/`strictatime` flags when `readonly` or a read-only access mode is set), and registers a daemon-enforced bound `usrbio.sock` listener (`0o666` socket inside `0o700` `--pod-socket-dir`) on `zulufs-mount`'s single `UsrbioDaemon`. |
+| `NodeUnpublishVolume` | Cleanly unmounts `<target_path>/usrbio.sock` (`UMOUNT_NOFOLLOW`), stops and unlinks the host-local bound listener via `--mount-ctl-sock`, unmounts `target_path` (falling back to `MNT_DETACH \| UMOUNT_NOFOLLOW` if `<target_path>/usrbio.sock` returns `ENOTCONN` after an unexpected `Mount Daemon` crash), and removes the empty mount directory (idempotent, including across CSI Node restarts). |
+| `NodeUnstageVolume` | Verifies `staging_target_path` matches any active staged record for `volume_id`, idempotently unmounts `staging_target_path` (`UMOUNT_NOFOLLOW`), and removes the empty staging directory. |
 
 ## Shared FUSE Subpath Bind-Mounting & Per-Pod `usrbio.sock` Injection
 
@@ -58,10 +58,10 @@ Directly calling `bind(2)` on `<target_path>/usrbio.sock` after bind-mounting a 
 
 To avoid all three issues, `CsiNodeService::node_publish_volume_with_options` performs:
 
-1. Ensures every component of `<fuse_mountpoint>/<mountSubpath>` is a real directory (rejecting intermediate or leaf symlinks) and creates a 0-byte regular placeholder file `<fuse_mountpoint>/<mountSubpath>/usrbio.sock` (before any read-only remount).
-2. Verifies any mounted `staging_target_path` actually refers to `<fuse_mountpoint>/<mountSubpath>` (preventing arbitrary host-mount or cross-tenant bind escapes), then bind-mounts it onto `<target_path>` via `libc::mount(..., MS_BIND, ...)` (plus `MS_BIND | MS_REMOUNT | MS_RDONLY` preserving existing VFS flags if `readonly`).
-3. Binds the per-Pod `UsrbioDaemon` listener on a short, deterministic host-local path inside `--pod-socket-dir` (`<pod_socket_dir>/<xxh3_64(target_path):016x>.sock`), stamped with daemon-enforced `mount_subpath`, `kv_namespace_id`, and `readonly` flag (rejecting mutating POSIX and `Chunk KV` USRBIO RPCs on read-only PVCs with `EACCES`).
-4. Single-file bind-mounts the host-local socket onto `<target_path>/usrbio.sock`.
+1. Ensures every component of `<fuse_mountpoint>/<mountSubpath>` is a real directory (rejecting intermediate or leaf symlinks) and creates/validates a 0-byte regular placeholder file `<fuse_mountpoint>/<mountSubpath>/usrbio.sock` (re-checking `symlink_metadata` even on `AlreadyExists`, before any read-only remount).
+2. Verifies the mounted `staging_target_path` (`MS_SLAVE`, sourced from `HostToContainer` `/var/lib/zulufs/mnt`) actually refers to `<fuse_mountpoint>/<mountSubpath>` (preventing arbitrary host-mount or cross-tenant bind escapes and eliminating `MS_SHARED` peer-group overmount propagation across RWX Pods), then bind-mounts it onto `<target_path>` using `O_PATH | O_NOFOLLOW | O_CLOEXEC` descriptors via `/proc/self/fd/<fd>` (plus a fresh post-bind `O_PATH | O_NOFOLLOW` `MS_BIND | MS_REMOUNT | MS_RDONLY` preserving all VFS flags including `nosymfollow` and `strictatime` if `readonly`).
+3. Requests `zulufs-mount` over `--mount-ctl-sock` to bind the per-Pod `UsrbioDaemon` listener (`0o666` socket file inside a `0o700` host `--pod-socket-dir`) at `<pod_socket_dir>/<xxh3_64(target_path):016x>.sock`, stamped with daemon-enforced `mount_subpath`, `kv_namespace_id`, and `readonly` flag (rejecting mutating POSIX including `Fsync` and `Chunk KV` USRBIO RPCs on read-only PVCs with `EACCES`).
+4. Single-file bind-mounts the host-local socket onto `<target_path>/usrbio.sock` (`O_PATH | O_NOFOLLOW`).
 
 Inside the Pod:
 - POSIX I/O under the PVC mountpoint traverses the bind-mounted subpath backed by the shared `Mount Daemon` FUSE mount.

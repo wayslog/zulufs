@@ -11,8 +11,6 @@ use zulufs_common::{
     FileType, HomeShardId, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
 };
 
-use crate::csi::node::POD_USRBIO_SOCK_FILENAME;
-
 /// Request to provision an isolated ZuluFS CSI volume directory with optional `DirQuota` and pre-sharding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateVolumeReq {
@@ -99,7 +97,15 @@ impl CsiControllerService {
             .lookup(InodeId::ROOT, &self.volumes_root_name)
             .await
         {
-            Ok(attr) => Ok(Some(attr.inode_id)),
+            Ok(attr) => {
+                if attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(format!(
+                        "CSI volumes root '{}' is not a directory",
+                        self.volumes_root_name
+                    )));
+                }
+                Ok(Some(attr.inode_id))
+            }
             Err(ZulufsError::EntryNotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -116,11 +122,19 @@ impl CsiControllerService {
         {
             Ok(attr) => Ok(attr.inode_id),
             // Handle concurrent first-time creation across parallel CreateVolume RPCs.
-            Err(ZulufsError::AlreadyExists(_)) => Ok(self
-                .client
-                .lookup(InodeId::ROOT, &self.volumes_root_name)
-                .await?
-                .inode_id),
+            Err(ZulufsError::AlreadyExists(_)) => {
+                let attr = self
+                    .client
+                    .lookup(InodeId::ROOT, &self.volumes_root_name)
+                    .await?;
+                if attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(format!(
+                        "CSI volumes root '{}' is not a directory",
+                        self.volumes_root_name
+                    )));
+                }
+                Ok(attr.inode_id)
+            }
             Err(e) => Err(e),
         }
     }
@@ -146,14 +160,27 @@ impl CsiControllerService {
         required_bytes: u64,
         limit_bytes: u64,
     ) -> Result<()> {
-        if required_bytes > 0 && existing_capacity > 0 && required_bytes > existing_capacity {
+        if required_bytes > 0 && existing_capacity < required_bytes {
             return Err(ZulufsError::AlreadyExists(format!(
                 "CSI volume '{volume_id}' already exists with smaller capacity ({existing_capacity} < {required_bytes})"
             )));
         }
-        if limit_bytes > 0 && existing_capacity > limit_bytes {
+        if limit_bytes > 0 && (existing_capacity == 0 || existing_capacity > limit_bytes) {
             return Err(ZulufsError::AlreadyExists(format!(
-                "CSI volume '{volume_id}' already exists with capacity ({existing_capacity}) exceeding limit_bytes ({limit_bytes})"
+                "CSI volume '{volume_id}' already exists with capacity ({existing_capacity}) incompatible with limit_bytes ({limit_bytes})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_existing_inodes_compat(
+        volume_id: &str,
+        existing_inodes: u64,
+        requested_inodes: u64,
+    ) -> Result<()> {
+        if requested_inodes > 0 && requested_inodes != existing_inodes {
+            return Err(ZulufsError::AlreadyExists(format!(
+                "CSI volume '{volume_id}' already exists with max_inodes={existing_inodes} (requested {requested_inodes})"
             )));
         }
         Ok(())
@@ -190,6 +217,9 @@ impl CsiControllerService {
         Self::validate_volume_id(&req.volume_id)?;
         let _in_flight = self.acquire_in_flight(&req.volume_id)?;
 
+        let ns_seed = req.tenant_namespace.as_deref().unwrap_or(&req.volume_id);
+        let kv_namespace_id = KvNamespaceId(ephemeral_block_xxh3_64(ns_seed.as_bytes()).max(1));
+
         if let Some(existing) = self.volumes.lock().get(&req.volume_id).cloned() {
             Self::check_existing_capacity_compat(
                 &req.volume_id,
@@ -197,22 +227,47 @@ impl CsiControllerService {
                 required_bytes,
                 limit_bytes,
             )?;
+            Self::check_existing_inodes_compat(
+                &req.volume_id,
+                existing.max_inodes,
+                req.max_inodes,
+            )?;
+            if req.tenant_namespace.is_some() && existing.kv_namespace_id != kv_namespace_id {
+                return Err(ZulufsError::AlreadyExists(format!(
+                    "CSI volume '{}' already exists with conflicting kv_namespace_id={} (requested {})",
+                    req.volume_id, existing.kv_namespace_id.0, kv_namespace_id.0
+                )));
+            }
             return Ok(existing);
         }
 
-        let ns_seed = req.tenant_namespace.as_deref().unwrap_or(&req.volume_id);
-        let kv_namespace_id = KvNamespaceId(ephemeral_block_xxh3_64(ns_seed.as_bytes()).max(1));
-
         let root_ino = self.ensure_volumes_root().await?;
         let (dir_ino, newly_created) = match self.client.lookup(root_ino, &req.volume_id).await {
-            Ok(attr) => (attr.inode_id, false),
+            Ok(attr) => {
+                if attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(format!(
+                        "CSI volume path '{}/{}' is not a directory",
+                        self.volumes_root_name, req.volume_id
+                    )));
+                }
+                (attr.inode_id, false)
+            }
             Err(ZulufsError::EntryNotFound(_)) => {
-                match self.client.mkdir(root_ino, &req.volume_id, 0o755).await {
+                // Use mode `0o777` on provisioned PVC directories (while keeping `<volumes_root>`
+                // `0o755`) so non-root Kubernetes Pod containers can create and write files inside
+                // their own bind-mounted PVC directory.
+                match self.client.mkdir(root_ino, &req.volume_id, 0o777).await {
                     Ok(attr) => (attr.inode_id, true),
-                    Err(ZulufsError::AlreadyExists(_)) => (
-                        self.client.lookup(root_ino, &req.volume_id).await?.inode_id,
-                        false,
-                    ),
+                    Err(ZulufsError::AlreadyExists(_)) => {
+                        let attr = self.client.lookup(root_ino, &req.volume_id).await?;
+                        if attr.file_type != FileType::Directory {
+                            return Err(ZulufsError::NotADirectory(format!(
+                                "CSI volume path '{}/{}' is not a directory",
+                                self.volumes_root_name, req.volume_id
+                            )));
+                        }
+                        (attr.inode_id, false)
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -249,6 +304,7 @@ impl CsiControllerService {
                 required_bytes,
                 limit_bytes,
             )?;
+            Self::check_existing_inodes_compat(&req.volume_id, existing_inodes, req.max_inodes)?;
             (existing_cap, existing_inodes)
         };
 
@@ -275,17 +331,37 @@ impl CsiControllerService {
     }
 
     /// Checks whether `<volumes_root>/<volume_id>` exists in ZuluFS metadata (survives controller restarts).
+    ///
+    /// Per CSI v1 opaque `volume_id` semantics, non-empty IDs that cannot name a valid directory
+    /// under `<volumes_root>` (e.g. containing `/` or exceeding 255 bytes) return `Ok(false)` so
+    /// callers map them to `NOT_FOUND`.
     pub async fn volume_exists(&self, volume_id: &str) -> Result<bool> {
-        Self::validate_volume_id(volume_id)?;
-        if self.volumes.lock().contains_key(volume_id) {
-            return Ok(true);
+        if volume_id.is_empty() {
+            return Err(ZulufsError::InvalidArgument(
+                "volume_id must not be empty".into(),
+            ));
+        }
+        if Self::validate_volume_id(volume_id).is_err() {
+            return Ok(false);
         }
         let Some(root_ino) = self.lookup_volumes_root().await? else {
+            self.volumes.lock().remove(volume_id);
             return Ok(false);
         };
         match self.client.lookup(root_ino, volume_id).await {
-            Ok(_) => Ok(true),
-            Err(ZulufsError::EntryNotFound(_)) => Ok(false),
+            Ok(attr) => {
+                if attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(format!(
+                        "CSI volume path '{}/{volume_id}' is not a directory",
+                        self.volumes_root_name
+                    )));
+                }
+                Ok(true)
+            }
+            Err(ZulufsError::EntryNotFound(_)) => {
+                self.volumes.lock().remove(volume_id);
+                Ok(false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -313,7 +389,16 @@ impl CsiControllerService {
         new_capacity_bytes: u64,
         limit_bytes: u64,
     ) -> std::result::Result<CsiVolumeInfo, ExpandVolumeError> {
-        Self::validate_volume_id(volume_id).map_err(ExpandVolumeError::Zulufs)?;
+        if volume_id.is_empty() {
+            return Err(ExpandVolumeError::Zulufs(ZulufsError::InvalidArgument(
+                "volume_id must not be empty".into(),
+            )));
+        }
+        if Self::validate_volume_id(volume_id).is_err() {
+            return Err(ExpandVolumeError::Zulufs(ZulufsError::EntryNotFound(
+                format!("volume '{volume_id}' not found"),
+            )));
+        }
         let _in_flight = self
             .acquire_in_flight(volume_id)
             .map_err(ExpandVolumeError::Zulufs)?;
@@ -332,6 +417,14 @@ impl CsiControllerService {
             .lookup(root_ino, volume_id)
             .await
             .map_err(ExpandVolumeError::Zulufs)?;
+        if attr.file_type != FileType::Directory {
+            return Err(ExpandVolumeError::Zulufs(ZulufsError::NotADirectory(
+                format!(
+                    "CSI volume path '{}/{volume_id}' is not a directory",
+                    self.volumes_root_name
+                ),
+            )));
+        }
         let existing = self.volumes.lock().get(volume_id).cloned();
 
         let (current_cap, max_inodes) = if let Some(ref v) = existing {
@@ -374,62 +467,142 @@ impl CsiControllerService {
             capacity_bytes: effective_capacity,
             max_inodes,
         };
-        self.volumes
-            .lock()
-            .insert(volume_id.to_owned(), updated.clone());
+        // Only update the in-memory cache when this controller already held an authoritative entry;
+        // never cache a fabricated `kv_namespace_id` after restart (which might have been derived
+        // from `tenantNamespace` at `CreateVolume` time).
+        if existing.is_some() {
+            self.volumes
+                .lock()
+                .insert(volume_id.to_owned(), updated.clone());
+        }
         Ok(updated)
     }
 
-    /// Deletes `<volumes_root>/<volume_id>` (idempotent if already absent).
+    async fn remove_dir_contents_recursive(&self, root_dir_ino: InodeId) -> Result<()> {
+        struct DirDeleteFrame {
+            parent: Option<(InodeId, String)>,
+            dir_ino: InodeId,
+            visited: bool,
+        }
+
+        // Explicit iterative stack to remove arbitrarily deep volume trees bottom-up without
+        // unbounded async recursion frames.
+        let mut stack = vec![DirDeleteFrame {
+            parent: None,
+            dir_ino: root_dir_ino,
+            visited: false,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            if frame.visited {
+                if let Some((parent_ino, name)) = frame.parent {
+                    match self.client.rmdir(parent_ino, &name).await {
+                        Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
+            }
+
+            let dir_ino = frame.dir_ino;
+            stack.push(DirDeleteFrame {
+                parent: frame.parent,
+                dir_ino,
+                visited: true,
+            });
+
+            let mut cursor: Option<u64> = None;
+            let mut subdirs: Vec<(String, InodeId)> = Vec::new();
+            let mut files: Vec<String> = Vec::new();
+            loop {
+                let listing = match self.client.readdir(dir_ino, cursor, 256).await {
+                    Ok(l) => l,
+                    Err(ZulufsError::EntryNotFound(_)) => break,
+                    Err(e) => return Err(e),
+                };
+                for entry in &listing.entries {
+                    let name = std::str::from_utf8(&entry.name).map_err(|_| {
+                        ZulufsError::InvalidArgument(
+                            "non-UTF-8 directory entry name in CSI volume".into(),
+                        )
+                    })?;
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if entry.file_type == FileType::Directory {
+                        subdirs.push((name.to_owned(), entry.inode_id));
+                    } else {
+                        files.push(name.to_owned());
+                    }
+                }
+                match listing.next_cursor {
+                    Some(next) if !listing.entries.is_empty() && Some(next) != cursor => {
+                        cursor = Some(next);
+                    }
+                    _ => break,
+                }
+            }
+
+            for file_name in files {
+                match self.client.unlink(dir_ino, &file_name).await {
+                    Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for (subdir_name, subdir_ino) in subdirs {
+                stack.push(DirDeleteFrame {
+                    parent: Some((dir_ino, subdir_name)),
+                    dir_ino: subdir_ino,
+                    visited: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively deletes `<volumes_root>/<volume_id>` and all contents inside it bottom-up
+    /// (idempotent if already absent), enabling Kubernetes `reclaimPolicy: Delete` PVCs to reclaim
+    /// cleanly even when user files, nested subdirectories, or symlinks remain.
     ///
-    /// If the volume directory contains ONLY the CSI-created 0-byte `usrbio.sock` placeholder file,
-    /// that placeholder is cleanly unlinked before removing the directory; if any user data
-    /// remains, returns [`ZulufsError::DirectoryNotEmpty`].
+    /// Per CSI v1 opaque `volume_id` semantics, non-empty IDs that cannot exist under
+    /// `<volumes_root>` (e.g. containing `/` or exceeding 255 bytes) succeed idempotently.
     pub async fn delete_volume(&self, req: DeleteVolumeReq) -> Result<()> {
-        Self::validate_volume_id(&req.volume_id)?;
+        if req.volume_id.is_empty() {
+            return Err(ZulufsError::InvalidArgument(
+                "volume_id must not be empty".into(),
+            ));
+        }
+        if Self::validate_volume_id(&req.volume_id).is_err() {
+            return Ok(());
+        }
         let _in_flight = self.acquire_in_flight(&req.volume_id)?;
 
         let Some(root_ino) = self.lookup_volumes_root().await? else {
             self.volumes.lock().remove(&req.volume_id);
             return Ok(());
         };
+        let dir_attr = match self.client.lookup(root_ino, &req.volume_id).await {
+            Ok(attr) => attr,
+            Err(ZulufsError::EntryNotFound(_)) => {
+                self.volumes.lock().remove(&req.volume_id);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if dir_attr.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(format!(
+                "CSI volume path '{}/{}' is not a directory",
+                self.volumes_root_name, req.volume_id
+            )));
+        }
+
+        self.remove_dir_contents_recursive(dir_attr.inode_id)
+            .await?;
+
         match self.client.rmdir(root_ino, &req.volume_id).await {
             Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
                 self.volumes.lock().remove(&req.volume_id);
                 Ok(())
-            }
-            Err(ZulufsError::DirectoryNotEmpty(msg)) => {
-                // If only the CSI-managed 0-byte `usrbio.sock` placeholder file remains inside an
-                // otherwise empty volume directory, remove it and retry `rmdir`.
-                if let Ok(dir_attr) = self.client.lookup(root_ino, &req.volume_id).await
-                    && let Ok(listing) = self.client.readdir(dir_attr.inode_id, None, 4).await
-                    && listing.next_cursor.is_none()
-                    && listing.entries.len() == 1
-                    && listing.entries[0].name == POD_USRBIO_SOCK_FILENAME
-                    && let Ok(sock_attr) = self
-                        .client
-                        .lookup(dir_attr.inode_id, POD_USRBIO_SOCK_FILENAME)
-                        .await
-                    && sock_attr.file_type == FileType::Regular
-                    && sock_attr.size == 0
-                {
-                    match self
-                        .client
-                        .unlink(dir_attr.inode_id, POD_USRBIO_SOCK_FILENAME)
-                        .await
-                    {
-                        Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {}
-                        Err(e) => return Err(e),
-                    }
-                    match self.client.rmdir(root_ino, &req.volume_id).await {
-                        Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
-                            self.volumes.lock().remove(&req.volume_id);
-                            return Ok(());
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(ZulufsError::DirectoryNotEmpty(msg))
             }
             Err(e) => Err(e),
         }

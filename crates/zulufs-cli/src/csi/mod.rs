@@ -2,12 +2,17 @@
 //! (`ADR-0005`, `ADR-0007`).
 
 pub mod controller;
+pub mod ctl;
 pub mod grpc;
 pub mod mounter;
 pub mod node;
 pub mod proto;
 
 pub use controller::{CreateVolumeReq, CsiControllerService, CsiVolumeInfo, DeleteVolumeReq};
+pub use ctl::{
+    BoundListenerRegistrar, MountControlClient, MountControlRequest, MountControlResponse,
+    MountControlServer,
+};
 pub use grpc::{
     CSI_DRIVER_NAME, CSI_VENDOR_VERSION, CsiControllerGrpc, CsiIdentityGrpc, CsiNodeGrpc,
     K8S_POD_UID_ATTR, K8S_PVC_NAMESPACE_PARAM, VOLUME_CTX_DIR_INO, VOLUME_CTX_KV_NAMESPACE_ID,
@@ -17,13 +22,14 @@ pub use grpc::{
 #[cfg(target_os = "linux")]
 pub use mounter::LinuxMounter;
 pub use mounter::{
-    MountOps, UnsupportedMounter, default_platform_mounter, mount_options_is_readonly,
-    parse_mountinfo_entry_options, parse_mountinfo_has_target, unescape_mountinfo_path,
+    MountOps, UnsupportedMounter, canonicalize_mount_target_parent_only, default_platform_mounter,
+    mount_options_is_readonly, parse_mountinfo_entry_options, parse_mountinfo_has_target,
+    unescape_mountinfo_path,
 };
 pub use node::{
     CsiNodeConfig, CsiNodeService, NodePublishVolumeReq, NodeStageVolumeReq,
     NodeUnpublishVolumeReq, NodeUnstageVolumeReq, POD_USRBIO_SOCK_FILENAME, PublishedPodMount,
-    validate_mount_subpath,
+    validate_clean_absolute_path, validate_mount_subpath,
 };
 
 /// Renders production Kubernetes manifests (`CSIDriver`, `StorageClass`, RBAC, Controller
@@ -182,6 +188,7 @@ spec:
         app: zulufs-csi-node
     spec:
       hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       containers:
         - name: zulufs-fd-holder
           image: {image}
@@ -197,7 +204,9 @@ spec:
             - "zulufs-mount"
             - "--meta-endpoints={meta_endpoints}"
             - "--usrbio-sock=/var/run/zulufs/usrbio.sock"
+            - "--csi-ctl-sock=/var/run/zulufs/mount-ctl.sock"
             - "--mountpoint=/var/lib/zulufs/mnt"
+            - "--allow-other"
             - "--fd-holder-sock=/var/run/zulufs/fd-holder.sock"
           volumeMounts:
             - name: zulufs-run
@@ -205,6 +214,8 @@ spec:
             - name: zulufs-fuse-mnt
               mountPath: /var/lib/zulufs/mnt
               mountPropagation: Bidirectional
+            - name: dshm
+              mountPath: /dev/shm
         - name: zulufs-csi-node
           image: {image}
           securityContext:
@@ -218,9 +229,8 @@ spec:
           args:
             - "node"
             - "--node-id=$(NODE_NAME)"
-            - "--meta-endpoints={meta_endpoints}"
             - "--endpoint=unix:///csi/csi.sock"
-            - "--usrbio-sock=/var/run/zulufs/csi-usrbio.sock"
+            - "--mount-ctl-sock=/var/run/zulufs/mount-ctl.sock"
             - "--fuse-mountpoint=/var/lib/zulufs/mnt"
             - "--pod-socket-dir=/var/run/zulufs/pods"
           volumeMounts:
@@ -230,7 +240,7 @@ spec:
               mountPath: /var/run/zulufs
             - name: zulufs-fuse-mnt
               mountPath: /var/lib/zulufs/mnt
-              mountPropagation: Bidirectional
+              mountPropagation: HostToContainer
             - name: kubelet-dir
               mountPath: /var/lib/kubelet
               mountPropagation: Bidirectional
@@ -283,6 +293,9 @@ spec:
           hostPath:
             path: /var/run/zulufs
             type: DirectoryOrCreate
+        - name: dshm
+          emptyDir:
+            medium: Memory
 "#
     )
 }

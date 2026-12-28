@@ -55,7 +55,7 @@ pub use vfs_ops::{
 #[cfg(target_os = "linux")]
 pub use fuse_backend::{
     FuseMountHandle, KernelFuseNotifier, StandbyFuseSession, ZulufsFuseFs, adopt_and_serve_fuse,
-    mount_and_serve_fuse,
+    mount_and_serve_fuse, mount_and_serve_fuse_with_options,
 };
 #[cfg(target_os = "linux")]
 pub use fuse_uring::{dispatch_fuse_uring_entry, mount_and_serve_fuse_uring};

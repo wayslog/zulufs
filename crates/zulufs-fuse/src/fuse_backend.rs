@@ -735,10 +735,17 @@ pub struct StandbyFuseSession {
 
 impl StandbyFuseSession {
     pub fn prepare_during_prewarm(mountpoint: &Path) -> Result<Self> {
+        Self::prepare_during_prewarm_with_options(mountpoint, false)
+    }
+
+    pub fn prepare_during_prewarm_with_options(
+        mountpoint: &Path,
+        allow_other: bool,
+    ) -> Result<Self> {
         let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false).map_err(|e| {
             ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}")))
         })?;
-        session.set_allow_other(false);
+        session.set_allow_other(allow_other);
         Ok(Self { session })
     }
 }
@@ -982,9 +989,22 @@ pub fn mount_and_serve_fuse(
     threads: usize,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
+    mount_and_serve_fuse_with_options(vfs, mountpoint, threads, false, rt)
+}
+
+/// Mounts `vfs` onto `mountpoint` via `/dev/fuse` with explicit `allow_other` FUSE option (needed
+/// for Kubernetes non-root Pods accessing bind-mounted subpaths under the root-owned `Mount Daemon`
+/// FUSE mount).
+pub fn mount_and_serve_fuse_with_options(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    threads: usize,
+    allow_other: bool,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
     let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
         .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
-    session.set_allow_other(false);
+    session.set_allow_other(allow_other);
     session.mount().map_err(|e| {
         ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
     })?;

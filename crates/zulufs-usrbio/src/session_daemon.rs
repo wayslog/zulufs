@@ -216,7 +216,6 @@ impl UsrbioRequest {
             Self::Ping
             | Self::Stat { .. }
             | Self::Close { .. }
-            | Self::Fsync { .. }
             | Self::PreadPath { .. }
             | Self::PreadHandle { .. }
             | Self::ReadRangesPath { .. }
@@ -225,7 +224,8 @@ impl UsrbioRequest {
             | Self::ChunkKvGet { .. }
             | Self::ChunkKvBatchGet { .. } => false,
             Self::Open { write, trunc, .. } => *write || *trunc,
-            Self::Mkdir { .. }
+            Self::Fsync { .. }
+            | Self::Mkdir { .. }
             | Self::Create { .. }
             | Self::PwritePath { .. }
             | Self::PwriteHandle { .. }
@@ -530,6 +530,15 @@ impl UsrbioDaemon {
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path)?;
         set_cloexec(listener.as_raw_fd())?;
+        // Allow non-root Pod workloads to `connect(2)` via their bind-mounted `<target>/usrbio.sock`
+        // while the parent host `pod_socket_dir` stays `0o700` to isolate host-side socket discovery.
+        if let Err(err) = std::fs::set_permissions(
+            &sock_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        ) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(ZulufsError::Io(err));
+        }
 
         let scope = BoundListenerScope {
             enforced_mount_subpath,

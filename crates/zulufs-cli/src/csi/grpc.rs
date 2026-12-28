@@ -17,7 +17,7 @@ use crate::csi::controller::{
 };
 use crate::csi::node::{
     CsiNodeService, NodePublishVolumeReq, NodeStageVolumeReq, NodeUnpublishVolumeReq,
-    NodeUnstageVolumeReq,
+    NodeUnstageVolumeReq, validate_clean_absolute_path,
 };
 use crate::csi::proto::v1::{
     self, ControllerExpandVolumeRequest, ControllerExpandVolumeResponse,
@@ -90,7 +90,8 @@ pub fn zulufs_err_to_status(err: ZulufsError) -> Status {
         ZulufsError::PermissionDenied(msg) => Status::permission_denied(msg),
         ZulufsError::DirectoryNotEmpty(msg)
         | ZulufsError::NotADirectory(msg)
-        | ZulufsError::IsADirectory(msg) => Status::failed_precondition(msg),
+        | ZulufsError::IsADirectory(msg)
+        | ZulufsError::StaleHandle(msg) => Status::failed_precondition(msg),
         ZulufsError::Busy(msg) => Status::aborted(msg),
         ZulufsError::TransportClosed(msg) => Status::unavailable(msg),
         ZulufsError::QuotaExceeded(_)
@@ -580,6 +581,11 @@ impl Controller for CsiControllerGrpc {
                 "capacity_range bytes must not be negative",
             ));
         }
+        if range.required_bytes == 0 && range.limit_bytes == 0 {
+            return Err(Status::invalid_argument(
+                "capacity_range must specify required_bytes or limit_bytes",
+            ));
+        }
         if range.required_bytes > 0
             && range.limit_bytes > 0
             && range.required_bytes > range.limit_bytes
@@ -658,12 +664,11 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.staging_target_path.is_empty() || !Path::new(&req.staging_target_path).is_absolute()
-        {
-            return Err(Status::invalid_argument(
-                "staging_target_path must be a non-empty absolute path",
-            ));
-        }
+        let staging_target_path = validate_clean_absolute_path(
+            Path::new(&req.staging_target_path),
+            "staging_target_path",
+        )
+        .map_err(zulufs_err_to_status)?;
         let cap = req
             .volume_capability
             .as_ref()
@@ -676,7 +681,7 @@ impl Node for CsiNodeGrpc {
         let svc = Arc::clone(&self.svc);
         let stage_req = NodeStageVolumeReq {
             volume_id: req.volume_id,
-            staging_target_path: PathBuf::from(req.staging_target_path),
+            staging_target_path,
             mount_subpath,
             kv_namespace_id,
         };
@@ -695,16 +700,15 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.staging_target_path.is_empty() || !Path::new(&req.staging_target_path).is_absolute()
-        {
-            return Err(Status::invalid_argument(
-                "staging_target_path must be a non-empty absolute path",
-            ));
-        }
+        let staging_target_path = validate_clean_absolute_path(
+            Path::new(&req.staging_target_path),
+            "staging_target_path",
+        )
+        .map_err(zulufs_err_to_status)?;
         let svc = Arc::clone(&self.svc);
         let unstage_req = NodeUnstageVolumeReq {
             volume_id: req.volume_id,
-            staging_target_path: PathBuf::from(req.staging_target_path),
+            staging_target_path,
         };
         tokio::task::spawn_blocking(move || svc.node_unstage_volume(unstage_req))
             .await
@@ -721,11 +725,15 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.target_path.is_empty() || !Path::new(&req.target_path).is_absolute() {
-            return Err(Status::invalid_argument(
-                "target_path must be a non-empty absolute path",
-            ));
-        }
+        let target_path = validate_clean_absolute_path(Path::new(&req.target_path), "target_path")
+            .map_err(zulufs_err_to_status)?;
+        // `NodeGetCapabilities` advertises `STAGE_UNSTAGE_VOLUME`, so CSI v1 requires a non-empty
+        // `staging_target_path` on every `NodePublishVolume` RPC.
+        let staging_target_path = validate_clean_absolute_path(
+            Path::new(&req.staging_target_path),
+            "staging_target_path",
+        )
+        .map_err(zulufs_err_to_status)?;
         let cap = req
             .volume_capability
             .as_ref()
@@ -739,30 +747,19 @@ impl Node for CsiNodeGrpc {
             .get(K8S_POD_UID_ATTR)
             .cloned()
             .unwrap_or_default();
-        let staging_target_path = if req.staging_target_path.is_empty() {
-            None
-        } else {
-            let p = PathBuf::from(&req.staging_target_path);
-            if !p.is_absolute() {
-                return Err(Status::invalid_argument(
-                    "staging_target_path must be an absolute path",
-                ));
-            }
-            Some(p)
-        };
         let readonly = req.readonly || readonly_mode;
 
         let svc = Arc::clone(&self.svc);
         let pub_req = NodePublishVolumeReq {
             volume_id: req.volume_id,
             pod_uid,
-            target_path: PathBuf::from(req.target_path),
+            target_path,
             mount_subpath,
             kv_namespace_id,
             pod_usrbio_sock: None,
         };
         tokio::task::spawn_blocking(move || {
-            svc.node_publish_volume_with_options(pub_req, staging_target_path, readonly)
+            svc.node_publish_volume_with_options(pub_req, Some(staging_target_path), readonly)
         })
         .await
         .map_err(|e| Status::internal(format!("NodePublishVolume worker panicked: {e}")))?
@@ -778,15 +775,12 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.target_path.is_empty() || !Path::new(&req.target_path).is_absolute() {
-            return Err(Status::invalid_argument(
-                "target_path must be a non-empty absolute path",
-            ));
-        }
+        let target_path = validate_clean_absolute_path(Path::new(&req.target_path), "target_path")
+            .map_err(zulufs_err_to_status)?;
         let svc = Arc::clone(&self.svc);
         let unpub_req = NodeUnpublishVolumeReq {
             volume_id: req.volume_id,
-            target_path: PathBuf::from(req.target_path),
+            target_path,
         };
         tokio::task::spawn_blocking(move || svc.node_unpublish_volume(unpub_req))
             .await

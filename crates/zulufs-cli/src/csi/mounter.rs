@@ -24,6 +24,14 @@ pub trait MountOps: Send + Sync {
         Ok(None)
     }
 
+    /// Marks `target` as `MS_SLAVE` (Linux mount propagation) so child submounts (such as per-Pod
+    /// `usrbio.sock` file bind-mounts) never propagate into a shared peer group across sibling
+    /// RWX Pods. No-op by default for non-Linux / in-memory test mounters.
+    fn make_slave(&self, target: &Path) -> Result<()> {
+        let _ = target;
+        Ok(())
+    }
+
     /// Bind-mounts `source` (directory or regular/socket file) onto `target`.
     /// When `readonly` is `true`, remounts `target` read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`)
     /// while preserving existing per-mount VFS flags.
@@ -32,6 +40,13 @@ pub trait MountOps: Send + Sync {
 
     /// Unmounts `target`. Must be idempotent if `target` is already unmounted or absent.
     fn unmount(&self, target: &Path) -> Result<()>;
+
+    /// Lazily detaches `target` (`MNT_DETACH | UMOUNT_NOFOLLOW` on Linux) when a normal unmount
+    /// fails because a dead/aborted FUSE mount prevents child submount traversal (`ENOTCONN`).
+    /// Must be idempotent if `target` is already unmounted or absent.
+    fn detach_unmount(&self, target: &Path) -> Result<()> {
+        self.unmount(target)
+    }
 }
 
 /// Returns the default platform [`MountOps`] implementation (`LinuxMounter` on Linux,
@@ -114,6 +129,17 @@ fn normalize_mount_path(path: &Path) -> String {
     normalize_path(path).to_string_lossy().into_owned()
 }
 
+/// Resolves symlinks in `target`'s parent directory ONLY, preserving `target`'s final path
+/// component verbatim so a trailing symlink (e.g. `<target_path>/usrbio.sock -> .`) is NEVER
+/// followed into a mounted parent directory during `/proc/self/mountinfo` lookups.
+pub fn canonicalize_mount_target_parent_only(target: &Path) -> Option<PathBuf> {
+    let norm = normalize_path(target);
+    let file_name = norm.file_name()?;
+    let parent = norm.parent()?;
+    let canon_parent = parent.canonicalize().ok()?;
+    Some(canon_parent.join(file_name))
+}
+
 /// Parses Linux `/proc/self/mountinfo` content and returns the VFS per-mount options (field 6,
 /// 0-indexed column 5, e.g. `["ro", "nosuid", "nodev", "relatime"]`) for the topmost (last)
 /// matching mount entry at `target` (or `canonical_target`), or `None` if not mounted.
@@ -181,18 +207,70 @@ impl LinuxMounter {
         })
     }
 
+    fn open_nofollow_path_fd(path: &Path) -> Result<std::os::fd::OwnedFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let c_path = Self::path_to_cstring(path)?;
+        // SAFETY: `c_path` is a valid NUL-terminated C string. `O_PATH | O_NOFOLLOW | O_CLOEXEC`
+        // opens a path-only fd without following a trailing symlink.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "refusing symlink at mount path {}",
+                    path.display()
+                )));
+            }
+            return Err(ZulufsError::Io(err));
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `owned` is a valid open descriptor and `st` is writable stack memory.
+        let rc = unsafe { libc::fstat(owned.as_raw_fd(), &mut st) };
+        if rc != 0 {
+            return Err(ZulufsError::Io(std::io::Error::last_os_error()));
+        }
+        // On Linux, `open(O_PATH | O_NOFOLLOW)` succeeds on a symlink and opens the symlink
+        // itself rather than returning `ELOOP`; explicitly reject `S_IFLNK` via `fstat`.
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "refusing symlink at mount path {}",
+                path.display()
+            )));
+        }
+        Ok(owned)
+    }
+
+    fn proc_fd_cstring(fd: &std::os::fd::OwnedFd) -> std::ffi::CString {
+        use std::os::fd::AsRawFd;
+        std::ffi::CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .expect("/proc/self/fd/<num> never contains NUL")
+    }
+
     fn read_mount_options(target: &Path) -> Result<Option<Vec<String>>> {
+        // Never follow a trailing symlink (e.g. `usrbio.sock -> .`) into a mounted parent.
+        // Do NOT propagate `Err(_)` here so `ENOENT`/`ENOTCONN` still inspect `/proc/self/mountinfo`.
+        if matches!(std::fs::symlink_metadata(target), Ok(ref m) if m.file_type().is_symlink()) {
+            return Ok(None);
+        }
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
-        let canon = target.canonicalize().ok();
+        let parent_canon = canonicalize_mount_target_parent_only(target);
         Ok(parse_mountinfo_entry_options(
             &mountinfo,
             target,
-            canon.as_deref(),
+            parent_canon.as_deref(),
         ))
     }
 
-    fn mount_options_to_vfs_flags(options: &[String]) -> libc::c_ulong {
+    pub fn mount_options_to_vfs_flags(options: &[String]) -> libc::c_ulong {
         let mut flags: libc::c_ulong = 0;
+        let mut has_relatime_or_noatime = false;
         for opt in options {
             match opt.as_str() {
                 "ro" => flags |= libc::MS_RDONLY,
@@ -200,12 +278,24 @@ impl LinuxMounter {
                 "nodev" => flags |= libc::MS_NODEV,
                 "noexec" => flags |= libc::MS_NOEXEC,
                 "sync" => flags |= libc::MS_SYNCHRONOUS,
-                "noatime" => flags |= libc::MS_NOATIME,
+                "noatime" => {
+                    flags |= libc::MS_NOATIME;
+                    has_relatime_or_noatime = true;
+                }
                 "nodiratime" => flags |= libc::MS_NODIRATIME,
-                "relatime" => flags |= libc::MS_RELATIME,
+                "relatime" => {
+                    flags |= libc::MS_RELATIME;
+                    has_relatime_or_noatime = true;
+                }
                 "strictatime" => flags |= libc::MS_STRICTATIME,
+                "nosymfollow" => flags |= libc::MS_NOSYMFOLLOW,
                 _ => {}
             }
+        }
+        // Linux `/proc/self/mountinfo` omits `"strictatime"` from printed options; omitting
+        // `MS_STRICTATIME` on remount silently downgrades strictatime mounts to relatime.
+        if !options.is_empty() && !has_relatime_or_noatime {
+            flags |= libc::MS_STRICTATIME;
         }
         flags
     }
@@ -222,12 +312,18 @@ impl MountOps for LinuxMounter {
         if !self.is_mountpoint(target)? {
             return Ok(false);
         }
-        let Ok(src_meta) = std::fs::metadata(source) else {
+        let Ok(src_meta) = std::fs::symlink_metadata(source) else {
             return Ok(false);
         };
-        let Ok(tgt_meta) = std::fs::metadata(target) else {
+        if src_meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let Ok(tgt_meta) = std::fs::symlink_metadata(target) else {
             return Ok(false);
         };
+        if tgt_meta.file_type().is_symlink() {
+            return Ok(false);
+        }
         Ok(src_meta.dev() == tgt_meta.dev() && src_meta.ino() == tgt_meta.ino())
     }
 
@@ -235,54 +331,102 @@ impl MountOps for LinuxMounter {
         Ok(Self::read_mount_options(target)?.map(|opts| mount_options_is_readonly(&opts)))
     }
 
+    fn make_slave(&self, target: &Path) -> Result<()> {
+        let fd = Self::open_nofollow_path_fd(target)?;
+        let c_fd = Self::proc_fd_cstring(&fd);
+        // SAFETY: `c_fd` is a valid NUL-terminated `/proc/self/fd/<fd>` path backed by a live
+        // `O_PATH | O_NOFOLLOW` descriptor verified not to be a symlink.
+        let rc = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c_fd.as_ptr(),
+                std::ptr::null(),
+                libc::MS_SLAVE,
+                std::ptr::null(),
+            )
+        };
+        drop(fd);
+        if rc != 0 {
+            return Err(ZulufsError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
         let already_mounted = self.is_mountpoint(target)?;
         let c_target = Self::path_to_cstring(target)?;
 
         if !already_mounted {
-            let c_source = Self::path_to_cstring(source)?;
-            // SAFETY: `c_source` and `c_target` are valid NUL-terminated C strings; `fstype` and
-            // `data` are NULL as required for `MS_BIND` bind-mounts.
+            let src_fd = Self::open_nofollow_path_fd(source)?;
+            let tgt_fd = Self::open_nofollow_path_fd(target)?;
+            let c_src = Self::proc_fd_cstring(&src_fd);
+            let c_tgt = Self::proc_fd_cstring(&tgt_fd);
+            // SAFETY: `c_src` and `c_tgt` are valid NUL-terminated `/proc/self/fd/<fd>` paths
+            // backed by live `O_PATH | O_NOFOLLOW` descriptors verified not to be symlinks.
             let rc = unsafe {
                 libc::mount(
-                    c_source.as_ptr(),
-                    c_target.as_ptr(),
+                    c_src.as_ptr(),
+                    c_tgt.as_ptr(),
                     std::ptr::null(),
                     libc::MS_BIND,
                     std::ptr::null(),
                 )
             };
+            drop(tgt_fd);
+            drop(src_fd);
             if rc != 0 {
                 return Err(ZulufsError::Io(std::io::Error::last_os_error()));
             }
         }
 
         if readonly {
-            // Preserve existing per-mount VFS flags (e.g. `MS_NOSUID`/`MS_NODEV`/`MS_RELATIME`)
-            // so remounting read-only neither strips hardening flags nor fails with `EPERM` when
-            // locked flags exist in restricted namespaces.
-            let existing_flags = Self::read_mount_options(target)?
-                .map(|opts| Self::mount_options_to_vfs_flags(&opts))
-                .unwrap_or(0);
+            // Open a FRESH `O_PATH | O_NOFOLLOW` fd on `target` AFTER `MS_BIND` so Linux VFS
+            // `traverse_mounts()` lands on the newly mounted child `vfsmount` root rather than
+            // the underlying covered dentry (which would otherwise fail `MS_REMOUNT` with `EINVAL`).
+            let remount_fd = match Self::open_nofollow_path_fd(target) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    if !already_mounted {
+                        // SAFETY: `c_target` is a valid NUL-terminated C string.
+                        let _ = unsafe { libc::umount2(c_target.as_ptr(), libc::UMOUNT_NOFOLLOW) };
+                    }
+                    return Err(err);
+                }
+            };
+            let existing_flags = match Self::read_mount_options(target) {
+                Ok(opts) => opts
+                    .map(|o| Self::mount_options_to_vfs_flags(&o))
+                    .unwrap_or(0),
+                Err(err) => {
+                    drop(remount_fd);
+                    if !already_mounted {
+                        // SAFETY: `c_target` is a valid NUL-terminated C string.
+                        let _ = unsafe { libc::umount2(c_target.as_ptr(), libc::UMOUNT_NOFOLLOW) };
+                    }
+                    return Err(err);
+                }
+            };
             let remount_flags = existing_flags | libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
-            // SAFETY: `c_target` is a valid NUL-terminated C string; NULL `source`/`fstype`/`data`
-            // are standard for `MS_BIND | MS_REMOUNT | MS_RDONLY`.
+            let c_remount = Self::proc_fd_cstring(&remount_fd);
+            // SAFETY: `c_remount` is a valid NUL-terminated `/proc/self/fd/<fd>` path backed by
+            // the live `remount_fd` pointing at the newly mounted child vfsmount.
             let rc = unsafe {
                 libc::mount(
                     std::ptr::null(),
-                    c_target.as_ptr(),
+                    c_remount.as_ptr(),
                     std::ptr::null(),
                     remount_flags,
                     std::ptr::null(),
                 )
             };
+            drop(remount_fd);
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if !already_mounted {
                     // Roll back the writable mount so we never expose a read-write mount when
                     // read-only was requested.
                     // SAFETY: `c_target` is a valid NUL-terminated C string.
-                    let _ = unsafe { libc::umount2(c_target.as_ptr(), 0) };
+                    let _ = unsafe { libc::umount2(c_target.as_ptr(), libc::UMOUNT_NOFOLLOW) };
                 }
                 return Err(ZulufsError::Io(err));
             }
@@ -292,9 +436,30 @@ impl MountOps for LinuxMounter {
     }
 
     fn unmount(&self, target: &Path) -> Result<()> {
+        if !self.is_mountpoint(target)? {
+            return Ok(());
+        }
         let c_target = Self::path_to_cstring(target)?;
         // SAFETY: `c_target` is a valid NUL-terminated C string.
-        let rc = unsafe { libc::umount2(c_target.as_ptr(), 0) };
+        let rc = unsafe { libc::umount2(c_target.as_ptr(), libc::UMOUNT_NOFOLLOW) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
+                return Ok(());
+            }
+            return Err(ZulufsError::Io(err));
+        }
+        Ok(())
+    }
+
+    fn detach_unmount(&self, target: &Path) -> Result<()> {
+        if !self.is_mountpoint(target)? {
+            return Ok(());
+        }
+        let c_target = Self::path_to_cstring(target)?;
+        // SAFETY: `c_target` is a valid NUL-terminated C string.
+        let rc =
+            unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             if matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
