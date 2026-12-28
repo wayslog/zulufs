@@ -1871,6 +1871,14 @@ pub struct CatchUpProgressReport {
     pub remaining_bytes: u64,
 }
 
+/// Estimated `4a` catch-up byte delta reported by a returning evicted original `Storage Target`
+/// so `PlacementGroup` can evaluate actual `4-Gate` byte savings (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpDeltaReport {
+    pub chain_id: ChainId,
+    pub delta_bytes: u64,
+}
+
 /// Autonomous healing or retired-slot reclamation task assigned to a `Storage Target` (`0x0220`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HealingTask {
@@ -1890,15 +1898,18 @@ pub enum HealingTask {
         chain_id: ChainId,
         min_safe_table_epoch: u64,
     },
+    /// Read-only `Tail` digest diff estimating `delta_bytes` on a soaking evicted original target.
+    EstimateCatchUpDelta { chain_id: ChainId },
 }
 
-/// Polls `PlacementGroup` for healing tasks while reporting `4a` progress and completed purges (`0x0220`).
+/// Polls `PlacementGroup` for healing tasks while reporting `4a` progress, delta estimates, and completed purges (`0x0220`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollHealingTasksReq {
     pub target_id: TargetId,
     pub boot_instance_id: u64,
     pub progress_reports: Vec<CatchUpProgressReport>,
     pub purged_chains: Vec<ChainId>,
+    pub delta_reports: Vec<CatchUpDeltaReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -280,6 +280,8 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
             meta_ep.as_str(),
             "--target-id",
             "1",
+            "--timeout-secs",
+            "0",
             "--json",
         ])
         .output()

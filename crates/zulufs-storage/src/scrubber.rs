@@ -67,10 +67,10 @@ impl<K: KvEngine> BackgroundScrubber<K> {
         let post_reclaims = self.target.snapshot_all_pending_reclaims().await;
         let reaped_during_scrub = self.target.end_scrub_reap_tracking();
 
-        let snap_iter = snap_res?;
+        let snap_iter = snap_res.inspect_err(|e| self.target.inspect_local_io_error(e))?;
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for rec_res in snap_iter {
-            let rec = rec_res?;
+            let rec = rec_res.inspect_err(|e| self.target.inspect_local_io_error(e))?;
             rows.push((rec.key.to_vec(), rec.value.to_vec()));
         }
 

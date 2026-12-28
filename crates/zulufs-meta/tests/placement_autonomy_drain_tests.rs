@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zulufs_common::{
-    CancelTargetDrainReq, CatchUpProgressReport, ChainId, CompleteProbationReq,
+    CancelTargetDrainReq, CatchUpDeltaReport, CatchUpProgressReport, ChainId, CompleteProbationReq,
     CompleteProbationResp, HealingTask, HostId, PollHealingTasksReq, PollHealingTasksResp,
     PromoteTailLearnerReq, RackId, RegisterTargetReq, ReportFatalIoReq, StartTargetDrainReq,
-    TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetState,
+    TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetState, TryPivotRebuildReq,
 };
 use zulufs_kv::{RocksDbConfig, RocksDbEngine};
-use zulufs_meta::placement::{PlacementCmd, PlacementConfig, PlacementFsm};
+use zulufs_meta::placement::{FaultConfig, PlacementCmd, PlacementConfig, PlacementFsm};
 use zulufs_meta::{MetaServer, MetaServerConfig};
 
 fn reg_req(tid: u32, host_id: u32, rack_id: u16, boot: u64) -> RegisterTargetReq {
@@ -205,6 +205,7 @@ fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_repl
                     target_id: TargetId(4),
                     boot_instance_id: 1,
                     progress_reports: Vec::new(),
+                    delta_reports: Vec::new(),
                     purged_chains: Vec::new(),
                 }),
                 6_000 + step * 100,
@@ -269,7 +270,8 @@ fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_repl
                     )
                     .unwrap();
                 }
-                HealingTask::PurgeRetiredChain { .. } => {}
+                HealingTask::PurgeRetiredChain { .. }
+                | HealingTask::EstimateCatchUpDelta { .. } => {}
             }
         }
     }
@@ -319,13 +321,14 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
     .unwrap();
 
     // 2. Spare `T4` polls healing tasks -> automatically assigned `RunCatchUp4a` for `ChainId(1..=3)`.
-    //    `T4` reports `25%` progress with `512 GiB` remaining (`>= 256 GiB` `4-Gate` minimum savings!).
+    //    `T4` reports `25%` progress with `512 GiB` remaining.
     let poll1_raw = fsm
         .apply_cmd_for_test(
             PlacementCmd::PollHealingTasks(PollHealingTasksReq {
                 target_id: TargetId(4),
                 boot_instance_id: 1,
                 progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
             }),
             2_500,
@@ -334,7 +337,8 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
     let poll1: PollHealingTasksResp = zulufs_common::decode_compact(&poll1_raw).unwrap();
     assert_eq!(poll1.tasks.len(), 3);
 
-    let big_rem = 512 * 1024 * 1024 * 1024u64;
+    let gib = 1024 * 1024 * 1024u64;
+    let big_rem = 512 * gib;
     fsm.apply_cmd_for_test(
         PlacementCmd::PollHealingTasks(PollHealingTasksReq {
             target_id: TargetId(4),
@@ -356,38 +360,143 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                     remaining_bytes: big_rem,
                 },
             ],
+            delta_reports: Vec::new(),
             purged_chains: Vec::new(),
         }),
         3_000,
     )
     .unwrap();
 
-    // 3. `T3` reboots on healthy hardware (`boot_instance_id = 2`) and soaks for `>= 30 s` (`35_000 ms`):
-    //    Next reconciliation automatically executes `4-Gate` `TryPivotRebuild`, pivoting recovery
-    //    back to `T3` (`pivot_count == 1`, `standby_replacement == Some(T4)`)!
+    // 3a. `T3` reboots (`boot_instance_id = 2`) and soaks for `>= 30 s` (`40_000 ms`):
+    //     Before `T3` reports `original_delta_bytes`, auto-pivot MUST be deferred and `T3`
+    //     must receive `EstimateCatchUpDelta` for `ChainId(1..=3)`.
     fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(3, 3, 3, 2)), 4_000)
         .unwrap();
-    let poll_t3_raw = fsm
+    let poll_est_raw = fsm
         .apply_cmd_for_test(
             PlacementCmd::PollHealingTasks(PollHealingTasksReq {
                 target_id: TargetId(3),
                 boot_instance_id: 2,
                 progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
             }),
             40_000,
+        )
+        .unwrap();
+    let poll_est: PollHealingTasksResp = zulufs_common::decode_compact(&poll_est_raw).unwrap();
+    assert_eq!(poll_est.tasks.len(), 3);
+    assert!(
+        poll_est
+            .tasks
+            .iter()
+            .all(|t| matches!(t, HealingTask::EstimateCatchUpDelta { .. })),
+        "soaking evicted original without delta estimate must receive EstimateCatchUpDelta first: {:?}",
+        poll_est.tasks
+    );
+    assert_eq!(
+        fsm.snapshot_state().ext.healing_plans[&1].learner_target,
+        TargetId(4),
+        "auto-pivot must defer while original_delta_bytes is unknown"
+    );
+
+    // 3b. If `T3` reports a huge catch-up delta (`300 GiB`, so `512 GiB - 300 GiB = 212 GiB < 256 GiB`
+    //     minimum net savings), the 4-Gate savings check MUST reject pivoting!
+    let poll_huge_delta_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(3),
+                boot_instance_id: 2,
+                progress_reports: Vec::new(),
+                delta_reports: (1..=3u32)
+                    .map(|c| CatchUpDeltaReport {
+                        chain_id: ChainId(c),
+                        delta_bytes: 300 * gib,
+                    })
+                    .collect(),
+                purged_chains: Vec::new(),
+            }),
+            40_500,
+        )
+        .unwrap();
+    let poll_huge_delta: PollHealingTasksResp =
+        zulufs_common::decode_compact(&poll_huge_delta_raw).unwrap();
+    assert!(
+        poll_huge_delta.tasks.is_empty(),
+        "insufficient net byte savings (512 GiB - 300 GiB < 256 GiB) must NOT trigger auto-pivot"
+    );
+    assert_eq!(
+        fsm.snapshot_state().ext.healing_plans[&1].learner_target,
+        TargetId(4)
+    );
+
+    // 3c. `T3` reboots on restored storage (`boot_instance_id = 3`), invalidating stale delta
+    //     estimates, soaks `>= 30 s`, and reports a small `10 GiB` catch-up delta
+    //     (`512 GiB >= 10 GiB + 256 GiB`): auto-pivot fires and assigns `RunCatchUp4a` to `T3`!
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(3, 3, 3, 3)), 45_000)
+        .unwrap();
+    assert!(
+        fsm.snapshot_state().ext.healing_plans[&1]
+            .original_delta_bytes
+            .is_none(),
+        "rebooting original target must invalidate cached original_delta_bytes"
+    );
+    let poll_t3_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(3),
+                boot_instance_id: 3,
+                progress_reports: Vec::new(),
+                delta_reports: (1..=3u32)
+                    .map(|c| CatchUpDeltaReport {
+                        chain_id: ChainId(c),
+                        delta_bytes: 10 * gib,
+                    })
+                    .collect(),
+                purged_chains: Vec::new(),
+            }),
+            80_000,
         )
         .unwrap();
     let poll_t3: PollHealingTasksResp = zulufs_common::decode_compact(&poll_t3_raw).unwrap();
     assert_eq!(
         poll_t3.tasks.len(),
         3,
-        "after 30s soak and <70% progress / >=256GiB savings, 4-Gate auto-pivot must assign CatchUp4a back to T3"
+        "after 30s soak and >=256GiB net savings over 10GiB delta, 4-Gate auto-pivot must assign CatchUp4a back to T3"
+    );
+    assert!(
+        poll_t3
+            .tasks
+            .iter()
+            .all(|t| matches!(t, HealingTask::RunCatchUp4a { .. }))
     );
     let st_pivoted = fsm.snapshot_state();
     assert_eq!(
         st_pivoted.fault.chain_pivots[&1].standby_replacement,
         Some(TargetId(4))
+    );
+
+    // 3d. A stale in-flight `CompleteProbation` from superseded worker `T4` MUST be rejected
+    //     (`attached == false`) so `T4` cannot attach as `tail_learner` ahead of pivoted `T3`!
+    let stale_t4_cp_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                chain_id: ChainId(1),
+                target_id: TargetId(4),
+                residual_delta_bytes: 0,
+            }),
+            80_500,
+        )
+        .unwrap();
+    let stale_t4_cp: CompleteProbationResp =
+        zulufs_common::decode_compact(&stale_t4_cp_raw).unwrap();
+    assert!(
+        !stale_t4_cp.attached,
+        "revoked standby worker T4 must not be allowed to CompleteProbation after pivot to T3"
+    );
+    assert_eq!(
+        fsm.snapshot_state().chain_table.chains[&ChainId(1)].tail_learner,
+        None
     );
 
     // 4. Once `T3` promotes back to `Serving`, `T4` receives `PurgeRetiredChain` to reclaim partial 4a chunks!
@@ -400,7 +509,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                     target_id: TargetId(3),
                     residual_delta_bytes: 0,
                 }),
-                41_000 + u64::from(cid_num),
+                81_000 + u64::from(cid_num),
             )
             .unwrap();
         let cp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
@@ -412,7 +521,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                 replace_member: TargetId(3),
                 expected_chain_epoch: Some(ep),
             }),
-            42_000 + u64::from(cid_num),
+            82_000 + u64::from(cid_num),
         )
         .unwrap();
     }
@@ -423,9 +532,10 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                 target_id: TargetId(4),
                 boot_instance_id: 1,
                 progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
             }),
-            45_000,
+            85_000,
         )
         .unwrap();
     let poll_t4_purge: PollHealingTasksResp =
@@ -439,6 +549,265 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
         })
         .collect();
     assert_eq!(purge_chains.len(), 3);
+}
+
+#[tokio::test]
+async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinator_lease() {
+    // Part A (Finding #7): `--force` drained target (`Completed` + `EvictedRebuilding`) that keeps
+    // heartbeating/soaking MUST NOT receive `EstimateCatchUpDelta`, auto-pivot, or explicit pivot!
+    let fsm = PlacementFsm::new(PlacementConfig {
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+    let force_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+                target_id: TargetId(3),
+                force: true,
+            }),
+            2_000,
+        )
+        .unwrap();
+    let force_st: TargetDrainStatusResp = zulufs_common::decode_compact(&force_raw).unwrap();
+    assert_eq!(force_st.phase, TargetDrainPhase::Completed);
+
+    let gib = 1024 * 1024 * 1024u64;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: (1..=3u32)
+                .map(|c| CatchUpProgressReport {
+                    chain_id: ChainId(c),
+                    progress_pct: 20,
+                    remaining_bytes: 512 * gib,
+                })
+                .collect(),
+            delta_reports: Vec::new(),
+            purged_chains: Vec::new(),
+        }),
+        2_500,
+    )
+    .unwrap();
+
+    // Force-drained `T3` re-registers (`boot_instance_id = 2`) and soaks `>= 30 s` (`45_000 ms`):
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(3, 3, 3, 2)), 3_000)
+        .unwrap();
+    let drained_poll_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(3),
+                boot_instance_id: 2,
+                progress_reports: Vec::new(),
+                delta_reports: (1..=3u32)
+                    .map(|c| CatchUpDeltaReport {
+                        chain_id: ChainId(c),
+                        delta_bytes: 0,
+                    })
+                    .collect(),
+                purged_chains: Vec::new(),
+            }),
+            45_000,
+        )
+        .unwrap();
+    let drained_poll: PollHealingTasksResp =
+        zulufs_common::decode_compact(&drained_poll_raw).unwrap();
+    assert!(
+        drained_poll
+            .tasks
+            .iter()
+            .all(|t| matches!(t, HealingTask::PurgeRetiredChain { .. })),
+        "administratively force-drained T3 must never receive EstimateCatchUpDelta or RunCatchUp4a: {:?}",
+        drained_poll.tasks
+    );
+    assert_eq!(
+        fsm.snapshot_state().chain_table.targets[&TargetId(3)].state,
+        TargetState::EvictedRebuilding
+    );
+    assert_eq!(
+        fsm.snapshot_state().ext.healing_plans[&1].learner_target,
+        TargetId(4),
+        "replacement T4 must remain active learner without auto-pivoting back to drained T3"
+    );
+    let explicit_pivot_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::TryPivotRebuild(TryPivotRebuildReq {
+                chain_id: ChainId(1),
+                original_target: TargetId(3),
+                replacement_target: TargetId(4),
+                replacement_progress_pct: 20,
+                replacement_remaining_bytes: 512 * gib,
+                original_delta_bytes: 0,
+            }),
+            46_000,
+        )
+        .unwrap();
+    let explicit_pivot_resp: zulufs_common::TryPivotRebuildResp =
+        zulufs_common::decode_compact(&explicit_pivot_raw).unwrap();
+    assert!(
+        !explicit_pivot_resp.pivoted && explicit_pivot_resp.reason.contains("drained"),
+        "TryPivotRebuild onto a drained target without undrain must be rejected: {explicit_pivot_resp:?}"
+    );
+
+    // Part B (Finding #6): On a live `MetaServer`, when automatic 4-Gate pivot revives a faulted
+    // (`EvictedRebuilding`, lease-pruned) original target `T3` back to `ProbationCatchUp`,
+    // `PlacementService` MUST seed a fresh coordinator lease so if `T3` immediately stops
+    // heartbeating, `sweep_expired_targets_once` fences `T3` after `target_grace_ms`!
+    let kv = Arc::new(zulufs_kv::MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                auto_expand_chains: false,
+                target_grace_ms: 250,
+                fault: FaultConfig {
+                    pivot_original_soak_ms: 80,
+                    ..FaultConfig::default()
+                },
+                ..PlacementConfig::default()
+            },
+            // Disable background auto-sweep so we control sweep timing deterministically.
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        kv,
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for i in 1..=4u32 {
+        srv.placement()
+            .register_target(reg_req(i, i, i as u16, 1))
+            .await
+            .unwrap();
+    }
+    srv.placement()
+        .report_fatal_io(ReportFatalIoReq {
+            target_id: TargetId(3),
+            boot_instance_id: 1,
+            errno_code: 5,
+            reason: "EIO before reboot".into(),
+        })
+        .await
+        .unwrap();
+
+    // `T4` starts 4a (`20%`, `512 GiB` remaining).
+    srv.placement()
+        .poll_healing_tasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: Vec::new(),
+            delta_reports: Vec::new(),
+            purged_chains: Vec::new(),
+        })
+        .await
+        .unwrap();
+    srv.placement()
+        .poll_healing_tasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: (1..=3u32)
+                .map(|c| CatchUpProgressReport {
+                    chain_id: ChainId(c),
+                    progress_pct: 20,
+                    remaining_bytes: 512 * gib,
+                })
+                .collect(),
+            delta_reports: Vec::new(),
+            purged_chains: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // `T3` reboots (`boot_instance_id = 2`): still `EvictedRebuilding` while soaking, so its
+    // coordinator lease is pruned during soak.
+    srv.placement()
+        .register_target(reg_req(3, 3, 3, 2))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Keep `T1`, `T2`, `T4` heartbeating, then trigger auto-pivot via `T3`'s `poll_healing_tasks`
+    // with `delta_bytes = 0` (note `poll_healing_tasks` does NOT call `register_target` or
+    // `update_target_capacity`!).
+    for tid in [1u32, 2, 4] {
+        srv.placement()
+            .register_target(reg_req(tid, tid, tid as u16, 1))
+            .await
+            .unwrap();
+    }
+    let pivoted_poll = srv
+        .placement()
+        .poll_healing_tasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            delta_reports: (1..=3u32)
+                .map(|c| CatchUpDeltaReport {
+                    chain_id: ChainId(c),
+                    delta_bytes: 0,
+                })
+                .collect(),
+            purged_chains: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pivoted_poll.tasks.len(), 3);
+    assert_eq!(
+        srv.placement()
+            .get_chain_table()
+            .await
+            .unwrap()
+            .chain_table
+            .targets[&TargetId(3)]
+            .state,
+        TargetState::ProbationCatchUp,
+        "auto-pivot must revive T3 to ProbationCatchUp"
+    );
+
+    // Now `T3` stops heartbeating while `T1`, `T2`, `T4` stay alive past `target_grace_ms` (`250 ms`).
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    for tid in [1u32, 2, 4] {
+        srv.placement()
+            .register_target(reg_req(tid, tid, tid as u16, 1))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let fenced_count = srv.placement().sweep_expired_targets_once().await.unwrap();
+    assert_eq!(
+        fenced_count, 1,
+        "auto-pivoted T3 must have a seeded coordinator lease that expires when T3 stops heartbeating"
+    );
+    assert_ne!(
+        srv.placement()
+            .get_chain_table()
+            .await
+            .unwrap()
+            .chain_table
+            .targets[&TargetId(3)]
+            .state,
+        TargetState::ProbationCatchUp,
+        "expired T3 lease must fence T3 out of ProbationCatchUp"
+    );
+    srv.shutdown().await;
 }
 
 #[tokio::test]

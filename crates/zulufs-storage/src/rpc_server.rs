@@ -41,8 +41,7 @@ use zulufs_transport::{
 };
 
 use crate::autonomy::{
-    ForegroundIoScope, StorageAutonomyConfig, StorageAutonomyState, extract_fatal_media_errno,
-    spawn_autonomy_loops,
+    ForegroundIoScope, StorageAutonomyConfig, StorageAutonomyState, spawn_autonomy_loops,
 };
 use crate::craq::chain_healing::ensure_chain_spliced;
 use crate::craq::pipeline::{
@@ -238,6 +237,26 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let (autonomy, bad_chunk_rx) = StorageAutonomyState::new(autonomy_config);
+        {
+            let autonomy_lat = Arc::clone(&autonomy);
+            let autonomy_err = Arc::clone(&autonomy);
+            let state_err = Arc::clone(&state);
+            target.attach_local_storage_hook(Arc::new(
+                crate::engine::meta_store::LocalStorageHook {
+                    on_fg_elapsed_us: Box::new(move |elapsed_us| {
+                        autonomy_lat.record_io_sample(elapsed_us);
+                    }),
+                    on_local_error: Box::new(move |err| {
+                        if let Some((code, msg)) = crate::autonomy::extract_fatal_media_errno(err) {
+                            let _ = autonomy_err.latch_fatal_io(code, msg);
+                            if autonomy_err.is_fenced_for_fatal_io() {
+                                state_err.write().lease = None;
+                            }
+                        }
+                    }),
+                },
+            ));
+        }
 
         let server = Arc::new(Self {
             target,
@@ -350,12 +369,6 @@ impl<K: KvEngine> StorageRpcServer<K> {
         latched
     }
 
-    pub(crate) fn inspect_error_for_fatal_io(&self, err: &ZulufsError) {
-        if let Some((code, msg)) = extract_fatal_media_errno(err) {
-            self.notify_fatal_media_io(code, msg);
-        }
-    }
-
     #[inline]
     pub fn dram_ring(&self) -> &Arc<Tier0DramRing> {
         &self.dram_ring
@@ -445,7 +458,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         require_writable_head: bool,
     ) -> Result<()> {
         let st = self.state.read();
-        if !st.is_locally_readable() {
+        if self.autonomy.is_fenced_for_fatal_io() || !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
                 target_id: self.config.target_id,
             });
@@ -980,7 +993,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         req_epoch: ChainEpoch,
     ) -> Result<()> {
         let st = self.state.read();
-        if !st.is_locally_readable() {
+        if self.autonomy.is_fenced_for_fatal_io() || !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
                 target_id: self.config.target_id,
             });
@@ -1015,7 +1028,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         req_epoch: ChainEpoch,
     ) -> Result<()> {
         let st = self.state.read();
-        if !st.is_locally_readable() {
+        if self.autonomy.is_fenced_for_fatal_io() || !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
                 target_id: self.config.target_id,
             });
@@ -1042,7 +1055,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         req_epoch: ChainEpoch,
     ) -> Result<()> {
         let st = self.state.read();
-        if !st.is_locally_readable() {
+        if self.autonomy.is_fenced_for_fatal_io() || !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
                 target_id: self.config.target_id,
             });
@@ -1068,7 +1081,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// `serving_since <= req_epoch <= entry.chain_epoch` (`ADR-0012`).
     pub(crate) fn validate_read_any(&self, chain_id: ChainId, req_epoch: ChainEpoch) -> Result<()> {
         let st = self.state.read();
-        if !st.is_locally_readable() {
+        if self.autonomy.is_fenced_for_fatal_io() || !st.is_locally_readable() {
             return Err(ZulufsError::TargetLeaseExpired {
                 target_id: self.config.target_id,
             });
@@ -1128,11 +1141,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let _fg_scope = fg_kind.map(|is_write| {
             ForegroundIoScope::enter(&self.autonomy, &**self.target.kv(), is_write)
         });
-        let res = self.dispatch_storage_rpc(op, ctx, payload).await;
-        if let Err(ref err) = res {
-            self.inspect_error_for_fatal_io(err);
-        }
-        res
+        // Fatal media self-fencing and `Perseus` local I/O latency samples are recorded strictly
+        // inside local `StorageTarget` / `ChunkMetaStore` operations (`LocalStorageHook`), never at
+        // the aggregate RPC boundary where remote downstream/peer errors or network delays appear.
+        self.dispatch_storage_rpc(op, ctx, payload).await
     }
 
     async fn dispatch_storage_rpc(
@@ -1306,6 +1318,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let active_ep = req.chain_epoch;
         ensure_chain_spliced(self, req.chain_id, active_ep).await?;
 
+        let t_local = Instant::now();
         let mut items = Vec::with_capacity(req.chunk_ids.len());
         for cid in req.chunk_ids {
             match self
@@ -1354,6 +1367,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 }
             }
         }
+        self.target
+            .record_local_fg_io_us(t_local.elapsed().as_micros() as u64);
         let resp = CraqQueryCommittedVersionResp {
             chain_epoch: active_ep,
             items,
@@ -2097,7 +2112,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .target
             .kv()
             .scan_prefix(cfs.chunk_meta, crate::engine::meta_store::CHUNK_META_PREFIX)
-            .await?;
+            .await
+            .inspect_err(|e| self.target.inspect_local_io_error(e))?;
         let mut chunks = Vec::with_capacity(rows.len());
         for (k, v) in rows {
             if let Ok((chain_id, chunk_id)) = crate::engine::meta_store::decode_chunk_meta_key(&k)
@@ -2539,6 +2555,448 @@ mod tests {
             .await
             .expect_err("ReadOnlyDegraded Head write must return NoSpaceSoftWatermark");
         assert!(matches!(deg_err, ZulufsError::NoSpaceSoftWatermark { .. }));
+
+        srv.shutdown();
+    }
+
+    struct MockTailHandler {
+        delay_ms: AtomicU64,
+        inject_fatal_kv_eio: std::sync::atomic::AtomicBool,
+    }
+
+    impl RpcHandler for MockTailHandler {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            Box::pin(async move {
+                let op = RpcOpCode::from_u16(ctx.header.op_code)
+                    .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
+                match op {
+                    RpcOpCode::CraqForwardWrite => {
+                        let d = self.delay_ms.load(Ordering::Acquire);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        if self.inject_fatal_kv_eio.load(Ordering::Acquire) {
+                            return Err(ZulufsError::Kv("IO error: Input/output error".into()));
+                        }
+                        let req: zulufs_common::CraqForwardWriteReq =
+                            zulufs_common::decode_compact(&payload)?;
+                        let resp = zulufs_common::CraqForwardWriteResp {
+                            chunk_id: req.chunk_id,
+                            committed_version: req.assigned_version,
+                            clean_subblock_mask: 1,
+                            tier: zulufs_common::SlotTier::TinyKv,
+                            logical_byte_len: req.len,
+                            committed: true,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::CraqSplicePendingDirty => {
+                        let req: zulufs_common::CraqSplicePendingDirtyReq =
+                            zulufs_common::decode_compact(&payload)?;
+                        let resp = zulufs_common::CraqSplicePendingDirtyResp {
+                            chain_epoch: req.chain_epoch,
+                            entries: Vec::new(),
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::CraqCommitClean => Ok(Bytes::new()),
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected MockTail op {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn downstream_fatal_kv_error_does_not_self_fence_upstream_and_slow_peer_does_not_inflate_local_p99()
+     {
+        let td1 = tempfile::tempdir().unwrap();
+        let td2 = tempfile::tempdir().unwrap();
+        let mut cfg1 = StorageTargetConfig::miniaturized_for_test(td1.path());
+        cfg1.target_id = TargetId(1);
+        cfg1.virtual_slices = 2;
+        cfg1.workers = 1;
+        cfg1.direct_io = false;
+        cfg1.sync_wal = false;
+        cfg1.sync_data_on_write = false;
+
+        let mut cfg2 = StorageTargetConfig::miniaturized_for_test(td2.path());
+        cfg2.target_id = TargetId(2);
+        cfg2.virtual_slices = 2;
+        cfg2.workers = 1;
+        cfg2.direct_io = false;
+        cfg2.sync_wal = false;
+        cfg2.sync_data_on_write = false;
+
+        let target1 = Arc::new(
+            StorageTarget::open_with_kv(
+                cfg1,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let target2 = Arc::new(
+            StorageTarget::open_with_kv(
+                cfg2,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let auto_cfg = StorageAutonomyConfig {
+            enabled: true,
+            ..StorageAutonomyConfig::default()
+        };
+        let srv1 = StorageRpcServer::start_with_autonomy(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 11,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target1,
+            Tier0DramRingConfig::default(),
+            auto_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        let srv2 = StorageRpcServer::start_with_autonomy(
+            StorageRpcServerConfig {
+                target_id: TargetId(2),
+                host_id: HostId(2),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 22,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target2,
+            Tier0DramRingConfig::default(),
+            auto_cfg,
+        )
+        .await
+        .unwrap();
+
+        let mock_tail = Arc::new(MockTailHandler {
+            delay_ms: AtomicU64::new(180),
+            inject_fatal_kv_eio: std::sync::atomic::AtomicBool::new(false),
+        });
+        let tail_tcp = TcpTransport::new();
+        let tail_handler: Arc<dyn RpcHandler> = mock_tail.clone();
+        let tail_ep = tail_tcp
+            .bind_and_serve("127.0.0.1:0", tail_handler, None)
+            .await
+            .unwrap();
+
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        for (tid, ep, boot) in [
+            (1u32, srv1.endpoint().as_str(), 11u64),
+            (2, srv2.endpoint().as_str(), 22),
+            (3, tail_ep.as_str(), 33),
+        ] {
+            ct.targets.insert(
+                TargetId(tid),
+                TargetInfo {
+                    target_id: TargetId(tid),
+                    host_id: HostId(tid),
+                    rack_id: RackId(tid as u16),
+                    endpoint: ep.to_owned(),
+                    state: TargetState::HealthyActive,
+                    capacity_bytes: 1_000_000_000,
+                    free_bytes: 900_000_000,
+                    boot_instance_id: boot,
+                },
+            );
+        }
+        ct.chains.insert(
+            ChainId(1),
+            ChainEntry {
+                chain_id: ChainId(1),
+                chain_epoch: ChainEpoch(1),
+                members: vec![TargetId(1), TargetId(2), TargetId(3)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: vec![TargetId(1), TargetId(2), TargetId(3)],
+            },
+        );
+        srv1.set_test_lease_and_table(ct.clone());
+        srv2.set_test_lease_and_table(ct);
+
+        let client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let chunk1 = ChunkId::new(InodeId::new(zulufs_common::HomeShardId(0), 21).unwrap(), 0);
+        let payload1 = b"perseus-local-latency-only".to_vec();
+        let cs1 = WriteChecksums::compute(0, &payload1);
+        let wreq1 = StorageWriteChunkReq {
+            chain_id: ChainId(1),
+            chain_epoch: ChainEpoch(1),
+            chunk_id: chunk1,
+            offset: 0,
+            len: payload1.len() as u32,
+            truncate_seq: 0,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: WireWriteChecksums {
+                head_edge_crc32c: cs1.head_edge_crc32c,
+                interior_block_crc32c: cs1.interior_block_crc32c,
+                tail_edge_crc32c: cs1.tail_edge_crc32c,
+            },
+            inline_data: Some(payload1),
+            rma_window: None,
+        };
+
+        // 1. Finding #5: Even when downstream Tail sleeps `180 ms`, Head (`T1`) and Mid (`T2`)
+        //    record ONLY their own local `StorageTarget` latency (`<< 80 ms`), never the `180 ms`
+        //    whole-RPC network/peer forwarding time!
+        client
+            .call_rpc(
+                srv1.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::StorageWriteChunk as u16,
+                    zulufs_common::WIRE_FLAG_MUTATING,
+                    1,
+                    ChainEpoch(1),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                Bytes::from(zulufs_common::encode_compact(&wreq1).unwrap()),
+            )
+            .await
+            .expect("write with 180ms downstream Tail delay should succeed");
+        let (t1_p99_us, _) = srv1.autonomy().sample_p99_and_qd();
+        let (t2_p99_us, _) = srv2.autonomy().sample_p99_and_qd();
+        assert!(t1_p99_us > 0, "Head local storage latency must be sampled");
+        assert!(
+            t1_p99_us < 80_000,
+            "Head p99_local_us ({t1_p99_us} us) must NOT include 180ms downstream CRAQ hop latency"
+        );
+        assert!(
+            t2_p99_us > 0 && t2_p99_us < 80_000,
+            "Mid p99_local_us ({t2_p99_us} us) must NOT include 180ms downstream CRAQ hop latency"
+        );
+
+        // 2. Finding #1: Inject `WireRpcError::Kv("IO error: Input/output error")` on downstream
+        //    Tail `T3`. The error propagates back through `T2` and `T1`, yet NEITHER `T1` nor `T2`
+        //    may self-fence!
+        mock_tail.delay_ms.store(0, Ordering::Release);
+        mock_tail.inject_fatal_kv_eio.store(true, Ordering::Release);
+        let chunk2 = ChunkId::new(InodeId::new(zulufs_common::HomeShardId(0), 22).unwrap(), 0);
+        let payload2 = b"downstream-tail-eio".to_vec();
+        let cs2 = WriteChecksums::compute(0, &payload2);
+        let wreq2 = StorageWriteChunkReq {
+            chunk_id: chunk2,
+            len: payload2.len() as u32,
+            checksums: WireWriteChecksums {
+                head_edge_crc32c: cs2.head_edge_crc32c,
+                interior_block_crc32c: cs2.interior_block_crc32c,
+                tail_edge_crc32c: cs2.tail_edge_crc32c,
+            },
+            inline_data: Some(payload2),
+            ..wreq1
+        };
+        let remote_err = client
+            .call_rpc(
+                srv1.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::StorageWriteChunk as u16,
+                    zulufs_common::WIRE_FLAG_MUTATING,
+                    2,
+                    ChainEpoch(1),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                Bytes::from(zulufs_common::encode_compact(&wreq2).unwrap()),
+            )
+            .await
+            .expect_err("downstream Tail EIO must fail the write");
+        assert!(
+            remote_err.to_string().contains("Input/output error"),
+            "unexpected error: {remote_err}"
+        );
+        assert!(
+            !srv1.autonomy().is_fenced_for_fatal_io() && srv1.is_locally_readable(),
+            "healthy Head T1 must NEVER self-fence on a downstream Tail Kv EIO!"
+        );
+        assert!(
+            !srv2.autonomy().is_fenced_for_fatal_io() && srv2.is_locally_readable(),
+            "healthy Mid T2 must NEVER self-fence on a downstream Tail Kv EIO!"
+        );
+
+        // 3. Conversely, a genuine local `StorageTarget` fatal media/KV error on `T2` DOES
+        //    immediately self-fence `T2` and revoke its local `TargetLeaseAnchor`!
+        srv2.target().inspect_local_io_error(&ZulufsError::Kv(
+            "IO error: local WAL Input/output error".into(),
+        ));
+        assert!(srv2.autonomy().is_fenced_for_fatal_io());
+        assert!(!srv2.is_locally_readable());
+
+        srv1.shutdown();
+        srv2.shutdown();
+    }
+
+    struct MockMetaFatalIoCollector {
+        reported: Arc<Mutex<Option<ReportFatalIoReq>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl RpcHandler for MockMetaFatalIoCollector {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            let reported = Arc::clone(&self.reported);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                let op = RpcOpCode::from_u16(ctx.header.op_code)
+                    .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
+                match op {
+                    RpcOpCode::PlacementRegisterTarget => {
+                        let resp = RegisterTargetResp {
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::PlacementTargetHeartbeat => {
+                        let req: TargetHeartbeatReq = zulufs_common::decode_compact(&payload)?;
+                        let resp = TargetHeartbeatResp {
+                            heartbeat_seq: req.heartbeat_seq,
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                            lease_renewed: true,
+                            coordinator_grace_ms: 1500,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::PlacementReportFatalIo => {
+                        let req: ReportFatalIoReq = zulufs_common::decode_compact(&payload)?;
+                        *reported.lock() = Some(req);
+                        notify.notify_one();
+                        let resp = ReportFatalIoResp {
+                            fenced: true,
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::PlacementReportHealthAndWitness => {
+                        let resp = ReportHealthAndWitnessResp {
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    RpcOpCode::PlacementPollHealingTasks => {
+                        let resp = zulufs_common::PollHealingTasksResp {
+                            tasks: Vec::new(),
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        };
+                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                    }
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected MockMeta op {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_io_latch_retains_wakeup_permit_before_waiter_polls_and_delivers_report() {
+        const EIO_CODE: i32 = 5;
+        // 1. Direct race regression (Finding #4): calling `latch_fatal_io` BEFORE `notified()` is
+        //    even created/polled MUST retain a stored wakeup permit via `notify_one()`.
+        let (autonomy, _rx) = StorageAutonomyState::new(StorageAutonomyConfig::default());
+        assert!(autonomy.latch_fatal_io(EIO_CODE, "pre-poll fatal EIO".into()));
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            autonomy.fatal_io_notified_for_test(),
+        )
+        .await
+        .expect("fatal_io_notify must retain wakeup permit when latched before waiter polls");
+
+        // 2. End-to-end reporter wakeup with long periodic intervals (`60s`) so only the immediate
+        //    `fatal_io_notify` wakeup can deliver `PlacementReportFatalIo`.
+        let reported = Arc::new(Mutex::new(None));
+        let got_report = Arc::new(tokio::sync::Notify::new());
+        let meta_tcp = TcpTransport::new();
+        let meta_handler: Arc<dyn RpcHandler> = Arc::new(MockMetaFatalIoCollector {
+            reported: Arc::clone(&reported),
+            notify: Arc::clone(&got_report),
+        });
+        let meta_ep = meta_tcp
+            .bind_and_serve("127.0.0.1:0", meta_handler, None)
+            .await
+            .unwrap();
+
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(7);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 1;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start_with_autonomy(
+            StorageRpcServerConfig {
+                target_id: TargetId(7),
+                host_id: HostId(7),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: vec![meta_ep],
+                boot_instance_id: 707,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target,
+            Tier0DramRingConfig::default(),
+            StorageAutonomyConfig {
+                enabled: true,
+                healing_poll_interval: Duration::from_secs(60),
+                health_report_interval: Duration::from_secs(60),
+                scrubber_interval: Duration::from_secs(60),
+                maintenance_interval: Duration::from_secs(60),
+                ..StorageAutonomyConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut waiter = std::pin::pin!(got_report.notified());
+        waiter.as_mut().enable();
+        assert!(srv.notify_fatal_media_io(EIO_CODE, "early EIO wakeup"));
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("ReportFatalIo must arrive within < 1 s via retained fatal_io_notify");
+        let req = reported.lock().clone().expect("captured ReportFatalIoReq");
+        assert_eq!(req.target_id, TargetId(7));
+        assert_eq!(req.errno_code, EIO_CODE);
+        assert_eq!(req.reason, "early EIO wakeup");
 
         srv.shutdown();
     }

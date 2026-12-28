@@ -159,7 +159,14 @@ impl PlacementFsm {
                     }
                 }
 
-                if !was_evicted && (restarted || returning_from_transient) {
+                if restarted {
+                    st.ext.invalidate_original_delta_estimates(req.target_id);
+                }
+
+                if !was_evicted
+                    && !st.ext.is_draining_or_drained(req.target_id)
+                    && (restarted || returning_from_transient)
+                {
                     if restarted {
                         st.fault.perseus.remove(&req.target_id.0);
                         st.fault.record_flap(
@@ -204,6 +211,9 @@ impl PlacementFsm {
                     )));
                 };
                 let restarted = prev.boot_instance_id != boot_instance_id;
+                if restarted {
+                    st.ext.invalidate_original_delta_estimates(target_id);
+                }
                 let info = st.chain_table.targets.get_mut(&target_id).expect("checked");
                 info.boot_instance_id = boot_instance_id;
                 info.free_bytes = free_bytes;
@@ -225,7 +235,9 @@ impl PlacementFsm {
                 }
 
                 let returning_from_transient = prev.state == TargetState::TransientSuspect;
-                if restarted || returning_from_transient {
+                if !st.ext.is_draining_or_drained(target_id)
+                    && (restarted || returning_from_transient)
+                {
                     let rack_id = prev.rack_id;
                     let rack_targets = count_targets_in_rack(&st.chain_table.targets, rack_id);
                     if let Some(tmut) = st.chain_table.targets.get_mut(&target_id) {
@@ -524,6 +536,11 @@ impl PlacementFsm {
 
                 let (pivoted, reason) = if pivot.pivot_count > 0 {
                     (false, "gate 1 failed: pivot already executed once".into())
+                } else if st.ext.is_draining_or_drained(req.original_target) {
+                    (
+                        false,
+                        "gate 3 failed: original target was administratively drained".into(),
+                    )
                 } else if req.replacement_progress_pct >= 70
                     || chain.tail_learner == Some(req.replacement_target)
                     || chain.members.contains(&req.replacement_target)
@@ -645,9 +662,24 @@ impl PlacementFsm {
                     req.target_id,
                     &chain.members,
                 );
-                if chain.members.len() >= self.config.replication_factor && !replacing_draining {
-                    // Chain is already at full replication factor: clear stale CatchUp4a stage and
-                    // do not attach an excess learner (`P1-5`, `A-P2-1`).
+                let revoked_by_plan_or_pivot = st.ext.is_draining_or_drained(req.target_id)
+                    || st
+                        .ext
+                        .healing_plans
+                        .get(&req.chain_id.0)
+                        .is_some_and(|p| p.learner_target != req.target_id)
+                    || st
+                        .fault
+                        .chain_pivots
+                        .get(&req.chain_id.0)
+                        .is_some_and(|pv| pv.standby_replacement == Some(req.target_id))
+                    || st.ext.has_pending_purge(req.target_id, req.chain_id);
+                if revoked_by_plan_or_pivot
+                    || (chain.members.len() >= self.config.replication_factor
+                        && !replacing_draining)
+                {
+                    // Revoked/pivoted standby learner OR chain is already at full replication factor:
+                    // clear stale CatchUp4a stage and refuse attachment (`P1-5`, `A-P2-1`).
                     st.fault.remove_chain_stage(req.chain_id, req.target_id);
                     if let Some(tmut) = st.chain_table.targets.get_mut(&req.target_id) {
                         let fallback = if tmut.state == TargetState::DegradedSlow {
@@ -749,10 +781,27 @@ impl PlacementFsm {
                     TargetState::HealthyActive
                         | TargetState::ProbationCatchUp
                         | TargetState::TailSyncing
-                ) {
+                ) || st.ext.is_draining_or_drained(req.learner_target)
+                {
                     return Err(ZulufsError::InvalidArgument(format!(
                         "learner target {:?} is not eligible for TailSyncing (state={:?})",
                         req.learner_target, learner_info.state
+                    )));
+                }
+                if st
+                    .ext
+                    .healing_plans
+                    .get(&req.chain_id.0)
+                    .is_some_and(|p| p.learner_target != req.learner_target)
+                    || st
+                        .fault
+                        .chain_pivots
+                        .get(&req.chain_id.0)
+                        .is_some_and(|pv| pv.standby_replacement == Some(req.learner_target))
+                {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "learner {:?} authority on {:?} was superseded by another healing plan",
+                        req.learner_target, req.chain_id
                     )));
                 }
                 let chain = st
@@ -807,6 +856,23 @@ impl PlacementFsm {
                         req.chain_id
                     ))
                 })?;
+                if st.ext.is_draining_or_drained(learner)
+                    || st
+                        .ext
+                        .healing_plans
+                        .get(&req.chain_id.0)
+                        .is_some_and(|p| p.learner_target != learner)
+                    || st
+                        .fault
+                        .chain_pivots
+                        .get(&req.chain_id.0)
+                        .is_some_and(|pv| pv.standby_replacement == Some(learner))
+                {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "tail learner {:?} authority on {:?} was revoked",
+                        learner, req.chain_id
+                    )));
+                }
                 // A-P0-1: Refuse promoting a `TailLearner` into a `0`-active-member chain so a
                 // stale learner can NEVER bypass `LASTSRV` Head reformation!
                 if count_active_chain_members(st, &chain) == 0 {

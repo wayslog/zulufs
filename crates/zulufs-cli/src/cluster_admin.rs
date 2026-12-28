@@ -280,10 +280,14 @@ pub async fn run_target_drain_status(
 
 /// Resolves `target_id`'s RPC endpoint from `PlacementGroup` and triggers an on-demand full
 /// `BackgroundScrubber` pass (`StorageTriggerScrub`).
+///
+/// `timeout_secs == 0` disables the fixed RPC deadline (`365 days`) for arbitrarily large or
+/// heavily throttled drives.
 pub async fn run_target_scrub(
     meta_endpoints: Vec<EndpointAddr>,
     target_id: TargetId,
     throttle_per_chunk_ms: u64,
+    timeout_secs: u64,
 ) -> Result<StorageTriggerScrubResp> {
     let ct_resp: GetChainTableResp = call_placement_leader(
         &meta_endpoints,
@@ -298,10 +302,15 @@ pub async fn run_target_scrub(
         .get(&target_id)
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("unknown target {target_id:?}")))?;
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+    let rpc_timeout = if timeout_secs == 0 {
+        Duration::from_secs(86_400 * 365)
+    } else {
+        Duration::from_secs(timeout_secs)
+    };
     let transport = DualModeTransport::tcp_only(
         TcpTransport::new(),
         DualModeConfig {
-            tcp_rpc_timeout: Duration::from_secs(60),
+            tcp_rpc_timeout: rpc_timeout,
             ..DualModeConfig::default()
         },
     );

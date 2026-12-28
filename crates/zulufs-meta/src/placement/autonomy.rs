@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AllocView, CancelTargetDrainReq, CatchUpProgressReport, ChainDrainProgress, ChainEntry,
-    ChainEpoch, ChainId, ChainStatusSummary, GetClusterStatusResp, HealingTask, HomeShardId,
-    HostId, PollHealingTasksReq, PollHealingTasksResp, RackId, Result, StartTargetDrainReq,
-    TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetInfo, TargetState,
-    TargetStatusSummary, TryPivotRebuildReq, ZulufsError,
+    AllocView, CancelTargetDrainReq, CatchUpDeltaReport, CatchUpProgressReport, ChainDrainProgress,
+    ChainEntry, ChainEpoch, ChainId, ChainStatusSummary, GetClusterStatusResp, HealingTask,
+    HomeShardId, HostId, PollHealingTasksReq, PollHealingTasksResp, RackId, Result,
+    StartTargetDrainReq, TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetInfo,
+    TargetState, TargetStatusSummary, TryPivotRebuildReq, ZulufsError,
 };
 
 use crate::placement::fault_state::{
@@ -34,6 +34,8 @@ pub struct ChainHealingPlan {
     pub evicted_original: Option<TargetId>,
     pub progress_pct: u8,
     pub remaining_bytes: u64,
+    /// Estimated `4a` catch-up byte delta on `evicted_original` (`None` until probed).
+    pub original_delta_bytes: Option<u64>,
 }
 
 /// Persisted planned-drain record for a `Storage Target`.
@@ -70,6 +72,14 @@ impl PlacementExtState {
         self.drain_phase(target_id) == TargetDrainPhase::Draining
     }
 
+    /// Returns `true` when `target_id` is either actively `Draining` or has `Completed` an
+    /// administrative drain (excluding it from automatic pivots, re-joins, and new assignments
+    /// unless explicitly un-drained).
+    #[inline]
+    pub fn is_draining_or_drained(&self, target_id: TargetId) -> bool {
+        self.drain_phase(target_id) != TargetDrainPhase::NotDraining
+    }
+
     /// Returns `true` when `learner` is actively replacing a `Draining` member on a full `RF` chain.
     pub fn is_authorized_drain_replacement(
         &self,
@@ -104,6 +114,35 @@ impl PlacementExtState {
             .or_default()
             .entry(chain_id.0)
             .or_insert(min_safe_table_epoch);
+    }
+
+    /// Returns `true` if `(target_id, chain_id)` has a queued retired-chain purge.
+    #[inline]
+    pub fn has_pending_purge(&self, target_id: TargetId, chain_id: ChainId) -> bool {
+        self.pending_purges
+            .get(&target_id.0)
+            .is_some_and(|m| m.contains_key(&chain_id.0))
+    }
+
+    /// Clears any queued retired-chain purge for `(target_id, chain_id)` when `target_id` is
+    /// freshly assigned to heal `chain_id`.
+    pub fn clear_pending_purge(&mut self, target_id: TargetId, chain_id: ChainId) {
+        if let Some(m) = self.pending_purges.get_mut(&target_id.0) {
+            m.remove(&chain_id.0);
+            if m.is_empty() {
+                self.pending_purges.remove(&target_id.0);
+            }
+        }
+    }
+
+    /// Invalidates cached `original_delta_bytes` estimates whenever `target_id` reboots with a new
+    /// `boot_instance_id` (e.g. physical drive swap), forcing a fresh `Tail` digest diff.
+    pub fn invalidate_original_delta_estimates(&mut self, target_id: TargetId) {
+        for plan in self.healing_plans.values_mut() {
+            if plan.evicted_original == Some(target_id) {
+                plan.original_delta_bytes = None;
+            }
+        }
     }
 }
 
@@ -219,7 +258,9 @@ pub fn maybe_expand_chains(st: &mut PlacementState, cfg: PlacementConfig) -> Res
         .chain_table
         .targets
         .values()
-        .filter(|t| t.state == TargetState::HealthyActive && !st.ext.is_draining(t.target_id))
+        .filter(|t| {
+            t.state == TargetState::HealthyActive && !st.ext.is_draining_or_drained(t.target_id)
+        })
         .cloned()
         .collect();
 
@@ -399,7 +440,7 @@ pub fn select_best_replacement_target(
         .values()
         .filter(|cand| {
             cand.state == TargetState::HealthyActive
-                && !st.ext.is_draining(cand.target_id)
+                && !st.ext.is_draining_or_drained(cand.target_id)
                 && !chain.members.contains(&cand.target_id)
                 && !forbidden_hosts.contains(&cand.host_id)
         })
@@ -743,7 +784,7 @@ pub fn reconcile_healing_and_drains_in_state(
             mutated = true;
             continue;
         }
-        // Invalidated if learner became fenced/evicted or draining!
+        // Invalidated if learner became fenced/evicted or draining/drained!
         let learner_usable = st
             .chain_table
             .targets
@@ -754,7 +795,7 @@ pub fn reconcile_healing_and_drains_in_state(
                     TargetState::TransientSuspect | TargetState::EvictedRebuilding
                 )
             })
-            && !st.ext.is_draining(plan.learner_target);
+            && !st.ext.is_draining_or_drained(plan.learner_target);
         if !learner_usable {
             st.ext.healing_plans.remove(&raw_cid);
             st.fault.remove_chain_stage(cid, plan.learner_target);
@@ -773,6 +814,18 @@ pub fn reconcile_healing_and_drains_in_state(
             pv.standby_replacement = Some(plan.learner_target);
             pv.pivoted_to_original = Some(orig_tid);
             st.fault.remove_chain_stage(cid, plan.learner_target);
+            if let Some(linfo) = st.chain_table.targets.get_mut(&plan.learner_target)
+                && linfo.state == TargetState::ProbationCatchUp
+                && !st
+                    .fault
+                    .chain_stages
+                    .values()
+                    .any(|m| m.contains_key(&plan.learner_target.0))
+            {
+                linfo.state = st
+                    .fault
+                    .compute_global_recovery_state(plan.learner_target, TargetState::HealthyActive);
+            }
             st.fault
                 .set_chain_stage(cid, orig_tid, ChainMemberStage::CatchUp4a);
             if let Some(orig_info) = st.chain_table.targets.get_mut(&orig_tid)
@@ -788,6 +841,7 @@ pub fn reconcile_healing_and_drains_in_state(
                 cid,
                 st.chain_table.table_epoch.saturating_add(1),
             );
+            st.ext.clear_pending_purge(orig_tid, cid);
             st.ext.healing_plans.insert(
                 raw_cid,
                 ChainHealingPlan {
@@ -796,7 +850,8 @@ pub fn reconcile_healing_and_drains_in_state(
                     replace_member: orig_tid,
                     evicted_original: None,
                     progress_pct: 0,
-                    remaining_bytes: 0,
+                    remaining_bytes: plan.original_delta_bytes.unwrap_or(0),
+                    original_delta_bytes: plan.original_delta_bytes,
                 },
             );
             st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
@@ -843,7 +898,7 @@ pub fn reconcile_healing_and_drains_in_state(
                     if matches!(
                         info.state,
                         TargetState::ProbationCatchUp | TargetState::HealthyActive
-                    ) && !st.ext.is_draining(tid)
+                    ) && !st.ext.is_draining_or_drained(tid)
                         && !member_hosts.contains(&info.host_id)
                     {
                         Some(tid)
@@ -854,6 +909,12 @@ pub fn reconcile_healing_and_drains_in_state(
             });
 
             if let Some(ret_tid) = returning {
+                st.ext.clear_pending_purge(ret_tid, cid);
+                if let Some(pv) = st.fault.chain_pivots.get_mut(&cid.0)
+                    && pv.standby_replacement == Some(ret_tid)
+                {
+                    pv.standby_replacement = None;
+                }
                 st.ext.healing_plans.insert(
                     cid.0,
                     ChainHealingPlan {
@@ -863,6 +924,7 @@ pub fn reconcile_healing_and_drains_in_state(
                         evicted_original: None,
                         progress_pct: 0,
                         remaining_bytes: 0,
+                        original_delta_bytes: None,
                     },
                 );
                 *loads.entry(ret_tid).or_insert(0) += 1;
@@ -894,17 +956,25 @@ pub fn reconcile_healing_and_drains_in_state(
             if let Some(orig_tid) = evicted_orig
                 && let Some(rep_tid) = select_best_replacement_target(st, &chain, &loads)
             {
+                let pivotable_orig = (!st.ext.is_draining_or_drained(orig_tid)).then_some(orig_tid);
                 st.fault
                     .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
+                st.ext.clear_pending_purge(rep_tid, cid);
+                if let Some(pv) = st.fault.chain_pivots.get_mut(&cid.0)
+                    && pv.standby_replacement == Some(rep_tid)
+                {
+                    pv.standby_replacement = None;
+                }
                 st.ext.healing_plans.insert(
                     cid.0,
                     ChainHealingPlan {
                         chain_id: cid,
                         learner_target: rep_tid,
                         replace_member: orig_tid,
-                        evicted_original: Some(orig_tid),
+                        evicted_original: pivotable_orig,
                         progress_pct: 0,
                         remaining_bytes: u64::MAX,
+                        original_delta_bytes: None,
                     },
                 );
                 *loads.entry(rep_tid).or_insert(0) += 1;
@@ -922,6 +992,12 @@ pub fn reconcile_healing_and_drains_in_state(
             {
                 st.fault
                     .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
+                st.ext.clear_pending_purge(rep_tid, cid);
+                if let Some(pv) = st.fault.chain_pivots.get_mut(&cid.0)
+                    && pv.standby_replacement == Some(rep_tid)
+                {
+                    pv.standby_replacement = None;
+                }
                 st.ext.healing_plans.insert(
                     cid.0,
                     ChainHealingPlan {
@@ -931,6 +1007,7 @@ pub fn reconcile_healing_and_drains_in_state(
                         evicted_original: None,
                         progress_pct: 0,
                         remaining_bytes: u64::MAX,
+                        original_delta_bytes: None,
                     },
                 );
                 *loads.entry(rep_tid).or_insert(0) += 1;
@@ -1014,6 +1091,9 @@ fn can_auto_pivot_4_gate(
     proposed_ts_ms: u64,
     fcfg: &FaultConfig,
 ) -> bool {
+    if st.ext.is_draining_or_drained(orig_tid) {
+        return false;
+    }
     let Some(orig_info) = st.chain_table.targets.get(&orig_tid) else {
         return false;
     };
@@ -1037,6 +1117,9 @@ fn can_auto_pivot_4_gate(
     if plan.progress_pct >= 70 || plan.remaining_bytes == u64::MAX {
         return false;
     }
+    let Some(orig_delta_bytes) = plan.original_delta_bytes else {
+        return false;
+    };
     let (_, suppressed) = eval_target_flap_readonly(st, orig_tid, proposed_ts_ms, fcfg);
     let soak_ms = st
         .fault
@@ -1047,11 +1130,12 @@ fn can_auto_pivot_4_gate(
     if suppressed || soak_ms < fcfg.pivot_original_soak_ms {
         return false;
     }
-    plan.remaining_bytes >= fcfg.pivot_min_savings_bytes
+    plan.remaining_bytes >= orig_delta_bytes.saturating_add(fcfg.pivot_min_savings_bytes)
 }
 
-/// Applies learner-reported `4a` catch-up progress and completed retired-chain purge ACKs, then
-/// computes the current [`HealingTask`] list assigned to `req.target_id`.
+/// Applies learner-reported `4a` catch-up progress, original catch-up delta estimates, and
+/// completed retired-chain purge ACKs, then computes the current [`HealingTask`] list assigned to
+/// `req.target_id`.
 pub fn apply_poll_healing_tasks(
     st: &mut PlacementState,
     cfg: PlacementConfig,
@@ -1079,6 +1163,23 @@ pub fn apply_poll_healing_tasks(
                 plan.progress_pct = (*progress_pct).min(100);
                 plan.remaining_bytes = *remaining_bytes;
                 mutated = true;
+            }
+        }
+
+        let caller_drained = st.ext.is_draining_or_drained(req.target_id);
+        if !caller_drained {
+            for CatchUpDeltaReport {
+                chain_id,
+                delta_bytes,
+            } in &req.delta_reports
+            {
+                if let Some(plan) = st.ext.healing_plans.get_mut(&chain_id.0)
+                    && plan.evicted_original == Some(req.target_id)
+                    && plan.original_delta_bytes != Some(*delta_bytes)
+                {
+                    plan.original_delta_bytes = Some(*delta_bytes);
+                    mutated = true;
+                }
             }
         }
 
@@ -1124,25 +1225,39 @@ pub fn collect_healing_tasks_for_target(
     let mut tasks = Vec::new();
 
     for plan in st.ext.healing_plans.values() {
-        if plan.learner_target != target_id {
-            continue;
-        }
         let Some(chain) = st.chain_table.chains.get(&plan.chain_id) else {
             continue;
         };
-        if chain.members.contains(&target_id) {
-            continue;
-        }
-        if chain.tail_learner == Some(target_id) {
-            tasks.push(HealingTask::RunPromote4b {
+        if plan.learner_target == target_id {
+            if chain.members.contains(&target_id) {
+                continue;
+            }
+            if chain.tail_learner == Some(target_id) {
+                tasks.push(HealingTask::RunPromote4b {
+                    chain_id: plan.chain_id,
+                    replace_member: plan.replace_member,
+                    expected_chain_epoch: chain.chain_epoch,
+                });
+            } else {
+                tasks.push(HealingTask::RunCatchUp4a {
+                    chain_id: plan.chain_id,
+                    replace_member: plan.replace_member,
+                });
+            }
+        } else if plan.evicted_original == Some(target_id)
+            && !st.ext.is_draining_or_drained(target_id)
+            && plan.original_delta_bytes.is_none()
+            && plan.progress_pct < 70
+            && chain.tail_learner != Some(plan.learner_target)
+            && !chain.members.contains(&target_id)
+            && st
+                .fault
+                .chain_pivots
+                .get(&plan.chain_id.0)
+                .is_none_or(|pv| pv.pivot_count == 0)
+        {
+            tasks.push(HealingTask::EstimateCatchUpDelta {
                 chain_id: plan.chain_id,
-                replace_member: plan.replace_member,
-                expected_chain_epoch: chain.chain_epoch,
-            });
-        } else {
-            tasks.push(HealingTask::RunCatchUp4a {
-                chain_id: plan.chain_id,
-                replace_member: plan.replace_member,
             });
         }
     }
@@ -1176,11 +1291,27 @@ pub fn collect_healing_tasks_for_target(
 
 /// Synchronizes `PlacementExtState` when an explicit `TryPivotRebuild` succeeds.
 pub fn on_explicit_pivot_succeeded(st: &mut PlacementState, req: &TryPivotRebuildReq) {
+    st.fault
+        .remove_chain_stage(req.chain_id, req.replacement_target);
+    if let Some(linfo) = st.chain_table.targets.get_mut(&req.replacement_target)
+        && linfo.state == TargetState::ProbationCatchUp
+        && !st
+            .fault
+            .chain_stages
+            .values()
+            .any(|m| m.contains_key(&req.replacement_target.0))
+    {
+        linfo.state = st
+            .fault
+            .compute_global_recovery_state(req.replacement_target, TargetState::HealthyActive);
+    }
     st.ext.queue_pending_purge(
         req.replacement_target,
         req.chain_id,
         st.chain_table.table_epoch,
     );
+    st.ext
+        .clear_pending_purge(req.original_target, req.chain_id);
     st.ext.healing_plans.insert(
         req.chain_id.0,
         ChainHealingPlan {
@@ -1189,7 +1320,8 @@ pub fn on_explicit_pivot_succeeded(st: &mut PlacementState, req: &TryPivotRebuil
             replace_member: req.original_target,
             evicted_original: None,
             progress_pct: 0,
-            remaining_bytes: 0,
+            remaining_bytes: req.original_delta_bytes,
+            original_delta_bytes: Some(req.original_delta_bytes),
         },
     );
 }

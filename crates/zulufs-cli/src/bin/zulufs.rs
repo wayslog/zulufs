@@ -123,6 +123,9 @@ enum TargetCommand {
         /// Per-chunk throttle sleep in milliseconds (`0` = unthrottled on-demand scan).
         #[arg(long, default_value_t = 0)]
         throttle_ms: u64,
+        /// Maximum RPC timeout in seconds (`0` = no timeout limit, default `3600` = `1 h`).
+        #[arg(long, default_value_t = 3600)]
+        timeout_secs: u64,
         #[arg(long)]
         json: bool,
     },
@@ -445,6 +448,7 @@ async fn main() -> ExitCode {
                 meta,
                 target_id,
                 throttle_ms,
+                timeout_secs,
                 json,
             } => {
                 let eps = meta
@@ -452,7 +456,7 @@ async fn main() -> ExitCode {
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
                 emit_cli_report(
-                    run_target_scrub(eps, TargetId(target_id), throttle_ms).await,
+                    run_target_scrub(eps, TargetId(target_id), throttle_ms, timeout_secs).await,
                     json,
                     format_scrub_report_table,
                     |r| r.bitmap_consistent && r.repair_errors.is_empty(),

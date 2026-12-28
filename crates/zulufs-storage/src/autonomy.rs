@@ -23,7 +23,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use zulufs_common::{
-    CatchUpProgressReport, ChainEpoch, ChainId, ChunkId, ChunkVersion, HealingTask,
+    CatchUpDeltaReport, CatchUpProgressReport, ChainId, ChunkId, ChunkVersion, HealingTask,
     PeerWitnessReport, PollHealingTasksReq, PollHealingTasksResp, RackId, ReportFatalIoReq,
     ReportHealthAndWitnessReq, RpcOpCode, SliceId, TargetId, WireFrameHeader, ZulufsError,
 };
@@ -35,6 +35,52 @@ use crate::craq::pipeline::fetch_chunk_raw_from_peer;
 use crate::rpc_server::StorageRpcServer;
 
 const LATENCY_RING_LEN: usize = 256;
+
+struct ActiveHealHandle {
+    task: HealingTask,
+    cancel: Arc<AtomicBool>,
+}
+
+fn same_healing_assignment(running: &HealingTask, current: &HealingTask) -> bool {
+    match (running, current) {
+        (
+            HealingTask::RunCatchUp4a {
+                chain_id: c1,
+                replace_member: r1,
+            },
+            HealingTask::RunCatchUp4a {
+                chain_id: c2,
+                replace_member: r2,
+            }
+            | HealingTask::RunPromote4b {
+                chain_id: c2,
+                replace_member: r2,
+                ..
+            },
+        ) => c1 == c2 && r1 == r2,
+        (
+            HealingTask::RunPromote4b {
+                chain_id: c1,
+                replace_member: r1,
+                ..
+            },
+            HealingTask::RunPromote4b {
+                chain_id: c2,
+                replace_member: r2,
+                ..
+            },
+        ) => c1 == c2 && r1 == r2,
+        (
+            HealingTask::PurgeRetiredChain { chain_id: c1, .. },
+            HealingTask::PurgeRetiredChain { chain_id: c2, .. },
+        ) => c1 == c2,
+        (
+            HealingTask::EstimateCatchUpDelta { chain_id: c1 },
+            HealingTask::EstimateCatchUpDelta { chain_id: c2 },
+        ) => c1 == c2,
+        _ => false,
+    }
+}
 
 /// Runtime configuration for [`StorageAutonomyState`] and its background daemon loops.
 #[derive(Debug, Clone)]
@@ -112,8 +158,8 @@ pub fn extract_fatal_media_errno(err: &ZulufsError) -> Option<(i32, String)> {
     }
 }
 
-/// Lock-free foreground I/O queue-depth, rolling `P99` latency, and fatal-I/O state shared with
-/// [`StorageRpcServer`].
+/// Lock-free foreground I/O queue-depth, rolling `P99` local storage latency, and fatal-I/O state
+/// shared with [`StorageRpcServer`].
 pub struct StorageAutonomyState {
     config: StorageAutonomyConfig,
     in_flight_reads: AtomicU32,
@@ -129,8 +175,9 @@ pub struct StorageAutonomyState {
     reactive_repairs_completed: AtomicU64,
     bad_chunk_tx: mpsc::Sender<(ChainId, ChunkId)>,
     live_4a_progress: Mutex<HashMap<ChainId, (u8, u64)>>,
+    completed_delta_estimates: Mutex<HashMap<ChainId, u64>>,
     completed_purges: Mutex<HashSet<ChainId>>,
-    active_heals: Mutex<HashSet<ChainId>>,
+    active_heals: Mutex<HashMap<ChainId, ActiveHealHandle>>,
 }
 
 impl StorageAutonomyState {
@@ -155,8 +202,9 @@ impl StorageAutonomyState {
                 reactive_repairs_completed: AtomicU64::new(0),
                 bad_chunk_tx: tx,
                 live_4a_progress: Mutex::new(HashMap::new()),
+                completed_delta_estimates: Mutex::new(HashMap::new()),
                 completed_purges: Mutex::new(HashSet::new()),
-                active_heals: Mutex::new(HashSet::new()),
+                active_heals: Mutex::new(HashMap::new()),
             }),
             rx,
         )
@@ -255,28 +303,39 @@ impl StorageAutonomyState {
         if !matches!(errno_code, 5 | 19 | 30) {
             return false;
         }
+        let mut reason_guard = self.fatal_io_reason.lock();
         if self
             .fatal_io_errno
             .compare_exchange(0, errno_code, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            *self.fatal_io_reason.lock() = reason;
-            self.fatal_io_notify.notify_waiters();
+            *reason_guard = reason;
+            drop(reason_guard);
+            // Use `notify_one()` so the wakeup permit is retained even if `latch_fatal_io` fires
+            // before the background reporter registers its `notified()` waiter!
+            self.fatal_io_notify.notify_one();
             true
         } else {
             false
         }
     }
+
+    #[cfg(test)]
+    pub(crate) async fn fatal_io_notified_for_test(&self) {
+        self.fatal_io_notify.notified().await;
+    }
 }
 
-/// RAII tracker incrementing foreground `in_flight` read/write counters, updating
-/// `RocksDbEngine`'s [`zulufs_kv::DynamicCompactionGovernor`] on watermark transitions, and
-/// recording rolling `P99` operation latency.
+/// RAII tracker incrementing foreground `in_flight` read/write counters and updating
+/// `RocksDbEngine`'s [`zulufs_kv::DynamicCompactionGovernor`] on watermark transitions.
+///
+/// Whole-RPC duration is intentionally NOT recorded here: `Perseus` `p99_local_us` samples are
+/// recorded exclusively at local `StorageTarget` / `ChunkMetaStore` completion boundaries so slow
+/// client payload transfers or downstream CRAQ network hops never degrade healthy drives.
 pub(crate) struct ForegroundIoScope<'a, K: KvEngine> {
     autonomy: &'a StorageAutonomyState,
     kv: &'a K,
     is_write: bool,
-    started: Instant,
 }
 
 impl<'a, K: KvEngine> ForegroundIoScope<'a, K> {
@@ -299,15 +358,12 @@ impl<'a, K: KvEngine> ForegroundIoScope<'a, K> {
             autonomy,
             kv,
             is_write,
-            started: Instant::now(),
         }
     }
 }
 
 impl<K: KvEngine> Drop for ForegroundIoScope<'_, K> {
     fn drop(&mut self) {
-        let elapsed_us = self.started.elapsed().as_micros() as u64;
-        self.autonomy.record_io_sample(elapsed_us);
         let prev = if self.is_write {
             self.autonomy
                 .in_flight_writes
@@ -346,6 +402,8 @@ pub(crate) fn spawn_autonomy_loops<K: KvEngine>(
                 if *srx.borrow() {
                     return;
                 }
+                let mut notified = std::pin::pin!(srv.autonomy().fatal_io_notify.notified());
+                notified.as_mut().enable();
                 let errno = srv.autonomy().fatal_io_errno();
                 if errno == 0 {
                     tokio::select! {
@@ -354,7 +412,7 @@ pub(crate) fn spawn_autonomy_loops<K: KvEngine>(
                                 return;
                             }
                         }
-                        _ = srv.autonomy().fatal_io_notify.notified() => {}
+                        _ = &mut notified => {}
                     }
                     continue;
                 }
@@ -519,9 +577,7 @@ pub(crate) fn spawn_autonomy_loops<K: KvEngine>(
                 {
                     continue;
                 }
-                if let Err(err) = srv.run_scrubber_pass(throttle).await {
-                    srv.inspect_error_for_fatal_io(&err);
-                }
+                let _ = srv.run_scrubber_pass(throttle).await;
             }
         });
     }
@@ -556,14 +612,10 @@ pub(crate) fn spawn_autonomy_loops<K: KvEngine>(
                 let vs = srv.target().config().virtual_slices.max(1);
                 let sid = SliceId(next_slice % vs);
                 next_slice = next_slice.wrapping_add(1);
-                if budget > 0
-                    && let Err(err) = srv.target().drive_zero_warm_step(sid, budget).await
-                {
-                    srv.inspect_error_for_fatal_io(&err);
+                if budget > 0 {
+                    let _ = srv.target().drive_zero_warm_step(sid, budget).await;
                 }
-                if let Err(err) = srv.target().evacuate_sparse_slabs_step(1).await {
-                    srv.inspect_error_for_fatal_io(&err);
-                }
+                let _ = srv.target().evacuate_sparse_slabs_step(1).await;
                 let _ = srv.target().reap_all_unpinned_reclaims().await;
             }
         });
@@ -648,6 +700,16 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
             },
         )
         .collect();
+    let delta_reports: Vec<CatchUpDeltaReport> = server
+        .autonomy()
+        .completed_delta_estimates
+        .lock()
+        .iter()
+        .map(|(&chain_id, &delta_bytes)| CatchUpDeltaReport {
+            chain_id,
+            delta_bytes,
+        })
+        .collect();
     let purged_chains: Vec<ChainId> = server
         .autonomy()
         .completed_purges
@@ -661,6 +723,7 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         boot_instance_id: server.boot_instance_id(),
         progress_reports,
         purged_chains: purged_chains.clone(),
+        delta_reports: delta_reports.clone(),
     };
 
     let resp: PollHealingTasksResp = server
@@ -673,23 +736,65 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
             g.remove(cid);
         }
     }
+    if !delta_reports.is_empty() {
+        let mut g = server.autonomy().completed_delta_estimates.lock();
+        for rep in &delta_reports {
+            if g.get(&rep.chain_id) == Some(&rep.delta_bytes) {
+                g.remove(&rep.chain_id);
+            }
+        }
+    }
     server.apply_fresh_chain_table(resp.chain_table);
+
+    // Cancel any active worker whose assignment was revoked or superseded (e.g., `4-Gate` pivot
+    // froze this replacement target as standby or switched it to `PurgeRetiredChain`).
+    {
+        let active = server.autonomy().active_heals.lock();
+        let mut prog = server.autonomy().live_4a_progress.lock();
+        for (&cid, handle) in active.iter() {
+            let still_assigned = resp
+                .tasks
+                .iter()
+                .any(|t| same_healing_assignment(&handle.task, t));
+            if !still_assigned {
+                handle.cancel.store(true, Ordering::Release);
+                prog.remove(&cid);
+            }
+        }
+    }
 
     for task in resp.tasks {
         let chain_id = match task {
             HealingTask::RunCatchUp4a { chain_id, .. }
             | HealingTask::RunPromote4b { chain_id, .. }
-            | HealingTask::PurgeRetiredChain { chain_id, .. } => chain_id,
+            | HealingTask::PurgeRetiredChain { chain_id, .. }
+            | HealingTask::EstimateCatchUpDelta { chain_id } => chain_id,
         };
+        if server
+            .autonomy()
+            .active_heals
+            .lock()
+            .contains_key(&chain_id)
+        {
+            continue;
+        }
         let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
             break;
         };
+        let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut active = server.autonomy().active_heals.lock();
-            if !active.insert(chain_id) {
+            if active.contains_key(&chain_id) {
                 drop(permit);
                 continue;
             }
+            active.insert(
+                chain_id,
+                ActiveHealHandle {
+                    task,
+                    cancel: Arc::clone(&cancel),
+                },
+            );
         }
 
         let srv = Arc::clone(server);
@@ -701,30 +806,30 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     replace_member,
                 } => {
                     let srv_prog = Arc::clone(&srv);
+                    let cancel_prog = Arc::clone(&cancel);
                     let res = srv
-                        .run_probation_catchup_4a_with_progress(chain_id, move |pct, rem| {
-                            srv_prog
-                                .autonomy()
-                                .live_4a_progress
-                                .lock()
-                                .insert(chain_id, (pct, rem));
-                        })
-                        .await;
-                    match res {
-                        Ok(cp) => {
-                            if cp.attached {
-                                srv.autonomy().live_4a_progress.lock().remove(&chain_id);
-                                if let Err(err) = srv
-                                    .run_tail_sync_4b_and_promote(chain_id, replace_member)
-                                    .await
-                                {
-                                    srv.inspect_error_for_fatal_io(&err);
+                        .run_probation_catchup_4a_cancellable(
+                            chain_id,
+                            Some(&cancel),
+                            move |pct, rem| {
+                                if !cancel_prog.load(Ordering::Acquire) {
+                                    srv_prog
+                                        .autonomy()
+                                        .live_4a_progress
+                                        .lock()
+                                        .insert(chain_id, (pct, rem));
                                 }
-                            }
-                        }
-                        Err(err) => {
-                            srv.inspect_error_for_fatal_io(&err);
-                        }
+                            },
+                        )
+                        .await;
+                    srv.autonomy().live_4a_progress.lock().remove(&chain_id);
+                    if let Ok(cp) = res
+                        && cp.attached
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        let _ = srv
+                            .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                            .await;
                     }
                 }
                 HealingTask::RunPromote4b {
@@ -733,29 +838,51 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     ..
                 } => {
                     srv.autonomy().live_4a_progress.lock().remove(&chain_id);
-                    if let Err(err) = srv
-                        .run_tail_sync_4b_and_promote(chain_id, replace_member)
-                        .await
-                    {
-                        srv.inspect_error_for_fatal_io(&err);
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = srv
+                            .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                            .await;
                     }
                 }
                 HealingTask::PurgeRetiredChain {
                     chain_id,
                     min_safe_table_epoch,
-                } => match srv
-                    .purge_retired_chain_chunks(chain_id, min_safe_table_epoch)
-                    .await
-                {
-                    Ok(_) => {
+                } => {
+                    if !cancel.load(Ordering::Acquire)
+                        && srv
+                            .purge_retired_chain_chunks(chain_id, min_safe_table_epoch)
+                            .await
+                            .is_ok()
+                    {
                         srv.autonomy().completed_purges.lock().insert(chain_id);
                     }
-                    Err(err) => {
-                        srv.inspect_error_for_fatal_io(&err);
+                }
+                HealingTask::EstimateCatchUpDelta { chain_id } => {
+                    if !cancel.load(Ordering::Acquire)
+                        && let Ok(delta) = srv.estimate_catchup_delta_bytes(chain_id).await
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        srv.autonomy()
+                            .completed_delta_estimates
+                            .lock()
+                            .insert(chain_id, delta);
+                        srv.autonomy().notify_topology_changed();
                     }
-                },
+                }
             }
-            srv.autonomy().active_heals.lock().remove(&chain_id);
+            let was_cancelled = cancel.load(Ordering::Acquire);
+            {
+                let mut active = srv.autonomy().active_heals.lock();
+                if active
+                    .get(&chain_id)
+                    .is_some_and(|h| Arc::ptr_eq(&h.cancel, &cancel))
+                {
+                    active.remove(&chain_id);
+                }
+            }
+            if was_cancelled {
+                srv.autonomy().notify_topology_changed();
+            }
         });
     }
 
@@ -801,7 +928,7 @@ async fn probe_neighbors_and_report_health<K: KvEngine>(
             RpcOpCode::StoragePing as u16,
             0,
             0,
-            ChainEpoch(0),
+            zulufs_common::ChainEpoch(0),
             ChunkVersion::ZERO,
             0,
             0,

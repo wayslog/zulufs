@@ -568,7 +568,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let eff_len = req.len.min(SUBBLOCK_SIZE_BYTES as u32);
         let rd = match self
             .target()
-            .read_range_scoped(
+            .read_range_with_hop_scoped(
                 req.chain_id,
                 ReadRangeReq {
                     chunk_id: req.chunk_id,
@@ -576,6 +576,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     len: eff_len,
                 },
                 req.min_valid_truncate_seq,
+                HopChannel::AdminBg,
             )
             .await
         {
@@ -633,6 +634,60 @@ impl<K: KvEngine> StorageRpcServer<K> {
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
+    /// Computes a read-only estimate of how many bytes this target would need to pull from the
+    /// active `Tail` of `chain_id` during `4a` catch-up (used by `PlacementGroup` to evaluate
+    /// actual `4-Gate` `TryPivotRebuild` byte savings).
+    pub async fn estimate_catchup_delta_bytes(&self, chain_id: ChainId) -> Result<u64> {
+        self.refresh_chain_table().await?;
+        let (tail_tid, chain_epoch) = self.chain_tail_and_epoch(chain_id)?;
+        let tail_ep = self.target_endpoint(tail_tid)?;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::CraqFetchChunkDigest as u16,
+            0,
+            0,
+            chain_epoch,
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(chain_id, chain_epoch, true);
+        let req = CraqFetchChunkDigestReq {
+            chain_id,
+            chain_epoch,
+        };
+        let raw = self
+            .peer_client()
+            .call_rpc(
+                &tail_ep,
+                hdr,
+                Bytes::from(zulufs_common::encode_compact(&req)?),
+            )
+            .await?;
+        let digest: CraqFetchChunkDigestResp = zulufs_common::decode_compact(&raw)?;
+
+        let local_existing: std::collections::HashMap<ChunkId, zulufs_common::LocalChunkMeta> =
+            self.target()
+                .meta_store()
+                .scan_chain_chunk_metas(&**self.target().kv(), chain_id)
+                .await?
+                .into_iter()
+                .collect();
+
+        let delta_bytes: u64 = digest
+            .entries
+            .iter()
+            .filter(|e| {
+                !e.is_tombstone
+                    && local_existing
+                        .get(&e.chunk_id)
+                        .map_or(ChunkVersion::ZERO, |m| m.committed_version)
+                        < e.committed_version
+            })
+            .map(|e| u64::from(e.logical_byte_len))
+            .sum();
+        Ok(delta_bytes)
+    }
+
     /// Executes off-path `4a. ProbationCatchUp` for `chain_id` (`0` `ChainEpoch` bumps, `AdminBg`):
     /// 1. Rolls back any local uncommitted `pdirty/{chain_id}/*` shadows.
     /// 2. Pulls `CraqFetchMutationLog` if we have a recent `last_4a_seq`, falling back cleanly to
@@ -643,7 +698,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         chain_id: ChainId,
     ) -> Result<CompleteProbationResp> {
-        self.run_probation_catchup_4a_with_progress(chain_id, |_, _| {})
+        self.run_probation_catchup_4a_cancellable(chain_id, None, |_, _| {})
             .await
     }
 
@@ -652,12 +707,39 @@ impl<K: KvEngine> StorageRpcServer<K> {
     pub async fn run_probation_catchup_4a_with_progress<F>(
         &self,
         chain_id: ChainId,
+        on_progress: F,
+    ) -> Result<CompleteProbationResp>
+    where
+        F: FnMut(u8, u64) + Send,
+    {
+        self.run_probation_catchup_4a_cancellable(chain_id, None, on_progress)
+            .await
+    }
+
+    /// Cancellable variant of [`Self::run_probation_catchup_4a_with_progress`] that aborts cleanly
+    /// (`attached = false`) whenever `cancel` is set (e.g. after a `4-Gate` pivot or `undrain`
+    /// revokes this worker's assignment).
+    pub async fn run_probation_catchup_4a_cancellable<F>(
+        &self,
+        chain_id: ChainId,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
         mut on_progress: F,
     ) -> Result<CompleteProbationResp>
     where
         F: FnMut(u8, u64) + Send,
     {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+        let cancelled_resp = || CompleteProbationResp {
+            attached: false,
+            retry_after_ms: 0,
+            chain_table: self.chain_table_snapshot(),
+            active_alloc_view_id: 0,
+        };
+
         self.refresh_chain_table().await?;
+        if is_cancelled() {
+            return Ok(cancelled_resp());
+        }
         let (tail_tid, chain_epoch) = self.chain_tail_and_epoch(chain_id)?;
         let tail_ep = self.target_endpoint(tail_tid)?;
 
@@ -672,6 +754,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             dirty_cids.insert(pd.chunk_id);
         }
         for cid in dirty_cids {
+            if is_cancelled() {
+                return Ok(cancelled_resp());
+            }
             let cur_ver = self
                 .target()
                 .meta_store()
@@ -695,6 +780,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 .await?
             {
                 Some((new_seq, _)) => {
+                    if is_cancelled() {
+                        return Ok(cancelled_resp());
+                    }
                     last_seq = new_seq;
                     on_progress(100, 0);
                 }
@@ -707,6 +795,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         if need_full_digest {
             let mut synced = false;
             for _attempt in 0..3 {
+                if is_cancelled() {
+                    return Ok(cancelled_resp());
+                }
                 let hdr = WireFrameHeader::new(
                     RpcOpCode::CraqFetchChunkDigest as u16,
                     0,
@@ -755,6 +846,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .map(|e| u64::from(e.logical_byte_len))
                     .sum();
                 let mut pulled_bytes = 0u64;
+                if is_cancelled() {
+                    return Ok(cancelled_resp());
+                }
                 on_progress(
                     if total_pull_bytes == 0 { 100 } else { 0 },
                     total_pull_bytes,
@@ -763,6 +857,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let mut tail_chunk_set: HashSet<ChunkId> =
                     HashSet::with_capacity(digest.entries.len());
                 for entry in &digest.entries {
+                    if is_cancelled() {
+                        return Ok(cancelled_resp());
+                    }
                     tail_chunk_set.insert(entry.chunk_id);
                     if entry.is_tombstone {
                         self.target()
@@ -797,6 +894,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             }
                             Err(e) => return Err(e),
                         }
+                        if is_cancelled() {
+                            return Ok(cancelled_resp());
+                        }
                         pulled_bytes =
                             pulled_bytes.saturating_add(u64::from(entry.logical_byte_len));
                         let rem = total_pull_bytes.saturating_sub(pulled_bytes);
@@ -808,6 +908,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     }
                 }
 
+                if is_cancelled() {
+                    return Ok(cancelled_resp());
+                }
+
                 // Delete strictly `local_chk(chain_id) \ tail_chk(chain_id)` (chain-scoped, so sibling
                 // chains on this drive are 100% untouched!).
                 let local_chain_chunks = self
@@ -816,14 +920,21 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .scan_chain_chunk_metas(&**self.target().kv(), chain_id)
                     .await?;
                 for (cid, _) in local_chain_chunks {
+                    if is_cancelled() {
+                        return Ok(cancelled_resp());
+                    }
                     if !tail_chunk_set.contains(&cid) {
                         let _ = self
                             .target()
-                            .delete_chunk_if_seq_lt_scoped(chain_id, cid, None)
+                            .delete_chunk_if_seq_lt_bg_scoped(chain_id, cid, None)
                             .await?;
                     }
                 }
                 last_seq = digest.digest_base_seq;
+
+                if is_cancelled() {
+                    return Ok(cancelled_resp());
+                }
 
                 // Catch up any mutations appended while digest sync was running; if the log wrapped
                 // during sync (`Ok(None)`), loop back to re-fetch the full digest (`P0-9`)!
@@ -837,6 +948,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     )
                     .await?
                 {
+                    if is_cancelled() {
+                        return Ok(cancelled_resp());
+                    }
                     last_seq = final_seq;
                     on_progress(100, 0);
                     synced = true;
@@ -848,6 +962,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     "4a full digest sync repeatedly expired mutation log before catch-up".into(),
                 ));
             }
+        }
+        if is_cancelled() {
+            return Ok(cancelled_resp());
         }
         self.set_last_4a_seq(chain_id, last_seq);
 
@@ -921,7 +1038,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         for (cid, _) in local_chunks {
             if self
                 .target()
-                .delete_chunk_if_seq_lt_scoped(chain_id, cid, None)
+                .delete_chunk_if_seq_lt_bg_scoped(chain_id, cid, None)
                 .await?
             {
                 purged += 1;

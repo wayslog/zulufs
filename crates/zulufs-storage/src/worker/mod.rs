@@ -206,12 +206,49 @@ impl<K: KvEngine> StorageTarget<K> {
         })
     }
 
+    pub(crate) fn attach_local_storage_hook(
+        &self,
+        hook: Arc<crate::engine::meta_store::LocalStorageHook>,
+    ) {
+        self.shared.meta_store.attach_local_hook(hook);
+    }
+
+    #[inline]
+    pub(crate) fn inspect_local_io_error(&self, err: &ZulufsError) {
+        self.shared.meta_store.inspect_local_error(err);
+    }
+
+    #[inline]
+    pub(crate) fn record_local_fg_io_us(&self, elapsed_us: u64) {
+        self.shared.meta_store.record_fg_elapsed_us(elapsed_us);
+    }
+
+    async fn observe_local_op<T, F>(&self, record_fg_latency: bool, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let started = record_fg_latency.then(Instant::now);
+        let res = fut.await;
+        if let Some(t0) = started {
+            self.record_local_fg_io_us(t0.elapsed().as_micros() as u64);
+        }
+        if let Err(ref err) = res {
+            self.inspect_local_io_error(err);
+        }
+        res
+    }
+
     /// Performs a durable write (supporting write-once `v==1` `TinyKV`, `v>=2` promotion to
     /// `256 KiB` / `2 MiB` / `64 MiB`, `O(1)` `64M -> 32x2M` demotion, and `Shadow Slot` CoW).
     pub async fn write_durable(&self, req: DurableWriteReq) -> Result<DurableWriteResp> {
+        let fg = req.hop_channel != HopChannel::AdminBg;
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        let (resp, _prev) =
-            slice_write::write_durable_inner(&self.shared, slice, req, None).await?;
+        let (resp, _prev) = self
+            .observe_local_op(
+                fg,
+                slice_write::write_durable_inner(&self.shared, slice, req, None),
+            )
+            .await?;
         Ok(resp)
     }
 
@@ -222,8 +259,13 @@ impl<K: KvEngine> StorageTarget<K> {
         req: DurableWriteReq,
         stamper: &slice_write::HeadVersionStamper,
     ) -> Result<(DurableWriteResp, ChunkVersion)> {
+        let fg = req.hop_channel != HopChannel::AdminBg;
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper)).await
+        self.observe_local_op(
+            fg,
+            slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper)),
+        )
+        .await
     }
 
     /// Unconditionally replaces `(chain_id, chunk_id)` with an authoritative full-chunk snapshot
@@ -240,15 +282,18 @@ impl<K: KvEngine> StorageTarget<K> {
         hop: HopChannel,
     ) -> Result<LocalChunkMeta> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_ops::install_full_chunk_snapshot(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            committed_version,
-            truncate_seq,
-            bytes,
-            hop,
+        self.observe_local_op(
+            false,
+            slice_ops::install_full_chunk_snapshot(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                committed_version,
+                truncate_seq,
+                bytes,
+                hop,
+            ),
         )
         .await
     }
@@ -272,14 +317,18 @@ impl<K: KvEngine> StorageTarget<K> {
         target_version: ChunkVersion,
         hop: HopChannel,
     ) -> Result<LocalChunkMeta> {
+        let fg = hop != HopChannel::AdminBg;
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::commit_clean_up_to(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            target_version,
-            hop,
+        self.observe_local_op(
+            fg,
+            slice_write::commit_clean_up_to(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                target_version,
+                hop,
+            ),
         )
         .await
     }
@@ -297,16 +346,19 @@ impl<K: KvEngine> StorageTarget<K> {
         min_valid_truncate_seq: u32,
     ) -> Result<()> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::stage_dirty_truncate(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            assigned_version,
-            prev_version,
-            new_len,
-            truncate_seq,
-            min_valid_truncate_seq,
+        self.observe_local_op(
+            true,
+            slice_write::stage_dirty_truncate(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                assigned_version,
+                prev_version,
+                new_len,
+                truncate_seq,
+                min_valid_truncate_seq,
+            ),
         )
         .await
     }
@@ -321,14 +373,17 @@ impl<K: KvEngine> StorageTarget<K> {
         cutoff_truncate_seq: Option<u32>,
     ) -> Result<()> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::stage_dirty_delete(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            assigned_version,
-            prev_version,
-            cutoff_truncate_seq,
+        self.observe_local_op(
+            true,
+            slice_write::stage_dirty_delete(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                assigned_version,
+                prev_version,
+                cutoff_truncate_seq,
+            ),
         )
         .await
     }
@@ -341,15 +396,19 @@ impl<K: KvEngine> StorageTarget<K> {
         committed_ceiling: ChunkVersion,
     ) -> Result<usize> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        let (dropped, _) = slice_write::rollback_dirty_above(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            committed_ceiling,
-            false,
-        )
-        .await?;
+        let (dropped, _) = self
+            .observe_local_op(
+                false,
+                slice_write::rollback_dirty_above(
+                    &self.shared,
+                    slice,
+                    chain_id,
+                    chunk_id,
+                    committed_ceiling,
+                    false,
+                ),
+            )
+            .await?;
         Ok(dropped)
     }
 
@@ -363,13 +422,16 @@ impl<K: KvEngine> StorageTarget<K> {
         min_ceiling: ChunkVersion,
     ) -> Result<(usize, ChunkVersion)> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::rollback_dirty_above(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            min_ceiling,
-            true,
+        self.observe_local_op(
+            false,
+            slice_write::rollback_dirty_above(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                min_ceiling,
+                true,
+            ),
         )
         .await
     }
@@ -383,12 +445,15 @@ impl<K: KvEngine> StorageTarget<K> {
         target_version: ChunkVersion,
     ) -> Result<bool> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::rollback_specific_dirty_version(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            target_version,
+        self.observe_local_op(
+            false,
+            slice_write::rollback_specific_dirty_version(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                target_version,
+            ),
         )
         .await
     }
@@ -402,13 +467,16 @@ impl<K: KvEngine> StorageTarget<K> {
         verified_bytes: &[u8],
     ) -> Result<bool> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_write::repair_chunk_in_place(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            expected_version,
-            verified_bytes,
+        self.observe_local_op(
+            false,
+            slice_write::repair_chunk_in_place(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                expected_version,
+                verified_bytes,
+            ),
         )
         .await
     }
@@ -523,14 +591,18 @@ impl<K: KvEngine> StorageTarget<K> {
         min_valid_truncate_seq: u32,
         hop: HopChannel,
     ) -> Result<ReadRangeResp> {
+        let fg = hop != HopChannel::AdminBg;
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_read::read_range(
-            &self.shared,
-            slice,
-            chain_id,
-            req,
-            min_valid_truncate_seq,
-            hop,
+        self.observe_local_op(
+            fg,
+            slice_read::read_range(
+                &self.shared,
+                slice,
+                chain_id,
+                req,
+                min_valid_truncate_seq,
+                hop,
+            ),
         )
         .await
     }
@@ -558,13 +630,39 @@ impl<K: KvEngine> StorageTarget<K> {
         chunk_id: ChunkId,
         cutoff_truncate_seq: Option<u32>,
     ) -> Result<bool> {
+        self.delete_chunk_if_seq_lt_inner_scoped(chain_id, chunk_id, cutoff_truncate_seq, true)
+            .await
+    }
+
+    /// Background (`AdminBg`) chain-scoped chunk deletion (excludes bulk `4a`/`PurgeRetiredChain`
+    /// reclamation from foreground `Perseus` latency samples while still latching local fatal I/O).
+    pub(crate) async fn delete_chunk_if_seq_lt_bg_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: Option<u32>,
+    ) -> Result<bool> {
+        self.delete_chunk_if_seq_lt_inner_scoped(chain_id, chunk_id, cutoff_truncate_seq, false)
+            .await
+    }
+
+    async fn delete_chunk_if_seq_lt_inner_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: Option<u32>,
+        record_fg_latency: bool,
+    ) -> Result<bool> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_ops::delete_chunk_if_seq_lt(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            cutoff_truncate_seq,
+        self.observe_local_op(
+            record_fg_latency,
+            slice_ops::delete_chunk_if_seq_lt(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                cutoff_truncate_seq,
+            ),
         )
         .await
     }
@@ -589,13 +687,16 @@ impl<K: KvEngine> StorageTarget<K> {
         freeze_only: bool,
     ) -> Result<()> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_ops::tombstone_redirected_chunk(
-            &self.shared,
-            slice,
-            chain_id,
-            chunk_id,
-            new_chain_id,
-            freeze_only,
+        self.observe_local_op(
+            true,
+            slice_ops::tombstone_redirected_chunk(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+                new_chain_id,
+                freeze_only,
+            ),
         )
         .await
     }
@@ -612,25 +713,32 @@ impl<K: KvEngine> StorageTarget<K> {
         req: TruncateChunkReq,
     ) -> Result<TruncateChunkResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_ops::truncate_chunk(&self.shared, slice, chain_id, req).await
+        self.observe_local_op(
+            true,
+            slice_ops::truncate_chunk(&self.shared, slice, chain_id, req),
+        )
+        .await
     }
 
     /// Writes an `Ephemeral1NoFsync` block into the `4 KiB`-aligned FIFO spill ring (`xxh3_64`).
     pub async fn write_ephemeral(&self, req: EphemeralWriteReq) -> Result<EphemeralWriteResp> {
         let slice = self.slice_runtime(self.slice_for_ephemeral(&req.key))?;
-        slice_read::write_ephemeral(&self.shared, slice, req).await
+        self.observe_local_op(true, slice_read::write_ephemeral(&self.shared, slice, req))
+            .await
     }
 
     /// Reads an `Ephemeral1NoFsync` block with whole-block `xxh3_64` anti-`NaN` verification.
     pub async fn read_ephemeral(&self, req: EphemeralReadReq) -> Result<EphemeralReadOutcome> {
         let slice = self.slice_runtime(self.slice_for_ephemeral(&req.key))?;
-        slice_read::read_ephemeral(&self.shared, slice, req).await
+        self.observe_local_op(true, slice_read::read_ephemeral(&self.shared, slice, req))
+            .await
     }
 
     /// Deletes an `Ephemeral1NoFsync` block (`Fifo4K` or `Slot2M64M`), freeing RAM bitmaps.
     pub async fn delete_ephemeral(&self, key: EphemeralKey) -> Result<bool> {
         let slice = self.slice_runtime(self.slice_for_ephemeral(&key))?;
-        slice_read::delete_ephemeral(&self.shared, slice, key).await
+        self.observe_local_op(true, slice_read::delete_ephemeral(&self.shared, slice, key))
+            .await
     }
 
     /// Acquires an epoch-verified [`ChunkDmaReadLease`] on default `ChainId(0)`.
@@ -649,8 +757,16 @@ impl<K: KvEngine> StorageTarget<K> {
         chunk_id: ChunkId,
     ) -> Result<(LocalChunkMeta, ChunkDmaReadLease)> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
-        slice_read::acquire_epoch_verified_meta_and_pin(&self.shared, slice, chain_id, chunk_id)
-            .await
+        self.observe_local_op(
+            true,
+            slice_read::acquire_epoch_verified_meta_and_pin(
+                &self.shared,
+                slice,
+                chain_id,
+                chunk_id,
+            ),
+        )
+        .await
     }
 
     /// Enables active-scrub reclaim tracking (`BackgroundScrubber` `R3 P2-1`).
@@ -692,19 +808,25 @@ impl<K: KvEngine> StorageTarget<K> {
         slice_id: SliceId,
         segment_id: u16,
     ) -> Result<Arc<crate::engine::segment::SegmentFile>> {
-        let slice = self.slice_runtime(slice_id)?;
-        let mut st = slice.state.lock().await;
-        self.shared.get_or_open_segment(&mut st, segment_id).await
+        self.observe_local_op(false, async {
+            let slice = self.slice_runtime(slice_id)?;
+            let mut st = slice.state.lock().await;
+            self.shared.get_or_open_segment(&mut st, segment_id).await
+        })
+        .await
     }
 
     /// Drains all deferred slot / `TinyKV` reclaims across all slices whose `active_dma_pins == 0`.
     pub async fn reap_all_unpinned_reclaims(&self) -> Result<usize> {
-        let mut total = 0usize;
-        for slice in &self.slices {
-            let mut st = slice.state.lock().await;
-            total += self.shared.reap_unpinned_in_slice(slice, &mut st).await?;
-        }
-        Ok(total)
+        self.observe_local_op(false, async {
+            let mut total = 0usize;
+            for slice in &self.slices {
+                let mut st = slice.state.lock().await;
+                total += self.shared.reap_unpinned_in_slice(slice, &mut st).await?;
+            }
+            Ok(total)
+        })
+        .await
     }
 
     /// Drives one idle progressive physical zero-warming step on `slice_id` up to `budget_bytes`.
@@ -713,177 +835,189 @@ impl<K: KvEngine> StorageTarget<K> {
         slice_id: SliceId,
         budget_bytes: u64,
     ) -> Result<ZeroWarmStepReport> {
-        let slice = self.slice_runtime(slice_id)?;
-        let mut st = slice.state.lock().await;
-        let seg_ids: Vec<u16> = st.allocator.segments().keys().copied().collect();
-        let mut remaining = budget_bytes;
-        let mut report = ZeroWarmStepReport::default();
+        self.observe_local_op(false, async {
+            let slice = self.slice_runtime(slice_id)?;
+            let mut st = slice.state.lock().await;
+            let seg_ids: Vec<u16> = st.allocator.segments().keys().copied().collect();
+            let mut remaining = budget_bytes;
+            let mut report = ZeroWarmStepReport::default();
 
-        for seg_id in seg_ids {
-            if remaining == 0 {
-                break;
+            for seg_id in seg_ids {
+                if remaining == 0 {
+                    break;
+                }
+                let seg = self.shared.get_or_open_segment(&mut st, seg_id).await?;
+                let warmed = self
+                    .zero_warmer
+                    .warm_segment_step(
+                        &*self.shared.kv,
+                        &self.shared.meta_store,
+                        &self.shared.pool,
+                        &mut st.allocator,
+                        &seg,
+                        remaining,
+                        self.shared.config.sync_wal,
+                    )
+                    .await?;
+                if warmed > 0 {
+                    report.bytes_warmed += warmed;
+                    report.segments_advanced += 1;
+                    remaining = remaining.saturating_sub(warmed);
+                }
             }
-            let seg = self.shared.get_or_open_segment(&mut st, seg_id).await?;
-            let warmed = self
-                .zero_warmer
-                .warm_segment_step(
-                    &*self.shared.kv,
-                    &self.shared.meta_store,
-                    &self.shared.pool,
-                    &mut st.allocator,
-                    &seg,
-                    remaining,
-                    self.shared.config.sync_wal,
-                )
-                .await?;
-            if warmed > 0 {
-                report.bytes_warmed += warmed;
-                report.segments_advanced += 1;
-                remaining = remaining.saturating_sub(warmed);
-            }
-        }
-        Ok(report)
+            Ok(report)
+        })
+        .await
     }
 
     /// Runs Layer-4 `popcount <= 3` sparse-slab idle evacuation across all slices up to `max_slabs`.
     pub async fn evacuate_sparse_slabs_step(&self, max_slabs: usize) -> Result<EvacuationReport> {
-        let mut total = EvacuationReport::default();
-        let mut remaining = max_slabs;
-        for slice in &self.slices {
-            if remaining == 0 {
-                break;
+        self.observe_local_op(false, async {
+            let mut total = EvacuationReport::default();
+            let mut remaining = max_slabs;
+            for slice in &self.slices {
+                if remaining == 0 {
+                    break;
+                }
+                let r = slice_ops::evacuate_sparse_slabs_in_slice(&self.shared, slice, remaining)
+                    .await?;
+                total.slabs_reclaimed += r.slabs_reclaimed;
+                total.units_relocated += r.units_relocated;
+                total.slabs_skipped_pinned += r.slabs_skipped_pinned;
+                remaining = remaining.saturating_sub(r.slabs_reclaimed);
             }
-            let r =
-                slice_ops::evacuate_sparse_slabs_in_slice(&self.shared, slice, remaining).await?;
-            total.slabs_reclaimed += r.slabs_reclaimed;
-            total.units_relocated += r.units_relocated;
-            total.slabs_skipped_pinned += r.slabs_skipped_pinned;
-            remaining = remaining.saturating_sub(r.slabs_reclaimed);
-        }
-        Ok(total)
+            Ok(total)
+        })
+        .await
     }
 
     /// Online bitmap verification cross-checking every slice's recovered `SliceSegMeta` bitmaps
     /// against all persisted `LocalChunkMeta` + `DirtyShadowRecord` records (and pending reclaims).
     pub async fn verify_bitmaps_online(&self) -> Result<BitmapVerifyReport> {
-        let all_chunks = self
-            .shared
-            .meta_store
-            .scan_all_chunk_metas(&*self.shared.kv)
-            .await?;
-        let all_dsh = self
-            .shared
-            .meta_store
-            .scan_all_dirty_shadows(&*self.shared.kv)
-            .await?;
+        self.observe_local_op(false, async {
+            let all_chunks = self
+                .shared
+                .meta_store
+                .scan_all_chunk_metas(&*self.shared.kv)
+                .await?;
+            let all_dsh = self
+                .shared
+                .meta_store
+                .scan_all_dirty_shadows(&*self.shared.kv)
+                .await?;
 
-        let mut expected: BTreeMap<(SliceId, u16), SliceSegMeta> = BTreeMap::new();
-        for (_scoped, meta) in &all_chunks {
-            let sid = SliceId(meta.slice_id);
-            apply_chunk_bits(&mut expected, sid, meta)?;
-        }
-        for dsh in &all_dsh {
-            let sid = SliceId(dsh.slice_id);
-            apply_slot_bits(
-                &mut expected,
-                sid,
-                dsh.tier,
-                dsh.single_slot_addr,
-                &dsh.extent_runs,
-            )?;
-        }
+            let mut expected: BTreeMap<(SliceId, u16), SliceSegMeta> = BTreeMap::new();
+            for (_scoped, meta) in &all_chunks {
+                let sid = SliceId(meta.slice_id);
+                apply_chunk_bits(&mut expected, sid, meta)?;
+            }
+            for dsh in &all_dsh {
+                let sid = SliceId(dsh.slice_id);
+                apply_slot_bits(
+                    &mut expected,
+                    sid,
+                    dsh.tier,
+                    dsh.single_slot_addr,
+                    &dsh.extent_runs,
+                )?;
+            }
 
-        // Also account for slots still pinned by live DMA leases (not yet reaped).
-        for slice in &self.slices {
-            let st = slice.state.lock().await;
-            for items in st.pending_reclaims.values() {
-                for item in items {
-                    match *item {
-                        PendingReclaim::SubSlot256K {
-                            segment_id,
-                            subslot_256k,
-                        } => {
-                            mark_seg_delta(
-                                &mut expected,
-                                slice.slice_id,
+            // Also account for slots still pinned by live DMA leases (not yet reaped).
+            for slice in &self.slices {
+                let st = slice.state.lock().await;
+                for items in st.pending_reclaims.values() {
+                    for item in items {
+                        match *item {
+                            PendingReclaim::SubSlot256K {
                                 segment_id,
-                                SliceSegMetaDelta::SetBit256K(subslot_256k),
-                            )?;
-                            mark_seg_delta(
-                                &mut expected,
-                                slice.slice_id,
+                                subslot_256k,
+                            } => {
+                                mark_seg_delta(
+                                    &mut expected,
+                                    slice.slice_id,
+                                    segment_id,
+                                    SliceSegMetaDelta::SetBit256K(subslot_256k),
+                                )?;
+                                mark_seg_delta(
+                                    &mut expected,
+                                    slice.slice_id,
+                                    segment_id,
+                                    SliceSegMetaDelta::SetBit2M(u32::from(
+                                        carrier_unit_2m_of_256k(subslot_256k),
+                                    )),
+                                )?;
+                            }
+                            PendingReclaim::Unit2M {
                                 segment_id,
-                                SliceSegMetaDelta::SetBit2M(u32::from(carrier_unit_2m_of_256k(
-                                    subslot_256k,
-                                ))),
-                            )?;
+                                unit_2m,
+                            } => {
+                                mark_seg_delta(
+                                    &mut expected,
+                                    slice.slice_id,
+                                    segment_id,
+                                    SliceSegMetaDelta::SetBit2M(u32::from(unit_2m)),
+                                )?;
+                            }
+                            PendingReclaim::Large64M {
+                                segment_id,
+                                slab_idx,
+                            } => {
+                                mark_seg_delta(
+                                    &mut expected,
+                                    slice.slice_id,
+                                    segment_id,
+                                    SliceSegMetaDelta::SetBit64M(u32::from(slab_idx)),
+                                )?;
+                            }
+                            PendingReclaim::TinyKvVersion { .. } => {}
                         }
-                        PendingReclaim::Unit2M {
-                            segment_id,
-                            unit_2m,
-                        } => {
-                            mark_seg_delta(
-                                &mut expected,
-                                slice.slice_id,
-                                segment_id,
-                                SliceSegMetaDelta::SetBit2M(u32::from(unit_2m)),
-                            )?;
-                        }
-                        PendingReclaim::Large64M {
-                            segment_id,
-                            slab_idx,
-                        } => {
-                            mark_seg_delta(
-                                &mut expected,
-                                slice.slice_id,
-                                segment_id,
-                                SliceSegMetaDelta::SetBit64M(u32::from(slab_idx)),
-                            )?;
-                        }
-                        PendingReclaim::TinyKvVersion { .. } => {}
                     }
                 }
             }
-        }
 
-        let mut report = BitmapVerifyReport {
-            chunks_checked: all_chunks.len(),
-            segments_checked: 0,
-            mismatches: Vec::new(),
-        };
+            let mut report = BitmapVerifyReport {
+                chunks_checked: all_chunks.len(),
+                segments_checked: 0,
+                mismatches: Vec::new(),
+            };
 
-        for slice in &self.slices {
-            let st = slice.state.lock().await;
-            for (&seg_id, seg_st) in st.allocator.segments() {
-                report.segments_checked += 1;
-                let exp = expected
-                    .get(&(slice.slice_id, seg_id))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        SliceSegMeta::new(u32::from(seg_id), zulufs_common::SegmentRole::Durable)
-                    });
-                if seg_st.meta.bitmap_64m != exp.bitmap_64m {
-                    report.mismatches.push(format!(
-                        "slice {:?} seg {seg_id}: bitmap_64m mismatch",
-                        slice.slice_id
-                    ));
-                }
-                if seg_st.meta.bitmap_2m != exp.bitmap_2m {
-                    report.mismatches.push(format!(
-                        "slice {:?} seg {seg_id}: bitmap_2m mismatch",
-                        slice.slice_id
-                    ));
-                }
-                if seg_st.meta.bitmap_256k != exp.bitmap_256k {
-                    report.mismatches.push(format!(
-                        "slice {:?} seg {seg_id}: bitmap_256k mismatch",
-                        slice.slice_id
-                    ));
+            for slice in &self.slices {
+                let st = slice.state.lock().await;
+                for (&seg_id, seg_st) in st.allocator.segments() {
+                    report.segments_checked += 1;
+                    let exp = expected
+                        .get(&(slice.slice_id, seg_id))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            SliceSegMeta::new(
+                                u32::from(seg_id),
+                                zulufs_common::SegmentRole::Durable,
+                            )
+                        });
+                    if seg_st.meta.bitmap_64m != exp.bitmap_64m {
+                        report.mismatches.push(format!(
+                            "slice {:?} seg {seg_id}: bitmap_64m mismatch",
+                            slice.slice_id
+                        ));
+                    }
+                    if seg_st.meta.bitmap_2m != exp.bitmap_2m {
+                        report.mismatches.push(format!(
+                            "slice {:?} seg {seg_id}: bitmap_2m mismatch",
+                            slice.slice_id
+                        ));
+                    }
+                    if seg_st.meta.bitmap_256k != exp.bitmap_256k {
+                        report.mismatches.push(format!(
+                            "slice {:?} seg {seg_id}: bitmap_256k mismatch",
+                            slice.slice_id
+                        ));
+                    }
                 }
             }
-        }
 
-        Ok(report)
+            Ok(report)
+        })
+        .await
     }
 
     /// Returns startup recovery stats.

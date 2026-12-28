@@ -536,23 +536,44 @@ impl PlacementService {
             mutated
         };
         if needs_reconcile {
-            let _ = self
+            let raw = self
                 .propose(PlacementCmd::ReconcileHealingAndDrains)
                 .await?;
+            let resp: GetChainTableResp = zulufs_common::decode_compact(&raw)?;
+            self.prune_fenced_leases(&resp.chain_table);
+            self.seed_missing_leases_for_active_targets(&resp.chain_table, now_ms);
         }
         Ok(count)
     }
 
-    /// Polls assigned `4a` / `4b` / `PurgeRetiredChain` tasks for `req.target_id`, proposing a
-    /// Raft commit only when progress/purge reports or new reconciliation plans mutate state.
+    fn seed_missing_leases_for_active_targets(&self, ct: &zulufs_common::ChainTable, now_ms: u64) {
+        let grace = self.fsm.config().target_grace_ms;
+        let deadline = now_ms.saturating_add(grace);
+        let mut leases = self.leases.lock();
+        for (&tid, info) in &ct.targets {
+            if !matches!(
+                info.state,
+                TargetState::TransientSuspect | TargetState::EvictedRebuilding
+            ) {
+                leases.expiries_ms.entry(tid).or_insert(deadline);
+            }
+        }
+    }
+
+    /// Polls assigned `4a` / `4b` / `PurgeRetiredChain` / `EstimateCatchUpDelta` tasks for
+    /// `req.target_id`, proposing a Raft commit only when progress/purge/delta reports or new
+    /// reconciliation plans mutate state.
     pub async fn poll_healing_tasks(
         &self,
         req: PollHealingTasksReq,
     ) -> Result<PollHealingTasksResp> {
         let _op_guard = self.lease_op_lock.lock().await;
-        let _ = self.ensure_linearizable_leader().await?;
+        let now_ms = self.ensure_linearizable_leader().await?;
 
-        let needs_commit = if !req.progress_reports.is_empty() || !req.purged_chains.is_empty() {
+        let needs_commit = if !req.progress_reports.is_empty()
+            || !req.purged_chains.is_empty()
+            || !req.delta_reports.is_empty()
+        {
             true
         } else {
             let mut sim = self.fsm.snapshot_state();
@@ -587,7 +608,10 @@ impl PlacementService {
 
         debug_assert!(needs_commit);
         let raw = self.propose(PlacementCmd::PollHealingTasks(req)).await?;
-        zulufs_common::decode_compact(&raw)
+        let resp: PollHealingTasksResp = zulufs_common::decode_compact(&raw)?;
+        self.prune_fenced_leases(&resp.chain_table);
+        self.seed_missing_leases_for_active_targets(&resp.chain_table, now_ms);
+        Ok(resp)
     }
 
     /// Starts a preflight-validated non-destructive `Target Drain` (or `--force` immediate eviction).
