@@ -483,6 +483,20 @@ async fn main() -> ExitCode {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(err) = fuse_handle.as_ref().and_then(|h| h.fatal_error()) {
+        eprintln!("zulufs-mount fatal FUSE transport error before ready, aborting mount: {err}");
+        if let Some(h) = fuse_handle {
+            let _ = h.unmount();
+        }
+        daemon.shutdown().await;
+        client.shutdown();
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref rf) = args.ready_file
         && let Err(e) = write_ready_file_atomic(rf)
     {
@@ -502,8 +516,30 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(target_os = "linux")]
+    let mut exit_code = ExitCode::SUCCESS;
+    #[cfg(not(target_os = "linux"))]
+    let exit_code = ExitCode::SUCCESS;
+
     loop {
+        #[cfg(target_os = "linux")]
+        let sig = tokio::select! {
+            sig = wait_for_daemon_signal() => sig,
+            err = async {
+                if let Some(ref h) = fuse_handle {
+                    h.wait_fatal_error().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                eprintln!("zulufs-mount fatal FUSE transport error, aborting mount: {err}");
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let sig = wait_for_daemon_signal().await;
+
         if sig == DaemonSignal::Shutdown {
             break;
         }
@@ -607,5 +643,5 @@ async fn main() -> ExitCode {
     if let Some(emb) = embedded {
         emb.shutdown().await;
     }
-    ExitCode::SUCCESS
+    exit_code
 }

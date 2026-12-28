@@ -16,15 +16,16 @@
 //!    poll-woken auxiliary thread (`fs/fuse/dev_uring.c:fuse_io_uring_ops.send_forget`) and drives
 //!    positive `FUSE_NOTIFY_INVAL_*` invalidations through [`KernelFuseNotifier`].
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::{self, Write};
-use std::mem::{ManuallyDrop, size_of};
+use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use fuse_backend_rs::abi::fuse_abi::{
@@ -45,6 +46,7 @@ use fuse_backend_rs::file_traits::FileReadWriteVolatile;
 use fuse_backend_rs::transport::{FuseBuf, FuseDevWriter, FuseSession, Reader};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use zulufs_client::FuseInvalidator;
 use zulufs_common::{Result, ZulufsError};
 
@@ -151,6 +153,8 @@ impl Drop for EventFd {
 struct PageAlignedArena {
     ptr: NonNull<u8>,
     len: usize,
+    #[cfg(test)]
+    drop_log: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl PageAlignedArena {
@@ -189,7 +193,14 @@ impl PageAlignedArena {
         Ok(Self {
             ptr,
             len: aligned_len,
+            #[cfg(test)]
+            drop_log: None,
         })
+    }
+
+    #[cfg(test)]
+    fn set_drop_log(&mut self, log: Option<Arc<Mutex<Vec<&'static str>>>>) {
+        self.drop_log = log;
     }
 
     fn as_iovec(&self) -> libc::iovec {
@@ -207,6 +218,10 @@ impl Drop for PageAlignedArena {
         unsafe {
             let _ = libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
         }
+        #[cfg(test)]
+        if let Some(ref log) = self.drop_log {
+            log.lock().unwrap_or_else(|e| e.into_inner()).push("arena");
+        }
     }
 }
 
@@ -217,6 +232,62 @@ struct QueueEntrySlot {
     payload_cap: usize,
     last_cmd: FuseUringCmd,
     last_commit_id: u64,
+}
+
+/// Owns a per-CPU `io_uring` instance together with every user buffer, iovec array, and fd
+/// referenced by parked `IORING_OP_URING_CMD` commands so `Drop` ALWAYS unregisters resources and
+/// drops `ring` (triggering kernel `IO_URING_F_CANCEL`) strictly BEFORE closing `queue_fuse_fd`,
+/// freeing `entries`, or unmapping `arena` — including on partial `REGISTER` errors and unwinds.
+struct UringQueueResources {
+    ring: Option<IoUring<squeue::Entry128, cqueue::Entry>>,
+    has_registered_buffers: bool,
+    has_registered_files: bool,
+    queue_fuse_fd: OwnedFd,
+    wake_fd: Arc<EventFd>,
+    entries: Box<[QueueEntrySlot]>,
+    arena: PageAlignedArena,
+    #[cfg(test)]
+    drop_log: Option<Arc<Mutex<Vec<&'static str>>>>,
+}
+
+impl UringQueueResources {
+    fn ring(&self) -> &IoUring<squeue::Entry128, cqueue::Entry> {
+        self.ring
+            .as_ref()
+            .expect("UringQueueResources::ring live until Drop")
+    }
+
+    fn ring_mut(&mut self) -> &mut IoUring<squeue::Entry128, cqueue::Entry> {
+        self.ring
+            .as_mut()
+            .expect("UringQueueResources::ring live until Drop")
+    }
+}
+
+impl Drop for UringQueueResources {
+    fn drop(&mut self) {
+        if let Some(ring) = self.ring.take() {
+            if self.has_registered_buffers {
+                let _ = ring.submitter().unregister_buffers();
+            }
+            if self.has_registered_files {
+                let _ = ring.submitter().unregister_files();
+            }
+            drop(ring);
+            #[cfg(test)]
+            if let Some(ref log) = self.drop_log {
+                log.lock().unwrap_or_else(|e| e.into_inner()).push("ring");
+            }
+        }
+        // Remaining fields (`queue_fuse_fd`, `wake_fd`, `entries`, `arena`) drop strictly after
+        // `ring` has exited and canceled all parked kernel `URING_CMD` commands.
+        let _ = (
+            &self.queue_fuse_fd,
+            &self.wake_fd,
+            &self.entries,
+            &self.arena,
+        );
+    }
 }
 
 /// Best-effort pins the current per-CPU `FUSE_URING` worker thread to `qid` (`sched_setaffinity`).
@@ -955,20 +1026,403 @@ fn submit_with_retry(
     }
 }
 
+/// Escapes special path characters matching Linux `fs/seq_file.c:mangle_path` in `/proc/self/mountinfo`.
+fn mangle_mountinfo_path(path: &Path) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.as_os_str().as_bytes().len());
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b' ' => out.extend_from_slice(br"\040"),
+            b'\t' => out.extend_from_slice(br"\011"),
+            b'\n' => out.extend_from_slice(br"\012"),
+            b'\\' => out.extend_from_slice(br"\134"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Parses `/proc/self/mountinfo` to locate the minor device ID (`fc->dev`) of the topmost FUSE
+/// mount at `mountpoint` without invoking `stat()` on the potentially wedged mountpoint.
+fn parse_fuse_conn_id_from_mountinfo(mountinfo: &[u8], mountpoint: &Path) -> Option<u32> {
+    let target = mangle_mountinfo_path(mountpoint);
+    let mut matched = None;
+    for line in mountinfo.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(sep_pos) = line.windows(3).position(|w| w == b" - ") else {
+            continue;
+        };
+        let left = &line[..sep_pos];
+        let right = &line[sep_pos + 3..];
+        let Some(fs_type) = right.split(|&b| b == b' ').next() else {
+            continue;
+        };
+        if fs_type != b"fuse" && !fs_type.starts_with(b"fuse.") {
+            continue;
+        }
+        let mut fields = left.split(|&b| b == b' ');
+        let _mount_id = fields.next();
+        let _parent_id = fields.next();
+        let Some(maj_min) = fields.next() else {
+            continue;
+        };
+        let _root = fields.next();
+        let Some(mp_field) = fields.next() else {
+            continue;
+        };
+        if mp_field != target.as_slice() {
+            continue;
+        }
+        let Some(colon_pos) = maj_min.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let maj = std::str::from_utf8(&maj_min[..colon_pos])
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        let min = std::str::from_utf8(&maj_min[colon_pos + 1..])
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        if maj == Some(0)
+            && let Some(minor) = min
+        {
+            matched = Some(minor);
+        }
+    }
+    matched
+}
+
+fn discover_fuse_conn_id(mountpoint: &Path) -> Option<u32> {
+    let data = std::fs::read("/proc/self/mountinfo").ok()?;
+    parse_fuse_conn_id_from_mountinfo(&data, mountpoint)
+}
+
+/// Best-effort abort via `/sys/fs/fuse/connections/<conn_id>/abort` so any in-flight VFS waiter or
+/// blocked `KernelFuseNotifier::write` unblocks immediately on fatal transport failure.
+fn try_abort_fuse_connection_via_fusectl(conn_id: u32) {
+    let path = format!("/sys/fs/fuse/connections/{conn_id}/abort");
+    if let Err(err) = std::fs::write(&path, b"1") {
+        tracing::debug!(
+            conn_id,
+            path,
+            error = %err,
+            "best-effort fusectl connection abort skipped"
+        );
+    }
+}
+
+/// Best-effort lazy unmount (`MNT_DETACH`) of `mountpoint`, falling back to `fusermount3` on
+/// `EPERM`. Called on fatal abort because `fuse-backend-rs`'s `fuse_kern_umount` skips `umount2`
+/// when `poll()` already observes `POLLERR` after a `fusectl` abort.
+fn detach_mountpoint_best_effort(mountpoint: &Path, fusermount: &str) {
+    let Ok(c_path) = CString::new(mountpoint.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path passed to `umount2(..., MNT_DETACH)`.
+    let rc = unsafe { libc::umount2(c_path.as_ptr(), libc::MNT_DETACH) };
+    if rc == 0 {
+        return;
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOENT) => {}
+        Some(libc::EPERM) => {
+            let _ = Command::new(fusermount)
+                .args(["--unmount", "--quiet", "--lazy", "--"])
+                .arg(mountpoint)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        _ => {
+            tracing::debug!(
+                mountpoint = %mountpoint.display(),
+                error = %err,
+                "best-effort MNT_DETACH unmount returned error"
+            );
+        }
+    }
+}
+
+enum UringAbortTarget {
+    Session(FuseSession),
+    #[cfg(test)]
+    Callback(Box<dyn FnOnce() + Send>),
+}
+
+impl std::fmt::Debug for UringAbortTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UringAbortTarget::Session(session) => f
+                .debug_tuple("Session")
+                .field(&session.mountpoint())
+                .finish(),
+            #[cfg(test)]
+            UringAbortTarget::Callback(_) => f.write_str("Callback(..)"),
+        }
+    }
+}
+
+impl UringAbortTarget {
+    fn unmount_and_detach(self, force_detach: bool) -> Result<()> {
+        match self {
+            UringAbortTarget::Session(mut session) => {
+                let mp = session.mountpoint().to_path_buf();
+                let fusermount = session.get_fusermount().to_string();
+                let res = session.umount().map_err(|e| {
+                    ZulufsError::Io(io::Error::other(format!("FUSE umount failed: {e}")))
+                });
+                if force_detach {
+                    detach_mountpoint_best_effort(&mp, &fusermount);
+                }
+                res
+            }
+            #[cfg(test)]
+            UringAbortTarget::Callback(cb) => {
+                cb();
+                Ok(())
+            }
+        }
+    }
+}
+
+struct FuseUringLifecycle {
+    active_fd_holders: usize,
+    abort_target: Option<UringAbortTarget>,
+    notifier: Option<Arc<KernelFuseNotifier>>,
+    fatal_abort_requested: bool,
+}
+
+/// Coordinates shutdown, first fatal error reporting, `fusectl` abort, and deferred unmount once
+/// the final worker/notifier `/dev/fuse` descriptor closes.
+pub(crate) struct FuseUringTeardownState {
+    stopping: Arc<AtomicBool>,
+    fuse_conn_id: Option<u32>,
+    queue_wake_fds: Arc<Vec<Arc<EventFd>>>,
+    forget_wake_fd: Arc<EventFd>,
+    lifecycle: Mutex<FuseUringLifecycle>,
+    fatal_error: Mutex<Option<Arc<ZulufsError>>>,
+    fatal_tx: watch::Sender<Option<Arc<ZulufsError>>>,
+}
+
+impl FuseUringTeardownState {
+    fn new(
+        fuse_conn_id: Option<u32>,
+        queue_wake_fds: Arc<Vec<Arc<EventFd>>>,
+        forget_wake_fd: Arc<EventFd>,
+    ) -> Arc<Self> {
+        let (fatal_tx, _fatal_rx) = watch::channel(None);
+        Arc::new(Self {
+            stopping: Arc::new(AtomicBool::new(false)),
+            fuse_conn_id,
+            queue_wake_fds,
+            forget_wake_fd,
+            lifecycle: Mutex::new(FuseUringLifecycle {
+                active_fd_holders: 0,
+                abort_target: None,
+                notifier: None,
+                fatal_abort_requested: false,
+            }),
+            fatal_error: Mutex::new(None),
+            fatal_tx,
+        })
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn fatal_error(&self) -> Option<Arc<ZulufsError>> {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn subscribe_fatal(&self) -> watch::Receiver<Option<Arc<ZulufsError>>> {
+        self.fatal_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    fn active_fd_holders(&self) -> usize {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_fd_holders
+    }
+
+    fn register_fd_holder(self: &Arc<Self>) -> FdHolderGuard {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        lc.active_fd_holders += 1;
+        FdHolderGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    fn install_live_target(
+        &self,
+        notifier: Arc<KernelFuseNotifier>,
+        target: UringAbortTarget,
+    ) -> std::result::Result<(), Box<(UringAbortTarget, Arc<ZulufsError>)>> {
+        let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if lc.fatal_abort_requested {
+            drop(lc);
+            let err = self.fatal_error().unwrap_or_else(|| {
+                Arc::new(ZulufsError::Io(io::Error::other(
+                    "FUSE_URING transport aborted during startup",
+                )))
+            });
+            return Err(Box::new((target, err)));
+        }
+        lc.notifier = Some(notifier);
+        lc.abort_target = Some(target);
+        Ok(())
+    }
+
+    fn signal_all(&self) {
+        self.forget_wake_fd.signal();
+        for wf in self.queue_wake_fds.iter() {
+            wf.signal();
+        }
+    }
+
+    fn request_graceful_stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.signal_all();
+    }
+
+    fn trigger_fatal(&self, err: ZulufsError) {
+        let recorded = {
+            let mut slot = self.fatal_error.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let arc_err = Arc::new(err);
+                    *slot = Some(Arc::clone(&arc_err));
+                    arc_err
+                }
+            }
+        };
+        let _ = self.fatal_tx.send(Some(recorded));
+
+        let (first_abort, notifier, immediate_target) = {
+            let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let first = !lc.fatal_abort_requested;
+            lc.fatal_abort_requested = true;
+            let notifier = lc.notifier.clone();
+            let target = if lc.active_fd_holders == 0 {
+                lc.abort_target.take()
+            } else {
+                None
+            };
+            (first, notifier, target)
+        };
+
+        self.stopping.store(true, Ordering::Release);
+        if first_abort {
+            if let Some(conn_id) = self.fuse_conn_id {
+                try_abort_fuse_connection_via_fusectl(conn_id);
+            }
+            if let Some(n) = notifier {
+                n.shutdown();
+            }
+        }
+        self.signal_all();
+
+        if let Some(target) = immediate_target {
+            let _ = target.unmount_and_detach(true);
+        }
+    }
+
+    fn take_abort_target(&self) -> Option<UringAbortTarget> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort_target
+            .take()
+    }
+}
+
+/// Ref-counted guard held by each thread owning a cloned `/dev/fuse` fd; must be declared before
+/// the fd / `UringQueueResources` local so it drops strictly AFTER the fd closes.
+struct FdHolderGuard {
+    state: Arc<FuseUringTeardownState>,
+}
+
+impl Drop for FdHolderGuard {
+    fn drop(&mut self) {
+        let target_to_unmount = {
+            let mut lc = self
+                .state
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lc.active_fd_holders = lc.active_fd_holders.saturating_sub(1);
+            if lc.active_fd_holders == 0 && lc.fatal_abort_requested {
+                lc.abort_target.take()
+            } else {
+                None
+            }
+        };
+        if let Some(target) = target_to_unmount {
+            let _ = target.unmount_and_detach(true);
+        }
+    }
+}
+
+/// Triggers `teardown.trigger_fatal` if a post-startup worker unwinds unexpectedly.
+struct WorkerPanicAbortGuard {
+    label: String,
+    teardown: Arc<FuseUringTeardownState>,
+    armed: bool,
+}
+
+impl WorkerPanicAbortGuard {
+    fn new(label: String, teardown: Arc<FuseUringTeardownState>) -> Self {
+        Self {
+            label,
+            teardown,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WorkerPanicAbortGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.teardown.is_stopping() {
+            tracing::error!(worker = %self.label, "FUSE_URING worker panicked unexpectedly; aborting mount");
+            self.teardown
+                .trigger_fatal(ZulufsError::Io(io::Error::other(format!(
+                    "{} panicked unexpectedly",
+                    self.label
+                ))));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_per_cpu_uring_queue(
+fn run_per_cpu_uring_queue_inner(
     qid: u16,
     queue_depth: usize,
     page_size: usize,
     payload_stride: usize,
     queue_fuse_fd: OwnedFd,
     fs: Arc<ZulufsFuseFs>,
-    stopping: Arc<AtomicBool>,
     wake_fd: Arc<EventFd>,
-    all_wake_fds: Arc<Vec<Arc<EventFd>>>,
-    forget_wake_fd: Arc<EventFd>,
+    teardown: Arc<FuseUringTeardownState>,
+    fd_holder_guard: FdHolderGuard,
     startup_tx: mpsc::Sender<Result<()>>,
+    #[cfg(test)] drop_log: Option<Arc<Mutex<Vec<&'static str>>>>,
 ) {
+    // Declare `_fd_holder_guard` FIRST so it drops strictly AFTER `queue_fuse_fd` and `queue`
+    // (`IoUring` + `arena`) have finished closing on every return or panic unwind path.
+    let _fd_holder_guard = fd_holder_guard;
+    let queue_fuse_fd = queue_fuse_fd;
+
     try_pin_uring_thread_to_cpu(qid as usize);
 
     let ring_entries = ((queue_depth + 1) as u32)
@@ -976,7 +1430,7 @@ fn run_per_cpu_uring_queue(
         .checked_next_power_of_two()
         .unwrap_or(1024);
 
-    let mut ring = match IoUring::<squeue::Entry128, cqueue::Entry>::builder()
+    let ring = match IoUring::<squeue::Entry128, cqueue::Entry>::builder()
         .dontfork()
         .setup_submit_all()
         .setup_cqsize(ring_entries.saturating_mul(2))
@@ -992,23 +1446,11 @@ fn run_per_cpu_uring_queue(
         }
     };
 
-    if let Err(err) = ring
-        .submitter()
-        .register_files(&[queue_fuse_fd.as_raw_fd()])
-    {
-        let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::new(
-            err.kind(),
-            format!("FUSE_URING qid={qid} io_uring_register_files failed: {err}"),
-        ))));
-        return;
-    }
-
     let headers_bytes = queue_depth.saturating_mul(page_size);
     let payloads_bytes = queue_depth.saturating_mul(payload_stride);
     let total_arena_bytes = match headers_bytes.checked_add(payloads_bytes) {
         Some(sz) if sz > 0 => sz,
         _ => {
-            let _ = ring.submitter().unregister_files();
             let _ = startup_tx.send(Err(ZulufsError::InvalidArgument(
                 "FUSE_URING arena size overflow".into(),
             )));
@@ -1016,33 +1458,16 @@ fn run_per_cpu_uring_queue(
         }
     };
 
-    let arena = match PageAlignedArena::allocate(total_arena_bytes, page_size) {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut arena = match PageAlignedArena::allocate(total_arena_bytes, page_size) {
         Ok(a) => a,
         Err(err) => {
-            let _ = ring.submitter().unregister_files();
             let _ = startup_tx.send(Err(err));
             return;
         }
     };
-
-    // Best-effort fixed-buffer registration (`IORING_REGISTER_BUFFERS`) pins the per-CPU
-    // `[headers, payloads]` arena pages in RAM so kernel `copy_to_user`/`copy_from_user` never
-    // encounters swap faults. Per-entry `UringCmd80` SQEs intentionally omit
-    // `IORING_URING_CMD_FIXED` (`uring_cmd_flags = 0`) to match `libfuse` per-entry mode (avoiding
-    // per-SQE `io_rsrc_node` refcounting and `FUSE_PAYLOAD_BUFPOOL` flag semantics).
-    let arena_iov = [arena.as_iovec()];
-    // SAFETY: `arena` outlives `ring` (explicitly dropped after `ring` below).
-    let has_registered_buffers = match unsafe { ring.submitter().register_buffers(&arena_iov) } {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::debug!(
-                qid,
-                error = %err,
-                "FUSE_URING fixed-buffer registration skipped (RLIMIT_MEMLOCK); using pre-faulted user iovecs"
-            );
-            false
-        }
-    };
+    #[cfg(test)]
+    arena.set_drop_log(drop_log.clone());
 
     let base_ptr = arena.ptr.as_ptr();
     let mut slot_vec = Vec::with_capacity(queue_depth);
@@ -1074,33 +1499,79 @@ fn run_per_cpu_uring_queue(
         });
     }
     // Fixed-size `Box<[QueueEntrySlot]>` guarantees `&entries[idx].iov` never relocates in memory.
-    let mut entries: Box<[QueueEntrySlot]> = slot_vec.into_boxed_slice();
+    let entries: Box<[QueueEntrySlot]> = slot_vec.into_boxed_slice();
+
+    // Immediately bind `ring`, `queue_fuse_fd`, `wake_fd`, `entries`, and `arena` inside
+    // `UringQueueResources` BEFORE registering resources or submitting any `REGISTER` SQE so
+    // every early return or panic unwind unregisters and drops `ring` strictly before `arena`.
+    let mut queue = UringQueueResources {
+        ring: Some(ring),
+        has_registered_buffers: false,
+        has_registered_files: false,
+        queue_fuse_fd,
+        wake_fd,
+        entries,
+        arena,
+        #[cfg(test)]
+        drop_log,
+    };
+
+    if let Err(err) = queue
+        .ring()
+        .submitter()
+        .register_files(&[queue.queue_fuse_fd.as_raw_fd()])
+    {
+        let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::new(
+            err.kind(),
+            format!("FUSE_URING qid={qid} io_uring_register_files failed: {err}"),
+        ))));
+        return;
+    }
+    queue.has_registered_files = true;
+
+    // Best-effort fixed-buffer registration (`IORING_REGISTER_BUFFERS`) pins the per-CPU
+    // `[headers, payloads]` arena pages in RAM so kernel `copy_to_user`/`copy_from_user` never
+    // encounters swap faults. Per-entry `UringCmd80` SQEs intentionally omit
+    // `IORING_URING_CMD_FIXED` (`uring_cmd_flags = 0`) to match `libfuse` per-entry mode (avoiding
+    // per-SQE `io_rsrc_node` refcounting and `FUSE_PAYLOAD_BUFPOOL` flag semantics).
+    let arena_iov = [queue.arena.as_iovec()];
+    // SAFETY: `queue.arena` outlives `queue.ring` (guaranteed by `UringQueueResources::drop`).
+    queue.has_registered_buffers = match unsafe {
+        queue.ring().submitter().register_buffers(&arena_iov)
+    } {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!(
+                qid,
+                error = %err,
+                "FUSE_URING fixed-buffer registration skipped (RLIMIT_MEMLOCK); using pre-faulted user iovecs"
+            );
+            false
+        }
+    };
 
     {
-        let mut sq = ring.submission();
+        let wake_raw = queue.wake_fd.as_raw_fd();
+        let UringQueueResources { ring, entries, .. } = &mut queue;
+        let mut sq = ring
+            .as_mut()
+            .expect("UringQueueResources::ring live")
+            .submission();
         for idx in 0..entries.len() {
             let sqe = build_register_sqe(qid, idx, &mut entries[idx]);
             // SAFETY: `entries[idx].iov` and its target `arena` memory stay valid until after `ring` drops.
             if unsafe { sq.push(&sqe) }.is_err() {
                 drop(sq);
-                if has_registered_buffers {
-                    let _ = ring.submitter().unregister_buffers();
-                }
-                let _ = ring.submitter().unregister_files();
                 let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::other(format!(
                     "FUSE_URING qid={qid} submission queue full during initial REGISTER"
                 )))));
                 return;
             }
         }
-        let wake_sqe = build_poll_wake_sqe(wake_fd.as_raw_fd());
+        let wake_sqe = build_poll_wake_sqe(wake_raw);
         // SAFETY: `wake_fd` remains open until after `ring` drops.
         if unsafe { sq.push(&wake_sqe) }.is_err() {
             drop(sq);
-            if has_registered_buffers {
-                let _ = ring.submitter().unregister_buffers();
-            }
-            let _ = ring.submitter().unregister_files();
             let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::other(format!(
                 "FUSE_URING qid={qid} submission queue full arming shutdown eventfd"
             )))));
@@ -1108,11 +1579,7 @@ fn run_per_cpu_uring_queue(
         }
     }
 
-    if let Err(err) = submit_with_retry(&ring, 0) {
-        if has_registered_buffers {
-            let _ = ring.submitter().unregister_buffers();
-        }
-        let _ = ring.submitter().unregister_files();
+    if let Err(err) = submit_with_retry(queue.ring(), 0) {
         let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::new(
             err.kind(),
             format!("FUSE_URING qid={qid} initial REGISTER submit failed: {err}"),
@@ -1132,7 +1599,7 @@ fn run_per_cpu_uring_queue(
         let mut retry_slots: Vec<usize> = Vec::new();
         let mut fatal_errno: Option<i32> = None;
         {
-            let cq = ring.completion();
+            let cq = queue.ring_mut().completion();
             for cqe in cq {
                 let ud = cqe.user_data();
                 let res = cqe.result();
@@ -1152,10 +1619,6 @@ fn run_per_cpu_uring_queue(
             }
         }
         if let Some(errno) = fatal_errno {
-            if has_registered_buffers {
-                let _ = ring.submitter().unregister_buffers();
-            }
-            let _ = ring.submitter().unregister_files();
             let os_err = io::Error::from_raw_os_error(errno);
             let _ = startup_tx.send(Err(ZulufsError::UnsupportedOperation(format!(
                 "FUSE_URING qid={qid} FUSE_IO_URING_CMD_REGISTER rejected by kernel: {os_err} (errno={errno})"
@@ -1167,20 +1630,26 @@ fn run_per_cpu_uring_queue(
         }
         register_retry_round += 1;
         {
-            let mut sq = ring.submission();
+            let UringQueueResources { ring, entries, .. } = &mut queue;
+            let mut sq = ring
+                .as_mut()
+                .expect("UringQueueResources::ring live")
+                .submission();
             for slot_idx in retry_slots {
                 if slot_idx < entries.len() {
                     let sqe = build_register_sqe(qid, slot_idx, &mut entries[slot_idx]);
                     // SAFETY: `entries[slot_idx]` and `arena` outlive `ring`.
-                    let _ = unsafe { sq.push(&sqe) };
+                    if unsafe { sq.push(&sqe) }.is_err() {
+                        drop(sq);
+                        let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::other(format!(
+                            "FUSE_URING qid={qid} submission queue full during REGISTER retry"
+                        )))));
+                        return;
+                    }
                 }
             }
         }
-        if let Err(err) = submit_with_retry(&ring, 0) {
-            if has_registered_buffers {
-                let _ = ring.submitter().unregister_buffers();
-            }
-            let _ = ring.submitter().unregister_files();
+        if let Err(err) = submit_with_retry(queue.ring(), 0) {
             let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::new(
                 err.kind(),
                 format!("FUSE_URING qid={qid} REGISTER retry submit failed: {err}"),
@@ -1192,6 +1661,9 @@ fn run_per_cpu_uring_queue(
     // Signal startup barrier that this CPU queue is registered in `fc->ring->queues[qid]`.
     let _ = startup_tx.send(Ok(()));
 
+    let mut panic_guard =
+        WorkerPanicAbortGuard::new(format!("FUSE_URING qid={qid}"), Arc::clone(&teardown));
+
     let mut pending_batch = initial_cqes;
     let mut cqe_buf: Vec<(u64, i32)> = Vec::with_capacity(queue_depth + 2);
 
@@ -1199,37 +1671,38 @@ fn run_per_cpu_uring_queue(
         if !pending_batch.is_empty() {
             cqe_buf.append(&mut pending_batch);
         } else {
-            if stopping.load(Ordering::Acquire) {
-                if !ring.submission().is_empty() {
-                    let _ = submit_with_retry(&ring, 0);
+            if teardown.is_stopping() {
+                if teardown.fatal_error().is_none() && !queue.ring_mut().submission().is_empty() {
+                    let _ = submit_with_retry(queue.ring(), 0);
                 }
                 break;
             }
-            if let Err(err) = submit_with_retry(&ring, 1) {
-                if !stopping.load(Ordering::Acquire) {
-                    tracing::warn!(qid, error = %err, "FUSE_URING submit_and_wait exited");
-                }
-                stopping.store(true, Ordering::Release);
-                forget_wake_fd.signal();
-                for wf in all_wake_fds.iter() {
-                    wf.signal();
+            if let Err(err) = submit_with_retry(queue.ring(), 1) {
+                if !teardown.is_stopping() {
+                    tracing::error!(qid, error = %err, "FUSE_URING submit_and_wait failed fatally; aborting mount");
+                    teardown.trigger_fatal(ZulufsError::Io(io::Error::new(
+                        err.kind(),
+                        format!("FUSE_URING qid={qid} submit_and_wait failed: {err}"),
+                    )));
+                } else {
+                    teardown.request_graceful_stop();
                 }
                 break;
             }
-            let cq = ring.completion();
+            let cq = queue.ring_mut().completion();
             for cqe in cq {
                 cqe_buf.push((cqe.user_data(), cqe.result()));
             }
         }
 
         let mut rearm_wake = false;
-        let mut exit_after_batch = stopping.load(Ordering::Acquire);
+        let mut exit_after_batch = teardown.is_stopping();
         let mut queued_sqes = 0usize;
 
         for (ud, res) in cqe_buf.drain(..) {
             if ud == USER_DATA_WAKE_EVENTFD {
-                wake_fd.drain();
-                if stopping.load(Ordering::Acquire) {
+                queue.wake_fd.drain();
+                if teardown.is_stopping() {
                     exit_after_batch = true;
                 } else {
                     rearm_wake = true;
@@ -1238,18 +1711,21 @@ fn run_per_cpu_uring_queue(
             }
 
             let slot_idx = ud as usize;
-            if slot_idx >= entries.len() {
+            if slot_idx >= queue.entries.len() {
                 tracing::error!(
                     qid,
                     slot_idx,
-                    "FUSE_URING received out-of-range CQE user_data"
+                    "FUSE_URING received out-of-range CQE user_data; aborting mount"
                 );
+                teardown.trigger_fatal(ZulufsError::Codec(format!(
+                    "FUSE_URING qid={qid} received out-of-range CQE user_data={slot_idx}"
+                )));
                 exit_after_batch = true;
-                continue;
+                break;
             }
 
             if res >= 0 {
-                let slot = &mut entries[slot_idx];
+                let slot = &mut queue.entries[slot_idx];
                 // SAFETY: Kernel transferred exclusive ownership of slot `slot_idx` (`FRRS_USERSPACE`)
                 // upon posting CQE `res == 0`; `header_ptr` and `payload_ptr` remain exclusively owned
                 // by this thread until `FUSE_IO_URING_CMD_COMMIT_AND_FETCH` is submitted below.
@@ -1262,89 +1738,149 @@ fn run_per_cpu_uring_queue(
                 match dispatch_fuse_uring_entry(&fs, req_hdr, payload_slice) {
                     Ok(commit_id) => {
                         let sqe = build_commit_and_fetch_sqe(qid, slot_idx, slot, commit_id);
-                        let mut sq = ring.submission();
+                        let mut sq = queue
+                            .ring
+                            .as_mut()
+                            .expect("UringQueueResources::ring live")
+                            .submission();
                         // SAFETY: `slot` buffers in `arena` outlive `ring`.
                         if unsafe { sq.push(&sqe) }.is_ok() {
                             queued_sqes += 1;
                         } else {
+                            drop(sq);
                             tracing::error!(
                                 qid,
                                 slot_idx,
-                                "FUSE_URING SQ unexpectedly full on COMMIT_AND_FETCH"
+                                "FUSE_URING SQ unexpectedly full on COMMIT_AND_FETCH; aborting mount"
                             );
+                            teardown.trigger_fatal(ZulufsError::Io(io::Error::other(format!(
+                                "FUSE_URING qid={qid} SQ unexpectedly full on COMMIT_AND_FETCH"
+                            ))));
                             exit_after_batch = true;
+                            break;
                         }
                     }
                     Err(err) => {
-                        tracing::error!(qid, slot_idx, error = %err, "fatal FUSE_URING ring entry protocol violation");
-                        stopping.store(true, Ordering::Release);
-                        forget_wake_fd.signal();
-                        for wf in all_wake_fds.iter() {
-                            wf.signal();
-                        }
+                        tracing::error!(qid, slot_idx, error = %err, "fatal FUSE_URING ring entry protocol violation; aborting mount");
+                        teardown.trigger_fatal(err);
                         exit_after_batch = true;
                         break;
                     }
                 }
             } else if res == -libc::EINTR || res == -libc::EAGAIN {
                 if !exit_after_batch {
-                    let sqe = build_resubmit_sqe(qid, slot_idx, &mut entries[slot_idx]);
-                    let mut sq = ring.submission();
+                    let sqe = build_resubmit_sqe(qid, slot_idx, &mut queue.entries[slot_idx]);
+                    let mut sq = queue
+                        .ring
+                        .as_mut()
+                        .expect("UringQueueResources::ring live")
+                        .submission();
                     // SAFETY: `entries[slot_idx]` and `arena` outlive `ring`.
                     if unsafe { sq.push(&sqe) }.is_ok() {
                         queued_sqes += 1;
+                    } else {
+                        drop(sq);
+                        tracing::error!(
+                            qid,
+                            slot_idx,
+                            "FUSE_URING SQ unexpectedly full on retry resubmit; aborting mount"
+                        );
+                        teardown.trigger_fatal(ZulufsError::Io(io::Error::other(format!(
+                            "FUSE_URING qid={qid} SQ unexpectedly full on retry resubmit"
+                        ))));
+                        exit_after_batch = true;
+                        break;
                     }
                 }
             } else {
                 // `-ENOTCONN`, `-ECONNABORTED`, and `-ECANCELED` are normal on unmount/teardown.
-                if res != -libc::ENOTCONN
-                    && res != -libc::ECONNABORTED
-                    && res != -libc::ECANCELED
-                    && !stopping.load(Ordering::Acquire)
-                {
-                    tracing::warn!(
+                let expected_teardown =
+                    res == -libc::ENOTCONN || res == -libc::ECONNABORTED || res == -libc::ECANCELED;
+                if !expected_teardown && !teardown.is_stopping() {
+                    let errno = -res;
+                    let os_err = io::Error::from_raw_os_error(errno);
+                    tracing::error!(
                         qid,
                         slot_idx,
-                        errno = -res,
-                        "FUSE_URING CQE terminated queue with kernel error"
+                        errno,
+                        error = %os_err,
+                        "FUSE_URING CQE terminated queue with fatal kernel error; aborting mount"
                     );
-                }
-                stopping.store(true, Ordering::Release);
-                forget_wake_fd.signal();
-                for wf in all_wake_fds.iter() {
-                    wf.signal();
+                    teardown.trigger_fatal(ZulufsError::Io(io::Error::new(
+                        os_err.kind(),
+                        format!(
+                            "FUSE_URING qid={qid} slot={slot_idx} CQE failed: {os_err} (errno={errno})"
+                        ),
+                    )));
+                } else {
+                    teardown.request_graceful_stop();
                 }
                 exit_after_batch = true;
             }
         }
 
         if exit_after_batch {
-            if queued_sqes > 0 {
-                // Flush replies for any in-flight requests already completed in this CQ batch.
-                let _ = submit_with_retry(&ring, 0);
+            if queued_sqes > 0 && teardown.fatal_error().is_none() {
+                // Flush replies for any in-flight requests already completed in this CQ batch
+                // during graceful shutdown; skip retry waits when aborting fatally.
+                let _ = submit_with_retry(queue.ring(), 0);
             }
             break;
         }
 
         if rearm_wake {
-            let wake_sqe = build_poll_wake_sqe(wake_fd.as_raw_fd());
-            let mut sq = ring.submission();
+            let wake_sqe = build_poll_wake_sqe(queue.wake_fd.as_raw_fd());
+            let mut sq = queue
+                .ring
+                .as_mut()
+                .expect("UringQueueResources::ring live")
+                .submission();
             // SAFETY: `wake_fd` outlives `ring`.
-            let _ = unsafe { sq.push(&wake_sqe) };
+            if unsafe { sq.push(&wake_sqe) }.is_err() {
+                drop(sq);
+                tracing::error!(
+                    qid,
+                    "FUSE_URING SQ unexpectedly full rearming shutdown eventfd; aborting mount"
+                );
+                teardown.trigger_fatal(ZulufsError::Io(io::Error::other(format!(
+                    "FUSE_URING qid={qid} SQ unexpectedly full rearming shutdown eventfd"
+                ))));
+                break;
+            }
         }
     }
 
-    // Strict teardown order: unregister resources and drop `ring` FIRST (canceling all parked
-    // `FRRS_AVAILABLE` commands in the kernel) while `queue_fuse_fd`, `entries`, and `arena`
-    // (`mmap`) are still live.
-    if has_registered_buffers {
-        let _ = ring.submitter().unregister_buffers();
-    }
-    let _ = ring.submitter().unregister_files();
-    drop(ring);
-    drop(queue_fuse_fd);
-    drop(entries);
-    drop(arena);
+    panic_guard.disarm();
+    // `queue` (`UringQueueResources`) drops strictly before `queue_fuse_fd` and `_fd_holder_guard`.
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_per_cpu_uring_queue(
+    qid: u16,
+    queue_depth: usize,
+    page_size: usize,
+    payload_stride: usize,
+    queue_fuse_fd: OwnedFd,
+    fs: Arc<ZulufsFuseFs>,
+    wake_fd: Arc<EventFd>,
+    teardown: Arc<FuseUringTeardownState>,
+    fd_holder_guard: FdHolderGuard,
+    startup_tx: mpsc::Sender<Result<()>>,
+) {
+    run_per_cpu_uring_queue_inner(
+        qid,
+        queue_depth,
+        page_size,
+        payload_stride,
+        queue_fuse_fd,
+        fs,
+        wake_fd,
+        teardown,
+        fd_holder_guard,
+        startup_tx,
+        #[cfg(test)]
+        None,
+    );
 }
 
 /// Auxiliary `/dev/fuse` poll-loop draining `FUSE_FORGET`, `FUSE_BATCH_FORGET`, and
@@ -1358,7 +1894,7 @@ fn run_forget_drain_loop(
     read_buf_size: usize,
     stopping: Arc<AtomicBool>,
     wake_fd: Arc<EventFd>,
-) {
+) -> io::Result<()> {
     let fuse_raw = forget_fuse_fd.as_raw_fd();
     // Enforce `O_NONBLOCK` defensively so the inner `read()` drain loop can never block past the
     // available packets and miss a shutdown signal on `wake_fd`.
@@ -1393,7 +1929,7 @@ fn run_forget_drain_loop(
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            break;
+            return Err(err);
         }
         if (pfds[1].revents & libc::POLLIN) != 0 {
             wake_fd.drain();
@@ -1401,7 +1937,10 @@ fn run_forget_drain_loop(
                 break;
             }
         }
-        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        if (pfds[0].revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
             break;
         }
         if (pfds[0].revents & libc::POLLIN) == 0 {
@@ -1424,11 +1963,17 @@ fn run_forget_drain_loop(
                 if err.kind() == io::ErrorKind::WouldBlock {
                     break;
                 }
-                return;
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENODEV) | Some(libc::ECONNABORTED)
+                ) {
+                    return Ok(());
+                }
+                return Err(err);
             }
             if n == 0 {
                 // EOF on `/dev/fuse` — exit cleanly rather than busy-spinning on `poll(POLLIN)`.
-                return;
+                return Ok(());
             }
             let n = n as usize;
             let mut off = 0usize;
@@ -1493,13 +2038,12 @@ fn run_forget_drain_loop(
             }
         }
     }
+    Ok(())
 }
 
 /// Active per-CPU `FUSE_OVER_IO_URING` worker threads and wake handles owned by [`FuseMountHandle`].
 pub(crate) struct FuseUringRuntime {
-    stopping: Arc<AtomicBool>,
-    queue_wake_fds: Arc<Vec<Arc<EventFd>>>,
-    forget_wake_fd: Arc<EventFd>,
+    teardown: Arc<FuseUringTeardownState>,
     forget_thread: Option<JoinHandle<()>>,
     queue_threads: Vec<JoinHandle<()>>,
     queue_count: usize,
@@ -1510,17 +2054,41 @@ impl FuseUringRuntime {
         self.queue_count
     }
 
-    pub(crate) fn stop_and_join(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        self.forget_wake_fd.signal();
-        for wf in self.queue_wake_fds.iter() {
-            wf.signal();
+    pub(crate) fn fatal_error(&self) -> Option<Arc<ZulufsError>> {
+        self.teardown.fatal_error()
+    }
+
+    pub(crate) async fn wait_fatal_error(&self) -> Arc<ZulufsError> {
+        let mut rx = self.teardown.subscribe_fatal();
+        loop {
+            if let Ok(guard) = rx.wait_for(|e| e.is_some()).await
+                && let Some(err) = guard.as_ref()
+            {
+                return Arc::clone(err);
+            }
+            if let Some(err) = self.teardown.fatal_error() {
+                return err;
+            }
+            std::future::pending::<()>().await;
         }
+    }
+
+    pub(crate) fn stop_and_join(&mut self) {
+        self.teardown.request_graceful_stop();
         for th in self.queue_threads.drain(..) {
             let _ = th.join();
         }
         if let Some(fth) = self.forget_thread.take() {
             let _ = fth.join();
+        }
+    }
+
+    pub(crate) fn umount(&mut self) -> Result<()> {
+        if let Some(target) = self.teardown.take_abort_target() {
+            let force_detach = self.teardown.fatal_error().is_some();
+            target.unmount_and_detach(force_detach)
+        } else {
+            Ok(())
         }
     }
 }
@@ -1545,6 +2113,8 @@ pub fn mount_and_serve_fuse_uring(
     session.mount().map_err(|e| {
         ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
     })?;
+
+    let fuse_conn_id = discover_fuse_conn_id(session.mountpoint());
 
     let fuse_file = session.get_fuse_file().ok_or_else(|| {
         ZulufsError::Io(io::Error::other("mounted FuseSession missing /dev/fuse fd"))
@@ -1583,7 +2153,6 @@ pub fn mount_and_serve_fuse_uring(
         )));
     }
 
-    let stopping = Arc::new(AtomicBool::new(false));
     let mut wake_vec = Vec::with_capacity(nr_queues);
     for _ in 0..nr_queues {
         match EventFd::new() {
@@ -1602,6 +2171,11 @@ pub fn mount_and_serve_fuse_uring(
             return Err(err);
         }
     };
+    let teardown = FuseUringTeardownState::new(
+        fuse_conn_id,
+        Arc::clone(&queue_wake_fds),
+        Arc::clone(&forget_wake_fd),
+    );
 
     // Clone `/dev/fuse` FDs upfront before spawning threads.
     let notify_fd = match fuse_file.try_clone() {
@@ -1641,10 +2215,9 @@ pub fn mount_and_serve_fuse_uring(
 
     for (qid, q_fd) in per_queue_fds.into_iter().enumerate() {
         let fs_c = Arc::clone(&fs);
-        let stop_c = Arc::clone(&stopping);
         let wake_c = Arc::clone(&queue_wake_fds[qid]);
-        let all_wakes_c = Arc::clone(&queue_wake_fds);
-        let forget_wake_c = Arc::clone(&forget_wake_fd);
+        let teardown_c = Arc::clone(&teardown);
+        let fd_guard = teardown.register_fd_holder();
         let tx_c = startup_tx.clone();
         let q_depth = config.queue_depth as usize;
 
@@ -1658,10 +2231,9 @@ pub fn mount_and_serve_fuse_uring(
                     payload_stride,
                     q_fd,
                     fs_c,
-                    stop_c,
                     wake_c,
-                    all_wakes_c,
-                    forget_wake_c,
+                    teardown_c,
+                    fd_guard,
                     tx_c,
                 );
             }) {
@@ -1694,10 +2266,7 @@ pub fn mount_and_serve_fuse_uring(
     }
 
     if let Some(err) = startup_err {
-        stopping.store(true, Ordering::Release);
-        for wf in queue_wake_fds.iter() {
-            wf.signal();
-        }
+        teardown.request_graceful_stop();
         for th in queue_threads {
             let _ = th.join();
         }
@@ -1710,25 +2279,39 @@ pub fn mount_and_serve_fuse_uring(
     // Step 3: Spawn `/dev/fuse` `FORGET` / `INTERRUPT` auxiliary drainer.
     let forget_buf_sz = payload_stride.saturating_add(FUSE_BUFFER_HEADER_SZ);
     let fs_forget = Arc::clone(&fs);
-    let stop_forget = Arc::clone(&stopping);
+    let stop_forget = Arc::clone(&teardown.stopping);
     let wake_forget = Arc::clone(&forget_wake_fd);
+    let teardown_forget = Arc::clone(&teardown);
+    let forget_guard = teardown.register_fd_holder();
     let forget_thread = match std::thread::Builder::new()
         .name("zulufs-furing-forget".into())
         .spawn(move || {
-            run_forget_drain_loop(
+            let _fd_holder_guard = forget_guard;
+            let mut panic_guard = WorkerPanicAbortGuard::new(
+                "FUSE_URING FORGET drainer".into(),
+                Arc::clone(&teardown_forget),
+            );
+            let res = run_forget_drain_loop(
                 forget_fd,
                 fs_forget,
                 forget_buf_sz,
                 stop_forget,
                 wake_forget,
             );
+            panic_guard.disarm();
+            if let Err(err) = res
+                && !teardown_forget.is_stopping()
+            {
+                tracing::error!(error = %err, "FUSE_URING FORGET drainer failed fatally; aborting mount");
+                teardown_forget.trigger_fatal(ZulufsError::Io(io::Error::new(
+                    err.kind(),
+                    format!("FUSE_URING FORGET drainer failed: {err}"),
+                )));
+            }
         }) {
         Ok(th) => th,
         Err(err) => {
-            stopping.store(true, Ordering::Release);
-            for wf in queue_wake_fds.iter() {
-                wf.signal();
-            }
+            teardown.request_graceful_stop();
             for th in queue_threads {
                 let _ = th.join();
             }
@@ -1738,23 +2321,51 @@ pub fn mount_and_serve_fuse_uring(
         }
     };
 
-    // Step 4: Start dedicated `KernelFuseNotifier` thread and register on `CoherenceBus`.
-    let (notifier, notify_thread) = KernelFuseNotifier::start(notify_fd);
+    // Step 4: Start dedicated `KernelFuseNotifier` thread.
+    let notify_guard = teardown.register_fd_holder();
+    let (notifier, notify_thread) =
+        match KernelFuseNotifier::try_start_with_exit_hook(notify_fd, move || drop(notify_guard)) {
+            Ok(pair) => pair,
+            Err(err) => {
+                teardown.request_graceful_stop();
+                for th in queue_threads {
+                    let _ = th.join();
+                }
+                let _ = forget_thread.join();
+                let _ = session.umount();
+                return Err(ZulufsError::Io(err));
+            }
+        };
+
+    // Install live abort target BEFORE exposing notifier to `CoherenceBus` so if any worker hit
+    // a fatal error during startup we immediately tear everything down and return that error.
+    if let Err(err_box) =
+        teardown.install_live_target(Arc::clone(&notifier), UringAbortTarget::Session(session))
+    {
+        let (target, fatal_err) = *err_box;
+        notifier.shutdown();
+        teardown.request_graceful_stop();
+        for th in queue_threads {
+            let _ = th.join();
+        }
+        let _ = forget_thread.join();
+        let _ = notify_thread.join();
+        let _ = target.unmount_and_detach(true);
+        return Err(ZulufsError::Io(io::Error::other(fatal_err.to_string())));
+    }
+
     vfs.client()
         .coherence()
         .register_fuse_invalidator(Arc::clone(&notifier) as Arc<dyn FuseInvalidator>);
 
     let runtime = FuseUringRuntime {
-        stopping,
-        queue_wake_fds,
-        forget_wake_fd,
+        teardown,
         forget_thread: Some(forget_thread),
         queue_threads,
         queue_count: nr_queues,
     };
 
     Ok(FuseMountHandle::from_uring_runtime(
-        ManuallyDrop::new(session),
         notifier,
         notify_thread,
         runtime,
@@ -1931,7 +2542,8 @@ mod tests {
             let wake_c = Arc::clone(&wake_fd);
             let fs_c = Arc::clone(&fs);
             let drainer = std::thread::spawn(move || {
-                run_forget_drain_loop(daemon_fd, fs_c, 16 * 1024, stop_c, wake_c);
+                run_forget_drain_loop(daemon_fd, fs_c, 16 * 1024, stop_c, wake_c)
+                    .expect("seqpacket drainer exited with error");
             });
 
             kern_end.write_all(&forget_pkt).expect("write forget");
@@ -1973,7 +2585,8 @@ mod tests {
             let wake_c = Arc::clone(&wake_fd);
             let fs_c = Arc::clone(&fs);
             let drainer = std::thread::spawn(move || {
-                run_forget_drain_loop(OwnedFd::from(daemon_end), fs_c, 16 * 1024, stop_c, wake_c);
+                run_forget_drain_loop(OwnedFd::from(daemon_end), fs_c, 16 * 1024, stop_c, wake_c)
+                    .expect("stream drainer exited with error");
             });
 
             let mut statfs_reply = vec![0u8; size_of::<FuseWireOutHeader>() + size_of::<Kstatfs>()];
@@ -1996,5 +2609,513 @@ mod tests {
             st_srv.shutdown();
             meta.shutdown().await;
         });
+    }
+
+    #[test]
+    fn uring_queue_resources_drops_ring_before_arena_on_startup_error_and_panic() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // Ensure `io_uring_setup(SQE128)` is supported on this host kernel.
+        let probe = IoUring::<squeue::Entry128, cqueue::Entry>::builder()
+            .dontfork()
+            .setup_submit_all()
+            .build(4)
+            .expect("host kernel must support SQE128 io_uring for drop-order verification");
+        drop(probe);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (meta, st_srv, client, fs) = rt.block_on(async {
+            let kv = Arc::new(MemoryEngine::new());
+            let meta = MetaServer::start(
+                MetaServerConfig {
+                    placement: PlacementConfig {
+                        replication_factor: 1,
+                        target_grace_ms: 60_000,
+                        ..PlacementConfig::default()
+                    },
+                    ..MetaServerConfig::default()
+                },
+                kv,
+            )
+            .await
+            .expect("start meta");
+            let mut members = std::collections::BTreeMap::new();
+            members.insert(1, meta.endpoint().clone());
+            meta.initialize_cluster(members).await.expect("init raft");
+            for _ in 0..100 {
+                if meta.placement().is_leader() && meta.namespace().is_leader() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            meta.namespace().bootstrap_root().await.expect("bootstrap");
+
+            let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+            tcfg.target_id = TargetId(1);
+            tcfg.virtual_slices = 2;
+            tcfg.workers = 2;
+            tcfg.direct_io = false;
+            tcfg.sync_wal = false;
+            tcfg.sync_data_on_write = false;
+            let target = Arc::new(
+                StorageTarget::open_with_kv(
+                    tcfg,
+                    Arc::new(MemoryEngine::new()),
+                    IoDriver::with_default_portable().expect("portable io"),
+                )
+                .await
+                .expect("open target"),
+            );
+            let st_srv = StorageRpcServer::start(
+                StorageRpcServerConfig {
+                    target_id: TargetId(1),
+                    host_id: HostId(1),
+                    bind_addr: "127.0.0.1:0".into(),
+                    meta_endpoints: vec![meta.endpoint().clone()],
+                    boot_instance_id: 1,
+                    heartbeat_interval: Duration::from_millis(250),
+                },
+                target,
+            )
+            .await
+            .expect("start storage");
+            st_srv.refresh_chain_table().await.expect("refresh chain");
+
+            let client =
+                ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+                    .await
+                    .expect("connect client");
+            let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+            let fs = ZulufsFuseFs::new(vfs, tokio::runtime::Handle::current());
+            (meta, st_srv, client, fs)
+        });
+
+        let ps = host_page_size();
+
+        // Part A: Startup error early return (`FUSE_IO_URING_CMD_REGISTER` rejected on non-FUSE fd).
+        {
+            let (_peer, non_fuse_end) = UnixStream::pair().expect("socketpair");
+            let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
+            let forget_wake_fd = Arc::new(EventFd::new().expect("forget eventfd"));
+            let teardown = FuseUringTeardownState::new(
+                None,
+                Arc::new(vec![Arc::clone(&wake_fd)]),
+                forget_wake_fd,
+            );
+            let fd_guard = teardown.register_fd_holder();
+            let (startup_tx, startup_rx) = mpsc::channel();
+            let drop_log = Arc::new(Mutex::new(Vec::new()));
+
+            run_per_cpu_uring_queue_inner(
+                0,
+                2,
+                ps,
+                ps * 4,
+                OwnedFd::from(non_fuse_end),
+                Arc::clone(&fs),
+                wake_fd,
+                Arc::clone(&teardown),
+                fd_guard,
+                startup_tx,
+                Some(Arc::clone(&drop_log)),
+            );
+
+            let res = startup_rx.recv().expect("startup status");
+            assert!(
+                matches!(res, Err(ZulufsError::UnsupportedOperation(_))),
+                "expected UnsupportedOperation from rejected REGISTER, got: {res:?}"
+            );
+            assert_eq!(
+                *drop_log.lock().expect("lock drop_log"),
+                vec!["ring", "arena"]
+            );
+            assert_eq!(teardown.active_fd_holders(), 0);
+        }
+
+        // Part B: Panic unwind drops `ring` strictly before `arena`.
+        {
+            let (_peer, sock_end) = UnixStream::pair().expect("socketpair");
+            let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
+            let ring = IoUring::<squeue::Entry128, cqueue::Entry>::builder()
+                .dontfork()
+                .setup_submit_all()
+                .build(4)
+                .expect("build ring");
+            let drop_log = Arc::new(Mutex::new(Vec::new()));
+            let mut arena = PageAlignedArena::allocate(ps * 2, ps).expect("allocate arena");
+            arena.set_drop_log(Some(Arc::clone(&drop_log)));
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let _queue = UringQueueResources {
+                    ring: Some(ring),
+                    has_registered_buffers: false,
+                    has_registered_files: false,
+                    queue_fuse_fd: OwnedFd::from(sock_end),
+                    wake_fd,
+                    entries: Vec::new().into_boxed_slice(),
+                    arena,
+                    drop_log: Some(Arc::clone(&drop_log)),
+                };
+                panic!("simulated worker panic");
+            }));
+            assert!(res.is_err());
+            assert_eq!(
+                *drop_log.lock().expect("lock drop_log"),
+                vec!["ring", "arena"]
+            );
+        }
+
+        rt.block_on(async {
+            client.shutdown();
+            st_srv.shutdown();
+            meta.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn fatal_runtime_error_notifies_owner_stops_workers_and_aborts_session_automatically() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (meta, st_srv, client, fs) = rt.block_on(async {
+            let kv = Arc::new(MemoryEngine::new());
+            let meta = MetaServer::start(
+                MetaServerConfig {
+                    placement: PlacementConfig {
+                        replication_factor: 1,
+                        target_grace_ms: 60_000,
+                        ..PlacementConfig::default()
+                    },
+                    ..MetaServerConfig::default()
+                },
+                kv,
+            )
+            .await
+            .expect("start meta");
+            let mut members = std::collections::BTreeMap::new();
+            members.insert(1, meta.endpoint().clone());
+            meta.initialize_cluster(members).await.expect("init raft");
+            for _ in 0..100 {
+                if meta.placement().is_leader() && meta.namespace().is_leader() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            meta.namespace().bootstrap_root().await.expect("bootstrap");
+
+            let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+            tcfg.target_id = TargetId(1);
+            tcfg.virtual_slices = 2;
+            tcfg.workers = 2;
+            tcfg.direct_io = false;
+            tcfg.sync_wal = false;
+            tcfg.sync_data_on_write = false;
+            let target = Arc::new(
+                StorageTarget::open_with_kv(
+                    tcfg,
+                    Arc::new(MemoryEngine::new()),
+                    IoDriver::with_default_portable().expect("portable io"),
+                )
+                .await
+                .expect("open target"),
+            );
+            let st_srv = StorageRpcServer::start(
+                StorageRpcServerConfig {
+                    target_id: TargetId(1),
+                    host_id: HostId(1),
+                    bind_addr: "127.0.0.1:0".into(),
+                    meta_endpoints: vec![meta.endpoint().clone()],
+                    boot_instance_id: 1,
+                    heartbeat_interval: Duration::from_millis(250),
+                },
+                target,
+            )
+            .await
+            .expect("start storage");
+            st_srv.refresh_chain_table().await.expect("refresh chain");
+
+            let client =
+                ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+                    .await
+                    .expect("connect client");
+            let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+            let fs = ZulufsFuseFs::new(vfs, tokio::runtime::Handle::current());
+            (meta, st_srv, client, fs)
+        });
+
+        let queue_wake_fds = Arc::new(vec![
+            Arc::new(EventFd::new().expect("q0 eventfd")),
+            Arc::new(EventFd::new().expect("q1 eventfd")),
+        ]);
+        let forget_wake_fd = Arc::new(EventFd::new().expect("forget eventfd"));
+        let teardown = FuseUringTeardownState::new(
+            None,
+            Arc::clone(&queue_wake_fds),
+            Arc::clone(&forget_wake_fd),
+        );
+
+        let q0_guard = teardown.register_fd_holder();
+        let q1_guard = teardown.register_fd_holder();
+        let forget_guard = teardown.register_fd_holder();
+        let notify_guard = teardown.register_fd_holder();
+
+        let (_kern_forget, daemon_forget) = make_seqpacket_pair();
+        let stop_forget = Arc::clone(&teardown.stopping);
+        let wake_forget = Arc::clone(&forget_wake_fd);
+        let fs_forget = Arc::clone(&fs);
+        let forget_thread = std::thread::spawn(move || {
+            let _fd_holder_guard = forget_guard;
+            run_forget_drain_loop(
+                daemon_forget,
+                fs_forget,
+                16 * 1024,
+                stop_forget,
+                wake_forget,
+            )
+            .expect("forget drainer clean exit");
+        });
+
+        let (_kern_notify, daemon_notify) = UnixStream::pair().expect("notify pair");
+        let (notifier, notify_thread) =
+            KernelFuseNotifier::try_start_with_exit_hook(OwnedFd::from(daemon_notify), move || {
+                drop(notify_guard)
+            })
+            .expect("start notifier");
+
+        let abort_count = Arc::new(AtomicUsize::new(0));
+        let abort_count_c = Arc::clone(&abort_count);
+        teardown
+            .install_live_target(
+                Arc::clone(&notifier),
+                UringAbortTarget::Callback(Box::new(move || {
+                    abort_count_c.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+            .expect("install live target");
+
+        let runtime = FuseUringRuntime {
+            teardown: Arc::clone(&teardown),
+            forget_thread: Some(forget_thread),
+            queue_threads: Vec::new(),
+            queue_count: 2,
+        };
+        let handle = Arc::new(FuseMountHandle::from_uring_runtime(
+            notifier,
+            notify_thread,
+            runtime,
+        ));
+
+        let waiter_handle = Arc::clone(&handle);
+        let waiter = rt.spawn(async move { waiter_handle.wait_fatal_error().await });
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Trigger fatal error WITHOUT dropping or unmounting `handle`.
+        teardown.trigger_fatal(ZulufsError::Io(io::Error::from_raw_os_error(libc::EIO)));
+
+        let first_err = handle.fatal_error().expect("fatal_error must be set");
+        assert!(first_err.to_string().contains("Input/output error"));
+
+        let pre_err = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("pre-registered waiter timed out")
+                .expect("waiter join")
+        });
+        assert_eq!(pre_err.to_string(), first_err.to_string());
+
+        let post_err = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), handle.wait_fatal_error())
+                .await
+                .expect("post-error waiter timed out")
+        });
+        assert_eq!(post_err.to_string(), first_err.to_string());
+
+        // Verify both queue wake_fds became readable.
+        for (qid, wf) in queue_wake_fds.iter().enumerate() {
+            let mut val = 0u64;
+            // SAFETY: `wf` is a valid non-blocking eventfd.
+            let n = unsafe {
+                libc::read(
+                    wf.as_raw_fd(),
+                    (&mut val as *mut u64).cast::<libc::c_void>(),
+                    size_of::<u64>(),
+                )
+            };
+            assert_eq!(n, size_of::<u64>() as isize, "q{qid} wake_fd not signaled");
+            assert!(val >= 1);
+        }
+
+        // Abort must wait until the final fd holder closes.
+        assert_eq!(abort_count.load(Ordering::SeqCst), 0);
+        drop(q0_guard);
+        assert_eq!(abort_count.load(Ordering::SeqCst), 0);
+        drop(q1_guard);
+
+        // Once the last queue guard drops (and forget+notify threads exit on fatal signal), the
+        // abort callback must fire automatically even while `handle` is still alive.
+        let mut aborted = false;
+        for _ in 0..200 {
+            if abort_count.load(Ordering::SeqCst) == 1 {
+                aborted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(aborted, "abort callback must fire while handle stays alive");
+        assert_eq!(teardown.active_fd_holders(), 0);
+
+        let owned_handle = Arc::try_unwrap(handle)
+            .ok()
+            .expect("single owner of handle");
+        owned_handle.unmount().expect("unmount after fatal abort");
+        assert_eq!(
+            abort_count.load(Ordering::SeqCst),
+            1,
+            "unmount after fatal abort must not double-abort"
+        );
+
+        rt.block_on(async {
+            client.shutdown();
+            st_srv.shutdown();
+            meta.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn graceful_unmount_does_not_report_fatal_error_or_double_unmount() {
+        use std::sync::atomic::AtomicUsize;
+
+        let queue_wake_fds = Arc::new(vec![Arc::new(EventFd::new().expect("q0 eventfd"))]);
+        let forget_wake_fd = Arc::new(EventFd::new().expect("forget eventfd"));
+        let teardown = FuseUringTeardownState::new(
+            None,
+            Arc::clone(&queue_wake_fds),
+            Arc::clone(&forget_wake_fd),
+        );
+
+        let notify_guard = teardown.register_fd_holder();
+        let (_kern_notify, daemon_notify) = UnixStream::pair().expect("notify pair");
+        let (notifier, notify_thread) =
+            KernelFuseNotifier::try_start_with_exit_hook(OwnedFd::from(daemon_notify), move || {
+                drop(notify_guard)
+            })
+            .expect("start notifier");
+
+        let abort_count = Arc::new(AtomicUsize::new(0));
+        let abort_count_c = Arc::clone(&abort_count);
+        teardown
+            .install_live_target(
+                Arc::clone(&notifier),
+                UringAbortTarget::Callback(Box::new(move || {
+                    abort_count_c.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+            .expect("install live target");
+
+        let runtime = FuseUringRuntime {
+            teardown: Arc::clone(&teardown),
+            forget_thread: None,
+            queue_threads: Vec::new(),
+            queue_count: 1,
+        };
+        let handle = FuseMountHandle::from_uring_runtime(notifier, notify_thread, runtime);
+
+        assert!(handle.fatal_error().is_none());
+        handle.unmount().expect("graceful unmount");
+        assert!(teardown.fatal_error().is_none());
+        assert_eq!(abort_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn worker_panic_guard_triggers_fatal_abort() {
+        use std::sync::atomic::AtomicUsize;
+
+        let queue_wake_fds = Arc::new(vec![Arc::new(EventFd::new().expect("q0 eventfd"))]);
+        let forget_wake_fd = Arc::new(EventFd::new().expect("forget eventfd"));
+        let teardown = FuseUringTeardownState::new(
+            None,
+            Arc::clone(&queue_wake_fds),
+            Arc::clone(&forget_wake_fd),
+        );
+
+        let (_kern_notify, daemon_notify) = UnixStream::pair().expect("notify pair");
+        let (notifier, notify_thread) =
+            KernelFuseNotifier::try_start_with_exit_hook(OwnedFd::from(daemon_notify), || {})
+                .expect("start notifier");
+
+        let abort_count = Arc::new(AtomicUsize::new(0));
+        let abort_count_c = Arc::clone(&abort_count);
+        teardown
+            .install_live_target(
+                Arc::clone(&notifier),
+                UringAbortTarget::Callback(Box::new(move || {
+                    abort_count_c.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+            .expect("install live target");
+
+        let td = Arc::clone(&teardown);
+        let fd_guard = teardown.register_fd_holder();
+        let th = std::thread::spawn(move || {
+            let _fd_holder_guard = fd_guard;
+            let _panic_guard = WorkerPanicAbortGuard::new("FUSE_URING qid=0".into(), td);
+            panic!("boom");
+        });
+        assert!(th.join().is_err());
+
+        assert!(teardown.is_stopping());
+        assert!(
+            teardown
+                .fatal_error()
+                .expect("fatal error recorded")
+                .to_string()
+                .contains("panicked unexpectedly")
+        );
+        assert_eq!(abort_count.load(Ordering::SeqCst), 1);
+
+        notifier.shutdown();
+        notify_thread.join().expect("join notifier");
+    }
+
+    #[test]
+    fn parse_fuse_conn_id_from_mountinfo_handles_escapes_and_overmounts() {
+        let mountinfo = b"\
+26 29 254:0 / /overlay rw,relatime shared:13 - ext4 /dev/vda rw,discard\n\
+51 29 0:42 / /mnt/zulufs rw,nosuid - fuse.zulufs zulufs rw\n\
+52 29 0:54 / /mnt/zulufs rw,nosuid - fuse zulufs rw\n\
+53 29 0:61 / /mnt/dir\\040with\\011tab\\134slash rw,nosuid - fuse.zulufs zulufs rw\n\
+54 29 254:9 / /mnt/non_zero rw,nosuid - fuse.zulufs zulufs rw\n\
+55 29 0:77 / /mnt/ext4_path rw,relatime - ext4 /dev/vdb rw\n";
+
+        assert_eq!(
+            parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/zulufs")),
+            Some(54)
+        );
+        assert_eq!(
+            parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/dir with\ttab\\slash")),
+            Some(61)
+        );
+        assert_eq!(
+            parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/non_zero")),
+            None
+        );
+        assert_eq!(
+            parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/ext4_path")),
+            None
+        );
+        assert_eq!(
+            parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/missing")),
+            None
+        );
     }
 }
