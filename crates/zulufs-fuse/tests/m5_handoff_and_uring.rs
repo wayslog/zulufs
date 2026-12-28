@@ -445,13 +445,17 @@ fn fuse_uring_uapi_layouts_sqe128_encoding_and_cpu_mask_parsing() {
     assert_eq!(normalize_fuse_reply_errno(Some(i32::MAX)), -libc::EIO);
     assert_eq!(normalize_fuse_reply_errno(None), -libc::EIO);
 
-    // Payload sizing & CPU mask parsing.
-    assert_eq!(compute_fuse_uring_payload_size(4096, 0, 4096), 8192);
+    // Payload sizing (`max_pages == 0` defaults to kernel `FUSE_DEFAULT_MAX_PAGES_PER_REQ == 32`) & CPU mask parsing.
+    assert_eq!(
+        compute_fuse_uring_payload_size(4096, 0, 4096),
+        zulufs_fuse::FUSE_DEFAULT_KERNEL_MAX_PAGES_PER_REQ as usize * 4096
+    );
+    assert_eq!(compute_fuse_uring_payload_size(4096, 1, 4096), 8192);
     assert_eq!(
         compute_fuse_uring_payload_size(1024 * 1024, 256, 4096),
         1024 * 1024
     );
-    assert_eq!(compute_fuse_uring_payload_size(10_000, 0, 4096), 12_288);
+    assert_eq!(compute_fuse_uring_payload_size(10_000, 1, 4096), 12_288);
     let _ = FUSE_CAP_BIG_WRITES | FUSE_CAP_MAX_PAGES;
 
     assert_eq!(parse_possible_cpu_count("0"), Some(1));
@@ -688,7 +692,36 @@ fn fuse_uring_init_handshake_negotiates_flags2_and_fails_fast_when_unsupported()
         assert_ne!(final_out.flags2 & FUSE_OVER_IO_URING_FLAGS2, 0);
     }
 
-    // 5. `major < 7` and EOF fail cleanly with explicit errors.
+    // 5. `7.41` (`minor < 42`), `major < 7`, and EOF fail cleanly with explicit errors.
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        let v7_41 = build_init_in_frame(
+            500,
+            FUSE_OPCODE_INIT,
+            7,
+            41,
+            FUSE_INIT_EXT_FLAG | (wanted as u32),
+            FUSE_OVER_IO_URING_FLAGS2,
+            true,
+        );
+        kern_end.write_all(&v7_41).expect("write v7.41 init");
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("v7.41 (< 7.42) must fail fast");
+        assert!(matches!(err, ZulufsError::UnsupportedOperation(_)));
+        let mut err_reply = [0u8; 16];
+        kern_end
+            .read_exact(&mut err_reply)
+            .expect("read -EOPNOTSUPP");
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&err_reply).error,
+            -libc::EOPNOTSUPP
+        );
+    }
     {
         let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
         let v6 = build_init_in_frame(501, FUSE_OPCODE_INIT, 6, 9, 0, 0, false);
@@ -727,8 +760,8 @@ fn fuse_uring_init_handshake_negotiates_flags2_and_fails_fast_when_unsupported()
 fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse_fs() {
     use fuse_backend_rs::abi::fuse_abi::{
         AttrOut, BatchForgetIn, CreateIn, Dirent, EntryOut, FileLock as AbiFileLock, FlushIn,
-        ForgetIn, ForgetOne, FsyncIn, GetattrIn, Kstatfs, LinkIn, LkIn, MkdirIn, Opcode, OpenIn,
-        OpenOut, ReadIn, ReleaseIn, Rename2In, RenameIn, SetattrIn, SetattrValid, WriteIn,
+        ForgetIn, ForgetOne, FsyncIn, GetattrIn, IoctlIn, Kstatfs, LinkIn, LkIn, MkdirIn, Opcode,
+        OpenIn, OpenOut, ReadIn, ReleaseIn, Rename2In, RenameIn, SetattrIn, SetattrValid, WriteIn,
         WriteOut,
     };
     use std::mem::size_of;
@@ -739,6 +772,7 @@ fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse
         FuseWireOutHeader, ZulufsFuseFs, dispatch_fuse_uring_entry,
     };
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_entry<T: Copy>(
         rrh: &mut FuseUringReqHeader,
         payload_buf: &mut [u8],
@@ -1413,7 +1447,126 @@ fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse
     dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
     assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
 
-    // 8. Unknown opcode -> `-ENOSYS` so Linux kernel probes fall back cleanly.
+    // 8. IOCTL -> `-ENOTTY` (matching POSIX `isatty()` and `fuse-backend-rs` `/dev/fuse` parity).
+    let ioctl_in = IoctlIn {
+        fh: 0,
+        flags: 0,
+        cmd: 0x5401,
+        arg: 0,
+        in_size: 0,
+        out_size: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        59,
+        59,
+        Opcode::Ioctl as u32,
+        InodeId::ROOT.as_raw(),
+        Some(&ioctl_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(
+        FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+        -libc::ENOTTY
+    );
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+    // 9. Boundary checks: `total_extlen` extension stripping + overflow, oversized `WriteIn.size`,
+    // and oversized `ReadIn.size`.
+    {
+        // Valid `total_extlen = 1` (8 trailing extension bytes) on Negative LOOKUP: stripped cleanly.
+        prepare_entry::<u8>(
+            &mut rrh,
+            &mut payload,
+            61,
+            61,
+            Opcode::Lookup as u32,
+            InodeId::ROOT.as_raw(),
+            None,
+            b"ext_probe\0\xaa\xbb\xcc\xdd\x11\x22\x33\x44",
+        );
+        let mut hdr = rrh.read_in_header();
+        hdr.total_extlen = 1;
+        rrh.in_out[..40].copy_from_slice(&hdr.to_ne_bytes());
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+        // Overflowing `total_extlen` (`total_extlen * 8 > payload_sz`) -> `-EINVAL`.
+        prepare_entry::<u8>(
+            &mut rrh,
+            &mut payload,
+            62,
+            62,
+            Opcode::Lookup as u32,
+            InodeId::ROOT.as_raw(),
+            None,
+            b"x\0",
+        );
+        let mut bad_ext_hdr = rrh.read_in_header();
+        bad_ext_hdr.total_extlen = 4;
+        rrh.in_out[..40].copy_from_slice(&bad_ext_hdr.to_ne_bytes());
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::EINVAL
+        );
+
+        // `WriteIn.size > req_payload_sz` -> `-EINVAL`.
+        let bad_write = WriteIn {
+            fh: 1,
+            offset: 0,
+            size: 128,
+            fuse_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        prepare_entry(
+            &mut rrh,
+            &mut payload,
+            63,
+            63,
+            Opcode::Write as u32,
+            InodeId::ROOT.as_raw(),
+            Some(&bad_write),
+            b"short",
+        );
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::EINVAL
+        );
+
+        // `ReadIn.size > payload.len()` -> `-ENOMEM`.
+        let huge_read = ReadIn {
+            fh: 1,
+            offset: 0,
+            size: (payload.len() + 4096) as u32,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        prepare_entry(
+            &mut rrh,
+            &mut payload,
+            64,
+            64,
+            Opcode::Read as u32,
+            InodeId::ROOT.as_raw(),
+            Some(&huge_read),
+            &[],
+        );
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::ENOMEM
+        );
+    }
+
+    // 10. Unknown opcode -> `-ENOSYS` so Linux kernel probes fall back cleanly.
     prepare_entry::<u8>(
         &mut rrh,
         &mut payload,

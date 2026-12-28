@@ -89,7 +89,26 @@ fn zulufs_mount_cli_rejects_invalid_fuse_uring_flag_combinations() {
         "expected missing mountpoint error, got: {stderr}"
     );
 
-    // 5. `--fuse-uring-queue-depth 0` MUST fail fast.
+    // 5. `--fuse-uring` + `--handoff-marker` MUST fail fast (ADR-0007).
+    let out_marker = Command::new(bin)
+        .arg("--embedded-test-cluster")
+        .arg("--usrbio-sock")
+        .arg(&usrbio_sock)
+        .arg("--mountpoint")
+        .arg(&mp)
+        .arg("--fuse-uring")
+        .arg("--handoff-marker")
+        .arg(tmp.path().join("handoff.marker"))
+        .output()
+        .expect("run zulufs-mount with --fuse-uring and --handoff-marker");
+    assert!(!out_marker.status.success());
+    let stderr = String::from_utf8_lossy(&out_marker.stderr);
+    assert!(
+        stderr.contains("mutually exclusive"),
+        "expected handoff-marker mutual-exclusion error, got: {stderr}"
+    );
+
+    // 6. `--fuse-uring-queue-depth 0` MUST fail fast.
     let out_bad_depth = Command::new(bin)
         .arg("--embedded-test-cluster")
         .arg("--usrbio-sock")

@@ -25,7 +25,11 @@ pub const FUSE_MIN_READ_BUFFER_SZ: usize = 8192;
 /// Fixed FUSE header allowance (`FUSE_BUFFER_HEADER_SIZE`).
 pub const FUSE_BUFFER_HEADER_SZ: usize = 4096;
 
-/// Default maximum pages per FUSE request (`FUSE_DEFAULT_MAX_PAGES_PER_REQ` / `MAX_REQ_PAGES`).
+/// Default kernel `fc->max_pages` when `FUSE_MAX_PAGES` is not negotiated
+/// (`fs/fuse/fuse_i.h:FUSE_DEFAULT_MAX_PAGES_PER_REQ`).
+pub const FUSE_DEFAULT_KERNEL_MAX_PAGES_PER_REQ: u16 = 32;
+
+/// Default maximum pages per FUSE request when `FUSE_MAX_PAGES` is negotiated (`MAX_REQ_PAGES`).
 pub const FUSE_URING_DEFAULT_MAX_PAGES: u16 = 256;
 
 /// Default per-CPU `io_uring` queue depth (`FUSE_IO_URING_CMD_REGISTER` slots per CPU queue).
@@ -449,13 +453,22 @@ pub enum FuseUringInitStep {
 
 /// Computes the minimum payload buffer size required by `fs/fuse/dev_uring.c:fuse_uring_create`,
 /// rounded up to `page_size`.
+///
+/// In `fs/fuse/inode.c:process_init_reply`, when `FUSE_MAX_PAGES` is not negotiated (`max_pages == 0`),
+/// the kernel assigns `fc->max_pages = FUSE_DEFAULT_MAX_PAGES_PER_REQ` (`32`), so `ring->max_payload_sz`
+/// is always at least `32 * PAGE_SIZE` unless `FUSE_MAX_PAGES` explicitly negotiated a smaller non-zero cap.
 pub fn compute_fuse_uring_payload_size(
     max_write: usize,
     max_pages: usize,
     page_size: usize,
 ) -> usize {
     let ps = page_size.max(4096);
-    let pages_bytes = max_pages.saturating_mul(ps);
+    let effective_pages = if max_pages == 0 {
+        FUSE_DEFAULT_KERNEL_MAX_PAGES_PER_REQ as usize
+    } else {
+        max_pages
+    };
+    let pages_bytes = effective_pages.saturating_mul(ps);
     let raw = FUSE_MIN_READ_BUFFER_SZ.max(max_write).max(pages_bytes);
     let rem = raw % ps;
     if rem == 0 { raw } else { raw + (ps - rem) }
@@ -569,6 +582,11 @@ pub fn negotiate_fuse_uring_init(
             unique: in_hdr.unique,
             reply_frame: encode_init_reply_frame(in_hdr.unique, downgrade),
         });
+    }
+    if minor < FUSE_URING_KERNEL_MINOR_VERSION {
+        return Err(ZulufsError::UnsupportedOperation(format!(
+            "--fuse-uring rejected: kernel FUSE_INIT protocol {major}.{minor} is older than 7.{FUSE_URING_KERNEL_MINOR_VERSION} required for FUSE_OVER_IO_URING"
+        )));
     }
 
     if (flags_lo & FUSE_INIT_EXT_FLAG) == 0 || body.len() < 20 {
@@ -686,6 +704,11 @@ fn read_fuse_packet(raw_fd: libc::c_int, buf: &mut [u8], deadline: Instant) -> R
             )));
         }
         let err = io::Error::last_os_error();
+        // `fs/fuse/dev.c:fuse_dev_do_read` returns `ENOENT` when a queued operation was interrupted
+        // during dequeue; callers must retry `read()`.
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            continue;
+        }
         match err.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => {

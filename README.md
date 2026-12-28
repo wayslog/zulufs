@@ -283,6 +283,21 @@ zulufs-mount \
 
 > **`< 50 ms` `SIGHUP` 无损热升级**：新版本二进制以 `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` 与相同的 `--fd-holder-sock` / `--handoff-marker` 启动为 Standby 实例，随后向旧进程发送 `kill -HUP <old_pid>`，即可通过 Start-Before-Drain + `SCM_RIGHTS` 无缝交接 `/dev/fuse` 与活跃 `USRBIO Session`。
 
+若宿主机运行 Linux `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）并希望开启原生每核 `FUSE_OVER_IO_URING` 高 IOPS 模式（与 `--fd-holder-sock` / 热升级套接字互斥，`ADR-0007`）：
+
+```bash
+zulufs-mount \
+  --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
+  --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --mountpoint /mnt/zulufs \
+  --fuse-uring \
+  --fuse-uring-queue-depth 8 \
+  --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
+  --l1-cache-mb 4096 \
+  --negative-dentry-ttl-ms 3000 \
+  --ready-file /var/run/zulufs/mount.ready
+```
+
 ### 3. 集群运维与内置压测 (`zulufs` CLI)
 
 ```bash

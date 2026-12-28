@@ -216,6 +216,13 @@ async fn main() -> ExitCode {
     init_cli_tracing();
     let args = MountCli::parse();
 
+    if args.fuse_uring && args.handoff_marker.is_some() {
+        eprintln!(
+            "zulufs-mount option error: invalid argument: --fuse-uring is mutually exclusive with --handoff-marker (ADR-0007): FUSE_OVER_IO_URING rings cannot be transferred across SIGHUP upgrades"
+        );
+        return ExitCode::FAILURE;
+    }
+
     if let Err(err) = validate_fuse_uring_mount_options(
         args.fuse_uring,
         args.mountpoint.as_deref(),

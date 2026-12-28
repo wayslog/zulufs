@@ -30,18 +30,19 @@ use std::thread::JoinHandle;
 use fuse_backend_rs::abi::fuse_abi::{
     AccessIn, Attr, AttrOut, BatchForgetIn, BmapIn, BmapOut, CreateIn, Dirent, EntryOut, FATTR_FH,
     FSYNC_FDATASYNC, FallocateIn, FlushIn, ForgetIn, ForgetOne, FsOptions, FsyncIn, GETATTR_FH,
-    GetattrIn, GetxattrIn, GetxattrOut, Kstatfs, LinkIn, LkIn, LkOut, LseekIn, LseekOut, MkdirIn,
-    MknodIn, Opcode, OpenIn, OpenOut, READ_LOCKOWNER, RELEASE_FLOCK_UNLOCK, RELEASE_FLUSH, ReadIn,
-    ReleaseIn, Rename2In, RenameIn, SetattrIn, SetattrValid, SetxattrIn, WRITE_CACHE,
-    WRITE_LOCKOWNER, WriteIn, WriteOut, stat64,
+    GetattrIn, GetxattrIn, GetxattrOut, IoctlIn, IoctlOut, Kstatfs, LinkIn, LkIn, LkOut, LseekIn,
+    LseekOut, MkdirIn, MknodIn, Opcode, OpenIn, OpenOut, PollIn, PollOut, READ_LOCKOWNER,
+    RELEASE_FLOCK_UNLOCK, RELEASE_FLUSH, ReadIn, ReleaseIn, Rename2In, RenameIn, SetattrIn,
+    SetattrValid, SetxattrIn, WRITE_CACHE, WRITE_LOCKOWNER, WriteIn, WriteOut, stat64,
 };
 use fuse_backend_rs::api::filesystem::{
-    Context, DirEntry as FuseDirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply,
+    Context, DirEntry as FuseDirEntry, Entry, FileSystem, GetxattrReply, IoctlData, ListxattrReply,
     ZeroCopyReader, ZeroCopyWriter,
 };
+use fuse_backend_rs::api::server::Server;
 use fuse_backend_rs::file_buf::FileVolatileSlice;
 use fuse_backend_rs::file_traits::FileReadWriteVolatile;
-use fuse_backend_rs::transport::FuseSession;
+use fuse_backend_rs::transport::{FuseBuf, FuseDevWriter, FuseSession, Reader};
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use tokio::runtime::Handle;
 use zulufs_client::FuseInvalidator;
@@ -747,7 +748,7 @@ fn dispatch_fs_opcode(
             };
             match reply {
                 GetxattrReply::Value(val) => {
-                    if val.len() > payload.len() {
+                    if val.len() > arg.size as usize || val.len() > payload.len() {
                         return Err(io::Error::from_raw_os_error(libc::ERANGE));
                     }
                     payload[..val.len()].copy_from_slice(&val);
@@ -766,7 +767,7 @@ fn dispatch_fs_opcode(
             let arg: GetxattrIn = read_op_in(op_in, op_in_len)?;
             match fs.listxattr(&ctx, nodeid, arg.size)? {
                 ListxattrReply::Names(val) => {
-                    if val.len() > payload.len() {
+                    if val.len() > arg.size as usize || val.len() > payload.len() {
                         return Err(io::Error::from_raw_os_error(libc::ERANGE));
                     }
                     payload[..val.len()].copy_from_slice(&val);
@@ -790,6 +791,60 @@ fn dispatch_fs_opcode(
             let arg: BmapIn = read_op_in(op_in, op_in_len)?;
             let block = fs.bmap(&ctx, nodeid, arg.block, arg.blocksize)?;
             write_pod(payload, &BmapOut { block })
+        }
+        x if x == Opcode::Ioctl as u32 => {
+            let arg: IoctlIn = read_op_in(op_in, op_in_len)?;
+            let in_size = arg.in_size as usize;
+            if in_size > req_payload_len {
+                return Err(io::Error::from_raw_os_error(libc::ENOTTY));
+            }
+            let in_copy = (in_size > 0).then(|| payload[..in_size].to_vec());
+            let ioctl_in = IoctlData {
+                result: 0,
+                data: in_copy.as_deref(),
+            };
+            let res = fs.ioctl(
+                &ctx,
+                nodeid,
+                arg.fh,
+                arg.flags,
+                arg.cmd,
+                ioctl_in,
+                arg.out_size,
+            )?;
+            let out_hdr = IoctlOut {
+                result: res.result,
+                flags: 0,
+                in_iovs: 0,
+                out_iovs: 0,
+            };
+            let hdr_n = write_pod(payload, &out_hdr)?;
+            if let Some(out_bytes) = res.data {
+                if out_bytes.len() > arg.out_size as usize
+                    || hdr_n.saturating_add(out_bytes.len()) > payload.len()
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                }
+                payload[hdr_n..hdr_n + out_bytes.len()].copy_from_slice(out_bytes);
+                Ok(hdr_n + out_bytes.len())
+            } else {
+                Ok(hdr_n)
+            }
+        }
+        x if x == Opcode::Poll as u32 => {
+            let arg: PollIn = read_op_in(op_in, op_in_len)?;
+            let revents = fs.poll(&ctx, nodeid, arg.fh, arg.kh, arg.flags, arg.events)?;
+            write_pod(
+                payload,
+                &PollOut {
+                    revents,
+                    padding: 0,
+                },
+            )
+        }
+        x if x == Opcode::NotifyReply as u32 => {
+            fs.notify_reply()?;
+            Ok(0)
         }
         x if x == Opcode::Fallocate as u32 => {
             let arg: FallocateIn = read_op_in(op_in, op_in_len)?;
@@ -1125,23 +1180,67 @@ fn run_per_cpu_uring_queue(
     // inside `io_uring_enter`: valid registrations return `-EIOCBQUEUED` (staying parked or
     // completing with `res == 0` if a VFS op was already queued), whereas rejected commands
     // (`-EOPNOTSUPP`, `-EINVAL`, `-ENOMEM`, `-EAGAIN`) immediately post a negative CQE.
+    // Resubmit transient `-EINTR`/`-EAGAIN` slot CQEs before signaling `startup_tx` so
+    // `fc->ring->queues[qid]` is guaranteed registered before the startup barrier unblocks.
     let mut initial_cqes: Vec<(u64, i32)> = Vec::new();
-    {
-        let cq = ring.completion();
-        for cqe in cq {
-            initial_cqes.push((cqe.user_data(), cqe.result()));
+    let mut register_retry_round = 0u32;
+    loop {
+        let mut retry_slots: Vec<usize> = Vec::new();
+        let mut fatal_errno: Option<i32> = None;
+        {
+            let cq = ring.completion();
+            for cqe in cq {
+                let ud = cqe.user_data();
+                let res = cqe.result();
+                if ud != USER_DATA_WAKE_EVENTFD && res < 0 {
+                    if (res == -libc::EINTR || res == -libc::EAGAIN)
+                        && register_retry_round < URING_SUBMIT_MAX_EAGAIN_RETRIES
+                    {
+                        retry_slots.push(ud as usize);
+                        continue;
+                    }
+                    if fatal_errno.is_none() {
+                        fatal_errno = Some(-res);
+                    }
+                    continue;
+                }
+                initial_cqes.push((ud, res));
+            }
         }
-    }
-    for &(_ud, res) in &initial_cqes {
-        if res < 0 && res != -libc::EINTR && res != -libc::EAGAIN {
+        if let Some(errno) = fatal_errno {
             if fixed_buf_index.is_some() {
                 let _ = ring.submitter().unregister_buffers();
             }
             let _ = ring.submitter().unregister_files();
-            let os_err = io::Error::from_raw_os_error(-res);
+            let os_err = io::Error::from_raw_os_error(errno);
             let _ = startup_tx.send(Err(ZulufsError::UnsupportedOperation(format!(
-                "FUSE_URING qid={qid} FUSE_IO_URING_CMD_REGISTER rejected by kernel: {os_err} (errno={})",
-                -res
+                "FUSE_URING qid={qid} FUSE_IO_URING_CMD_REGISTER rejected by kernel: {os_err} (errno={errno})"
+            ))));
+            return;
+        }
+        if retry_slots.is_empty() {
+            break;
+        }
+        register_retry_round += 1;
+        {
+            let mut sq = ring.submission();
+            for slot_idx in retry_slots {
+                if slot_idx < entries.len() {
+                    let sqe =
+                        build_register_sqe(qid, slot_idx, &mut entries[slot_idx], fixed_buf_index);
+                    // SAFETY: `entries[slot_idx]` and `arena` outlive `ring`.
+                    let _ = unsafe { sq.push(&sqe) };
+                }
+            }
+        }
+        if let Err(err) = submit_with_retry(&ring, 0) {
+            if fixed_buf_index.is_some() {
+                let _ = ring.submitter().unregister_buffers();
+            }
+            let _ = ring.submitter().unregister_files();
+            let _ = startup_tx.send(Err(ZulufsError::Io(io::Error::new(
+                err.kind(),
+                format!("FUSE_URING qid={qid} REGISTER retry submit failed: {err}"),
             ))));
             return;
         }
@@ -1205,7 +1304,7 @@ fn run_per_cpu_uring_queue(
                 continue;
             }
 
-            if res == 0 {
+            if res >= 0 {
                 let slot = &mut entries[slot_idx];
                 // SAFETY: Kernel transferred exclusive ownership of slot `slot_idx` (`FRRS_USERSPACE`)
                 // upon posting CQE `res == 0`; `header_ptr` and `payload_ptr` remain exclusively owned
@@ -1310,7 +1409,9 @@ fn run_per_cpu_uring_queue(
 
 /// Auxiliary `/dev/fuse` poll-loop draining `FUSE_FORGET`, `FUSE_BATCH_FORGET`, and
 /// `FUSE_INTERRUPT` packets queued onto `fiq` (`fs/fuse/dev_uring.c:fuse_io_uring_ops.send_forget`)
-/// so kernel `struct fuse_forget_link` allocations never accumulate across dentry evictions.
+/// so kernel `struct fuse_forget_link` allocations never accumulate across dentry evictions, while
+/// dispatching any fallback `/dev/fuse` packet (`FUSE_DESTROY` or pre-`fuse_uring_ready` background
+/// requests) through [`Server`] so no `fpq->processing` waiter can ever stall in `D`-state.
 fn run_forget_drain_loop(
     forget_fuse_fd: OwnedFd,
     fs: Arc<ZulufsFuseFs>,
@@ -1321,6 +1422,7 @@ fn run_forget_drain_loop(
     let fuse_raw = forget_fuse_fd.as_raw_fd();
     let wake_raw = wake_fd.as_raw_fd();
     let mut buf = vec![0u8; read_buf_size];
+    let mut fallback_server: Option<(Server<Arc<ZulufsFuseFs>>, Vec<u8>)> = None;
 
     while !stopping.load(Ordering::Acquire) {
         let mut pfds = [
@@ -1363,7 +1465,11 @@ fn run_forget_drain_loop(
                 unsafe { libc::read(fuse_raw, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                // `fs/fuse/dev.c:fuse_dev_do_read` returns `ENOENT` when an operation was
+                // interrupted during dequeue; retry `read()` rather than exiting the drainer!
+                if err.raw_os_error() == Some(libc::ENOENT)
+                    || err.kind() == io::ErrorKind::Interrupted
+                {
                     continue;
                 }
                 if err.kind() == io::ErrorKind::WouldBlock {
@@ -1371,12 +1477,16 @@ fn run_forget_drain_loop(
                 }
                 return;
             }
+            if n == 0 {
+                // EOF on `/dev/fuse` — exit cleanly rather than busy-spinning on `poll(POLLIN)`.
+                return;
+            }
             let n = n as usize;
             if n < size_of::<FuseWireInHeader>() {
                 break;
             }
             let in_hdr = FuseWireInHeader::from_ne_slice(&buf[..40]);
-            let ctx = Context {
+            let mut ctx = Context {
                 uid: in_hdr.uid,
                 gid: in_hdr.gid,
                 pid: in_hdr.pid as libc::pid_t,
@@ -1384,29 +1494,44 @@ fn run_forget_drain_loop(
             let body = &buf[40..n];
             match in_hdr.opcode {
                 FUSE_OPCODE_FORGET if body.len() >= size_of::<ForgetIn>() => {
-                    // SAFETY: `body.len() >= size_of::<ForgetIn>()`.
-                    let arg = unsafe { ptr::read_unaligned(body.as_ptr().cast::<ForgetIn>()) };
-                    fs.forget(&ctx, in_hdr.nodeid, arg.nlookup);
+                    if fs.id_remap(&mut ctx).is_ok() {
+                        // SAFETY: `body.len() >= size_of::<ForgetIn>()`.
+                        let arg = unsafe { ptr::read_unaligned(body.as_ptr().cast::<ForgetIn>()) };
+                        fs.forget(&ctx, in_hdr.nodeid, arg.nlookup);
+                    }
                 }
                 FUSE_OPCODE_BATCH_FORGET if body.len() >= size_of::<BatchForgetIn>() => {
-                    // SAFETY: `body.len() >= size_of::<BatchForgetIn>()`.
-                    let arg = unsafe { ptr::read_unaligned(body.as_ptr().cast::<BatchForgetIn>()) };
-                    let rest = &body[size_of::<BatchForgetIn>()..];
-                    let max_items = rest.len() / size_of::<ForgetOne>();
-                    let count = (arg.count as usize).min(max_items);
-                    let mut items = Vec::with_capacity(count);
-                    for idx in 0..count {
-                        let base = idx * size_of::<ForgetOne>();
-                        // SAFETY: `base + size_of::<ForgetOne>() <= rest.len()`.
-                        let one = unsafe {
-                            ptr::read_unaligned(rest[base..].as_ptr().cast::<ForgetOne>())
-                        };
-                        items.push((one.nodeid, one.nlookup));
+                    if fs.id_remap(&mut ctx).is_ok() {
+                        // SAFETY: `body.len() >= size_of::<BatchForgetIn>()`.
+                        let arg =
+                            unsafe { ptr::read_unaligned(body.as_ptr().cast::<BatchForgetIn>()) };
+                        let rest = &body[size_of::<BatchForgetIn>()..];
+                        let max_items = rest.len() / size_of::<ForgetOne>();
+                        let count = (arg.count as usize).min(max_items);
+                        let mut items = Vec::with_capacity(count);
+                        for idx in 0..count {
+                            let base = idx * size_of::<ForgetOne>();
+                            // SAFETY: `base + size_of::<ForgetOne>() <= rest.len()`.
+                            let one = unsafe {
+                                ptr::read_unaligned(rest[base..].as_ptr().cast::<ForgetOne>())
+                            };
+                            items.push((one.nodeid, one.nlookup));
+                        }
+                        fs.batch_forget(&ctx, items);
                     }
-                    fs.batch_forget(&ctx, items);
                 }
                 FUSE_OPCODE_INTERRUPT => {}
-                _ => {}
+                _ => {
+                    let (srv, write_buf) = fallback_server.get_or_insert_with(|| {
+                        (Server::new(Arc::clone(&fs)), vec![0u8; read_buf_size])
+                    });
+                    if let (Ok(reader), Ok(writer)) = (
+                        Reader::<()>::from_fuse_buffer(FuseBuf::new(&mut buf[..n])),
+                        FuseDevWriter::<()>::new(fuse_raw, write_buf),
+                    ) {
+                        let _ = srv.handle_message(reader, writer.into(), None, None);
+                    }
+                }
             }
         }
     }
