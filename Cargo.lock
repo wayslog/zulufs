@@ -2123,6 +2123,7 @@ name = "zulufs-fuse"
 version = "0.1.0"
 dependencies = [
  "fuse-backend-rs",
+ "io-uring",
  "libc",
  "parking_lot",
  "serde",

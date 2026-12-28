@@ -57,7 +57,7 @@ flowchart TD
     L2_STOR["L2: zulufs-storage<br/>(三级 ChunkEngine / CRAQ / Tier-0 DRAM Ring)"]
     L2_USRBIO["L2: zulufs-usrbio<br/>(会话隔离 /dev/shm IPC，支持 --no-default-features 轻量客户端)"]
     L3_CLI["L3: zulufs-client<br/>(RouterCache / SessionAgent / HedgedReader / ChunkKvClient / L1 缓存)"]
-    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / CoherenceBus / SCM_RIGHTS 热升级 / FUSE_URING 守卫)"]
+    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / Linux 6.14+ FUSE_OVER_IO_URING / CoherenceBus / SCM_RIGHTS 热升级)"]
     L4_BIN["L4: zulufs-cli<br/>(zulufs / zulufs-meta / zulufs-storage / zulufs-mount / zulufs-csi)"]
     L4_FD["Standalone: zulufs-fd-holder<br/>(<300 行纯 libc /dev/fuse FD 托管进程)"]
     L4_PY["Python SDK: bindings/zulufs-py<br/>(PyO3 零拷贝客户端，仅链 zulufs-common + zulufs-usrbio)"]
@@ -93,7 +93,7 @@ flowchart TD
 | L2 | `crates/zulufs-storage` | 单盘 `StorageTarget`、三级 `ChunkEngine`、CRAQ 复制、自愈巡检与 `Tier-0 DRAM Ring` |
 | L2 | `crates/zulufs-usrbio` | `/dev/shm` 会话隔离 IPC、`SCM_RIGHTS` 握手、水印式 `QuarantineQueue`（支持无 daemon 轻量客户端模式） |
 | L3 | `crates/zulufs-client` | `ZulufsClient`、`RouterCache`、`SessionAgent`、`HedgedReader`、`CheckpointWriter`、`ChunkKvClient`、本地 NVMe L1 缓存 |
-| L4 | `crates/zulufs-fuse` | `ZulufsVfs`、Linux `fuse-backend-rs` 挂载、`CoherenceBus`、`SIGHUP` 热升级协调器与 `FUSE_URING` 互斥检查 |
+| L4 | `crates/zulufs-fuse` | `ZulufsVfs`、Linux `/dev/fuse` (`fuse-backend-rs`) 与原生 `6.14+` `FUSE_OVER_IO_URING` 每核传输驱动、`CoherenceBus`、`SIGHUP` 热升级协调器 |
 | L4 | `crates/zulufs-cli` | 5 个核心服务端/客户端/管理二进制与 4D 验收压测套件 |
 | 独立 | `crates/zulufs-fd-holder` | 仅依赖 `libc` 的 `< 300` 行 `/dev/fuse` FD 托管伴生进程 |
 | 绑定 | `bindings/zulufs-py` | PyO3 零拷贝 `fork()`-safe Python SDK（`ZulufsClient` / `ZulufsDataset` / `ZulufsStorageWriter` / `ZulufsKvConnector`） |
@@ -127,7 +127,7 @@ flowchart TD
 - **Linux 生产特性依赖（可选）**：
   - `libfuse3-dev`、`fuse3`（POSIX FUSE 挂载）
   - `libibverbs-dev`、`librdmacm-dev`、`rdma-core`、`ibverbs-providers`（RDMA Verbs）
-  - Linux Kernel `>= 5.10`（`io_uring`）；启用 `--fuse-uring` 需 Linux Kernel `>= 6.14`
+  - Linux Kernel `>= 5.10`（`io_uring`）；启用 `--fuse-uring` 需 Linux Kernel `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）
 
 ### 安装系统依赖
 
@@ -282,6 +282,21 @@ zulufs-mount \
 ```
 
 > **`< 50 ms` `SIGHUP` 无损热升级**：新版本二进制以 `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` 与相同的 `--fd-holder-sock` / `--handoff-marker` 启动为 Standby 实例，随后向旧进程发送 `kill -HUP <old_pid>`，即可通过 Start-Before-Drain + `SCM_RIGHTS` 无缝交接 `/dev/fuse` 与活跃 `USRBIO Session`。
+
+若宿主机运行 Linux `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）并希望开启原生每核 `FUSE_OVER_IO_URING` 高 IOPS 模式（与 `--fd-holder-sock` / 热升级套接字互斥，`ADR-0007`）：
+
+```bash
+zulufs-mount \
+  --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
+  --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --mountpoint /mnt/zulufs \
+  --fuse-uring \
+  --fuse-uring-queue-depth 8 \
+  --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
+  --l1-cache-mb 4096 \
+  --negative-dentry-ttl-ms 3000 \
+  --ready-file /var/run/zulufs/mount.ready
+```
 
 ### 3. 集群运维与内置压测 (`zulufs` CLI)
 
@@ -461,8 +476,10 @@ cargo test --workspace
 
 ## 注意事项
 
-1. **`--fuse-uring` 与 `--fd-holder-sock` 严格互斥（`ADR-0007`）**
-   - Linux `>= 6.14` 的 `FUSE_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
+1. **`--fuse-uring` 原生每核 `FUSE_OVER_IO_URING` 驱动、快速失败保护与 `--fd-holder-sock` 严格互斥（`ADR-0007`）**
+   - 启用 `zulufs-mount --mountpoint <DIR> --fuse-uring`（可通过 `--fuse-uring-queue-depth <N>` 调整每核队列深度，默认 `8`）时，`zulufs-fuse` 绕过 `fuse-backend-rs` 的 `/dev/fuse` 字节流循环，先在 `FUSE_INIT` 握手阶段协商 `FUSE_INIT_EXT` 与 `init_out.flags2` 中的 `FUSE_OVER_IO_URING`，随后按宿主机 `num_possible_cpus()` 启动每核 `IORING_SETUP_SQE128` 环，在页对齐预注册 `[fuse_uring_req_header, payload]` 缓冲区上通过 `IORING_OP_URING_CMD`（`FUSE_IO_URING_CMD_REGISTER` / `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`）直接将请求分发至 `ZulufsFuseFs`。
+   - 若宿主内核 `< 6.14`、未编译 `CONFIG_FUSE_IO_URING=y`、未开启 `/sys/module/fuse/parameters/enable_uring=Y` 或拒绝 `FUSE_IO_URING_CMD_REGISTER`，`zulufs-mount --fuse-uring` 会在启动期立即报错卸载并退出，**绝不静默退回标准 `/dev/fuse`**。
+   - Linux `>= 6.14` 的 `FUSE_OVER_IO_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的进程私有 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock` / `--standby-upgrade-sock` / `--outgoing-upgrade-sock` / `--handoff-marker`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖节点维护窗口或 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
 2. **`zulufs-storage serve` 必须配置 `--meta-addrs` 与跨主机副本拓扑**
    - 若省略 `--meta-addrs`，存储节点的 `Target Lease` 将始终处于过期状态，所有 `Read-Any` 读请求都会被安全拒绝以防止网络分区下的脑裂脏读。
    - 默认 `PlacementConfig` 副本数为 `3`，生产集群至少需要注册 3 个具备不同 `--host-id` 的活跃 `Storage Target` 才能正常分配新的三副本 `CRAQ Chain`。

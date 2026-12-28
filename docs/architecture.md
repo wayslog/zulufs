@@ -415,6 +415,12 @@ flowchart TD
 1. **计划内 `Start-Before-Drain` 双平面优雅热升级**：首次挂载标准 `/dev/fuse` 时，`zulufs-mount-pod` 通过 UNIX Socket（`SCM_RIGHTS`）将 `/dev/fuse` `fd` 备份给极简 `zulufs-fd-holder`。滚动升级时，**新版 Mount Daemon 先以待命态启动，在后台（`0 ms` 业务停顿）同步完成自身缓冲池与旧进程通过 `SCM_RIGHTS` 提前复制的多容器活跃 `USRBIO Session` `shm_fd`（`4–8+ GiB` `/dev/shm`）的 `ibv_reg_mr` 内存锁页注册、预建连与路由表拉取**，就绪后才通知旧进程排空在途 `USRBIO` 与 `fpq->processing` 请求、续满一次 `ClientSessionLease`、落盘句柄/游标/锁状态，并将 `/dev/fuse` 与活跃会话 `session_sock_fd` + 环游标一次性过户（`< 50 ms` 完成接管，稳守 `3.5 s` 会话租约，上百个 PyTorch 子进程全程零断连、切流期零 `ibv_reg_mr`；同时保留 `RING_FLAG_DAEMON_UPGRADING` 兜底建连半途的新会话）。
 2. **意外崩溃快速失败保护（严防内核 `D` 状态死锁）**：若旧 Mount Pod 遭遇 `SIGKILL` / OOM / Panic 非正常退出（未写优雅交接标记，内核 `fpq->processing` 残留无法重放的在途请求），`zulufs-fd-holder` 检测到异常退出后**立即主动关闭所持 `/dev/fuse` `fd`**，放行内核 `fuse_abort_conn()` 让受影响调用快速报错重试，绝不让宿主机业务线程永久卡死在不可杀的 `TASK_UNINTERRUPTIBLE` (`D`) 状态。（注：开启 Linux 6.14 `FUSE_URING` 模式时队列与进程私有 `io_uring` 绑定，不启用跨进程 `SCM_RIGHTS` 换环）。
 
+### 原生 Linux 6.14+ `FUSE_OVER_IO_URING` 每核传输驱动（`--fuse-uring`）
+当宿主运行于 Linux `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）并通过 `zulufs-mount --mountpoint <DIR> --fuse-uring` 挂载时，`crates/zulufs-fuse` 启动原生 `FUSE_OVER_IO_URING`（FUSE ABI `7.42`）传输层替代传统 `/dev/fuse` 多线程 `read`/`write`：
+1. **`FUSE_INIT` `flags2` 强协商与快速失败（零静默回退）**：首次在 `/dev/fuse` 上完成 `FUSE_INIT` 握手时严格校验内核是否通告 `FUSE_INIT_EXT` 与 `FUSE_OVER_IO_URING`（`flags2` bit `9`），并在 `init_out.flags2` 中回显 `FUSE_OVER_IO_URING`；若宿主内核未回显该标志或后续 `FUSE_IO_URING_CMD_REGISTER` 被拒绝，守护进程立即向内核返回错误、卸载挂载点并以非零状态退出，绝不静默降级至 `/dev/fuse`。
+2. **覆盖 `num_possible_cpus()` 的每核 `SQE128` 环与预注册缓冲池**：严格对齐 `fs/fuse/dev_uring.c:is_ring_ready()` 门禁，按 `/sys/devices/system/cpu/possible`（回退 `_SC_NPROCESSORS_CONF`）为每个 `qid` 启动独立绑核线程与 `IORING_SETUP_SQE128` `io_uring` 实例，将 `/dev/fuse` 注册为固定文件槽 `0`（`IOSQE_FIXED_FILE`），为每队列分配连续页对齐 `[fuse_uring_req_header (4 KiB), payload (>= 1 MiB)]` 匿名映射区（尽力执行 `io_uring_register_buffers` 锁页加速），并发出 `IORING_OP_URING_CMD`（`FUSE_IO_URING_CMD_REGISTER` 与 `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`）零额外拷贝直调 `ZulufsFuseFs`。
+3. **辅助通道协同与 `ADR-0007` 互斥守卫**：保留独立 `FORGET`/`BATCH_FORGET`/`INTERRUPT` 轮询排空线程（适配 `fuse_io_uring_ops.send_forget` 防止内核 `fuse_forget_link` 累积）与 `KernelFuseNotifier` 正向失效写线程，并在 CLI 与运行时双层拒绝 `--fd-holder-sock` 及 `SIGHUP` 热交接套接字。
+
 ---
 
 ## 8. 分级持久性策略（`DurabilityPolicy`）、轻量 Chunk KV 直通与全语义 POSIX 兼容机制

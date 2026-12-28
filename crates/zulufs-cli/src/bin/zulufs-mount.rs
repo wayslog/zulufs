@@ -20,8 +20,9 @@ use zulufs_cli::init_cli_tracing;
 use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HostId, TargetId};
 use zulufs_fuse::{
-    FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator, UsrbioBridgeConfig,
-    UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig, validate_fuse_uring_options,
+    DEFAULT_FUSE_URING_QUEUE_DEPTH, FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator,
+    UsrbioBridgeConfig, UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig,
+    validate_fuse_uring_mount_options,
 };
 use zulufs_io::IoDriver;
 use zulufs_kv::MemoryEngine;
@@ -74,9 +75,12 @@ struct MountCli {
     /// Optional path to CRC32C-verified `GracefulHandoffMarker` file for `SIGHUP` upgrade handoff.
     #[arg(long)]
     handoff_marker: Option<PathBuf>,
-    /// Enable optional Linux 6.14+ `FUSE_URING` transport (mutually exclusive with `--fd-holder-sock`, `ADR-0007`).
+    /// Enable optional Linux 6.14+ `FUSE_OVER_IO_URING` transport (mutually exclusive with `--fd-holder-sock`, `ADR-0007`).
     #[arg(long, default_value_t = false)]
     fuse_uring: bool,
+    /// Per-CPU `io_uring` submission queue depth when `--fuse-uring` is enabled (`1..=1024`).
+    #[arg(long, default_value_t = DEFAULT_FUSE_URING_QUEUE_DEPTH)]
+    fuse_uring_queue_depth: u32,
     /// Boot a self-contained in-process Meta + Storage test cluster (for out-of-process SDK tests).
     #[arg(long, default_value_t = false)]
     embedded_test_cluster: bool,
@@ -212,7 +216,21 @@ async fn main() -> ExitCode {
     init_cli_tracing();
     let args = MountCli::parse();
 
-    if let Err(err) = validate_fuse_uring_options(args.fuse_uring, args.fd_holder_sock.as_deref()) {
+    if args.fuse_uring && args.handoff_marker.is_some() {
+        eprintln!(
+            "zulufs-mount option error: invalid argument: --fuse-uring is mutually exclusive with --handoff-marker (ADR-0007): FUSE_OVER_IO_URING rings cannot be transferred across SIGHUP upgrades"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = validate_fuse_uring_mount_options(
+        args.fuse_uring,
+        args.mountpoint.as_deref(),
+        args.fd_holder_sock.as_deref(),
+        args.standby_upgrade_sock.as_deref(),
+        args.outgoing_upgrade_sock.as_deref(),
+        args.fuse_uring_queue_depth,
+    ) {
         eprintln!("zulufs-mount option error: {err}");
         return ExitCode::FAILURE;
     }
@@ -374,6 +392,27 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+        } else if args.fuse_uring {
+            match zulufs_fuse::mount_and_serve_fuse_uring(
+                Arc::clone(&vfs),
+                mp,
+                zulufs_fuse::FuseUringConfig::with_queue_depth(args.fuse_uring_queue_depth),
+                tokio::runtime::Handle::current(),
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!(
+                        "zulufs-mount failed to mount FUSE_OVER_IO_URING at {}: {e}",
+                        mp.display()
+                    );
+                    daemon.shutdown().await;
+                    client.shutdown();
+                    if let Some(emb) = embedded {
+                        emb.shutdown().await;
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
         } else {
             match zulufs_fuse::mount_and_serve_fuse(
                 Arc::clone(&vfs),
@@ -444,6 +483,20 @@ async fn main() -> ExitCode {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(err) = fuse_handle.as_ref().and_then(|h| h.fatal_error()) {
+        eprintln!("zulufs-mount fatal FUSE transport error before ready, aborting mount: {err}");
+        if let Some(h) = fuse_handle {
+            let _ = h.unmount();
+        }
+        daemon.shutdown().await;
+        client.shutdown();
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref rf) = args.ready_file
         && let Err(e) = write_ready_file_atomic(rf)
     {
@@ -463,8 +516,30 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    #[cfg(target_os = "linux")]
+    let mut exit_code = ExitCode::SUCCESS;
+    #[cfg(not(target_os = "linux"))]
+    let exit_code = ExitCode::SUCCESS;
+
     loop {
+        #[cfg(target_os = "linux")]
+        let sig = tokio::select! {
+            sig = wait_for_daemon_signal() => sig,
+            err = async {
+                if let Some(ref h) = fuse_handle {
+                    h.wait_fatal_error().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                eprintln!("zulufs-mount fatal FUSE transport error, aborting mount: {err}");
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let sig = wait_for_daemon_signal().await;
+
         if sig == DaemonSignal::Shutdown {
             break;
         }
@@ -568,5 +643,5 @@ async fn main() -> ExitCode {
     if let Some(emb) = embedded {
         emb.shutdown().await;
     }
-    ExitCode::SUCCESS
+    exit_code
 }
