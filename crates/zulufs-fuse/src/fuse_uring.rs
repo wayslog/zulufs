@@ -1303,7 +1303,6 @@ impl FuseUringTeardownState {
                 }
             }
         };
-        let _ = self.fatal_tx.send(Some(recorded));
 
         let (first_abort, notifier, immediate_target) = {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -1319,6 +1318,16 @@ impl FuseUringTeardownState {
         };
 
         self.stopping.store(true, Ordering::Release);
+        // `send_if_modified` retains the value even when `receiver_count() == 0`, unlike `send()`.
+        self.fatal_tx.send_if_modified(|slot| {
+            if slot.is_some() {
+                false
+            } else {
+                *slot = Some(recorded);
+                true
+            }
+        });
+
         if first_abort {
             if let Some(conn_id) = self.fuse_conn_id {
                 try_abort_fuse_connection_via_fusectl(conn_id);
@@ -2060,6 +2069,9 @@ impl FuseUringRuntime {
 
     pub(crate) async fn wait_fatal_error(&self) -> Arc<ZulufsError> {
         let mut rx = self.teardown.subscribe_fatal();
+        if let Some(err) = self.teardown.fatal_error() {
+            return err;
+        }
         loop {
             if let Ok(guard) = rx.wait_for(|e| e.is_some()).await
                 && let Some(err) = guard.as_ref()
@@ -3117,5 +3129,73 @@ mod tests {
             parse_fuse_conn_id_from_mountinfo(mountinfo, Path::new("/mnt/missing")),
             None
         );
+    }
+
+    #[test]
+    fn wait_fatal_error_resolves_when_fatal_occurs_with_zero_subscribers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let queue_wake_fds = Arc::new(vec![Arc::new(EventFd::new().expect("q0 eventfd"))]);
+        let forget_wake_fd = Arc::new(EventFd::new().expect("forget eventfd"));
+        let teardown = FuseUringTeardownState::new(
+            None,
+            Arc::clone(&queue_wake_fds),
+            Arc::clone(&forget_wake_fd),
+        );
+
+        let notify_guard = teardown.register_fd_holder();
+        let (_kern_notify, daemon_notify) = UnixStream::pair().expect("notify pair");
+        let (notifier, notify_thread) =
+            KernelFuseNotifier::try_start_with_exit_hook(OwnedFd::from(daemon_notify), move || {
+                drop(notify_guard)
+            })
+            .expect("start notifier");
+
+        let abort_count = Arc::new(AtomicUsize::new(0));
+        let abort_count_c = Arc::clone(&abort_count);
+        teardown
+            .install_live_target(
+                Arc::clone(&notifier),
+                UringAbortTarget::Callback(Box::new(move || {
+                    abort_count_c.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+            .expect("install live target");
+
+        let runtime = FuseUringRuntime {
+            teardown: Arc::clone(&teardown),
+            forget_thread: None,
+            queue_threads: Vec::new(),
+            queue_count: 1,
+        };
+        let handle = FuseMountHandle::from_uring_runtime(notifier, notify_thread, runtime);
+
+        assert_eq!(teardown.fatal_tx.receiver_count(), 0);
+        teardown.trigger_fatal(ZulufsError::Io(io::Error::from_raw_os_error(libc::EIO)));
+
+        // Verify `fatal_tx` itself retained the error even though 0 receivers existed at send time.
+        let rx = teardown.subscribe_fatal();
+        assert!(
+            rx.borrow()
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("Input/output error")),
+            "fatal_tx must retain fatal error with zero subscribers"
+        );
+        drop(rx);
+
+        let err = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), handle.wait_fatal_error())
+                .await
+                .expect("wait_fatal_error must resolve immediately without prior subscriber")
+        });
+        assert!(err.to_string().contains("Input/output error"));
+
+        handle.unmount().expect("unmount after fatal error");
+        assert_eq!(abort_count.load(Ordering::SeqCst), 1);
     }
 }
