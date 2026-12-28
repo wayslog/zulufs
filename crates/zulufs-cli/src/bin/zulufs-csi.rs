@@ -154,8 +154,16 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let bridge =
-                UsrbioClientBridge::new(Arc::clone(&client), UsrbioBridgeConfig::default());
+            let canonical_fuse_mp = fuse_mountpoint
+                .canonicalize()
+                .unwrap_or_else(|_| fuse_mountpoint.clone());
+            let bridge = UsrbioClientBridge::new(
+                Arc::clone(&client),
+                UsrbioBridgeConfig {
+                    mountpoint: Some(canonical_fuse_mp),
+                    ..UsrbioBridgeConfig::default()
+                },
+            );
             let daemon = match UsrbioDaemon::start(
                 UsrbioDaemonConfig::new(usrbio_sock),
                 Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,

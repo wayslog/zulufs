@@ -68,6 +68,7 @@ pub struct SessionIsolationCtx {
     pub client_pid: u32,
     pub mount_subpath: String,
     pub kv_namespace_id: KvNamespaceId,
+    pub readonly: bool,
 }
 
 /// Request-scoped tracker recording every storage [`EndpointAddr`] touched BEFORE dispatching any
@@ -206,6 +207,39 @@ pub enum UsrbioRequest {
         prefix_hash_128: u128,
         replicas: u8,
     },
+}
+
+impl UsrbioRequest {
+    /// Returns `true` if executing this request mutates POSIX filesystem state or `Chunk KV`.
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::Ping
+            | Self::Stat { .. }
+            | Self::Close { .. }
+            | Self::Fsync { .. }
+            | Self::PreadPath { .. }
+            | Self::PreadHandle { .. }
+            | Self::ReadRangesPath { .. }
+            | Self::ReadRangesInode { .. }
+            | Self::Readlink { .. }
+            | Self::ChunkKvGet { .. }
+            | Self::ChunkKvBatchGet { .. } => false,
+            Self::Open { write, trunc, .. } => *write || *trunc,
+            Self::Mkdir { .. }
+            | Self::Create { .. }
+            | Self::PwritePath { .. }
+            | Self::PwriteHandle { .. }
+            | Self::SealAndAtomicRename { .. }
+            | Self::Unlink { .. }
+            | Self::Rmdir { .. }
+            | Self::Rename { .. }
+            | Self::Symlink { .. }
+            | Self::Link { .. }
+            | Self::Truncate { .. }
+            | Self::ChunkKvPut { .. }
+            | Self::ChunkKvDelete { .. } => true,
+        }
+    }
 }
 
 /// Response returned by [`UsrbioBackend::handle_op`].
@@ -358,6 +392,7 @@ impl ActiveSession {
 struct BoundListenerScope {
     enforced_mount_subpath: String,
     enforced_kv_namespace_id: KvNamespaceId,
+    enforced_readonly: bool,
 }
 
 /// Node-shared Mount Daemon USRBIO server managing per-session isolated `/dev/shm` rings.
@@ -468,6 +503,25 @@ impl UsrbioDaemon {
         enforced_mount_subpath: String,
         enforced_kv_namespace_id: KvNamespaceId,
     ) -> Result<()> {
+        self.add_bound_listener_with_readonly(
+            sock_path,
+            enforced_mount_subpath,
+            enforced_kv_namespace_id,
+            false,
+        )
+    }
+
+    /// Registers an additional CSI / per-Pod UNIX listener at `sock_path` with daemon-enforced
+    /// `enforced_mount_subpath`, `enforced_kv_namespace_id`, and `enforced_readonly` (`ADR-0005`).
+    /// When `enforced_readonly` is `true`, all mutating POSIX and `Chunk KV` USRBIO operations
+    /// fail immediately with `PermissionDenied` (`EACCES`).
+    pub fn add_bound_listener_with_readonly(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        enforced_mount_subpath: String,
+        enforced_kv_namespace_id: KvNamespaceId,
+        enforced_readonly: bool,
+    ) -> Result<()> {
         if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -480,6 +534,7 @@ impl UsrbioDaemon {
         let scope = BoundListenerScope {
             enforced_mount_subpath,
             enforced_kv_namespace_id,
+            enforced_readonly,
         };
         let scope_for_map = scope.clone();
         let d = Arc::clone(self);
@@ -544,6 +599,24 @@ impl UsrbioDaemon {
                     path.clone(),
                     scope.enforced_mount_subpath.clone(),
                     scope.enforced_kv_namespace_id,
+                )
+            })
+            .collect()
+    }
+
+    /// Exports all registered per-Pod bound listener specs including read-only enforcement flags.
+    pub fn export_bound_listener_specs_with_readonly(
+        &self,
+    ) -> Vec<(PathBuf, String, KvNamespaceId, bool)> {
+        self.bound_listeners
+            .lock()
+            .iter()
+            .map(|(path, (scope, _))| {
+                (
+                    path.clone(),
+                    scope.enforced_mount_subpath.clone(),
+                    scope.enforced_kv_namespace_id,
+                    scope.enforced_readonly,
                 )
             })
             .collect()
@@ -689,6 +762,7 @@ impl UsrbioDaemon {
                 session_id: sess.ctx.session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -722,6 +796,7 @@ impl UsrbioDaemon {
                 session_id: sess.ctx.session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -752,6 +827,7 @@ impl UsrbioDaemon {
                 next_session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
                 ring_config: sess.ring_config,
                 sq_head: c.sq_head,
                 cq_tail: c.cq_tail,
@@ -865,6 +941,7 @@ impl UsrbioDaemon {
                     client_pid: cursor.client_pid,
                     mount_subpath: cursor.mount_subpath,
                     kv_namespace_id: KvNamespaceId(cursor.kv_namespace_id),
+                    readonly: cursor.readonly,
                 },
                 ring_config: cursor.ring_config,
                 shm: Arc::clone(&shm),
@@ -1090,9 +1167,13 @@ impl UsrbioDaemon {
             clamped_cfg.slab_size,
         )?;
         let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
-        let (eff_mount_subpath, eff_kv_namespace_id) = match enforced_scope {
-            Some(scope) => (scope.enforced_mount_subpath, scope.enforced_kv_namespace_id),
-            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id)),
+        let (eff_mount_subpath, eff_kv_namespace_id, eff_readonly) = match enforced_scope {
+            Some(scope) => (
+                scope.enforced_mount_subpath,
+                scope.enforced_kv_namespace_id,
+                scope.enforced_readonly,
+            ),
+            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id), false),
         };
         let mount_root_hash = ephemeral_block_xxh3_64(eff_mount_subpath.as_bytes());
         let shm = Arc::new(ShmRegion::create_isolated(
@@ -1110,6 +1191,7 @@ impl UsrbioDaemon {
                 client_pid: req.client_pid,
                 mount_subpath: eff_mount_subpath,
                 kv_namespace_id: eff_kv_namespace_id,
+                readonly: eff_readonly,
             },
             ring_config: clamped_cfg,
             shm: Arc::clone(&shm),
@@ -1499,13 +1581,19 @@ impl UsrbioDaemon {
             };
 
             let timeout = daemon.config.op_timeout;
-            let op_res = tokio::time::timeout(
-                timeout,
-                daemon
-                    .backend
-                    .handle_op(&sess.ctx, decoded, peers_for_task.clone()),
-            )
-            .await;
+            let op_res = if sess.ctx.readonly && decoded.is_mutating() {
+                Ok(Err(ZulufsError::PermissionDenied(
+                    "USRBIO session is bound to a read-only volume".into(),
+                )))
+            } else {
+                tokio::time::timeout(
+                    timeout,
+                    daemon
+                        .backend
+                        .handle_op(&sess.ctx, decoded, peers_for_task.clone()),
+                )
+                .await
+            };
 
             // Atomically claim `write_lease` from `in_flight_tasks`; if `task_id` was already
             // drained by disconnect cleanup, return immediately to prevent double-quarantine!

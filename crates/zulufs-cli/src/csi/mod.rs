@@ -17,8 +17,8 @@ pub use grpc::{
 #[cfg(target_os = "linux")]
 pub use mounter::LinuxMounter;
 pub use mounter::{
-    MountOps, UnsupportedMounter, default_platform_mounter, parse_mountinfo_has_target,
-    unescape_mountinfo_path,
+    MountOps, UnsupportedMounter, default_platform_mounter, mount_options_is_readonly,
+    parse_mountinfo_entry_options, parse_mountinfo_has_target, unescape_mountinfo_path,
 };
 pub use node::{
     CsiNodeConfig, CsiNodeService, NodePublishVolumeReq, NodeStageVolumeReq,
@@ -67,15 +67,18 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["persistentvolumes"]
-    verbs: ["get", "list", "watch", "create", "delete", "patch"]
+    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims/status"]
-    verbs: ["patch"]
+    verbs: ["update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses"]
+    resources: ["storageclasses", "csinodes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["events"]

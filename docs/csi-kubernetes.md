@@ -44,7 +44,7 @@ Supported `StorageClass.parameters`:
 | `NodeGetInfo` | Returns `--node-id`. |
 | `NodeGetCapabilities` | Advertises `STAGE_UNSTAGE_VOLUME`. |
 | `NodeStageVolume` | Validates `mountSubpath` (rejects traversal/absolute paths), verifies `<fuse_mountpoint>` is actively mounted via `/proc/self/mountinfo` (returning `Unavailable` if not mounted to prevent host rootfs writes), ensures `<fuse_mountpoint>/<mountSubpath>` exists, and Linux `mount --bind`s it onto `staging_target_path` (idempotent). |
-| `NodePublishVolume` | Verifies the shared `Mount Daemon` FUSE mountpoint is active, bind-mounts the staged/subpath directory onto the Pod's `target_path` (applying `MS_BIND \| MS_REMOUNT \| MS_RDONLY` when `readonly` or a read-only access mode is set), and injects a daemon-enforced bound `usrbio.sock` listener for `USRBIO Session` zero-copy access. |
+| `NodePublishVolume` | Verifies the shared `Mount Daemon` FUSE mountpoint is active and accessible, rejects symlinks at any component of `mountSubpath` or unrelated `staging_target_path` mounts, bind-mounts the staged/subpath directory onto the Pod's `target_path` (remounting `MS_BIND \| MS_REMOUNT \| MS_RDONLY` while preserving existing VFS flags when `readonly` or a read-only access mode is set), and injects a daemon-enforced bound `usrbio.sock` listener (enforcing `mount_subpath`, `kv_namespace_id`, and `readonly` on USRBIO ops). |
 | `NodeUnpublishVolume` | Cleanly unmounts `<target_path>/usrbio.sock`, stops and unlinks the host-local bound listener, unmounts `target_path`, and removes the empty mount directory (idempotent, including across CSI Node restarts). |
 | `NodeUnstageVolume` | Idempotently unmounts `staging_target_path` and removes the empty staging directory. |
 
@@ -58,9 +58,9 @@ Directly calling `bind(2)` on `<target_path>/usrbio.sock` after bind-mounting a 
 
 To avoid all three issues, `CsiNodeService::node_publish_volume_with_options` performs:
 
-1. Ensures `<fuse_mountpoint>/<mountSubpath>` exists and creates a 0-byte regular placeholder file `<fuse_mountpoint>/<mountSubpath>/usrbio.sock` (before any read-only remount).
-2. Bind-mounts `<staging_target_path>` (or `<fuse_mountpoint>/<mountSubpath>`) onto `<target_path>` via `libc::mount(..., MS_BIND, ...)` (plus `MS_BIND | MS_REMOUNT | MS_RDONLY` if `readonly`).
-3. Binds the per-Pod `UsrbioDaemon` listener on a short, deterministic host-local path inside `--pod-socket-dir` (`<pod_socket_dir>/<xxh3_64(target_path):016x>.sock`), stamped with daemon-enforced `mount_subpath` and `kv_namespace_id`.
+1. Ensures every component of `<fuse_mountpoint>/<mountSubpath>` is a real directory (rejecting intermediate or leaf symlinks) and creates a 0-byte regular placeholder file `<fuse_mountpoint>/<mountSubpath>/usrbio.sock` (before any read-only remount).
+2. Verifies any mounted `staging_target_path` actually refers to `<fuse_mountpoint>/<mountSubpath>` (preventing arbitrary host-mount or cross-tenant bind escapes), then bind-mounts it onto `<target_path>` via `libc::mount(..., MS_BIND, ...)` (plus `MS_BIND | MS_REMOUNT | MS_RDONLY` preserving existing VFS flags if `readonly`).
+3. Binds the per-Pod `UsrbioDaemon` listener on a short, deterministic host-local path inside `--pod-socket-dir` (`<pod_socket_dir>/<xxh3_64(target_path):016x>.sock`), stamped with daemon-enforced `mount_subpath`, `kv_namespace_id`, and `readonly` flag (rejecting mutating POSIX and `Chunk KV` USRBIO RPCs on read-only PVCs with `EACCES`).
 4. Single-file bind-mounts the host-local socket onto `<target_path>/usrbio.sock`.
 
 Inside the Pod:

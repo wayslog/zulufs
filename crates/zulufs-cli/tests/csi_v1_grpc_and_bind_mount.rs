@@ -29,9 +29,9 @@ use zulufs_cli::csi::{
     K8S_PVC_NAMESPACE_PARAM, MountOps, NodePublishVolumeReq, NodeStageVolumeReq,
     NodeUnpublishVolumeReq, POD_USRBIO_SOCK_FILENAME, VOLUME_CTX_DIR_INO,
     VOLUME_CTX_KV_NAMESPACE_ID, VOLUME_CTX_MOUNT_SUBPATH, VOLUME_CTX_VOLUMES_ROOT,
-    connect_unix_channel, normalize_unix_endpoint, parse_mountinfo_has_target,
-    render_kubernetes_manifests, serve_controller_unix, serve_node_unix, unescape_mountinfo_path,
-    validate_mount_subpath,
+    connect_unix_channel, mount_options_is_readonly, normalize_unix_endpoint,
+    parse_mountinfo_entry_options, parse_mountinfo_has_target, render_kubernetes_manifests,
+    serve_controller_unix, serve_node_unix, unescape_mountinfo_path, validate_mount_subpath,
 };
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HomeShardId, HostId, KvNamespaceId, Result, TargetId, ZulufsError};
@@ -120,6 +120,28 @@ impl MountOps for SymlinkBindMounter {
         Ok(self.active.lock().contains_key(target))
     }
 
+    fn is_bind_mount_of(&self, source: &Path, target: &Path) -> Result<bool> {
+        let active = self.active.lock();
+        let mut cur = target;
+        for _ in 0..8 {
+            let Some(m) = active.get(cur) else {
+                return Ok(false);
+            };
+            if m.source == source {
+                return Ok(true);
+            }
+            if m.source == cur {
+                return Ok(false);
+            }
+            cur = &m.source;
+        }
+        Ok(false)
+    }
+
+    fn mount_is_readonly(&self, target: &Path) -> Result<Option<bool>> {
+        Ok(self.active.lock().get(target).map(|m| m.readonly))
+    }
+
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
         let mut active = self.active.lock();
         if let Some(existing) = active.get_mut(target) {
@@ -182,6 +204,7 @@ struct RecordingMounter {
     active: Mutex<HashMap<PathBuf, ActiveMount>>,
     ops: Mutex<Vec<MountOpLog>>,
     fail_on_bind_target_suffix: Mutex<Option<String>>,
+    fail_on_unmount_target_suffix: Mutex<Option<String>>,
 }
 
 impl RecordingMounter {
@@ -203,6 +226,10 @@ impl RecordingMounter {
         *self.fail_on_bind_target_suffix.lock() = suffix.map(str::to_owned);
     }
 
+    fn set_fail_on_unmount_suffix(&self, suffix: Option<&str>) {
+        *self.fail_on_unmount_target_suffix.lock() = suffix.map(str::to_owned);
+    }
+
     fn ops(&self) -> Vec<MountOpLog> {
         self.ops.lock().clone()
     }
@@ -219,6 +246,28 @@ impl RecordingMounter {
 impl MountOps for RecordingMounter {
     fn is_mountpoint(&self, target: &Path) -> Result<bool> {
         Ok(self.active.lock().contains_key(target))
+    }
+
+    fn is_bind_mount_of(&self, source: &Path, target: &Path) -> Result<bool> {
+        let active = self.active.lock();
+        let mut cur = target;
+        for _ in 0..8 {
+            let Some(m) = active.get(cur) else {
+                return Ok(false);
+            };
+            if m.source == source {
+                return Ok(true);
+            }
+            if m.source == cur {
+                return Ok(false);
+            }
+            cur = &m.source;
+        }
+        Ok(false)
+    }
+
+    fn mount_is_readonly(&self, target: &Path) -> Result<Option<bool>> {
+        Ok(self.active.lock().get(target).map(|m| m.readonly))
     }
 
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
@@ -249,6 +298,13 @@ impl MountOps for RecordingMounter {
     }
 
     fn unmount(&self, target: &Path) -> Result<()> {
+        if let Some(ref suffix) = *self.fail_on_unmount_target_suffix.lock()
+            && target.to_string_lossy().ends_with(suffix.as_str())
+        {
+            return Err(ZulufsError::Io(std::io::Error::from_raw_os_error(
+                libc::EBUSY,
+            )));
+        }
         if self.active.lock().remove(target).is_some() {
             self.ops.lock().push(MountOpLog::Unmount {
                 target: target.to_path_buf(),
@@ -1697,6 +1753,10 @@ async fn csi_node_concurrent_same_target_returns_aborted() {
             Ok(target == self.shared_fuse)
         }
 
+        fn is_bind_mount_of(&self, _source: &Path, _target: &Path) -> Result<bool> {
+            Ok(false)
+        }
+
         fn bind_mount(&self, _source: &Path, target: &Path, _readonly: bool) -> Result<()> {
             if !target.to_string_lossy().ends_with(POD_USRBIO_SOCK_FILENAME)
                 && let Some(tx) = self.entered_tx.lock().take()
@@ -1826,6 +1886,26 @@ fn mountinfo_parser_subpath_validation_endpoint_and_manifests_cli() {
         None
     ));
 
+    // 1b. `/proc/self/mountinfo` VFS mount option & overmount parsing checks.
+    let overmount_info = "\
+36 25 0:31 / /var/lib/zulufs/mnt rw,nosuid,nodev,relatime shared:1 - fuse.zulufs zulufs rw
+41 36 0:31 /csi_vols/pvc-1 /var/lib/kubelet/pods/u1/mount rw,nosuid,nodev,relatime shared:1 - fuse.zulufs zulufs rw
+42 41 0:31 /csi_vols/pvc-1 /var/lib/kubelet/pods/u1/mount ro,nosuid,nodev,relatime shared:1 - fuse.zulufs zulufs ro
+";
+    let opts = parse_mountinfo_entry_options(
+        overmount_info,
+        Path::new("/var/lib/kubelet/pods/u1/mount"),
+        None,
+    )
+    .expect("topmost overmount entry");
+    assert!(mount_options_is_readonly(&opts));
+    assert!(opts.iter().any(|o| o == "nosuid"));
+    assert!(opts.iter().any(|o| o == "nodev"));
+    let root_opts =
+        parse_mountinfo_entry_options(overmount_info, Path::new("/var/lib/zulufs/mnt"), None)
+            .expect("fuse mount entry");
+    assert!(!mount_options_is_readonly(&root_opts));
+
     // 2. Subpath & endpoint normalization checks.
     assert_eq!(
         normalize_unix_endpoint("unix:///csi/csi.sock"),
@@ -1876,6 +1956,9 @@ fn mountinfo_parser_subpath_validation_endpoint_and_manifests_cli() {
         "--fd-holder-sock=",
         "port: 9808",
         "port: 9809",
+        "\"update\"",
+        "\"pods\"",
+        "\"csinodes\"",
     ] {
         assert!(
             yaml.contains(needle),
@@ -1919,6 +2002,415 @@ fn mountinfo_parser_subpath_validation_endpoint_and_manifests_cli() {
     let rendered_txt = String::from_utf8_lossy(&rendered.stdout);
     assert!(rendered_txt.contains("namespace: ai-prod"));
     assert!(rendered_txt.contains("mountPropagation: Bidirectional"));
+}
+
+#[tokio::test]
+async fn csi_security_hardening_readonly_usrbio_staging_escape_symlinks_and_controller_races() {
+    let cluster = TestCluster::start().await;
+    let shared_fuse = cluster.root.join("fuse-sec");
+    let outside_dir = cluster.root.join("outside-host");
+    let pod_socks = cluster.root.join("socks-sec");
+    std::fs::create_dir_all(&shared_fuse).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Concurrent first-time CreateVolume calls before `volumes_root` exists must BOTH succeed,
+    //    and `CreateVolume` with `{ required_bytes: 0, limit_bytes: 10 MiB }` against an existing
+    //    2 MiB volume must succeed idempotently (CSI CapacityRange semantics).
+    let ctrl_svc = Arc::new(CsiControllerService::new(
+        Arc::clone(&cluster.client),
+        "csi_fresh_root",
+    ));
+    let ctrl_sock = cluster.root.join("ctrl-sec.sock");
+    let (ctrl_sd_tx, ctrl_sd_rx) = oneshot::channel::<()>();
+    let cs = ctrl_sock.clone();
+    let ctrl_h = tokio::spawn(async move {
+        serve_controller_unix(&cs, ctrl_svc, async move {
+            let _ = ctrl_sd_rx.await;
+        })
+        .await
+    });
+    wait_for_sock(&ctrl_sock).await;
+
+    let ch_c = connect_unix_channel(&ctrl_sock).await.unwrap();
+    let mut c_a = ControllerClient::new(ch_c.clone());
+    let mut c_b = ControllerClient::new(ch_c);
+
+    // Calling ValidateVolumeCapabilities / DeleteVolume before `volumes_root` exists must NOT create it.
+    let v_missing = c_a
+        .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+            volume_id: "nonexistent".into(),
+            volume_capabilities: vec![mount_cap()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(v_missing.code(), Code::NotFound);
+    c_a.delete_volume(DeleteVolumeRequest {
+        volume_id: "nonexistent".into(),
+        ..Default::default()
+    })
+    .await
+    .expect("idempotent delete before root exists");
+    assert!(
+        cluster
+            .client
+            .lookup(zulufs_common::InodeId::ROOT, "csi_fresh_root")
+            .await
+            .is_err(),
+        "read-only/delete checks must not lazily create volumes_root"
+    );
+
+    let (res_a, res_b) = tokio::join!(
+        c_a.create_volume(CreateVolumeRequest {
+            name: "pvc-race-a".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 2 * 1024 * 1024,
+                limit_bytes: 0,
+            }),
+            volume_capabilities: vec![mount_cap()],
+            ..Default::default()
+        }),
+        c_b.create_volume(CreateVolumeRequest {
+            name: "pvc-race-b".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 2 * 1024 * 1024,
+                limit_bytes: 0,
+            }),
+            volume_capabilities: vec![mount_cap()],
+            ..Default::default()
+        }),
+    );
+    let vol_a = res_a
+        .expect("concurrent create A")
+        .into_inner()
+        .volume
+        .unwrap();
+    let _vol_b = res_b
+        .expect("concurrent create B")
+        .into_inner()
+        .volume
+        .unwrap();
+
+    // CSI CapacityRange: required_bytes=0, limit_bytes=10 MiB matches existing 2 MiB volume!
+    let retry_limit_only = c_a
+        .create_volume(CreateVolumeRequest {
+            name: "pvc-race-a".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 0,
+                limit_bytes: 10 * 1024 * 1024,
+            }),
+            volume_capabilities: vec![mount_cap()],
+            ..Default::default()
+        })
+        .await
+        .expect("idempotent CreateVolume with required_bytes=0 and higher limit_bytes must succeed")
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(retry_limit_only.capacity_bytes, 2 * 1024 * 1024);
+
+    // 2. Start Node plugin with SymlinkBindMounter so USRBIO sockets work end-to-end.
+    let sym_mounter = Arc::new(SymlinkBindMounter::default());
+    sym_mounter.register_existing_mount(&shared_fuse);
+    // Simulate a pre-existing host root mountpoint (like `/`) and another tenant's staged mount.
+    let fake_host_root = cluster.root.join("fake-host-root");
+    std::fs::create_dir_all(&fake_host_root).unwrap();
+    sym_mounter.register_existing_mount(&fake_host_root);
+
+    let node_cfg = CsiNodeConfig {
+        node_id: "worker-sec".into(),
+        shared_fuse_mountpoint: shared_fuse.clone(),
+        pod_socket_dir: pod_socks.clone(),
+    };
+    let node_svc = Arc::new(CsiNodeService::with_mounter(
+        node_cfg.clone(),
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&sym_mounter) as Arc<dyn MountOps>,
+    ));
+    let node_sock = cluster.root.join("node-sec.sock");
+    let (node_sd_tx, node_sd_rx) = oneshot::channel::<()>();
+    let ns = node_sock.clone();
+    let node_h = tokio::spawn(async move {
+        serve_node_unix(&ns, node_svc, async move {
+            let _ = node_sd_rx.await;
+        })
+        .await
+    });
+    wait_for_sock(&node_sock).await;
+    let mut node_client = NodeClient::new(connect_unix_channel(&node_sock).await.unwrap());
+
+    // 2a. Relative target_path / staging_target_path must be rejected with InvalidArgument.
+    let rel_stage = node_client
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            staging_target_path: "relative/stage".into(),
+            volume_capability: Some(mount_cap()),
+            volume_context: vol_a.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rel_stage.code(), Code::InvalidArgument);
+
+    let rel_pub = node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            target_path: "relative/target".into(),
+            volume_capability: Some(mount_cap()),
+            volume_context: vol_a.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rel_pub.code(), Code::InvalidArgument);
+
+    // 2b. Arbitrary mounted `staging_target_path` (e.g. `/` or another host mount) MUST be rejected
+    //     with PermissionDenied — never bind-mounted into the Pod!
+    let escape_target = cluster.root.join("pod-escape/mount");
+    let stage_escape_err = node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            staging_target_path: fake_host_root.to_string_lossy().into_owned(),
+            target_path: escape_target.to_string_lossy().into_owned(),
+            volume_capability: Some(mount_cap()),
+            volume_context: vol_a.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(stage_escape_err.code(), Code::PermissionDenied);
+    assert!(
+        sym_mounter.active_mount(&escape_target).is_none(),
+        "rejected staging_target_path escape must leave zero mounts"
+    );
+
+    // 2c. Intermediate-component symlink under `shared_fuse_mountpoint` MUST be rejected with
+    //     PermissionDenied and must NEVER create or mount directories in `outside_dir`!
+    std::os::unix::fs::symlink(&outside_dir, shared_fuse.join("symlink_parent")).unwrap();
+    let mut inter_ctx = HashMap::new();
+    inter_ctx.insert(
+        VOLUME_CTX_MOUNT_SUBPATH.to_owned(),
+        "symlink_parent/nested_vol".to_owned(),
+    );
+    let inter_target = cluster.root.join("pod-inter/mount");
+    let inter_err = node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: "vol-inter".into(),
+            target_path: inter_target.to_string_lossy().into_owned(),
+            volume_capability: Some(mount_cap()),
+            volume_context: inter_ctx,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(inter_err.code(), Code::PermissionDenied);
+    assert!(
+        !outside_dir.join("nested_vol").exists(),
+        "intermediate symlink must not create directories outside shared FUSE mountpoint"
+    );
+
+    // 3. Read-only PVC MUST enforce read-only on BOTH the bind-mount AND `usrbio.sock`!
+    //    First publish RW to seed a file + Chunk KV entry, then unpublish RW and publish RO on
+    //    the same PVC (SymlinkBindMounter shares one backing dir on macOS) and verify reads work
+    //    while every mutating USRBIO operation fails with PermissionDenied.
+    let rw_target = cluster.root.join("pod-rw/mount");
+    let ro_target = cluster.root.join("pod-ro/mount");
+    node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            target_path: rw_target.to_string_lossy().into_owned(),
+            volume_capability: Some(mount_cap()),
+            readonly: false,
+            volume_context: vol_a.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("publish RW pod");
+
+    let rw_sock = rw_target.join(POD_USRBIO_SOCK_FILENAME);
+    tokio::task::spawn_blocking(move || {
+        let rw = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock)).expect("connect rw");
+        let (fh, _) = rw.create("/dataset.bin", 0o644, Some(16)).expect("create");
+        rw.pwrite_handle(fh, 0, b"readonly-check").expect("pwrite");
+        rw.close(fh).expect("close");
+        let kv_seed = b"kv-readonly-val";
+        // SAFETY: `kv_seed` is valid readable memory for `kv_seed.len()` bytes.
+        unsafe {
+            rw.chunk_kv_put_raw(9, 0x1234, kv_seed.as_ptr(), kv_seed.len(), 1)
+                .expect("seed kv");
+        }
+    })
+    .await
+    .unwrap();
+
+    node_client
+        .node_unpublish_volume(NodeUnpublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            target_path: rw_target.to_string_lossy().into_owned(),
+        })
+        .await
+        .expect("unpublish rw");
+
+    node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            target_path: ro_target.to_string_lossy().into_owned(),
+            volume_capability: Some(mount_cap()),
+            readonly: true,
+            volume_context: vol_a.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("publish RO pod");
+
+    let ro_sock = ro_target.join(POD_USRBIO_SOCK_FILENAME);
+    tokio::task::spawn_blocking(move || {
+        let kv_seed = b"kv-readonly-val";
+        let ro = UsrbioClient::connect(UsrbioClientConfig::new(ro_sock)).expect("connect ro");
+        // Reads MUST succeed on the read-only USRBIO listener!
+        let st = ro.stat("/dataset.bin").expect("ro stat");
+        assert_eq!(st.size, 14);
+        let mut data = vec![0u8; 14];
+        let n = ro
+            .pread_into("/dataset.bin", 0, &mut data)
+            .expect("ro pread");
+        assert_eq!(n, 14);
+        assert_eq!(&data, b"readonly-check");
+        let mut kv_buf = vec![0u8; kv_seed.len()];
+        // SAFETY: `kv_buf` is valid writable memory for `kv_buf.len()` bytes.
+        let got_kv = unsafe {
+            ro.chunk_kv_get_into_raw(9, 0x1234, kv_buf.as_mut_ptr(), kv_buf.len(), 1)
+                .expect("ro kv get")
+        };
+        assert_eq!(got_kv, Some(kv_seed.len()));
+        assert_eq!(&kv_buf, kv_seed);
+
+        // Every mutating operation MUST be rejected by the daemon-enforced read-only listener!
+        assert!(
+            ro.create("/pwn.txt", 0o644, None).is_err(),
+            "RO USRBIO must reject create"
+        );
+        assert!(
+            ro.mkdir("/pwn-dir", 0o755).is_err(),
+            "RO USRBIO must reject mkdir"
+        );
+        assert!(
+            ro.open("/dataset.bin", true, false).is_err(),
+            "RO USRBIO must reject open(write=true)"
+        );
+        assert!(
+            ro.unlink("/dataset.bin").is_err(),
+            "RO USRBIO must reject unlink"
+        );
+        // SAFETY: `kv_seed` is valid readable memory for `kv_seed.len()` bytes.
+        let kv_put_res =
+            unsafe { ro.chunk_kv_put_raw(9, 0x5678, kv_seed.as_ptr(), kv_seed.len(), 1) };
+        assert!(kv_put_res.is_err(), "RO USRBIO must reject chunk_kv_put");
+        assert!(
+            ro.chunk_kv_delete(9, 0x1234, 1).is_err(),
+            "RO USRBIO must reject chunk_kv_delete"
+        );
+    })
+    .await
+    .unwrap();
+
+    node_client
+        .node_unpublish_volume(NodeUnpublishVolumeRequest {
+            volume_id: "pvc-race-a".into(),
+            target_path: ro_target.to_string_lossy().into_owned(),
+        })
+        .await
+        .expect("unpublish ro");
+
+    // 4. Restart recovery conflict detection + EBUSY unmount state preservation!
+    let rec_mounter = Arc::new(RecordingMounter::default());
+    rec_mounter.register_existing_mount(&shared_fuse);
+    let rec_node = CsiNodeService::with_mounter(
+        node_cfg.clone(),
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&rec_mounter) as Arc<dyn MountOps>,
+    );
+    let stage_a = cluster.root.join("stage-sec-a");
+    let pub_a_path = cluster.root.join("pub-sec-a/mount");
+    rec_node
+        .node_stage_volume(NodeStageVolumeReq {
+            volume_id: "pvc-race-a".into(),
+            staging_target_path: stage_a.clone(),
+            mount_subpath: "csi_fresh_root/pvc-race-a".into(),
+            kv_namespace_id: KvNamespaceId(11),
+        })
+        .expect("stage A");
+    rec_node
+        .node_publish_volume_with_options(
+            NodePublishVolumeReq {
+                volume_id: "pvc-race-a".into(),
+                pod_uid: "pod-a".into(),
+                target_path: pub_a_path.clone(),
+                mount_subpath: "csi_fresh_root/pvc-race-a".into(),
+                kv_namespace_id: KvNamespaceId(11),
+                pod_usrbio_sock: None,
+            },
+            Some(stage_a.clone()),
+            true,
+        )
+        .expect("publish A ro");
+
+    // Simulate CSI Node restart with empty in-memory maps:
+    let restarted = CsiNodeService::with_mounter(
+        node_cfg,
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&rec_mounter) as Arc<dyn MountOps>,
+    );
+    // Staging a DIFFERENT volume onto the already-mounted `stage_a` must fail with AlreadyExists!
+    let stage_conflict = restarted.node_stage_volume(NodeStageVolumeReq {
+        volume_id: "pvc-race-b".into(),
+        staging_target_path: stage_a.clone(),
+        mount_subpath: "csi_fresh_root/pvc-race-b".into(),
+        kv_namespace_id: KvNamespaceId(22),
+    });
+    assert!(matches!(stage_conflict, Err(ZulufsError::AlreadyExists(_))));
+
+    // Publishing with a conflicting `readonly=false` on an existing RO mount after restart must fail!
+    let ro_conflict = restarted.node_publish_volume_with_options(
+        NodePublishVolumeReq {
+            volume_id: "pvc-race-a".into(),
+            pod_uid: "pod-a".into(),
+            target_path: pub_a_path.clone(),
+            mount_subpath: "csi_fresh_root/pvc-race-a".into(),
+            kv_namespace_id: KvNamespaceId(11),
+            pod_usrbio_sock: None,
+        },
+        Some(stage_a.clone()),
+        false,
+    );
+    assert!(matches!(ro_conflict, Err(ZulufsError::AlreadyExists(_))));
+
+    // EBUSY unmount failure MUST keep `published_count()` intact until unmount actually succeeds!
+    rec_mounter.set_fail_on_unmount_suffix(Some("pub-sec-a/mount"));
+    let ebusy_err = rec_node.node_unpublish_volume(NodeUnpublishVolumeReq {
+        volume_id: "pvc-race-a".into(),
+        target_path: pub_a_path.clone(),
+    });
+    assert!(ebusy_err.is_err());
+    assert_eq!(
+        rec_node.published_count(),
+        1,
+        "failed unmount must NOT drop tracked publication state"
+    );
+    rec_mounter.set_fail_on_unmount_suffix(None);
+    rec_node
+        .node_unpublish_volume(NodeUnpublishVolumeReq {
+            volume_id: "pvc-race-a".into(),
+            target_path: pub_a_path,
+        })
+        .expect("retry unpublish succeeds once EBUSY clears");
+    assert_eq!(rec_node.published_count(), 0);
+
+    let _ = node_sd_tx.send(());
+    let _ = ctrl_sd_tx.send(());
+    node_h.await.unwrap().unwrap();
+    ctrl_h.await.unwrap().unwrap();
+    cluster.shutdown().await;
 }
 
 #[cfg(target_os = "linux")]

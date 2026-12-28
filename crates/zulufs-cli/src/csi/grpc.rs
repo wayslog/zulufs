@@ -305,7 +305,8 @@ impl Controller for CsiControllerGrpc {
             ));
         }
 
-        let (capacity_bytes, limit_bytes) = if let Some(range) = req.capacity_range {
+        let (capacity_bytes, required_bytes, limit_bytes) = if let Some(range) = req.capacity_range
+        {
             if range.required_bytes < 0 || range.limit_bytes < 0 {
                 return Err(Status::invalid_argument(
                     "capacity_range bytes must not be negative",
@@ -319,14 +320,12 @@ impl Controller for CsiControllerGrpc {
                     "capacity_range.required_bytes exceeds limit_bytes",
                 ));
             }
-            let cap = if range.required_bytes > 0 {
-                range.required_bytes as u64
-            } else {
-                range.limit_bytes as u64
-            };
-            (cap, range.limit_bytes as u64)
+            let req_b = range.required_bytes as u64;
+            let lim_b = range.limit_bytes as u64;
+            let initial_cap = if req_b > 0 { req_b } else { lim_b };
+            (initial_cap, req_b, lim_b)
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
 
         let dir_shards = match req.parameters.get("dirShards") {
@@ -353,7 +352,7 @@ impl Controller for CsiControllerGrpc {
 
         let info = self
             .svc
-            .create_volume_with_limit(
+            .create_volume_with_range(
                 CreateVolumeReq {
                     volume_id: req.name,
                     capacity_bytes,
@@ -361,6 +360,7 @@ impl Controller for CsiControllerGrpc {
                     dir_shards,
                     tenant_namespace,
                 },
+                required_bytes,
                 limit_bytes,
             )
             .await
@@ -658,9 +658,10 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.staging_target_path.is_empty() {
+        if req.staging_target_path.is_empty() || !Path::new(&req.staging_target_path).is_absolute()
+        {
             return Err(Status::invalid_argument(
-                "staging_target_path must not be empty",
+                "staging_target_path must be a non-empty absolute path",
             ));
         }
         let cap = req
@@ -694,9 +695,10 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.staging_target_path.is_empty() {
+        if req.staging_target_path.is_empty() || !Path::new(&req.staging_target_path).is_absolute()
+        {
             return Err(Status::invalid_argument(
-                "staging_target_path must not be empty",
+                "staging_target_path must be a non-empty absolute path",
             ));
         }
         let svc = Arc::clone(&self.svc);
@@ -719,8 +721,10 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.target_path.is_empty() {
-            return Err(Status::invalid_argument("target_path must not be empty"));
+        if req.target_path.is_empty() || !Path::new(&req.target_path).is_absolute() {
+            return Err(Status::invalid_argument(
+                "target_path must be a non-empty absolute path",
+            ));
         }
         let cap = req
             .volume_capability
@@ -738,7 +742,13 @@ impl Node for CsiNodeGrpc {
         let staging_target_path = if req.staging_target_path.is_empty() {
             None
         } else {
-            Some(PathBuf::from(req.staging_target_path))
+            let p = PathBuf::from(&req.staging_target_path);
+            if !p.is_absolute() {
+                return Err(Status::invalid_argument(
+                    "staging_target_path must be an absolute path",
+                ));
+            }
+            Some(p)
         };
         let readonly = req.readonly || readonly_mode;
 
@@ -768,8 +778,10 @@ impl Node for CsiNodeGrpc {
         if req.volume_id.is_empty() {
             return Err(Status::invalid_argument("volume_id must not be empty"));
         }
-        if req.target_path.is_empty() {
-            return Err(Status::invalid_argument("target_path must not be empty"));
+        if req.target_path.is_empty() || !Path::new(&req.target_path).is_absolute() {
+            return Err(Status::invalid_argument(
+                "target_path must be a non-empty absolute path",
+            ));
         }
         let svc = Arc::clone(&self.svc);
         let unpub_req = NodeUnpublishVolumeReq {
@@ -846,6 +858,11 @@ impl Node for CsiNodeGrpc {
 }
 
 fn bind_unix_listener(endpoint: &Path) -> Result<UnixListener> {
+    if endpoint.as_os_str().is_empty() {
+        return Err(ZulufsError::InvalidArgument(
+            "CSI UNIX domain socket endpoint must not be empty".into(),
+        ));
+    }
     if let Some(parent) = endpoint.parent()
         && !parent.as_os_str().is_empty()
     {

@@ -12,8 +12,21 @@ pub trait MountOps: Send + Sync {
     /// Returns `true` if `target` is currently an active mountpoint.
     fn is_mountpoint(&self, target: &Path) -> Result<bool>;
 
+    /// Returns `true` if `target` is an active mountpoint backed by the same underlying directory
+    /// or file inode as `source`. Used to prevent binding from an unrelated host mountpoint (e.g.
+    /// `/` or another tenant's staging path) and to verify mount identity across plugin restarts.
+    fn is_bind_mount_of(&self, source: &Path, target: &Path) -> Result<bool>;
+
+    /// Returns `Some(true)` if `target` is actively mounted read-only (`ro`), `Some(false)` if
+    /// mounted read-write (`rw`), or `None` if `target` is not mounted or mount flags are unknown.
+    fn mount_is_readonly(&self, target: &Path) -> Result<Option<bool>> {
+        let _ = target;
+        Ok(None)
+    }
+
     /// Bind-mounts `source` (directory or regular/socket file) onto `target`.
-    /// When `readonly` is `true`, remounts `target` read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`).
+    /// When `readonly` is `true`, remounts `target` read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`)
+    /// while preserving existing per-mount VFS flags.
     /// Must be idempotent when `target` is already mounted.
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()>;
 
@@ -40,6 +53,10 @@ pub struct UnsupportedMounter;
 
 impl MountOps for UnsupportedMounter {
     fn is_mountpoint(&self, _target: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn is_bind_mount_of(&self, _source: &Path, _target: &Path) -> Result<bool> {
         Ok(false)
     }
 
@@ -97,15 +114,17 @@ fn normalize_mount_path(path: &Path) -> String {
     normalize_path(path).to_string_lossy().into_owned()
 }
 
-/// Parses Linux `/proc/self/mountinfo` content and returns `true` if `target` (or `canonical_target`
-/// when provided) appears as an active mount point (field 5, 0-indexed column 4).
-pub fn parse_mountinfo_has_target(
+/// Parses Linux `/proc/self/mountinfo` content and returns the VFS per-mount options (field 6,
+/// 0-indexed column 5, e.g. `["ro", "nosuid", "nodev", "relatime"]`) for the topmost (last)
+/// matching mount entry at `target` (or `canonical_target`), or `None` if not mounted.
+pub fn parse_mountinfo_entry_options(
     mountinfo: &str,
     target: &Path,
     canonical_target: Option<&Path>,
-) -> bool {
+) -> Option<Vec<String>> {
     let want = normalize_mount_path(target);
     let want_canon = canonical_target.map(normalize_mount_path);
+    let mut matched: Option<Vec<String>> = None;
     for line in mountinfo.lines() {
         let mut fields = line.split(' ');
         // mountinfo format:
@@ -113,13 +132,35 @@ pub fn parse_mountinfo_has_target(
         let Some(raw_mp) = fields.nth(4) else {
             continue;
         };
+        let opts_raw = fields.next().unwrap_or("");
         let decoded = unescape_mountinfo_path(raw_mp);
         let norm = normalize_mount_path(Path::new(&decoded));
         if norm == want || want_canon.as_deref() == Some(norm.as_str()) {
-            return true;
+            matched = Some(
+                opts_raw
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            );
         }
     }
-    false
+    matched
+}
+
+/// Returns `true` if the parsed `/proc/self/mountinfo` VFS option list includes `ro`.
+pub fn mount_options_is_readonly(options: &[String]) -> bool {
+    options.iter().any(|opt| opt == "ro")
+}
+
+/// Parses Linux `/proc/self/mountinfo` content and returns `true` if `target` (or `canonical_target`
+/// when provided) appears as an active mount point (field 5, 0-indexed column 4).
+pub fn parse_mountinfo_has_target(
+    mountinfo: &str,
+    target: &Path,
+    canonical_target: Option<&Path>,
+) -> bool {
+    parse_mountinfo_entry_options(mountinfo, target, canonical_target).is_some()
 }
 
 /// Production Linux [`MountOps`] using `libc::mount(MS_BIND)` / `libc::umount2` and
@@ -139,18 +180,59 @@ impl LinuxMounter {
             ))
         })
     }
+
+    fn read_mount_options(target: &Path) -> Result<Option<Vec<String>>> {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let canon = target.canonicalize().ok();
+        Ok(parse_mountinfo_entry_options(
+            &mountinfo,
+            target,
+            canon.as_deref(),
+        ))
+    }
+
+    fn mount_options_to_vfs_flags(options: &[String]) -> libc::c_ulong {
+        let mut flags: libc::c_ulong = 0;
+        for opt in options {
+            match opt.as_str() {
+                "ro" => flags |= libc::MS_RDONLY,
+                "nosuid" => flags |= libc::MS_NOSUID,
+                "nodev" => flags |= libc::MS_NODEV,
+                "noexec" => flags |= libc::MS_NOEXEC,
+                "sync" => flags |= libc::MS_SYNCHRONOUS,
+                "noatime" => flags |= libc::MS_NOATIME,
+                "nodiratime" => flags |= libc::MS_NODIRATIME,
+                "relatime" => flags |= libc::MS_RELATIME,
+                "strictatime" => flags |= libc::MS_STRICTATIME,
+                _ => {}
+            }
+        }
+        flags
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl MountOps for LinuxMounter {
     fn is_mountpoint(&self, target: &Path) -> Result<bool> {
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
-        let canon = target.canonicalize().ok();
-        Ok(parse_mountinfo_has_target(
-            &mountinfo,
-            target,
-            canon.as_deref(),
-        ))
+        Ok(Self::read_mount_options(target)?.is_some())
+    }
+
+    fn is_bind_mount_of(&self, source: &Path, target: &Path) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if !self.is_mountpoint(target)? {
+            return Ok(false);
+        }
+        let Ok(src_meta) = std::fs::metadata(source) else {
+            return Ok(false);
+        };
+        let Ok(tgt_meta) = std::fs::metadata(target) else {
+            return Ok(false);
+        };
+        Ok(src_meta.dev() == tgt_meta.dev() && src_meta.ino() == tgt_meta.ino())
+    }
+
+    fn mount_is_readonly(&self, target: &Path) -> Result<Option<bool>> {
+        Ok(Self::read_mount_options(target)?.map(|opts| mount_options_is_readonly(&opts)))
     }
 
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
@@ -176,7 +258,13 @@ impl MountOps for LinuxMounter {
         }
 
         if readonly {
-            // Linux requires a separate remount syscall to make a bind-mount read-only.
+            // Preserve existing per-mount VFS flags (e.g. `MS_NOSUID`/`MS_NODEV`/`MS_RELATIME`)
+            // so remounting read-only neither strips hardening flags nor fails with `EPERM` when
+            // locked flags exist in restricted namespaces.
+            let existing_flags = Self::read_mount_options(target)?
+                .map(|opts| Self::mount_options_to_vfs_flags(&opts))
+                .unwrap_or(0);
+            let remount_flags = existing_flags | libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
             // SAFETY: `c_target` is a valid NUL-terminated C string; NULL `source`/`fstype`/`data`
             // are standard for `MS_BIND | MS_REMOUNT | MS_RDONLY`.
             let rc = unsafe {
@@ -184,7 +272,7 @@ impl MountOps for LinuxMounter {
                     std::ptr::null(),
                     c_target.as_ptr(),
                     std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                    remount_flags,
                     std::ptr::null(),
                 )
             };

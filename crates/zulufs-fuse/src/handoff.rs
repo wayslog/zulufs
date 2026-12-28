@@ -85,6 +85,8 @@ pub struct DaemonHandoffSnapshot {
     pub handle_table: HandleTableSnapshot,
     pub usrbio_bridge: UsrbioClientBridgeSnapshot,
     pub bound_listeners: Vec<(PathBuf, String, KvNamespaceId)>,
+    #[serde(default)]
+    pub readonly_bound_listeners: Vec<(PathBuf, String, KvNamespaceId, bool)>,
 }
 
 /// Client connection to the standalone `< 300`-line `zulufs-fd-holder` sidecar (`ADR-0007`).
@@ -298,6 +300,7 @@ impl MountUpgradeCoordinator {
                 handle_table: vfs.handles().export_snapshot(),
                 usrbio_bridge: bridge.export_snapshot(),
                 bound_listeners: daemon.export_bound_listener_specs(),
+                readonly_bound_listeners: daemon.export_bound_listener_specs_with_readonly(),
             };
             let snap_bytes = zulufs_common::encode_compact(&snap)?;
             send_framed_async(outgoing_sock, snap_bytes, None).await?;
@@ -425,8 +428,19 @@ impl MountUpgradeCoordinator {
         // Bind primary + CSI per-Pod bound UNIX socket listeners BEFORE sending `CUTOVER_OK` so
         // any standby bind failure cleanly aborts & rolls back outgoing (`R2 P2-2`).
         daemon.activate_listeners_after_cutover()?;
-        for (sock_path, mount_subpath, kv_ns) in snap.bound_listeners {
-            daemon.add_bound_listener(sock_path, mount_subpath, kv_ns)?;
+        if !snap.readonly_bound_listeners.is_empty() {
+            for (sock_path, mount_subpath, kv_ns, readonly) in snap.readonly_bound_listeners {
+                daemon.add_bound_listener_with_readonly(
+                    sock_path,
+                    mount_subpath,
+                    kv_ns,
+                    readonly,
+                )?;
+            }
+        } else {
+            for (sock_path, mount_subpath, kv_ns) in snap.bound_listeners {
+                daemon.add_bound_listener(sock_path, mount_subpath, kv_ns)?;
+            }
         }
         send_framed_async(standby_sock, b"CUTOVER_OK".to_vec(), None).await?;
         Ok((client, vfs, bridge, daemon, adopted))

@@ -137,18 +137,83 @@ pub fn validate_mount_subpath(subpath: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-fn ensure_real_directory(path: &Path) -> Result<()> {
+/// Ensures every component of `clean_subpath` under `shared_fuse_mountpoint` is a real directory
+/// (rejecting symlinks at ANY intermediate or leaf component) and verifies canonical containment
+/// inside `shared_fuse_mountpoint`.
+fn ensure_real_subpath_dir(shared_fuse_mountpoint: &Path, clean_subpath: &Path) -> Result<PathBuf> {
+    let mut cur = shared_fuse_mountpoint.to_path_buf();
+    for comp in clean_subpath.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "invalid mount_subpath component in {}",
+                clean_subpath.display()
+            )));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "refusing symlink at volume subpath {}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(ZulufsError::NotADirectory(format!(
+                        "volume subpath {} is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() {
+                            return Err(ZulufsError::PermissionDenied(format!(
+                                "refusing symlink at volume subpath {}",
+                                cur.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(ZulufsError::NotADirectory(format!(
+                                "volume subpath {} is not a directory",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) => return Err(ZulufsError::Io(e)),
+                }
+            }
+            Err(err) => return Err(ZulufsError::Io(err)),
+        }
+    }
+
+    let canon_base = shared_fuse_mountpoint.canonicalize()?;
+    let canon_cur = cur.canonicalize()?;
+    if !canon_cur.starts_with(&canon_base) {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "volume subpath {} escaped shared FUSE mountpoint {}",
+            cur.display(),
+            shared_fuse_mountpoint.display()
+        )));
+    }
+    Ok(cur)
+}
+
+fn ensure_unmounted_target_dir(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(ZulufsError::PermissionDenied(format!(
-                    "refusing symlink at volume subpath {}",
+                    "refusing symlink at target path {}",
                     path.display()
                 )));
             }
             if !meta.is_dir() {
                 return Err(ZulufsError::NotADirectory(format!(
-                    "volume subpath {} is not a directory",
+                    "target path {} is not a directory",
                     path.display()
                 )));
             }
@@ -197,7 +262,19 @@ fn ensure_shared_fuse_mounted(ctx: &BindMountContext) -> Result<()> {
             ctx.shared_fuse_mountpoint.display()
         )));
     }
-    Ok(())
+    // Probe the mountpoint itself so a dead/disconnected FUSE mount (e.g. `ENOTCONN`) surfaces as
+    // `Unavailable` instead of failing later as an unexpected `Internal` I/O error.
+    match std::fs::metadata(&ctx.shared_fuse_mountpoint) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(ZulufsError::NotADirectory(format!(
+            "shared Mount Daemon FUSE mountpoint {} is not a directory",
+            ctx.shared_fuse_mountpoint.display()
+        ))),
+        Err(err) => Err(ZulufsError::TransportClosed(format!(
+            "shared Mount Daemon FUSE mountpoint {} is inaccessible: {err}",
+            ctx.shared_fuse_mountpoint.display()
+        ))),
+    }
 }
 
 struct NodeInFlightGuard<'a> {
@@ -299,9 +376,10 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.staging_target_path.as_os_str().is_empty() {
+        if req.staging_target_path.as_os_str().is_empty() || !req.staging_target_path.is_absolute()
+        {
             return Err(ZulufsError::InvalidArgument(
-                "staging_target_path must not be empty".into(),
+                "staging_target_path must be a non-empty absolute path".into(),
             ));
         }
         req.staging_target_path = normalize_path(&req.staging_target_path);
@@ -310,13 +388,25 @@ impl CsiNodeService {
 
         if let Some(ctx) = &self.bind_ctx {
             ensure_shared_fuse_mounted(ctx)?;
-            let source_subpath = ctx.shared_fuse_mountpoint.join(&clean_subpath);
-            ensure_real_directory(&source_subpath)?;
-            std::fs::create_dir_all(&req.staging_target_path)?;
-            ctx.mounter
-                .bind_mount(&source_subpath, &req.staging_target_path, false)?;
+            let source_subpath =
+                ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
+            if ctx.mounter.is_mountpoint(&req.staging_target_path)? {
+                if !ctx
+                    .mounter
+                    .is_bind_mount_of(&source_subpath, &req.staging_target_path)?
+                {
+                    return Err(ZulufsError::AlreadyExists(format!(
+                        "staging_target_path {} is already mounted to a different source",
+                        req.staging_target_path.display()
+                    )));
+                }
+            } else {
+                ensure_unmounted_target_dir(&req.staging_target_path)?;
+                ctx.mounter
+                    .bind_mount(&source_subpath, &req.staging_target_path, false)?;
+            }
         } else {
-            std::fs::create_dir_all(&req.staging_target_path)?;
+            ensure_unmounted_target_dir(&req.staging_target_path)?;
         }
 
         self.staged.lock().insert(req.volume_id.clone(), req);
@@ -331,18 +421,19 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.staging_target_path.as_os_str().is_empty() {
+        if req.staging_target_path.as_os_str().is_empty() || !req.staging_target_path.is_absolute()
+        {
             return Err(ZulufsError::InvalidArgument(
-                "staging_target_path must not be empty".into(),
+                "staging_target_path must be a non-empty absolute path".into(),
             ));
         }
         let staging_path = normalize_path(&req.staging_target_path);
         let _in_flight = self.acquire_in_flight(&staging_path)?;
 
-        self.staged.lock().remove(&req.volume_id);
         if let Some(ctx) = &self.bind_ctx {
             ctx.mounter.unmount(&staging_path)?;
         }
+        self.staged.lock().remove(&req.volume_id);
         let _ = std::fs::remove_dir(&staging_path);
         Ok(())
     }
@@ -372,12 +463,29 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.target_path.as_os_str().is_empty() {
+        if req.target_path.as_os_str().is_empty() || !req.target_path.is_absolute() {
             return Err(ZulufsError::InvalidArgument(
-                "target_path must not be empty".into(),
+                "target_path must be a non-empty absolute path".into(),
             ));
         }
         req.target_path = normalize_path(&req.target_path);
+        let normalized_staging = match staging_target_path {
+            Some(p) => {
+                if p.as_os_str().is_empty() || !p.is_absolute() {
+                    return Err(ZulufsError::InvalidArgument(
+                        "staging_target_path must be an absolute path".into(),
+                    ));
+                }
+                let norm = normalize_path(&p);
+                if norm == req.target_path {
+                    return Err(ZulufsError::InvalidArgument(
+                        "staging_target_path must not equal target_path".into(),
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
         let _in_flight = self.acquire_in_flight(&req.target_path)?;
 
         if let Some(existing) = self.published.lock().get(&req.target_path).cloned() {
@@ -393,23 +501,53 @@ impl CsiNodeService {
 
         let rec = if let Some(ctx) = &self.bind_ctx {
             ensure_shared_fuse_mounted(ctx)?;
-            let source_subpath = ctx.shared_fuse_mountpoint.join(&clean_subpath);
-            ensure_real_directory(&source_subpath)?;
+            let source_subpath =
+                ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
 
-            let candidate_stage = staging_target_path.map(|p| normalize_path(&p)).or_else(|| {
+            let candidate_stage = normalized_staging.or_else(|| {
                 self.staged
                     .lock()
                     .get(&req.volume_id)
                     .map(|s| s.staging_target_path.clone())
             });
             let mount_source = match candidate_stage {
-                Some(ref stage) if ctx.mounter.is_mountpoint(stage)? => stage.clone(),
+                Some(ref stage) if ctx.mounter.is_mountpoint(stage)? => {
+                    if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "staging_target_path {} is not bound to volume subpath {}",
+                            stage.display(),
+                            source_subpath.display()
+                        )));
+                    }
+                    stage.clone()
+                }
                 _ => source_subpath.clone(),
             };
 
             let target_was_mounted = ctx.mounter.is_mountpoint(&req.target_path)?;
-            if !target_was_mounted {
-                std::fs::create_dir_all(&req.target_path)?;
+            if target_was_mounted {
+                let matches_source = ctx
+                    .mounter
+                    .is_bind_mount_of(&source_subpath, &req.target_path)?
+                    || ctx
+                        .mounter
+                        .is_bind_mount_of(&mount_source, &req.target_path)?;
+                if !matches_source {
+                    return Err(ZulufsError::AlreadyExists(format!(
+                        "target_path {} is already mounted to a different volume",
+                        req.target_path.display()
+                    )));
+                }
+                if let Some(existing_ro) = ctx.mounter.mount_is_readonly(&req.target_path)?
+                    && existing_ro != readonly
+                {
+                    return Err(ZulufsError::AlreadyExists(format!(
+                        "target_path {} is already mounted with conflicting readonly={existing_ro} (requested readonly={readonly})",
+                        req.target_path.display()
+                    )));
+                }
+            } else {
+                ensure_unmounted_target_dir(&req.target_path)?;
             }
 
             let rollback_target = |ctx: &BindMountContext, path: &Path| {
@@ -420,12 +558,15 @@ impl CsiNodeService {
 
             let (pod_usrbio_sock, host_usrbio_sock) =
                 if let Some(explicit_sock) = req.pod_usrbio_sock {
-                    ctx.mounter
-                        .bind_mount(&mount_source, &req.target_path, readonly)?;
-                    if let Err(err) = self.daemon.add_bound_listener(
+                    if !target_was_mounted {
+                        ctx.mounter
+                            .bind_mount(&mount_source, &req.target_path, readonly)?;
+                    }
+                    if let Err(err) = self.daemon.add_bound_listener_with_readonly(
                         explicit_sock.clone(),
                         req.mount_subpath.clone(),
                         req.kv_namespace_id,
+                        readonly,
                     ) {
                         rollback_target(ctx, &req.target_path);
                         return Err(err);
@@ -445,18 +586,21 @@ impl CsiNodeService {
                     // Create/validate the 0-byte regular placeholder inside the backing subpath
                     // BEFORE bind-mounting `target_path` (which may be remounted `MS_RDONLY`).
                     ensure_placeholder_file(&source_subpath.join(POD_USRBIO_SOCK_FILENAME))?;
-                    ctx.mounter
-                        .bind_mount(&mount_source, &req.target_path, readonly)?;
+                    if !target_was_mounted {
+                        ctx.mounter
+                            .bind_mount(&mount_source, &req.target_path, readonly)?;
+                    }
 
                     if let Err(err) = std::fs::create_dir_all(&ctx.pod_socket_dir) {
                         rollback_target(ctx, &req.target_path);
                         return Err(ZulufsError::Io(err));
                     }
 
-                    if let Err(err) = self.daemon.add_bound_listener(
+                    if let Err(err) = self.daemon.add_bound_listener_with_readonly(
                         host_sock.clone(),
                         req.mount_subpath.clone(),
                         req.kv_namespace_id,
+                        readonly,
                     ) {
                         rollback_target(ctx, &req.target_path);
                         return Err(err);
@@ -497,10 +641,11 @@ impl CsiNodeService {
                 .pod_usrbio_sock
                 .unwrap_or_else(|| req.target_path.join(POD_USRBIO_SOCK_FILENAME));
 
-            self.daemon.add_bound_listener(
+            self.daemon.add_bound_listener_with_readonly(
                 pod_usrbio_sock.clone(),
                 req.mount_subpath.clone(),
                 req.kv_namespace_id,
+                readonly,
             )?;
 
             PublishedPodMount {
@@ -529,15 +674,15 @@ impl CsiNodeService {
                 "volume_id must not be empty".into(),
             ));
         }
-        if req.target_path.as_os_str().is_empty() {
+        if req.target_path.as_os_str().is_empty() || !req.target_path.is_absolute() {
             return Err(ZulufsError::InvalidArgument(
-                "target_path must not be empty".into(),
+                "target_path must be a non-empty absolute path".into(),
             ));
         }
         let target_path = normalize_path(&req.target_path);
         let _in_flight = self.acquire_in_flight(&target_path)?;
 
-        let rec = self.published.lock().remove(&target_path);
+        let rec = self.published.lock().get(&target_path).cloned();
 
         if let Some(ctx) = &self.bind_ctx {
             let (target_sock_mount, host_sock) = match rec {
@@ -556,9 +701,11 @@ impl CsiNodeService {
             }
             self.daemon.remove_bound_listener(&host_sock);
             ctx.mounter.unmount(&target_path)?;
+            self.published.lock().remove(&target_path);
             let _ = std::fs::remove_dir(&target_path);
         } else if let Some(r) = rec {
             self.daemon.remove_bound_listener(&r.pod_usrbio_sock);
+            self.published.lock().remove(&target_path);
         } else {
             self.daemon
                 .remove_bound_listener(&target_path.join(POD_USRBIO_SOCK_FILENAME));
