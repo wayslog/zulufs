@@ -673,6 +673,7 @@ async fn placement_alloc_view_skew_cooldown_gating() {
         bind_addr: "127.0.0.1:0".into(),
         placement: PlacementConfig {
             replication_factor: 2,
+            auto_expand_chains: false,
             alloc_view_skew_threshold: 0.20,
             alloc_view_cooldown_ms: 120,
             ..PlacementConfig::default()

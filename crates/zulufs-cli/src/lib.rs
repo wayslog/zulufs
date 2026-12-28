@@ -20,6 +20,7 @@ use serde::Serialize;
 use zulufs_common::Result;
 
 pub mod bench;
+pub mod cluster_admin;
 pub mod csi;
 pub mod fsck;
 pub mod storage_admin;
@@ -33,11 +34,19 @@ pub use bench::{
     format_codec_bench_table, format_engine_bench_table, format_import_storm_table,
     run_acceptance_4d_bench, run_codec_micro_bench, run_engine_micro_bench, run_import_storm_bench,
 };
+pub use cluster_admin::{
+    apply_drive_capacity_to_config, format_cluster_status_table, format_drain_status_table,
+    format_pivot_rebuild_table, format_scrub_report_table, probe_filesystem_total_bytes,
+    run_cluster_status, run_target_drain, run_target_drain_status, run_target_pivot_rebuild,
+    run_target_scrub, run_target_undrain, wait_for_shutdown_signal,
+};
 pub use fsck::{
     FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,
 };
 pub use storage_admin::{
-    StorageInspectReport, format_storage_inspect_table, init_storage_target, inspect_storage_target,
+    StorageInitOptions, StorageInspectReport, build_storage_serve_config,
+    format_storage_inspect_table, init_storage_target, init_storage_target_with_options,
+    inspect_storage_target,
 };
 
 /// Initializes `tracing_subscriber` writing filtered warnings/errors to stderr.

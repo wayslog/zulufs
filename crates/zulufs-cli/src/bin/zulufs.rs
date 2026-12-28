@@ -6,22 +6,26 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
     Acceptance4dConfig, Acceptance4dSuite, CodecBenchConfig, EngineBenchConfig,
     ImportStormBenchConfig, connect_admin_client, emit_cli_report, format_acceptance_4d_table,
-    format_codec_bench_table, format_engine_bench_table, format_fsck_table,
-    format_import_storm_table, init_cli_tracing, run_acceptance_4d_bench, run_codec_micro_bench,
-    run_engine_micro_bench, run_import_storm_bench, run_online_fsck,
+    format_cluster_status_table, format_codec_bench_table, format_drain_status_table,
+    format_engine_bench_table, format_fsck_table, format_import_storm_table,
+    format_pivot_rebuild_table, format_scrub_report_table, init_cli_tracing,
+    run_acceptance_4d_bench, run_cluster_status, run_codec_micro_bench, run_engine_micro_bench,
+    run_import_storm_bench, run_online_fsck, run_target_drain, run_target_drain_status,
+    run_target_pivot_rebuild, run_target_scrub, run_target_undrain,
 };
-use zulufs_common::{HomeShardId, InodeId};
+use zulufs_common::{ChainId, HomeShardId, InodeId, TargetId, TryPivotRebuildReq};
 use zulufs_transport::EndpointAddr;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "zulufs",
-    about = "ZuluFS administrative, fsck, quota, trash, and benchmark CLI"
+    about = "ZuluFS administrative, cluster, target, fsck, quota, trash, and benchmark CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,6 +39,16 @@ enum TopCommand {
         #[command(subcommand)]
         target: BenchCommand,
     },
+    /// Inspect cluster-wide topology, target 5-state health, CRAQ chains, and AllocView weights.
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCommand,
+    },
+    /// Drain, undrain, scrub, or pivot-rebuild individual Storage Targets.
+    Target {
+        #[command(subcommand)]
+        action: TargetCommand,
+    },
     /// Run online consistency checker & double-verified orphan chunk reclaimer.
     Fsck(FsckArgs),
     /// Manage per-directory byte and inode quotas (`EDQUOT`).
@@ -46,6 +60,90 @@ enum TopCommand {
     Trash {
         #[command(subcommand)]
         action: TrashCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterCommand {
+    /// Query cluster-wide Storage Target health, CRAQ chain healing status, and AllocView weights.
+    Status {
+        /// Comma-separated MetaServer endpoints (e.g. `127.0.0.1:9001`).
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        /// Emit structured JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TargetCommand {
+    /// Start a preflight-validated non-destructive Target Drain (or `--force` immediate eviction).
+    Drain {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        target_id: u32,
+        /// Immediately evict into `EvictedRebuilding` without waiting for preflight 3-replica swap.
+        #[arg(long)]
+        force: bool,
+        /// Block and poll until all chains have finished migrating off `--target-id`.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum wait timeout in seconds when `--wait` is passed.
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel an active Target Drain and restore its AllocView allocation weight.
+    Undrain {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        target_id: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query live Target Drain migration progress for `--target-id`.
+    DrainStatus {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        target_id: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger an on-demand online bitmap + CRC32C BackgroundScrubber pass on `--target-id`.
+    Scrub {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        target_id: u32,
+        /// Per-chunk throttle sleep in milliseconds (`0` = unthrottled on-demand scan).
+        #[arg(long, default_value_t = 0)]
+        throttle_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate an explicit `4-Gate` single-shot mid-rebuild pivot back to a recovered original target.
+    PivotRebuild {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        chain_id: u32,
+        #[arg(long)]
+        original_target: u32,
+        #[arg(long)]
+        replacement_target: u32,
+        #[arg(long, default_value_t = 0)]
+        progress_pct: u8,
+        #[arg(long)]
+        remaining_bytes: u64,
+        #[arg(long, default_value_t = 0)]
+        original_delta_bytes: u64,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -262,6 +360,138 @@ async fn main() -> ExitCode {
                 "compact binary codec did not beat JSON on CPU or RocksDB footprint",
             )
         }
+        TopCommand::Cluster { action } => match action {
+            ClusterCommand::Status { meta, json } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                emit_cli_report(
+                    run_cluster_status(eps).await,
+                    json,
+                    format_cluster_status_table,
+                    |_| true,
+                    "cluster status query failed",
+                    "cluster status reported failure",
+                )
+            }
+        },
+        TopCommand::Target { action } => match action {
+            TargetCommand::Drain {
+                meta,
+                target_id,
+                force,
+                wait,
+                timeout_secs,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                emit_cli_report(
+                    run_target_drain(
+                        eps,
+                        TargetId(target_id),
+                        force,
+                        wait,
+                        Duration::from_secs(timeout_secs.max(1)),
+                    )
+                    .await,
+                    json,
+                    format_drain_status_table,
+                    |_| true,
+                    "target drain failed",
+                    "target drain reported failure",
+                )
+            }
+            TargetCommand::Undrain {
+                meta,
+                target_id,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                emit_cli_report(
+                    run_target_undrain(eps, TargetId(target_id)).await,
+                    json,
+                    format_drain_status_table,
+                    |_| true,
+                    "target undrain failed",
+                    "target undrain reported failure",
+                )
+            }
+            TargetCommand::DrainStatus {
+                meta,
+                target_id,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                emit_cli_report(
+                    run_target_drain_status(eps, TargetId(target_id)).await,
+                    json,
+                    format_drain_status_table,
+                    |_| true,
+                    "target drain-status failed",
+                    "target drain-status reported failure",
+                )
+            }
+            TargetCommand::Scrub {
+                meta,
+                target_id,
+                throttle_ms,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                emit_cli_report(
+                    run_target_scrub(eps, TargetId(target_id), throttle_ms).await,
+                    json,
+                    format_scrub_report_table,
+                    |r| r.bitmap_consistent && r.repair_errors.is_empty(),
+                    "target scrub failed",
+                    "target scrub reported bitmap mismatches or unrecoverable chunk errors",
+                )
+            }
+            TargetCommand::PivotRebuild {
+                meta,
+                chain_id,
+                original_target,
+                replacement_target,
+                progress_pct,
+                remaining_bytes,
+                original_delta_bytes,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                let req = TryPivotRebuildReq {
+                    chain_id: ChainId(chain_id),
+                    original_target: TargetId(original_target),
+                    replacement_target: TargetId(replacement_target),
+                    replacement_progress_pct: progress_pct,
+                    replacement_remaining_bytes: remaining_bytes,
+                    original_delta_bytes,
+                };
+                emit_cli_report(
+                    run_target_pivot_rebuild(eps, req).await,
+                    json,
+                    format_pivot_rebuild_table,
+                    |r| r.pivoted,
+                    "target pivot-rebuild failed",
+                    "4-Gate pivot preconditions not satisfied",
+                )
+            }
+        },
         TopCommand::Fsck(args) => {
             let eps = args
                 .meta

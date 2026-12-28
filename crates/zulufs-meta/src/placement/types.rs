@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AllocView, BeginTailLearnerSyncReq, ChainTable, CompleteProbationReq, DecommissionTargetReq,
-    DetachTailLearnerReq, HomeShardId, PlacementRegisterShardReq, PromoteTailLearnerReq,
-    RegisterTargetReq, ReportFatalIoReq, ReportHealthAndWitnessReq, TargetId, TryPivotRebuildReq,
+    AllocView, BeginTailLearnerSyncReq, CancelTargetDrainReq, ChainTable, CompleteProbationReq,
+    DecommissionTargetReq, DetachTailLearnerReq, HomeShardId, PlacementRegisterShardReq,
+    PollHealingTasksReq, PromoteTailLearnerReq, RegisterTargetReq, ReportFatalIoReq,
+    ReportHealthAndWitnessReq, StartTargetDrainReq, TargetId, TryPivotRebuildReq,
 };
 
+use crate::placement::autonomy::PlacementExtState;
 use crate::placement::fault_state::{FaultConfig, FaultTrackerState};
 
 /// Configuration parameters for `PlacementGroup` (`gid = 0`).
@@ -16,6 +18,10 @@ use crate::placement::fault_state::{FaultConfig, FaultTrackerState};
 pub struct PlacementConfig {
     /// Target replica count per virtual CRAQ chain (`3` in production/3-storage E2E, `1` for 1-target unit tests).
     pub replication_factor: usize,
+    /// Minimum Head-led virtual CRAQ chains assigned per `HealthyActive` `Storage Target` (`1` default).
+    pub chains_per_target: usize,
+    /// Automatically expand permanent virtual chains & mint a new `AllocView` when new targets join.
+    pub auto_expand_chains: bool,
     /// Minimum capacity skew ratio before minting a new `AllocView` (`0.20` = `20%`).
     pub alloc_view_skew_threshold: f64,
     /// Minimum deterministic `proposed_ts_ms` cooldown between skew-triggered `AllocView` mints (`3_600_000 ms` = `1 h`).
@@ -30,6 +36,8 @@ impl Default for PlacementConfig {
     fn default() -> Self {
         Self {
             replication_factor: 3,
+            chains_per_target: 1,
+            auto_expand_chains: true,
             alloc_view_skew_threshold: 0.20,
             alloc_view_cooldown_ms: 3_600_000,
             target_grace_ms: zulufs_common::DEFAULT_TARGET_LEASE_COORDINATOR_GRACE_MS,
@@ -61,6 +69,10 @@ pub enum PlacementCmd {
     PromoteTailLearner(PromoteTailLearnerReq),
     DecommissionTarget(DecommissionTargetReq),
     RegisterShard(PlacementRegisterShardReq),
+    PollHealingTasks(PollHealingTasksReq),
+    StartTargetDrain(StartTargetDrainReq),
+    CancelTargetDrain(CancelTargetDrainReq),
+    ReconcileHealingAndDrains,
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.
@@ -79,4 +91,7 @@ pub struct PlacementState {
     /// Cached immutable `AllocView`s indexed by `alloc_view_id`.
     #[serde(skip)]
     pub alloc_views: BTreeMap<u32, AllocView>,
+    /// Extended healing, drain, and retired-purge state persisted separately under `b"placement/ext_state"`.
+    #[serde(skip)]
+    pub ext: PlacementExtState,
 }

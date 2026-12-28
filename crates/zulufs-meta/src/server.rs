@@ -451,6 +451,25 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.register_shard(req).await?)
             }
+            RpcOpCode::PlacementPollHealingTasks => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.placement.poll_healing_tasks(req).await?)
+            }
+            RpcOpCode::PlacementStartTargetDrain => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.placement.start_target_drain(req).await?)
+            }
+            RpcOpCode::PlacementCancelTargetDrain => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.placement.cancel_target_drain(req).await?)
+            }
+            RpcOpCode::PlacementGetDrainStatus => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.placement.get_drain_status(req).await?)
+            }
+            RpcOpCode::PlacementGetClusterStatus => {
+                encode_ok(&self.placement.get_cluster_status().await?)
+            }
 
             // --- NamespaceGroup RPCs ---
             RpcOpCode::NsMkdir => {

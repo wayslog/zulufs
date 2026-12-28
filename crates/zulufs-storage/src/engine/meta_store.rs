@@ -846,6 +846,29 @@ impl ChunkMetaStore {
         ))))
     }
 
+    /// Scans all redirect target hints belonging strictly to `chain_id` (`b"redir/" + chain_be4`).
+    pub async fn scan_chain_redirect_hints<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+    ) -> Result<std::collections::HashMap<ChunkId, ChainId>> {
+        let mut prefix = [0u8; 10];
+        prefix[0..6].copy_from_slice(REDIRECT_HINT_PREFIX);
+        prefix[6..10].copy_from_slice(&chain_id.0.to_be_bytes());
+        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for (k, v) in rows {
+            if k.len() == 22
+                && v.len() == 4
+                && let Ok(cid) = ChunkId::decode(&k[10..22])
+            {
+                let target_chain = ChainId(u32::from_le_bytes(v[..4].try_into().expect("4")));
+                out.insert(cid, target_chain);
+            }
+        }
+        Ok(out)
+    }
+
     /// Stages a multi-version `DirtyShadowRecord` (`b"dsh/"`).
     pub fn stage_put_dirty_shadow<B: KvWriteBatch>(
         &self,

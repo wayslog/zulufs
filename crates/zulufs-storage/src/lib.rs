@@ -1,6 +1,7 @@
 //! Layer 3 per-drive `Storage Target` chunk engine, write-once `tiny_kv` CF, composable 3-tier
 //! `ChunkEngine` (`256 KiB / 2 MiB / 64 MiB`), and `4 KiB` Ephemeral FIFO spill ring.
 
+pub mod autonomy;
 pub mod craq;
 pub mod engine;
 pub mod ephemeral;
@@ -8,6 +9,7 @@ pub mod rpc_server;
 pub mod scrubber;
 pub mod worker;
 
+pub use autonomy::{StorageAutonomyConfig, StorageAutonomyState, extract_fatal_media_errno};
 pub use craq::{ChunkHeadCoordinator, SpliceGate, TailCommitQueue, VersionArbiterBatcher};
 pub use engine::meta_store::{
     CF_CHUNK_META, CF_EPHEMERAL_META, CF_TINY_KV, CHAIN_MUTATION_LOG_CAPACITY, ChainLogSeqTracker,

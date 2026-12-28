@@ -26,12 +26,12 @@ use zulufs_common::{
     ChunkKvDeleteResp, ChunkKvGetReq, ChunkKvGetResp, ChunkKvPutReq, ChunkKvPutResp, ChunkVersion,
     CraqCommittedVersionItem, CraqQueryCommittedVersionReq, CraqQueryCommittedVersionResp,
     DetachTailLearnerReq, DetachTailLearnerResp, GetChainTableReq, GetChainTableResp, HostId,
-    RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp,
+    RackId, RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp,
     ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RpcOpCode, StorageChunkRecord,
     StorageDeleteChunkReq, StorageListChunksResp, StorageReadChunkReq, StorageReadChunkResp,
-    StorageTombstoneRedirectedReq, StorageTruncateChunkReq, StorageWriteChunkReq,
-    TINY_KV_MAX_BYTES, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetLeaseAnchor,
-    WireFrameHeader, ZulufsError,
+    StorageTombstoneRedirectedReq, StorageTriggerScrubReq, StorageTriggerScrubResp,
+    StorageTruncateChunkReq, StorageWriteChunkReq, TINY_KV_MAX_BYTES, TargetHeartbeatReq,
+    TargetHeartbeatResp, TargetId, TargetLeaseAnchor, WireFrameHeader, ZulufsError,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -40,6 +40,10 @@ use zulufs_transport::{
     PrePayloadEpochResult, RpcContext, RpcDedupCache, RpcHandler, TcpTransport,
 };
 
+use crate::autonomy::{
+    ForegroundIoScope, StorageAutonomyConfig, StorageAutonomyState, extract_fatal_media_errno,
+    spawn_autonomy_loops,
+};
 use crate::craq::chain_healing::ensure_chain_spliced;
 use crate::craq::pipeline::{
     fetch_chunk_raw_from_peer, local_to_wire_checksums, wire_to_local_checksums,
@@ -183,11 +187,13 @@ pub struct StorageRpcServer<K: KvEngine> {
     chunk_kv_staging: Mutex<HashMap<(u128, zulufs_common::ChunkKvKey), StagedChunkKv>>,
     /// Tier-0 DRAM Ring serving `256-bit` `Chunk KV` reads/writes with CQE-bounded DMA leases.
     dram_ring: Arc<Tier0DramRing>,
+    /// Autonomous background health, healing, bit-rot repair, and `< 1 ms` fatal-I/O fencing state.
+    autonomy: Arc<StorageAutonomyState>,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
     /// Starts the `StorageRpcServer`, binds TCP `Control` + `BulkData` lanes, registers with
-    /// `PlacementGroup`, and launches the background `TargetHeartbeatLoop`.
+    /// `PlacementGroup`, and launches the background `TargetHeartbeatLoop` + 6 autonomy loops.
     pub async fn start(
         config: StorageRpcServerConfig,
         target: Arc<StorageTarget<K>>,
@@ -200,6 +206,22 @@ impl<K: KvEngine> StorageRpcServer<K> {
         config: StorageRpcServerConfig,
         target: Arc<StorageTarget<K>>,
         dram_ring_config: Tier0DramRingConfig,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_autonomy(
+            config,
+            target,
+            dram_ring_config,
+            StorageAutonomyConfig::default(),
+        )
+        .await
+    }
+
+    /// Starts [`StorageRpcServer`] with explicit [`Tier0DramRingConfig`] and [`StorageAutonomyConfig`].
+    pub async fn start_with_autonomy(
+        config: StorageRpcServerConfig,
+        target: Arc<StorageTarget<K>>,
+        dram_ring_config: Tier0DramRingConfig,
+        autonomy_config: StorageAutonomyConfig,
     ) -> Result<Arc<Self>> {
         let tcp = TcpTransport::new();
         let meta_cfg = DualModeConfig {
@@ -215,6 +237,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let state = Arc::new(RwLock::new(LeaseAndTopology::new()));
         let dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (autonomy, bad_chunk_rx) = StorageAutonomyState::new(autonomy_config);
 
         let server = Arc::new(Self {
             target,
@@ -239,6 +262,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             stream_staging: Mutex::new(HashMap::new()),
             chunk_kv_staging: Mutex::new(HashMap::new()),
             dram_ring: Arc::new(Tier0DramRing::new(dram_ring_config)),
+            autonomy,
         });
 
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
@@ -269,6 +293,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             });
         }
 
+        let autonomy_shutdown_rx = server.shutdown_tx.subscribe();
+        spawn_autonomy_loops(Arc::clone(&server), bad_chunk_rx, autonomy_shutdown_rx);
+
         Ok(server)
     }
 
@@ -287,6 +314,46 @@ impl<K: KvEngine> StorageRpcServer<K> {
     #[inline]
     pub fn target_id(&self) -> TargetId {
         self.config.target_id
+    }
+
+    #[inline]
+    pub fn boot_instance_id(&self) -> u64 {
+        self.config.boot_instance_id
+    }
+
+    #[inline]
+    pub fn rack_id(&self) -> RackId {
+        self.autonomy
+            .config()
+            .rack_id
+            .unwrap_or(RackId(self.config.host_id.0 as u16))
+    }
+
+    #[inline]
+    pub fn has_meta_endpoints(&self) -> bool {
+        !self.config.meta_endpoints.is_empty()
+    }
+
+    #[inline]
+    pub fn autonomy(&self) -> &Arc<StorageAutonomyState> {
+        &self.autonomy
+    }
+
+    /// Latches a fatal physical media/WAL error (`EIO=5`, `ENODEV=19`, `EROFS=30`), immediately
+    /// revoking the local `TargetLeaseAnchor` (`< 1 ms` `Fenced In-Place` Read-Any/write cutoff)
+    /// and waking the background `PlacementReportFatalIo` self-fencing task.
+    pub fn notify_fatal_media_io(&self, errno_code: i32, reason: impl Into<String>) -> bool {
+        let latched = self.autonomy.latch_fatal_io(errno_code, reason.into());
+        if self.autonomy.is_fenced_for_fatal_io() {
+            self.state.write().lease = None;
+        }
+        latched
+    }
+
+    pub(crate) fn inspect_error_for_fatal_io(&self, err: &ZulufsError) {
+        if let Some((code, msg)) = extract_fatal_media_errno(err) {
+            self.notify_fatal_media_io(code, msg);
+        }
     }
 
     #[inline]
@@ -340,10 +407,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     pub(crate) fn apply_fresh_chain_table(&self, table: ChainTable) {
-        let mut st = self.state.write();
-        let was_readable = st.is_locally_readable();
-        st.update_chain_table(self.config.target_id, table, was_readable);
-        self.prune_stale_4b_state(&st.chain_table);
+        let advanced = {
+            let mut st = self.state.write();
+            let prev_ep = st.chain_table.table_epoch;
+            let was_readable = st.is_locally_readable();
+            st.update_chain_table(self.config.target_id, table, was_readable);
+            self.prune_stale_4b_state(&st.chain_table);
+            st.chain_table.table_epoch > prev_ep
+        };
+        if advanced {
+            self.autonomy.notify_topology_changed();
+        }
     }
 
     pub(crate) fn tail_4b_gate(&self, chain_id: ChainId) -> Arc<tokio::sync::RwLock<()>> {
@@ -735,7 +809,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     /// Returns whether this `StorageTarget`'s local `1.5 s` `TargetLeaseAnchor` is currently readable.
     pub fn is_locally_readable(&self) -> bool {
-        self.state.read().is_locally_readable()
+        !self.autonomy.is_fenced_for_fatal_io() && self.state.read().is_locally_readable()
     }
 
     /// Directly installs a `ChainTable` and refreshes lease (useful in standalone unit tests).
@@ -743,11 +817,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let mut st = self.state.write();
         let was_readable = st.is_locally_readable();
         let now = st.now_mono_ms();
-        st.update_lease_monotonic(TargetLeaseAnchor::with_defaults(
-            self.config.target_id,
-            self.config.boot_instance_id,
-            now,
-        ));
+        if !self.autonomy.is_fenced_for_fatal_io() {
+            st.update_lease_monotonic(TargetLeaseAnchor::with_defaults(
+                self.config.target_id,
+                self.config.boot_instance_id,
+                now,
+            ));
+        } else {
+            st.lease = None;
+        }
         st.update_chain_table(self.config.target_id, table, was_readable);
     }
 
@@ -758,7 +836,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let reg_req = RegisterTargetReq {
             target_id: self.config.target_id,
             host_id: self.config.host_id,
-            rack_id: zulufs_common::RackId(self.config.host_id.0 as u16),
+            rack_id: self.rack_id(),
             endpoint: self.endpoint().as_str().to_owned(),
             boot_instance_id: self.config.boot_instance_id,
             total_bytes: total,
@@ -775,6 +853,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     /// Sends one node-local `CLOCK_MONOTONIC`-anchored `TargetHeartbeat` to `PlacementGroup` Leader.
     pub async fn send_heartbeat_once(&self) -> Result<()> {
+        if self.autonomy.is_fenced_for_fatal_io() {
+            self.state.write().lease = None;
+            return Ok(());
+        }
         let total = self.target.config().total_drive_bytes;
         let free = self.compute_free_bytes();
         let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
@@ -794,37 +876,46 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .call_meta_leader(RpcOpCode::PlacementTargetHeartbeat, &req)
             .await?;
         if resp.heartbeat_seq == seq {
-            let mut st = self.state.write();
-            let was_readable = st.is_locally_readable();
-            if resp.lease_renewed {
-                let anchor = if resp.coordinator_grace_ms >= 2 {
-                    let local_ms = (resp.coordinator_grace_ms.saturating_mul(3) / 5)
-                        .clamp(1, resp.coordinator_grace_ms - 1);
-                    TargetLeaseAnchor::new(
-                        self.config.target_id,
-                        self.config.boot_instance_id,
-                        t_send,
-                        local_ms,
-                        resp.coordinator_grace_ms,
-                    )
-                    .unwrap_or_else(|_| {
+            let advanced = {
+                let mut st = self.state.write();
+                let prev_ep = st.chain_table.table_epoch;
+                let was_readable = st.is_locally_readable();
+                if self.autonomy.is_fenced_for_fatal_io() {
+                    st.lease = None;
+                } else if resp.lease_renewed {
+                    let anchor = if resp.coordinator_grace_ms >= 2 {
+                        let local_ms = (resp.coordinator_grace_ms.saturating_mul(3) / 5)
+                            .clamp(1, resp.coordinator_grace_ms - 1);
+                        TargetLeaseAnchor::new(
+                            self.config.target_id,
+                            self.config.boot_instance_id,
+                            t_send,
+                            local_ms,
+                            resp.coordinator_grace_ms,
+                        )
+                        .unwrap_or_else(|_| {
+                            TargetLeaseAnchor::with_defaults(
+                                self.config.target_id,
+                                self.config.boot_instance_id,
+                                t_send,
+                            )
+                        })
+                    } else {
                         TargetLeaseAnchor::with_defaults(
                             self.config.target_id,
                             self.config.boot_instance_id,
                             t_send,
                         )
-                    })
-                } else {
-                    TargetLeaseAnchor::with_defaults(
-                        self.config.target_id,
-                        self.config.boot_instance_id,
-                        t_send,
-                    )
-                };
-                st.update_lease_monotonic(anchor);
+                    };
+                    st.update_lease_monotonic(anchor);
+                }
+                st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
+                self.prune_stale_4b_state(&st.chain_table);
+                st.chain_table.table_epoch > prev_ep
+            };
+            if advanced {
+                self.autonomy.notify_topology_changed();
             }
-            st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
-            self.prune_stale_4b_state(&st.chain_table);
         }
         Ok(())
     }
@@ -852,12 +943,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         .map_err(|_| {
             ZulufsError::TransportClosed("PlacementGetChainTable refresh timed out".into())
         })??;
-        {
-            let mut st = self.state.write();
-            let was_readable = st.is_locally_readable();
-            st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
-            self.prune_stale_4b_state(&st.chain_table);
-        }
+        self.apply_fresh_chain_table(resp.chain_table);
         Ok(())
     }
 
@@ -1020,6 +1106,41 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let op = RpcOpCode::from_u16(ctx.header.op_code).ok_or_else(|| {
             ZulufsError::InvalidArgument(format!("unknown storage op_code {}", ctx.header.op_code))
         })?;
+        let fg_kind = match op {
+            RpcOpCode::StorageWriteChunk
+            | RpcOpCode::StorageStreamSubblock
+            | RpcOpCode::StorageDeleteChunk
+            | RpcOpCode::StorageTruncateChunk
+            | RpcOpCode::StorageTombstoneRedirected
+            | RpcOpCode::CraqForwardWrite
+            | RpcOpCode::CraqCommitClean
+            | RpcOpCode::CraqForwardTruncate
+            | RpcOpCode::CraqForwardDelete
+            | RpcOpCode::CraqHydrateRedirect
+            | RpcOpCode::ChunkKvPut
+            | RpcOpCode::ChunkKvDelete => Some(true),
+            RpcOpCode::StorageReadChunk
+            | RpcOpCode::CraqQueryCommittedVersion
+            | RpcOpCode::ChunkKvGet
+            | RpcOpCode::ChunkKvBatchGet => Some(false),
+            _ => None,
+        };
+        let _fg_scope = fg_kind.map(|is_write| {
+            ForegroundIoScope::enter(&self.autonomy, &**self.target.kv(), is_write)
+        });
+        let res = self.dispatch_storage_rpc(op, ctx, payload).await;
+        if let Err(ref err) = res {
+            self.inspect_error_for_fatal_io(err);
+        }
+        res
+    }
+
+    async fn dispatch_storage_rpc(
+        &self,
+        op: RpcOpCode,
+        ctx: RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
         match op {
             RpcOpCode::StoragePing => Ok(payload),
             RpcOpCode::StorageReadChunk => {
@@ -1146,6 +1267,24 @@ impl<K: KvEngine> StorageRpcServer<K> {
             RpcOpCode::ChunkKvDelete => self.handle_chunk_kv_delete(payload).await,
             RpcOpCode::ChunkKvBatchGet => self.handle_chunk_kv_batch_get(&ctx, payload).await,
             RpcOpCode::StorageListChunks => self.handle_storage_list_chunks().await,
+            RpcOpCode::StorageTriggerScrub => {
+                let req: StorageTriggerScrubReq = zulufs_common::decode_compact(&payload)?;
+                let report = self
+                    .run_scrubber_pass(Duration::from_millis(req.throttle_per_chunk_ms))
+                    .await?;
+                let resp = StorageTriggerScrubResp {
+                    target_id: self.config.target_id,
+                    bitmap_consistent: report.bitmap_report.is_consistent(),
+                    bitmap_chunks_checked: report.bitmap_report.chunks_checked as u64,
+                    bitmap_segments_checked: report.bitmap_report.segments_checked as u64,
+                    bitmap_mismatches: report.bitmap_report.mismatches,
+                    chunks_scrubbed: report.chunks_scrubbed as u64,
+                    corrupt_chunks_detected: report.corrupt_chunks_detected as u64,
+                    chunks_repaired: report.chunks_repaired as u64,
+                    repair_errors: report.repair_errors,
+                };
+                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+            }
             other => Err(ZulufsError::InvalidArgument(format!(
                 "unsupported StorageRpcServer op_code {other:?}"
             ))),
@@ -1461,7 +1600,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     )
                     .await
                     {
-                        let _ = self
+                        match self
                             .target
                             .repair_chunk_in_place_scoped(
                                 chain_id,
@@ -1469,7 +1608,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                 raw_meta.committed_version,
                                 &full_bytes,
                             )
-                            .await;
+                            .await
+                        {
+                            Ok(true) => self.autonomy.record_reactive_repair_completed(),
+                            _ => self
+                                .autonomy
+                                .enqueue_reactive_chunk_repair(chain_id, chunk_id),
+                        }
                         let start = (offset as usize).min(full_bytes.len());
                         let end = (offset as usize)
                             .saturating_add(len as usize)
@@ -1484,6 +1629,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         });
                     }
                 }
+                self.autonomy
+                    .enqueue_reactive_chunk_repair(chain_id, chunk_id);
                 Err(err)
             }
             Err(other) => Err(other),

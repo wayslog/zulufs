@@ -381,7 +381,10 @@ impl SegmentFile {
         crc_raw_bytes: u64,
     ) -> Result<()> {
         let mut offset = 0u64;
-        let mut buf = pool.alloc(HopChannel::AdminBg, BufClass::Size2M)?;
+        let step_cap = (crc_raw_bytes as usize)
+            .next_multiple_of(CRC_BLOCK_SIZE_BYTES)
+            .clamp(CRC_BLOCK_SIZE_BYTES, BufClass::Size2M.bytes());
+        let mut buf = pool.alloc_for_len(HopChannel::AdminBg, step_cap)?;
         while offset < crc_raw_bytes {
             let chunk_len = ((crc_raw_bytes - offset) as usize).min(buf.capacity());
             let aligned_len = chunk_len.next_multiple_of(CRC_BLOCK_SIZE_BYTES);

@@ -2,6 +2,7 @@
 //! (`2.5 s` coordinator grace > `1.5 s` target local read lease), Leader-election grace seeding,
 //! and quorum-verified linearizable heartbeats & topology reads (`P0-4`, `P1-2`).
 
+pub mod autonomy;
 pub mod fault_state;
 pub mod fsm;
 pub mod types;
@@ -13,14 +14,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use openraft::{BasicNode, Raft};
 use parking_lot::Mutex;
 use zulufs_common::{
-    BeginTailLearnerSyncReq, CompleteProbationReq, CompleteProbationResp, DecommissionTargetReq,
-    DetachTailLearnerReq, DetachTailLearnerResp, GetAllocViewReq, GetAllocViewResp,
-    GetChainTableResp, PromoteTailLearnerReq, RegisterTargetReq, RegisterTargetResp,
-    ReportFatalIoReq, ReportFatalIoResp, ReportHealthAndWitnessReq, ReportHealthAndWitnessResp,
-    Result, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetState, TryPivotRebuildReq,
+    BeginTailLearnerSyncReq, CancelTargetDrainReq, CompleteProbationReq, CompleteProbationResp,
+    DecommissionTargetReq, DetachTailLearnerReq, DetachTailLearnerResp, GetAllocViewReq,
+    GetAllocViewResp, GetChainTableResp, GetClusterStatusResp, GetDrainStatusReq,
+    PollHealingTasksReq, PollHealingTasksResp, PromoteTailLearnerReq, RegisterTargetReq,
+    RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp, ReportHealthAndWitnessReq,
+    ReportHealthAndWitnessResp, Result, StartTargetDrainReq, TargetDrainStatusResp,
+    TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetState, TryPivotRebuildReq,
     TryPivotRebuildResp, ZulufsError,
 };
 
+pub use autonomy::{
+    ChainHealingPlan, KEY_PLACEMENT_EXT_STATE, PlacementExtState, TargetDrainRecord,
+};
 pub use fault_state::{
     ChainMemberStage, FaultConfig, FaultTrackerState, decay_penalty, deterministic_stagger_ms,
     is_active_serving_state, is_fatal_media_errno, ms_until_reuse,
@@ -517,6 +523,122 @@ impl PlacementService {
         if has_due_escalation {
             let _ = self.propose(PlacementCmd::EscalateOfflineTargets).await?;
         }
+
+        // Reconcile pending healing assignments, `EvictedRebuilding` spare selection, `4-Gate`
+        // pivots, and non-destructive `Target Drain` completions (`0` Raft writes when idle!).
+        let needs_reconcile = {
+            let mut sim = self.fsm.snapshot_state();
+            let (mutated, _) = autonomy::reconcile_healing_and_drains_in_state(
+                &mut sim,
+                self.fsm.config(),
+                now_wall_ms(),
+            );
+            mutated
+        };
+        if needs_reconcile {
+            let _ = self
+                .propose(PlacementCmd::ReconcileHealingAndDrains)
+                .await?;
+        }
         Ok(count)
+    }
+
+    /// Polls assigned `4a` / `4b` / `PurgeRetiredChain` tasks for `req.target_id`, proposing a
+    /// Raft commit only when progress/purge reports or new reconciliation plans mutate state.
+    pub async fn poll_healing_tasks(
+        &self,
+        req: PollHealingTasksReq,
+    ) -> Result<PollHealingTasksResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+
+        let needs_commit = if !req.progress_reports.is_empty() || !req.purged_chains.is_empty() {
+            true
+        } else {
+            let mut sim = self.fsm.snapshot_state();
+            let (mutated, _) = autonomy::reconcile_healing_and_drains_in_state(
+                &mut sim,
+                self.fsm.config(),
+                now_wall_ms(),
+            );
+            if !mutated {
+                let valid_instance = sim
+                    .chain_table
+                    .targets
+                    .get(&req.target_id)
+                    .is_some_and(|t| t.boot_instance_id == req.boot_instance_id);
+                let tasks = if valid_instance {
+                    autonomy::collect_healing_tasks_for_target(
+                        &sim,
+                        self.fsm.config().replication_factor.max(1),
+                        req.target_id,
+                    )
+                } else {
+                    Vec::new()
+                };
+                return Ok(PollHealingTasksResp {
+                    chain_table: sim.chain_table,
+                    active_alloc_view_id: sim.active_alloc_view_id,
+                    tasks,
+                });
+            }
+            true
+        };
+
+        debug_assert!(needs_commit);
+        let raw = self.propose(PlacementCmd::PollHealingTasks(req)).await?;
+        zulufs_common::decode_compact(&raw)
+    }
+
+    /// Starts a preflight-validated non-destructive `Target Drain` (or `--force` immediate eviction).
+    pub async fn start_target_drain(
+        &self,
+        req: StartTargetDrainReq,
+    ) -> Result<TargetDrainStatusResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let force = req.force;
+        let tid = req.target_id;
+        let raw = self.propose(PlacementCmd::StartTargetDrain(req)).await?;
+        let resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw)?;
+        if force || resp.phase == zulufs_common::TargetDrainPhase::Completed {
+            self.leases.lock().expiries_ms.remove(&tid);
+        }
+        Ok(resp)
+    }
+
+    /// Cancels an active `Target Drain` (`undrain`) and restores normal `AllocView` weights.
+    pub async fn cancel_target_drain(
+        &self,
+        req: CancelTargetDrainReq,
+    ) -> Result<TargetDrainStatusResp> {
+        let _op_guard = self.lease_op_lock.lock().await;
+        let _ = self.ensure_linearizable_leader().await?;
+        let raw = self.propose(PlacementCmd::CancelTargetDrain(req)).await?;
+        zulufs_common::decode_compact(&raw)
+    }
+
+    /// Queries linearizable `Target Drain` progress for `req.target_id`.
+    pub async fn get_drain_status(&self, req: GetDrainStatusReq) -> Result<TargetDrainStatusResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let st = self.fsm.snapshot_state();
+        if !st.chain_table.targets.contains_key(&req.target_id) {
+            return Err(ZulufsError::EntryNotFound(format!(
+                "StorageTarget {:?} not found",
+                req.target_id
+            )));
+        }
+        Ok(autonomy::build_drain_status_resp(&st, req.target_id))
+    }
+
+    /// Queries linearizable cluster-wide topology, target health, healing plans, and `AllocView` slots.
+    pub async fn get_cluster_status(&self) -> Result<GetClusterStatusResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let st = self.fsm.snapshot_state();
+        Ok(autonomy::build_cluster_status_resp(
+            &st,
+            self.fsm.config(),
+            now_wall_ms(),
+        ))
     }
 }

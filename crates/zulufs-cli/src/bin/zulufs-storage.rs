@@ -11,12 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
-    emit_cli_report, format_storage_inspect_table, init_cli_tracing, init_storage_target,
-    inspect_storage_target,
+    StorageInitOptions, build_storage_serve_config, emit_cli_report, format_storage_inspect_table,
+    init_cli_tracing, init_storage_target_with_options, inspect_storage_target,
+    wait_for_shutdown_signal,
 };
 use zulufs_common::{HostId, TargetId};
 use zulufs_storage::{
-    StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+    StorageAutonomyConfig, StorageRpcServer, StorageRpcServerConfig, StorageTarget,
+    Tier0DramRingConfig,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -48,6 +50,12 @@ struct InitArgs {
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Optional explicit physical drive capacity override in bytes (defaults to `statvfs` probing).
+    #[arg(long)]
+    capacity_bytes: Option<u64>,
+    /// Optional failure-domain RackId persisted in `zulufs_target_manifest.json`.
+    #[arg(long)]
+    rack_id: Option<u16>,
 }
 
 #[derive(Debug, Args)]
@@ -77,6 +85,12 @@ struct ServeArgs {
     /// Physical HostId owning this NVMe drive.
     #[arg(long, default_value_t = 1)]
     host_id: u32,
+    /// Optional failure-domain RackId (`None` uses manifest or `host_id`).
+    #[arg(long)]
+    rack_id: Option<u16>,
+    /// Optional explicit physical drive capacity override in bytes (defaults to manifest or `statvfs`).
+    #[arg(long)]
+    capacity_bytes: Option<u64>,
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
@@ -89,14 +103,32 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let (res, as_json) = match cli.command {
         StorageCommand::Init(args) => (
-            init_storage_target(&args.data_dir, args.workers).await,
+            init_storage_target_with_options(
+                &args.data_dir,
+                StorageInitOptions {
+                    workers: args.workers,
+                    capacity_bytes: args.capacity_bytes,
+                    rack_id: args.rack_id,
+                },
+            )
+            .await,
             false,
         ),
         StorageCommand::Inspect(args) => (inspect_storage_target(&args.data_dir).await, args.json),
         StorageCommand::Serve(args) => {
-            let mut cfg = StorageTargetConfig::production(&args.data_dir);
-            cfg.target_id = TargetId(args.target_id);
-            cfg.workers = args.workers.max(1);
+            let (cfg, rack_id) = match build_storage_serve_config(
+                &args.data_dir,
+                TargetId(args.target_id),
+                args.workers,
+                args.capacity_bytes,
+                args.rack_id,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("zulufs-storage serve invalid target configuration: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let target = match StorageTarget::open_rocksdb(cfg).await {
                 Ok(t) => Arc::new(t),
                 Err(e) => {
@@ -120,14 +152,26 @@ async fn main() -> ExitCode {
                 boot_instance_id: boot_id,
                 heartbeat_interval: Duration::from_millis(500),
             };
-            match StorageRpcServer::start(srv_cfg, target).await {
+            let autonomy_cfg = StorageAutonomyConfig {
+                rack_id,
+                ..StorageAutonomyConfig::default()
+            };
+            match StorageRpcServer::start_with_autonomy(
+                srv_cfg,
+                target,
+                Tier0DramRingConfig::default(),
+                autonomy_cfg,
+            )
+            .await
+            {
                 Ok(srv) => {
                     tracing::info!(
                         target_id = args.target_id,
+                        rack_id = srv.rack_id().0,
                         endpoint = %srv.endpoint(),
                         "zulufs-storage daemon listening"
                     );
-                    let _ = tokio::signal::ctrl_c().await;
+                    wait_for_shutdown_signal().await;
                     srv.shutdown();
                     return ExitCode::SUCCESS;
                 }

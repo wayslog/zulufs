@@ -1,0 +1,529 @@
+//! Integration and deterministic FSM tests for `PlacementGroup` dynamic scale-out chain expansion,
+//! non-destructive `Target Drain` (`preflight`, zero-weight `AllocView` traffic steering, `undrain`,
+//! 3-replica `4a -> 4b -> Serving` swap), autonomous `4-Gate` `TryPivotRebuild`, `PurgeRetiredChain`,
+//! and Raft `KEY_PLACEMENT_EXT_STATE` persistence across restarts.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use zulufs_common::{
+    CancelTargetDrainReq, CatchUpProgressReport, ChainId, CompleteProbationReq,
+    CompleteProbationResp, HealingTask, HostId, PollHealingTasksReq, PollHealingTasksResp,
+    PromoteTailLearnerReq, RackId, RegisterTargetReq, ReportFatalIoReq, StartTargetDrainReq,
+    TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetState,
+};
+use zulufs_kv::{RocksDbConfig, RocksDbEngine};
+use zulufs_meta::placement::{PlacementCmd, PlacementConfig, PlacementFsm};
+use zulufs_meta::{MetaServer, MetaServerConfig};
+
+fn reg_req(tid: u32, host_id: u32, rack_id: u16, boot: u64) -> RegisterTargetReq {
+    RegisterTargetReq {
+        target_id: TargetId(tid),
+        host_id: HostId(host_id),
+        rack_id: RackId(rack_id),
+        endpoint: format!("127.0.0.1:{}", 24000 + tid),
+        boot_instance_id: boot,
+        total_bytes: 1_000_000_000_000,
+        free_bytes: 900_000_000_000,
+    }
+}
+
+#[test]
+fn dynamic_scaleout_forms_distinct_host_rack_aware_chains_and_preserves_old_alloc_views() {
+    let fsm = PlacementFsm::new(PlacementConfig::default());
+
+    // 1. Register 3 initial targets across 3 hosts/racks -> 3 chains + AllocView(1).
+    for i in 1..=3u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+    let st1 = fsm.snapshot_state();
+    assert_eq!(st1.chain_table.chains.len(), 3);
+    assert_eq!(st1.active_alloc_view_id, 1);
+    let view1 = st1.alloc_views[&1].clone();
+
+    // 2. Add a 2nd NVMe drive `T10` on existing `HostId(1)` (`RackId(1)`):
+    //    `4` healthy targets across `3` distinct hosts => scales to `4` chains, and EVERY chain
+    //    strictly obeys `validate_distinct_hosts` (`T1` and `T10` never co-reside on one chain!).
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(10, 1, 1, 1)), 2_000)
+        .unwrap();
+    let st2 = fsm.snapshot_state();
+    assert_eq!(st2.chain_table.chains.len(), 4);
+    assert_eq!(st2.active_alloc_view_id, 2);
+    for entry in st2.chain_table.chains.values() {
+        entry
+            .validate_distinct_hosts(&st2.chain_table.targets)
+            .expect("strict distinct-HostId invariant must hold across multi-drive hosts");
+    }
+
+    // 3. Scale out with 3 new hosts (`T4..=T6` across `RackId(1..=3)`):
+    //    `7` targets -> `7` chains, `AllocView` advances immediately for new files, while
+    //    historical `AllocView(1)` remains bit-for-bit immutable (zero migration of existing files!).
+    for (tid, rack) in [(4u32, 2u16), (5, 3), (6, 1)] {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(tid, tid, rack, 1)),
+            3_000 + u64::from(tid),
+        )
+        .unwrap();
+    }
+    let st3 = fsm.snapshot_state();
+    assert_eq!(st3.chain_table.chains.len(), 7);
+    assert!(st3.active_alloc_view_id >= 5);
+    assert_eq!(
+        st3.alloc_views[&1], view1,
+        "historical AllocView(1) must remain immutable so existing InodeStripeSeed files never migrate"
+    );
+    let active_view = &st3.alloc_views[&st3.active_alloc_view_id];
+    let routed_chains: HashSet<ChainId> = active_view.slots.iter().copied().collect();
+    assert_eq!(
+        routed_chains.len(),
+        7,
+        "newly minted AllocView must immediately distribute new files across all 7 healthy chains"
+    );
+    for entry in st3.chain_table.chains.values() {
+        entry
+            .validate_distinct_hosts(&st3.chain_table.targets)
+            .unwrap();
+        let racks: HashSet<RackId> = entry
+            .members
+            .iter()
+            .map(|m| st3.chain_table.targets[m].rack_id)
+            .collect();
+        assert_eq!(
+            racks.len(),
+            3,
+            "with >= 3 healthy racks available, chain {:?} should span 3 distinct racks",
+            entry.chain_id
+        );
+    }
+}
+
+#[test]
+fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_replica_swap() {
+    let fsm = PlacementFsm::new(PlacementConfig::default());
+    for i in 1..=3u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+
+    // 1. Preflight check on a 3-host RF=3 cluster MUST reject non-force `Target Drain`!
+    let err = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+                target_id: TargetId(3),
+                force: false,
+            }),
+            2_000,
+        )
+        .expect_err("3-host RF=3 cluster has no distinct-host replacement without --force");
+    assert!(
+        err.to_string().contains("preflight failed"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Scale out with `T4` (`HostId(4)`, `RackId(4)`): now 4 chains exist, and at least one
+    //    chain (`ChainId(4)`) does NOT contain `TargetId(3)`.
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(4, 4, 4, 1)), 3_000)
+        .unwrap();
+    let st_4 = fsm.snapshot_state();
+    assert_eq!(st_4.chain_table.chains.len(), 4);
+
+    // 3. Start non-destructive `Target Drain` on `TargetId(3)`:
+    let raw_start = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+                target_id: TargetId(3),
+                force: false,
+            }),
+            4_000,
+        )
+        .unwrap();
+    let start_resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw_start).unwrap();
+    assert_eq!(start_resp.phase, TargetDrainPhase::Draining);
+    assert!(!start_resp.remaining_chains.is_empty());
+
+    let st_draining = fsm.snapshot_state();
+    assert_eq!(
+        st_draining.chain_table.targets[&TargetId(3)].state,
+        TargetState::HealthyActive,
+        "draining target must remain HealthyActive (3 replicas live) until replacement finishes 4a+4b!"
+    );
+    let drain_view = &st_draining.alloc_views[&st_draining.active_alloc_view_id];
+    for &cid in drain_view.slots.iter() {
+        assert!(
+            !st_draining.chain_table.chains[&cid]
+                .members
+                .contains(&TargetId(3)),
+            "zero-weight AllocView traffic steering must route 0 new slots to draining T3!"
+        );
+    }
+
+    // 4. Cancel drain (`undrain`): restores `AllocView` weight for `T3` and clears drain plan!
+    let raw_cancel = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CancelTargetDrain(CancelTargetDrainReq {
+                target_id: TargetId(3),
+            }),
+            4_500,
+        )
+        .unwrap();
+    let cancel_resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw_cancel).unwrap();
+    assert_eq!(cancel_resp.phase, TargetDrainPhase::NotDraining);
+    let st_undrained = fsm.snapshot_state();
+    let undrained_view = &st_undrained.alloc_views[&st_undrained.active_alloc_view_id];
+    assert!(
+        undrained_view.slots.iter().any(|cid| {
+            st_undrained.chain_table.chains[cid]
+                .members
+                .contains(&TargetId(3))
+        }),
+        "undrain must restore AllocView slots to chains containing T3"
+    );
+
+    // 5. Re-start `Target Drain` on `T3` and drive `T4`'s assigned `4a -> 4b -> PromoteTailLearner`
+    //    tasks to completion while every chain keeps `3` active members throughout!
+    fsm.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        5_000,
+    )
+    .unwrap();
+
+    for step in 0..8u64 {
+        let poll_raw = fsm
+            .apply_cmd_for_test(
+                PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                    target_id: TargetId(4),
+                    boot_instance_id: 1,
+                    progress_reports: Vec::new(),
+                    purged_chains: Vec::new(),
+                }),
+                6_000 + step * 100,
+            )
+            .unwrap();
+        let poll: PollHealingTasksResp = zulufs_common::decode_compact(&poll_raw).unwrap();
+        if poll.tasks.is_empty() {
+            break;
+        }
+        for task in poll.tasks {
+            match task {
+                HealingTask::RunCatchUp4a {
+                    chain_id,
+                    replace_member,
+                } => {
+                    assert_eq!(replace_member, TargetId(3));
+                    assert_eq!(
+                        fsm.snapshot_state().chain_table.chains[&chain_id]
+                            .members
+                            .len(),
+                        3,
+                        "full 3-member chain must stay intact during 4a catch-up"
+                    );
+                    let cp_raw = fsm
+                        .apply_cmd_for_test(
+                            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                                chain_id,
+                                target_id: TargetId(4),
+                                residual_delta_bytes: 0,
+                            }),
+                            6_050 + step * 100,
+                        )
+                        .unwrap();
+                    let cp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
+                    assert!(
+                        cp.attached,
+                        "authorized drain replacement must attach onto RF=3 chain"
+                    );
+                    let ep = cp.chain_table.chains[&chain_id].chain_epoch;
+                    fsm.apply_cmd_for_test(
+                        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+                            chain_id,
+                            replace_member: TargetId(3),
+                            expected_chain_epoch: Some(ep),
+                        }),
+                        6_080 + step * 100,
+                    )
+                    .unwrap();
+                }
+                HealingTask::RunPromote4b {
+                    chain_id,
+                    replace_member,
+                    expected_chain_epoch,
+                } => {
+                    fsm.apply_cmd_for_test(
+                        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+                            chain_id,
+                            replace_member,
+                            expected_chain_epoch: Some(expected_chain_epoch),
+                        }),
+                        6_090 + step * 100,
+                    )
+                    .unwrap();
+                }
+                HealingTask::PurgeRetiredChain { .. } => {}
+            }
+        }
+    }
+
+    let st_done = fsm.snapshot_state();
+    assert_eq!(
+        st_done.ext.drain_phase(TargetId(3)),
+        TargetDrainPhase::Completed
+    );
+    assert_eq!(
+        st_done.chain_table.targets[&TargetId(3)].state,
+        TargetState::EvictedRebuilding
+    );
+    for entry in st_done.chain_table.chains.values() {
+        assert!(!entry.members.contains(&TargetId(3)));
+        assert_eq!(entry.members.len(), 3);
+        entry
+            .validate_distinct_hosts(&st_done.chain_table.targets)
+            .unwrap();
+    }
+}
+
+#[test]
+fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_chain() {
+    let fsm = PlacementFsm::new(PlacementConfig {
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+
+    // 1. `T3` suffers `ReportFatalIo` -> immediately fenced to `EvictedRebuilding`.
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ReportFatalIo(ReportFatalIoReq {
+            target_id: TargetId(3),
+            boot_instance_id: 1,
+            errno_code: 5,
+            reason: "simulated EIO".into(),
+        }),
+        2_000,
+    )
+    .unwrap();
+
+    // 2. Spare `T4` polls healing tasks -> automatically assigned `RunCatchUp4a` for `ChainId(1..=3)`.
+    //    `T4` reports `25%` progress with `512 GiB` remaining (`>= 256 GiB` `4-Gate` minimum savings!).
+    let poll1_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            2_500,
+        )
+        .unwrap();
+    let poll1: PollHealingTasksResp = zulufs_common::decode_compact(&poll1_raw).unwrap();
+    assert_eq!(poll1.tasks.len(), 3);
+
+    let big_rem = 512 * 1024 * 1024 * 1024u64;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: vec![
+                CatchUpProgressReport {
+                    chain_id: ChainId(1),
+                    progress_pct: 25,
+                    remaining_bytes: big_rem,
+                },
+                CatchUpProgressReport {
+                    chain_id: ChainId(2),
+                    progress_pct: 25,
+                    remaining_bytes: big_rem,
+                },
+                CatchUpProgressReport {
+                    chain_id: ChainId(3),
+                    progress_pct: 25,
+                    remaining_bytes: big_rem,
+                },
+            ],
+            purged_chains: Vec::new(),
+        }),
+        3_000,
+    )
+    .unwrap();
+
+    // 3. `T3` reboots on healthy hardware (`boot_instance_id = 2`) and soaks for `>= 30 s` (`35_000 ms`):
+    //    Next reconciliation automatically executes `4-Gate` `TryPivotRebuild`, pivoting recovery
+    //    back to `T3` (`pivot_count == 1`, `standby_replacement == Some(T4)`)!
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(3, 3, 3, 2)), 4_000)
+        .unwrap();
+    let poll_t3_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(3),
+                boot_instance_id: 2,
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            40_000,
+        )
+        .unwrap();
+    let poll_t3: PollHealingTasksResp = zulufs_common::decode_compact(&poll_t3_raw).unwrap();
+    assert_eq!(
+        poll_t3.tasks.len(),
+        3,
+        "after 30s soak and <70% progress / >=256GiB savings, 4-Gate auto-pivot must assign CatchUp4a back to T3"
+    );
+    let st_pivoted = fsm.snapshot_state();
+    assert_eq!(
+        st_pivoted.fault.chain_pivots[&1].standby_replacement,
+        Some(TargetId(4))
+    );
+
+    // 4. Once `T3` promotes back to `Serving`, `T4` receives `PurgeRetiredChain` to reclaim partial 4a chunks!
+    for cid_num in 1..=3u32 {
+        let cid = ChainId(cid_num);
+        let cp_raw = fsm
+            .apply_cmd_for_test(
+                PlacementCmd::CompleteProbation(CompleteProbationReq {
+                    chain_id: cid,
+                    target_id: TargetId(3),
+                    residual_delta_bytes: 0,
+                }),
+                41_000 + u64::from(cid_num),
+            )
+            .unwrap();
+        let cp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
+        assert!(cp.attached);
+        let ep = cp.chain_table.chains[&cid].chain_epoch;
+        fsm.apply_cmd_for_test(
+            PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+                chain_id: cid,
+                replace_member: TargetId(3),
+                expected_chain_epoch: Some(ep),
+            }),
+            42_000 + u64::from(cid_num),
+        )
+        .unwrap();
+    }
+
+    let poll_t4_purge_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            45_000,
+        )
+        .unwrap();
+    let poll_t4_purge: PollHealingTasksResp =
+        zulufs_common::decode_compact(&poll_t4_purge_raw).unwrap();
+    let purge_chains: HashSet<ChainId> = poll_t4_purge
+        .tasks
+        .iter()
+        .filter_map(|t| match t {
+            HealingTask::PurgeRetiredChain { chain_id, .. } => Some(*chain_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(purge_chains.len(), 3);
+}
+
+#[tokio::test]
+async fn placement_ext_state_persists_across_rocksdb_meta_server_restart() {
+    let td = tempfile::tempdir().unwrap();
+    let addr_str;
+    let weak_kv;
+    {
+        let kv = Arc::new(RocksDbEngine::open(td.path(), RocksDbConfig::default()).unwrap());
+        weak_kv = Arc::downgrade(&kv);
+        let srv = MetaServer::start(
+            MetaServerConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                ..MetaServerConfig::default()
+            },
+            kv,
+        )
+        .await
+        .unwrap();
+        addr_str = srv.endpoint().as_str().to_owned();
+        let mut members = BTreeMap::new();
+        members.insert(1, srv.endpoint().clone());
+        srv.initialize_cluster(members).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !srv.placement().is_leader() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for i in 1..=4u32 {
+            srv.placement()
+                .register_target(reg_req(i, i, i as u16, 1))
+                .await
+                .unwrap();
+        }
+        let drain_st = srv
+            .placement()
+            .start_target_drain(StartTargetDrainReq {
+                target_id: TargetId(3),
+                force: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(drain_st.phase, TargetDrainPhase::Draining);
+        srv.shutdown().await;
+    }
+
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    while weak_kv.upgrade().is_some() {
+        assert!(
+            Instant::now() < drop_deadline,
+            "RocksDbEngine Arc still held"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Reopen `MetaServer` from the same RocksDB directory and verify `TargetDrainPhase::Draining`
+    // and healing plans were atomically persisted under `b"placement/ext_state"`!
+    let kv2 = Arc::new(RocksDbEngine::open(td.path(), RocksDbConfig::default()).unwrap());
+    let srv2 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: addr_str,
+            ..MetaServerConfig::default()
+        },
+        kv2,
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv2.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let drain_after = srv2
+        .placement()
+        .get_drain_status(zulufs_common::GetDrainStatusReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(drain_after.phase, TargetDrainPhase::Draining);
+    let cluster_st = srv2.placement().get_cluster_status().await.unwrap();
+    assert_eq!(cluster_st.chains.len(), 4);
+    srv2.shutdown().await;
+}

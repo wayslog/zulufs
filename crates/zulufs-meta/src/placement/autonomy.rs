@@ -1,0 +1,1283 @@
+//! Autonomous scale-out chain expansion, fault-driven spare rebuild assignment, `4-Gate` pivot
+//! evaluation, non-destructive `Target Drain`, and cluster status aggregation for `PlacementGroup`.
+//!
+//! Persisted under an isolated key (`b"placement/ext_state"`) in `g0_state` using strictly
+//! positional-codec-safe types (zero `#[serde(default)]` / `#[serde(flatten)]` /
+//! `#[serde(skip_serializing_if)]`) so existing `ChainEntry` and `PlacementState` layouts remain
+//! untouched across parallel branches.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+use zulufs_common::{
+    AllocView, CancelTargetDrainReq, CatchUpProgressReport, ChainDrainProgress, ChainEntry,
+    ChainEpoch, ChainId, ChainStatusSummary, GetClusterStatusResp, HealingTask, HomeShardId,
+    HostId, PollHealingTasksReq, PollHealingTasksResp, RackId, Result, StartTargetDrainReq,
+    TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetInfo, TargetState,
+    TargetStatusSummary, TryPivotRebuildReq, ZulufsError,
+};
+
+use crate::placement::fault_state::{
+    ChainMemberStage, FaultConfig, check_min_in_ratio, is_active_serving_state,
+};
+use crate::placement::types::{PlacementConfig, PlacementState};
+
+/// RocksDB key in `g0_state` storing [`PlacementExtState`].
+pub const KEY_PLACEMENT_EXT_STATE: &[u8] = b"placement/ext_state";
+
+/// Active per-chain healing assignment coordinated by `PlacementGroup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainHealingPlan {
+    pub chain_id: ChainId,
+    pub learner_target: TargetId,
+    pub replace_member: TargetId,
+    pub evicted_original: Option<TargetId>,
+    pub progress_pct: u8,
+    pub remaining_bytes: u64,
+}
+
+/// Persisted planned-drain record for a `Storage Target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetDrainRecord {
+    pub target_id: TargetId,
+    pub phase: TargetDrainPhase,
+    pub total_initial_chains: u32,
+}
+
+/// Extended `PlacementGroup` orchestration state persisted under [`KEY_PLACEMENT_EXT_STATE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementExtState {
+    /// Active per-chain healing plans (`chain_id.0 -> plan`).
+    pub healing_plans: BTreeMap<u32, ChainHealingPlan>,
+    /// Planned target drains (`target_id.0 -> record`).
+    pub drains: BTreeMap<u32, TargetDrainRecord>,
+    /// Pending retired-chain slot purges (`target_id.0 -> (chain_id.0 -> min_safe_table_epoch)`).
+    pub pending_purges: BTreeMap<u32, BTreeMap<u32, u64>>,
+    /// Evicted former members per chain awaiting spare rebuild (`chain_id.0 -> Vec<TargetId>`).
+    pub evicted_missing: BTreeMap<u32, Vec<TargetId>>,
+}
+
+impl PlacementExtState {
+    #[inline]
+    pub fn drain_phase(&self, target_id: TargetId) -> TargetDrainPhase {
+        self.drains
+            .get(&target_id.0)
+            .map_or(TargetDrainPhase::NotDraining, |r| r.phase)
+    }
+
+    #[inline]
+    pub fn is_draining(&self, target_id: TargetId) -> bool {
+        self.drain_phase(target_id) == TargetDrainPhase::Draining
+    }
+
+    /// Returns `true` when `learner` is actively replacing a `Draining` member on a full `RF` chain.
+    pub fn is_authorized_drain_replacement(
+        &self,
+        chain_id: ChainId,
+        learner: TargetId,
+        current_members: &[TargetId],
+    ) -> bool {
+        self.healing_plans.get(&chain_id.0).is_some_and(|plan| {
+            plan.learner_target == learner
+                && current_members.contains(&plan.replace_member)
+                && self.is_draining(plan.replace_member)
+        })
+    }
+
+    /// Records that `evicted_target` was permanently evicted from `chain_id`.
+    pub fn record_evicted_from_chain(&mut self, chain_id: ChainId, evicted_target: TargetId) {
+        let list = self.evicted_missing.entry(chain_id.0).or_default();
+        if !list.contains(&evicted_target) {
+            list.push(evicted_target);
+        }
+    }
+
+    /// Queues a retired-chain purge task for `target_id` once `chain_id` reaches full `RF` health.
+    pub fn queue_pending_purge(
+        &mut self,
+        target_id: TargetId,
+        chain_id: ChainId,
+        min_safe_table_epoch: u64,
+    ) {
+        self.pending_purges
+            .entry(target_id.0)
+            .or_default()
+            .entry(chain_id.0)
+            .or_insert(min_safe_table_epoch);
+    }
+}
+
+fn count_active_members(st: &PlacementState, chain: &ChainEntry) -> usize {
+    chain
+        .members
+        .iter()
+        .filter(|m| {
+            st.chain_table
+                .targets
+                .get(m)
+                .is_some_and(|t| is_active_serving_state(t.state))
+        })
+        .count()
+}
+
+fn chain_free_weight(st: &PlacementState, chain: &ChainEntry) -> u64 {
+    let min_free = chain
+        .members
+        .iter()
+        .filter_map(|tid| st.chain_table.targets.get(tid))
+        .filter(|t| is_active_serving_state(t.state))
+        .map(|t| t.free_bytes)
+        .min()
+        .unwrap_or(1);
+    min_free.max(1)
+}
+
+/// Mints a new content-immutable [`AllocView`] steering new allocations away from `0`-active-member
+/// chains and chains containing `Draining` targets (falling back cleanly if all chains are draining).
+pub fn mint_alloc_view_drain_aware(
+    st: &mut PlacementState,
+    proposed_ts_ms: u64,
+) -> Result<Option<AllocView>> {
+    if st.chain_table.chains.is_empty() {
+        return Ok(None);
+    }
+    let mut non_draining_weighted: Vec<(ChainId, u64)> = Vec::new();
+    let mut fallback_weighted: Vec<(ChainId, u64)> = Vec::new();
+
+    for c in st.chain_table.chains.values() {
+        let active_cnt = count_active_members(st, c);
+        if active_cnt == 0 {
+            continue;
+        }
+        let w = chain_free_weight(st, c);
+        fallback_weighted.push((c.chain_id, w));
+        let touches_draining = c.members.iter().any(|&tid| st.ext.is_draining(tid));
+        if !touches_draining && !c.read_only_degraded {
+            non_draining_weighted.push((c.chain_id, w));
+        }
+    }
+
+    let chosen = if !non_draining_weighted.is_empty() {
+        non_draining_weighted
+    } else if !fallback_weighted.is_empty() {
+        fallback_weighted
+    } else {
+        st.chain_table
+            .chains
+            .values()
+            .map(|c| (c.chain_id, 1u64))
+            .collect()
+    };
+
+    let next_id = st.active_alloc_view_id.saturating_add(1);
+    let view = AllocView::build_weighted(next_id, &chosen)?;
+    st.active_alloc_view_id = next_id;
+    st.chain_table.active_alloc_view_id = next_id;
+    st.last_alloc_view_mint_ts_ms = proposed_ts_ms;
+    st.alloc_views.insert(next_id, view.clone());
+    Ok(Some(view))
+}
+
+/// Computes total chain participation count (active member + `tail_learner` + planned learner) per target.
+fn compute_target_chain_loads(st: &PlacementState) -> BTreeMap<TargetId, usize> {
+    let mut loads: BTreeMap<TargetId, usize> = st
+        .chain_table
+        .targets
+        .keys()
+        .map(|&tid| (tid, 0usize))
+        .collect();
+    for c in st.chain_table.chains.values() {
+        for &m in &c.members {
+            *loads.entry(m).or_insert(0) += 1;
+        }
+        if let Some(l) = c.tail_learner {
+            *loads.entry(l).or_insert(0) += 1;
+        }
+    }
+    for plan in st.ext.healing_plans.values() {
+        let already_counted = st.chain_table.chains.get(&plan.chain_id).is_some_and(|c| {
+            c.members.contains(&plan.learner_target) || c.tail_learner == Some(plan.learner_target)
+        });
+        if !already_counted {
+            *loads.entry(plan.learner_target).or_insert(0) += 1;
+        }
+    }
+    loads
+}
+
+/// Incrementally appends balanced distinct-`HostId` (and rack-preferring) permanent virtual
+/// `ChainId`s whenever new `HealthyActive` non-draining targets lack `chains_per_target` Head chains.
+///
+/// Preserves exact initial rotational triplet order when `st.chain_table.chains.is_empty()` and
+/// `chains_per_target == 1`, then seamlessly scales out `3 -> 4..N` drives/hosts with zero
+/// migration of existing chains!
+pub fn maybe_expand_chains(st: &mut PlacementState, cfg: PlacementConfig) -> Result<bool> {
+    let rf = cfg.replication_factor.max(1);
+    let target_head_chains = cfg.chains_per_target.max(1);
+
+    let healthy_non_draining: Vec<TargetInfo> = st
+        .chain_table
+        .targets
+        .values()
+        .filter(|t| t.state == TargetState::HealthyActive && !st.ext.is_draining(t.target_id))
+        .cloned()
+        .collect();
+
+    let distinct_hosts: BTreeSet<HostId> = healthy_non_draining.iter().map(|t| t.host_id).collect();
+    if distinct_hosts.len() < rf {
+        return Ok(false);
+    }
+
+    let mut created_any = false;
+
+    // Bootstrap path: preserve deterministic rotational host-slot pairing on a brand-new cluster.
+    if st.chain_table.chains.is_empty() {
+        let mut by_host: BTreeMap<u32, Vec<TargetId>> = BTreeMap::new();
+        for info in &healthy_non_draining {
+            by_host
+                .entry(info.host_id.0)
+                .or_default()
+                .push(info.target_id);
+        }
+        let host_drives: Vec<Vec<TargetId>> = by_host.into_values().collect();
+        let max_drives_per_host = host_drives.iter().map(Vec::len).max().unwrap_or(1);
+        let num_hosts = host_drives.len();
+        for _round in 0..target_head_chains {
+            for drive_slot in 0..max_drives_per_host {
+                for rot in 0..num_hosts {
+                    let mut members = Vec::with_capacity(rf);
+                    let mut used_hosts = HashSet::new();
+                    for offset in 0..rf {
+                        let drives = &host_drives[(rot + offset) % num_hosts];
+                        let tid = drives[drive_slot % drives.len()];
+                        let host = st.chain_table.targets[&tid].host_id;
+                        if used_hosts.insert(host) {
+                            members.push(tid);
+                        }
+                    }
+                    append_new_chain(st, members)?;
+                    created_any = true;
+                }
+            }
+        }
+        return Ok(created_any);
+    }
+
+    if !cfg.auto_expand_chains {
+        return Ok(false);
+    }
+
+    // Incremental scale-out path: cap total permanent virtual chains strictly at
+    // `healthy_non_draining.len() * chains_per_target` so target bounces (where a former Head
+    // recovers at the Tail position) never inflate chain count, while newly added drives (`load == 0`)
+    // are immediately selected to lead the new scale-out chains!
+    let desired_total_chains = healthy_non_draining
+        .len()
+        .saturating_mul(target_head_chains);
+    if st.chain_table.chains.len() >= desired_total_chains {
+        return Ok(false);
+    }
+    let to_create = desired_total_chains - st.chain_table.chains.len();
+
+    let mut head_counts: BTreeMap<TargetId, usize> = healthy_non_draining
+        .iter()
+        .map(|t| (t.target_id, 0usize))
+        .collect();
+    for c in st.chain_table.chains.values() {
+        if let Some(h) = c.head()
+            && let Some(cnt) = head_counts.get_mut(&h)
+        {
+            *cnt += 1;
+        }
+    }
+
+    let mut loads = compute_target_chain_loads(st);
+
+    for _ in 0..to_create {
+        let Some(head_info) = healthy_non_draining
+            .iter()
+            .min_by(|a, b| {
+                let a_load = loads.get(&a.target_id).copied().unwrap_or(0);
+                let b_load = loads.get(&b.target_id).copied().unwrap_or(0);
+                let a_heads = head_counts.get(&a.target_id).copied().unwrap_or(0);
+                let b_heads = head_counts.get(&b.target_id).copied().unwrap_or(0);
+                a_load
+                    .cmp(&b_load)
+                    .then_with(|| a_heads.cmp(&b_heads))
+                    .then_with(|| b.free_bytes.cmp(&a.free_bytes))
+                    .then_with(|| a.target_id.cmp(&b.target_id))
+            })
+            .cloned()
+        else {
+            break;
+        };
+
+        let mut members = Vec::with_capacity(rf);
+        let mut used_hosts = HashSet::with_capacity(rf);
+        let mut used_racks = HashSet::with_capacity(rf);
+        members.push(head_info.target_id);
+        used_hosts.insert(head_info.host_id);
+        used_racks.insert(head_info.rack_id);
+
+        for _slot in 1..rf {
+            let best = healthy_non_draining
+                .iter()
+                .filter(|cand| !used_hosts.contains(&cand.host_id))
+                .min_by(|a, b| {
+                    let a_diff_rack = !used_racks.contains(&a.rack_id);
+                    let b_diff_rack = !used_racks.contains(&b.rack_id);
+                    let a_load = loads.get(&a.target_id).copied().unwrap_or(0);
+                    let b_load = loads.get(&b.target_id).copied().unwrap_or(0);
+                    b_diff_rack
+                        .cmp(&a_diff_rack)
+                        .then_with(|| a_load.cmp(&b_load))
+                        .then_with(|| b.free_bytes.cmp(&a.free_bytes))
+                        .then_with(|| a.target_id.cmp(&b.target_id))
+                });
+            let Some(peer) = best else {
+                break;
+            };
+            members.push(peer.target_id);
+            used_hosts.insert(peer.host_id);
+            used_racks.insert(peer.rack_id);
+        }
+
+        if members.len() == rf {
+            for &m in &members {
+                *loads.entry(m).or_insert(0) += 1;
+            }
+            *head_counts.entry(head_info.target_id).or_insert(0) += 1;
+            append_new_chain(st, members)?;
+            created_any = true;
+        } else {
+            break;
+        }
+    }
+
+    Ok(created_any)
+}
+
+fn append_new_chain(st: &mut PlacementState, members: Vec<TargetId>) -> Result<ChainId> {
+    let cid = ChainId(st.next_chain_id);
+    st.next_chain_id = st.next_chain_id.saturating_add(1);
+    let entry = ChainEntry {
+        chain_id: cid,
+        chain_epoch: ChainEpoch(1),
+        last_serving: members.clone(),
+        members: members.clone(),
+        tail_learner: None,
+        read_only_degraded: false,
+    };
+    entry.validate_distinct_hosts(&st.chain_table.targets)?;
+    st.chain_table.chains.insert(cid, entry);
+    st.chain_serving_since.insert(cid.0, 1);
+    for tid in members {
+        st.fault
+            .set_chain_stage(cid, tid, ChainMemberStage::Serving);
+    }
+    Ok(cid)
+}
+
+/// Selects the best `HealthyActive` non-draining replacement target for `chain`, strictly excluding
+/// all physical `HostId`s currently present in `chain.members` (and `chain.tail_learner`).
+pub fn select_best_replacement_target(
+    st: &PlacementState,
+    chain: &ChainEntry,
+    loads: &BTreeMap<TargetId, usize>,
+) -> Option<TargetId> {
+    let mut forbidden_hosts: HashSet<HostId> = HashSet::with_capacity(chain.members.len() + 1);
+    let mut current_racks: HashSet<RackId> = HashSet::with_capacity(chain.members.len() + 1);
+    for tid in chain.members.iter().copied().chain(chain.tail_learner) {
+        if let Some(t) = st.chain_table.targets.get(&tid) {
+            forbidden_hosts.insert(t.host_id);
+            current_racks.insert(t.rack_id);
+        }
+    }
+
+    st.chain_table
+        .targets
+        .values()
+        .filter(|cand| {
+            cand.state == TargetState::HealthyActive
+                && !st.ext.is_draining(cand.target_id)
+                && !chain.members.contains(&cand.target_id)
+                && !forbidden_hosts.contains(&cand.host_id)
+        })
+        .min_by(|a, b| {
+            let a_diff_rack = !current_racks.contains(&a.rack_id);
+            let b_diff_rack = !current_racks.contains(&b.rack_id);
+            let a_load = loads.get(&a.target_id).copied().unwrap_or(0);
+            let b_load = loads.get(&b.target_id).copied().unwrap_or(0);
+            b_diff_rack
+                .cmp(&a_diff_rack)
+                .then_with(|| a_load.cmp(&b_load))
+                .then_with(|| b.free_bytes.cmp(&a.free_bytes))
+                .then_with(|| a.target_id.cmp(&b.target_id))
+        })
+        .map(|t| t.target_id)
+}
+
+/// Returns the commissioned target map excluding drives that have finished a planned `Target Drain`
+/// with zero remaining under-replicated chains, so planned hardware retirements never consume
+/// unplanned `min_up_ratio` / `min_in_ratio` fault circuit-breaker budget.
+pub fn active_fleet_targets(st: &PlacementState) -> BTreeMap<TargetId, TargetInfo> {
+    st.chain_table
+        .targets
+        .iter()
+        .filter(|&(&tid, _)| {
+            let completed_clean_drain = st.ext.drain_phase(tid) == TargetDrainPhase::Completed
+                && !st.ext.evicted_missing.values().any(|v| v.contains(&tid));
+            !completed_clean_drain
+        })
+        .map(|(&tid, info)| (tid, info.clone()))
+        .collect()
+}
+
+/// Starts a non-destructive `Target Drain` (or `--force` immediate eviction), validating preflight
+/// distinct-host replacement availability and minting a zero-weight `AllocView`.
+pub fn apply_start_target_drain(
+    st: &mut PlacementState,
+    cfg: PlacementConfig,
+    req: StartTargetDrainReq,
+    proposed_ts_ms: u64,
+    force_evict_fn: impl FnOnce(&mut PlacementState, TargetId),
+) -> Result<(TargetDrainStatusResp, Option<AllocView>)> {
+    let target_info = st
+        .chain_table
+        .targets
+        .get(&req.target_id)
+        .ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("StorageTarget {:?} not found", req.target_id))
+        })?
+        .clone();
+
+    if target_info.state == TargetState::EvictedRebuilding
+        && st.ext.drain_phase(req.target_id) == TargetDrainPhase::Completed
+    {
+        return Ok((build_drain_status_resp(st, req.target_id), None));
+    }
+
+    let member_chains: Vec<ChainId> = st
+        .chain_table
+        .chains
+        .values()
+        .filter(|c| c.members.contains(&req.target_id))
+        .map(|c| c.chain_id)
+        .collect();
+
+    if req.force {
+        if !check_min_in_ratio(&st.chain_table.targets, req.target_id, &cfg.fault)
+            && st.chain_table.targets.len() > 3
+        {
+            // `--force` explicitly overrides normal preflight when requested by operator,
+            // recording evicted_missing so replacements can still heal remaining replicas.
+        }
+        for &cid in &member_chains {
+            st.ext.record_evicted_from_chain(cid, req.target_id);
+        }
+        force_evict_fn(st, req.target_id);
+        st.ext.drains.insert(
+            req.target_id.0,
+            TargetDrainRecord {
+                target_id: req.target_id,
+                phase: TargetDrainPhase::Completed,
+                total_initial_chains: member_chains.len() as u32,
+            },
+        );
+        st.ext
+            .healing_plans
+            .retain(|_, p| p.learner_target != req.target_id);
+        let minted = mint_alloc_view_drain_aware(st, proposed_ts_ms)?;
+        return Ok((build_drain_status_resp(st, req.target_id), minted));
+    }
+
+    // Preflight validation: before entering `Draining`, ensure every chain containing `target_id`
+    // has at least 1 other active replica AND an eligible distinct-host replacement target!
+    let mut simulated_draining = st.ext.drains.clone();
+    simulated_draining.insert(
+        req.target_id.0,
+        TargetDrainRecord {
+            target_id: req.target_id,
+            phase: TargetDrainPhase::Draining,
+            total_initial_chains: member_chains.len() as u32,
+        },
+    );
+
+    for &cid in &member_chains {
+        let chain = &st.chain_table.chains[&cid];
+        let other_active = chain
+            .members
+            .iter()
+            .filter(|&&m| {
+                m != req.target_id
+                    && st
+                        .chain_table
+                        .targets
+                        .get(&m)
+                        .is_some_and(|t| is_active_serving_state(t.state))
+            })
+            .count();
+        if cfg.replication_factor >= 2 && other_active == 0 {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "preflight failed: draining {:?} on {:?} has 0 other active replicas; pass --force to override",
+                req.target_id, cid
+            )));
+        }
+
+        let mut forbidden_hosts: HashSet<HostId> = HashSet::new();
+        for &m in &chain.members {
+            if let Some(t) = st.chain_table.targets.get(&m) {
+                forbidden_hosts.insert(t.host_id);
+            }
+        }
+        let has_replacement = st.chain_table.targets.values().any(|cand| {
+            let cand_draining = simulated_draining
+                .get(&cand.target_id.0)
+                .is_some_and(|r| r.phase == TargetDrainPhase::Draining);
+            cand.target_id != req.target_id
+                && cand.state == TargetState::HealthyActive
+                && !cand_draining
+                && !chain.members.contains(&cand.target_id)
+                && !forbidden_hosts.contains(&cand.host_id)
+        });
+        if !has_replacement {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "preflight failed: chain {:?} has no eligible HealthyActive non-draining replacement target on a distinct host; add a replacement host first or pass --force",
+                cid
+            )));
+        }
+    }
+
+    // Cancel any healing plan where `req.target_id` was acting as a learner, and detach if `tail_learner`.
+    let mut bumped_table = false;
+    for chain in st.chain_table.chains.values_mut() {
+        if chain.tail_learner == Some(req.target_id) {
+            chain.tail_learner = None;
+            chain.chain_epoch = ChainEpoch(chain.chain_epoch.0.saturating_add(1));
+            bumped_table = true;
+        }
+    }
+    st.ext
+        .healing_plans
+        .retain(|_, p| p.learner_target != req.target_id);
+
+    if member_chains.is_empty() {
+        if let Some(tmut) = st.chain_table.targets.get_mut(&req.target_id) {
+            tmut.state = TargetState::EvictedRebuilding;
+            bumped_table = true;
+        }
+        st.ext.drains.insert(
+            req.target_id.0,
+            TargetDrainRecord {
+                target_id: req.target_id,
+                phase: TargetDrainPhase::Completed,
+                total_initial_chains: 0,
+            },
+        );
+    } else {
+        st.ext.drains.insert(
+            req.target_id.0,
+            TargetDrainRecord {
+                target_id: req.target_id,
+                phase: TargetDrainPhase::Draining,
+                total_initial_chains: member_chains.len() as u32,
+            },
+        );
+        bumped_table = true;
+    }
+
+    if bumped_table {
+        st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+    }
+    let _ = reconcile_healing_and_drains_in_state(st, cfg, proposed_ts_ms);
+    let minted = mint_alloc_view_drain_aware(st, proposed_ts_ms)?;
+    Ok((build_drain_status_resp(st, req.target_id), minted))
+}
+
+/// Cancels an active `Target Drain` (`undrain`), detaching any in-flight drain learner and restoring
+/// normal `AllocView` weights.
+pub fn apply_cancel_target_drain(
+    st: &mut PlacementState,
+    req: CancelTargetDrainReq,
+    proposed_ts_ms: u64,
+) -> Result<(TargetDrainStatusResp, Option<AllocView>)> {
+    if !st.chain_table.targets.contains_key(&req.target_id) {
+        return Err(ZulufsError::EntryNotFound(format!(
+            "StorageTarget {:?} not found",
+            req.target_id
+        )));
+    }
+    let was_draining = st.ext.is_draining(req.target_id);
+    st.ext.drains.remove(&req.target_id.0);
+
+    if !was_draining {
+        return Ok((build_drain_status_resp(st, req.target_id), None));
+    }
+
+    // Abort any healing plans that were replacing `req.target_id` while `req.target_id` is still a member.
+    let aborted_plans: Vec<ChainHealingPlan> = st
+        .ext
+        .healing_plans
+        .values()
+        .filter(|p| {
+            p.replace_member == req.target_id
+                && st
+                    .chain_table
+                    .chains
+                    .get(&p.chain_id)
+                    .is_some_and(|c| c.members.contains(&req.target_id))
+        })
+        .cloned()
+        .collect();
+
+    for plan in aborted_plans {
+        st.ext.healing_plans.remove(&plan.chain_id.0);
+        st.fault
+            .remove_chain_stage(plan.chain_id, plan.learner_target);
+        if let Some(chain) = st.chain_table.chains.get_mut(&plan.chain_id)
+            && chain.tail_learner == Some(plan.learner_target)
+        {
+            chain.tail_learner = None;
+            chain.chain_epoch = ChainEpoch(chain.chain_epoch.0.saturating_add(1));
+        }
+        if let Some(linfo) = st.chain_table.targets.get_mut(&plan.learner_target)
+            && matches!(
+                linfo.state,
+                TargetState::ProbationCatchUp | TargetState::TailSyncing
+            )
+        {
+            linfo.state = st
+                .fault
+                .compute_global_recovery_state(plan.learner_target, TargetState::HealthyActive);
+        }
+        let next_ep = st.chain_table.table_epoch.saturating_add(1);
+        st.ext
+            .queue_pending_purge(plan.learner_target, plan.chain_id, next_ep);
+    }
+
+    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+    let minted = mint_alloc_view_drain_aware(st, proposed_ts_ms)?;
+    Ok((build_drain_status_resp(st, req.target_id), minted))
+}
+
+/// Builds a [`TargetDrainStatusResp`] snapshot for `target_id`.
+pub fn build_drain_status_resp(st: &PlacementState, target_id: TargetId) -> TargetDrainStatusResp {
+    let (phase, total_initial_chains) = st
+        .ext
+        .drains
+        .get(&target_id.0)
+        .map_or((TargetDrainPhase::NotDraining, 0), |r| {
+            (r.phase, r.total_initial_chains)
+        });
+
+    let mut remaining_chains = Vec::new();
+    for c in st.chain_table.chains.values() {
+        if c.members.contains(&target_id) {
+            let plan = st
+                .ext
+                .healing_plans
+                .get(&c.chain_id.0)
+                .filter(|p| p.replace_member == target_id);
+            let progress_pct = if let Some(p) = plan {
+                if c.tail_learner == Some(p.learner_target) {
+                    99
+                } else {
+                    p.progress_pct
+                }
+            } else {
+                0
+            };
+            remaining_chains.push(ChainDrainProgress {
+                chain_id: c.chain_id,
+                replacement_target: plan.map(|p| p.learner_target),
+                progress_pct,
+                remaining_bytes: plan.map_or(0, |p| p.remaining_bytes),
+            });
+        }
+    }
+
+    TargetDrainStatusResp {
+        target_id,
+        phase,
+        total_initial_chains,
+        remaining_chains,
+        active_alloc_view_id: st.active_alloc_view_id,
+        table_epoch: st.chain_table.table_epoch,
+    }
+}
+
+/// Reconciles all healing plans, automatic spare assignments for `EvictedRebuilding` chains,
+/// `4-Gate` `TryPivotRebuild` opportunities, non-destructive `Target Drain` completions, and
+/// `PurgeRetiredChain` notifications.
+///
+/// Returns `(mutated_any, newly_minted_alloc_view)`.
+pub fn reconcile_healing_and_drains_in_state(
+    st: &mut PlacementState,
+    cfg: PlacementConfig,
+    proposed_ts_ms: u64,
+) -> (bool, Option<AllocView>) {
+    let rf = cfg.replication_factor.max(1);
+    let fcfg = &cfg.fault;
+    let mut mutated = false;
+    let mut need_mint_view = false;
+
+    // 1. Prune completed or obsolete healing plans.
+    let plan_cids: Vec<u32> = st.ext.healing_plans.keys().copied().collect();
+    for raw_cid in plan_cids {
+        let cid = ChainId(raw_cid);
+        let Some(plan) = st.ext.healing_plans.get(&raw_cid).cloned() else {
+            continue;
+        };
+        let Some(chain) = st.chain_table.chains.get(&cid).cloned() else {
+            st.ext.healing_plans.remove(&raw_cid);
+            mutated = true;
+            continue;
+        };
+        // Completed if learner is now in `chain.members`!
+        if chain.members.contains(&plan.learner_target) {
+            st.ext.healing_plans.remove(&raw_cid);
+            if plan.replace_member != plan.learner_target {
+                st.ext
+                    .queue_pending_purge(plan.replace_member, cid, st.chain_table.table_epoch);
+            }
+            mutated = true;
+            continue;
+        }
+        // Invalidated if learner became fenced/evicted or draining!
+        let learner_usable = st
+            .chain_table
+            .targets
+            .get(&plan.learner_target)
+            .is_some_and(|t| {
+                !matches!(
+                    t.state,
+                    TargetState::TransientSuspect | TargetState::EvictedRebuilding
+                )
+            })
+            && !st.ext.is_draining(plan.learner_target);
+        if !learner_usable {
+            st.ext.healing_plans.remove(&raw_cid);
+            st.fault.remove_chain_stage(cid, plan.learner_target);
+            mutated = true;
+            continue;
+        }
+        // Automatic 4-Gate `TryPivotRebuild` check while replacement is still in `4a` (`< 70%`)!
+        if let Some(orig_tid) = plan.evicted_original
+            && orig_tid != plan.learner_target
+            && chain.tail_learner != Some(plan.learner_target)
+            && !chain.members.contains(&orig_tid)
+            && can_auto_pivot_4_gate(st, &chain, orig_tid, &plan, proposed_ts_ms, fcfg)
+        {
+            let pv = st.fault.chain_pivots.entry(cid.0).or_default();
+            pv.pivot_count = 1;
+            pv.standby_replacement = Some(plan.learner_target);
+            pv.pivoted_to_original = Some(orig_tid);
+            st.fault.remove_chain_stage(cid, plan.learner_target);
+            st.fault
+                .set_chain_stage(cid, orig_tid, ChainMemberStage::CatchUp4a);
+            if let Some(orig_info) = st.chain_table.targets.get_mut(&orig_tid)
+                && matches!(
+                    orig_info.state,
+                    TargetState::EvictedRebuilding | TargetState::TransientSuspect
+                )
+            {
+                orig_info.state = TargetState::ProbationCatchUp;
+            }
+            st.ext.queue_pending_purge(
+                plan.learner_target,
+                cid,
+                st.chain_table.table_epoch.saturating_add(1),
+            );
+            st.ext.healing_plans.insert(
+                raw_cid,
+                ChainHealingPlan {
+                    chain_id: cid,
+                    learner_target: orig_tid,
+                    replace_member: orig_tid,
+                    evicted_original: None,
+                    progress_pct: 0,
+                    remaining_bytes: 0,
+                },
+            );
+            st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+            mutated = true;
+        }
+    }
+
+    // 2. Schedule new healing plans for:
+    //    (a) Under-replicated chains (`members.len() < rf`, `count_active_members > 0`, `tail_learner == None`):
+    //        - Returning member in `CatchUp4a` (bounced target recovery); OR
+    //        - Spare `HealthyActive` target when missing member is `EvictedRebuilding`.
+    //    (b) Full chains (`members.len() >= rf`, `tail_learner == None`) containing a `Draining` member.
+    let mut loads = compute_target_chain_loads(st);
+    let chain_ids: Vec<ChainId> = st.chain_table.chains.keys().copied().collect();
+
+    for cid in chain_ids {
+        if st.ext.healing_plans.contains_key(&cid.0) {
+            continue;
+        }
+        let chain = st.chain_table.chains[&cid].clone();
+        if count_active_members(st, &chain) == 0 {
+            continue;
+        }
+        // If a `tail_learner` was already attached manually (e.g., via `BeginTailLearnerSync`), do not clobber it.
+        if chain.tail_learner.is_some() {
+            continue;
+        }
+
+        if chain.members.len() < rf {
+            let member_hosts: HashSet<HostId> = chain
+                .members
+                .iter()
+                .filter_map(|m| st.chain_table.targets.get(m).map(|t| t.host_id))
+                .collect();
+
+            // Priority 2a-1: returning bounced target already marked `CatchUp4a` on this chain!
+            let returning = st.fault.chain_stages.get(&cid.0).and_then(|stage_map| {
+                stage_map.iter().find_map(|(&raw_tid, &stage)| {
+                    let tid = TargetId(raw_tid);
+                    if stage != ChainMemberStage::CatchUp4a || chain.members.contains(&tid) {
+                        return None;
+                    }
+                    let info = st.chain_table.targets.get(&tid)?;
+                    if matches!(
+                        info.state,
+                        TargetState::ProbationCatchUp | TargetState::HealthyActive
+                    ) && !st.ext.is_draining(tid)
+                        && !member_hosts.contains(&info.host_id)
+                    {
+                        Some(tid)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            if let Some(ret_tid) = returning {
+                st.ext.healing_plans.insert(
+                    cid.0,
+                    ChainHealingPlan {
+                        chain_id: cid,
+                        learner_target: ret_tid,
+                        replace_member: ret_tid,
+                        evicted_original: None,
+                        progress_pct: 0,
+                        remaining_bytes: 0,
+                    },
+                );
+                *loads.entry(ret_tid).or_insert(0) += 1;
+                mutated = true;
+                continue;
+            }
+
+            // Priority 2a-2: chain lost an `EvictedRebuilding` member -> assign distinct-host spare!
+            let evicted_orig = st
+                .ext
+                .evicted_missing
+                .get(&cid.0)
+                .and_then(|v| v.first().copied())
+                .or_else(|| {
+                    st.fault.chain_stages.get(&cid.0).and_then(|m| {
+                        m.keys().find_map(|&raw_tid| {
+                            let tid = TargetId(raw_tid);
+                            (!chain.members.contains(&tid)
+                                && st
+                                    .chain_table
+                                    .targets
+                                    .get(&tid)
+                                    .is_some_and(|t| t.state == TargetState::EvictedRebuilding))
+                            .then_some(tid)
+                        })
+                    })
+                });
+
+            if let Some(orig_tid) = evicted_orig
+                && let Some(rep_tid) = select_best_replacement_target(st, &chain, &loads)
+            {
+                st.fault
+                    .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
+                st.ext.healing_plans.insert(
+                    cid.0,
+                    ChainHealingPlan {
+                        chain_id: cid,
+                        learner_target: rep_tid,
+                        replace_member: orig_tid,
+                        evicted_original: Some(orig_tid),
+                        progress_pct: 0,
+                        remaining_bytes: u64::MAX,
+                    },
+                );
+                *loads.entry(rep_tid).or_insert(0) += 1;
+                mutated = true;
+            }
+        } else {
+            // Priority 2b: non-destructive `Target Drain` on a full `RF` chain!
+            let draining_member = chain
+                .members
+                .iter()
+                .copied()
+                .find(|&m| st.ext.is_draining(m));
+            if let Some(drain_tid) = draining_member
+                && let Some(rep_tid) = select_best_replacement_target(st, &chain, &loads)
+            {
+                st.fault
+                    .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
+                st.ext.healing_plans.insert(
+                    cid.0,
+                    ChainHealingPlan {
+                        chain_id: cid,
+                        learner_target: rep_tid,
+                        replace_member: drain_tid,
+                        evicted_original: None,
+                        progress_pct: 0,
+                        remaining_bytes: u64::MAX,
+                    },
+                );
+                *loads.entry(rep_tid).or_insert(0) += 1;
+                mutated = true;
+            }
+        }
+    }
+
+    // 3. Finalize any `Draining` target that now participates in `0` chains!
+    let draining_tids: Vec<TargetId> = st
+        .ext
+        .drains
+        .values()
+        .filter(|r| r.phase == TargetDrainPhase::Draining)
+        .map(|r| r.target_id)
+        .collect();
+    for dtid in draining_tids {
+        let still_in_any = st
+            .chain_table
+            .chains
+            .values()
+            .any(|c| c.members.contains(&dtid) || c.tail_learner == Some(dtid));
+        if !still_in_any {
+            if let Some(rec) = st.ext.drains.get_mut(&dtid.0) {
+                rec.phase = TargetDrainPhase::Completed;
+            }
+            if let Some(info) = st.chain_table.targets.get_mut(&dtid)
+                && info.state != TargetState::EvictedRebuilding
+            {
+                info.state = TargetState::EvictedRebuilding;
+                st.fault.perseus.remove(&dtid.0);
+                st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                need_mint_view = true;
+            }
+            mutated = true;
+        }
+    }
+
+    // 4. Clean `evicted_missing` entries for chains already restored to `>= rf` active members.
+    st.ext.evicted_missing.retain(|&raw_cid, _| {
+        st.chain_table
+            .chains
+            .get(&ChainId(raw_cid))
+            .is_some_and(|c| c.members.len() < rf)
+    });
+
+    let minted = if need_mint_view {
+        mint_alloc_view_drain_aware(st, proposed_ts_ms)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    (mutated, minted)
+}
+
+fn eval_target_flap_readonly(
+    st: &PlacementState,
+    tid: TargetId,
+    now_ms: u64,
+    fcfg: &FaultConfig,
+) -> (u64, bool) {
+    let Some(rec) = st.fault.flap.get(&tid.0) else {
+        return (0, false);
+    };
+    let decayed = crate::placement::fault_state::decay_penalty(
+        rec.penalty,
+        now_ms.saturating_sub(rec.last_update_ms),
+        fcfg.flap_half_life_ms,
+    );
+    let suppressed = rec.suppressed && decayed > fcfg.flap_reuse_threshold;
+    (decayed, suppressed)
+}
+
+fn can_auto_pivot_4_gate(
+    st: &PlacementState,
+    chain: &ChainEntry,
+    orig_tid: TargetId,
+    plan: &ChainHealingPlan,
+    proposed_ts_ms: u64,
+    fcfg: &FaultConfig,
+) -> bool {
+    let Some(orig_info) = st.chain_table.targets.get(&orig_tid) else {
+        return false;
+    };
+    let member_hosts: HashSet<HostId> = chain
+        .members
+        .iter()
+        .filter_map(|m| st.chain_table.targets.get(m).map(|t| t.host_id))
+        .collect();
+    if member_hosts.contains(&orig_info.host_id) {
+        return false;
+    }
+    let pivot = st
+        .fault
+        .chain_pivots
+        .get(&chain.chain_id.0)
+        .cloned()
+        .unwrap_or_default();
+    if pivot.pivot_count > 0 {
+        return false;
+    }
+    if plan.progress_pct >= 70 || plan.remaining_bytes == u64::MAX {
+        return false;
+    }
+    let (_, suppressed) = eval_target_flap_readonly(st, orig_tid, proposed_ts_ms, fcfg);
+    let soak_ms = st
+        .fault
+        .flap
+        .get(&orig_tid.0)
+        .and_then(|r| r.soak_healthy_since_ms)
+        .map_or(0, |s| proposed_ts_ms.saturating_sub(s));
+    if suppressed || soak_ms < fcfg.pivot_original_soak_ms {
+        return false;
+    }
+    plan.remaining_bytes >= fcfg.pivot_min_savings_bytes
+}
+
+/// Applies learner-reported `4a` catch-up progress and completed retired-chain purge ACKs, then
+/// computes the current [`HealingTask`] list assigned to `req.target_id`.
+pub fn apply_poll_healing_tasks(
+    st: &mut PlacementState,
+    cfg: PlacementConfig,
+    req: &PollHealingTasksReq,
+    proposed_ts_ms: u64,
+) -> (PollHealingTasksResp, bool, Option<AllocView>) {
+    let mut mutated = false;
+    let valid_instance = st
+        .chain_table
+        .targets
+        .get(&req.target_id)
+        .is_some_and(|t| t.boot_instance_id == req.boot_instance_id);
+
+    if valid_instance {
+        for CatchUpProgressReport {
+            chain_id,
+            progress_pct,
+            remaining_bytes,
+        } in &req.progress_reports
+        {
+            if let Some(plan) = st.ext.healing_plans.get_mut(&chain_id.0)
+                && plan.learner_target == req.target_id
+                && (plan.progress_pct != *progress_pct || plan.remaining_bytes != *remaining_bytes)
+            {
+                plan.progress_pct = (*progress_pct).min(100);
+                plan.remaining_bytes = *remaining_bytes;
+                mutated = true;
+            }
+        }
+
+        if !req.purged_chains.is_empty()
+            && let Some(purge_map) = st.ext.pending_purges.get_mut(&req.target_id.0)
+        {
+            for cid in &req.purged_chains {
+                if purge_map.remove(&cid.0).is_some() {
+                    mutated = true;
+                }
+            }
+            if purge_map.is_empty() {
+                st.ext.pending_purges.remove(&req.target_id.0);
+            }
+        }
+    }
+
+    let (rec_mutated, minted) = reconcile_healing_and_drains_in_state(st, cfg, proposed_ts_ms);
+    if rec_mutated {
+        mutated = true;
+    }
+
+    let tasks = if valid_instance {
+        collect_healing_tasks_for_target(st, cfg.replication_factor.max(1), req.target_id)
+    } else {
+        Vec::new()
+    };
+
+    let resp = PollHealingTasksResp {
+        chain_table: st.chain_table.clone(),
+        active_alloc_view_id: st.active_alloc_view_id,
+        tasks,
+    };
+    (resp, mutated, minted)
+}
+
+/// Read-only fast path computing [`HealingTask`]s for `target_id` when no state mutation is needed.
+pub fn collect_healing_tasks_for_target(
+    st: &PlacementState,
+    rf: usize,
+    target_id: TargetId,
+) -> Vec<HealingTask> {
+    let mut tasks = Vec::new();
+
+    for plan in st.ext.healing_plans.values() {
+        if plan.learner_target != target_id {
+            continue;
+        }
+        let Some(chain) = st.chain_table.chains.get(&plan.chain_id) else {
+            continue;
+        };
+        if chain.members.contains(&target_id) {
+            continue;
+        }
+        if chain.tail_learner == Some(target_id) {
+            tasks.push(HealingTask::RunPromote4b {
+                chain_id: plan.chain_id,
+                replace_member: plan.replace_member,
+                expected_chain_epoch: chain.chain_epoch,
+            });
+        } else {
+            tasks.push(HealingTask::RunCatchUp4a {
+                chain_id: plan.chain_id,
+                replace_member: plan.replace_member,
+            });
+        }
+    }
+
+    if let Some(purges) = st.ext.pending_purges.get(&target_id.0) {
+        for (&raw_cid, &min_ep) in purges {
+            let cid = ChainId(raw_cid);
+            if let Some(chain) = st.chain_table.chains.get(&cid) {
+                let full_healthy =
+                    chain.members.len() >= rf && count_active_members(st, chain) >= rf;
+                let absent_everywhere = !chain.members.contains(&target_id)
+                    && chain.tail_learner != Some(target_id)
+                    && !chain.last_serving.contains(&target_id)
+                    && st
+                        .ext
+                        .healing_plans
+                        .get(&raw_cid)
+                        .is_none_or(|p| p.learner_target != target_id);
+                if full_healthy && absent_everywhere {
+                    tasks.push(HealingTask::PurgeRetiredChain {
+                        chain_id: cid,
+                        min_safe_table_epoch: min_ep,
+                    });
+                }
+            }
+        }
+    }
+
+    tasks
+}
+
+/// Synchronizes `PlacementExtState` when an explicit `TryPivotRebuild` succeeds.
+pub fn on_explicit_pivot_succeeded(st: &mut PlacementState, req: &TryPivotRebuildReq) {
+    st.ext.queue_pending_purge(
+        req.replacement_target,
+        req.chain_id,
+        st.chain_table.table_epoch,
+    );
+    st.ext.healing_plans.insert(
+        req.chain_id.0,
+        ChainHealingPlan {
+            chain_id: req.chain_id,
+            learner_target: req.original_target,
+            replace_member: req.original_target,
+            evicted_original: None,
+            progress_pct: 0,
+            remaining_bytes: 0,
+        },
+    );
+}
+
+/// Builds a rich [`GetClusterStatusResp`] snapshot for `zulufs cluster status`.
+pub fn build_cluster_status_resp(
+    st: &PlacementState,
+    cfg: PlacementConfig,
+    now_ms: u64,
+) -> GetClusterStatusResp {
+    let mut slot_counts: BTreeMap<ChainId, u32> = BTreeMap::new();
+    if let Some(view) = st.alloc_views.get(&st.active_alloc_view_id) {
+        for &cid in view.slots.iter() {
+            *slot_counts.entry(cid).or_insert(0) += 1;
+        }
+    }
+
+    let mut leading_counts: BTreeMap<TargetId, u32> = BTreeMap::new();
+    let mut member_counts: BTreeMap<TargetId, u32> = BTreeMap::new();
+    for c in st.chain_table.chains.values() {
+        if let Some(h) = c.head() {
+            *leading_counts.entry(h).or_insert(0) += 1;
+        }
+        for &m in &c.members {
+            *member_counts.entry(m).or_insert(0) += 1;
+        }
+    }
+
+    let mut targets = Vec::with_capacity(st.chain_table.targets.len());
+    for (&tid, info) in &st.chain_table.targets {
+        let (flap_penalty, suppressed) = eval_target_flap_readonly(st, tid, now_ms, &cfg.fault);
+        let (p99_local_us, queue_depth) = st
+            .fault
+            .perseus
+            .get(&tid.0)
+            .map_or((0, 0), |p| (p.p99_local_us, p.queue_depth));
+        targets.push(TargetStatusSummary {
+            info: info.clone(),
+            drain_phase: st.ext.drain_phase(tid),
+            flap_penalty,
+            flap_suppressed: suppressed,
+            p99_local_us,
+            queue_depth,
+            leading_chains: leading_counts.get(&tid).copied().unwrap_or(0),
+            member_chains: member_counts.get(&tid).copied().unwrap_or(0),
+        });
+    }
+
+    let mut chains = Vec::with_capacity(st.chain_table.chains.len());
+    for (&cid, entry) in &st.chain_table.chains {
+        let plan = st.ext.healing_plans.get(&cid.0);
+        let (catchup_learner, replace_member, catchup_progress_pct) = match plan {
+            Some(p) => {
+                let pct = if entry.tail_learner == Some(p.learner_target) {
+                    99
+                } else {
+                    p.progress_pct
+                };
+                (Some(p.learner_target), Some(p.replace_member), pct)
+            }
+            None => (
+                entry.tail_learner,
+                None,
+                if entry.tail_learner.is_some() {
+                    99
+                } else {
+                    100
+                },
+            ),
+        };
+        chains.push(ChainStatusSummary {
+            entry: entry.clone(),
+            catchup_learner,
+            replace_member,
+            catchup_progress_pct,
+            alloc_view_slots: slot_counts.get(&cid).copied().unwrap_or(0),
+        });
+    }
+
+    let registered_shards: Vec<HomeShardId> = st.shard_routes.keys().copied().collect();
+
+    GetClusterStatusResp {
+        table_epoch: st.chain_table.table_epoch,
+        active_alloc_view_id: st.active_alloc_view_id,
+        replication_factor: cfg.replication_factor as u32,
+        chains_per_target: cfg.chains_per_target.max(1) as u32,
+        targets,
+        chains,
+        registered_shards,
+    }
+}

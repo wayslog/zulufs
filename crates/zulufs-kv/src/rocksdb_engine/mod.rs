@@ -1369,6 +1369,15 @@ impl KvEngine for RocksDbEngine {
         Ok(())
     }
 
+    fn notify_foreground_io_pressure(
+        &self,
+        in_flight_writes: u32,
+        in_flight_reads: u32,
+    ) -> Result<()> {
+        let _ = self.update_foreground_io_pressure(in_flight_writes, in_flight_reads)?;
+        Ok(())
+    }
+
     fn latest_sequence_number(&self) -> u64 {
         self.db.latest_sequence_number()
     }

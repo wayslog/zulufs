@@ -66,6 +66,7 @@ impl MiniCluster {
                 placement: PlacementConfig {
                     replication_factor: 3,
                     target_grace_ms,
+                    auto_expand_chains: false,
                     ..PlacementConfig::default()
                 },
                 namespace: NamespaceConfig {

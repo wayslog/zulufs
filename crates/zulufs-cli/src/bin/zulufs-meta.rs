@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use zulufs_cli::init_cli_tracing;
+use zulufs_cli::{init_cli_tracing, wait_for_shutdown_signal};
 use zulufs_kv::{RocksDbConfig, RocksDbEngine};
 use zulufs_meta::{MetaServer, MetaServerConfig};
 use zulufs_transport::EndpointAddr;
@@ -37,6 +37,9 @@ struct MetaCli {
     /// Bootstrap Raft cluster membership and root `/` directory on startup.
     #[arg(long, default_value_t = false)]
     bootstrap: bool,
+    /// Target number of distinct-host CRAQ chains formed per registered StorageTarget (`>= 1`).
+    #[arg(long, default_value_t = 1)]
+    chains_per_target: usize,
 }
 
 #[tokio::main]
@@ -52,11 +55,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    let cfg = MetaServerConfig {
+    let mut cfg = MetaServerConfig {
         node_id: args.node_id,
         bind_addr: args.listen,
         ..MetaServerConfig::default()
     };
+    cfg.placement.chains_per_target = args.chains_per_target.max(1);
     let server = match MetaServer::start(cfg, kv).await {
         Ok(s) => s,
         Err(e) => {
@@ -151,7 +155,7 @@ async fn main() -> ExitCode {
         endpoint = %server.endpoint(),
         "zulufs-meta daemon listening"
     );
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
     server.shutdown().await;
     ExitCode::SUCCESS
 }

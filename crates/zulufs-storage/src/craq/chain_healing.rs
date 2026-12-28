@@ -2,7 +2,7 @@
 //! range-scan-free `ChainMutationLog` / `CraqFetchChunkDigest(digest_base_seq)` RPCs, and
 //! two-step `4a. ProbationCatchUp -> 4b. TailSyncing -> Serving` recovery (`ADR-0003`, `ADR-0012`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bytes::Bytes;
 use zulufs_common::{
@@ -18,10 +18,7 @@ use zulufs_kv::KvEngine;
 use zulufs_transport::{EndpointAddr, RpcContext};
 
 use crate::craq::pipeline::{fetch_chunk_raw_from_peer, local_to_wire_checksums};
-use crate::engine::meta_store::{
-    CHAIN_MUTATION_LOG_CAPACITY, CHUNK_META_PREFIX, REDIRECT_HINT_PREFIX, decode_chunk_meta_key,
-    encode_chain_chunk_prefix,
-};
+use crate::engine::meta_store::CHAIN_MUTATION_LOG_CAPACITY;
 use crate::rpc_server::StorageRpcServer;
 use crate::worker::{ReadRangeReq, WriteChecksums};
 
@@ -515,55 +512,38 @@ impl<K: KvEngine> StorageRpcServer<K> {
             )
             .await?;
 
-        // P0-5: Capture `digest_base_seq` STRICTLY BEFORE taking point-in-time snapshot!
+        // P0-5: Capture `digest_base_seq` STRICTLY BEFORE scanning chain metadata so any concurrent
+        // mutation (`seq > digest_base_seq`) is replayed idempotently by the trailing clog drain!
         let digest_base_seq = self
             .target()
             .clog_tracker()
             .contiguous_committed_seq(req.chain_id);
 
-        let cf_id = self.target().meta_store().cfs().chunk_meta;
-        let snap_iter = self.target().kv().export_cfs_snapshot(&[cf_id])?;
-        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for rec_res in snap_iter {
-            let rec = rec_res?;
-            rows.push((rec.key.to_vec(), rec.value.to_vec()));
-        }
+        let redir_hints = self
+            .target()
+            .meta_store()
+            .scan_chain_redirect_hints(&**self.target().kv(), req.chain_id)
+            .await?;
+        let chain_chunks = self
+            .target()
+            .meta_store()
+            .scan_chain_chunk_metas(&**self.target().kv(), req.chain_id)
+            .await?;
 
-        let chk_prefix = encode_chain_chunk_prefix(req.chain_id);
-        let mut redir_prefix = [0u8; 10];
-        redir_prefix[0..6].copy_from_slice(REDIRECT_HINT_PREFIX);
-        redir_prefix[6..10].copy_from_slice(&req.chain_id.0.to_be_bytes());
-
-        let mut redir_hints: HashMap<ChunkId, ChainId> = HashMap::new();
-        for (k, v) in &rows {
-            if k.len() == 22
-                && k.starts_with(&redir_prefix)
-                && v.len() == 4
-                && let Ok(cid) = ChunkId::decode(&k[10..22])
-            {
-                let target_chain = ChainId(u32::from_le_bytes(v[..4].try_into().expect("4")));
-                redir_hints.insert(cid, target_chain);
+        let mut entries = Vec::with_capacity(chain_chunks.len());
+        for (chunk_id, meta) in chain_chunks {
+            let is_tombstone = (meta.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0;
+            if meta.committed_version == ChunkVersion::ZERO && !is_tombstone {
+                continue;
             }
-        }
-
-        let mut entries = Vec::new();
-        for (k, v) in &rows {
-            if k.starts_with(&chk_prefix) && k.starts_with(CHUNK_META_PREFIX) {
-                let (_cid_chain, chunk_id) = decode_chunk_meta_key(k)?;
-                let meta = zulufs_common::LocalChunkMeta::decode(v)?;
-                let is_tombstone = (meta.state_flags & CHUNK_STATE_REDIRECTED_TOMBSTONE) != 0;
-                if meta.committed_version == ChunkVersion::ZERO && !is_tombstone {
-                    continue;
-                }
-                entries.push(ChunkDigestEntry {
-                    chunk_id,
-                    committed_version: meta.committed_version,
-                    logical_byte_len: meta.logical_byte_len,
-                    truncate_seq: meta.truncate_seq,
-                    is_tombstone,
-                    redirect_target: redir_hints.get(&chunk_id).copied(),
-                });
-            }
+            entries.push(ChunkDigestEntry {
+                chunk_id,
+                committed_version: meta.committed_version,
+                logical_byte_len: meta.logical_byte_len,
+                truncate_seq: meta.truncate_seq,
+                is_tombstone,
+                redirect_target: redir_hints.get(&chunk_id).copied(),
+            });
         }
 
         let resp = CraqFetchChunkDigestResp {
@@ -586,7 +566,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         // B-P0-6: Read `truncate_seq` atomically from the epoch-verified, DMA-pinned `ReadRangeResp`
         // (eliminating the separate racy pre-read `get_chunk_meta` call!).
         let eff_len = req.len.min(SUBBLOCK_SIZE_BYTES as u32);
-        let rd = self
+        let rd = match self
             .target()
             .read_range_scoped(
                 req.chain_id,
@@ -597,7 +577,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 },
                 req.min_valid_truncate_seq,
             )
-            .await?;
+            .await
+        {
+            Ok(rd) => rd,
+            Err(err) => {
+                if matches!(err, ZulufsError::ChecksumMismatch { .. }) {
+                    self.autonomy()
+                        .enqueue_reactive_chunk_repair(req.chain_id, req.chunk_id);
+                }
+                return Err(err);
+            }
+        };
 
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
         let cs = WriteChecksums::compute(req.offset, &rd.data);
@@ -653,6 +643,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         chain_id: ChainId,
     ) -> Result<CompleteProbationResp> {
+        self.run_probation_catchup_4a_with_progress(chain_id, |_, _| {})
+            .await
+    }
+
+    /// Same as [`Self::run_probation_catchup_4a`], invoking `on_progress(progress_pct, remaining_bytes)`
+    /// as chunks are pulled so `PlacementGroup` can track live `Target Drain` and `4-Gate` pivot metrics.
+    pub async fn run_probation_catchup_4a_with_progress<F>(
+        &self,
+        chain_id: ChainId,
+        mut on_progress: F,
+    ) -> Result<CompleteProbationResp>
+    where
+        F: FnMut(u8, u64) + Send,
+    {
         self.refresh_chain_table().await?;
         let (tail_tid, chain_epoch) = self.chain_tail_and_epoch(chain_id)?;
         let tail_ep = self.target_endpoint(tail_tid)?;
@@ -692,6 +696,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             {
                 Some((new_seq, _)) => {
                     last_seq = new_seq;
+                    on_progress(100, 0);
                 }
                 None => {
                     need_full_digest = true;
@@ -726,15 +731,39 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .await?;
                 let digest: CraqFetchChunkDigestResp = zulufs_common::decode_compact(&raw)?;
 
+                let local_existing: std::collections::HashMap<
+                    ChunkId,
+                    zulufs_common::LocalChunkMeta,
+                > = self
+                    .target()
+                    .meta_store()
+                    .scan_chain_chunk_metas(&**self.target().kv(), chain_id)
+                    .await?
+                    .into_iter()
+                    .collect();
+
+                let total_pull_bytes: u64 = digest
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        !e.is_tombstone
+                            && local_existing
+                                .get(&e.chunk_id)
+                                .map_or(ChunkVersion::ZERO, |m| m.committed_version)
+                                < e.committed_version
+                    })
+                    .map(|e| u64::from(e.logical_byte_len))
+                    .sum();
+                let mut pulled_bytes = 0u64;
+                on_progress(
+                    if total_pull_bytes == 0 { 100 } else { 0 },
+                    total_pull_bytes,
+                );
+
                 let mut tail_chunk_set: HashSet<ChunkId> =
                     HashSet::with_capacity(digest.entries.len());
                 for entry in &digest.entries {
                     tail_chunk_set.insert(entry.chunk_id);
-                    let local_meta = self
-                        .target()
-                        .meta_store()
-                        .get_chunk_meta(&**self.target().kv(), chain_id, entry.chunk_id)
-                        .await?;
                     if entry.is_tombstone {
                         self.target()
                             .tombstone_redirected_chunk_scoped(
@@ -746,8 +775,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .await?;
                         continue;
                     }
-                    let local_ver = local_meta
-                        .as_ref()
+                    let local_ver = local_existing
+                        .get(&entry.chunk_id)
                         .map_or(ChunkVersion::ZERO, |m| m.committed_version);
                     if local_ver < entry.committed_version {
                         match self
@@ -768,6 +797,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             }
                             Err(e) => return Err(e),
                         }
+                        pulled_bytes =
+                            pulled_bytes.saturating_add(u64::from(entry.logical_byte_len));
+                        let rem = total_pull_bytes.saturating_sub(pulled_bytes);
+                        let pct = pulled_bytes
+                            .saturating_mul(100)
+                            .checked_div(total_pull_bytes)
+                            .map_or(100, |p| p.min(99) as u8);
+                        on_progress(pct, rem);
                     }
                 }
 
@@ -801,6 +838,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .await?
                 {
                     last_seq = final_seq;
+                    on_progress(100, 0);
                     synced = true;
                     break;
                 }
@@ -828,6 +866,82 @@ impl<K: KvEngine> StorageRpcServer<K> {
             self.apply_fresh_chain_table(resp.chain_table.clone());
         }
         Ok(resp)
+    }
+
+    /// Reclaims all local physical slots, `TinyKV` payloads, dirty shadows, and redirect hints for
+    /// a retired `chain_id` strictly after `PlacementGroup` confirms `RF` healthy peer replicas.
+    pub async fn purge_retired_chain_chunks(
+        &self,
+        chain_id: ChainId,
+        min_safe_table_epoch: u64,
+    ) -> Result<usize> {
+        self.refresh_chain_table().await?;
+        {
+            let ct = self.chain_table_snapshot();
+            if ct.table_epoch < min_safe_table_epoch {
+                return Ok(0);
+            }
+            if let Some(entry) = ct.chains.get(&chain_id)
+                && (entry.members.contains(&self.target_id())
+                    || entry.tail_learner == Some(self.target_id())
+                    || entry.last_serving.contains(&self.target_id()))
+            {
+                return Ok(0);
+            }
+        }
+
+        let local_pdirty = self
+            .target()
+            .meta_store()
+            .scan_pending_dirty_for_chain(&**self.target().kv(), chain_id)
+            .await?;
+        let mut dirty_cids: BTreeSet<ChunkId> = BTreeSet::new();
+        for pd in local_pdirty {
+            dirty_cids.insert(pd.chunk_id);
+        }
+        for cid in dirty_cids {
+            let cur_ver = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), chain_id, cid)
+                .await?
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+            let _ = self
+                .target()
+                .rollback_dirty_above_scoped(chain_id, cid, cur_ver)
+                .await?;
+        }
+
+        let local_chunks = self
+            .target()
+            .meta_store()
+            .scan_chain_chunk_metas(&**self.target().kv(), chain_id)
+            .await?;
+        let mut purged = 0usize;
+        for (cid, _) in local_chunks {
+            if self
+                .target()
+                .delete_chunk_if_seq_lt_scoped(chain_id, cid, None)
+                .await?
+            {
+                purged += 1;
+            }
+        }
+        let redirs = self
+            .target()
+            .meta_store()
+            .scan_chain_redirect_hints(&**self.target().kv(), chain_id)
+            .await?;
+        for (cid, _) in redirs {
+            let _ = self
+                .target()
+                .meta_store()
+                .delete_redirect_hint_direct(&**self.target().kv(), chain_id, cid, false)
+                .await;
+        }
+        let _ = self.target().reap_all_unpinned_reclaims().await;
+        self.set_last_4a_seq(chain_id, 0);
+        Ok(purged)
     }
 
     /// Executes on-path `4b. TailSyncing` final pre-promotion drain (`e4b_cut_seq`) and calls

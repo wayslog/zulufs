@@ -1,0 +1,848 @@
+//! Autonomous background daemon loops and foreground-I/O-aware health supervisor for a per-drive
+//! `Storage Target` (`ADR-0001`, `ADR-0002`, `ADR-0003`, `ADR-0010`, `ADR-0012`):
+//!
+//! 1. **`IoHealthTracker` & `DynamicCompactionGovernor` bridge**: tracks live `in_flight` R/W
+//!    queue depth and rolling `P99` local latency (`µs`), driving `KvEngine::notify_foreground_io_pressure`.
+//! 2. **`< 1 ms` `Fenced In-Place` Fatal Media Self-Fencing**: revokes the local `TargetLeaseAnchor`
+//!    immediately upon `EIO`/`ENODEV`/`EROFS` and retries `PlacementReportFatalIo` in the background.
+//! 3. **Bounded-Concurrency `4a -> 4b -> Serving` & `PurgeRetiredChain` Worker**: polls
+//!    `PlacementPollHealingTasks`, reports live `4a` byte progress for `4-Gate` pivots and
+//!    `Target Drain`, and reclaims retired replica slots safely via `HopChannel::AdminBg`.
+//! 4. **Chain-Neighbor `Perseus` + `Panorama` Health/Witness Prober**: probes direct CRAQ chain
+//!    neighbors via `StoragePing` (`0` $O(N^2)$ cluster broadcasts) and reports QD-normalized P99.
+//! 5. **Reactive Single-Chunk Bit-Rot Point-Repair + Foreground-Aware `BackgroundScrubber`**.
+//! 6. **Idle-Gated `ProgressiveZeroWarmer` & Layer-4 Sparse-Slab Evacuation (`popcount <= 3`)**.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::sync::{Notify, Semaphore, mpsc};
+use zulufs_common::{
+    CatchUpProgressReport, ChainEpoch, ChainId, ChunkId, ChunkVersion, HealingTask,
+    PeerWitnessReport, PollHealingTasksReq, PollHealingTasksResp, RackId, ReportFatalIoReq,
+    ReportHealthAndWitnessReq, RpcOpCode, SliceId, TargetId, WireFrameHeader, ZulufsError,
+};
+use zulufs_io::HopChannel;
+use zulufs_kv::KvEngine;
+use zulufs_transport::EndpointAddr;
+
+use crate::craq::pipeline::fetch_chunk_raw_from_peer;
+use crate::rpc_server::StorageRpcServer;
+
+const LATENCY_RING_LEN: usize = 256;
+
+/// Runtime configuration for [`StorageAutonomyState`] and its background daemon loops.
+#[derive(Debug, Clone)]
+pub struct StorageAutonomyConfig {
+    /// Enable background autonomy loops (`true` by default).
+    pub enabled: bool,
+    /// Optional explicit rack identifier (`None` defaults to `RackId(host_id as u16)`).
+    pub rack_id: Option<RackId>,
+    /// Maximum concurrent `4a` / `4b` chain healing tasks on this drive.
+    pub max_concurrent_heals: usize,
+    /// Interval between `PlacementPollHealingTasks` checks.
+    pub healing_poll_interval: Duration,
+    /// Interval between `Perseus` + `Panorama` neighbor witness reports.
+    pub health_report_interval: Duration,
+    /// Interval between periodic full-drive `BackgroundScrubber` passes during idle windows.
+    pub scrubber_interval: Duration,
+    /// Per-chunk sleep throttle applied during periodic full-drive scrubbing.
+    pub scrubber_throttle_per_chunk: Duration,
+    /// Interval between idle `ProgressiveZeroWarmer` and Layer-4 sparse-slab evacuation steps.
+    pub maintenance_interval: Duration,
+    /// Byte budget per slice for each idle `ProgressiveZeroWarmer` step.
+    pub zero_warm_step_bytes: u64,
+    /// Foreground in-flight write watermark above which background maintenance pauses.
+    pub burst_write_watermark: u32,
+    /// Foreground in-flight read watermark above which background maintenance pauses.
+    pub burst_read_watermark: u32,
+}
+
+impl Default for StorageAutonomyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rack_id: None,
+            max_concurrent_heals: 2,
+            healing_poll_interval: Duration::from_millis(200),
+            health_report_interval: Duration::from_millis(1_000),
+            scrubber_interval: Duration::from_secs(120),
+            scrubber_throttle_per_chunk: Duration::from_millis(2),
+            maintenance_interval: Duration::from_secs(2),
+            zero_warm_step_bytes: 4 * 1024 * 1024,
+            burst_write_watermark: 32,
+            burst_read_watermark: 64,
+        }
+    }
+}
+
+/// Extracts a fatal physical media errno (`EIO=5`, `ENODEV=19`, `EROFS=30`) from a [`ZulufsError`],
+/// strictly excluding space/transient errors (`ENOSPC`, `EAGAIN`, `ENOMEM`).
+pub fn extract_fatal_media_errno(err: &ZulufsError) -> Option<(i32, String)> {
+    match err {
+        ZulufsError::Io(io_err) => {
+            if let Some(code) = io_err.raw_os_error()
+                && matches!(code, 5 | 19 | 30)
+            {
+                return Some((code, io_err.to_string()));
+            }
+            if io_err.kind() == io::ErrorKind::ReadOnlyFilesystem {
+                return Some((30, io_err.to_string()));
+            }
+            None
+        }
+        ZulufsError::Kv(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("input/output error") || lower.contains("i/o error") {
+                Some((5, msg.clone()))
+            } else if lower.contains("read-only file system") {
+                Some((30, msg.clone()))
+            } else if lower.contains("no such device") {
+                Some((19, msg.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Lock-free foreground I/O queue-depth, rolling `P99` latency, and fatal-I/O state shared with
+/// [`StorageRpcServer`].
+pub struct StorageAutonomyState {
+    config: StorageAutonomyConfig,
+    in_flight_reads: AtomicU32,
+    in_flight_writes: AtomicU32,
+    latency_ring_us: [AtomicU64; LATENCY_RING_LEN],
+    latency_cursor: AtomicUsize,
+    latency_samples: AtomicUsize,
+    fatal_io_errno: AtomicI32,
+    fatal_io_reported: AtomicBool,
+    fatal_io_reason: Mutex<String>,
+    fatal_io_notify: Notify,
+    topology_notify: Notify,
+    reactive_repairs_completed: AtomicU64,
+    bad_chunk_tx: mpsc::Sender<(ChainId, ChunkId)>,
+    live_4a_progress: Mutex<HashMap<ChainId, (u8, u64)>>,
+    completed_purges: Mutex<HashSet<ChainId>>,
+    active_heals: Mutex<HashSet<ChainId>>,
+}
+
+impl StorageAutonomyState {
+    pub(crate) fn new(
+        config: StorageAutonomyConfig,
+    ) -> (Arc<Self>, mpsc::Receiver<(ChainId, ChunkId)>) {
+        let (tx, rx) = mpsc::channel(256);
+        let ring = std::array::from_fn(|_| AtomicU64::new(0));
+        (
+            Arc::new(Self {
+                config,
+                in_flight_reads: AtomicU32::new(0),
+                in_flight_writes: AtomicU32::new(0),
+                latency_ring_us: ring,
+                latency_cursor: AtomicUsize::new(0),
+                latency_samples: AtomicUsize::new(0),
+                fatal_io_errno: AtomicI32::new(0),
+                fatal_io_reported: AtomicBool::new(false),
+                fatal_io_reason: Mutex::new(String::new()),
+                fatal_io_notify: Notify::new(),
+                topology_notify: Notify::new(),
+                reactive_repairs_completed: AtomicU64::new(0),
+                bad_chunk_tx: tx,
+                live_4a_progress: Mutex::new(HashMap::new()),
+                completed_purges: Mutex::new(HashSet::new()),
+                active_heals: Mutex::new(HashSet::new()),
+            }),
+            rx,
+        )
+    }
+
+    #[inline]
+    pub fn config(&self) -> &StorageAutonomyConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub fn is_fenced_for_fatal_io(&self) -> bool {
+        self.fatal_io_errno.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn fatal_io_errno(&self) -> i32 {
+        self.fatal_io_errno.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn reactive_repairs_completed(&self) -> u64 {
+        self.reactive_repairs_completed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn in_flight_counts(&self) -> (u32, u32) {
+        (
+            self.in_flight_writes.load(Ordering::Acquire),
+            self.in_flight_reads.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    pub fn is_under_foreground_burst(&self) -> bool {
+        let (w, r) = self.in_flight_counts();
+        w >= self.config.burst_write_watermark || r >= self.config.burst_read_watermark
+    }
+
+    /// Wakes the healing poller immediately when `ChainTable.table_epoch` advances.
+    pub fn notify_topology_changed(&self) {
+        self.topology_notify.notify_one();
+    }
+
+    /// Enqueues a corrupted `(chain_id, chunk_id)` for immediate single-chunk background repair.
+    pub fn enqueue_reactive_chunk_repair(&self, chain_id: ChainId, chunk_id: ChunkId) {
+        let _ = self.bad_chunk_tx.try_send((chain_id, chunk_id));
+    }
+
+    pub(crate) fn record_reactive_repair_completed(&self) {
+        self.reactive_repairs_completed
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_io_sample(&self, elapsed_us: u64) {
+        let idx = self.latency_cursor.fetch_add(1, Ordering::Relaxed) % LATENCY_RING_LEN;
+        self.latency_ring_us[idx].store(elapsed_us.max(1), Ordering::Relaxed);
+        let prev = self.latency_samples.load(Ordering::Relaxed);
+        if prev < LATENCY_RING_LEN {
+            let _ = self.latency_samples.compare_exchange(
+                prev,
+                (prev + 1).min(LATENCY_RING_LEN),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Computes rolling `(p99_local_us, active_queue_depth)` for `Perseus` health reporting.
+    pub fn sample_p99_and_qd(&self) -> (u64, u32) {
+        let (w, r) = self.in_flight_counts();
+        let qd = w.saturating_add(r);
+        let n = self
+            .latency_samples
+            .load(Ordering::Relaxed)
+            .min(LATENCY_RING_LEN);
+        if n == 0 {
+            return (0, qd);
+        }
+        let mut samples = Vec::with_capacity(n);
+        for slot in self.latency_ring_us.iter().take(n) {
+            let v = slot.load(Ordering::Relaxed);
+            if v > 0 {
+                samples.push(v);
+            }
+        }
+        if samples.is_empty() {
+            return (0, qd);
+        }
+        samples.sort_unstable();
+        let p99_idx = ((samples.len() * 99) / 100).min(samples.len() - 1);
+        (samples[p99_idx], qd)
+    }
+
+    pub(crate) fn latch_fatal_io(&self, errno_code: i32, reason: String) -> bool {
+        if !matches!(errno_code, 5 | 19 | 30) {
+            return false;
+        }
+        if self
+            .fatal_io_errno
+            .compare_exchange(0, errno_code, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            *self.fatal_io_reason.lock() = reason;
+            self.fatal_io_notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// RAII tracker incrementing foreground `in_flight` read/write counters, updating
+/// `RocksDbEngine`'s [`zulufs_kv::DynamicCompactionGovernor`] on watermark transitions, and
+/// recording rolling `P99` operation latency.
+pub(crate) struct ForegroundIoScope<'a, K: KvEngine> {
+    autonomy: &'a StorageAutonomyState,
+    kv: &'a K,
+    is_write: bool,
+    started: Instant,
+}
+
+impl<'a, K: KvEngine> ForegroundIoScope<'a, K> {
+    pub(crate) fn enter(autonomy: &'a StorageAutonomyState, kv: &'a K, is_write: bool) -> Self {
+        let prev = if is_write {
+            autonomy.in_flight_writes.fetch_add(1, Ordering::AcqRel)
+        } else {
+            autonomy.in_flight_reads.fetch_add(1, Ordering::AcqRel)
+        };
+        let wm = if is_write {
+            autonomy.config.burst_write_watermark
+        } else {
+            autonomy.config.burst_read_watermark
+        };
+        if prev + 1 == wm {
+            let (w, r) = autonomy.in_flight_counts();
+            let _ = kv.notify_foreground_io_pressure(w, r);
+        }
+        Self {
+            autonomy,
+            kv,
+            is_write,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl<K: KvEngine> Drop for ForegroundIoScope<'_, K> {
+    fn drop(&mut self) {
+        let elapsed_us = self.started.elapsed().as_micros() as u64;
+        self.autonomy.record_io_sample(elapsed_us);
+        let prev = if self.is_write {
+            self.autonomy
+                .in_flight_writes
+                .fetch_sub(1, Ordering::AcqRel)
+        } else {
+            self.autonomy.in_flight_reads.fetch_sub(1, Ordering::AcqRel)
+        };
+        let wm = if self.is_write {
+            self.autonomy.config.burst_write_watermark
+        } else {
+            self.autonomy.config.burst_read_watermark
+        };
+        if prev == wm {
+            let (w, r) = self.autonomy.in_flight_counts();
+            let _ = self.kv.notify_foreground_io_pressure(w, r);
+        }
+    }
+}
+
+/// Spawns all 6 background autonomy tasks attached to `server` and tied cleanly to `shutdown_rx`.
+pub(crate) fn spawn_autonomy_loops<K: KvEngine>(
+    server: Arc<StorageRpcServer<K>>,
+    mut bad_chunk_rx: mpsc::Receiver<(ChainId, ChunkId)>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    if !server.autonomy().config().enabled {
+        return;
+    }
+
+    // 1. `< 1 s` Fatal Media Self-Fencing (`ReportFatalIo`) Loop.
+    {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *srx.borrow() {
+                    return;
+                }
+                let errno = srv.autonomy().fatal_io_errno();
+                if errno == 0 {
+                    tokio::select! {
+                        _ = srx.changed() => {
+                            if *srx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = srv.autonomy().fatal_io_notify.notified() => {}
+                    }
+                    continue;
+                }
+
+                if !srv.has_meta_endpoints()
+                    || srv.autonomy().fatal_io_reported.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let reason = srv.autonomy().fatal_io_reason.lock().clone();
+                let req = ReportFatalIoReq {
+                    target_id: srv.target_id(),
+                    boot_instance_id: srv.boot_instance_id(),
+                    errno_code: errno,
+                    reason,
+                };
+                if let Ok(resp) = srv.report_fatal_io(req).await
+                    && (resp.fenced
+                        || resp
+                            .chain_table
+                            .targets
+                            .get(&srv.target_id())
+                            .is_some_and(|t| {
+                                t.state == zulufs_common::TargetState::EvictedRebuilding
+                            }))
+                {
+                    srv.autonomy()
+                        .fatal_io_reported
+                        .store(true, Ordering::Release);
+                    return;
+                }
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+        });
+    }
+
+    // 2. Reactive Single-Chunk Bit-Rot Point-Repair Worker (high priority, never paused by bursts).
+    {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    maybe = bad_chunk_rx.recv() => match maybe {
+                        Some(v) => v,
+                        None => return,
+                    }
+                };
+                if srv.autonomy().is_fenced_for_fatal_io() {
+                    continue;
+                }
+                let (chain_id, chunk_id) = item;
+                if repair_single_corrupt_chunk(&srv, chain_id, chunk_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    srv.autonomy()
+                        .reactive_repairs_completed
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+    }
+
+    // 3. Autonomous `4a -> 4b -> Serving` & `PurgeRetiredChain` Healing Poller.
+    if server.has_meta_endpoints() {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx.clone();
+        let poll_interval = srv.autonomy().config().healing_poll_interval;
+        let admin_pages = srv.target().pool().quotas().admin_bg_pages;
+        let eff_heals = srv
+            .autonomy()
+            .config()
+            .max_concurrent_heals
+            .max(1)
+            .min((admin_pages / 2).max(1));
+        let sem = Arc::new(Semaphore::new(eff_heals));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = srv.autonomy().topology_notify.notified() => {}
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
+                if *srx.borrow() {
+                    return;
+                }
+                if srv.autonomy().is_fenced_for_fatal_io() {
+                    continue;
+                }
+                let _ = poll_and_dispatch_healing_once(&srv, &sem).await;
+            }
+        });
+    }
+
+    // 4. Chain-Neighbor `Perseus` & `Panorama` Health/Witness Loop + CompactionGovernor Heartbeat.
+    if server.has_meta_endpoints() {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx.clone();
+        let interval = srv.autonomy().config().health_report_interval;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *srx.borrow() {
+                    return;
+                }
+                let (w, r) = srv.autonomy().in_flight_counts();
+                let _ = srv.target().kv().notify_foreground_io_pressure(w, r);
+                if srv.autonomy().is_fenced_for_fatal_io() {
+                    continue;
+                }
+                let _ = probe_neighbors_and_report_health(&srv).await;
+            }
+        });
+    }
+
+    // 5. Foreground-Aware Periodic `BackgroundScrubber`.
+    {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx.clone();
+        let interval = srv.autonomy().config().scrubber_interval;
+        let throttle = srv.autonomy().config().scrubber_throttle_per_chunk;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *srx.borrow() {
+                    return;
+                }
+                if srv.autonomy().is_fenced_for_fatal_io()
+                    || srv.autonomy().is_under_foreground_burst()
+                {
+                    continue;
+                }
+                if let Err(err) = srv.run_scrubber_pass(throttle).await {
+                    srv.inspect_error_for_fatal_io(&err);
+                }
+            }
+        });
+    }
+
+    // 6. Idle-Gated `ProgressiveZeroWarmer` & Layer-4 Sparse-Slab Evacuation (`popcount <= 3`).
+    {
+        let srv = Arc::clone(&server);
+        let mut srx = shutdown_rx;
+        let interval = srv.autonomy().config().maintenance_interval;
+        let budget = srv.autonomy().config().zero_warm_step_bytes;
+        tokio::spawn(async move {
+            let mut next_slice: u8 = 0;
+            loop {
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *srx.borrow() {
+                    return;
+                }
+                let (w, r) = srv.autonomy().in_flight_counts();
+                let _ = srv.target().kv().notify_foreground_io_pressure(w, r);
+                if srv.autonomy().is_fenced_for_fatal_io()
+                    || srv.autonomy().is_under_foreground_burst()
+                {
+                    continue;
+                }
+                let vs = srv.target().config().virtual_slices.max(1);
+                let sid = SliceId(next_slice % vs);
+                next_slice = next_slice.wrapping_add(1);
+                if budget > 0
+                    && let Err(err) = srv.target().drive_zero_warm_step(sid, budget).await
+                {
+                    srv.inspect_error_for_fatal_io(&err);
+                }
+                if let Err(err) = srv.target().evacuate_sparse_slabs_step(1).await {
+                    srv.inspect_error_for_fatal_io(&err);
+                }
+                let _ = srv.target().reap_all_unpinned_reclaims().await;
+            }
+        });
+    }
+}
+
+async fn repair_single_corrupt_chunk<K: KvEngine>(
+    server: &StorageRpcServer<K>,
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+) -> zulufs_common::Result<bool> {
+    let Some(local_meta) = server
+        .target()
+        .meta_store()
+        .get_chunk_meta(&**server.target().kv(), chain_id, chunk_id)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if local_meta.committed_version == ChunkVersion::ZERO || local_meta.logical_byte_len == 0 {
+        return Ok(false);
+    }
+    let (peers, epoch) = {
+        let ct = server.chain_table_snapshot();
+        let Some(entry) = ct.chains.get(&chain_id) else {
+            return Ok(false);
+        };
+        let eps: Vec<EndpointAddr> = entry
+            .members
+            .iter()
+            .filter(|&&t| t != server.target_id())
+            .filter_map(|t| ct.targets.get(t))
+            .map(|info| EndpointAddr::from(info.endpoint.as_str()))
+            .collect();
+        (eps, entry.chain_epoch)
+    };
+    for ep in peers {
+        if let Ok((raw_meta, bytes)) = fetch_chunk_raw_from_peer(
+            server.peer_client(),
+            server.target().pool(),
+            HopChannel::AdminBg,
+            &ep,
+            chain_id,
+            epoch,
+            chunk_id,
+            0,
+            local_meta.logical_byte_len,
+            local_meta.truncate_seq,
+        )
+        .await
+            && raw_meta.committed_version >= local_meta.committed_version
+            && server
+                .target()
+                .repair_chunk_in_place_scoped(
+                    chain_id,
+                    chunk_id,
+                    raw_meta.committed_version,
+                    &bytes,
+                )
+                .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn poll_and_dispatch_healing_once<K: KvEngine>(
+    server: &Arc<StorageRpcServer<K>>,
+    sem: &Arc<Semaphore>,
+) -> zulufs_common::Result<()> {
+    let progress_reports: Vec<CatchUpProgressReport> = server
+        .autonomy()
+        .live_4a_progress
+        .lock()
+        .iter()
+        .map(
+            |(&chain_id, &(progress_pct, remaining_bytes))| CatchUpProgressReport {
+                chain_id,
+                progress_pct,
+                remaining_bytes,
+            },
+        )
+        .collect();
+    let purged_chains: Vec<ChainId> = server
+        .autonomy()
+        .completed_purges
+        .lock()
+        .iter()
+        .copied()
+        .collect();
+
+    let req = PollHealingTasksReq {
+        target_id: server.target_id(),
+        boot_instance_id: server.boot_instance_id(),
+        progress_reports,
+        purged_chains: purged_chains.clone(),
+    };
+
+    let resp: PollHealingTasksResp = server
+        .call_meta_leader_public(RpcOpCode::PlacementPollHealingTasks, &req)
+        .await?;
+
+    if !purged_chains.is_empty() {
+        let mut g = server.autonomy().completed_purges.lock();
+        for cid in &purged_chains {
+            g.remove(cid);
+        }
+    }
+    server.apply_fresh_chain_table(resp.chain_table);
+
+    for task in resp.tasks {
+        let chain_id = match task {
+            HealingTask::RunCatchUp4a { chain_id, .. }
+            | HealingTask::RunPromote4b { chain_id, .. }
+            | HealingTask::PurgeRetiredChain { chain_id, .. } => chain_id,
+        };
+        let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
+            break;
+        };
+        {
+            let mut active = server.autonomy().active_heals.lock();
+            if !active.insert(chain_id) {
+                drop(permit);
+                continue;
+            }
+        }
+
+        let srv = Arc::clone(server);
+        tokio::spawn(async move {
+            let _permit = permit;
+            match task {
+                HealingTask::RunCatchUp4a {
+                    chain_id,
+                    replace_member,
+                } => {
+                    let srv_prog = Arc::clone(&srv);
+                    let res = srv
+                        .run_probation_catchup_4a_with_progress(chain_id, move |pct, rem| {
+                            srv_prog
+                                .autonomy()
+                                .live_4a_progress
+                                .lock()
+                                .insert(chain_id, (pct, rem));
+                        })
+                        .await;
+                    match res {
+                        Ok(cp) => {
+                            if cp.attached {
+                                srv.autonomy().live_4a_progress.lock().remove(&chain_id);
+                                if let Err(err) = srv
+                                    .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                                    .await
+                                {
+                                    srv.inspect_error_for_fatal_io(&err);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            srv.inspect_error_for_fatal_io(&err);
+                        }
+                    }
+                }
+                HealingTask::RunPromote4b {
+                    chain_id,
+                    replace_member,
+                    ..
+                } => {
+                    srv.autonomy().live_4a_progress.lock().remove(&chain_id);
+                    if let Err(err) = srv
+                        .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                        .await
+                    {
+                        srv.inspect_error_for_fatal_io(&err);
+                    }
+                }
+                HealingTask::PurgeRetiredChain {
+                    chain_id,
+                    min_safe_table_epoch,
+                } => match srv
+                    .purge_retired_chain_chunks(chain_id, min_safe_table_epoch)
+                    .await
+                {
+                    Ok(_) => {
+                        srv.autonomy().completed_purges.lock().insert(chain_id);
+                    }
+                    Err(err) => {
+                        srv.inspect_error_for_fatal_io(&err);
+                    }
+                },
+            }
+            srv.autonomy().active_heals.lock().remove(&chain_id);
+        });
+    }
+
+    Ok(())
+}
+
+async fn probe_neighbors_and_report_health<K: KvEngine>(
+    server: &StorageRpcServer<K>,
+) -> zulufs_common::Result<()> {
+    let my_tid = server.target_id();
+    let ct = server.chain_table_snapshot();
+    let mut neighbor_ids: BTreeSet<TargetId> = BTreeSet::new();
+    for entry in ct.chains.values() {
+        let participates = entry.members.contains(&my_tid) || entry.tail_learner == Some(my_tid);
+        if participates {
+            for &m in &entry.members {
+                if m != my_tid {
+                    neighbor_ids.insert(m);
+                }
+            }
+            if let Some(l) = entry.tail_learner
+                && l != my_tid
+            {
+                neighbor_ids.insert(l);
+            }
+        }
+    }
+
+    let mut peer_witnesses = Vec::with_capacity(neighbor_ids.len());
+    for peer_tid in neighbor_ids {
+        let Some(pinfo) = ct.targets.get(&peer_tid) else {
+            continue;
+        };
+        if matches!(
+            pinfo.state,
+            zulufs_common::TargetState::TransientSuspect
+                | zulufs_common::TargetState::EvictedRebuilding
+        ) {
+            continue;
+        }
+        let ep = EndpointAddr::from(pinfo.endpoint.as_str());
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::StoragePing as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        let t0 = Instant::now();
+        let ping_res = tokio::time::timeout(
+            Duration::from_millis(400),
+            server
+                .peer_client()
+                .call_rpc(&ep, hdr, Bytes::from_static(b"ping")),
+        )
+        .await;
+        match ping_res {
+            Ok(Ok(_)) => {
+                peer_witnesses.push(PeerWitnessReport {
+                    target_id: peer_tid,
+                    reachable: true,
+                    rtt_us: (t0.elapsed().as_micros() as u64).max(1),
+                });
+            }
+            _ => {
+                peer_witnesses.push(PeerWitnessReport {
+                    target_id: peer_tid,
+                    reachable: false,
+                    rtt_us: 400_000,
+                });
+            }
+        }
+    }
+
+    let (p99_local_us, queue_depth) = server.autonomy().sample_p99_and_qd();
+    let worker_progress_tickets = server.target().probe_workers_liveness().await;
+    let req = ReportHealthAndWitnessReq {
+        reporter_target_id: my_tid,
+        reporter_rack_id: server.rack_id(),
+        boot_instance_id: server.boot_instance_id(),
+        p99_local_us,
+        queue_depth,
+        worker_progress_tickets,
+        peer_witnesses,
+    };
+    let _ = server.report_health_and_witness(req).await?;
+    Ok(())
+}
