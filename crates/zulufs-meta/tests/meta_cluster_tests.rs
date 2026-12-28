@@ -512,11 +512,98 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         .kv()
         .get(s3.namespace().cfs().raft_cf, b"meta/vote")
         .await
-        .unwrap();
-    assert!(
-        s3_vote_raw.is_some(),
-        "g1_raft Vote key must remain intact across InstallSnapshot"
-    );
+        .unwrap()
+        .expect("g1_raft Vote key must remain intact across InstallSnapshot");
+    assert_eq!(s3_vote_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _vote: openraft::Vote<u64> =
+        zulufs_common::decode_compact(&s3_vote_raw).expect("decode g1_raft Vote");
+
+    let s3_last_log_raw = s3
+        .kv()
+        .get(s3.namespace().cfs().raft_cf, b"meta/last_log")
+        .await
+        .unwrap()
+        .or(s3
+            .kv()
+            .get(s3.namespace().cfs().raft_cf, b"meta/last_purged")
+            .await
+            .unwrap())
+        .expect("g1_raft must persist meta/last_log or meta/last_purged");
+    assert_eq!(s3_last_log_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _log_id: openraft::LogId<u64> =
+        zulufs_common::decode_compact(&s3_last_log_raw).expect("decode g1_raft LogId");
+
+    let ns_state_cf = s3.namespace().cfs().state_cf;
+    let ns_sys_raw = s3
+        .kv()
+        .get(ns_state_cf, b"X/sys")
+        .await
+        .unwrap()
+        .expect("g1_state X/sys");
+    assert_eq!(ns_sys_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _ns_sys: zulufs_meta::raft_adaptor::AppliedSysState =
+        zulufs_common::decode_compact(&ns_sys_raw).expect("decode g1_state X/sys");
+
+    let ns_meta_raw = s3
+        .kv()
+        .get(ns_state_cf, b"X/meta")
+        .await
+        .unwrap()
+        .expect("g1_state X/meta");
+    assert_eq!(ns_meta_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _ns_counters: zulufs_meta::namespace::NamespaceCounters =
+        zulufs_common::decode_compact(&ns_meta_raw).expect("decode g1_state X/meta");
+
+    let root_be = InodeId::ROOT.as_raw().to_be_bytes();
+    let mut root_dir_key = Vec::with_capacity(10);
+    root_dir_key.extend_from_slice(b"D/");
+    root_dir_key.extend_from_slice(&root_be);
+    let root_dir_raw = s3
+        .kv()
+        .get(ns_state_cf, &root_dir_key)
+        .await
+        .unwrap()
+        .expect("g1_state root DirMeta");
+    assert_eq!(root_dir_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _root_dm: zulufs_common::DirMeta =
+        zulufs_common::decode_compact(&root_dir_raw).expect("decode g1_state root DirMeta");
+
+    let mut root_ino_key = Vec::with_capacity(10);
+    root_ino_key.extend_from_slice(b"I/");
+    root_ino_key.extend_from_slice(&root_be);
+    let root_ino_raw = s3
+        .kv()
+        .get(ns_state_cf, &root_ino_key)
+        .await
+        .unwrap()
+        .expect("g1_state root InodeAttr");
+    assert_eq!(&root_ino_raw[..8], &root_be);
+    assert_ne!(root_ino_raw[0], b'{');
+    let root_attr =
+        zulufs_common::InodeAttr::decode(&root_ino_raw).expect("decode g1_state root InodeAttr");
+    assert_eq!(root_attr.inode_id, InodeId::ROOT);
+
+    let g0_state_cf = s3.kv().open_cf("g0_state").expect("g0_state cf");
+    let placement_raw = s3
+        .kv()
+        .get(g0_state_cf, b"placement/state")
+        .await
+        .unwrap()
+        .expect("g0_state placement/state");
+    assert_eq!(placement_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let placement_state: zulufs_meta::placement::PlacementState =
+        zulufs_common::decode_compact(&placement_raw).expect("decode g0_state placement/state");
+    assert_eq!(placement_state.chain_table.targets.len(), 1);
+
+    let p_sys_raw = s3
+        .kv()
+        .get(g0_state_cf, b"X/sys")
+        .await
+        .unwrap()
+        .expect("g0_state X/sys");
+    assert_eq!(p_sys_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
+    let _p_sys: zulufs_meta::raft_adaptor::AppliedSysState =
+        zulufs_common::decode_compact(&p_sys_raw).expect("decode g0_state X/sys");
 
     let lk = two[n_lead]
         .namespace()

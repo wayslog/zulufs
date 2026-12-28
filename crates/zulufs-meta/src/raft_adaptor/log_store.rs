@@ -67,17 +67,11 @@ impl<K: KvEngine> KvRaftLogStore<K> {
     /// Opens or recovers log bounds (`meta/last_purged`, `meta/last_log`) with zero `scan_prefix`.
     pub async fn open(kv: Arc<K>, raft_cf: CfId) -> zulufs_common::Result<Self> {
         let last_purged = match kv.get(raft_cf, KEY_LAST_PURGED).await? {
-            Some(bytes) => Some(
-                zulufs_common::decode_compact::<LogId<u64>>(&bytes)
-                    .map_err(|e| zulufs_common::ZulufsError::Codec(e.to_string()))?,
-            ),
+            Some(bytes) => Some(zulufs_common::decode_compact::<LogId<u64>>(&bytes)?),
             None => None,
         };
         let mut last_log = match kv.get(raft_cf, KEY_LAST_LOG).await? {
-            Some(bytes) => Some(
-                zulufs_common::decode_compact::<LogId<u64>>(&bytes)
-                    .map_err(|e| zulufs_common::ZulufsError::Codec(e.to_string()))?,
-            ),
+            Some(bytes) => Some(zulufs_common::decode_compact::<LogId<u64>>(&bytes)?),
             None => None,
         };
         if last_log < last_purged {

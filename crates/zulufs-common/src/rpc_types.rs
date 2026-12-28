@@ -517,16 +517,12 @@ pub struct DirMeta {
     pub local_dentry_count: u64,
     pub partitions: Vec<DirectoryPartitionRange>,
     /// Inherited directory quota root inode (`None` = no quota attached).
-    #[serde(default)]
     pub quota_root_ino: Option<InodeId>,
     /// Active narrow-range freeze subrange during Freeze-Ship-Switch dynamic half-split.
-    #[serde(default)]
     pub frozen_subrange: Option<(u16, u16)>,
     /// `true` while `FreezeEmptyPartition` fencing is held for split-directory `rmdir`.
-    #[serde(default)]
     pub deleting: bool,
     /// Deterministic Raft timestamp (`ms`) after which a crashed split/rmdir freeze auto-expires.
-    #[serde(default)]
     pub freeze_lease_expires_ms: u64,
 }
 
@@ -623,7 +619,6 @@ pub enum UnsupportedOpKind {
 pub struct RegisterTargetReq {
     pub target_id: TargetId,
     pub host_id: HostId,
-    #[serde(default)]
     pub rack_id: RackId,
     pub endpoint: String,
     pub boot_instance_id: u64,
@@ -645,7 +640,6 @@ pub struct TargetHeartbeatReq {
     pub free_bytes: u64,
     pub total_bytes: u64,
     /// Per-worker monotonic progress counters for pinned-worker stall detection (`audit.md` Defect 6).
-    #[serde(default)]
     pub worker_progress_tickets: Vec<u64>,
 }
 
@@ -655,16 +649,10 @@ pub struct TargetHeartbeatResp {
     pub chain_table: ChainTable,
     pub active_alloc_view_id: u32,
     /// Whether `PlacementGroup` renewed this target's coordinator lease (`false` on worker stall).
-    #[serde(default = "default_true_lease_renewed")]
     pub lease_renewed: bool,
     /// Coordinator lease grace window (`ms`) so the storage target enforces
     /// `local_read_duration_ms < coordinator_grace_ms` (`ADR-0012`).
-    #[serde(default)]
     pub coordinator_grace_ms: u64,
-}
-
-const fn default_true_lease_renewed() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,7 +688,6 @@ pub struct PromoteTailLearnerReq {
     pub replace_member: TargetId,
     /// Optional `E_4b` epoch fence ensuring a delayed or detached learner cannot promote after
     /// `ChainEpoch` advanced (`B-P0-2`).
-    #[serde(default)]
     pub expected_chain_epoch: Option<ChainEpoch>,
 }
 
@@ -725,9 +712,7 @@ pub struct ReportHealthAndWitnessReq {
     pub boot_instance_id: u64,
     pub p99_local_us: u64,
     pub queue_depth: u32,
-    #[serde(default)]
     pub worker_progress_tickets: Vec<u64>,
-    #[serde(default)]
     pub peer_witnesses: Vec<PeerWitnessReport>,
 }
 
@@ -848,10 +833,8 @@ pub struct OpenFileResp {
     pub truncate_fence: InodeTruncateFence,
     pub write_mode: WriteBufferMode,
     /// Number of currently open writer handles across the cluster (`ADR-0004` `L1` cache gate).
-    #[serde(default)]
     pub writer_count: u32,
     /// Directory partition epoch when the opened inode is a directory (`0` for regular files).
-    #[serde(default)]
     pub dir_partition_epoch: u64,
 }
 
@@ -882,10 +865,8 @@ pub struct GetattrResp {
     pub alloc_map: ChunkAllocMap,
     pub truncate_fence: InodeTruncateFence,
     /// Number of currently open writer handles across the cluster (`ADR-0004` `L1` cache gate).
-    #[serde(default)]
     pub writer_count: u32,
     /// Directory partition epoch when `attr.file_type == Directory` (`0` for regular/symlink).
-    #[serde(default)]
     pub dir_partition_epoch: u64,
 }
 
@@ -939,7 +920,6 @@ pub struct ReaddirReq {
     pub limit: usize,
     /// Optional explicit partition hash range `(start_hash, end_hash)` when a shard hosts > 1
     /// non-contiguous partition for `parent` (`R1 P1-5`).
-    #[serde(default)]
     pub hash_range: Option<(u16, u16)>,
 }
 
@@ -995,11 +975,8 @@ pub struct ReserveChunksReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReserveChunksResp {
     pub alloc_map: ChunkAllocMap,
-    #[serde(default)]
     pub truncate_seq: u32,
-    #[serde(default)]
     pub size: u64,
-    #[serde(default)]
     pub pending_zero_offset: Option<u64>,
 }
 
@@ -1009,7 +986,6 @@ pub struct RecordChunkStripeOverrideReq {
     pub old_chain_id: Option<ChainId>,
     pub new_chain_id: ChainId,
     /// Optional writer-observed `inode.truncate_seq` to prevent pre-truncate chunk resurrection (`P1-7`).
-    #[serde(default)]
     pub observed_truncate_seq: Option<u32>,
 }
 
@@ -1129,11 +1105,9 @@ pub struct StorageWriteChunkReq {
     pub commit_immediately: bool,
     /// Optional client-assigned stream identifier distinguishing concurrent `StorageStreamSubblock`
     /// streams targeting the same `(peer, chunk_id)` (`0` for single-shot `StorageWriteChunk`).
-    #[serde(default)]
     pub stream_id: u64,
     /// Explicit starting chunk offset for `StorageStreamSubblock` streams so reordered or retried
     /// tail subblocks can NEVER implicitly initialize a partial stream from a later offset.
-    #[serde(default)]
     pub stream_base_offset: Option<u32>,
     pub checksums: WireWriteChecksums,
     /// Inline bytes for small control writes (`<= 64 KiB`), or `None` when using server-initiated RMA.
@@ -1175,7 +1149,6 @@ pub struct StorageReadChunkResp {
     #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     /// End-to-end per-`4 KiB` / edge `CRC32C` checksums for post-DMA client verification (`ADR-0002`/`ADR-0003`).
-    #[serde(default)]
     pub checksums: Option<WireWriteChecksums>,
 }
 
@@ -1233,7 +1206,6 @@ pub struct InodeAttrResp {
     pub attr: InodeAttr,
     pub file_type: FileType,
     /// Parent directory's authoritative partition epoch at lookup/create time.
-    #[serde(default)]
     pub parent_dir_partition_epoch: u64,
 }
 
@@ -1247,10 +1219,6 @@ pub enum DirtyOpKind {
     Write,
     Truncate { new_len: u32 },
     Delete { cutoff_truncate_seq: Option<u32> },
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// `Head -> Mid -> Tail` chain-replicated write forward (`0x0508`).
@@ -1271,7 +1239,6 @@ pub struct CraqForwardWriteReq {
     pub min_valid_truncate_seq: u32,
     pub checksums: WireWriteChecksums,
     pub is_tiny_v1: bool,
-    #[serde(default = "default_true")]
     pub commit_immediately: bool,
     #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
@@ -1297,7 +1264,6 @@ pub struct CraqCommitCleanReq {
     pub chunk_id: ChunkId,
     pub committed_version: ChunkVersion,
     pub clean_subblock_mask: u32,
-    #[serde(default)]
     pub rollback_uncommitted_above: bool,
 }
 
@@ -1306,7 +1272,6 @@ pub struct CraqCommitCleanResp {
     pub applied: bool,
     /// Authoritative `Tail` `committed_version` returned on whole-chain rollback (`B-P0-1`) so
     /// `Mid` and `Head` commit shadows `<= committed_version` and only roll back strictly above it!
-    #[serde(default)]
     pub committed_version: ChunkVersion,
 }
 
@@ -1325,9 +1290,7 @@ pub struct CraqCommittedVersionItem {
     pub logical_byte_len: u32,
     pub truncate_seq: u32,
     pub exists: bool,
-    #[serde(default)]
     pub is_tombstone: bool,
-    #[serde(default)]
     pub redirect_target: Option<ChainId>,
 }
 
@@ -1404,7 +1367,6 @@ pub struct CraqFetchMutationLogReq {
     pub chain_epoch: ChainEpoch,
     pub from_seq: u64,
     pub max_entries: u32,
-    #[serde(default)]
     pub required_chain_epoch: Option<ChainEpoch>,
 }
 
@@ -1540,18 +1502,14 @@ pub struct CraqForwardDeleteResp {
 pub struct ChunkKvPutReq {
     pub key: ChunkKvKey,
     pub byte_len: u32,
-    #[serde(default, with = "crate::codec::opt_bytes")]
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
-    #[serde(default)]
     pub rma_window: Option<RmaWindowDesc>,
     /// Multi-window `<= 2 MiB` RMA streaming offset for `Slot2M64M` payloads `> 2 MiB` (`R1 P0-9`).
-    #[serde(default)]
     pub stream_offset: u32,
     /// Total payload size across multi-window RMA transfers (`None` for single-shot puts).
-    #[serde(default)]
     pub total_byte_len: Option<u32>,
     /// When `total_byte_len.is_some()`, commits staged payload to `Tier0DramRing` on `Some(true)`.
-    #[serde(default)]
     pub commit_final: Option<bool>,
 }
 
@@ -1566,13 +1524,10 @@ pub struct ChunkKvPutResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkKvGetReq {
     pub key: ChunkKvKey,
-    #[serde(default)]
     pub rma_window: Option<RmaWindowDesc>,
     /// Optional byte offset for windowed `<= 2 MiB` RMA reads of `Slot2M64M` payloads (`R1 P0-9`).
-    #[serde(default)]
     pub offset: u32,
     /// Optional byte cap for windowed `<= 2 MiB` RMA reads (`None` reads whole payload).
-    #[serde(default)]
     pub max_len: Option<u32>,
 }
 
@@ -1581,7 +1536,7 @@ pub struct ChunkKvGetResp {
     pub hit: bool,
     pub from_dram: bool,
     pub byte_len: u32,
-    #[serde(default, with = "crate::codec::opt_bytes")]
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
 }
 
@@ -1600,7 +1555,6 @@ pub struct ChunkKvDeleteResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkKvBatchGetItemReq {
     pub key: ChunkKvKey,
-    #[serde(default)]
     pub rma_window: Option<RmaWindowDesc>,
 }
 
@@ -1616,7 +1570,7 @@ pub struct ChunkKvBatchGetItemResp {
     pub hit: bool,
     pub from_dram: bool,
     pub byte_len: u32,
-    #[serde(default, with = "crate::codec::opt_bytes")]
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
 }
 

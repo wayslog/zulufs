@@ -1,7 +1,7 @@
 # `zulufs` 架构全景图集与模块级开发计划（Architecture & Module Development Blueprint）
 
 > [!IMPORTANT]
-> **基线对齐声明**：本文档严格对齐领域词汇表 [`CONTEXT.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/CONTEXT.md)、总体计划书 [`master-plan.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、系统机制说明 [`architecture.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md)、[`three-tier-storage-evaluation.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/three-tier-storage-evaluation.md)、[`craq-fault-state-machine-audit.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/craq-fault-state-machine-audit.md)、全部 13 份架构决策记录（[`ADR-0001`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)–[`ADR-0013`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0013-cross-shard-metadata-outbox-sagas-and-partition-handoffs.md)）以及 GitHub 里程碑任务链（Issues `#1`–`#6`）。
+> **基线对齐声明**：本文档严格对齐领域词汇表 [`CONTEXT.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/CONTEXT.md)、总体计划书 [`master-plan.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、系统机制说明 [`architecture.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md)、[`three-tier-storage-evaluation.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/three-tier-storage-evaluation.md)、[`craq-fault-state-machine-audit.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/craq-fault-state-machine-audit.md)、全部 14 份架构决策记录（[`ADR-0001`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)–[`ADR-0014`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）以及 GitHub 里程碑任务链（Issues `#1`–`#6`）。
 
 ---
 
@@ -197,7 +197,7 @@ flowchart BT
 > [!TIP]
 > **平台与 Feature 隔离铁律**：
 > 1. `cargo test --workspace` 在 **macOS (Apple Silicon)** 与 **Linux (x86_64 / aarch64)** 默认均可 100% 编译通过（默认开启 `TcpTransport` + `MemoryEngine` + `RocksDbEngine` + `/tmp` POSIX `mmap` 模拟共享内存环）。
-> 2. 硬件与内核特化能力全部收敛于显式 Cargo Features：`linux-uring`（`zulufs-io`）、`rdma`（`zulufs-transport` 封装 `rdma-mummy-sys`）、`fuse-linux` / `fuse-uring`（`zulufs-fuse`）。
+> 2. 硬件与内核特化能力全部收敛于显式 Cargo Features：`linux-uring`（`zulufs-io`）、`rdma`（`zulufs-transport` 封装 `rdma-mummy-sys`）、`jemalloc`（`zulufs-cli` Linux 默认开启，`--no-default-features` 可关闭）、`fuse-linux` / `fuse-uring`（`zulufs-fuse`）。
 
 ---
 
@@ -417,8 +417,8 @@ flowchart LR
 
 ### 模块 01：`crates/zulufs-common`（Layer 0 — 领域原语与零拷贝协议契约）
 
-* **所属里程碑与关联决策**：`M1`（Issue `#2` 首要前置模块）；受 `ADR-0001`–`ADR-0013` 及 `CONTEXT.md` 约束。
-* **模块职责**：定义全系统共享的强类型标识符（含原籍编码 `InodeId`、单盘 `TargetId` 与 `256-bit` `ChunkKvKey`）、零内联 `InodeAttr`（含引用 `AllocView` 的 `16 B` `Stripe Seed`、`has_stripe_overrides`、`data_generation`、`truncate_seq` / `pending_zero_offset`、写预留水位 `ChunkAllocMap` 与 `Durability Policy`）、`Chain Table`（跨物理机 `Storage Target` 三元组 + 五态状态 + 余量加权 `AllocView`）、`Target Lease` 与 `ClientSessionLease` 时间锚点、源头端到端 `4 KiB` `CRC32C` 帧尾（每 `2 MiB` 子块 `2 KiB`）及零拷贝网络帧头（`#[repr(C)]`）。**零系统 FFI、零异步运行时绑定**。
+* **所属里程碑与关联决策**：`M1`（Issue `#2` 首要前置模块）；受 `ADR-0001`–`ADR-0014` 及 `CONTEXT.md` 约束。
+* **模块职责**：定义全系统共享的强类型标识符（含原籍编码 `InodeId`、单盘 `TargetId` 与 `256-bit` `ChunkKvKey`）、零内联 `InodeAttr`（含引用 `AllocView` 的 `16 B` `Stripe Seed`、`has_stripe_overrides`、`data_generation`、`truncate_seq` / `pending_zero_offset`、写预留水位 `ChunkAllocMap` 与 `Durability Policy`）、`Chain Table`（跨物理机 `Storage Target` 三元组 + 五态状态 + 余量加权 `AllocView`）、`Target Lease` 与 `ClientSessionLease` 时间锚点、源头端到端 `4 KiB` `CRC32C` 帧尾（每 `2 MiB` 子块 `2 KiB`）、零拷贝网络帧头（`#[repr(C)]`）以及 `1-Byte` 版本化紧凑二进制编解码器（`COMPACT_CODEC_VERSION_V1 = 0x01`，[`ADR-0014`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）。**零系统 FFI、零异步运行时绑定**。
 * **内部子模块规划（`crates/zulufs-common/src/`）**：
   ```text
   src/
@@ -427,6 +427,8 @@ flowchart LR
   ├── inode.rs        # InodeAttr (0B内联, 含 16B StripeSeed{alloc_view_id,..}, data_generation, truncate_seq, 预留水位 Dense|Sparse), DurabilityPolicy
   ├── topology.rs     # ChainTable (终身虚拟 ChainId -> 跨机三元组 + 五态/TailLearner) + 按 ID 懒加载不可变 AllocView, DirectoryPartitionRange
   ├── protocol.rs     # WireFrameHeader (CRC32C + RequestId + ChainEpoch + prev_chunk_v + OpCode), RmaWindowDesc { rkey, iova, len }, SubblockCrcTrailer & EdgeCrc32c
+  ├── rpc_types.rs    # Wire RPC 请求/响应结构与 WireRpcError (含 RpcOpCode 与 512x u32 CRC32C 向量)
+  ├── codec.rs        # [ADR-0014] 1-Byte 版本化紧凑二进制 serde 编解码器 (0x01, 定长 LE u32 CRC32C + LEB128/ZigZag + bytes_vec/opt_bytes)
   ├── checksum.rs     # 硬件加速源头端到端 4 KiB CRC32C 向量生成/核验 (crc32fast)、TinyKV 320B 64B对齐校验头与软状态整块 xxh3_64 防 NaN 摘要
   └── error.rs        # ZulufsError (含 StaleChainEpoch, ChunkRedirectedRefreshMeta, StaleDirPartitionEpoch, TargetLeaseExpired 等)
   ```
@@ -672,7 +674,8 @@ flowchart LR
   └── bench/                   # 内置标准四维压测驱动
       ├── engine_micro.rs      # [M1] 单机 ChunkEngine + KvEngine P50-P99.99 微基准
       ├── craq_chaos.rs        # [M3] 3 副本线性化读写 + 随机杀节点/分区确定性混沌校验器
-      └── import_storm.rs      # [M4] 多进程 Python import ENOENT 风暴与 SafeTensors 并发冷加载压测器
+      ├── import_storm.rs      # [M4] 多进程 Python import ENOENT 风暴与 SafeTensors 并发冷加载压测器
+      └── codec_micro.rs       # [ADR-0014] 紧凑二进制编解码器 vs JSON (CPU 与 RocksDB SST/BlockCache 空间对比, `zulufs bench codec`)
   ```
 * **关键设计红线（Red-Team Guardrails）**：
   * `zulufs-fd-holder` 必须保持极致精简（纯 `libc` / `rustix` UNIX Socket + `poll`，不链接 `tokio`、不链接 `rdma`、不随业务功能升级重启），确保自身具备逼近 `init` 进程的零崩溃可靠性。

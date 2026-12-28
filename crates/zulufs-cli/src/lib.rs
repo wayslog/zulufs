@@ -1,6 +1,8 @@
 //! Layer 4 `zulufs` daemon, M1 engine micro-benchmark, and storage target CLI library.
 
-/// Returns the active global allocator name configured for `zulufs-cli` binaries in this build.
+/// Returns the active global allocator name configured for the 5 compiled `zulufs-cli`
+/// binaries in this build. External callers and integration test binaries linking `zulufs-cli`
+/// as a library use their own `#[global_allocator]`.
 pub const fn daemon_global_allocator_name() -> &'static str {
     #[cfg(all(target_os = "linux", feature = "jemalloc"))]
     {

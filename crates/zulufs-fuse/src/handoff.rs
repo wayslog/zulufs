@@ -84,7 +84,6 @@ pub struct DaemonHandoffSnapshot {
     pub session_agent: SessionAgentSnapshot,
     pub handle_table: HandleTableSnapshot,
     pub usrbio_bridge: UsrbioClientBridgeSnapshot,
-    #[serde(default)]
     pub bound_listeners: Vec<(PathBuf, String, KvNamespaceId)>,
 }
 

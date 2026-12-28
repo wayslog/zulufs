@@ -2,6 +2,7 @@
 //! on hot-path data-plane RPC payloads (`512 × u32` `CRC32C` vectors) and `RocksDbEngine`
 //! metadata SST / `BlockCache` byte footprint (`zulufs bench codec`).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
@@ -15,6 +16,7 @@ use zulufs_common::{
     WireWriteChecksums, decode_compact, encode_compact,
 };
 use zulufs_kv::{CfOptions, KvEngine, KvWriteBatch, RocksDbConfig, RocksDbEngine};
+use zulufs_meta::namespace::ClientSessionRecord;
 
 use crate::daemon_global_allocator_name;
 
@@ -266,8 +268,29 @@ fn sample_inode_resp(seq: u64) -> InodeAttrResp {
     }
 }
 
+fn sample_client_session_record(seq: u64) -> ClientSessionRecord {
+    let mut open_inodes = BTreeSet::new();
+    for j in 0..4u64 {
+        open_inodes
+            .insert(InodeId::new(HomeShardId((seq % 4) as u16), 1000 + seq * 4 + j).unwrap());
+    }
+    let mut locked_inodes = BTreeSet::new();
+    for j in 0..2u64 {
+        locked_inodes
+            .insert(InodeId::new(HomeShardId((seq % 4) as u16), 1000 + seq * 4 + j).unwrap());
+    }
+    ClientSessionRecord {
+        session_id: seq + 1,
+        callback_endpoint: Some(format!("10.0.{}.{}:9200", (seq / 256) % 256, seq % 256)),
+        open_inodes,
+        locked_inodes,
+    }
+}
+
 async fn measure_rocksdb_footprint(record_count: usize) -> Result<RocksDbMetadataFootprintResult> {
-    let n = record_count.max(64);
+    let total_records = record_count.max(64);
+    let dir_count = total_records / 2;
+    let session_count = total_records - dir_count;
     let dir_compact = TempDir::new()?;
     let dir_json = TempDir::new()?;
 
@@ -283,12 +306,12 @@ async fn measure_rocksdb_footprint(record_count: usize) -> Result<RocksDbMetadat
 
     let mut compact_raw_bytes = 0usize;
     let mut json_raw_bytes = 0usize;
-    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(n * 2);
+    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(total_records);
 
     let mut bc = db_compact.write_batch();
     let mut bj = db_json.write_batch();
 
-    for i in 0..n as u64 {
+    for i in 0..dir_count as u64 {
         let dm = sample_dir_meta(i);
         let dm_key = format!("D/{i:016x}").into_bytes();
         let dm_c = encode_compact(&dm)?;
@@ -299,17 +322,19 @@ async fn measure_rocksdb_footprint(record_count: usize) -> Result<RocksDbMetadat
         bc.put(cf_compact, &dm_key, &dm_c);
         bj.put(cf_json, &dm_key, &dm_j);
         keys.push(dm_key);
+    }
 
-        let resp = sample_inode_resp(i);
-        let ir_key = format!("R/{i:016x}").into_bytes();
-        let ir_c = encode_compact(&resp)?;
-        let ir_j = serde_json::to_vec(&resp)
+    for i in 0..session_count as u64 {
+        let sess = sample_client_session_record(i);
+        let sess_key = format!("E/{i:016x}").into_bytes();
+        let sess_c = encode_compact(&sess)?;
+        let sess_j = serde_json::to_vec(&sess)
             .map_err(|e| zulufs_common::ZulufsError::Codec(e.to_string()))?;
-        compact_raw_bytes += ir_c.len();
-        json_raw_bytes += ir_j.len();
-        bc.put(cf_compact, &ir_key, &ir_c);
-        bj.put(cf_json, &ir_key, &ir_j);
-        keys.push(ir_key);
+        compact_raw_bytes += sess_c.len();
+        json_raw_bytes += sess_j.len();
+        bc.put(cf_compact, &sess_key, &sess_c);
+        bj.put(cf_json, &sess_key, &sess_j);
+        keys.push(sess_key);
     }
 
     db_compact.commit_batch(bc, false).await?;
@@ -333,7 +358,7 @@ async fn measure_rocksdb_footprint(record_count: usize) -> Result<RocksDbMetadat
     let json_block_cache_bytes = db_json.meta_block_cache_usage_bytes();
 
     Ok(RocksDbMetadataFootprintResult {
-        record_count: n * 2,
+        record_count: total_records,
         compact_raw_bytes,
         json_raw_bytes,
         compact_sst_bytes,

@@ -1,5 +1,5 @@
 //! `1-Byte`-versioned compact binary `serde` codec for hot-path wire RPC payloads and
-//! `RocksDB` state machine records.
+//! `serde`-persisted `RocksDB` state/log records.
 //!
 //! ## Wire Layout (`COMPACT_CODEC_VERSION_V1 = 0x01`)
 //!
@@ -19,6 +19,17 @@
 //! - `struct` / `tuple`: fields in declaration order with zero field names or delimiters.
 //! - `seq` / `map`: `varint(len)` + elements/entries (bounded pre-allocation against corrupt
 //!   or adversarial length prefixes, plus recursion depth guard and trailing-byte rejection).
+//!
+//! ## Versioning & Schema Evolution Boundaries
+//!
+//! - [`COMPACT_CODEC_VERSION_V1`] (`0x01`) versions the **binary codec framing layer**
+//!   (primitive encoding rules), not per-struct schemas.
+//! - Structs are encoded positionally without field tags or per-struct length prefixes, so
+//!   `#[serde(default)]` has **no** backward-compatibility effect when decoding compact binary
+//!   payloads. Per-type schema evolution must use new `RpcOpCode`s, explicit versioned
+//!   wrapper/struct variants, or a future tagged codec version (`0x02`).
+//! - Self-describing / field-omitting `serde` attributes (`#[serde(skip_serializing_if)]`,
+//!   `#[serde(flatten)]`, `#[serde(untagged)]`) are unsupported and fail fast on encode/decode.
 
 use std::fmt;
 
@@ -1370,6 +1381,11 @@ struct VariantIndexDeserializer(u32);
 
 impl<'de> de::Deserializer<'de> for VariantIndexDeserializer {
     type Error = CodecError;
+
+    #[inline]
+    fn is_human_readable(&self) -> bool {
+        false
+    }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> CResult<V::Value> {
         visitor.visit_u32(self.0)

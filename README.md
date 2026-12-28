@@ -152,6 +152,8 @@ brew install cmake llvm pkg-config python@3.13
 
 #### 1. 默认跨平台构建（Linux / macOS，TCP + Portable I/O）
 
+> 注：在 Linux（`*-linux-gnu`）上，`zulufs-cli` 默认已开启 `jemalloc` feature（统一 Rust 与 `RocksDB` C++ FFI Arena）；如需关闭（例如运行 Sanitizer），可传 `--no-default-features`。
+
 ```bash
 # 构建全部 6 个二进制（zulufs, zulufs-meta, zulufs-storage, zulufs-mount, zulufs-fd-holder, zulufs-csi）
 cargo build --release --workspace --bins
@@ -170,7 +172,7 @@ cargo build --release -p zulufs-fd-holder
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | 启用 Linux `io_uring` 异步直写与固定缓冲区 I/O 后端 | Linux |
 | `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | 启用基于 `rdma-mummy-sys` 的 RDMA Verbs 单边 `RDMA_WRITE` 数据通道 | Linux |
-| `zulufs-cli` | `jemalloc`（Linux 默认开启） | 在全部 5 个 `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）中以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc`），统一 Rust 与 `RocksDB` C++ FFI 内存分配并降低 glibc 多 Arena 碎片 | Linux |
+| `zulufs-cli` | `jemalloc`（Linux 默认开启） | 在全部 5 个 `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）中以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`）：`*-linux-gnu` 去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存分配并降低 glibc 多 Arena 碎片；`*-linux-musl` 保留 `_rjem_` 前缀（仅接管 Rust 分配） | Linux |
 | `zulufs-usrbio` | `daemon`（默认开启） | 开启服务端 `UsrbioDaemon`；关闭 `--no-default-features` 仅保留轻量同步客户端 | Linux / macOS |
 
 ### 编译与安装 Python SDK (`bindings/zulufs-py`)

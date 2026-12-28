@@ -54,6 +54,7 @@ async fn codec_micro_benchmark_confirms_cpu_and_rocksdb_footprint_reductions() {
 
     // Real RocksDbEngine metadata SST & BlockCache footprint must be measurably smaller than JSON.
     let rf = &report.rocksdb_footprint;
+    assert_eq!(rf.record_count, 500);
     assert!(
         rf.compact_raw_bytes < rf.json_raw_bytes,
         "raw bytes compact={} not < json={}",
@@ -161,5 +162,6 @@ fn zulufs_bench_codec_cli_json_end_to_end() {
         serde_json::from_slice(&out.stdout).expect("parse zulufs bench codec JSON report");
     assert!(report.all_passed);
     assert_eq!(report.workloads.len(), 4);
+    assert_eq!(report.rocksdb_footprint.record_count, 100);
     assert_eq!(report.daemon_allocator, daemon_global_allocator_name());
 }
