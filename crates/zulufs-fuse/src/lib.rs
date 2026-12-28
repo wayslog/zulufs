@@ -42,8 +42,8 @@ pub use uring_proto::{
     FuseUringCmd, FuseUringCmdReq, FuseUringConfig, FuseUringEntInOut, FuseUringInitStep,
     FuseUringNegotiatedInit, FuseUringReqHeader, FuseWireInHeader, FuseWireInitIn, FuseWireInitOut,
     FuseWireOutHeader, MAX_FUSE_URING_QUEUE_DEPTH, compute_fuse_uring_payload_size,
-    detect_fuse_uring_queue_count, negotiate_fuse_uring_init, normalize_fuse_reply_errno,
-    op_in_byte_len, parse_possible_cpu_count,
+    detect_fuse_uring_queue_count, io_error_to_fuse_reply_errno, negotiate_fuse_uring_init,
+    normalize_fuse_reply_errno, op_in_byte_len, parse_possible_cpu_count,
 };
 pub use usrbio_bridge::{
     UsrbioBridgeConfig, UsrbioClientBridge, UsrbioClientBridgeSnapshot, UsrbioSessionBridgeSnapshot,

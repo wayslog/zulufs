@@ -445,10 +445,41 @@ fn fuse_uring_uapi_layouts_sqe128_encoding_and_cpu_mask_parsing() {
     assert_eq!(normalize_fuse_reply_errno(Some(i32::MAX)), -libc::EIO);
     assert_eq!(normalize_fuse_reply_errno(None), -libc::EIO);
 
-    // Payload sizing (`max_pages == 0` defaults to kernel `FUSE_DEFAULT_MAX_PAGES_PER_REQ == 32`) & CPU mask parsing.
+    // `io_error_to_fuse_reply_errno` preserves both raw OS errnos and synthetic `io::ErrorKind`s.
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from_raw_os_error(libc::EPERM)),
+        -libc::EPERM
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )),
+        -libc::ENOENT
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )),
+        -libc::EINVAL
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::other("synthetic")),
+        -libc::EIO
+    );
+
+    // Payload sizing (`max_pages == 0` defaults to kernel `FUSE_DEFAULT_MAX_PAGES_PER_REQ == 32`),
+    // 64 KiB ARM64 pages, & saturating overflow safety.
     assert_eq!(
         compute_fuse_uring_payload_size(4096, 0, 4096),
         zulufs_fuse::FUSE_DEFAULT_KERNEL_MAX_PAGES_PER_REQ as usize * 4096
+    );
+    assert_eq!(
+        compute_fuse_uring_payload_size(4096, 256, 65_536),
+        256 * 65_536
+    );
+    assert_eq!(
+        compute_fuse_uring_payload_size(usize::MAX - 10, 1, 4096),
+        usize::MAX
     );
     assert_eq!(compute_fuse_uring_payload_size(4096, 1, 4096), 8192);
     assert_eq!(

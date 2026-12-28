@@ -53,7 +53,7 @@ use crate::uring_proto::{
     FUSE_BUFFER_HEADER_SZ, FUSE_OPCODE_BATCH_FORGET, FUSE_OPCODE_DESTROY, FUSE_OPCODE_FORGET,
     FUSE_OPCODE_INTERRUPT, FUSE_URING_IOV_SEGS, FUSE_URING_OP_IN_OUT_SZ, FuseUringCmd,
     FuseUringCmdReq, FuseUringConfig, FuseUringReqHeader, FuseWireInHeader,
-    complete_fuse_uring_init_fd, detect_fuse_uring_queue_count, normalize_fuse_reply_errno,
+    complete_fuse_uring_init_fd, detect_fuse_uring_queue_count, io_error_to_fuse_reply_errno,
     op_in_byte_len,
 };
 use crate::vfs_ops::ZulufsVfs;
@@ -85,7 +85,11 @@ fn host_page_size() -> usize {
 fn round_up_page(val: usize, page_size: usize) -> usize {
     let ps = page_size.max(4096);
     let rem = val % ps;
-    if rem == 0 { val } else { val + (ps - rem) }
+    if rem == 0 {
+        val
+    } else {
+        val.saturating_add(ps - rem)
+    }
 }
 
 /// Non-blocking Linux `eventfd` used to wake per-CPU `io_uring` threads and the `FORGET` drainer.
@@ -151,7 +155,8 @@ struct PageAlignedArena {
 
 impl PageAlignedArena {
     fn allocate(len: usize, page_size: usize) -> Result<Self> {
-        let aligned_len = round_up_page(len.max(page_size), page_size);
+        let ps = page_size.max(4096);
+        let aligned_len = round_up_page(len.max(ps), ps);
         // SAFETY: Anonymous `MAP_PRIVATE | MAP_ANONYMOUS` mapping with page-aligned non-zero length.
         let raw = unsafe {
             libc::mmap(
@@ -169,6 +174,18 @@ impl PageAlignedArena {
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| {
             ZulufsError::Io(io::Error::other("mmap returned unexpected null pointer"))
         })?;
+        // Pre-fault every page on the pinned per-CPU queue thread (first-touch NUMA-local
+        // allocation, matching `libfuse:alloc_local` `MADV_POPULATE_WRITE`) so `copy_to_user`
+        // inside `fuse_uring_send_in_task` never faults on unpopulated PTEs even when
+        // `RLIMIT_MEMLOCK` skips `register_buffers`.
+        let mut off = 0usize;
+        while off < aligned_len {
+            // SAFETY: `off < aligned_len` lies strictly within the writable anonymous `mmap`.
+            unsafe {
+                ptr::write_volatile(ptr.as_ptr().add(off), 0u8);
+            }
+            off += ps;
+        }
         Ok(Self {
             ptr,
             len: aligned_len,
@@ -918,7 +935,7 @@ pub fn dispatch_fuse_uring_entry(
             req_hdr.write_reply_headers(in_hdr.unique, 0, reply_len as u32);
         }
         Err(err) => {
-            let neg_errno = normalize_fuse_reply_errno(err.raw_os_error());
+            let neg_errno = io_error_to_fuse_reply_errno(&err);
             req_hdr.write_reply_headers(in_hdr.unique, neg_errno, 0);
         }
     }
@@ -1420,6 +1437,15 @@ fn run_forget_drain_loop(
     wake_fd: Arc<EventFd>,
 ) {
     let fuse_raw = forget_fuse_fd.as_raw_fd();
+    // Enforce `O_NONBLOCK` defensively so the inner `read()` drain loop can never block past the
+    // available packets and miss a shutdown signal on `wake_fd`.
+    // SAFETY: `fuse_raw` is an open owned descriptor (`forget_fuse_fd`).
+    unsafe {
+        let flags = libc::fcntl(fuse_raw, libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+            let _ = libc::fcntl(fuse_raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
     let wake_raw = wake_fd.as_raw_fd();
     let mut buf = vec![0u8; read_buf_size];
     let mut fallback_server: Option<(Server<Arc<ZulufsFuseFs>>, Vec<u8>)> = None;
@@ -1799,4 +1825,167 @@ pub fn mount_and_serve_fuse_uring(
         notify_thread,
         runtime,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    use zulufs_client::{ZulufsClient, ZulufsClientConfig};
+    use zulufs_common::{HostId, TargetId};
+    use zulufs_io::IoDriver;
+    use zulufs_kv::MemoryEngine;
+    use zulufs_meta::{MetaServer, MetaServerConfig, PlacementConfig};
+    use zulufs_storage::{
+        StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+    };
+
+    use crate::uring_proto::FuseWireOutHeader;
+    use crate::vfs_ops::ZulufsVfsConfig;
+
+    #[test]
+    fn page_aligned_arena_prefaults_and_forget_drainer_enforces_nonblock_and_wakes_cleanly() {
+        let ps = host_page_size();
+        let arena = PageAlignedArena::allocate(ps * 3 + 128, ps).expect("allocate arena");
+        assert_eq!(arena.len, ps * 4);
+        assert_eq!(arena.as_iovec().iov_len, ps * 4);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (meta, st_srv, client, fs) = rt.block_on(async {
+            let kv = Arc::new(MemoryEngine::new());
+            let meta = MetaServer::start(
+                MetaServerConfig {
+                    placement: PlacementConfig {
+                        replication_factor: 1,
+                        target_grace_ms: 60_000,
+                        ..PlacementConfig::default()
+                    },
+                    ..MetaServerConfig::default()
+                },
+                kv,
+            )
+            .await
+            .expect("start meta");
+            let mut members = std::collections::BTreeMap::new();
+            members.insert(1, meta.endpoint().clone());
+            meta.initialize_cluster(members).await.expect("init raft");
+            for _ in 0..100 {
+                if meta.placement().is_leader() && meta.namespace().is_leader() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            meta.namespace().bootstrap_root().await.expect("bootstrap");
+
+            let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+            tcfg.target_id = TargetId(1);
+            tcfg.virtual_slices = 2;
+            tcfg.workers = 2;
+            tcfg.direct_io = false;
+            tcfg.sync_wal = false;
+            tcfg.sync_data_on_write = false;
+            let target = Arc::new(
+                StorageTarget::open_with_kv(
+                    tcfg,
+                    Arc::new(MemoryEngine::new()),
+                    IoDriver::with_default_portable().expect("portable io"),
+                )
+                .await
+                .expect("open target"),
+            );
+            let st_srv = StorageRpcServer::start(
+                StorageRpcServerConfig {
+                    target_id: TargetId(1),
+                    host_id: HostId(1),
+                    bind_addr: "127.0.0.1:0".into(),
+                    meta_endpoints: vec![meta.endpoint().clone()],
+                    boot_instance_id: 1,
+                    heartbeat_interval: Duration::from_millis(250),
+                },
+                target,
+            )
+            .await
+            .expect("start storage");
+            st_srv.refresh_chain_table().await.expect("refresh chain");
+
+            let client =
+                ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+                    .await
+                    .expect("connect client");
+            let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+            let fs = ZulufsFuseFs::new(vfs, tokio::runtime::Handle::current());
+            (meta, st_srv, client, fs)
+        });
+
+        // Intentionally leave `daemon_end` in blocking mode to verify `run_forget_drain_loop`
+        // enforces `O_NONBLOCK` itself and never stalls after draining a single FORGET packet!
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("socketpair");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let wake_fd = Arc::new(EventFd::new().expect("eventfd"));
+
+        let stop_c = Arc::clone(&stopping);
+        let wake_c = Arc::clone(&wake_fd);
+        let fs_c = Arc::clone(&fs);
+        let drainer = std::thread::spawn(move || {
+            run_forget_drain_loop(OwnedFd::from(daemon_end), fs_c, 16 * 1024, stop_c, wake_c);
+        });
+
+        // 1. Send a single `FUSE_FORGET` packet; if `O_NONBLOCK` were missing, the second `read()`
+        // iteration would deadlock indefinitely.
+        let forget_hdr = FuseWireInHeader {
+            len: (size_of::<FuseWireInHeader>() + size_of::<ForgetIn>()) as u32,
+            opcode: FUSE_OPCODE_FORGET,
+            unique: 1,
+            nodeid: 1,
+            ..FuseWireInHeader::default()
+        };
+        let forget_in = ForgetIn { nlookup: 1 };
+        let mut pkt = Vec::from(forget_hdr.to_ne_bytes());
+        // SAFETY: `ForgetIn` is an 8-byte POD struct.
+        pkt.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                (&forget_in as *const ForgetIn).cast::<u8>(),
+                size_of::<ForgetIn>(),
+            )
+        });
+        kern_end.write_all(&pkt).expect("write forget");
+
+        // 2. Send a fallback `/dev/fuse` `FUSE_STATFS` packet and verify reply arrives.
+        let statfs_hdr = FuseWireInHeader {
+            len: size_of::<FuseWireInHeader>() as u32,
+            opcode: Opcode::Statfs as u32,
+            unique: 77,
+            nodeid: 1,
+            ..FuseWireInHeader::default()
+        };
+        kern_end
+            .write_all(&statfs_hdr.to_ne_bytes())
+            .expect("write fallback statfs");
+        let mut statfs_reply = vec![0u8; size_of::<FuseWireOutHeader>() + size_of::<Kstatfs>()];
+        kern_end
+            .read_exact(&mut statfs_reply)
+            .expect("read fallback statfs reply");
+        let oh = FuseWireOutHeader::from_ne_slice(&statfs_reply[..16]);
+        assert_eq!(oh.unique, 77);
+        assert_eq!(oh.error, 0);
+
+        // 3. Signal shutdown via `EventFd` while `kern_end` is still open — drainer must wake and exit!
+        stopping.store(true, Ordering::Release);
+        wake_fd.signal();
+        drainer
+            .join()
+            .expect("drainer must exit cleanly on wake_fd");
+
+        rt.block_on(async {
+            client.shutdown();
+            st_srv.shutdown();
+            meta.shutdown().await;
+        });
+    }
 }

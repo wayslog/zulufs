@@ -471,7 +471,11 @@ pub fn compute_fuse_uring_payload_size(
     let pages_bytes = effective_pages.saturating_mul(ps);
     let raw = FUSE_MIN_READ_BUFFER_SZ.max(max_write).max(pages_bytes);
     let rem = raw % ps;
-    if rem == 0 { raw } else { raw + (ps - rem) }
+    if rem == 0 {
+        raw
+    } else {
+        raw.saturating_add(ps - rem)
+    }
 }
 
 /// Computes the exact byte length of `in_args[0]` (`op_in`) inside [`FuseUringReqHeader`] from
@@ -507,6 +511,30 @@ pub fn normalize_fuse_reply_errno(raw_errno: Option<i32>) -> i32 {
         Some(code) if (-LINUX_ERESTARTSYS + 1..=-1).contains(&code) => code,
         _ => -libc::EIO,
     }
+}
+
+/// Converts any [`io::Error`] (whether OS-errno-backed or synthetic [`io::ErrorKind`]-only) into a
+/// negative FUSE reply `oh.error` guaranteed to pass `fuse_uring_out_header_has_err()`.
+pub fn io_error_to_fuse_reply_errno(err: &io::Error) -> i32 {
+    let raw = err.raw_os_error().or_else(|| match err.kind() {
+        io::ErrorKind::NotFound => Some(libc::ENOENT),
+        io::ErrorKind::PermissionDenied => Some(libc::EACCES),
+        io::ErrorKind::AlreadyExists => Some(libc::EEXIST),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => Some(libc::EINVAL),
+        io::ErrorKind::WouldBlock => Some(libc::EAGAIN),
+        io::ErrorKind::TimedOut => Some(libc::ETIMEDOUT),
+        io::ErrorKind::Interrupted => Some(libc::EINTR),
+        io::ErrorKind::Unsupported => Some(libc::ENOSYS),
+        io::ErrorKind::DirectoryNotEmpty => Some(libc::ENOTEMPTY),
+        io::ErrorKind::IsADirectory => Some(libc::EISDIR),
+        io::ErrorKind::NotADirectory => Some(libc::ENOTDIR),
+        io::ErrorKind::ReadOnlyFilesystem => Some(libc::EROFS),
+        io::ErrorKind::StorageFull => Some(libc::ENOSPC),
+        io::ErrorKind::FileTooLarge => Some(libc::EFBIG),
+        io::ErrorKind::CrossesDevices => Some(libc::EXDEV),
+        _ => None,
+    });
+    normalize_fuse_reply_errno(raw)
 }
 
 fn encode_init_reply_frame(unique: u64, init_out: FuseWireInitOut) -> [u8; 80] {
@@ -607,14 +635,17 @@ pub fn negotiate_fuse_uring_init(
     let negotiated_flags = enabled_fs | (FUSE_INIT_EXT_FLAG as u64) | FUSE_OVER_IO_URING_BIT;
 
     let ps = page_size.max(4096);
+    let max_req_bytes_u32 = (FUSE_URING_DEFAULT_MAX_PAGES as usize)
+        .saturating_mul(ps)
+        .min(u32::MAX as usize) as u32;
     let mut max_write = (FUSE_MIN_READ_BUFFER_SZ - FUSE_BUFFER_HEADER_SZ) as u32;
     let mut max_pages = 0u16;
     if (enabled_fs & FUSE_CAP_BIG_WRITES) != 0 {
-        max_write = (FUSE_URING_DEFAULT_MAX_PAGES as usize * ps) as u32;
+        max_write = max_req_bytes_u32;
     }
     if (enabled_fs & FUSE_CAP_MAX_PAGES) != 0 {
         max_pages = FUSE_URING_DEFAULT_MAX_PAGES;
-        max_write = (FUSE_URING_DEFAULT_MAX_PAGES as usize * ps) as u32;
+        max_write = max_req_bytes_u32;
     }
 
     let init_out = FuseWireInitOut {
@@ -762,7 +793,9 @@ pub fn complete_fuse_uring_init_fd(
 ) -> Result<FuseUringNegotiatedInit> {
     let deadline = Instant::now() + timeout;
     let ps = page_size.max(4096);
-    let read_buf_len = (FUSE_URING_DEFAULT_MAX_PAGES as usize * ps + FUSE_BUFFER_HEADER_SZ)
+    let read_buf_len = (FUSE_URING_DEFAULT_MAX_PAGES as usize)
+        .saturating_mul(ps)
+        .saturating_add(FUSE_BUFFER_HEADER_SZ)
         .max(FUSE_MIN_READ_BUFFER_SZ + FUSE_BUFFER_HEADER_SZ);
     let mut buf = vec![0u8; read_buf_len];
 

@@ -479,7 +479,7 @@ cargo test --workspace
 1. **`--fuse-uring` 原生每核 `FUSE_OVER_IO_URING` 驱动、快速失败保护与 `--fd-holder-sock` 严格互斥（`ADR-0007`）**
    - 启用 `zulufs-mount --mountpoint <DIR> --fuse-uring`（可通过 `--fuse-uring-queue-depth <N>` 调整每核队列深度，默认 `8`）时，`zulufs-fuse` 绕过 `fuse-backend-rs` 的 `/dev/fuse` 字节流循环，先在 `FUSE_INIT` 握手阶段协商 `FUSE_INIT_EXT` 与 `init_out.flags2` 中的 `FUSE_OVER_IO_URING`，随后按宿主机 `num_possible_cpus()` 启动每核 `IORING_SETUP_SQE128` 环，在页对齐预注册 `[fuse_uring_req_header, payload]` 缓冲区上通过 `IORING_OP_URING_CMD`（`FUSE_IO_URING_CMD_REGISTER` / `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`）直接将请求分发至 `ZulufsFuseFs`。
    - 若宿主内核 `< 6.14`、未编译 `CONFIG_FUSE_IO_URING=y`、未开启 `/sys/module/fuse/parameters/enable_uring=Y` 或拒绝 `FUSE_IO_URING_CMD_REGISTER`，`zulufs-mount --fuse-uring` 会在启动期立即报错卸载并退出，**绝不静默退回标准 `/dev/fuse`**。
-   - Linux `>= 6.14` 的 `FUSE_OVER_IO_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的进程私有 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock` / `--standby-upgrade-sock` / `--outgoing-upgrade-sock`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖节点维护窗口或 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
+   - Linux `>= 6.14` 的 `FUSE_OVER_IO_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的进程私有 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock` / `--standby-upgrade-sock` / `--outgoing-upgrade-sock` / `--handoff-marker`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖节点维护窗口或 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
 2. **`zulufs-storage serve` 必须配置 `--meta-addrs` 与跨主机副本拓扑**
    - 若省略 `--meta-addrs`，存储节点的 `Target Lease` 将始终处于过期状态，所有 `Read-Any` 读请求都会被安全拒绝以防止网络分区下的脑裂脏读。
    - 默认 `PlacementConfig` 副本数为 `3`，生产集群至少需要注册 3 个具备不同 `--host-id` 的活跃 `Storage Target` 才能正常分配新的三副本 `CRAQ Chain`。
