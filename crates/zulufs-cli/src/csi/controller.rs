@@ -1,15 +1,17 @@
 //! Kubernetes CSI Controller service for `zulufs` (`CreateVolume`, `DeleteVolume`, quota &
 //! directory pre-sharding provisioning over `ZulufsClient`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zulufs_client::ZulufsClient;
 use zulufs_common::{
-    HomeShardId, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
+    FileType, HomeShardId, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
 };
+
+use crate::csi::node::POD_USRBIO_SOCK_FILENAME;
 
 /// Request to provision an isolated ZuluFS CSI volume directory with optional `DirQuota` and pre-sharding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,14 @@ pub struct CsiVolumeInfo {
     pub max_inodes: u64,
 }
 
+/// Error returned by [`CsiControllerService::expand_volume_checked`] preserving CSI `OutOfRange`
+/// semantics when an existing or requested capacity exceeds `capacity_range.limit_bytes`.
+#[derive(Debug)]
+pub(crate) enum ExpandVolumeError {
+    OutOfRange(String),
+    Zulufs(ZulufsError),
+}
+
 /// Request to delete a provisioned ZuluFS CSI volume.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteVolumeReq {
@@ -46,6 +56,18 @@ pub struct CsiControllerService {
     client: Arc<ZulufsClient>,
     volumes_root_name: String,
     volumes: Mutex<HashMap<String, CsiVolumeInfo>>,
+    in_flight: Mutex<HashSet<String>>,
+}
+
+struct ControllerInFlightGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl Drop for ControllerInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
 }
 
 impl CsiControllerService {
@@ -54,7 +76,21 @@ impl CsiControllerService {
             client,
             volumes_root_name: volumes_root_name.into(),
             volumes: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn acquire_in_flight(&self, volume_id: &str) -> Result<ControllerInFlightGuard<'_>> {
+        let mut guard = self.in_flight.lock();
+        if !guard.insert(volume_id.to_owned()) {
+            return Err(ZulufsError::Busy(format!(
+                "another CSI controller operation is already in progress for volume '{volume_id}'"
+            )));
+        }
+        Ok(ControllerInFlightGuard {
+            set: &self.in_flight,
+            key: volume_id.to_owned(),
+        })
     }
 
     async fn ensure_volumes_root(&self) -> Result<InodeId> {
@@ -74,9 +110,34 @@ impl CsiControllerService {
     }
 
     fn validate_volume_id(id: &str) -> Result<()> {
-        if id.is_empty() || id.contains('/') || id == "." || id == ".." || id.len() > 128 {
+        if id.is_empty()
+            || id.contains('/')
+            || id.contains('\0')
+            || id == "."
+            || id == ".."
+            || id.len() > 255
+        {
             return Err(ZulufsError::InvalidArgument(format!(
                 "invalid CSI volume_id '{id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_existing_capacity_compat(
+        volume_id: &str,
+        existing_capacity: u64,
+        required_bytes: u64,
+        limit_bytes: u64,
+    ) -> Result<()> {
+        if required_bytes > 0 && existing_capacity > 0 && required_bytes > existing_capacity {
+            return Err(ZulufsError::AlreadyExists(format!(
+                "CSI volume '{volume_id}' already exists with smaller capacity ({existing_capacity} < {required_bytes})"
+            )));
+        }
+        if limit_bytes > 0 && existing_capacity > limit_bytes {
+            return Err(ZulufsError::AlreadyExists(format!(
+                "CSI volume '{volume_id}' already exists with capacity ({existing_capacity}) exceeding limit_bytes ({limit_bytes})"
             )));
         }
         Ok(())
@@ -85,58 +146,236 @@ impl CsiControllerService {
     /// Idempotently creates `<volumes_root>/<volume_id>`, applies `DirQuota` (when `capacity_bytes > 0`
     /// or `max_inodes > 0`), and optionally pre-shards across `dir_shards`.
     pub async fn create_volume(&self, req: CreateVolumeReq) -> Result<CsiVolumeInfo> {
+        self.create_volume_with_limit(req, 0).await
+    }
+
+    /// Idempotently creates `<volumes_root>/<volume_id>` with CSI `limit_bytes` compatibility
+    /// enforcement (including across Controller restarts by consulting persisted `DirQuota`).
+    pub async fn create_volume_with_limit(
+        &self,
+        req: CreateVolumeReq,
+        limit_bytes: u64,
+    ) -> Result<CsiVolumeInfo> {
         Self::validate_volume_id(&req.volume_id)?;
+        let _in_flight = self.acquire_in_flight(&req.volume_id)?;
+
         if let Some(existing) = self.volumes.lock().get(&req.volume_id).cloned() {
+            Self::check_existing_capacity_compat(
+                &req.volume_id,
+                existing.capacity_bytes,
+                req.capacity_bytes,
+                limit_bytes,
+            )?;
             return Ok(existing);
-        }
-
-        let root_ino = self.ensure_volumes_root().await?;
-        let dir_ino = match self.client.lookup(root_ino, &req.volume_id).await {
-            Ok(attr) => attr.inode_id,
-            Err(ZulufsError::EntryNotFound(_)) => {
-                self.client
-                    .mkdir(root_ino, &req.volume_id, 0o755)
-                    .await?
-                    .inode_id
-            }
-            Err(e) => return Err(e),
-        };
-
-        if req.capacity_bytes > 0 || req.max_inodes > 0 {
-            let _ = self
-                .client
-                .set_dir_quota(dir_ino, req.capacity_bytes, req.max_inodes)
-                .await?;
-        }
-        if req.dir_shards.len() >= 2 {
-            let _ = self
-                .client
-                .pre_shard_dir(dir_ino, req.dir_shards.clone())
-                .await?;
         }
 
         let ns_seed = req.tenant_namespace.as_deref().unwrap_or(&req.volume_id);
         let kv_namespace_id = KvNamespaceId(ephemeral_block_xxh3_64(ns_seed.as_bytes()).max(1));
+
+        let root_ino = self.ensure_volumes_root().await?;
+        let (dir_ino, newly_created) = match self.client.lookup(root_ino, &req.volume_id).await {
+            Ok(attr) => (attr.inode_id, false),
+            Err(ZulufsError::EntryNotFound(_)) => (
+                self.client
+                    .mkdir(root_ino, &req.volume_id, 0o755)
+                    .await?
+                    .inode_id,
+                true,
+            ),
+            Err(e) => return Err(e),
+        };
+
+        let (effective_capacity, effective_max_inodes) = if newly_created {
+            if req.capacity_bytes > 0 || req.max_inodes > 0 {
+                let _ = self
+                    .client
+                    .set_dir_quota(dir_ino, req.capacity_bytes, req.max_inodes)
+                    .await?;
+            }
+            if req.dir_shards.len() >= 2 {
+                let _ = self
+                    .client
+                    .pre_shard_dir(dir_ino, req.dir_shards.clone())
+                    .await?;
+            }
+            (req.capacity_bytes, req.max_inodes)
+        } else {
+            let quota = self.client.get_dir_quota(dir_ino).await?;
+            let existing_cap = quota.as_ref().map_or(0, |q| q.max_bytes);
+            let existing_inodes = quota.as_ref().map_or(0, |q| q.max_inodes);
+            Self::check_existing_capacity_compat(
+                &req.volume_id,
+                existing_cap,
+                req.capacity_bytes,
+                limit_bytes,
+            )?;
+            (existing_cap, existing_inodes)
+        };
+
         let info = CsiVolumeInfo {
             mount_subpath: format!("{}/{}", self.volumes_root_name, req.volume_id),
             volume_id: req.volume_id.clone(),
             dir_ino,
             kv_namespace_id,
-            capacity_bytes: req.capacity_bytes,
-            max_inodes: req.max_inodes,
+            capacity_bytes: effective_capacity,
+            max_inodes: effective_max_inodes,
         };
         self.volumes.lock().insert(req.volume_id, info.clone());
         Ok(info)
     }
 
+    /// Returns the configured volumes root directory name under ZuluFS `/`.
+    pub fn volumes_root_name(&self) -> &str {
+        &self.volumes_root_name
+    }
+
+    /// Returns cached volume metadata if known to this controller instance.
+    pub fn get_volume(&self, volume_id: &str) -> Option<CsiVolumeInfo> {
+        self.volumes.lock().get(volume_id).cloned()
+    }
+
+    /// Checks whether `<volumes_root>/<volume_id>` exists in ZuluFS metadata (survives controller restarts).
+    pub async fn volume_exists(&self, volume_id: &str) -> Result<bool> {
+        Self::validate_volume_id(volume_id)?;
+        if self.volumes.lock().contains_key(volume_id) {
+            return Ok(true);
+        }
+        let root_ino = self.ensure_volumes_root().await?;
+        match self.client.lookup(root_ino, volume_id).await {
+            Ok(_) => Ok(true),
+            Err(ZulufsError::EntryNotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Online-expands an existing volume's `DirQuota` (`capacity_bytes`) without requiring node-side
+    /// filesystem resizing.
+    pub async fn expand_volume(
+        &self,
+        volume_id: &str,
+        new_capacity_bytes: u64,
+    ) -> Result<CsiVolumeInfo> {
+        self.expand_volume_checked(volume_id, new_capacity_bytes, 0)
+            .await
+            .map_err(|err| match err {
+                ExpandVolumeError::OutOfRange(msg) => ZulufsError::InvalidArgument(msg),
+                ExpandVolumeError::Zulufs(e) => e,
+            })
+    }
+
+    /// Online-expands an existing volume's `DirQuota`, preserving persisted `max_inodes` and
+    /// existing `max_bytes` across Controller restarts and checking optional `limit_bytes`.
+    pub(crate) async fn expand_volume_checked(
+        &self,
+        volume_id: &str,
+        new_capacity_bytes: u64,
+        limit_bytes: u64,
+    ) -> std::result::Result<CsiVolumeInfo, ExpandVolumeError> {
+        Self::validate_volume_id(volume_id).map_err(ExpandVolumeError::Zulufs)?;
+        let _in_flight = self
+            .acquire_in_flight(volume_id)
+            .map_err(ExpandVolumeError::Zulufs)?;
+
+        let root_ino = self
+            .ensure_volumes_root()
+            .await
+            .map_err(ExpandVolumeError::Zulufs)?;
+        let attr = self
+            .client
+            .lookup(root_ino, volume_id)
+            .await
+            .map_err(ExpandVolumeError::Zulufs)?;
+        let existing = self.volumes.lock().get(volume_id).cloned();
+
+        let (current_cap, max_inodes) = if let Some(ref v) = existing {
+            (v.capacity_bytes, v.max_inodes)
+        } else {
+            let persisted = self
+                .client
+                .get_dir_quota(attr.inode_id)
+                .await
+                .map_err(ExpandVolumeError::Zulufs)?;
+            (
+                persisted.as_ref().map_or(0, |q| q.max_bytes),
+                persisted.as_ref().map_or(0, |q| q.max_inodes),
+            )
+        };
+
+        let effective_capacity = current_cap.max(new_capacity_bytes);
+        if limit_bytes > 0 && effective_capacity > limit_bytes {
+            return Err(ExpandVolumeError::OutOfRange(format!(
+                "volume '{volume_id}' capacity {effective_capacity} exceeds limit_bytes {limit_bytes}"
+            )));
+        }
+
+        if effective_capacity > 0 || max_inodes > 0 {
+            let _ = self
+                .client
+                .set_dir_quota(attr.inode_id, effective_capacity, max_inodes)
+                .await
+                .map_err(ExpandVolumeError::Zulufs)?;
+        }
+        let kv_namespace_id = existing.as_ref().map_or_else(
+            || KvNamespaceId(ephemeral_block_xxh3_64(volume_id.as_bytes()).max(1)),
+            |v| v.kv_namespace_id,
+        );
+        let updated = CsiVolumeInfo {
+            volume_id: volume_id.to_owned(),
+            mount_subpath: format!("{}/{volume_id}", self.volumes_root_name),
+            dir_ino: attr.inode_id,
+            kv_namespace_id,
+            capacity_bytes: effective_capacity,
+            max_inodes,
+        };
+        self.volumes
+            .lock()
+            .insert(volume_id.to_owned(), updated.clone());
+        Ok(updated)
+    }
+
     /// Deletes `<volumes_root>/<volume_id>` (idempotent if already absent).
+    ///
+    /// If the volume directory contains ONLY the CSI-created 0-byte `usrbio.sock` placeholder file,
+    /// that placeholder is cleanly unlinked before removing the directory; if any user data
+    /// remains, returns [`ZulufsError::DirectoryNotEmpty`].
     pub async fn delete_volume(&self, req: DeleteVolumeReq) -> Result<()> {
         Self::validate_volume_id(&req.volume_id)?;
+        let _in_flight = self.acquire_in_flight(&req.volume_id)?;
+
         let root_ino = self.ensure_volumes_root().await?;
         match self.client.rmdir(root_ino, &req.volume_id).await {
             Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
                 self.volumes.lock().remove(&req.volume_id);
                 Ok(())
+            }
+            Err(ZulufsError::DirectoryNotEmpty(msg)) => {
+                // If only the CSI-managed 0-byte `usrbio.sock` placeholder file remains inside an
+                // otherwise empty volume directory, remove it and retry `rmdir`.
+                if let Ok(dir_attr) = self.client.lookup(root_ino, &req.volume_id).await
+                    && let Ok(listing) = self.client.readdir(dir_attr.inode_id, None, 4).await
+                    && listing.next_cursor.is_none()
+                    && listing.entries.len() == 1
+                    && listing.entries[0].name == POD_USRBIO_SOCK_FILENAME
+                    && let Ok(sock_attr) = self
+                        .client
+                        .lookup(dir_attr.inode_id, POD_USRBIO_SOCK_FILENAME)
+                        .await
+                    && sock_attr.file_type == FileType::Regular
+                    && sock_attr.size == 0
+                {
+                    let _ = self
+                        .client
+                        .unlink(dir_attr.inode_id, POD_USRBIO_SOCK_FILENAME)
+                        .await;
+                    match self.client.rmdir(root_ino, &req.volume_id).await {
+                        Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
+                            self.volumes.lock().remove(&req.volume_id);
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(ZulufsError::DirectoryNotEmpty(msg))
             }
             Err(e) => Err(e),
         }
