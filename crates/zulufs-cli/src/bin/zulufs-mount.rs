@@ -8,6 +8,10 @@
 //!   `MetaServer` + `StorageRpcServer` + `ZulufsClient` + `UsrbioClientBridge` + `UsrbioDaemon`
 //!   for real out-of-process Python SDK (`bindings/zulufs-py`) integration and `SIGKILL` chaos tests.
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

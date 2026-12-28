@@ -98,7 +98,7 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
     }
     dm.partitions = partitions;
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
-    serde_json::to_vec(&dm).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&dm)
 }
 
 /// Step 1 of Freeze-Ship-Switch: freezes `[freeze_start..=freeze_end]` on the source shard with a
@@ -151,14 +151,14 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
         dest_shard: req.dest_shard,
         expires_at_ms,
     };
-    let intent_raw = serde_json::to_vec(&intent).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let intent_raw = zulufs_common::encode_compact(&intent)?;
     batch.put(
         cfs.state_cf,
         &encode_ino_key(b"W/", req.dir_ino),
         &intent_raw,
     );
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
-    serde_json::to_vec(&dm).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&dm)
 }
 
 /// Step 2 of Freeze-Ship-Switch: idempotently installs shipped `DirEntry` rows + local `DirMeta`
@@ -192,7 +192,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             && p.partition_epoch >= req.partition.partition_epoch
     });
     if stale_or_installed {
-        return serde_json::to_vec(&dm).map_err(|e| ZulufsError::Codec(e.to_string()));
+        return zulufs_common::encode_compact(&dm);
     }
 
     // Prune any overlapping stale partitions/dentries left over from an aborted earlier split (`R2 P1-11`).
@@ -253,7 +253,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
-    serde_json::to_vec(&dm).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&dm)
 }
 
 /// Step 3 of Freeze-Ship-Switch: verifies active freeze lease (`R1 P0-6`), atomically shrinks
@@ -337,7 +337,7 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
 
     batch.delete(cfs.state_cf, &encode_ino_key(b"W/", req.dir_ino));
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
-    serde_json::to_vec(&dm).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&dm)
 }
 
 /// Clears an expired narrow-range split freeze if coordinator crashed mid-split.
@@ -392,7 +392,7 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
     dm.freeze_lease_expires_ms = frozen_until_ms;
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
     let resp = FreezeEmptyPartitionResp { frozen_until_ms };
-    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&resp)
 }
 
 /// Releases an empty-partition freeze on split-directory `rmdir` rollback.
@@ -532,7 +532,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 .is_some()
             {
                 let resp = CrossShardRenameCommitResp { overwritten: None };
-                return serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()));
+                return zulufs_common::encode_compact(&resp);
             }
             let mut dst_dm = fsm
                 .load_dir_meta(kv, cfs, dst_parent)
@@ -550,8 +550,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 if ov.inode_id == entry.inode_id {
                     mark_rename_dedup_done(cfs, batch, false, intent_id);
                     let resp = CrossShardRenameCommitResp { overwritten: None };
-                    return serde_json::to_vec(&resp)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()));
+                    return zulufs_common::encode_compact(&resp);
                 }
                 match (entry.file_type, ov.file_type) {
                     (FileType::Directory, FileType::Directory) => {}
@@ -667,7 +666,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             mark_rename_dedup_done(cfs, batch, false, intent_id);
 
             let resp = CrossShardRenameCommitResp { overwritten };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
         CrossShardRenameAction::RemoveSrc {
             intent_id,
@@ -682,7 +681,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 .is_some()
             {
                 let resp = CrossShardRenameCommitResp { overwritten: None };
-                return serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()));
+                return zulufs_common::encode_compact(&resp);
             }
             let h16 = dir_name_hash16(src_name.as_bytes());
             if let Some(cur) = kv
@@ -703,7 +702,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             }
             mark_rename_dedup_done(cfs, batch, true, intent_id);
             let resp = CrossShardRenameCommitResp { overwritten: None };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
         CrossShardRenameAction::InsertLink {
             dst_parent,
@@ -740,7 +739,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 fsm.stage_inode(cfs, batch, &pattr)?;
             }
             let resp = CrossShardRenameCommitResp { overwritten: None };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
     }
 }

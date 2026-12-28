@@ -15,7 +15,7 @@ use openraft::{
     StorageError, StorageIOError, StoredMembership,
 };
 use parking_lot::Mutex;
-use zulufs_common::{CfId, Result as ZResult, ZulufsError};
+use zulufs_common::{CfId, Result as ZResult};
 use zulufs_kv::{
     CfOptions, DirIndexStore, KvCompactionFilter, KvEngine, KvWriteBatch, SnapshotStreamDecoder,
     SnapshotStreamEncoder,
@@ -124,8 +124,7 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> KvRaftStateMachine<K, F> {
     /// Opens the state machine, loading `X/sys` and invoking `fsm.reload_from_kv`.
     pub async fn open(kv: Arc<K>, cfs: GroupCfHandles, fsm: Arc<F>) -> ZResult<Self> {
         let applied = match kv.get(cfs.state_cf, KEY_APPLIED_SYS_STATE).await? {
-            Some(raw) => serde_json::from_slice::<AppliedSysState>(&raw)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            Some(raw) => zulufs_common::decode_compact::<AppliedSysState>(&raw)?,
             None => AppliedSysState::default(),
         };
         fsm.reload_from_kv(&kv, cfs).await?;
@@ -170,8 +169,7 @@ impl<K: KvEngine> RaftSnapshotBuilder<MetaTypeConfig> for KvSnapshotBuilder<K> {
                 for rec_res in iter {
                     let rec = rec_res?;
                     if rec.cf_id == cfs.state_cf && rec.key.as_ref() == KEY_APPLIED_SYS_STATE {
-                        sys_state = serde_json::from_slice(&rec.value)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                        sys_state = zulufs_common::decode_compact(&rec.value)?;
                     }
                     encoder.write_record(&rec)?;
                 }
@@ -235,8 +233,8 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
                 }
             };
 
-            let encoded_sys =
-                serde_json::to_vec(&next_applied).map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
+            let encoded_sys = zulufs_common::encode_compact(&next_applied)
+                .map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
             // On application-level Err(_), discard any partially staged mutations from `batch`
             // and commit ONLY `X/sys` so failed Raft commands can never persist half-applied state!
             let commit_batch = if matches!(resp, MetaRaftResponse::Err(_)) {
@@ -303,8 +301,8 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
             last_applied_log_id: meta.last_log_id,
             last_membership: meta.last_membership.clone(),
         };
-        let encoded_sys =
-            serde_json::to_vec(&new_applied).map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
+        let encoded_sys = zulufs_common::encode_compact(&new_applied)
+            .map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
         let mut batch = self.kv.write_batch();
         batch.put(self.cfs.state_cf, KEY_APPLIED_SYS_STATE, &encoded_sys);
         self.kv

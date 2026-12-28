@@ -1137,6 +1137,7 @@ pub struct StorageWriteChunkReq {
     pub stream_base_offset: Option<u32>,
     pub checksums: WireWriteChecksums,
     /// Inline bytes for small control writes (`<= 64 KiB`), or `None` when using server-initiated RMA.
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     /// Client-exported Read-Only RMA window for server-initiated `rma_read_from_remote` (`ADR-0004`).
     pub rma_window: Option<RmaWindowDesc>,
@@ -1171,6 +1172,7 @@ pub struct StorageReadChunkResp {
     pub logical_byte_len: u32,
     pub bytes_read: u32,
     /// Present only when `rma_window` was `None` (inline control-plane read).
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     /// End-to-end per-`4 KiB` / edge `CRC32C` checksums for post-DMA client verification (`ADR-0002`/`ADR-0003`).
     #[serde(default)]
@@ -1271,6 +1273,7 @@ pub struct CraqForwardWriteReq {
     pub is_tiny_v1: bool,
     #[serde(default = "default_true")]
     pub commit_immediately: bool,
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     pub rma_window: Option<RmaWindowDesc>,
 }
@@ -1457,6 +1460,7 @@ pub struct CraqFetchChunkRawResp {
     pub truncate_seq: u32,
     pub bytes_read: u32,
     pub checksums: WireWriteChecksums,
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
 }
 
@@ -1474,6 +1478,7 @@ pub struct CraqHydrateRedirectReq {
     pub truncate_seq: u32,
     pub min_valid_truncate_seq: u32,
     pub checksums: WireWriteChecksums,
+    #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     pub rma_window: Option<RmaWindowDesc>,
 }
@@ -1535,7 +1540,7 @@ pub struct CraqForwardDeleteResp {
 pub struct ChunkKvPutReq {
     pub key: ChunkKvKey,
     pub byte_len: u32,
-    #[serde(default)]
+    #[serde(default, with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
     #[serde(default)]
     pub rma_window: Option<RmaWindowDesc>,
@@ -1576,7 +1581,7 @@ pub struct ChunkKvGetResp {
     pub hit: bool,
     pub from_dram: bool,
     pub byte_len: u32,
-    #[serde(default)]
+    #[serde(default, with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
 }
 
@@ -1611,7 +1616,7 @@ pub struct ChunkKvBatchGetItemResp {
     pub hit: bool,
     pub from_dram: bool,
     pub byte_len: u32,
-    #[serde(default)]
+    #[serde(default, with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
 }
 

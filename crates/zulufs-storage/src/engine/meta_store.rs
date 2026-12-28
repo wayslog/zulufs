@@ -853,7 +853,7 @@ impl ChunkMetaStore {
         rec: &DirtyShadowRecord,
     ) -> Result<()> {
         let key = encode_dirty_shadow_key(rec.chain_id, rec.chunk_id, rec.version);
-        let raw = serde_json::to_vec(rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(rec)?;
         batch.put(self.cfs.chunk_meta, &key, &raw);
         Ok(())
     }
@@ -881,8 +881,7 @@ impl ChunkMetaStore {
         let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let rec: DirtyShadowRecord =
-                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let rec: DirtyShadowRecord = zulufs_common::decode_compact(&v)?;
             out.push(rec);
         }
         out.sort_by_key(|r| r.version);
@@ -899,8 +898,7 @@ impl ChunkMetaStore {
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let rec: DirtyShadowRecord =
-                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let rec: DirtyShadowRecord = zulufs_common::decode_compact(&v)?;
             out.push(rec);
         }
         Ok(out)
@@ -913,7 +911,7 @@ impl ChunkMetaStore {
         entry: &PendingDirtyEntry,
     ) -> Result<()> {
         let key = encode_pending_dirty_key(entry.chain_id, entry.chunk_id, entry.version);
-        let raw = serde_json::to_vec(entry).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(entry)?;
         batch.put(self.cfs.chunk_meta, &key, &raw);
         Ok(())
     }
@@ -940,8 +938,7 @@ impl ChunkMetaStore {
         let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
-            let entry: PendingDirtyEntry =
-                serde_json::from_slice(&v).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let entry: PendingDirtyEntry = zulufs_common::decode_compact(&v)?;
             out.push(entry);
         }
         out.sort_by_key(|e| (e.chunk_id, e.version));
@@ -958,7 +955,7 @@ impl ChunkMetaStore {
         write_head: bool,
     ) -> Result<()> {
         let key = encode_clog_key(chain_id, entry.seq);
-        let raw = serde_json::to_vec(entry).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(entry)?;
         batch.put(self.cfs.chunk_meta, &key, &raw);
         if write_head {
             let head_key = encode_clog_head_key(chain_id);
@@ -988,8 +985,7 @@ impl ChunkMetaStore {
         let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
             return Ok(None);
         };
-        let entry: ChainMutationEntry =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let entry: ChainMutationEntry = zulufs_common::decode_compact(&raw)?;
         Ok(Some(entry))
     }
 

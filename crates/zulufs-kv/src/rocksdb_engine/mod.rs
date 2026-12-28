@@ -118,7 +118,7 @@ struct PersistedCfCatalog {
 
 impl PersistedCfCatalog {
     fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = serde_json::to_vec(self)
+        let mut out = zulufs_common::encode_compact(self)
             .map_err(|e| ZulufsError::Codec(format!("encode CF catalog: {e}")))?;
         let crc = crc32c::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -139,7 +139,7 @@ impl PersistedCfCatalog {
                 block_index: 0,
             });
         }
-        serde_json::from_slice(body)
+        zulufs_common::decode_compact(body)
             .map_err(|e| ZulufsError::Codec(format!("decode CF catalog: {e}")))
     }
 }
@@ -543,6 +543,11 @@ impl RocksDbEngine {
     /// Number of automatic full-value `Put` base-checkpoints executed on `rmw` keys.
     pub fn merge_checkpoint_count(&self) -> u64 {
         self.merge_checkpoints_executed.load(Ordering::Relaxed)
+    }
+
+    /// Current live byte usage of the partitioned `HighPinMeta` `RocksDB` LRU `BlockCache`.
+    pub fn meta_block_cache_usage_bytes(&self) -> usize {
+        self.meta_block_cache.lock().get_usage()
     }
 
     /// Returns whether durable CF auto-compactions are currently paused by the governor.

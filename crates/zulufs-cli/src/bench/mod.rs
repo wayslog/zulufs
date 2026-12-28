@@ -1,6 +1,7 @@
 //! M1 engine micro-benchmark suite and structured reporting (`zulufs bench engine`).
 
 pub mod acceptance_4d;
+pub mod codec_micro;
 pub mod engine_micro;
 pub mod import_storm;
 pub mod invariants;
@@ -15,6 +16,10 @@ pub use acceptance_4d::{
     Acceptance4dConfig, Acceptance4dReport, Acceptance4dSuite, ChunkKvChaosReport,
     DlioProfileResult, DlioReport, MdtestReport, UsrbioFioReport, format_acceptance_4d_table,
     run_acceptance_4d_bench,
+};
+pub use codec_micro::{
+    CodecBenchConfig, CodecBenchReport, CodecWorkloadResult, RocksDbMetadataFootprintResult,
+    format_codec_bench_table, run_codec_micro_bench,
 };
 pub use engine_micro::run_engine_micro_bench;
 pub use import_storm::{

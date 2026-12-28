@@ -68,14 +68,14 @@ impl<K: KvEngine> KvRaftLogStore<K> {
     pub async fn open(kv: Arc<K>, raft_cf: CfId) -> zulufs_common::Result<Self> {
         let last_purged = match kv.get(raft_cf, KEY_LAST_PURGED).await? {
             Some(bytes) => Some(
-                serde_json::from_slice::<LogId<u64>>(&bytes)
+                zulufs_common::decode_compact::<LogId<u64>>(&bytes)
                     .map_err(|e| zulufs_common::ZulufsError::Codec(e.to_string()))?,
             ),
             None => None,
         };
         let mut last_log = match kv.get(raft_cf, KEY_LAST_LOG).await? {
             Some(bytes) => Some(
-                serde_json::from_slice::<LogId<u64>>(&bytes)
+                zulufs_common::decode_compact::<LogId<u64>>(&bytes)
                     .map_err(|e| zulufs_common::ZulufsError::Codec(e.to_string()))?,
             ),
             None => None,
@@ -106,7 +106,7 @@ impl<K: KvEngine> KvRaftLogStore<K> {
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
         match raw {
             Some(bytes) => {
-                let entry: Entry<MetaTypeConfig> = serde_json::from_slice(&bytes)
+                let entry: Entry<MetaTypeConfig> = zulufs_common::decode_compact(&bytes)
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
                 Ok(Some(entry))
             }
@@ -169,7 +169,7 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
         let _guard = self.write_lock.lock().await;
-        let encoded = serde_json::to_vec(vote)
+        let encoded = zulufs_common::encode_compact(vote)
             .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Write, e))?;
         let mut batch = self.kv.write_batch();
         batch.put(self.raft_cf, KEY_VOTE, &encoded);
@@ -188,7 +188,7 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
             .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
         match raw {
             Some(bytes) => {
-                let vote = serde_json::from_slice(&bytes)
+                let vote = zulufs_common::decode_compact(&bytes)
                     .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
                 Ok(Some(vote))
             }
@@ -204,7 +204,7 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
         let mut batch = self.kv.write_batch();
         match committed {
             Some(id) => {
-                let encoded = serde_json::to_vec(&id)
+                let encoded = zulufs_common::encode_compact(&id)
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
                 batch.put(self.raft_cf, KEY_COMMITTED, &encoded);
             }
@@ -225,7 +225,7 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
         match raw {
             Some(bytes) => {
-                let id = serde_json::from_slice(&bytes)
+                let id = zulufs_common::decode_compact(&bytes)
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
                 Ok(Some(id))
             }
@@ -248,13 +248,13 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
         for entry in entries {
             let log_id = entry.log_id;
             let key = encode_log_key(log_id.index);
-            let encoded = serde_json::to_vec(&entry)
+            let encoded = zulufs_common::encode_compact(&entry)
                 .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
             batch.put(self.raft_cf, &key, &encoded);
             new_last = Some(log_id);
         }
         if let Some(last) = new_last {
-            let encoded = serde_json::to_vec(&last)
+            let encoded = zulufs_common::encode_compact(&last)
                 .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
             batch.put(self.raft_cf, KEY_LAST_LOG, &encoded);
         }
@@ -293,7 +293,7 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
         let new_last = std::cmp::max(computed, bounds.last_purged);
         match new_last {
             Some(id) => {
-                let encoded = serde_json::to_vec(&id)
+                let encoded = zulufs_common::encode_compact(&id)
                     .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
                 batch.put(self.raft_cf, KEY_LAST_LOG, &encoded);
             }
@@ -327,11 +327,11 @@ impl<K: KvEngine> RaftLogStorage<MetaTypeConfig> for KvRaftLogStore<K> {
         }
         let new_purged = Some(log_id);
         let new_last = std::cmp::max(bounds.last_log, new_purged);
-        let enc_purged = serde_json::to_vec(&log_id)
+        let enc_purged = zulufs_common::encode_compact(&log_id)
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
         batch.put(self.raft_cf, KEY_LAST_PURGED, &enc_purged);
         if let Some(last) = new_last {
-            let enc_last = serde_json::to_vec(&last)
+            let enc_last = zulufs_common::encode_compact(&last)
                 .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
             batch.put(self.raft_cf, KEY_LAST_LOG, &enc_last);
         }

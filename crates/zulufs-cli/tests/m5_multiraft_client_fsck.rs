@@ -230,7 +230,7 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
         .call_rpc(
             &EndpointAddr::from(st_srv.endpoint().as_str()),
             hdr,
-            bytes::Bytes::from(serde_json::to_vec(&req).unwrap()),
+            zulufs_common::encode_compact_bytes(&req).unwrap(),
         )
         .await
         .expect("plant orphan chunk");

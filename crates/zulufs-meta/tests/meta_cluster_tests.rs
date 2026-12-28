@@ -333,8 +333,10 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         > {
             Box::pin(async {
                 Ok(bytes::Bytes::from(
-                    serde_json::to_vec(&zulufs_common::StorageDeleteChunkResp { deleted: true })
-                        .unwrap(),
+                    zulufs_common::encode_compact(&zulufs_common::StorageDeleteChunkResp {
+                        deleted: true,
+                    })
+                    .unwrap(),
                 ))
             })
         }
@@ -733,4 +735,167 @@ async fn placement_alloc_view_skew_cooldown_gating() {
     assert!(!rebuilt.chain_table.chains[&ChainId(2)].read_only_degraded);
 
     srv2.shutdown().await;
+}
+
+#[test]
+fn openraft_compact_codec_roundtrips_all_consensus_snapshot_and_error_types() {
+    use std::collections::BTreeSet;
+
+    use openraft::error::{Fatal, InstallSnapshotError, RaftError};
+    use openraft::raft::{
+        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
+        InstallSnapshotResponse, VoteRequest, VoteResponse,
+    };
+    use openraft::{
+        AnyError, BasicNode, CommittedLeaderId, Entry, EntryPayload, ErrorSubject, ErrorVerb,
+        LogId, Membership, SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
+    };
+    use zulufs_common::{decode_compact, encode_compact};
+    use zulufs_meta::raft_adaptor::{
+        AppliedSysState, MetaRaftRequest, MetaRaftResponse, MetaTypeConfig, RaftGroupWireReq,
+    };
+
+    let leader_id = CommittedLeaderId::new(3, 1);
+    let log_id = LogId::new(leader_id, 42);
+    let vote = Vote::new_committed(3, 1);
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(1u64, BasicNode::new("127.0.0.1:7001"));
+    nodes.insert(2u64, BasicNode::new("127.0.0.1:7002"));
+    nodes.insert(3u64, BasicNode::new("127.0.0.1:7003"));
+    let voters: BTreeSet<u64> = [1, 2, 3].into_iter().collect();
+    let membership = Membership::new(vec![voters], nodes);
+    let stored_membership = StoredMembership::new(Some(log_id), membership.clone());
+
+    // Vote, LogId, AppliedSysState
+    assert_eq!(
+        decode_compact::<Vote<u64>>(&encode_compact(&vote).unwrap()).unwrap(),
+        vote
+    );
+    assert_eq!(
+        decode_compact::<LogId<u64>>(&encode_compact(&log_id).unwrap()).unwrap(),
+        log_id
+    );
+    let sys = AppliedSysState {
+        last_applied_log_id: Some(log_id),
+        last_membership: stored_membership.clone(),
+    };
+    let sys_dec: AppliedSysState = decode_compact(&encode_compact(&sys).unwrap()).unwrap();
+    assert_eq!(sys_dec.last_applied_log_id, Some(log_id));
+    assert_eq!(sys_dec.last_membership, stored_membership);
+
+    // EntryPayload::{Blank, Normal, Membership} + AppendEntriesRequest
+    let entries: Vec<Entry<MetaTypeConfig>> = vec![
+        Entry {
+            log_id: LogId::new(leader_id, 40),
+            payload: EntryPayload::Blank,
+        },
+        Entry {
+            log_id: LogId::new(leader_id, 41),
+            payload: EntryPayload::Normal(MetaRaftRequest {
+                proposed_ts_ms: 1_700_000_000_123,
+                payload: vec![1, 2, 3, 255],
+            }),
+        },
+        Entry {
+            log_id,
+            payload: EntryPayload::Membership(membership),
+        },
+    ];
+    let append_wire = RaftGroupWireReq {
+        group_id: 1,
+        rpc: AppendEntriesRequest::<MetaTypeConfig> {
+            vote,
+            prev_log_id: Some(LogId::new(leader_id, 39)),
+            entries,
+            leader_commit: Some(log_id),
+        },
+    };
+    let append_dec: RaftGroupWireReq<AppendEntriesRequest<MetaTypeConfig>> =
+        decode_compact(&encode_compact(&append_wire).unwrap()).unwrap();
+    assert_eq!(append_dec.group_id, 1);
+    assert_eq!(append_dec.rpc.entries.len(), 3);
+
+    // InstallSnapshotRequest + InstallSnapshotResponse + InstallSnapshotError::SnapshotMismatch
+    let snap_wire = RaftGroupWireReq {
+        group_id: 0,
+        rpc: InstallSnapshotRequest::<MetaTypeConfig> {
+            vote,
+            meta: SnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: stored_membership,
+                snapshot_id: "g0-42-1".to_owned(),
+            },
+            offset: 0,
+            data: vec![0x5Au8; 1024],
+            done: true,
+        },
+    };
+    let snap_dec: RaftGroupWireReq<InstallSnapshotRequest<MetaTypeConfig>> =
+        decode_compact(&encode_compact(&snap_wire).unwrap()).unwrap();
+    assert_eq!(snap_dec.rpc.data.len(), 1024);
+    assert!(snap_dec.rpc.done);
+
+    let snap_ok: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
+        Ok(InstallSnapshotResponse { vote });
+    assert_eq!(
+        decode_compact::<Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>>(
+            &encode_compact(&snap_ok).unwrap()
+        )
+        .unwrap(),
+        snap_ok
+    );
+
+    let snap_err: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
+        Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(
+            openraft::error::SnapshotMismatch {
+                expect: openraft::SnapshotSegmentId {
+                    id: "g0-42-1".to_owned(),
+                    offset: 0,
+                },
+                got: openraft::SnapshotSegmentId {
+                    id: "g0-42-1".to_owned(),
+                    offset: 512,
+                },
+            },
+        )));
+    let snap_err_dec: Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>> =
+        decode_compact(&encode_compact(&snap_err).unwrap()).unwrap();
+    assert!(snap_err_dec.is_err());
+
+    // VoteRequest / VoteResponse + Fatal StorageError (AnyError) over wire
+    let vote_wire = RaftGroupWireReq {
+        group_id: 2,
+        rpc: VoteRequest::new(vote, Some(log_id)),
+    };
+    let vote_dec: RaftGroupWireReq<VoteRequest<u64>> =
+        decode_compact(&encode_compact(&vote_wire).unwrap()).unwrap();
+    assert_eq!(vote_dec.rpc.vote, vote);
+
+    let vote_resp_ok: Result<VoteResponse<u64>, RaftError<u64>> =
+        Ok(VoteResponse::new(vote, Some(log_id), true));
+    assert_eq!(
+        decode_compact::<Result<VoteResponse<u64>, RaftError<u64>>>(
+            &encode_compact(&vote_resp_ok).unwrap()
+        )
+        .unwrap(),
+        vote_resp_ok
+    );
+
+    let fatal_err: Result<AppendEntriesResponse<u64>, RaftError<u64>> =
+        Err(RaftError::Fatal(Fatal::StorageError(StorageError::IO {
+            source: StorageIOError::new(
+                ErrorSubject::Logs,
+                ErrorVerb::Write,
+                AnyError::error("disk full"),
+            ),
+        })));
+    let fatal_dec: Result<AppendEntriesResponse<u64>, RaftError<u64>> =
+        decode_compact(&encode_compact(&fatal_err).unwrap()).unwrap();
+    assert!(fatal_dec.is_err());
+
+    // MetaRaftResponse Ok/Err
+    let r_ok = MetaRaftResponse::Ok(vec![9, 8, 7]);
+    let r_ok_dec: MetaRaftResponse = decode_compact(&encode_compact(&r_ok).unwrap()).unwrap();
+    assert!(matches!(r_ok_dec, MetaRaftResponse::Ok(v) if v == vec![9, 8, 7]));
 }

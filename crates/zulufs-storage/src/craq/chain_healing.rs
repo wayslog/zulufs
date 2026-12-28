@@ -92,11 +92,10 @@ pub async fn ensure_chain_spliced<K: KvEngine>(
         .call_rpc(
             &tail_ep,
             hdr,
-            Bytes::from(serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?),
+            Bytes::from(zulufs_common::encode_compact(&req)?),
         )
         .await?;
-    let resp: CraqSplicePendingDirtyResp =
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let resp: CraqSplicePendingDirtyResp = zulufs_common::decode_compact(&raw)?;
 
     server.head_coord().clear_chain(chain_id);
     for item in resp.entries {
@@ -316,8 +315,7 @@ pub async fn splice_local_tail_pdirty<K: KvEngine>(
 impl<K: KvEngine> StorageRpcServer<K> {
     /// Handles `CraqSplicePendingDirty` (`0x050B`) on `Tail`.
     pub(crate) async fn handle_craq_splice_pending_dirty(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqSplicePendingDirtyReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqSplicePendingDirtyReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         if members.last() != Some(&self.target_id()) {
@@ -375,15 +373,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             chain_epoch: req.chain_epoch,
             entries,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     /// Handles `CraqFetchMutationLog` (`0x050C`) for off-path `4a` and final `4b` pre-promotion drain.
     pub(crate) async fn handle_craq_fetch_mutation_log(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqFetchMutationLogReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqFetchMutationLogReq = zulufs_common::decode_compact(&payload)?;
 
         // P0-7: Recover `ChainLogSeqTracker` strictly BEFORE draining in-flight WAL commits and
         // capturing `e4b_cut_seq`!
@@ -422,9 +417,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     log_expired: true,
                     entries: Vec::new(),
                 };
-                return Ok(Bytes::from(
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                ));
+                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
             self.target()
                 .clog_tracker()
@@ -454,9 +447,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 log_expired: false,
                 entries: Vec::new(),
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         if req.from_seq.saturating_add(CHAIN_MUTATION_LOG_CAPACITY) <= contiguous {
@@ -466,9 +457,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 log_expired: true,
                 entries: Vec::new(),
             };
-            return Ok(Bytes::from(
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            ));
+            return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
         let max_entries = req.max_entries.max(1) as usize;
@@ -508,16 +497,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             log_expired,
             entries,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     /// Handles `CraqFetchChunkDigest` (`0x050D`, `P0-5`): captures `digest_base_seq` strictly
     /// BEFORE `kv.export_cfs_snapshot(&[chunk_meta])` and scans `b"chk/" + chain_id_be4`.
     pub(crate) async fn handle_craq_fetch_chunk_digest(&self, payload: Bytes) -> Result<Bytes> {
-        let req: CraqFetchChunkDigestReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqFetchChunkDigestReq = zulufs_common::decode_compact(&payload)?;
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
 
         self.target()
@@ -584,9 +570,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             digest_base_seq,
             entries,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     /// Handles `CraqFetchChunkRaw` (`0x050E`): enforces live `TargetLeaseAnchor` + `ChainEpoch`,
@@ -596,8 +580,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let req: CraqFetchChunkRawReq =
-            serde_json::from_slice(&payload).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: CraqFetchChunkRawReq = zulufs_common::decode_compact(&payload)?;
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
 
         // B-P0-6: Read `truncate_seq` atomically from the epoch-verified, DMA-pinned `ReadRangeResp`
@@ -657,9 +640,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             checksums: local_to_wire_checksums(&cs),
             inline_data,
         };
-        Ok(Bytes::from(
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        ))
+        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     /// Executes off-path `4a. ProbationCatchUp` for `chain_id` (`0` `ChainEpoch` bumps, `AdminBg`):
@@ -740,14 +721,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .call_rpc(
                         &tail_ep,
                         hdr,
-                        Bytes::from(
-                            serde_json::to_vec(&req)
-                                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                        ),
+                        Bytes::from(zulufs_common::encode_compact(&req)?),
                     )
                     .await?;
-                let digest: CraqFetchChunkDigestResp =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let digest: CraqFetchChunkDigestResp = zulufs_common::decode_compact(&raw)?;
 
                 let mut tail_chunk_set: HashSet<ChunkId> =
                     HashSet::with_capacity(digest.entries.len());
@@ -973,13 +950,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 .call_rpc(
                     tail_ep,
                     hdr,
-                    Bytes::from(
-                        serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-                    ),
+                    Bytes::from(zulufs_common::encode_compact(&req)?),
                 )
                 .await?;
-            let resp: CraqFetchMutationLogResp =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: CraqFetchMutationLogResp = zulufs_common::decode_compact(&raw)?;
             if resp.log_expired {
                 return Ok(None);
             }

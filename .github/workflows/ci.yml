@@ -85,6 +85,21 @@ jobs:
             fi
           done
 
+          for CORE_CRATE in \
+            zulufs-common zulufs-kv zulufs-io zulufs-transport zulufs-storage \
+            zulufs-meta zulufs-client zulufs-usrbio zulufs-fuse zulufs-fd-holder
+          do
+            if cargo tree -p "$CORE_CRATE" --edges normal --prefix none | grep -q '^serde_json '; then
+              echo "ERROR: forbidden serde_json dependency in hot-path crate $CORE_CRATE" >&2
+              exit 1
+            fi
+          done
+
+          if cargo tree --manifest-path bindings/zulufs-py/Cargo.toml --edges normal --prefix none | grep -q '^serde_json '; then
+            echo "ERROR: forbidden serde_json dependency in bindings/zulufs-py" >&2
+            exit 1
+          fi
+
           if grep -RInE --exclude-dir=target --exclude-dir=.venv --exclude-dir=__pycache__ 'RasterKV|FasterKv|FALLOC_FL_PUNCH_HOLE|fetch_update' crates bindings; then
             echo "ERROR: forbidden storage/concurrency identifier detected" >&2
             exit 1
@@ -101,6 +116,9 @@ jobs:
 
       - name: Clippy zulufs-cli (linux-uring + rdma + jemalloc)
         run: cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+
+      - name: Clippy zulufs-cli (--no-default-features, jemalloc opt-out)
+        run: cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
 
       - name: Clippy zulufs-usrbio (client-only --no-default-features)
         run: cargo clippy -p zulufs-usrbio --no-default-features -- -D warnings
@@ -121,6 +139,9 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Test zulufs-cli (--no-default-features, jemalloc opt-out)
+        run: cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 
       - name: Test zulufs-io (linux-uring)
         run: cargo test -p zulufs-io --features linux-uring

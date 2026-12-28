@@ -1,5 +1,9 @@
 //! `zulufs-csi` Kubernetes CSI Controller / Node Plugin & manifest generator (`ADR-0005`, `ADR-0007`).
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;

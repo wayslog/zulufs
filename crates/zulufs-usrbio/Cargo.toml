@@ -17,7 +17,6 @@ zulufs-common.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
 zulufs-io = { workspace = true, optional = true }
 zulufs-transport = { workspace = true, optional = true }

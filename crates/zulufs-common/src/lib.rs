@@ -3,6 +3,7 @@
 //! Zero system FFI, zero async runtime binding.
 
 pub mod checksum;
+pub mod codec;
 pub mod error;
 pub mod ids;
 pub mod inode;
@@ -14,6 +15,10 @@ pub use checksum::{
     DirCursor, MAX_DIR_CURSOR_TIE_IDX, TINY_KV_HEADER_MAGIC, TINY_KV_HEADER_VERSION,
     TINY_KV_MAX_CRC_BLOCKS, TinyKvHeader, compute_subblock_crc_vec, crc32c_block_4k, crc32c_exact,
     dir_name_hash16, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64, verify_subblock_crcs,
+};
+pub use codec::{
+    COMPACT_CODEC_VERSION_V1, decode_compact, decode_compact_or_empty_unit, encode_compact,
+    encode_compact_bytes, encode_compact_into,
 };
 pub use error::{PosixErrorKind, Result, ZulufsError};
 pub use ids::{

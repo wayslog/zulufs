@@ -46,14 +46,14 @@ impl GracefulHandoffMarker {
         }
     }
 
-    /// Writes the JSON marker atomically to `path` and returns `(raw_bytes, crc32c)`.
+    /// Writes the compact-encoded marker atomically to `path` and returns `(raw_bytes, crc32c)`.
     pub fn write_atomic(&self, path: &Path) -> Result<(Vec<u8>, u32)> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec(self).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let bytes = zulufs_common::encode_compact(self)?;
         let crc = crc32c_exact(&bytes);
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(format!(".{}.tmp", std::process::id()));
@@ -74,7 +74,7 @@ impl GracefulHandoffMarker {
                 actual,
             });
         }
-        serde_json::from_slice(&bytes).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&bytes)
     }
 }
 
@@ -300,8 +300,7 @@ impl MountUpgradeCoordinator {
                 usrbio_bridge: bridge.export_snapshot(),
                 bound_listeners: daemon.export_bound_listener_specs(),
             };
-            let snap_bytes =
-                serde_json::to_vec(&snap).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let snap_bytes = zulufs_common::encode_compact(&snap)?;
             send_framed_async(outgoing_sock, snap_bytes, None).await?;
 
             let sock_cut = outgoing_sock.try_clone()?;
@@ -375,8 +374,7 @@ impl MountUpgradeCoordinator {
                 let mut out = Vec::with_capacity(prewarm_count);
                 for _ in 0..prewarm_count {
                     let (meta_bytes, fd_opt) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64 * 1024)?;
-                    let meta: PrewarmSessionMeta = serde_json::from_slice(&meta_bytes)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes)?;
                     let fd = fd_opt
                         .ok_or_else(|| ZulufsError::Codec("missing prewarm shm_fd".into()))?;
                     let layout = ShmLayout::compute(
@@ -398,8 +396,7 @@ impl MountUpgradeCoordinator {
 
         // Phase 2: Receive `DaemonHandoffSnapshot` and build standby client/VFS/bridge/daemon.
         let (snap_bytes, _) = recv_framed_async(standby_sock, 16 * 1024 * 1024).await?;
-        let snap: DaemonHandoffSnapshot =
-            serde_json::from_slice(&snap_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let snap: DaemonHandoffSnapshot = zulufs_common::decode_compact(&snap_bytes)?;
 
         let client = ZulufsClient::connect_adopting_session(client_cfg, snap.session_agent).await?;
         let vfs = ZulufsVfs::new(Arc::clone(&client), vfs_cfg);

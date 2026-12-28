@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -442,8 +441,7 @@ impl RouterCache {
         mutating: bool,
         req: &Req,
     ) -> Result<Resp> {
-        let payload =
-            Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = zulufs_common::encode_compact_bytes(req)?;
         let req_id = self.transport.tcp().next_request_id();
         let flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
         let is_placement = target_shard.is_none();
@@ -507,12 +505,7 @@ impl RouterCache {
                                 st.placement_leader = Some(ep);
                             }
                         }
-                        if bytes.is_empty() {
-                            return serde_json::from_slice(b"null")
-                                .map_err(|e| ZulufsError::Codec(e.to_string()));
-                        }
-                        return serde_json::from_slice(&bytes)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()));
+                        return zulufs_common::decode_compact_or_empty_unit(&bytes);
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),

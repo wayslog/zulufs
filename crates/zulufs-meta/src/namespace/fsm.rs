@@ -60,9 +60,7 @@ impl NamespaceFsm {
         cfs: GroupCfHandles,
     ) -> Result<NamespaceCounters> {
         match kv.get(cfs.state_cf, KEY_NS_COUNTERS).await? {
-            Some(raw) => {
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
-            }
+            Some(raw) => zulufs_common::decode_compact(&raw),
             None => Ok(NamespaceCounters::default()),
         }
     }
@@ -73,7 +71,7 @@ impl NamespaceFsm {
         batch: &mut B,
         c: &NamespaceCounters,
     ) -> Result<()> {
-        let raw = serde_json::to_vec(c).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(c)?;
         batch.put(cfs.state_cf, KEY_NS_COUNTERS, &raw);
         Ok(())
     }
@@ -112,9 +110,7 @@ impl NamespaceFsm {
     ) -> Result<Option<DirMeta>> {
         let key = encode_ino_key(b"D/", ino);
         match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => Ok(Some(
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            )),
+            Some(raw) => Ok(Some(zulufs_common::decode_compact(&raw)?)),
             None => Ok(None),
         }
     }
@@ -127,7 +123,7 @@ impl NamespaceFsm {
         dm: &DirMeta,
     ) -> Result<()> {
         let key = encode_ino_key(b"D/", ino);
-        let raw = serde_json::to_vec(dm).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(dm)?;
         batch.put(cfs.state_cf, &key, &raw);
         Ok(())
     }
@@ -140,9 +136,7 @@ impl NamespaceFsm {
     ) -> Result<InodeTruncateFence> {
         let key = encode_ino_key(b"T/", ino);
         match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => {
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
-            }
+            Some(raw) => zulufs_common::decode_compact(&raw),
             None => Ok(InodeTruncateFence::default()),
         }
     }
@@ -155,7 +149,7 @@ impl NamespaceFsm {
         fence: &InodeTruncateFence,
     ) -> Result<()> {
         let key = encode_ino_key(b"T/", ino);
-        let raw = serde_json::to_vec(fence).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(fence)?;
         batch.put(cfs.state_cf, &key, &raw);
         Ok(())
     }
@@ -168,9 +162,7 @@ impl NamespaceFsm {
     ) -> Result<InodeOpenState> {
         let key = encode_ino_key(b"O/", ino);
         match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => {
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
-            }
+            Some(raw) => zulufs_common::decode_compact(&raw),
             None => Ok(InodeOpenState::default()),
         }
     }
@@ -183,7 +175,7 @@ impl NamespaceFsm {
         st: &InodeOpenState,
     ) -> Result<()> {
         let key = encode_ino_key(b"O/", ino);
-        let raw = serde_json::to_vec(st).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(st)?;
         batch.put(cfs.state_cf, &key, &raw);
         Ok(())
     }
@@ -196,9 +188,7 @@ impl NamespaceFsm {
     ) -> Result<ClientSessionRecord> {
         let key = encode_u64_key(b"E/", session_id);
         match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => {
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
-            }
+            Some(raw) => zulufs_common::decode_compact(&raw),
             None => Ok(ClientSessionRecord {
                 session_id,
                 ..ClientSessionRecord::default()
@@ -213,7 +203,7 @@ impl NamespaceFsm {
         rec: &ClientSessionRecord,
     ) -> Result<()> {
         let key = encode_u64_key(b"E/", rec.session_id);
-        let raw = serde_json::to_vec(rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(rec)?;
         batch.put(cfs.state_cf, &key, &raw);
         Ok(())
     }
@@ -401,7 +391,7 @@ impl NamespaceFsm {
                     attr,
                     parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact(&resp)
             }
             NamespaceCmd::Create(req) => {
                 if kv
@@ -537,7 +527,7 @@ impl NamespaceFsm {
                     writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
                     dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact(&resp)
             }
             NamespaceCmd::Symlink(req) => {
                 validate_name(&req.name)?;
@@ -632,7 +622,7 @@ impl NamespaceFsm {
                     attr,
                     parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
                 };
-                serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact(&resp)
             }
             NamespaceCmd::Link(req) => {
                 validate_name(&req.new_name)?;
@@ -689,7 +679,7 @@ impl NamespaceFsm {
                 self.stage_dir_meta(cfs, batch, req.new_parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.new_parent, &req.new_name, &dentry);
 
-                serde_json::to_vec(&target_attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+                zulufs_common::encode_compact(&target_attr)
             }
             NamespaceCmd::Rmdir(req) => {
                 validate_name(&req.name)?;
@@ -798,8 +788,7 @@ impl NamespaceFsm {
                 apply_cross_shard_rename_commit(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
             NamespaceCmd::RecordRenameIntent(rec) => {
-                let raw =
-                    serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let raw = zulufs_common::encode_compact(&rec)?;
                 batch.put(cfs.state_cf, &encode_u64_key(b"M/", rec.intent_id), &raw);
                 Ok(Vec::new())
             }
@@ -855,7 +844,7 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
         req: &MetaRaftRequest,
     ) -> MetaRaftResponse {
         self.pending_purged.lock().clear();
-        let cmd: NamespaceCmd = match serde_json::from_slice(&req.payload) {
+        let cmd: NamespaceCmd = match zulufs_common::decode_compact(&req.payload) {
             Ok(c) => c,
             Err(e) => return MetaRaftResponse::Err(WireRpcError::Codec(e.to_string())),
         };

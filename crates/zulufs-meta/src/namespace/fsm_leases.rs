@@ -36,7 +36,7 @@ pub(crate) async fn retire_unlinked_inode<K: KvEngine>(
         let orphan = OrphanInodeRecord {
             inode_id: attr.inode_id,
         };
-        let raw = serde_json::to_vec(&orphan).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(&orphan)?;
         batch.put(cfs.state_cf, &encode_ino_key(b"R/", attr.inode_id), &raw);
     } else {
         enqueue_graveyard(cfs, batch, attr)?;
@@ -57,7 +57,7 @@ fn enqueue_graveyard<B: KvWriteBatch>(
             alloc_map: attr.alloc_map.clone(),
             has_stripe_overrides: attr.has_stripe_overrides,
         };
-        let raw = serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let raw = zulufs_common::encode_compact(&rec)?;
         batch.put(cfs.state_cf, &encode_ino_key(b"G/", attr.inode_id), &raw);
     } else {
         // Symlinks have no physical chunks; drop metadata and any residual open/lock state.
@@ -73,7 +73,7 @@ fn stage_deferred_task<B: KvWriteBatch>(
     batch: &mut B,
     task: &DeferredReclaimTask,
 ) -> Result<()> {
-    let raw = serde_json::to_vec(task).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let raw = zulufs_common::encode_compact(task)?;
     batch.put(cfs.state_cf, &encode_u64_key(b"Q/", task.task_id()), &raw);
     Ok(())
 }
@@ -671,7 +671,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
                 dir_partition_epoch,
             };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
         NamespaceCmd::BeginBufferRevoke {
             inode_id,
@@ -813,7 +813,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
                 dir_partition_epoch: 0,
             };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
         NamespaceCmd::CloseFile(req) => {
             if req.write && req.final_size.is_some() {
@@ -852,8 +852,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if !sess_still_open {
                 let skey = encode_u64_key(b"E/", req.session_id);
                 if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
-                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let mut sess: ClientSessionRecord = zulufs_common::decode_compact(&raw)?;
                     sess.open_inodes.remove(&req.inode_id);
                     fsm.stage_session(cfs, batch, &sess)?;
                 }
@@ -1061,7 +1060,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             } else {
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
-            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::Truncate {
             req,
@@ -1116,7 +1115,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 now_ns,
             )
             .await?;
-            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::ClearPendingZero {
             inode_id,
@@ -1162,7 +1161,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 size: attr.size,
                 pending_zero_offset: attr.pending_zero_offset,
             };
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&resp)
         }
         NamespaceCmd::RecordChunkStripeOverride(req) => {
             let mut attr = fsm
@@ -1185,8 +1184,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
             let mut rec = match kv.get(cfs.state_cf, &key).await? {
                 Some(raw) => {
-                    let existing = serde_json::from_slice::<ChunkStripeRecord>(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let existing = zulufs_common::decode_compact::<ChunkStripeRecord>(&raw)?;
                     if existing.current_chain == req.new_chain_id {
                         return Ok(Vec::new());
                     }
@@ -1218,8 +1216,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             rec.current_chain = req.new_chain_id;
 
-            let enc_rec =
-                serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let enc_rec = zulufs_common::encode_compact(&rec)?;
             batch.put(cfs.state_cf, &key, &enc_rec);
 
             attr.has_stripe_overrides = true;
@@ -1270,7 +1267,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 attr.ctime_ns = now_ns;
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
-            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::SealAndAtomicRename(req) => {
             ensure_session_not_evicted(kv, cfs, req.session_id).await?;
@@ -1325,8 +1322,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             {
                 let skey = encode_u64_key(b"E/", req.session_id);
                 if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
-                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let mut sess: ClientSessionRecord = zulufs_common::decode_compact(&raw)?;
                     sess.open_inodes.remove(&attr.inode_id);
                     fsm.stage_session(cfs, batch, &sess)?;
                 }
@@ -1434,7 +1430,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             .await?;
             fsm.stage_counters(cfs, batch, &counters)?;
             fsm.stage_inode(cfs, batch, &attr)?;
-            serde_json::to_vec(&attr).map_err(|e| ZulufsError::Codec(e.to_string()))
+            zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::ReportSessionState {
             session_id,
@@ -1497,8 +1493,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
             let key = encode_ino_key(b"L/", req.inode_id);
             let mut lock_st = match kv.get(cfs.state_cf, &key).await? {
-                Some(raw) => serde_json::from_slice::<InodeLockState>(&raw)
-                    .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+                Some(raw) => zulufs_common::decode_compact::<InodeLockState>(&raw)?,
                 None => InodeLockState::default(),
             };
             let holder = (req.session_id, req.owner_id);
@@ -1541,8 +1536,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     lock_st.exclusive_holder = Some(holder);
                 }
             }
-            let raw =
-                serde_json::to_vec(&lock_st).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let raw = zulufs_common::encode_compact(&lock_st)?;
             batch.put(cfs.state_cf, &key, &raw);
 
             let still_locked = lock_st
@@ -1560,8 +1554,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 // On Unlock, NEVER resurrect a deleted `E/{session_id}` row!
                 let skey = encode_u64_key(b"E/", req.session_id);
                 if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
-                    let mut sess: ClientSessionRecord = serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let mut sess: ClientSessionRecord = zulufs_common::decode_compact(&raw)?;
                     sess.locked_inodes.remove(&req.inode_id);
                     fsm.stage_session(cfs, batch, &sess)?;
                 }
@@ -1579,8 +1572,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             for ino in &sess.locked_inodes {
                 let key = encode_ino_key(b"L/", *ino);
                 if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
-                    let mut lock_st: InodeLockState = serde_json::from_slice(&raw)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let mut lock_st: InodeLockState = zulufs_common::decode_compact(&raw)?;
                     lock_st.shared_holders.retain(|&(s, _)| s != session_id);
                     if lock_st
                         .exclusive_holder
@@ -1588,8 +1580,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     {
                         lock_st.exclusive_holder = None;
                     }
-                    let enc = serde_json::to_vec(&lock_st)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let enc = zulufs_common::encode_compact(&lock_st)?;
                     batch.put(cfs.state_cf, &key, &enc);
                 }
             }
@@ -1713,8 +1704,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
         NamespaceCmd::CompleteGraveyardReclaim { inode_id } => {
             let gkey = encode_ino_key(b"G/", inode_id);
             if let Some(raw) = kv.get(cfs.state_cf, &gkey).await? {
-                let rec: GraveyardInodeRecord =
-                    serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let rec: GraveyardInodeRecord = zulufs_common::decode_compact(&raw)?;
                 batch.delete(cfs.state_cf, &gkey);
                 batch.delete(cfs.state_cf, &encode_ino_key(b"I/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"T/", inode_id));
