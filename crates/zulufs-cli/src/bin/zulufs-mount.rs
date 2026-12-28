@@ -20,8 +20,9 @@ use zulufs_cli::init_cli_tracing;
 use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HostId, TargetId};
 use zulufs_fuse::{
-    FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator, UsrbioBridgeConfig,
-    UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig, validate_fuse_uring_options,
+    DEFAULT_FUSE_URING_QUEUE_DEPTH, FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator,
+    UsrbioBridgeConfig, UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig,
+    validate_fuse_uring_mount_options,
 };
 use zulufs_io::IoDriver;
 use zulufs_kv::MemoryEngine;
@@ -74,9 +75,12 @@ struct MountCli {
     /// Optional path to CRC32C-verified `GracefulHandoffMarker` file for `SIGHUP` upgrade handoff.
     #[arg(long)]
     handoff_marker: Option<PathBuf>,
-    /// Enable optional Linux 6.14+ `FUSE_URING` transport (mutually exclusive with `--fd-holder-sock`, `ADR-0007`).
+    /// Enable optional Linux 6.14+ `FUSE_OVER_IO_URING` transport (mutually exclusive with `--fd-holder-sock`, `ADR-0007`).
     #[arg(long, default_value_t = false)]
     fuse_uring: bool,
+    /// Per-CPU `io_uring` submission queue depth when `--fuse-uring` is enabled (`1..=1024`).
+    #[arg(long, default_value_t = DEFAULT_FUSE_URING_QUEUE_DEPTH)]
+    fuse_uring_queue_depth: u32,
     /// Boot a self-contained in-process Meta + Storage test cluster (for out-of-process SDK tests).
     #[arg(long, default_value_t = false)]
     embedded_test_cluster: bool,
@@ -212,7 +216,14 @@ async fn main() -> ExitCode {
     init_cli_tracing();
     let args = MountCli::parse();
 
-    if let Err(err) = validate_fuse_uring_options(args.fuse_uring, args.fd_holder_sock.as_deref()) {
+    if let Err(err) = validate_fuse_uring_mount_options(
+        args.fuse_uring,
+        args.mountpoint.as_deref(),
+        args.fd_holder_sock.as_deref(),
+        args.standby_upgrade_sock.as_deref(),
+        args.outgoing_upgrade_sock.as_deref(),
+        args.fuse_uring_queue_depth,
+    ) {
         eprintln!("zulufs-mount option error: {err}");
         return ExitCode::FAILURE;
     }
@@ -371,6 +382,27 @@ async fn main() -> ExitCode {
                     eprintln!("zulufs-mount standby FUSE adoption failed: {e}");
                     daemon.shutdown().await;
                     client.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if args.fuse_uring {
+            match zulufs_fuse::mount_and_serve_fuse_uring(
+                Arc::clone(&vfs),
+                mp,
+                zulufs_fuse::FuseUringConfig::with_queue_depth(args.fuse_uring_queue_depth),
+                tokio::runtime::Handle::current(),
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!(
+                        "zulufs-mount failed to mount FUSE_OVER_IO_URING at {}: {e}",
+                        mp.display()
+                    );
+                    daemon.shutdown().await;
+                    client.shutdown();
+                    if let Some(emb) = embedded {
+                        emb.shutdown().await;
+                    }
                     return ExitCode::FAILURE;
                 }
             }

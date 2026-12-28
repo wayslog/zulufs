@@ -709,21 +709,62 @@ impl StandbyFuseSession {
     }
 }
 
-/// Live handle to a mounted Linux `/dev/fuse` filesystem and its dedicated OS worker threads.
+enum FuseTransportRuntime {
+    FuseDev { worker_threads: Vec<JoinHandle<()>> },
+    Uring(crate::fuse_uring::FuseUringRuntime),
+}
+
+/// Live handle to a mounted Linux `/dev/fuse` or `6.14+` `FUSE_OVER_IO_URING` filesystem and its
+/// dedicated OS worker threads.
 pub struct FuseMountHandle {
     session: ManuallyDrop<FuseSession>,
     detached: bool,
     notifier: Arc<KernelFuseNotifier>,
     notify_thread: Option<JoinHandle<()>>,
-    worker_threads: Vec<JoinHandle<()>>,
+    transport: FuseTransportRuntime,
 }
 
 impl FuseMountHandle {
+    pub(crate) fn from_uring_runtime(
+        session: ManuallyDrop<FuseSession>,
+        notifier: Arc<KernelFuseNotifier>,
+        notify_thread: JoinHandle<()>,
+        runtime: crate::fuse_uring::FuseUringRuntime,
+    ) -> Self {
+        Self {
+            session,
+            detached: false,
+            notifier,
+            notify_thread: Some(notify_thread),
+            transport: FuseTransportRuntime::Uring(runtime),
+        }
+    }
+
+    /// Returns `true` when this mount is backed by Linux `6.14+` per-CPU `FUSE_OVER_IO_URING`.
+    pub fn is_uring(&self) -> bool {
+        matches!(self.transport, FuseTransportRuntime::Uring(_))
+    }
+
+    /// Number of active worker threads (`/dev/fuse` channels or per-CPU `io_uring` queues).
+    pub fn worker_count(&self) -> usize {
+        match &self.transport {
+            FuseTransportRuntime::FuseDev { worker_threads } => worker_threads.len(),
+            FuseTransportRuntime::Uring(runtime) => runtime.queue_count(),
+        }
+    }
+
     fn stop_threads(&mut self) {
         self.notifier.shutdown();
-        let _ = self.session.wake();
-        for w in self.worker_threads.drain(..) {
-            let _ = w.join();
+        match &mut self.transport {
+            FuseTransportRuntime::FuseDev { worker_threads } => {
+                let _ = self.session.wake();
+                for w in worker_threads.drain(..) {
+                    let _ = w.join();
+                }
+            }
+            FuseTransportRuntime::Uring(runtime) => {
+                runtime.stop_and_join();
+            }
         }
         if let Some(nt) = self.notify_thread.take() {
             let _ = nt.join();
@@ -731,7 +772,14 @@ impl FuseMountHandle {
     }
 
     /// Clones `/dev/fuse` FD for registration with `zulufs-fd-holder` (`ADR-0007`).
+    /// Hard-rejected on `FUSE_OVER_IO_URING` mounts because per-CPU rings cannot transfer across `exec`.
     pub fn try_clone_fuse_fd(&self) -> Result<OwnedFd> {
+        if self.is_uring() {
+            return Err(ZulufsError::InvalidArgument(
+                "--fuse-uring mounts cannot register /dev/fuse with zulufs-fd-holder (ADR-0007)"
+                    .into(),
+            ));
+        }
         let f = self
             .session
             .get_fuse_file()
@@ -744,6 +792,12 @@ impl FuseMountHandle {
     /// Swaps the session's inner file to `/dev/null` so the outgoing daemon releases its `/dev/fuse`
     /// descriptor immediately and `FuseSession::drop` never unmounts the live mountpoint (`R4 P2-2`).
     pub fn detach_for_handoff(mut self) -> Result<OwnedFd> {
+        if self.is_uring() {
+            return Err(ZulufsError::InvalidArgument(
+                "--fuse-uring mounts cannot detach /dev/fuse for live SIGHUP handoff (ADR-0007)"
+                    .into(),
+            ));
+        }
         self.stop_threads();
         let cloned = self.try_clone_fuse_fd()?;
         let devnull = File::open("/dev/null")?;
@@ -790,12 +844,15 @@ fn spawn_fuse_workers(
 
     let fs = ZulufsFuseFs::new(vfs, rt);
     let server = Arc::new(Server::new(fs));
+    let mut worker_threads = Vec::with_capacity(threads.max(1));
     let mut handle = FuseMountHandle {
         session: ManuallyDrop::new(session),
         detached: false,
         notifier,
         notify_thread: Some(notify_thread),
-        worker_threads: Vec::with_capacity(threads.max(1)),
+        transport: FuseTransportRuntime::FuseDev {
+            worker_threads: Vec::new(),
+        },
     };
     for idx in 0..threads.max(1) {
         let mut chan = handle.session.new_channel().map_err(|e| {
@@ -809,8 +866,22 @@ fn spawn_fuse_workers(
                     let _ = srv.handle_message(reader, writer.into(), None, None);
                 }
             })
-            .map_err(ZulufsError::Io)?;
-        handle.worker_threads.push(h);
+            .map_err(|err| {
+                if let FuseTransportRuntime::FuseDev {
+                    worker_threads: ref mut wt,
+                } = handle.transport
+                {
+                    *wt = std::mem::take(&mut worker_threads);
+                }
+                ZulufsError::Io(err)
+            })?;
+        worker_threads.push(h);
+    }
+    if let FuseTransportRuntime::FuseDev {
+        worker_threads: ref mut wt,
+    } = handle.transport
+    {
+        *wt = worker_threads;
     }
 
     // Register notifier ONLY once all worker threads have spawned so partial-startup errors
