@@ -10,7 +10,7 @@ use crate::engine::meta_store::ChunkMetaStore;
 use crate::engine::segment::SegmentFile;
 use crate::engine::slot_allocator::SliceAllocator;
 
-/// Summary returned by a single [`ProgressiveZeroWarmer::drive_zero_warm_step`] call.
+/// Summary returned by a single `SliceWorker::drive_zero_warm_step` ([`ProgressiveZeroWarmer::warm_segment_step`]) call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZeroWarmStepReport {
     pub bytes_warmed: u64,
