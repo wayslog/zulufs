@@ -1564,16 +1564,16 @@ impl UsrbioClientBridge {
                     .chunk_kv()
                     .batch_get_chunks(&keys, max_item_len, replicas)
                     .await?;
-                let mut packed = Vec::new();
+                let mut packed = Vec::with_capacity(4 + keys.len().saturating_mul(5));
                 packed.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 for opt in items {
                     match opt {
-                        Some(b) => {
+                        Some(b) if b.len() <= max_item_len => {
                             packed.push(1);
                             packed.extend_from_slice(&(b.len() as u32).to_le_bytes());
                             packed.extend_from_slice(&b);
                         }
-                        None => {
+                        _ => {
                             packed.push(0);
                             packed.extend_from_slice(&0u32.to_le_bytes());
                         }

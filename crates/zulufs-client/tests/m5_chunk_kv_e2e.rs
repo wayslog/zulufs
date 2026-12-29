@@ -1985,3 +1985,358 @@ async fn chunk_kv_staging_edge_cases_and_client_pool_contention_preserve_active_
     srv.shutdown();
     meta.shutdown().await;
 }
+
+/// Regression test for multi-window (`> 2 MiB`) zero-copy DMA `ChunkKvClient` paths:
+/// - `put_chunk_dma_with_ttl` + `get_chunk_into_dma` + `ephemeral_xxh3_64_volatile` over `4 MiB`
+/// - TTL expiry after `max_ttl_ms` / `ttl_ms`
+/// - `P0-5` refusal to reuse unfenced `ExternalRmaSlice` on both put and get
+#[tokio::test]
+async fn chunk_kv_dma_multi_mib_ttl_and_p0_5_fencing() {
+    use zulufs_transport::{ExternalRmaSlice, UnregisteredExternalRegion};
+
+    let tmp = TempDir::new().expect("tmp");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("bootstrap");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut servers = Vec::new();
+    for tid in 1..=2u32 {
+        let sdir = tmp.path().join(format!("dma4m_t{tid}"));
+        std::fs::create_dir_all(&sdir).expect("mkdir");
+        let mut scfg = StorageTargetConfig::miniaturized_for_test(&sdir);
+        scfg.target_id = TargetId(tid);
+        scfg.direct_io = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                scfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().expect("driver"),
+            )
+            .await
+            .expect("open target"),
+        );
+        let mut dram_cfg = Tier0DramRingConfig::miniaturized_for_test(32 * 1024 * 1024);
+        dram_cfg.max_ttl_ms = 800;
+        let srv = StorageRpcServer::start_with_dram_ring(
+            StorageRpcServerConfig {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                bind_addr: "127.0.0.1:0".to_owned(),
+                meta_endpoints: vec![meta.endpoint().clone()],
+                boot_instance_id: u64::from(tid),
+                heartbeat_interval: Duration::from_millis(200),
+            },
+            target,
+            dram_cfg,
+        )
+        .await
+        .expect("start server");
+        servers.push(srv);
+    }
+
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect");
+    let _ = client
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("refresh");
+    let kv = client.chunk_kv();
+
+    let len = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..len)
+        .map(|i: usize| ((i.wrapping_mul(37)) ^ (i >> 8)) as u8)
+        .collect();
+    let src_backing = Arc::new(parking_lot::Mutex::new(payload.clone()));
+    let src_ptr = src_backing.lock().as_mut_ptr();
+    // SAFETY: `src_backing` stays allocated inside `UnregisteredExternalRegion`.
+    let src_region = unsafe {
+        UnregisteredExternalRegion::new(
+            src_ptr,
+            len,
+            Arc::clone(&src_backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let src_slice = ExternalRmaSlice::new(src_region, 0, len, None).expect("src slice");
+
+    let dst_backing = Arc::new(parking_lot::Mutex::new(vec![0u8; len]));
+    let dst_ptr = dst_backing.lock().as_mut_ptr();
+    // SAFETY: `dst_backing` stays allocated inside `UnregisteredExternalRegion`.
+    let dst_region = unsafe {
+        UnregisteredExternalRegion::new(
+            dst_ptr,
+            len,
+            Arc::clone(&dst_backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let dst_slice = ExternalRmaSlice::new(dst_region, 0, len, None).expect("dst slice");
+
+    let key = ChunkKvKey::new(KvNamespaceId(94), ModelLayoutSalt(0x4D1A), 0xBEEF);
+    let written = kv
+        .put_chunk_dma_with_ttl(key, src_slice.clone(), 1, Some(500))
+        .await
+        .expect("put_chunk_dma_with_ttl 4 MiB");
+    assert_eq!(written, 1);
+
+    let got = kv
+        .get_chunk_into_dma(key, dst_slice.clone(), 1)
+        .await
+        .expect("get_chunk_into_dma 4 MiB")
+        .expect("expected 4 MiB DMA hit");
+    assert_eq!(got, len);
+    assert_eq!(dst_slice.to_vec_volatile(), payload);
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(
+        kv.get_chunk_into_dma(key, dst_slice.clone(), 1)
+            .await
+            .expect("get expired 4 MiB DMA")
+            .is_none(),
+        "4 MiB DMA Chunk KV entry must expire after TTL"
+    );
+
+    // P0-5 fencing: refuse retry/reuse of unfenced slices on both put and get.
+    let unfenced_peer = zulufs_transport::EndpointAddr::from("127.0.0.1:1");
+    src_slice.record_unfenced_peer(unfenced_peer.clone());
+    let put_err = kv
+        .put_chunk_dma_with_ttl(key, src_slice, 1, None)
+        .await
+        .expect_err("unfenced put must be refused");
+    assert!(
+        matches!(put_err, zulufs_common::ZulufsError::TransportClosed(_)),
+        "expected TransportClosed on unfenced put, got {put_err:?}"
+    );
+    dst_slice.record_unfenced_peer(unfenced_peer);
+    let get_err = kv
+        .get_chunk_into_dma(key, dst_slice, 1)
+        .await
+        .expect_err("unfenced get must be refused");
+    assert!(
+        matches!(get_err, zulufs_common::ZulufsError::TransportClosed(_)),
+        "expected TransportClosed on unfenced get, got {get_err:?}"
+    );
+
+    client.shutdown();
+    for srv in servers {
+        srv.shutdown();
+    }
+    meta.shutdown().await;
+}
+
+/// Regression tests for DoS hardening in `StorageRpcServer`:
+/// 1. Non-final multi-window `ChunkKvPut` chunks `< 64 KiB` are rejected with `InvalidArgument`.
+/// 2. Per-peer `128 MiB` staging isolation prevents Peer A from locking out Peer B.
+/// 3. `ChunkKvBatchGet` with `> 1024` items is rejected with `InvalidArgument`.
+#[tokio::test]
+async fn chunk_kv_staging_per_peer_isolation_min_window_and_batch_get_limit() {
+    let tmp = TempDir::new().expect("tmp");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("bootstrap");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let sdir = tmp.path().join("staging_dos_t1");
+    std::fs::create_dir_all(&sdir).expect("mkdir");
+    let mut scfg = StorageTargetConfig::miniaturized_for_test(&sdir);
+    scfg.target_id = TargetId(1);
+    scfg.direct_io = false;
+    scfg.ephemeral_segment_bytes = 64 * 1024 * 1024;
+    let target = Arc::new(
+        StorageTarget::open_with_kv(
+            scfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().expect("driver"),
+        )
+        .await
+        .expect("open target"),
+    );
+    let srv = StorageRpcServer::start_with_dram_ring(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".to_owned(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+        Tier0DramRingConfig::miniaturized_for_test(32 * 1024 * 1024),
+    )
+    .await
+    .expect("start server");
+
+    let client_a = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect a");
+    let client_b = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect b");
+    let _ = client_a
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("ref a");
+    let _ = client_b
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("ref b");
+
+    let send_raw_a = |key: ChunkKvKey, stream_id: u64, total: u32, len: usize| {
+        let transport = Arc::clone(client_a.router().transport());
+        let ep = srv.endpoint().clone();
+        async move {
+            let req = zulufs_common::ChunkKvPutReq {
+                key,
+                byte_len: len as u32,
+                inline_data: Some(vec![0x11; len]),
+                rma_window: None,
+                stream_offset: 0,
+                total_byte_len: Some(total),
+                commit_final: Some(false),
+                stream_id: Some(stream_id),
+                expected_xxh3_64: None,
+                ttl_ms: None,
+            };
+            let payload = zulufs_common::encode_compact_bytes(&req).expect("encode");
+            let hdr = zulufs_common::WireFrameHeader::new(
+                zulufs_common::RpcOpCode::ChunkKvPut as u16,
+                0,
+                0,
+                zulufs_common::ChainEpoch(0),
+                zulufs_common::ChunkVersion::ZERO,
+                payload.len() as u32,
+                0,
+            );
+            transport.call_rpc(&ep, hdr, payload).await
+        }
+    };
+
+    let m64 = 64 * 1024 * 1024u32;
+    let win_64k = 64 * 1024usize;
+    let tiny_key = ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(1), 1);
+    let tiny_err = send_raw_a(tiny_key, 1, m64, 1)
+        .await
+        .expect_err("1-byte non-final window must be rejected");
+    assert!(
+        matches!(tiny_err, zulufs_common::ZulufsError::InvalidArgument(_)),
+        "expected InvalidArgument for 1-byte window, got {tiny_err:?}"
+    );
+
+    // Client A saturates its own 128 MiB per-peer cap; its 3rd stream returns Busy,
+    // while Client B remains isolated and succeeds with a 4 MiB multi-window put/get.
+    send_raw_a(
+        ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(1), 2),
+        2,
+        m64,
+        win_64k,
+    )
+    .await
+    .expect("peer A stream 1 admitted");
+    send_raw_a(
+        ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(1), 3),
+        3,
+        m64,
+        win_64k,
+    )
+    .await
+    .expect("peer A stream 2 admitted");
+    let peer_a_busy = send_raw_a(
+        ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(1), 4),
+        4,
+        win_64k as u32 * 2,
+        win_64k,
+    )
+    .await
+    .expect_err("peer A stream 3 must hit per-peer cap");
+    assert!(
+        matches!(peer_a_busy, zulufs_common::ZulufsError::Busy(_)),
+        "expected Busy for peer A stream 3, got {peer_a_busy:?}"
+    );
+
+    let key_b = ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(2), 10);
+    let payload_b = vec![0x5Eu8; 4 * 1024 * 1024];
+    assert_eq!(
+        client_b
+            .chunk_kv()
+            .put_chunk(key_b, &payload_b, 1)
+            .await
+            .expect("peer B put must succeed despite peer A saturation"),
+        1
+    );
+    let got_b = client_b
+        .chunk_kv()
+        .get_chunk(key_b, payload_b.len(), 1)
+        .await
+        .expect("peer B get")
+        .expect("peer B hit");
+    assert_eq!(got_b.as_ref(), payload_b.as_slice());
+
+    // BatchGet > 1024 items must be rejected with InvalidArgument.
+    let batch_req = zulufs_common::ChunkKvBatchGetReq {
+        items: (0..1025u128)
+            .map(|i| zulufs_common::ChunkKvBatchGetItemReq {
+                key: ChunkKvKey::new(KvNamespaceId(95), ModelLayoutSalt(3), i),
+                rma_window: None,
+            })
+            .collect(),
+        max_item_len: Some(64),
+    };
+    let batch_payload = zulufs_common::encode_compact_bytes(&batch_req).expect("encode batch");
+    let batch_hdr = zulufs_common::WireFrameHeader::new(
+        zulufs_common::RpcOpCode::ChunkKvBatchGet as u16,
+        0,
+        0,
+        zulufs_common::ChainEpoch(0),
+        zulufs_common::ChunkVersion::ZERO,
+        batch_payload.len() as u32,
+        0,
+    );
+    let batch_err = client_b
+        .router()
+        .transport()
+        .call_rpc(srv.endpoint(), batch_hdr, batch_payload)
+        .await
+        .expect_err("batch get > 1024 items must fail");
+    assert!(
+        matches!(batch_err, zulufs_common::ZulufsError::InvalidArgument(_)),
+        "expected InvalidArgument for oversized batch get, got {batch_err:?}"
+    );
+
+    client_b.shutdown();
+    client_a.shutdown();
+    srv.shutdown();
+    meta.shutdown().await;
+}

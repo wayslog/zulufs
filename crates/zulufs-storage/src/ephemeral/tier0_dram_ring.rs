@@ -391,6 +391,9 @@ struct RingInner {
     /// currently held by `Tier0DramRing` across live entries, `detached_pins`, and in-flight
     /// pre-install segment allocations (`R2 P1-2`).
     page_refcounts: HashMap<BasePageKey, usize>,
+    /// Subset of `page_refcounts` held solely by `detached_pins` so shared-pool slab packing
+    /// (`alloc_writable_segments`) never mistakes a retired/reused `(sr, pg)` for a live ring slab.
+    detached_page_refcounts: HashMap<BasePageKey, usize>,
     /// In-flight allocations currently permitted to reserve a fresh `2 MiB` base page from
     /// `AlignedBufferPool` before registering its `BasePageKey` in `page_refcounts` (`R2 P1-2`).
     reserved_new_pages: usize,
@@ -527,6 +530,25 @@ impl RingInner {
         }
     }
 
+    fn inc_detached_page_ref(&mut self, pk: BasePageKey) {
+        *self.detached_page_refcounts.entry(pk).or_insert(0) += 1;
+    }
+
+    fn dec_detached_page_ref(&mut self, pk: BasePageKey) {
+        if let Some(cnt) = self.detached_page_refcounts.get_mut(&pk) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                self.detached_page_refcounts.remove(&pk);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_live_owned_page(&self, pk: BasePageKey) -> bool {
+        self.page_refcounts.get(&pk).copied().unwrap_or(0)
+            > self.detached_page_refcounts.get(&pk).copied().unwrap_or(0)
+    }
+
     #[inline]
     fn owned_page_count(&self) -> usize {
         self.page_refcounts.len()
@@ -541,6 +563,7 @@ impl RingInner {
             {
                 let detached = self.detached_pins.swap_remove(i);
                 for pk in detached.page_keys {
+                    self.dec_detached_page_ref(pk);
                     self.dec_page_ref(pk);
                 }
             } else {
@@ -567,6 +590,9 @@ impl RingInner {
         let page_keys: Vec<BasePageKey> =
             old.segments.iter().map(base_page_key_for_slice).collect();
         if old.is_pinned() || Arc::strong_count(&old.segments) > 1 {
+            for &pk in &page_keys {
+                self.inc_detached_page_ref(pk);
+            }
             self.detached_pins.push(DetachedEntry {
                 active_dma_pins: old.active_dma_pins,
                 segments_weak: Arc::downgrade(&old.segments),
@@ -896,6 +922,7 @@ impl Tier0DramRing {
                 eviction_queue: VecDeque::new(),
                 detached_pins: Vec::new(),
                 page_refcounts: HashMap::new(),
+                detached_page_refcounts: HashMap::new(),
                 reserved_new_pages: 0,
                 used_reserved_bytes: 0,
                 spill_index: HashMap::new(),
@@ -1762,7 +1789,7 @@ impl Tier0DramRing {
                     && let Some(wbuf) = self.pool.try_alloc_from_existing_slabs(
                         self.hop_channel,
                         class,
-                        |sr, pg| inner.page_refcounts.contains_key(&(sr, pg)),
+                        |sr, pg| inner.is_live_owned_page((sr, pg)),
                     )
                 {
                     let pk = base_page_key_for_mut(&wbuf);
@@ -1838,7 +1865,6 @@ impl Tier0DramRing {
             off += chunk_len;
         }
 
-        let mut surplus_drops: Vec<FixedBufSlice> = Vec::new();
         let outcome = {
             let mut inner = self.inner.lock();
             inner.prune_detached_pins();
@@ -1929,15 +1955,12 @@ impl Tier0DramRing {
                         .expect("dma_pins == 1 verified under inner.lock()");
                     reusable_muts.push(wbuf);
                 } else {
-                    inner.dec_page_ref(base_page_key_for_slice(&seg));
-                    surplus_drops.push(seg);
+                    // Drop the segment strictly before decrementing `page_refcounts` so
+                    // lock-free observers never see a transient page-count undercount.
+                    let pk = base_page_key_for_slice(&seg);
+                    drop(seg);
+                    inner.dec_page_ref(pk);
                 }
-            }
-
-            if missing_classes > 0 {
-                // Dedicated pool under `_wg`: release exclusive surplus pages now so `pool.alloc`
-                // below claims them deterministically.
-                surplus_drops.clear();
             }
 
             let mut new_segs: Vec<FixedBufSlice> = Vec::with_capacity(needed_segs.len());
@@ -2007,7 +2030,6 @@ impl Tier0DramRing {
                 trigger_bg,
             }
         };
-        drop(surplus_drops);
         Ok(outcome)
     }
 
@@ -2669,7 +2691,7 @@ fn build_super_region_dma_regions(
                 } {
                     Ok(mr) => mr,
                     Err(err) => {
-                        tracing::debug!(
+                        tracing::warn!(
                             super_region_id = idx,
                             len,
                             error = %err,

@@ -173,10 +173,15 @@ impl StagedStream {
     }
 }
 
-const MAX_STAGED_CHUNK_KV_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_BYTES_PER_PEER: usize = 128 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER: usize = 32;
 const MAX_STAGED_CHUNK_KV_STREAMS: usize = 64;
+const MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES: usize = zulufs_common::TINY_KV_MAX_BYTES;
+const CHUNK_KV_STAGING_IDLE_TTL: Duration = Duration::from_secs(5);
 const INITIAL_STAGED_CHUNK_KV_CAP: usize = 8 * 1024 * 1024;
 const MAX_BATCH_INLINE_CHUNK_KV_BYTES: usize = 512 * 1024;
+const MAX_CHUNK_KV_BATCH_GET_ITEMS: usize = 1024;
 
 type ChunkKvStageKey = (u128, zulufs_common::ChunkKvKey, u64);
 
@@ -193,14 +198,26 @@ fn chunk_kv_staging_admits(
     stage_key: &ChunkKvStageKey,
     total_len: usize,
 ) -> bool {
-    let (active_streams, cur_bytes) = staging
-        .iter()
-        .filter(|(k, _)| *k != stage_key)
-        .fold((0usize, 0usize), |(cnt, bytes), (_, v)| {
-            (cnt + 1, bytes.saturating_add(v.total_len))
-        });
+    let peer = stage_key.0;
+    let mut active_streams = 0usize;
+    let mut cur_bytes = 0usize;
+    let mut peer_streams = 0usize;
+    let mut peer_bytes = 0usize;
+    for (k, v) in staging {
+        if k == stage_key {
+            continue;
+        }
+        active_streams += 1;
+        cur_bytes = cur_bytes.saturating_add(v.total_len);
+        if k.0 == peer {
+            peer_streams += 1;
+            peer_bytes = peer_bytes.saturating_add(v.total_len);
+        }
+    }
     active_streams < MAX_STAGED_CHUNK_KV_STREAMS
         && cur_bytes.saturating_add(total_len) <= MAX_STAGED_CHUNK_KV_BYTES
+        && peer_streams < MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER
+        && peer_bytes.saturating_add(total_len) <= MAX_STAGED_CHUNK_KV_BYTES_PER_PEER
 }
 
 struct StagedSpillRead {
@@ -2114,6 +2131,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             let stage_key = (ctx.peer_instance_id, req.key, req.stream_id.unwrap_or(0));
             let single_window_commit = off == 0 && req.commit_final == Some(true);
+            if !single_window_commit
+                && req.commit_final != Some(true)
+                && slice_len < MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES
+            {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut non-final window len {slice_len} < minimum {MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES}"
+                )));
+            }
             Some((total_len, off, stage_key, single_window_commit))
         } else {
             None
@@ -2145,7 +2170,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let mut staging = self.chunk_kv_staging.lock();
                 let now = Instant::now();
                 staging.retain(|_, v| {
-                    now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL
+                    now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
                 });
                 if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
                     return Err(ZulufsError::Busy(
@@ -2164,7 +2189,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .rma
                     .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
                     .await?;
-                Bytes::from_owner(filled.freeze_len(slice_len)?)
+                // Copy out and immediately release `target.pool()` `ClientHop1` buffer so
+                // `put_or_spill_with_ttl` / `alloc_ephemeral_write_buf` cannot self-deadlock
+                // waiting on the very `ClientHop1` page held by this request.
+                Bytes::copy_from_slice(&filled[..slice_len])
             } else {
                 let mut out = Vec::with_capacity(slice_len);
                 let mut off = 0u32;
@@ -2204,7 +2232,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let mut staging = self.chunk_kv_staging.lock();
                 let now = Instant::now();
                 staging.retain(|_, v| {
-                    now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL
+                    now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
                 });
 
                 if off == 0 {
@@ -2677,6 +2705,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     async fn handle_chunk_kv_batch_get(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: ChunkKvBatchGetReq = zulufs_common::decode_compact(&payload)?;
+        if req.items.len() > MAX_CHUNK_KV_BATCH_GET_ITEMS {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ChunkKvBatchGet item count {} exceeds maximum {MAX_CHUNK_KV_BATCH_GET_ITEMS}",
+                req.items.len()
+            )));
+        }
         let item_inline_cap = req
             .max_item_len
             .map_or(zulufs_common::TINY_KV_MAX_BYTES, |m| {

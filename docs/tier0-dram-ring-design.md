@@ -61,3 +61,9 @@ Optional per-entry `ttl_ms: Option<u64>` is propagated across every layer:
   - `--chunk-kv-max-ttl-ms <ms>` (default `86400000`, 24 h): storage daemon max `ttl_ms` ceiling.
 - `zulufs-mount`:
   - `--chunk-kv-max-ttl-ms <ms>` (default `86400000`, 24 h): Mount Daemon max `ttl_ms` ceiling enforced on `USRBIO Session` `ChunkKvPut` requests.
+
+## 5. Rollout & Wire Compatibility
+
+- **Storage / Client coordinated cutover (pre-1.0 `v0.1.0`)**: `COMPACT_CODEC_VERSION_V1` (`0x01`) encodes RPC payloads positionally without field tags. Because `ChunkKvPutReq` / `ChunkKvPutResp` / `ChunkKvGetResp` / `ChunkKvBatchGetReq` gained new fields (`stream_id`, `expected_xxh3_64`, `ttl_ms`, `effective_ttl_ms`, `xxh3_64_digest`, `max_item_len`), upgrade `zulufs-storage` and `ChunkKvClient` / `zulufs-mount` together rather than mixing pre- and post-PR #25 binaries.
+- **USRBIO daemon-before-client order**: Upgrade `zulufs-mount` before any USRBIO client emitting `SQE_FLAG_CHUNK_KV_HAS_TTL`, because older daemons ignore `sqe.offset` and truncate upper `sqe.flags` bits.
+- **Non-tripping `Busy` spillover semantics**: Under `replicas = 1`, when the primary HRW target returns transient `Busy` past `window0_busy_max_wait`, writes/reads/deletes spill over to the next healthy HRW candidate (`replicas.clamp(1, 3) + 2`). This is tailored for immutable content-addressed prefix hashes (`ADR-0005`); mutating or deleting an existing key while the primary is transiently `Busy` may expose a stale copy on the primary until TTL expiry or eviction.
