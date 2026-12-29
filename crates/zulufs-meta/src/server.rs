@@ -706,6 +706,32 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.verify_writer_handle(req).await?)
             }
+            RpcOpCode::NsUnlinkChecked => {
+                let req: zulufs_common::CheckedUnlinkReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.req.parent.home_shard()));
+                self.ns_for_shard(sh)?.unlink_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsRmdirChecked => {
+                let req: zulufs_common::CheckedRmdirReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.req.parent.home_shard()));
+                self.ns_for_shard(sh)?.rmdir_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsRenameChecked => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                self.ns_for_shard(target_shard)?.rename_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsSealAndAtomicRenameChecked => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .seal_and_atomic_rename_checked(req)
+                        .await?,
+                )
+            }
             RpcOpCode::RdmaExchangeQp => Err(ZulufsError::RdmaUnavailable(
                 "MetaServer serves control-plane RPCs over the TCP Control lane (ADR-0004)".into(),
             )),

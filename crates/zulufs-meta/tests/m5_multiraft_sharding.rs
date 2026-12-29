@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use zulufs_common::{
-    CreateReq, FreezeSubrangeReq, GetDirMetaReq, GetDirQuotaReq, GetattrReq, HomeShardId, InodeId,
-    LinkReq, LookupReq, MkdirReq, PreShardDirReq, PurgeTrashReq, ReaddirReq, RenameReq,
-    RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq, SplitDirSubrangeReq,
-    UnlinkReq, ZulufsError, dir_name_hash16,
+    CheckedRenameReq, CreateReq, CrossShardRenameAction, CrossShardRenameCommitReq, ExpectedDentry,
+    FreezeSubrangeReq, GetDirMetaReq, GetDirQuotaReq, GetattrReq, HomeShardId, InodeId, LinkReq,
+    LookupReq, MkdirReq, PreShardDirReq, PurgeTrashReq, ReaddirReq, RenameReq, RestoreTrashReq,
+    RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, UnlinkReq,
+    ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::MemoryEngine;
 use zulufs_meta::{MetaServer, MetaServerConfig, NamespaceConfig};
@@ -424,6 +425,118 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .expect("dst present")
         .inode_id,
         created_on_s1.attr.inode_id
+    );
+
+    // 6b. Cross-shard sticky-bit atomic checks (`rename_checked` + direct `InstallDstChecked`).
+    let _ = s0
+        .setattr(SetattrReq {
+            inode_id: hot,
+            mode: Some(0o1777),
+            uid: Some(0),
+            gid: Some(0),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chmod hot 01777");
+    let mut xs_src_left = "xs_src_l_0".to_owned();
+    let mut sl = 0u32;
+    while dir_name_hash16(xs_src_left.as_bytes()) > 0x7FFF {
+        sl += 1;
+        xs_src_left = format!("xs_src_l_{sl}");
+    }
+    let mut xs_dst_right = "xs_dst_r_0".to_owned();
+    let mut dr = 0u32;
+    while dir_name_hash16(xs_dst_right.as_bytes()) < 0x8000 {
+        dr += 1;
+        xs_dst_right = format!("xs_dst_r_{dr}");
+    }
+    let attacker_s0 = s0
+        .create(CreateReq {
+            parent: hot,
+            name: xs_src_left.clone(),
+            mode: 0o644,
+            uid: 2000,
+            gid: 2000,
+            session_id: 101,
+            handle_id: 9101,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create attacker src on shard 0")
+        .attr;
+    let victim_s1 = s1
+        .create(CreateReq {
+            parent: hot,
+            name: xs_dst_right.clone(),
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            session_id: 101,
+            handle_id: 9102,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create victim dst on shard 1")
+        .attr;
+    let xs_err = s0
+        .rename_checked(CheckedRenameReq {
+            req: RenameReq {
+                src_parent: hot,
+                src_name: xs_src_left.clone(),
+                dst_parent: hot,
+                dst_name: xs_dst_right.clone(),
+            },
+            caller_uid: 2000,
+            expected_src_inode: attacker_s0.inode_id,
+            expected_dst: ExpectedDentry::Absent,
+        })
+        .await
+        .expect_err("cross-shard sticky rename_checked must deny overwrite");
+    assert!(
+        matches!(xs_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for cross-shard sticky rename, got {xs_err:?}"
+    );
+    let direct_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDstChecked {
+                intent_id: 999_001,
+                dst_parent: hot,
+                dst_name: xs_dst_right.clone(),
+                entry: zulufs_common::DirEntry {
+                    inode_id: attacker_s0.inode_id,
+                    file_type: zulufs_common::FileType::Regular,
+                    name: xs_dst_right.clone().into(),
+                },
+                caller_uid: 2000,
+                expected_dst: ExpectedDentry::Absent,
+            },
+        })
+        .await
+        .expect_err("direct InstallDstChecked must reject stale ExpectedDentry::Absent");
+    assert!(
+        matches!(
+            &direct_err,
+            ZulufsError::LockConflict(m) if m.starts_with("DENTRY_GUARD_MISMATCH:")
+        ) || matches!(&direct_err, ZulufsError::PermissionDenied(_)),
+        "expected guard mismatch or PermissionDenied, got {direct_err:?}"
+    );
+    assert_eq!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_dst_right,
+        })
+        .await
+        .expect("lookup untouched victim")
+        .attr
+        .expect("victim still present")
+        .inode_id,
+        victim_s1.inode_id
     );
 
     // 7. Cross-shard `link` of Shard 1 inode into Shard 0 partition!

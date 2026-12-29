@@ -33,8 +33,8 @@ use zulufs_client::{
     with_detached_dma_recorder, with_dma_barrier_registrar, with_peer_recorder,
 };
 use zulufs_common::{
-    DEFAULT_CHUNK_KV_MAX_TTL_MS, FileType, InodeAttr, InodeId, InodeTruncateFence, Result,
-    ZulufsError,
+    DEFAULT_CHUNK_KV_MAX_TTL_MS, ExpectedDentry, FileType, InodeAttr, InodeId, InodeTruncateFence,
+    Result, ZulufsError,
 };
 use zulufs_transport::ExternalRmaSlice;
 use zulufs_usrbio::{
@@ -128,6 +128,10 @@ fn check_sticky_delete(
         )));
     }
     Ok(())
+}
+
+fn is_dentry_guard_mismatch(err: &ZulufsError) -> bool {
+    matches!(err, ZulufsError::LockConflict(msg) if msg.starts_with("DENTRY_GUARD_MISMATCH:"))
 }
 
 /// Derives `(uid, gid, mode)` for a newly created directory, regular file, or symlink using
@@ -1597,235 +1601,296 @@ impl UsrbioClientBridge {
                 tmp_path,
                 dst_path,
             } => {
-                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (tmp_parent, tmp_parent_attr, tmp_name, _) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(
-                        root_ino,
-                        &tmp_path,
-                        prefix.as_deref(),
-                        |d| check_inode_access(ctx, d, POSIX_X),
-                    )
-                    .await?;
-                let (dst_parent, dst_parent_attr, dst_name, _) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(
-                        root_ino,
-                        &dst_path,
-                        prefix.as_deref(),
-                        |d| check_inode_access(ctx, d, POSIX_X),
-                    )
-                    .await?;
-                check_inode_access(ctx, &tmp_parent_attr, POSIX_W | POSIX_X)?;
-                check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
-                let tmp_attr = self.client.lookup(tmp_parent, &tmp_name).await?;
-                if tmp_attr.file_type == FileType::Directory {
-                    return Err(ZulufsError::IsADirectory(tmp_path));
-                }
-                if tmp_attr.file_type != FileType::Regular {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "'{tmp_path}' is not a regular file"
-                    )));
-                }
-                check_sticky_delete(ctx, &tmp_parent_attr, &tmp_attr)?;
-                if (dst_parent_attr.mode & S_ISVTX) != 0
-                    && ctx.peer_uid != 0
-                    && ctx.peer_uid != dst_parent_attr.uid
-                {
-                    match self.client.lookup(dst_parent, &dst_name).await {
-                        Ok(dst_attr) => check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?,
-                        Err(ZulufsError::EntryNotFound(_)) => {}
+                let mut sealed_res = None;
+                for attempt in 0..4u8 {
+                    let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                    let (tmp_parent, tmp_parent_attr, tmp_name, _) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &tmp_path,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    let (dst_parent, dst_parent_attr, dst_name, _) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &dst_path,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    check_inode_access(ctx, &tmp_parent_attr, POSIX_W | POSIX_X)?;
+                    check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
+                    let tmp_attr = self.client.lookup(tmp_parent, &tmp_name).await?;
+                    if tmp_attr.file_type == FileType::Directory {
+                        return Err(ZulufsError::IsADirectory(tmp_path));
+                    }
+                    if tmp_attr.file_type != FileType::Regular {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "'{tmp_path}' is not a regular file"
+                        )));
+                    }
+                    check_sticky_delete(ctx, &tmp_parent_attr, &tmp_attr)?;
+                    let expected_dst = match self.client.lookup(dst_parent, &dst_name).await {
+                        Ok(dst_attr) => {
+                            check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?;
+                            ExpectedDentry::Inode(dst_attr.inode_id)
+                        }
+                        Err(ZulufsError::EntryNotFound(_)) => ExpectedDentry::Absent,
+                        Err(e) => return Err(e),
+                    };
+                    let sid = ctx.session_id;
+                    let (fh, was_unreadable) = {
+                        let mut t = self.tables.lock();
+                        match t.handles.get(&sid).and_then(|m| m.get(&handle_id)) {
+                            None => {
+                                return Err(ZulufsError::StaleHandle(format!(
+                                    "unknown USRBIO handle {handle_id}"
+                                )));
+                            }
+                            Some(fh) if !fh.writable => {
+                                return Err(ZulufsError::PermissionDenied(format!(
+                                    "USRBIO handle {handle_id} is not open for writing"
+                                )));
+                            }
+                            Some(fh) if fh.inode_id != tmp_attr.inode_id => {
+                                return Err(ZulufsError::InvalidArgument(format!(
+                                    "USRBIO handle {handle_id} inode {:?} does not match tmp_path '{tmp_path}' inode {:?}",
+                                    fh.inode_id, tmp_attr.inode_id
+                                )));
+                            }
+                            Some(_) => {}
+                        }
+                        if !t.begin_in_flight(sid) {
+                            return Err(ZulufsError::TransportClosed(format!(
+                                "USRBIO session {sid} already closed"
+                            )));
+                        }
+                        let fh = t
+                            .handles
+                            .get_mut(&sid)
+                            .and_then(|m| m.remove(&handle_id))
+                            .expect("handle validated under tables lock");
+                        let unreadable = t.clear_handle_unreadable(sid, handle_id);
+                        (fh, unreadable)
+                    };
+
+                    // Un-aborted spawn with `InFlightGuard` so `EPOLLHUP` mid-seal never races with
+                    // `on_session_closed` or leaks `writer_count` (`R6 P2-1`, R1 Part B P1 #2).
+                    let client = Arc::clone(&self.client);
+                    let tables = Arc::clone(&self.tables);
+                    let caller_uid = ctx.peer_uid;
+                    let expected_tmp_inode = tmp_attr.inode_id;
+                    let (tx, rx) = oneshot::channel();
+                    tokio::spawn(async move {
+                        struct SealInFlightGuard {
+                            tables: Arc<Mutex<PerSessionTables>>,
+                            sid: u64,
+                        }
+                        impl Drop for SealInFlightGuard {
+                            fn drop(&mut self) {
+                                self.tables.lock().finish_in_flight(self.sid);
+                            }
+                        }
+                        let _guard = SealInFlightGuard {
+                            tables: Arc::clone(&tables),
+                            sid,
+                        };
+
+                        let res = client
+                            .seal_and_atomic_rename_checked_with_origin(
+                                &fh,
+                                tmp_parent,
+                                &tmp_name,
+                                dst_parent,
+                                &dst_name,
+                                caller_uid,
+                                expected_tmp_inode,
+                                expected_dst,
+                                MutationOrigin::Usrbio,
+                            )
+                            .await;
+                        if res.is_err() {
+                            // On failure, re-insert handle ONLY if session is alive & caller still waiting!
+                            let closed = {
+                                let mut t = tables.lock();
+                                if t.closed_sessions.contains(&sid) || tx.is_closed() {
+                                    true
+                                } else {
+                                    t.handles
+                                        .entry(sid)
+                                        .or_default()
+                                        .insert(handle_id, fh.clone());
+                                    if was_unreadable {
+                                        t.unreadable_handles
+                                            .entry(sid)
+                                            .or_default()
+                                            .insert(handle_id);
+                                    }
+                                    false
+                                }
+                            };
+                            if closed {
+                                let _ = client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
+                            }
+                        }
+                        let _ = tx.send(res);
+                    });
+                    match rx
+                        .await
+                        .map_err(|_| ZulufsError::TransportClosed("seal task dropped".into()))?
+                    {
+                        Ok(attr) => {
+                            sealed_res = Some(attr);
+                            break;
+                        }
+                        Err(e) if is_dentry_guard_mismatch(&e) && attempt + 1 < 4 => continue,
                         Err(e) => return Err(e),
                     }
                 }
-                let sid = ctx.session_id;
-                let (fh, was_unreadable) = {
-                    let mut t = self.tables.lock();
-                    match t.handles.get(&sid).and_then(|m| m.get(&handle_id)) {
-                        None => {
-                            return Err(ZulufsError::StaleHandle(format!(
-                                "unknown USRBIO handle {handle_id}"
-                            )));
-                        }
-                        Some(fh) if !fh.writable => {
-                            return Err(ZulufsError::PermissionDenied(format!(
-                                "USRBIO handle {handle_id} is not open for writing"
-                            )));
-                        }
-                        Some(fh) if fh.inode_id != tmp_attr.inode_id => {
-                            return Err(ZulufsError::InvalidArgument(format!(
-                                "USRBIO handle {handle_id} inode {:?} does not match tmp_path '{tmp_path}' inode {:?}",
-                                fh.inode_id, tmp_attr.inode_id
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                    if !t.begin_in_flight(sid) {
-                        return Err(ZulufsError::TransportClosed(format!(
-                            "USRBIO session {sid} already closed"
-                        )));
-                    }
-                    let fh = t
-                        .handles
-                        .get_mut(&sid)
-                        .and_then(|m| m.remove(&handle_id))
-                        .expect("handle validated under tables lock");
-                    let unreadable = t.clear_handle_unreadable(sid, handle_id);
-                    (fh, unreadable)
-                };
-
-                // Un-aborted spawn with `InFlightGuard` so `EPOLLHUP` mid-seal never races with
-                // `on_session_closed` or leaks `writer_count` (`R6 P2-1`, R1 Part B P1 #2).
-                let client = Arc::clone(&self.client);
-                let tables = Arc::clone(&self.tables);
-                let (tx, rx) = oneshot::channel();
-                tokio::spawn(async move {
-                    struct SealInFlightGuard {
-                        tables: Arc<Mutex<PerSessionTables>>,
-                        sid: u64,
-                    }
-                    impl Drop for SealInFlightGuard {
-                        fn drop(&mut self) {
-                            self.tables.lock().finish_in_flight(self.sid);
-                        }
-                    }
-                    let _guard = SealInFlightGuard {
-                        tables: Arc::clone(&tables),
-                        sid,
-                    };
-
-                    let res = client
-                        .seal_and_atomic_rename_with_origin(
-                            &fh,
-                            tmp_parent,
-                            &tmp_name,
-                            dst_parent,
-                            &dst_name,
-                            MutationOrigin::Usrbio,
-                        )
-                        .await;
-                    if res.is_err() {
-                        // On failure, re-insert handle ONLY if session is alive & caller still waiting!
-                        let closed = {
-                            let mut t = tables.lock();
-                            if t.closed_sessions.contains(&sid) || tx.is_closed() {
-                                true
-                            } else {
-                                t.handles
-                                    .entry(sid)
-                                    .or_default()
-                                    .insert(handle_id, fh.clone());
-                                if was_unreadable {
-                                    t.unreadable_handles
-                                        .entry(sid)
-                                        .or_default()
-                                        .insert(handle_id);
-                                }
-                                false
-                            }
-                        };
-                        if closed {
-                            let _ = client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
-                        }
-                    }
-                    let _ = tx.send(res);
-                });
-                let attr = rx
-                    .await
-                    .map_err(|_| ZulufsError::TransportClosed("seal task dropped".into()))??;
+                let attr = sealed_res.ok_or_else(|| {
+                    ZulufsError::LockConflict("seal retry budget exhausted".into())
+                })?;
                 Ok(UsrbioResponse::Sealed {
                     inode_id: attr.inode_id,
                     size: attr.size,
                 })
             }
             UsrbioRequest::Unlink { path } => {
-                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, parent_attr, leaf, _) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
-                        check_inode_access(ctx, d, POSIX_X)
-                    })
-                    .await?;
-                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
-                let target_attr = self.client.lookup(parent_ino, &leaf).await?;
-                check_sticky_delete(ctx, &parent_attr, &target_attr)?;
-                self.client
-                    .unlink_with_origin(
-                        parent_ino,
-                        &leaf,
-                        Some(target_attr.inode_id),
-                        MutationOrigin::Usrbio,
-                    )
-                    .await?;
-                Ok(UsrbioResponse::Empty)
-            }
-            UsrbioRequest::Rmdir { path } => {
-                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, parent_attr, leaf, _) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
-                        check_inode_access(ctx, d, POSIX_X)
-                    })
-                    .await?;
-                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
-                let target_attr = self.client.lookup(parent_ino, &leaf).await?;
-                check_sticky_delete(ctx, &parent_attr, &target_attr)?;
-                self.client
-                    .rmdir_with_origin(
-                        parent_ino,
-                        &leaf,
-                        Some(target_attr.inode_id),
-                        MutationOrigin::Usrbio,
-                    )
-                    .await?;
-                Ok(UsrbioResponse::Empty)
-            }
-            UsrbioRequest::Rename { src, dst } => {
-                let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (src_parent, src_parent_attr, src_name, _) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(root_ino, &src, prefix.as_deref(), |d| {
-                        check_inode_access(ctx, d, POSIX_X)
-                    })
-                    .await?;
-                let (dst_parent, dst_parent_attr, dst_name, dst_depth) = self
-                    .client
-                    .resolve_parent_sandboxed_with_check(root_ino, &dst, prefix.as_deref(), |d| {
-                        check_inode_access(ctx, d, POSIX_X)
-                    })
-                    .await?;
-                check_inode_access(ctx, &src_parent_attr, POSIX_W | POSIX_X)?;
-                check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
-                let src_attr = self.client.lookup(src_parent, &src_name).await?;
-                check_sticky_delete(ctx, &src_parent_attr, &src_attr)?;
-                if src_attr.file_type == FileType::Directory && src_parent != dst_parent {
-                    check_inode_access(ctx, &src_attr, POSIX_W)?;
-                }
-                if (dst_parent_attr.mode & S_ISVTX) != 0
-                    && ctx.peer_uid != 0
-                    && ctx.peer_uid != dst_parent_attr.uid
-                {
-                    match self.client.lookup(dst_parent, &dst_name).await {
-                        Ok(dst_attr) => check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?,
-                        Err(ZulufsError::EntryNotFound(_)) => {}
+                for attempt in 0..4u8 {
+                    let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                    let (parent_ino, parent_attr, leaf, _) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &path,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                    let target_attr = self.client.lookup(parent_ino, &leaf).await?;
+                    check_sticky_delete(ctx, &parent_attr, &target_attr)?;
+                    match self
+                        .client
+                        .unlink_checked_with_origin(
+                            parent_ino,
+                            &leaf,
+                            ctx.peer_uid,
+                            target_attr.inode_id,
+                            MutationOrigin::Usrbio,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(UsrbioResponse::Empty),
+                        Err(e) if is_dentry_guard_mismatch(&e) && attempt + 1 < 4 => continue,
                         Err(e) => return Err(e),
                     }
                 }
-                if src_attr.file_type == FileType::Symlink {
-                    let target = self.client.readlink(src_attr.inode_id).await?;
-                    validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
+                Err(ZulufsError::LockConflict(
+                    "unlink retry budget exhausted".into(),
+                ))
+            }
+            UsrbioRequest::Rmdir { path } => {
+                for attempt in 0..4u8 {
+                    let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                    let (parent_ino, parent_attr, leaf, _) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &path,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                    let target_attr = self.client.lookup(parent_ino, &leaf).await?;
+                    check_sticky_delete(ctx, &parent_attr, &target_attr)?;
+                    match self
+                        .client
+                        .rmdir_checked_with_origin(
+                            parent_ino,
+                            &leaf,
+                            ctx.peer_uid,
+                            target_attr.inode_id,
+                            MutationOrigin::Usrbio,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(UsrbioResponse::Empty),
+                        Err(e) if is_dentry_guard_mismatch(&e) && attempt + 1 < 4 => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
-                self.client
-                    .rename_with_origin(
-                        src_parent,
-                        &src_name,
-                        dst_parent,
-                        &dst_name,
-                        Some(src_attr.inode_id),
-                        MutationOrigin::Usrbio,
-                    )
-                    .await?;
-                Ok(UsrbioResponse::Empty)
+                Err(ZulufsError::LockConflict(
+                    "rmdir retry budget exhausted".into(),
+                ))
+            }
+            UsrbioRequest::Rename { src, dst } => {
+                for attempt in 0..4u8 {
+                    let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
+                    let (src_parent, src_parent_attr, src_name, _) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &src,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    let (dst_parent, dst_parent_attr, dst_name, dst_depth) = self
+                        .client
+                        .resolve_parent_sandboxed_with_check(
+                            root_ino,
+                            &dst,
+                            prefix.as_deref(),
+                            |d| check_inode_access(ctx, d, POSIX_X),
+                        )
+                        .await?;
+                    check_inode_access(ctx, &src_parent_attr, POSIX_W | POSIX_X)?;
+                    check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
+                    let src_attr = self.client.lookup(src_parent, &src_name).await?;
+                    check_sticky_delete(ctx, &src_parent_attr, &src_attr)?;
+                    if src_attr.file_type == FileType::Directory && src_parent != dst_parent {
+                        check_inode_access(ctx, &src_attr, POSIX_W)?;
+                    }
+                    let expected_dst = match self.client.lookup(dst_parent, &dst_name).await {
+                        Ok(dst_attr) => {
+                            check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?;
+                            ExpectedDentry::Inode(dst_attr.inode_id)
+                        }
+                        Err(ZulufsError::EntryNotFound(_)) => ExpectedDentry::Absent,
+                        Err(e) => return Err(e),
+                    };
+                    if src_attr.file_type == FileType::Symlink {
+                        let target = self.client.readlink(src_attr.inode_id).await?;
+                        validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
+                    }
+                    match self
+                        .client
+                        .rename_checked_with_origin(
+                            src_parent,
+                            &src_name,
+                            dst_parent,
+                            &dst_name,
+                            ctx.peer_uid,
+                            src_attr.inode_id,
+                            expected_dst,
+                            MutationOrigin::Usrbio,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(UsrbioResponse::Empty),
+                        Err(e) if is_dentry_guard_mismatch(&e) && attempt + 1 < 4 => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(ZulufsError::LockConflict(
+                    "rename retry budget exhausted".into(),
+                ))
             }
             UsrbioRequest::Symlink { target, link_path } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;

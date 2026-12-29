@@ -1808,13 +1808,19 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
         assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 1), 0);
         assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 2), 0);
 
-        // Submit 3rd read which must park in timed `acquire_read_slab()` with zero work permits.
+        // Submit 2 reads (matching `max_inflight_work_per_listener = 2`) that must park in timed
+        // `acquire_read_slab()` with zero work permits.
         submit_pread(3);
+        submit_pread(4);
         let _ = parked_tx.send(());
 
-        let cqe3 = wait_cqe(Duration::from_secs(3));
-        assert_eq!(cqe3.req_id, 3);
-        assert_eq!(cqe3.status_errno, libc::ETIMEDOUT);
+        let mut timed_out = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let cqe = wait_cqe(Duration::from_secs(3));
+            timed_out.insert(cqe.req_id, cqe.status_errno);
+        }
+        assert_eq!(timed_out.get(&3), Some(&libc::ETIMEDOUT));
+        assert_eq!(timed_out.get(&4), Some(&libc::ETIMEDOUT));
     });
 
     fn wait_pread_ok(
@@ -1915,6 +1921,135 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     })
     .await
     .unwrap();
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_disconnects_on_oversized_return_read_tail_without_starving_peers() {
+    use std::io::Read;
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-rr-primary.sock");
+    let sock_a = tmp.path().join("rr-listener-a.sock");
+    let sock_b = tmp.path().join("rr-listener-b.sock");
+
+    let ring = SessionRingConfig {
+        sq_capacity: 8,
+        cq_capacity: 8,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(501))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(502))
+        .expect("bind listener B");
+
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b);
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(daemon.active_session_count(), 1);
+
+    for (label, use_max_u64) in [("u64::MAX", true), ("cap + 1", false)] {
+        let sa = sock_a.clone();
+        let mut attacker = tokio::task::spawn_blocking(move || {
+            let mut stream = StdUnixStream::connect(&sa).expect("attacker connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("set read timeout");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: "/tenant-a".into(),
+                kv_namespace_id: 501,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+            let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(resp.accepted, "attacker handshake rejected: {resp:?}");
+            let layout = ShmLayout::compute(
+                resp.ring_config.sq_capacity,
+                resp.ring_config.cq_capacity,
+                resp.ring_config.read_slab_count,
+                resp.ring_config.write_slab_count,
+                resp.ring_config.slab_size,
+            )
+            .expect("layout");
+            let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+            let bad_tail = if use_max_u64 {
+                u64::MAX
+            } else {
+                u64::from(layout.return_read_ring_cap) + 1
+            };
+            shm.return_read_tail().store(bad_tail, Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let mut buf = [0u8; 16];
+            let read_res = stream.read(&mut buf);
+            (read_res, shm)
+        })
+        .await
+        .unwrap();
+
+        match attacker.0 {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected attacker ({label}) disconnect, read {n} bytes"),
+        }
+        // Keep `shm` alive briefly while verifying daemon session cleanup finishes promptly.
+        let mut dropped = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline {
+            if daemon.active_session_count() == 1 {
+                dropped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped,
+            "corrupted return_read_tail ({label}) session must be disconnected promptly"
+        );
+
+        let cb_check = Arc::clone(&cb);
+        let elapsed = tokio::task::spawn_blocking(move || {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_check
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B remains responsive");
+            assert_eq!(&dst[..n], b"fast-ok");
+            t0.elapsed()
+        })
+        .await
+        .unwrap();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "listener B must not be starved by {label} attacker (got {elapsed:?})"
+        );
+        // Explicitly release attacker's SHM mapping before next iteration.
+        let _ = &mut attacker.1;
+        drop(attacker.1);
+    }
 
     daemon.shutdown().await;
 }

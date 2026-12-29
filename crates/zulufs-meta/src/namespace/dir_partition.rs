@@ -4,14 +4,16 @@
 
 use zulufs_common::{
     CommitPartitionSplitReq, CrossShardOutboxOp, CrossShardRenameAction, CrossShardRenameCommitReq,
-    CrossShardRenameCommitResp, DirMeta, DirectoryPartitionRange, FileType,
+    CrossShardRenameCommitResp, DirMeta, DirectoryPartitionRange, ExpectedDentry, FileType,
     FreezeEmptyPartitionReq, FreezeEmptyPartitionResp, FreezeSubrangeReq, HomeShardId, InodeId,
     InstallPartitionEntriesReq, PreShardDirReq, Result, UnfreezePartitionReq, ZulufsError,
     dir_name_hash16,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
-use crate::namespace::fsm::{NamespaceFsm, validate_name};
+use crate::namespace::fsm::{
+    DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, check_fsm_sticky_delete, validate_name,
+};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
     check_and_charge_quota, mark_rename_dedup_done, rename_dedup_key, retired_quota_bytes,
@@ -424,6 +426,7 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
     target_dir_ino: InodeId,
     partition_shards: Vec<HomeShardId>,
     expected_partition_epoch: u64,
+    caller_uid: Option<u32>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -438,6 +441,20 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
         .get_dentry(cfs.dir_cf, parent, h16, name.as_bytes())
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(name.to_owned()))?;
+    if let Some(uid) = caller_uid {
+        if let Some(parent_attr) = fsm.load_inode(kv, cfs, parent).await?
+            && entry.inode_id.home_shard() == fsm.config().home_shard
+            && let Some(entry_attr) = fsm.load_inode(kv, cfs, entry.inode_id).await?
+        {
+            check_fsm_sticky_delete(uid, &parent_attr, &entry_attr)?;
+        }
+        if entry.inode_id != target_dir_ino {
+            return Err(ZulufsError::LockConflict(format!(
+                "{DENTRY_GUARD_MISMATCH_PREFIX} split rmdir '{name}' target changed ({:?} != {:?})",
+                entry.inode_id, target_dir_ino
+            )));
+        }
+    }
     if entry.inode_id != target_dir_ino || entry.file_type != FileType::Directory {
         return Err(ZulufsError::StaleHandle(
             "split rmdir target changed concurrently".into(),
@@ -525,148 +542,33 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             dst_name,
             entry,
         } => {
-            validate_name(&dst_name)?;
-            if kv
-                .get(cfs.state_cf, &rename_dedup_key(false, intent_id))
-                .await?
-                .is_some()
-            {
-                let resp = CrossShardRenameCommitResp { overwritten: None };
-                return zulufs_common::encode_compact(&resp);
-            }
-            let mut dst_dm = fsm
-                .load_dir_meta(kv, cfs, dst_parent)
-                .await?
-                .ok_or_else(|| {
-                    ZulufsError::EntryNotFound(format!("dst parent {:?} not found", dst_parent))
-                })?;
-            let h16 = dir_name_hash16(dst_name.as_bytes());
-            validate_partition_writable(fsm.config().home_shard, &dst_dm, h16, ts_ms)?;
-
-            let existing = kv
-                .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())
-                .await?;
-            let overwritten = if let Some(ov) = existing {
-                if ov.inode_id == entry.inode_id {
-                    mark_rename_dedup_done(cfs, batch, false, intent_id);
-                    let resp = CrossShardRenameCommitResp { overwritten: None };
-                    return zulufs_common::encode_compact(&resp);
-                }
-                match (entry.file_type, ov.file_type) {
-                    (FileType::Directory, FileType::Directory) => {}
-                    (FileType::Directory, _) => return Err(ZulufsError::NotADirectory(dst_name)),
-                    (_, FileType::Directory) => return Err(ZulufsError::IsADirectory(dst_name)),
-                    _ => {}
-                }
-                let self_shard = fsm.config().home_shard;
-                if ov.file_type == FileType::Directory {
-                    if ov.inode_id.home_shard() == self_shard {
-                        let ov_dm = fsm.load_dir_meta(kv, cfs, ov.inode_id).await?;
-                        if ov_dm
-                            .as_ref()
-                            .is_some_and(|d| d.local_dentry_count > 0 || d.partitions.len() > 1)
-                        {
-                            return Err(ZulufsError::DirectoryNotEmpty(dst_name));
-                        }
-                        let qroot = fsm
-                            .load_inode(kv, cfs, ov.inode_id)
-                            .await?
-                            .and_then(|a| a.quota_root_ino)
-                            .or(dst_dm.quota_root_ino);
-                        batch.delete(cfs.state_cf, &encode_ino_key(b"I/", ov.inode_id));
-                        batch.delete(cfs.state_cf, &encode_ino_key(b"D/", ov.inode_id));
-                        batch.delete(cfs.state_cf, &encode_ino_key(b"O/", ov.inode_id));
-                        batch.delete(cfs.state_cf, &encode_ino_key(b"L/", ov.inode_id));
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, 0, -1)
-                            .await?;
-                        fsm.stage_counters(cfs, batch, &counters)?;
-                    } else {
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        stage_outbox_item(
-                            self_shard,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            ov.inode_id.home_shard(),
-                            CrossShardOutboxOp::DropEmptyPartition {
-                                dir_ino: ov.inode_id,
-                            },
-                        )?;
-                        // Debit overwritten remote directory inode from destination DirQuota (`R2 P1-10`).
-                        check_and_charge_quota(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            dst_dm.quota_root_ino,
-                            0,
-                            -1,
-                        )
-                        .await?;
-                        fsm.stage_counters(cfs, batch, &counters)?;
-                    }
-                } else if ov.inode_id.home_shard() != self_shard {
-                    let mut counters = fsm.load_counters(kv, cfs).await?;
-                    stage_outbox_item(
-                        self_shard,
-                        cfs,
-                        batch,
-                        &mut counters,
-                        ov.inode_id.home_shard(),
-                        CrossShardOutboxOp::DecrementNlink {
-                            inode_id: ov.inode_id,
-                            quota_root_ino: dst_dm.quota_root_ino,
-                        },
-                    )?;
-                    fsm.stage_counters(cfs, batch, &counters)?;
-                } else if let Some(mut ov_attr) = fsm.load_inode(kv, cfs, ov.inode_id).await? {
-                    ov_attr.nlink = ov_attr.nlink.saturating_sub(1);
-                    ov_attr.ctime_ns = now_ns;
-                    if ov_attr.nlink == 0 {
-                        let qroot = ov_attr.quota_root_ino.take().or(dst_dm.quota_root_ino);
-                        fsm.stage_inode(cfs, batch, &ov_attr)?;
-                        retire_unlinked_inode(fsm, kv, cfs, batch, &ov_attr).await?;
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        check_and_charge_quota(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            qroot,
-                            retired_quota_bytes(&ov_attr),
-                            -1,
-                        )
-                        .await?;
-                        fsm.stage_counters(cfs, batch, &counters)?;
-                    } else {
-                        fsm.stage_inode(cfs, batch, &ov_attr)?;
-                    }
-                }
-                Some(ov)
-            } else {
-                dst_dm.local_dentry_count = dst_dm.local_dentry_count.saturating_add(1);
-                None
-            };
-
-            let new_entry = zulufs_common::DirEntry {
-                inode_id: entry.inode_id,
-                file_type: entry.file_type,
-                name: bytes::Bytes::from(dst_name.clone()),
-            };
-            fsm.stage_dentry(cfs, batch, dst_parent, &dst_name, &new_entry);
-            fsm.stage_dir_meta(cfs, batch, dst_parent, &dst_dm)?;
-            if let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await? {
-                pattr.mtime_ns = now_ns;
-                pattr.ctime_ns = now_ns;
-                fsm.stage_inode(cfs, batch, &pattr)?;
-            }
-            mark_rename_dedup_done(cfs, batch, false, intent_id);
-
-            let resp = CrossShardRenameCommitResp { overwritten };
-            zulufs_common::encode_compact(&resp)
+            apply_install_dst(
+                fsm, kv, cfs, batch, intent_id, dst_parent, dst_name, entry, None, ts_ms, now_ns,
+            )
+            .await
+        }
+        CrossShardRenameAction::InstallDstChecked {
+            intent_id,
+            dst_parent,
+            dst_name,
+            entry,
+            caller_uid,
+            expected_dst,
+        } => {
+            apply_install_dst(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                intent_id,
+                dst_parent,
+                dst_name,
+                entry,
+                Some((caller_uid, expected_dst)),
+                ts_ms,
+                now_ns,
+            )
+            .await
         }
         CrossShardRenameAction::RemoveSrc {
             intent_id,
@@ -742,4 +644,185 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             zulufs_common::encode_compact(&resp)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_install_dst<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    intent_id: u64,
+    dst_parent: InodeId,
+    dst_name: String,
+    entry: zulufs_common::DirEntry,
+    guard: Option<(u32, ExpectedDentry)>,
+    ts_ms: u64,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    validate_name(&dst_name)?;
+    if kv
+        .get(cfs.state_cf, &rename_dedup_key(false, intent_id))
+        .await?
+        .is_some()
+    {
+        let resp = CrossShardRenameCommitResp { overwritten: None };
+        return zulufs_common::encode_compact(&resp);
+    }
+    let mut dst_dm = fsm
+        .load_dir_meta(kv, cfs, dst_parent)
+        .await?
+        .ok_or_else(|| {
+            ZulufsError::EntryNotFound(format!("dst parent {:?} not found", dst_parent))
+        })?;
+    let h16 = dir_name_hash16(dst_name.as_bytes());
+    validate_partition_writable(fsm.config().home_shard, &dst_dm, h16, ts_ms)?;
+
+    let existing = kv
+        .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())
+        .await?;
+    if let Some((caller_uid, expected_dst)) = guard {
+        match (&existing, expected_dst) {
+            (Some(ov), expected) => {
+                if let Some(dst_parent_attr) = fsm.load_inode(kv, cfs, dst_parent).await?
+                    && ov.inode_id.home_shard() == fsm.config().home_shard
+                    && let Some(ov_attr) = fsm.load_inode(kv, cfs, ov.inode_id).await?
+                {
+                    check_fsm_sticky_delete(caller_uid, &dst_parent_attr, &ov_attr)?;
+                }
+                if expected != ExpectedDentry::Inode(ov.inode_id) {
+                    return Err(ZulufsError::LockConflict(format!(
+                        "{DENTRY_GUARD_MISMATCH_PREFIX} cross-shard rename dst '{dst_name}' changed (actual={:?}, expected={expected:?})",
+                        ov.inode_id
+                    )));
+                }
+            }
+            (None, ExpectedDentry::Absent) => {}
+            (None, ExpectedDentry::Inode(exp)) => {
+                return Err(ZulufsError::LockConflict(format!(
+                    "{DENTRY_GUARD_MISMATCH_PREFIX} cross-shard rename dst '{dst_name}' disappeared (expected={exp:?})"
+                )));
+            }
+        }
+    }
+    let overwritten = if let Some(ov) = existing {
+        if ov.inode_id == entry.inode_id {
+            mark_rename_dedup_done(cfs, batch, false, intent_id);
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            return zulufs_common::encode_compact(&resp);
+        }
+        match (entry.file_type, ov.file_type) {
+            (FileType::Directory, FileType::Directory) => {}
+            (FileType::Directory, _) => return Err(ZulufsError::NotADirectory(dst_name)),
+            (_, FileType::Directory) => return Err(ZulufsError::IsADirectory(dst_name)),
+            _ => {}
+        }
+        let self_shard = fsm.config().home_shard;
+        if ov.file_type == FileType::Directory {
+            if ov.inode_id.home_shard() == self_shard {
+                let ov_dm = fsm.load_dir_meta(kv, cfs, ov.inode_id).await?;
+                if ov_dm
+                    .as_ref()
+                    .is_some_and(|d| d.local_dentry_count > 0 || d.partitions.len() > 1)
+                {
+                    return Err(ZulufsError::DirectoryNotEmpty(dst_name));
+                }
+                let qroot = fsm
+                    .load_inode(kv, cfs, ov.inode_id)
+                    .await?
+                    .and_then(|a| a.quota_root_ino)
+                    .or(dst_dm.quota_root_ino);
+                batch.delete(cfs.state_cf, &encode_ino_key(b"I/", ov.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"D/", ov.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"O/", ov.inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key(b"L/", ov.inode_id));
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, 0, -1).await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            } else {
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                stage_outbox_item(
+                    self_shard,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    ov.inode_id.home_shard(),
+                    CrossShardOutboxOp::DropEmptyPartition {
+                        dir_ino: ov.inode_id,
+                    },
+                )?;
+                // Debit overwritten remote directory inode from destination DirQuota (`R2 P1-10`).
+                check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    dst_dm.quota_root_ino,
+                    0,
+                    -1,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
+        } else if ov.inode_id.home_shard() != self_shard {
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            stage_outbox_item(
+                self_shard,
+                cfs,
+                batch,
+                &mut counters,
+                ov.inode_id.home_shard(),
+                CrossShardOutboxOp::DecrementNlink {
+                    inode_id: ov.inode_id,
+                    quota_root_ino: dst_dm.quota_root_ino,
+                },
+            )?;
+            fsm.stage_counters(cfs, batch, &counters)?;
+        } else if let Some(mut ov_attr) = fsm.load_inode(kv, cfs, ov.inode_id).await? {
+            ov_attr.nlink = ov_attr.nlink.saturating_sub(1);
+            ov_attr.ctime_ns = now_ns;
+            if ov_attr.nlink == 0 {
+                let qroot = ov_attr.quota_root_ino.take().or(dst_dm.quota_root_ino);
+                fsm.stage_inode(cfs, batch, &ov_attr)?;
+                retire_unlinked_inode(fsm, kv, cfs, batch, &ov_attr).await?;
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    qroot,
+                    retired_quota_bytes(&ov_attr),
+                    -1,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            } else {
+                fsm.stage_inode(cfs, batch, &ov_attr)?;
+            }
+        }
+        Some(ov)
+    } else {
+        dst_dm.local_dentry_count = dst_dm.local_dentry_count.saturating_add(1);
+        None
+    };
+
+    let new_entry = zulufs_common::DirEntry {
+        inode_id: entry.inode_id,
+        file_type: entry.file_type,
+        name: bytes::Bytes::from(dst_name.clone()),
+    };
+    fsm.stage_dentry(cfs, batch, dst_parent, &dst_name, &new_entry);
+    fsm.stage_dir_meta(cfs, batch, dst_parent, &dst_dm)?;
+    if let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await? {
+        pattr.mtime_ns = now_ns;
+        pattr.ctime_ns = now_ns;
+        fsm.stage_inode(cfs, batch, &pattr)?;
+    }
+    mark_rename_dedup_done(cfs, batch, false, intent_id);
+
+    let resp = CrossShardRenameCommitResp { overwritten };
+    zulufs_common::encode_compact(&resp)
 }

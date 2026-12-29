@@ -81,6 +81,10 @@ pub enum RpcOpCode {
     NsListInodes = 0x032E,
     NsCrossShardRenameCommit = 0x032F,
     NsVerifyWriterHandle = 0x0330,
+    NsUnlinkChecked = 0x0331,
+    NsRmdirChecked = 0x0332,
+    NsRenameChecked = 0x0333,
+    NsSealAndAtomicRenameChecked = 0x0334,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -179,6 +183,10 @@ impl RpcOpCode {
             0x032E => Some(Self::NsListInodes),
             0x032F => Some(Self::NsCrossShardRenameCommit),
             0x0330 => Some(Self::NsVerifyWriterHandle),
+            0x0331 => Some(Self::NsUnlinkChecked),
+            0x0332 => Some(Self::NsRmdirChecked),
+            0x0333 => Some(Self::NsRenameChecked),
+            0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1039,6 +1047,43 @@ pub struct SealAndAtomicRenameReq {
     pub dst_name: String,
     pub final_size: u64,
     pub observed_truncate_seq: u32,
+}
+
+/// Expected state of a directory entry verified atomically inside the Namespace Raft FSM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpectedDentry {
+    Absent,
+    Inode(InodeId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedUnlinkReq {
+    pub req: UnlinkReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRmdirReq {
+    pub req: RmdirReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRenameReq {
+    pub req: RenameReq,
+    pub caller_uid: u32,
+    pub expected_src_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedSealAndAtomicRenameReq {
+    pub req: SealAndAtomicRenameReq,
+    pub caller_uid: u32,
+    pub expected_tmp_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1915,6 +1960,15 @@ pub enum CrossShardRenameAction {
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+    },
+    /// Appended at end to preserve positional compact codec compatibility for existing variants.
+    InstallDstChecked {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+        caller_uid: u32,
+        expected_dst: ExpectedDentry,
     },
 }
 

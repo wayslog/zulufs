@@ -1758,3 +1758,379 @@ async fn usrbio_chunk_kv_batch_get_skips_oversized_items_for_slab_sized_and_hete
     srv.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_sticky_bit_guards_reject_toctou_races_for_rename_unlink_rmdir_and_seal() {
+    use zulufs_client::{MutationOrigin, ZulufsClient, ZulufsClientConfig};
+    use zulufs_common::{ExpectedDentry, InodeId, KvNamespaceId, ZulufsError};
+    use zulufs_fuse::{UsrbioBridgeConfig, UsrbioClientBridge};
+    use zulufs_meta::{MetaServer, MetaServerConfig, PlacementConfig};
+    use zulufs_usrbio::{
+        ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
+    };
+
+    let tmp = TempDir::new().expect("tmp");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("init meta");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+
+    let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+    tcfg.target_id = TargetId(1);
+    tcfg.direct_io = false;
+    let driver = IoDriver::with_default_portable().expect("driver");
+    let target = Arc::new(
+        StorageTarget::open_with_kv(tcfg, Arc::new(MemoryEngine::new()), driver)
+            .await
+            .expect("open target"),
+    );
+    let srv = StorageRpcServer::start_with_dram_ring(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+    )
+    .await
+    .expect("storage start");
+
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect");
+    let _ = client
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("refresh");
+
+    // Root-owned sticky directory `0o1777`.
+    let sticky = client
+        .mkdir(InodeId::ROOT, "pvc_sticky", 0o1777)
+        .await
+        .expect("mkdir pvc_sticky")
+        .inode_id;
+
+    // 1. Rename TOCTOU: UID 2000 observed `target` as Absent, then UID 1000 created `target`.
+    let (src_fh, attacker_src_attr) = client
+        .create_as(
+            sticky,
+            "src_2000",
+            0o644,
+            2000,
+            2000,
+            None,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("create src_2000");
+    let attacker_src = attacker_src_attr.inode_id;
+    client
+        .close_with_origin(&src_fh, MutationOrigin::Usrbio)
+        .await
+        .expect("close src_2000");
+    let (victim_fh, victim_dst_attr) = client
+        .create_as(
+            sticky,
+            "target",
+            0o644,
+            1000,
+            1000,
+            None,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("create victim target");
+    let victim_dst = victim_dst_attr.inode_id;
+    client
+        .close_with_origin(&victim_fh, MutationOrigin::Usrbio)
+        .await
+        .expect("close victim target");
+    let rename_err = client
+        .rename_checked_with_origin(
+            sticky,
+            "src_2000",
+            sticky,
+            "target",
+            2000,
+            attacker_src,
+            ExpectedDentry::Absent,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("sticky rename TOCTOU must be denied");
+    assert!(
+        matches!(rename_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for sticky rename TOCTOU, got {rename_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "target").await.unwrap().inode_id,
+        victim_dst
+    );
+    assert_eq!(
+        client.lookup(sticky, "src_2000").await.unwrap().inode_id,
+        attacker_src
+    );
+
+    // 2. SealAndAtomicRename TOCTOU: UID 2000 keeps writer handle open on failed seal!
+    let (tmp_fh, tmp_attr) = client
+        .create_as(
+            sticky,
+            "tmp_2000",
+            0o644,
+            2000,
+            2000,
+            None,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("create tmp_2000");
+    let seal_err = client
+        .seal_and_atomic_rename_checked_with_origin(
+            &tmp_fh,
+            sticky,
+            "tmp_2000",
+            sticky,
+            "target",
+            2000,
+            tmp_attr.inode_id,
+            ExpectedDentry::Absent,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("sticky seal TOCTOU must be denied");
+    assert!(
+        matches!(seal_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for sticky seal TOCTOU, got {seal_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "target").await.unwrap().inode_id,
+        victim_dst
+    );
+    // Writer handle remains open and usable after atomic FSM rejection.
+    assert_eq!(
+        client
+            .getattr(tmp_attr.inode_id)
+            .await
+            .unwrap()
+            .writer_count,
+        1
+    );
+    let sealed_ok = client
+        .seal_and_atomic_rename_checked_with_origin(
+            &tmp_fh,
+            sticky,
+            "tmp_2000",
+            sticky,
+            "sealed_2000",
+            2000,
+            tmp_attr.inode_id,
+            ExpectedDentry::Absent,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("seal to uncontested dst succeeds with still-open handle");
+    assert_eq!(sealed_ok.inode_id, tmp_attr.inode_id);
+
+    // 3. Unlink TOCTOU: UID 2000 passes stale inode after UID 1000 replaces name.
+    let stale_file_ino = InodeId::new(zulufs_common::HomeShardId(0), 999_999).expect("stale inode");
+    let unlink_err = client
+        .unlink_checked_with_origin(
+            sticky,
+            "target",
+            2000,
+            stale_file_ino,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("sticky unlink TOCTOU must be denied");
+    assert!(
+        matches!(unlink_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for sticky unlink TOCTOU, got {unlink_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "target").await.unwrap().inode_id,
+        victim_dst
+    );
+
+    // 4. Rmdir TOCTOU: UID 2000 passes stale inode after UID 1000 owns directory.
+    let victim_dir = client
+        .mkdir_as(
+            sticky,
+            "dir_victim",
+            0o755,
+            1000,
+            1000,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("mkdir dir_victim")
+        .inode_id;
+    let rmdir_err = client
+        .rmdir_checked_with_origin(
+            sticky,
+            "dir_victim",
+            2000,
+            stale_file_ino,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("sticky rmdir TOCTOU must be denied");
+    assert!(
+        matches!(rmdir_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for sticky rmdir TOCTOU, got {rmdir_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "dir_victim").await.unwrap().inode_id,
+        victim_dir
+    );
+
+    // 5. Benign same-UID stale ExpectedDentry::Absent returns DENTRY_GUARD_MISMATCH.
+    let (own_fh, own_existing_attr) = client
+        .create_as(
+            sticky,
+            "own_dst",
+            0o644,
+            2000,
+            2000,
+            None,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect("create own_dst");
+    let own_existing = own_existing_attr.inode_id;
+    client
+        .close_with_origin(&own_fh, MutationOrigin::Usrbio)
+        .await
+        .expect("close own_dst");
+    let mismatch_err = client
+        .rename_checked_with_origin(
+            sticky,
+            "src_2000",
+            sticky,
+            "own_dst",
+            2000,
+            attacker_src,
+            ExpectedDentry::Absent,
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("stale ExpectedDentry::Absent for same UID must return mismatch");
+    assert!(
+        matches!(&mismatch_err, ZulufsError::LockConflict(m) if m.starts_with("DENTRY_GUARD_MISMATCH:")),
+        "expected DENTRY_GUARD_MISMATCH, got {mismatch_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "own_dst").await.unwrap().inode_id,
+        own_existing
+    );
+
+    // 6. End-to-end happy paths via UsrbioClientBridge (Rename, SealAndAtomicRename, Unlink, Rmdir).
+    let bridge: Arc<dyn UsrbioBackend> =
+        UsrbioClientBridge::new(Arc::clone(&client), UsrbioBridgeConfig::default());
+    let uid2000 = SessionIsolationCtx {
+        session_id: 2020,
+        client_pid: 2020,
+        peer_uid: 2000,
+        peer_gid: 2000,
+        supplementary_gids: Vec::new(),
+        mount_subpath: "/pvc_sticky".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: true,
+    };
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Rename {
+                src: "/src_2000".into(),
+                dst: "/own_dst".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge rename succeeds");
+    let (h_tmp, _) = match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Create {
+                path: "/bridge_tmp".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge create tmp")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::SealAndAtomicRename {
+                handle_id: h_tmp,
+                tmp_path: "/bridge_tmp".into(),
+                dst_path: "/own_dst".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge seal succeeds");
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Unlink {
+                path: "/own_dst".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge unlink succeeds");
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Mkdir {
+                path: "/own_dir".into(),
+                mode: 0o755,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge mkdir succeeds");
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Rmdir {
+                path: "/own_dir".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("bridge rmdir succeeds");
+
+    client.shutdown();
+    srv.shutdown();
+    meta.shutdown().await;
+}

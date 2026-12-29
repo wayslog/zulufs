@@ -4,9 +4,9 @@
 
 use bytes::Bytes;
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, ChunkAllocMap, ChunkStripeRecord, DirEntry, FileType, FlockMode, InodeAttr,
-    InodeId, OpenFileResp, RenameReq, ReserveChunksResp, Result, UnlinkReq, WriteBufferMode,
-    ZulufsError, dir_name_hash16,
+    CHUNK_SIZE_BYTES, ChunkAllocMap, ChunkStripeRecord, DirEntry, ExpectedDentry, FileType,
+    FlockMode, InodeAttr, InodeId, OpenFileResp, RenameReq, ReserveChunksResp, Result,
+    SealAndAtomicRenameReq, UnlinkReq, WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{
     CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, KvWriteBatch, PurgedInodeDelta, RmwOp,
@@ -14,7 +14,10 @@ use zulufs_kv::{
 };
 
 use crate::namespace::dir_partition::validate_partition_writable;
-use crate::namespace::fsm::{NamespaceFsm, aligned_chunks_ceil, validate_name};
+use crate::namespace::fsm::{
+    DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, check_fsm_sticky_delete,
+    validate_name,
+};
 use crate::namespace::m5_enterprise::{
     check_and_charge_quota, check_and_charge_quota_cached, retired_quota_bytes, stage_outbox_item,
     stage_trash_move,
@@ -225,12 +228,20 @@ async fn apply_truncate_inner<K: KvEngine>(
     Ok(fence)
 }
 
+pub(crate) struct RenameGuard {
+    pub caller_uid: u32,
+    pub expected_src_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: UnlinkReq,
+    checked_guard: Option<(u32, InodeId)>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -246,6 +257,20 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+    if let Some((caller_uid, expected_inode)) = checked_guard {
+        if let Some(parent_attr) = fsm.load_inode(kv, cfs, req.parent).await?
+            && entry.inode_id.home_shard() == fsm.config().home_shard
+            && let Some(target_attr) = fsm.load_inode(kv, cfs, entry.inode_id).await?
+        {
+            check_fsm_sticky_delete(caller_uid, &parent_attr, &target_attr)?;
+        }
+        if entry.inode_id != expected_inode {
+            return Err(ZulufsError::LockConflict(format!(
+                "{DENTRY_GUARD_MISMATCH_PREFIX} unlink '{}' inode changed ({:?} != {:?})",
+                req.name, entry.inode_id, expected_inode
+            )));
+        }
+    }
     if entry.file_type == FileType::Directory {
         return Err(ZulufsError::IsADirectory(req.name));
     }
@@ -321,12 +346,14 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     Ok(Vec::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: RenameReq,
+    guard: Option<RenameGuard>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -340,6 +367,7 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
         &mut counters,
         &mut quota_cache,
         req,
+        guard,
         ts_ms,
         now_ns,
     )
@@ -357,6 +385,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     counters: &mut NamespaceCounters,
     quota_cache: &mut std::collections::HashMap<InodeId, Option<zulufs_common::DirQuota>>,
     req: RenameReq,
+    guard: Option<RenameGuard>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -376,7 +405,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     if let Some(src_dm) = fsm.load_dir_meta(kv, cfs, req.src_parent).await? {
         validate_partition_writable(fsm.config().home_shard, &src_dm, src_h16, ts_ms)?;
     }
-    if req.dst_parent != req.src_parent {
+    let dst_parent_attr_opt = if req.dst_parent != req.src_parent {
         let dst_parent_attr = fsm
             .load_inode(kv, cfs, req.dst_parent)
             .await?
@@ -384,7 +413,10 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         if dst_parent_attr.file_type != FileType::Directory {
             return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
         }
-    }
+        Some(dst_parent_attr)
+    } else {
+        None
+    };
     if let Some(dst_dm) = fsm.load_dir_meta(kv, cfs, req.dst_parent).await? {
         validate_partition_writable(fsm.config().home_shard, &dst_dm, dst_h16, ts_ms)?;
     }
@@ -401,6 +433,42 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     let dst_entry = kv
         .get_dentry(cfs.dir_cf, req.dst_parent, dst_h16, req.dst_name.as_bytes())
         .await?;
+    if let Some(g) = guard {
+        check_fsm_sticky_delete(g.caller_uid, &src_parent_attr, &src_attr)?;
+        if src_entry.inode_id != g.expected_src_inode {
+            return Err(ZulufsError::LockConflict(format!(
+                "{DENTRY_GUARD_MISMATCH_PREFIX} rename src '{}' inode changed ({:?} != {:?})",
+                req.src_name, src_entry.inode_id, g.expected_src_inode
+            )));
+        }
+        let dst_parent_attr_ref = if req.dst_parent == req.src_parent {
+            &src_parent_attr
+        } else {
+            dst_parent_attr_opt
+                .as_ref()
+                .expect("dst_parent_attr loaded when parents differ")
+        };
+        match (&dst_entry, g.expected_dst) {
+            (Some(de), expected) => {
+                if let Some(dst_attr) = fsm.load_inode(kv, cfs, de.inode_id).await? {
+                    check_fsm_sticky_delete(g.caller_uid, dst_parent_attr_ref, &dst_attr)?;
+                }
+                if expected != ExpectedDentry::Inode(de.inode_id) {
+                    return Err(ZulufsError::LockConflict(format!(
+                        "{DENTRY_GUARD_MISMATCH_PREFIX} rename dst '{}' changed (actual={:?}, expected={expected:?})",
+                        req.dst_name, de.inode_id
+                    )));
+                }
+            }
+            (None, ExpectedDentry::Absent) => {}
+            (None, ExpectedDentry::Inode(exp)) => {
+                return Err(ZulufsError::LockConflict(format!(
+                    "{DENTRY_GUARD_MISMATCH_PREFIX} rename dst '{}' disappeared (expected={exp:?})",
+                    req.dst_name
+                )));
+            }
+        }
+    }
     let dst_existed = dst_entry.is_some();
 
     // POSIX: renaming a hardlink onto itself (same inode) is a no-op!
@@ -1270,183 +1338,24 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::SealAndAtomicRename(req) => {
-            ensure_session_not_evicted(kv, cfs, req.session_id).await?;
-            let src_h16 = dir_name_hash16(req.tmp_name.as_bytes());
-            let src_entry = kv
-                .get_dentry(cfs.dir_cf, req.tmp_parent, src_h16, req.tmp_name.as_bytes())
-                .await?
-                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
-            let mut attr = fsm
-                .load_inode(kv, cfs, src_entry.inode_id)
-                .await?
-                .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
-            if attr.file_type == FileType::Directory {
-                return Err(ZulufsError::IsADirectory(req.tmp_name));
-            }
-            if attr.file_type != FileType::Regular {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "'{}' is not a regular file",
-                    req.tmp_name
-                )));
-            }
-            let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
-            let owns_writer = open_st
-                .writer_handles
-                .get(&req.session_id)
-                .is_some_and(|handles| handles.contains(&req.handle_id));
-            if !owns_writer {
-                return Err(ZulufsError::StaleHandle(format!(
-                    "writer handle ({}, {}) is not open on {:?}",
-                    req.session_id, req.handle_id, attr.inode_id
-                )));
-            }
-            let mut counters = fsm.load_counters(kv, cfs).await?;
-            let mut quota_cache = std::collections::HashMap::new();
-            if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
-                let delta = (req.final_size - attr.size) as i64;
-                check_and_charge_quota_cached(
-                    fsm,
-                    kv,
-                    cfs,
-                    batch,
-                    &mut counters,
-                    &mut quota_cache,
-                    attr.quota_root_ino,
-                    delta,
-                    0,
-                )
-                .await?;
-                attr.size = req.final_size;
-            }
-
-            // Close the writer handle first so `alloc_map` trimming and `data_generation` bump
-            // happen ONLY when the final writer handle closes (`prev_writers > 0 && cur == 0`).
-            let prev_writers = open_st.total_writer_handles();
-            if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
-                handles.remove(&req.handle_id);
-                if handles.is_empty() {
-                    open_st.writer_handles.remove(&req.session_id);
-                }
-            }
-            let cur_writers = open_st.total_writer_handles();
-            if cur_writers == 0 {
-                open_st.write_mode = WriteBufferMode::None;
-            }
-            fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
-            if !open_st.reader_handles.contains_key(&req.session_id)
-                && !open_st.writer_handles.contains_key(&req.session_id)
-            {
-                let skey = encode_u64_key(b"E/", req.session_id);
-                if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
-                    let mut sess: ClientSessionRecord = zulufs_common::decode_compact(&raw)?;
-                    sess.open_inodes.remove(&attr.inode_id);
-                    fsm.stage_session(cfs, batch, &sess)?;
-                }
-            }
-
-            if prev_writers > 0 && cur_writers == 0 {
-                let kept = aligned_chunks_ceil(attr.size);
-                if open_st.crashed_writer_pending_trim {
-                    open_st.crashed_writer_pending_trim = false;
-                    fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
-                    let over: Vec<u32> = match &attr.alloc_map {
-                        ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
-                        ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
-                    };
-                    let has_partial_tail =
-                        attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
-                    if !over.is_empty() || has_partial_tail {
-                        let cutoff_seq = attr.truncate_seq.saturating_add(1);
-                        attr.truncate_seq = cutoff_seq;
-                        let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
-                        if !over.is_empty() {
-                            fence.cutoffs.push((kept, cutoff_seq));
-                            for chunk_idx in over {
-                                let tid = counters.next_reclaim_task_id;
-                                counters.next_reclaim_task_id =
-                                    counters.next_reclaim_task_id.saturating_add(1);
-                                stage_deferred_task(
-                                    cfs,
-                                    batch,
-                                    &DeferredReclaimTask::DeleteChunkIfSeqLt {
-                                        task_id: tid,
-                                        inode_id: attr.inode_id,
-                                        stripe_seed: attr.stripe_seed,
-                                        chunk_idx,
-                                        cutoff_truncate_seq: cutoff_seq,
-                                    },
-                                )?;
-                            }
-                        }
-                        if has_partial_tail {
-                            let pz = fence
-                                .pending_zero_offset
-                                .map_or(attr.size, |p| p.min(attr.size));
-                            let pz_rem = (pz % CHUNK_SIZE_BYTES as u64) as u32;
-                            let pz_chunk = (pz / CHUNK_SIZE_BYTES as u64) as u32;
-                            if pz_rem != 0 {
-                                fence.pending_zero_offset = Some(pz);
-                                attr.pending_zero_offset = Some(pz);
-                                let tid = counters.next_reclaim_task_id;
-                                counters.next_reclaim_task_id =
-                                    counters.next_reclaim_task_id.saturating_add(1);
-                                stage_deferred_task(
-                                    cfs,
-                                    batch,
-                                    &DeferredReclaimTask::TruncateBoundaryChunk {
-                                        task_id: tid,
-                                        inode_id: attr.inode_id,
-                                        stripe_seed: attr.stripe_seed,
-                                        chunk_idx: pz_chunk,
-                                        new_len: pz_rem,
-                                        truncate_seq: cutoff_seq,
-                                    },
-                                )?;
-                            }
-                        }
-                        fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
-                    }
-                }
-                match &mut attr.alloc_map {
-                    ChunkAllocMap::Dense { chunk_count } => {
-                        if *chunk_count > kept {
-                            *chunk_count = kept;
-                        }
-                    }
-                    ChunkAllocMap::Sparse(bm) => {
-                        if kept < u32::MAX {
-                            bm.remove_range(kept..=u32::MAX);
-                        }
-                    }
-                }
-                attr.data_generation = attr.data_generation.saturating_add(1);
-            }
-            attr.mtime_ns = now_ns;
-            attr.ctime_ns = now_ns;
-            fsm.stage_inode(cfs, batch, &attr)?;
-
-            // Perform atomic rename in the same single KvWriteBatch sharing `counters` and
-            // `quota_cache` (`R2 P0-3`), then stage `counters` and sealed `attr` LAST!
-            let _ = apply_rename_with_state(
+            apply_seal_and_atomic_rename(fsm, kv, cfs, batch, req, None, ts_ms, now_ns).await
+        }
+        NamespaceCmd::SealAndAtomicRenameChecked(c) => {
+            apply_seal_and_atomic_rename(
                 fsm,
                 kv,
                 cfs,
                 batch,
-                &mut counters,
-                &mut quota_cache,
-                RenameReq {
-                    src_parent: req.tmp_parent,
-                    src_name: req.tmp_name,
-                    dst_parent: req.dst_parent,
-                    dst_name: req.dst_name,
-                },
+                c.req,
+                Some(RenameGuard {
+                    caller_uid: c.caller_uid,
+                    expected_src_inode: c.expected_tmp_inode,
+                    expected_dst: c.expected_dst,
+                }),
                 ts_ms,
                 now_ns,
             )
-            .await?;
-            fsm.stage_counters(cfs, batch, &counters)?;
-            fsm.stage_inode(cfs, batch, &attr)?;
-            zulufs_common::encode_compact(&attr)
+            .await
         }
         NamespaceCmd::ReportSessionState {
             session_id,
@@ -1759,4 +1668,205 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
         }
         _ => unreachable!("handled in NamespaceFsm::apply_namespace_cmd"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: SealAndAtomicRenameReq,
+    checked: Option<RenameGuard>,
+    ts_ms: u64,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+    let src_h16 = dir_name_hash16(req.tmp_name.as_bytes());
+    let src_entry = kv
+        .get_dentry(cfs.dir_cf, req.tmp_parent, src_h16, req.tmp_name.as_bytes())
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
+    let mut attr = fsm
+        .load_inode(kv, cfs, src_entry.inode_id)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
+    if let Some(ref g) = checked {
+        if let Some(tmp_parent_attr) = fsm.load_inode(kv, cfs, req.tmp_parent).await? {
+            check_fsm_sticky_delete(g.caller_uid, &tmp_parent_attr, &attr)?;
+        }
+        if src_entry.inode_id != g.expected_src_inode {
+            return Err(ZulufsError::LockConflict(format!(
+                "{DENTRY_GUARD_MISMATCH_PREFIX} seal tmp '{}' inode changed ({:?} != {:?})",
+                req.tmp_name, src_entry.inode_id, g.expected_src_inode
+            )));
+        }
+    }
+    if attr.file_type == FileType::Directory {
+        return Err(ZulufsError::IsADirectory(req.tmp_name));
+    }
+    if attr.file_type != FileType::Regular {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "'{}' is not a regular file",
+            req.tmp_name
+        )));
+    }
+    let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
+    let owns_writer = open_st
+        .writer_handles
+        .get(&req.session_id)
+        .is_some_and(|handles| handles.contains(&req.handle_id));
+    if !owns_writer {
+        return Err(ZulufsError::StaleHandle(format!(
+            "writer handle ({}, {}) is not open on {:?}",
+            req.session_id, req.handle_id, attr.inode_id
+        )));
+    }
+    let mut counters = fsm.load_counters(kv, cfs).await?;
+    let mut quota_cache = std::collections::HashMap::new();
+    if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
+        let delta = (req.final_size - attr.size) as i64;
+        check_and_charge_quota_cached(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            &mut counters,
+            &mut quota_cache,
+            attr.quota_root_ino,
+            delta,
+            0,
+        )
+        .await?;
+        attr.size = req.final_size;
+    }
+
+    // Close the writer handle first so `alloc_map` trimming and `data_generation` bump
+    // happen ONLY when the final writer handle closes (`prev_writers > 0 && cur == 0`).
+    let prev_writers = open_st.total_writer_handles();
+    if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
+        handles.remove(&req.handle_id);
+        if handles.is_empty() {
+            open_st.writer_handles.remove(&req.session_id);
+        }
+    }
+    let cur_writers = open_st.total_writer_handles();
+    if cur_writers == 0 {
+        open_st.write_mode = WriteBufferMode::None;
+    }
+    fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
+    if !open_st.reader_handles.contains_key(&req.session_id)
+        && !open_st.writer_handles.contains_key(&req.session_id)
+    {
+        let skey = encode_u64_key(b"E/", req.session_id);
+        if let Some(raw) = kv.get(cfs.state_cf, &skey).await? {
+            let mut sess: ClientSessionRecord = zulufs_common::decode_compact(&raw)?;
+            sess.open_inodes.remove(&attr.inode_id);
+            fsm.stage_session(cfs, batch, &sess)?;
+        }
+    }
+
+    if prev_writers > 0 && cur_writers == 0 {
+        let kept = aligned_chunks_ceil(attr.size);
+        if open_st.crashed_writer_pending_trim {
+            open_st.crashed_writer_pending_trim = false;
+            fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
+            let over: Vec<u32> = match &attr.alloc_map {
+                ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
+                ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
+            };
+            let has_partial_tail = attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
+            if !over.is_empty() || has_partial_tail {
+                let cutoff_seq = attr.truncate_seq.saturating_add(1);
+                attr.truncate_seq = cutoff_seq;
+                let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
+                if !over.is_empty() {
+                    fence.cutoffs.push((kept, cutoff_seq));
+                    for chunk_idx in over {
+                        let tid = counters.next_reclaim_task_id;
+                        counters.next_reclaim_task_id =
+                            counters.next_reclaim_task_id.saturating_add(1);
+                        stage_deferred_task(
+                            cfs,
+                            batch,
+                            &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                                task_id: tid,
+                                inode_id: attr.inode_id,
+                                stripe_seed: attr.stripe_seed,
+                                chunk_idx,
+                                cutoff_truncate_seq: cutoff_seq,
+                            },
+                        )?;
+                    }
+                }
+                if has_partial_tail {
+                    let pz = fence
+                        .pending_zero_offset
+                        .map_or(attr.size, |p| p.min(attr.size));
+                    let pz_rem = (pz % CHUNK_SIZE_BYTES as u64) as u32;
+                    let pz_chunk = (pz / CHUNK_SIZE_BYTES as u64) as u32;
+                    if pz_rem != 0 {
+                        fence.pending_zero_offset = Some(pz);
+                        attr.pending_zero_offset = Some(pz);
+                        let tid = counters.next_reclaim_task_id;
+                        counters.next_reclaim_task_id =
+                            counters.next_reclaim_task_id.saturating_add(1);
+                        stage_deferred_task(
+                            cfs,
+                            batch,
+                            &DeferredReclaimTask::TruncateBoundaryChunk {
+                                task_id: tid,
+                                inode_id: attr.inode_id,
+                                stripe_seed: attr.stripe_seed,
+                                chunk_idx: pz_chunk,
+                                new_len: pz_rem,
+                                truncate_seq: cutoff_seq,
+                            },
+                        )?;
+                    }
+                }
+                fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
+            }
+        }
+        match &mut attr.alloc_map {
+            ChunkAllocMap::Dense { chunk_count } => {
+                if *chunk_count > kept {
+                    *chunk_count = kept;
+                }
+            }
+            ChunkAllocMap::Sparse(bm) => {
+                if kept < u32::MAX {
+                    bm.remove_range(kept..=u32::MAX);
+                }
+            }
+        }
+        attr.data_generation = attr.data_generation.saturating_add(1);
+    }
+    attr.mtime_ns = now_ns;
+    attr.ctime_ns = now_ns;
+    fsm.stage_inode(cfs, batch, &attr)?;
+
+    // Perform atomic rename in the same single KvWriteBatch sharing `counters` and
+    // `quota_cache` (`R2 P0-3`), then stage `counters` and sealed `attr` LAST!
+    let _ = apply_rename_with_state(
+        fsm,
+        kv,
+        cfs,
+        batch,
+        &mut counters,
+        &mut quota_cache,
+        RenameReq {
+            src_parent: req.tmp_parent,
+            src_name: req.tmp_name,
+            dst_parent: req.dst_parent,
+            dst_name: req.dst_name,
+        },
+        checked,
+        ts_ms,
+        now_ns,
+    )
+    .await?;
+    fsm.stage_counters(cfs, batch, &counters)?;
+    fsm.stage_inode(cfs, batch, &attr)?;
+    zulufs_common::encode_compact(&attr)
 }

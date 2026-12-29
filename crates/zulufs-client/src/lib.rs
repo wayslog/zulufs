@@ -25,10 +25,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CloseFileReq, CommitWriteBarrierReq, CreateReq,
-    DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, FileType, FlockMode, FlockReq,
-    GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId, InodeAttr,
-    InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
+    CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CheckedRenameReq, CheckedRmdirReq,
+    CheckedSealAndAtomicRenameReq, CheckedUnlinkReq, CloseFileReq, CommitWriteBarrierReq,
+    CreateReq, DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, ExpectedDentry, FileType,
+    FlockMode, FlockReq, GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId,
+    InodeAttr, InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
     ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp,
     PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq, PurgeTrashReq,
     PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
@@ -1055,6 +1056,49 @@ impl ZulufsClient {
         Ok(())
     }
 
+    /// Checked variant of [`Self::unlink_with_origin`] enforcing caller UID and expected inode
+    /// atomically inside the Namespace FSM.
+    pub async fn unlink_checked_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        caller_uid: u32,
+        expected_inode: InodeId,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedUnlinkReq {
+            req: UnlinkReq {
+                parent,
+                name: name.to_owned(),
+            },
+            caller_uid,
+            expected_inode,
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsUnlinkChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.coherence
+            .on_entry_removed(origin, parent, name, Some(expected_inode), false)
+            .await;
+        Ok(())
+    }
+
     pub async fn rmdir(&self, parent: InodeId, name: &str) -> Result<()> {
         self.rmdir_with_origin(parent, name, None, MutationOrigin::Usrbio)
             .await
@@ -1095,6 +1139,50 @@ impl ZulufsClient {
         }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, true)
+            .await;
+        Ok(())
+    }
+
+    /// Checked variant of [`Self::rmdir_with_origin`] enforcing caller UID and expected inode
+    /// atomically inside the Namespace FSM.
+    pub async fn rmdir_checked_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        caller_uid: u32,
+        expected_inode: InodeId,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedRmdirReq {
+            req: RmdirReq {
+                parent,
+                name: name.to_owned(),
+            },
+            caller_uid,
+            expected_inode,
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsRmdirChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.router.invalidate_dir_meta(expected_inode);
+        self.coherence
+            .on_entry_removed(origin, parent, name, Some(expected_inode), true)
             .await;
         Ok(())
     }
@@ -1368,6 +1456,64 @@ impl ZulufsClient {
                 dst_parent,
                 dst_name,
                 moved_inode,
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Checked variant of [`Self::rename_with_origin`] verifying caller UID, expected source
+    /// inode, and expected destination state atomically inside the Namespace FSM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rename_checked_with_origin(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        caller_uid: u32,
+        expected_src_inode: InodeId,
+        expected_dst: ExpectedDentry,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedRenameReq {
+            req: RenameReq {
+                src_parent,
+                src_name: src_name.to_owned(),
+                dst_parent,
+                dst_name: dst_name.to_owned(),
+            },
+            caller_uid,
+            expected_src_inode,
+            expected_dst,
+        };
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(dst_shard, RpcOpCode::NsRenameChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(src_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                src_parent,
+                src_name,
+                dst_parent,
+                dst_name,
+                Some(expected_src_inode),
             )
             .await;
         Ok(())
@@ -1662,6 +1808,97 @@ impl ZulufsClient {
         }
         let res = res_opt.ok_or_else(|| {
             ZulufsError::Busy("seal_and_atomic_rename exceeded partition retries".into())
+        })?;
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                tmp_parent,
+                tmp_name,
+                dst_parent,
+                dst_name,
+                Some(handle.inode_id),
+            )
+            .await;
+        self.session
+            .release_inode_handle(handle.inode_id, handle.writable);
+        Ok(res)
+    }
+
+    /// Checked variant of [`Self::seal_and_atomic_rename_with_origin`] that verifies caller UID,
+    /// expected temp inode, and expected destination state atomically inside the Namespace FSM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_and_atomic_rename_checked_with_origin(
+        &self,
+        handle: &FileHandle,
+        tmp_parent: InodeId,
+        tmp_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        caller_uid: u32,
+        expected_tmp_inode: InodeId,
+        expected_dst: ExpectedDentry,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
+        if !handle.writable {
+            return Err(ZulufsError::PermissionDenied(
+                "file handle not opened for writing".into(),
+            ));
+        }
+        let (final_size, obs_seq) = file_io::flush_local_small_buffer(
+            &self.router,
+            &self.session,
+            &self.pool,
+            handle.inode_id,
+            false,
+        )
+        .await?;
+        let req = CheckedSealAndAtomicRenameReq {
+            req: SealAndAtomicRenameReq {
+                session_id: self.session.session_id(),
+                handle_id: handle.handle_id,
+                tmp_parent,
+                tmp_name: tmp_name.to_owned(),
+                dst_parent,
+                dst_name: dst_name.to_owned(),
+                final_size,
+                observed_truncate_seq: obs_seq,
+            },
+            caller_uid,
+            expected_tmp_inode,
+            expected_dst,
+        };
+        let mut res_opt: Option<InodeAttr> = None;
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(
+                    dst_shard,
+                    RpcOpCode::NsSealAndAtomicRenameChecked,
+                    true,
+                    &req,
+                )
+                .await
+            {
+                Ok(a) => {
+                    res_opt = Some(a);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(tmp_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let res = res_opt.ok_or_else(|| {
+            ZulufsError::Busy("seal_and_atomic_rename_checked exceeded partition retries".into())
         })?;
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
         self.coherence

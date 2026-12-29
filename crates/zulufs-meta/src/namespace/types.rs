@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, CloseFileReq,
+    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, CheckedRenameReq, CheckedRmdirReq,
+    CheckedSealAndAtomicRenameReq, CheckedUnlinkReq, ChunkAllocMap, ChunkId, CloseFileReq,
     CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq, CrossShardRenameCommitReq, FlockReq,
     FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
     LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
@@ -339,4 +340,17 @@ pub enum NamespaceCmd {
         partition_shards: Vec<HomeShardId>,
         expected_partition_epoch: u64,
     },
+    /// Appended at end to preserve positional compact codec compatibility for existing Raft logs.
+    UnlinkChecked(CheckedUnlinkReq),
+    RmdirChecked(CheckedRmdirReq),
+    RmdirSplitDirChecked {
+        parent: InodeId,
+        name: String,
+        target_dir_ino: InodeId,
+        partition_shards: Vec<HomeShardId>,
+        expected_partition_epoch: u64,
+        caller_uid: u32,
+    },
+    RenameChecked(CheckedRenameReq),
+    SealAndAtomicRenameChecked(CheckedSealAndAtomicRenameReq),
 }

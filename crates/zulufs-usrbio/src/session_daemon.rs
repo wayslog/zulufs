@@ -1056,6 +1056,7 @@ struct ActiveSession {
     cursors: Mutex<DaemonCursors>,
     in_flight_tasks: InFlightTasksMap,
     alive: AtomicBool,
+    protocol_violated: AtomicBool,
     handoff_paused: AtomicBool,
     loop_paused: AtomicBool,
     handoff_frozen: AtomicBool,
@@ -1120,26 +1121,28 @@ impl ActiveSession {
         }
     }
 
-    fn drain_return_read_ring(&self) -> usize {
+    fn drain_return_read_ring(&self) -> std::result::Result<usize, u64> {
         let rr_tail = self.shm.return_read_tail().load(Ordering::Acquire);
         let mut c = self.cursors.lock();
         let avail = rr_tail.wrapping_sub(c.return_read_head);
         let max_rr = u64::from(self.shm.layout().return_read_ring_cap);
-        let to_pop = avail.min(max_rr);
+        if avail > max_rr {
+            return Err(avail);
+        }
         let mut returned = 0usize;
-        for _ in 0..to_pop {
+        for _ in 0..avail {
             let tok = self.shm.read_return_read_token_volatile(c.return_read_head);
             c.return_read_head = c.return_read_head.wrapping_add(1);
             if self.allocator.complete_client_read_release(tok) {
                 returned += 1;
             }
         }
-        if to_pop > 0 {
+        if avail > 0 {
             self.shm
                 .return_read_head()
                 .store(c.return_read_head, Ordering::Release);
         }
-        returned
+        Ok(returned)
     }
 }
 
@@ -1878,7 +1881,18 @@ impl UsrbioDaemon {
                     if !sess.handoff_paused.load(Ordering::Acquire) {
                         sess.handoff_paused.store(true, Ordering::Release);
                     }
-                    sess.drain_return_read_ring();
+                    if let Err(avail) = sess.drain_return_read_ring() {
+                        tracing::warn!(
+                            session_id = sess.ctx.session_id,
+                            avail,
+                            cap = sess.shm.layout().return_read_ring_cap,
+                            "untrusted client corrupted return_read_tail during handoff drain; disconnecting"
+                        );
+                        sess.protocol_violated.store(true, Ordering::Release);
+                        sess.ring_notify.notify_waiters();
+                        all_paused = false;
+                        continue;
+                    }
                     if !sess.loop_paused.load(Ordering::Acquire) {
                         all_paused = false;
                         // Re-notify on every tick until the idle session loop observes `handoff_paused`
@@ -1889,12 +1903,32 @@ impl UsrbioDaemon {
                 }
             }
             if all_paused && in_flight == 0 && self.quarantine.is_empty() {
-                let map = self.sessions.lock();
-                for sess in map.values() {
-                    sess.handoff_frozen.store(true, Ordering::Release);
-                    sess.drain_return_read_ring();
+                let mut violated = false;
+                {
+                    let map = self.sessions.lock();
+                    for sess in map.values() {
+                        sess.handoff_frozen.store(true, Ordering::Release);
+                        if let Err(avail) = sess.drain_return_read_ring() {
+                            tracing::warn!(
+                                session_id = sess.ctx.session_id,
+                                avail,
+                                cap = sess.shm.layout().return_read_ring_cap,
+                                "untrusted client corrupted return_read_tail while freezing handoff; disconnecting"
+                            );
+                            sess.protocol_violated.store(true, Ordering::Release);
+                            sess.ring_notify.notify_waiters();
+                            violated = true;
+                        }
+                    }
+                    if violated {
+                        for sess in map.values() {
+                            sess.handoff_frozen.store(false, Ordering::Release);
+                        }
+                    }
                 }
-                return Ok(());
+                if !violated {
+                    return Ok(());
+                }
             }
             if Instant::now() >= drain_deadline {
                 self.resume_sessions_after_aborted_handoff();
@@ -2150,6 +2184,7 @@ impl UsrbioDaemon {
                 }),
                 in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
                 alive: AtomicBool::new(true),
+                protocol_violated: AtomicBool::new(false),
                 handoff_paused: AtomicBool::new(false),
                 loop_paused: AtomicBool::new(false),
                 handoff_frozen: AtomicBool::new(false),
@@ -2549,6 +2584,7 @@ impl UsrbioDaemon {
             }),
             in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
             alive: AtomicBool::new(true),
+            protocol_violated: AtomicBool::new(false),
             handoff_paused: AtomicBool::new(false),
             loop_paused: AtomicBool::new(false),
             handoff_frozen: AtomicBool::new(false),
@@ -2628,11 +2664,23 @@ impl UsrbioDaemon {
 
         // Main per-session polling & `EPOLLHUP`/EOF crash-detection loop.
         loop {
+            if session.protocol_violated.load(Ordering::Acquire) {
+                break;
+            }
             // Drain `return_read_ring` while active or draining so in-flight read tasks awaiting
             // `acquire_read_slab().await` never starve; stop touching rings once `handoff_frozen`
             // is set so standby cursor export is 100% deterministic (`R1 P0-3`).
-            if !session.handoff_frozen.load(Ordering::Acquire) {
-                session.drain_return_read_ring();
+            if !session.handoff_frozen.load(Ordering::Acquire)
+                && let Err(avail) = session.drain_return_read_ring()
+            {
+                tracing::warn!(
+                    session_id,
+                    avail,
+                    cap = layout.return_read_ring_cap,
+                    "untrusted client corrupted return_read_tail; disconnecting session safely"
+                );
+                session.protocol_violated.store(true, Ordering::Release);
+                break;
             }
 
             if session.handoff_paused.load(Ordering::Acquire) {
@@ -2714,10 +2762,16 @@ impl UsrbioDaemon {
                         match res {
                             Ok(()) => {
                                 let mut buf = [0u8; 64];
+                                let mut drained_reads = 0usize;
                                 loop {
                                     match stream.try_read(&mut buf) {
                                         Ok(0) => break true,
-                                        Ok(_) => continue,
+                                        Ok(_) => {
+                                            drained_reads += 1;
+                                            if drained_reads >= 64 {
+                                                break false;
+                                            }
+                                        }
                                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                             break false;
                                         }
@@ -2747,6 +2801,7 @@ impl UsrbioDaemon {
                 || session.shm.return_read_tail().load(Ordering::Acquire) != rr_head;
             if has_work {
                 session.shm.daemon_sleeping().store(0, Ordering::Relaxed);
+                tokio::task::yield_now().await;
                 continue;
             }
 
@@ -2758,10 +2813,16 @@ impl UsrbioDaemon {
                     match res {
                         Ok(()) => {
                             let mut buf = [0u8; 64];
+                            let mut drained_reads = 0usize;
                             loop {
                                 match stream.try_read(&mut buf) {
                                     Ok(0) => break true,
-                                    Ok(_) => continue,
+                                    Ok(_) => {
+                                        drained_reads += 1;
+                                        if drained_reads >= 64 {
+                                            break false;
+                                        }
+                                    }
                                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                         break false;
                                     }
@@ -3027,6 +3088,7 @@ impl UsrbioDaemon {
                     Ok(Ok(guard)) => guard,
                     Ok(Err(err)) => {
                         drop(decoded);
+                        drop(pending_read_lease);
                         let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
                         if let Some(ref wl) = claimed_w
                             && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
@@ -3046,6 +3108,7 @@ impl UsrbioDaemon {
                     }
                     Err(_elapsed) => {
                         drop(decoded);
+                        drop(pending_read_lease);
                         let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
                         if let Some(ref wl) = claimed_w
                             && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
@@ -3072,22 +3135,32 @@ impl UsrbioDaemon {
                     if !sess.alive.load(Ordering::Acquire) {
                         return;
                     }
-                    let r_lease = guard.lease.take().expect("lease present");
-                    match sess.slab_dma_slice(&r_lease, 0, read_len) {
+                    let slice_res = {
+                        let r_lease = guard.lease.as_ref().expect("lease present");
+                        sess.slab_dma_slice(r_lease, 0, read_len)
+                    };
+                    match slice_res {
                         Ok(dma_slice) => {
                             peers_for_task.attach_read_unfenced(dma_slice.unfenced_handle());
-                            {
+                            let inserted = {
                                 let mut m = map_ref.lock();
-                                let Some(entry) = m.get_mut(&task_id) else {
-                                    sess.allocator.abort_read_slab_to_free(&r_lease);
-                                    return;
-                                };
-                                entry.2 = Some(r_lease);
+                                if let Some(entry) = m.get_mut(&task_id) {
+                                    entry.2 = guard.lease.take();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !inserted {
+                                // `map_ref` lock is dropped; dropping `pending_read_lease` aborts
+                                // `r_lease` back to `Free` without lock nesting.
+                                return;
                             }
                             attach_dma_read_target(&mut decoded, UsrbioReadTarget::new(dma_slice));
                         }
                         Err(err) => {
-                            sess.allocator.abort_read_slab_to_free(&r_lease);
+                            drop(decoded);
+                            drop(pending_read_lease);
                             let claimed_w =
                                 map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
                             if let Some(ref wl) = claimed_w
@@ -3096,12 +3169,14 @@ impl UsrbioDaemon {
                             {
                                 sess.push_free_write_token(tok);
                             }
-                            sess.post_cq_entry(CqEntry {
-                                req_id,
-                                status_errno: error_to_errno(&err),
-                                slab_index: NO_SLAB_INDEX,
-                                ..CqEntry::default()
-                            });
+                            if sess.alive.load(Ordering::Acquire) {
+                                sess.post_cq_entry(CqEntry {
+                                    req_id,
+                                    status_errno: error_to_errno(&err),
+                                    slab_index: NO_SLAB_INDEX,
+                                    ..CqEntry::default()
+                                });
+                            }
                             return;
                         }
                     }
