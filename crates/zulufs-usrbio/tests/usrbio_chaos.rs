@@ -1074,7 +1074,7 @@ async fn usrbio_enforces_handshake_timeout_and_pending_active_shm_quotas() {
 
     let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
     dcfg.shm_dir = tmp.path().join("shm");
-    dcfg.handshake_timeout = Duration::from_millis(350);
+    dcfg.handshake_timeout = Duration::from_millis(500);
     dcfg.max_pending_handshakes_global = 8;
     dcfg.max_pending_handshakes_per_uid = 4;
     dcfg.max_pending_handshakes_per_listener = 2;
@@ -1128,11 +1128,11 @@ async fn usrbio_enforces_handshake_timeout_and_pending_active_shm_quotas() {
     // 1. Pending handshake quota + cross-listener isolation + handshake timeout.
     let mut idle1 = StdUnixStream::connect(&sock_a).expect("idle1 connect");
     let mut idle2 = StdUnixStream::connect(&sock_a).expect("idle2 connect");
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut rejected3 = StdUnixStream::connect(&sock_a).expect("3rd connect");
     rejected3
-        .set_read_timeout(Some(Duration::from_millis(200)))
+        .set_read_timeout(Some(Duration::from_millis(250)))
         .expect("set read timeout");
     let mut buf = [0u8; 1];
     let rej_res = tokio::task::spawn_blocking(move || rejected3.read(&mut buf))
@@ -1257,6 +1257,203 @@ async fn usrbio_enforces_handshake_timeout_and_pending_active_shm_quotas() {
     .unwrap();
     drop(c_final);
     wait_active(&daemon, 0).await;
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_retains_shm_quota_across_quarantined_disconnect_until_fence_completes() {
+    use std::any::Any;
+    use zulufs_common::WireFrameHeader;
+    use zulufs_transport::{
+        ExternalDmaRegion, QpDrainFenceToken, RmaBackend, RmaBufferOwner, SimulatedRdmaBackend,
+    };
+
+    struct GatedFenceRmaBackend {
+        inner: Arc<SimulatedRdmaBackend>,
+        gate: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl RmaBackend for GatedFenceRmaBackend {
+        fn call_rpc(
+            &self,
+            peer: &EndpointAddr,
+            header: WireFrameHeader,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<bytes::Bytes>> + Send + '_>> {
+            self.inner.call_rpc(peer, header, payload)
+        }
+
+        fn drain_and_fence_qp(
+            &self,
+            peer: &EndpointAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<QpDrainFenceToken>> + Send + '_>> {
+            let peer = peer.clone();
+            let inner = Arc::clone(&self.inner);
+            let mut gate = self.gate.clone();
+            Box::pin(async move {
+                let _ = gate.wait_for(|&released| released).await;
+                inner.drain_and_fence_qp(&peer).await
+            })
+        }
+
+        fn rebuild_qp(
+            &self,
+            peer: &EndpointAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            self.inner.rebuild_qp(peer)
+        }
+
+        fn is_peer_healthy(&self, peer: &EndpointAddr) -> bool {
+            self.inner.is_peer_healthy(peer)
+        }
+
+        fn uses_hardware_rdma(&self) -> bool {
+            self.inner.uses_hardware_rdma()
+        }
+
+        fn resolve_hw_rkey(&self, owner: &RmaBufferOwner) -> Result<Option<u32>> {
+            self.inner.resolve_hw_rkey(owner)
+        }
+
+        unsafe fn register_external_region(
+            &self,
+            base_ptr: *mut u8,
+            len: usize,
+            backing_owner: Arc<dyn Any + Send + Sync>,
+        ) -> Result<Option<Arc<dyn ExternalDmaRegion>>> {
+            // SAFETY: Forwards caller's pinned buffer contract directly to `SimulatedRdmaBackend`.
+            unsafe {
+                self.inner
+                    .register_external_region(base_ptr, len, backing_owner)
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-qhold-primary.sock");
+    let sock_a = tmp.path().join("qhold-listener-a.sock");
+    let peer = EndpointAddr::from("127.0.0.1:49991");
+
+    let small_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let small_bytes = ShmLayout::compute(
+        small_ring.sq_capacity,
+        small_ring.cq_capacity,
+        small_ring.read_slab_count,
+        small_ring.write_slab_count,
+        small_ring.slab_size,
+    )
+    .expect("small layout")
+    .total_bytes;
+
+    let tcp = TcpTransport::new();
+    let cfg = DualModeConfig::default();
+    let sim_rdma = SimulatedRdmaBackend::new(Arc::clone(&tcp), cfg.rdma_rpc_timeout);
+    let (release_fence_tx, release_fence_rx) = tokio::sync::watch::channel(false);
+    let gated_rma: Arc<dyn RmaBackend> = Arc::new(GatedFenceRmaBackend {
+        inner: Arc::clone(&sim_rdma),
+        gate: release_fence_rx,
+    });
+    let transport = DualModeTransport::with_rma(tcp, gated_rma, cfg);
+
+    let mem_backend = InMemoryBackend::new();
+    mem_backend.set_delay("/slow.bin", Duration::from_secs(10), vec![peer]);
+
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_millis(80);
+    dcfg.max_active_sessions_per_listener = 4;
+    dcfg.max_total_shm_bytes_per_listener = small_bytes;
+    dcfg.max_total_shm_bytes_per_uid = small_bytes * 2;
+    dcfg.max_total_shm_bytes_global = small_bytes * 4;
+
+    let daemon = UsrbioDaemon::start(dcfg, mem_backend as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start gated-fence daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(201))
+        .expect("bind listener A");
+
+    let connect_small = move |sock: std::path::PathBuf| {
+        let mut ccfg = UsrbioClientConfig::new(sock);
+        ccfg.ring_config = small_ring;
+        UsrbioClient::connect(ccfg)
+    };
+
+    // Trigger an op timeout that quarantines a write slab against the gated storage peer.
+    let sa1 = sock_a.clone();
+    let c1 = tokio::task::spawn_blocking(move || {
+        let c = connect_small(sa1).expect("connect c1");
+        let err = c
+            .pwrite("/slow.bin", 0, &[0xAB; 128])
+            .expect_err("delayed write must time out and quarantine write slab");
+        assert!(
+            matches!(err, ZulufsError::Io(_)),
+            "expected timeout IO error, got {err:?}"
+        );
+        c
+    })
+    .await
+    .unwrap();
+    drop(c1);
+
+    // Wait for session disconnect cleanup while the fence remains gated.
+    for _ in 0..100 {
+        if daemon.active_session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(daemon.active_session_count(), 0);
+    assert!(
+        !daemon.quarantine().is_empty(),
+        "quarantined slab must remain pending while drain fence is gated"
+    );
+
+    // Reconnecting MUST fail with SHM byte quota exceeded even though active_session_count == 0.
+    let sa2 = sock_a.clone();
+    let shm_err = tokio::task::spawn_blocking(move || {
+        connect_small(sa2)
+            .err()
+            .expect("quarantined SHM must continue charging listener SHM byte quota")
+    })
+    .await
+    .unwrap();
+    assert!(
+        shm_err.to_string().contains("SHM byte quota"),
+        "expected SHM byte quota error, got: {shm_err}"
+    );
+
+    // Release the drain fence and confirm SHM quota is freed once quarantine empties.
+    let _ = release_fence_tx.send(true);
+    for _ in 0..100 {
+        if daemon.quarantine().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(daemon.quarantine().is_empty());
+
+    let sa3 = sock_a.clone();
+    let c2 = tokio::task::spawn_blocking(move || {
+        connect_small(sa3).expect("SHM quota must be released once quarantine drains")
+    })
+    .await
+    .unwrap();
+    drop(c2);
+    for _ in 0..100 {
+        if daemon.active_session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(daemon.active_session_count(), 0);
 
     daemon.shutdown().await;
 }

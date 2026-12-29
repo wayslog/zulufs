@@ -109,6 +109,7 @@ pub struct HandoffSessionCursor {
     pub kv_namespace_id: u64,
     pub readonly: bool,
     pub bound_scope: bool,
+    pub listener_key: Option<PathBuf>,
     pub ring_config: SessionRingConfig,
     pub sq_head: u64,
     pub cq_tail: u64,

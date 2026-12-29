@@ -50,13 +50,19 @@ async fn send_handshake_resp_timeout(
     payload: &[u8],
     fd: Option<std::os::fd::RawFd>,
     timeout: Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    match tokio::time::timeout(timeout, send_with_fd_async(stream, payload, fd)).await {
-        Ok(res) => res,
-        Err(_) => Err(ZulufsError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "USRBIO handshake response timed out",
-        ))),
+    tokio::select! {
+        _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => Err(
+            ZulufsError::TransportClosed("USRBIO daemon shutting down during handshake".into()),
+        ),
+        res = tokio::time::timeout(timeout, send_with_fd_async(stream, payload, fd)) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ZulufsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "USRBIO handshake response timed out",
+            ))),
+        },
     }
 }
 
@@ -772,7 +778,10 @@ impl SessionQuotaTracker {
                 self.limits.active_per_uid
             )));
         }
-        if c.shm_bytes_global.saturating_add(shm_bytes) > self.limits.shm_global {
+        if c.shm_bytes_global
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_global)
+        {
             return Err(ZulufsError::Busy(format!(
                 "USRBIO global SHM byte quota exceeded ({} bytes)",
                 self.limits.shm_global
@@ -783,7 +792,10 @@ impl SessionQuotaTracker {
             .get(listener_key)
             .copied()
             .unwrap_or(0);
-        if l_shm.saturating_add(shm_bytes) > self.limits.shm_per_listener {
+        if l_shm
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_per_listener)
+        {
             return Err(ZulufsError::Busy(format!(
                 "USRBIO listener SHM byte quota exceeded ({} bytes) on {}",
                 self.limits.shm_per_listener,
@@ -791,7 +803,10 @@ impl SessionQuotaTracker {
             )));
         }
         let u_shm = c.shm_bytes_by_uid.get(&uid).copied().unwrap_or(0);
-        if u_shm.saturating_add(shm_bytes) > self.limits.shm_per_uid {
+        if u_shm
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_per_uid)
+        {
             return Err(ZulufsError::Busy(format!(
                 "USRBIO UID {uid} SHM byte quota exceeded ({} bytes)",
                 self.limits.shm_per_uid
@@ -807,11 +822,14 @@ impl SessionQuotaTracker {
             .entry(listener_key.to_path_buf())
             .or_insert(0) += shm_bytes;
         *c.shm_bytes_by_uid.entry(uid).or_insert(0) += shm_bytes;
-        Ok(ActiveSessionGuard {
+        let shm_hold = Arc::new(ShmQuotaHold {
             tracker: Arc::clone(self),
             listener_key: Some(listener_key.to_path_buf()),
             uid,
             shm_bytes,
+        });
+        Ok(ActiveSessionGuard {
+            shm_hold,
             session_slot_released: AtomicBool::new(false),
         })
     }
@@ -831,11 +849,14 @@ impl SessionQuotaTracker {
         *c.active_by_uid.entry(uid).or_insert(0) += 1;
         c.shm_bytes_global = c.shm_bytes_global.saturating_add(shm_bytes);
         *c.shm_bytes_by_uid.entry(uid).or_insert(0) += shm_bytes;
-        ActiveSessionGuard {
+        let shm_hold = Arc::new(ShmQuotaHold {
             tracker: Arc::clone(self),
             listener_key,
             uid,
             shm_bytes,
+        });
+        ActiveSessionGuard {
+            shm_hold,
             session_slot_released: AtomicBool::new(false),
         }
     }
@@ -856,27 +877,53 @@ impl Drop for PendingHandshakeGuard {
     }
 }
 
-struct ActiveSessionGuard {
+/// Ref-counted reservation for a session's `/dev/shm` byte quota shared between
+/// [`ActiveSessionGuard`] and any quarantined [`SlabLease`] entries keeping `Arc<ShmRegion>`
+/// mapped past client disconnect until hardware/TCP drain fencing finishes.
+struct ShmQuotaHold {
     tracker: Arc<SessionQuotaTracker>,
     listener_key: Option<PathBuf>,
     uid: u32,
     shm_bytes: usize,
+}
+
+impl Drop for ShmQuotaHold {
+    fn drop(&mut self) {
+        let mut c = self.tracker.counters.lock();
+        c.shm_bytes_global = c.shm_bytes_global.saturating_sub(self.shm_bytes);
+        if let Some(ref key) = self.listener_key {
+            dec_or_remove(&mut c.shm_bytes_by_listener, key, self.shm_bytes);
+        }
+        dec_or_remove(&mut c.shm_bytes_by_uid, &self.uid, self.shm_bytes);
+    }
+}
+
+struct ActiveSessionGuard {
+    shm_hold: Arc<ShmQuotaHold>,
     session_slot_released: AtomicBool,
 }
 
 impl ActiveSessionGuard {
+    fn shm_hold(&self) -> Arc<ShmQuotaHold> {
+        Arc::clone(&self.shm_hold)
+    }
+
+    fn listener_key(&self) -> Option<&PathBuf> {
+        self.shm_hold.listener_key.as_ref()
+    }
+
     fn release_session_slot(&self) {
         if self
             .session_slot_released
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            let mut c = self.tracker.counters.lock();
+            let mut c = self.shm_hold.tracker.counters.lock();
             c.active_global = c.active_global.saturating_sub(1);
-            if let Some(ref key) = self.listener_key {
+            if let Some(ref key) = self.shm_hold.listener_key {
                 dec_or_remove(&mut c.active_by_listener, key, 1);
             }
-            dec_or_remove(&mut c.active_by_uid, &self.uid, 1);
+            dec_or_remove(&mut c.active_by_uid, &self.shm_hold.uid, 1);
         }
     }
 }
@@ -884,12 +931,6 @@ impl ActiveSessionGuard {
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
         self.release_session_slot();
-        let mut c = self.tracker.counters.lock();
-        c.shm_bytes_global = c.shm_bytes_global.saturating_sub(self.shm_bytes);
-        if let Some(ref key) = self.listener_key {
-            dec_or_remove(&mut c.shm_bytes_by_listener, key, self.shm_bytes);
-        }
-        dec_or_remove(&mut c.shm_bytes_by_uid, &self.uid, self.shm_bytes);
     }
 }
 
@@ -1866,6 +1907,7 @@ impl UsrbioDaemon {
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 readonly: sess.ctx.readonly,
                 bound_scope: sess.ctx.bound_scope,
+                listener_key: sess.quota_guard.listener_key().cloned(),
                 ring_config: sess.ring_config,
                 sq_head: c.sq_head,
                 cq_tail: c.cq_tail,
@@ -1976,9 +2018,11 @@ impl UsrbioDaemon {
             shm.flags()
                 .fetch_and(!RING_FLAG_DAEMON_UPGRADING, Ordering::AcqRel);
 
-            let quota_guard =
-                self.quotas
-                    .record_adopted(None, cursor.peer_uid, shm.layout().total_bytes);
+            let quota_guard = self.quotas.record_adopted(
+                cursor.listener_key,
+                cursor.peer_uid,
+                shm.layout().total_bytes,
+            );
             let session = Arc::new(ActiveSession {
                 ctx: SessionIsolationCtx {
                     session_id: cursor.session_id,
@@ -2086,8 +2130,9 @@ impl UsrbioDaemon {
         // and silently drop the slab release (R3 Part A P1 #1)!
         let q_id = self.quarantine.reserve_id();
         let _ = session.allocator.mark_quarantined(&lease, q_id);
+        let shm_hold: Arc<dyn std::any::Any + Send + Sync> = session.quota_guard.shm_hold();
         self.quarantine
-            .insert_quarantined(q_id, peers.clone(), lease);
+            .insert_quarantined_with_hold(q_id, peers.clone(), lease, Some(shm_hold));
 
         for peer in peers {
             let daemon = Arc::clone(self);
@@ -2228,9 +2273,14 @@ impl UsrbioDaemon {
                 ring_config: req.ring_config,
             };
             let bytes = zulufs_common::encode_compact(&resp)?;
-            let _ =
-                send_handshake_resp_timeout(&stream, &bytes, None, self.config.handshake_timeout)
-                    .await;
+            let _ = send_handshake_resp_timeout(
+                &stream,
+                &bytes,
+                None,
+                self.config.handshake_timeout,
+                &mut shutdown_rx,
+            )
+            .await;
             return Ok(());
         }
 
@@ -2292,6 +2342,7 @@ impl UsrbioDaemon {
                             &bytes,
                             None,
                             self.config.handshake_timeout,
+                            &mut shutdown_rx,
                         )
                         .await;
                     }
@@ -2332,6 +2383,7 @@ impl UsrbioDaemon {
                         &bytes,
                         None,
                         self.config.handshake_timeout,
+                        &mut shutdown_rx,
                     )
                     .await;
                 }
@@ -2358,6 +2410,7 @@ impl UsrbioDaemon {
                         &bytes,
                         None,
                         self.config.handshake_timeout,
+                        &mut shutdown_rx,
                     )
                     .await;
                 }
@@ -2424,6 +2477,7 @@ impl UsrbioDaemon {
                     &bytes,
                     None,
                     self.config.handshake_timeout,
+                    &mut shutdown_rx,
                 )
                 .await;
                 return Ok(());
@@ -2445,6 +2499,7 @@ impl UsrbioDaemon {
             &resp_bytes,
             Some(shm.raw_fd()),
             self.config.handshake_timeout,
+            &mut shutdown_rx,
         )
         .await
         {
