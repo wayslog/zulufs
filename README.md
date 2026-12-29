@@ -173,7 +173,7 @@ cargo build --release -p zulufs-fd-holder
 | Crate | Feature | Description | Platform |
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | Enables the Linux `io_uring` async direct-I/O and fixed-buffer backend | Linux |
-| `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | Enables one-sided `RDMA_WRITE` data channels via `rdma-mummy-sys` RDMA Verbs | Linux |
+| `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-usrbio` / `zulufs-fuse` / `zulufs-cli` | `rdma` | Enables one-sided `RDMA_WRITE` / `RDMA_READ` zero-copy data channels with Dual Protection Domain (`Client-Facing PD` / `Peer-Cluster PD`) isolation via `rdma-mummy-sys` RDMA Verbs | Linux |
 | `zulufs-cli` | `jemalloc` (enabled by default on Linux) | Enables `tikv-jemallocator` as `#[global_allocator]` across all 5 `zulufs-cli` binaries (the 4 daemons `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` plus the `zulufs` CLI/benchmark binary) with `unprefixed_malloc_on_supported_platforms`: `*-linux-gnu` strips the `_rjem_` prefix to unify Rust and `RocksDB` C++ FFI allocations and reduce glibc multi-arena fragmentation; `*-linux-musl` retains the `_rjem_` prefix (managing Rust allocations only) | Linux |
 | `zulufs-usrbio` | `daemon` (enabled by default) | Enables server-side `UsrbioDaemon`; disable with `--no-default-features` for the lean synchronous client only | Linux / macOS |
 

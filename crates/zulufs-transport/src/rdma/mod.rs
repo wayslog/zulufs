@@ -8,28 +8,46 @@ pub mod context;
 pub mod one_sided;
 #[cfg(all(target_os = "linux", feature = "rdma"))]
 pub mod qp_pool;
+pub mod transport;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 use zulufs_common::{Result, WireFrameHeader, ZulufsError};
 
-use crate::tcp::TcpTransport;
-use crate::traits::{EndpointAddr, QpDrainFenceToken, RmaBackend};
+pub use transport::{RdmaDualPdServer, RdmaTransport};
 
-/// Access policy role when registering `AlignedBufferPool` Super-Regions as `ibv_mr`s (`ADR-0004`).
+use crate::tcp::TcpTransport;
+use crate::traits::{EndpointAddr, ExternalDmaRegion, QpDrainFenceToken, RmaBackend};
+
+/// Access policy role when registering `AlignedBufferPool` Super-Regions as `ibv_mr`s
+/// (`ADR-0004`, `ADR-0015`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdmaMrRole {
-    /// Storage Server: `IBV_ACCESS_LOCAL_WRITE` ONLY — never exposes internal `rkey` over the wire!
+    /// Storage Server `Client-Facing PD`: `IBV_ACCESS_LOCAL_WRITE` ONLY — never exposes internal
+    /// `rkey` over the wire to clients (`ADR-0004`, `ADR-0015`)!
     StorageServer,
+    /// Storage Server `Peer-Cluster PD`: `IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
+    /// IBV_ACCESS_REMOTE_WRITE` bound exclusively to storage-to-storage QPs for inter-replica
+    /// CRAQ forwarding and peer hydration (`ADR-0015`).
+    StoragePeer,
     /// Client / Mount Daemon: `IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE`.
     Client,
+}
+
+impl RdmaMrRole {
+    /// Returns `true` if this role permits exporting remote `rkey`s (`Client` or `StoragePeer`).
+    #[inline]
+    pub const fn allows_remote_rkey(self) -> bool {
+        matches!(self, Self::Client | Self::StoragePeer)
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "rdma")))]
@@ -67,9 +85,51 @@ impl Default for SimPeerFault {
     }
 }
 
+struct SimExternalMr {
+    base_ptr: *mut u8,
+    len: usize,
+    rkey: u32,
+    lkey: u32,
+    live_counter: Arc<AtomicUsize>,
+    _backing_owner: Arc<dyn Any + Send + Sync>,
+}
+
+// SAFETY: `_backing_owner` pins the underlying memory for the entire lifetime of `SimExternalMr`.
+unsafe impl Send for SimExternalMr {}
+// SAFETY: Shared inspection of pointer/keys is thread-safe; data access uses volatile ops.
+unsafe impl Sync for SimExternalMr {}
+
+impl ExternalDmaRegion for SimExternalMr {
+    #[inline]
+    fn base_ptr(&self) -> *mut u8 {
+        self.base_ptr
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn rdma_rkey(&self) -> Option<u32> {
+        Some(self.rkey)
+    }
+
+    #[inline]
+    fn rdma_lkey(&self) -> Option<u32> {
+        Some(self.lkey)
+    }
+}
+
+impl Drop for SimExternalMr {
+    fn drop(&mut self) {
+        self.live_counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Deterministic fault-injectable [`RmaBackend`] backed by a live [`TcpTransport`] for data
 /// delivery when healthy, enabling exact `< 500 ms` `ERR -> drain WCs -> RESET -> QpDrainFenceToken`
-/// failover verification on both macOS and Linux CI.
+/// failover and per-session `/dev/shm` `ibv_reg_mr` lifecycle verification on both macOS and Linux CI.
 pub struct SimulatedRdmaBackend {
     inner_tcp: Arc<TcpTransport>,
     rpc_timeout: Duration,
@@ -78,6 +138,9 @@ pub struct SimulatedRdmaBackend {
     total_fences: AtomicU64,
     total_rebuilds: AtomicU64,
     rebuild_allowed: AtomicBool,
+    next_sim_rkey: AtomicU32,
+    live_external_mrs: Arc<AtomicUsize>,
+    total_external_mr_registrations: AtomicU64,
 }
 
 impl SimulatedRdmaBackend {
@@ -90,7 +153,20 @@ impl SimulatedRdmaBackend {
             total_fences: AtomicU64::new(0),
             total_rebuilds: AtomicU64::new(0),
             rebuild_allowed: AtomicBool::new(true),
+            next_sim_rkey: AtomicU32::new(0x1000_0001),
+            live_external_mrs: Arc::new(AtomicUsize::new(0)),
+            total_external_mr_registrations: AtomicU64::new(0),
         })
+    }
+
+    /// Number of currently pinned external `ibv_mr`s (e.g., active + pre-warmed `/dev/shm` arenas).
+    pub fn registered_external_mr_count(&self) -> usize {
+        self.live_external_mrs.load(Ordering::Acquire)
+    }
+
+    /// Monotonic count of all external `ibv_reg_mr` calls executed on this backend.
+    pub fn total_external_mr_registrations(&self) -> u64 {
+        self.total_external_mr_registrations.load(Ordering::Acquire)
     }
 
     /// Injects a link blackhole (dropped replies / stalled CQEs) for `peer`.
@@ -229,5 +305,32 @@ impl RmaBackend for SimulatedRdmaBackend {
         guard
             .get(peer)
             .is_none_or(|s| !s.blackhole && !s.fail_immediate)
+    }
+
+    unsafe fn register_external_region(
+        &self,
+        base_ptr: *mut u8,
+        len: usize,
+        backing_owner: Arc<dyn Any + Send + Sync>,
+    ) -> Result<Option<Arc<dyn ExternalDmaRegion>>> {
+        if base_ptr.is_null() || len == 0 {
+            return Err(ZulufsError::InvalidArgument(
+                "cannot register null or zero-length simulated RDMA MR".into(),
+            ));
+        }
+        let rkey = self.next_sim_rkey.fetch_add(1, Ordering::Relaxed);
+        let lkey = rkey ^ 0x4000_0000;
+        self.live_external_mrs.fetch_add(1, Ordering::AcqRel);
+        self.total_external_mr_registrations
+            .fetch_add(1, Ordering::AcqRel);
+        let mr: Arc<dyn ExternalDmaRegion> = Arc::new(SimExternalMr {
+            base_ptr,
+            len,
+            rkey,
+            lkey,
+            live_counter: Arc::clone(&self.live_external_mrs),
+            _backing_owner: backing_owner,
+        });
+        Ok(Some(mr))
     }
 }

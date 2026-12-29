@@ -25,15 +25,50 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use zulufs_client::{
-    FileHandle, LocalCacheInvalidator, MutationOrigin, ZulufsClient, normalize_subpath,
-    validate_symlink_target, with_peer_recorder,
+    DmaBarrierRegistrar, DmaReadOutcome, FileHandle, LocalCacheInvalidator, MutationOrigin,
+    PeerRecorder, ZulufsClient, current_detached_dma_recorder, current_dma_barrier_registrar,
+    current_peer_recorder, normalize_subpath, register_active_dma_barrier, validate_symlink_target,
+    with_detached_dma_recorder, with_dma_barrier_registrar, with_peer_recorder,
 };
 use zulufs_common::{FileType, InodeAttr, InodeId, InodeTruncateFence, Result, ZulufsError};
+use zulufs_transport::ExternalRmaSlice;
 use zulufs_usrbio::{
     ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
 };
+
+struct DmaStoppedSignal(watch::Sender<bool>);
+
+impl Drop for DmaStoppedSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+async fn run_with_usrbio_recorders<T, F: Future<Output = T>>(
+    peer_rec: Option<PeerRecorder>,
+    detached_rec: Option<PeerRecorder>,
+    barrier_reg: Option<DmaBarrierRegistrar>,
+    fut: F,
+) -> T {
+    let fut = async move {
+        match detached_rec {
+            Some(dr) => with_detached_dma_recorder(dr, fut).await,
+            None => fut.await,
+        }
+    };
+    let fut = async move {
+        match peer_rec {
+            Some(pr) => with_peer_recorder(pr, fut).await,
+            None => fut.await,
+        }
+    };
+    match barrier_reg {
+        Some(br) => with_dma_barrier_registrar(br, fut).await,
+        None => fut.await,
+    }
+}
 
 const MAX_AUTHORIZED_INODES_PER_SESSION: usize = 8192;
 const MAX_READ_META_CACHE_ENTRIES: usize = 16_384;
@@ -445,6 +480,136 @@ impl UsrbioClientBridge {
             .map_err(|_| ZulufsError::TransportClosed("temp open read task dropped".into()))?
     }
 
+    /// Zero-copy DMA close-to-open read landing bytes directly into `dst` (`/dev/shm` Read slab)
+    /// with `0` intermediate `Vec<u8>` copies on the primary replica path (`ADR-0004`, `ADR-0015`).
+    async fn read_inode_data_close_to_open_dma(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        dst: ExternalRmaSlice,
+        force_refresh: bool,
+    ) -> Result<DmaReadOutcome> {
+        if dst.is_empty() {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
+        let cached = if force_refresh {
+            None
+        } else {
+            self.read_meta_cache.lock().get(ino)
+        };
+        if let Some(meta) = cached
+            && self.client.session().local_writer_count(ino) == 0
+            && self.client.coherence().last_mutation_epoch(ino) <= meta.coherence_epoch
+        {
+            return self
+                .client
+                .pread_sealed_with_l1_into_dma(
+                    &meta.attr,
+                    &meta.fence,
+                    0,
+                    meta.coherence_epoch,
+                    offset,
+                    dst,
+                )
+                .await;
+        }
+
+        let coh_epoch = self.client.coherence().current_epoch();
+        let ga = self.client.getattr(ino).await?;
+        if ga.writer_count == 0 && self.client.session().local_writer_count(ino) == 0 {
+            self.read_meta_cache
+                .lock()
+                .put(ga.attr.clone(), ga.truncate_fence.clone(), coh_epoch);
+            return self
+                .client
+                .pread_sealed_with_l1_into_dma(
+                    &ga.attr,
+                    &ga.truncate_fence,
+                    0,
+                    coh_epoch,
+                    offset,
+                    dst,
+                )
+                .await;
+        }
+
+        let client = Arc::clone(&self.client);
+        let peer_rec = current_peer_recorder();
+        let detached_rec = current_detached_dma_recorder();
+        let barrier_reg = current_dma_barrier_registrar();
+        let (mut tx, rx) = oneshot::channel();
+        let (dma_done_tx, dma_done_rx) = watch::channel(false);
+        register_active_dma_barrier(dma_done_rx);
+        let mut dma_signal = Some(DmaStoppedSignal(dma_done_tx));
+        let mut dst_opt = Some(dst);
+        tokio::spawn(async move {
+            let mut open_started = false;
+            let mut open_fut = std::pin::pin!(client.open_with_origin(
+                ino,
+                false,
+                false,
+                None,
+                MutationOrigin::Usrbio,
+            ));
+            let open_res = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    // P1-1: Caller timed out/disconnected before `open_with_origin` completed.
+                    // Zero DMA ever started -> drop `dst` and unblock `wait_dma_stopped()` in 0 ms,
+                    // then drain `open_fut` ONLY if it was actually polled (never start a spurious
+                    // `NsOpen` + `FlushWriteBuffer` after pre-poll cancel!) and close any returned
+                    // handle so Meta `reader_count` never leaks.
+                    drop(dst_opt.take());
+                    drop(dma_signal.take());
+                    if open_started
+                        && let Ok((tmp_fh, _resp)) = open_fut.await
+                    {
+                        let _ = client
+                            .close_with_origin(&tmp_fh, MutationOrigin::Usrbio)
+                            .await;
+                    }
+                    return;
+                }
+                res = std::future::poll_fn(|cx| {
+                    open_started = true;
+                    open_fut.as_mut().poll(cx)
+                }) => res,
+            };
+            let res = match open_res {
+                Ok((tmp_fh, _resp)) => {
+                    let dst = dst_opt.take().expect("dst present before DMA");
+                    // P0-5 + P1-1: Scope recorders strictly around DMA, immediately cancel
+                    // `pread_handle_into_dma` when `rx` drops, then signal `dma_stopped` BEFORE
+                    // `close_with_origin` runs in background!
+                    let read_res =
+                        run_with_usrbio_recorders(peer_rec, detached_rec, barrier_reg, async {
+                            tokio::select! {
+                                biased;
+                                _ = tx.closed() => Err(ZulufsError::TransportClosed(
+                                    "USRBIO read cancelled during DMA".into(),
+                                )),
+                                res = client.pread_handle_into_dma(&tmp_fh, offset, dst) => res,
+                            }
+                        })
+                        .await;
+                    drop(dma_signal.take());
+                    let _ = client
+                        .close_with_origin(&tmp_fh, MutationOrigin::Usrbio)
+                        .await;
+                    read_res
+                }
+                Err(e) => {
+                    drop(dst_opt.take());
+                    drop(dma_signal.take());
+                    Err(e)
+                }
+            };
+            let _ = tx.send(res);
+        });
+        rx.await
+            .map_err(|_| ZulufsError::TransportClosed("temp open DMA read task dropped".into()))?
+    }
+
     async fn handle_open_or_create(
         &self,
         session_id: u64,
@@ -652,22 +817,46 @@ impl UsrbioClientBridge {
                     .await?;
                 Ok(UsrbioResponse::U64(attr.size))
             }
-            UsrbioRequest::PreadPath { path, offset, len } => {
+            UsrbioRequest::PreadPath {
+                path,
+                offset,
+                len,
+                dst,
+            } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let (ino, _attr, _) = self
                     .client
                     .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
                     .await?;
                 self.tables.lock().authorize(ctx.session_id, ino);
-                let data = self
-                    .read_inode_data_close_to_open(ino, offset, len, false)
-                    .await?;
-                Ok(UsrbioResponse::Bytes(data))
+                if let Some(target) = dst {
+                    match self
+                        .read_inode_data_close_to_open_dma(
+                            ino,
+                            offset,
+                            target.into_dma_slice(),
+                            false,
+                        )
+                        .await?
+                    {
+                        DmaReadOutcome::DirectInPlace(n) => Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: n,
+                            aux_flags: 0,
+                        }),
+                        DmaReadOutcome::FallbackBytes(data) => Ok(UsrbioResponse::Bytes(data)),
+                    }
+                } else {
+                    let data = self
+                        .read_inode_data_close_to_open(ino, offset, len, false)
+                        .await?;
+                    Ok(UsrbioResponse::Bytes(data))
+                }
             }
             UsrbioRequest::PreadHandle {
                 handle_id,
                 offset,
                 len,
+                dst,
             } => {
                 let fh = self
                     .tables
@@ -678,8 +867,22 @@ impl UsrbioClientBridge {
                     .ok_or_else(|| {
                         ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
                     })?;
-                let data = self.client.pread_handle(&fh, offset, len).await?;
-                Ok(UsrbioResponse::Bytes(data))
+                if let Some(target) = dst {
+                    match self
+                        .client
+                        .pread_handle_into_dma(&fh, offset, target.into_dma_slice())
+                        .await?
+                    {
+                        DmaReadOutcome::DirectInPlace(n) => Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: n,
+                            aux_flags: 0,
+                        }),
+                        DmaReadOutcome::FallbackBytes(data) => Ok(UsrbioResponse::Bytes(data)),
+                    }
+                } else {
+                    let data = self.client.pread_handle(&fh, offset, len).await?;
+                    Ok(UsrbioResponse::Bytes(data))
+                }
             }
             UsrbioRequest::PwriteHandle {
                 handle_id,
@@ -697,7 +900,12 @@ impl UsrbioClientBridge {
                     })?;
                 let n = self
                     .client
-                    .pwrite_with_origin(&fh, offset, &data, MutationOrigin::Usrbio)
+                    .pwrite_dma_with_origin(
+                        &fh,
+                        offset,
+                        data.into_dma_slice(),
+                        MutationOrigin::Usrbio,
+                    )
                     .await?;
                 Ok(UsrbioResponse::Written(n))
             }
@@ -708,29 +916,83 @@ impl UsrbioClientBridge {
                     .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
                     .await;
                 let client = Arc::clone(&self.client);
-                let (tx, rx) = oneshot::channel();
+                let peer_rec = current_peer_recorder();
+                let detached_rec = current_detached_dma_recorder();
+                let barrier_reg = current_dma_barrier_registrar();
+                let mut slice_opt = Some(data.into_dma_slice());
+                let (mut tx, rx) = oneshot::channel();
                 match existing {
                     Ok((ino, _attr, _)) => {
                         self.tables.lock().authorize(ctx.session_id, ino);
+                        let (dma_done_tx, dma_done_rx) = watch::channel(false);
+                        register_active_dma_barrier(dma_done_rx);
+                        let mut dma_signal = Some(DmaStoppedSignal(dma_done_tx));
                         tokio::spawn(async move {
-                            let res = match client
-                                .open_with_origin(ino, true, false, None, MutationOrigin::Usrbio)
-                                .await
-                            {
+                            let mut open_started = false;
+                            let mut open_fut = std::pin::pin!(client.open_with_origin(
+                                ino,
+                                true,
+                                false,
+                                None,
+                                MutationOrigin::Usrbio,
+                            ));
+                            let open_res = tokio::select! {
+                                biased;
+                                _ = tx.closed() => {
+                                    // P1-1: Zero DMA ever started -> drop slice & unblock
+                                    // `wait_dma_stopped()` immediately, then drain `open_fut` ONLY
+                                    // if it was actually polled and close any returned handle so
+                                    // `writer_count` never leaks.
+                                    drop(slice_opt.take());
+                                    drop(dma_signal.take());
+                                    if open_started
+                                        && let Ok((fh, _)) = open_fut.await
+                                    {
+                                        let _ = client
+                                            .close_with_origin(&fh, MutationOrigin::Usrbio)
+                                            .await;
+                                    }
+                                    return;
+                                }
+                                res = std::future::poll_fn(|cx| {
+                                    open_started = true;
+                                    open_fut.as_mut().poll(cx)
+                                }) => res,
+                            };
+                            let res = match open_res {
                                 Ok((fh, _)) => {
-                                    let wres = client
-                                        .pwrite_with_origin(
-                                            &fh,
-                                            offset,
-                                            &data,
-                                            MutationOrigin::Usrbio,
-                                        )
-                                        .await;
+                                    let dma_slice =
+                                        slice_opt.take().expect("dma_slice present before DMA");
+                                    let wres = run_with_usrbio_recorders(
+                                        peer_rec,
+                                        detached_rec,
+                                        barrier_reg,
+                                        async {
+                                            tokio::select! {
+                                                biased;
+                                                _ = tx.closed() => Err(ZulufsError::TransportClosed(
+                                                    "USRBIO pwrite cancelled during DMA".into(),
+                                                )),
+                                                res = client.pwrite_dma_with_origin(
+                                                    &fh,
+                                                    offset,
+                                                    dma_slice,
+                                                    MutationOrigin::Usrbio,
+                                                ) => res,
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                    drop(dma_signal.take());
                                     let _ =
                                         client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
                                     wres
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    drop(slice_opt.take());
+                                    drop(dma_signal.take());
+                                    Err(e)
+                                }
                             };
                             let _ = tx.send(res);
                         });
@@ -740,33 +1002,78 @@ impl UsrbioClientBridge {
                             .client
                             .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
                             .await?;
+                        let (dma_done_tx, dma_done_rx) = watch::channel(false);
+                        register_active_dma_barrier(dma_done_rx);
+                        let mut dma_signal = Some(DmaStoppedSignal(dma_done_tx));
                         tokio::spawn(async move {
-                            let res = match client
-                                .create_as(
-                                    parent_ino,
-                                    &leaf,
-                                    0o644,
-                                    0,
-                                    0,
-                                    None,
-                                    MutationOrigin::Usrbio,
-                                )
-                                .await
-                            {
+                            let mut create_started = false;
+                            let mut create_fut = std::pin::pin!(client.create_as(
+                                parent_ino,
+                                &leaf,
+                                0o644,
+                                0,
+                                0,
+                                None,
+                                MutationOrigin::Usrbio,
+                            ));
+                            let create_res = tokio::select! {
+                                biased;
+                                _ = tx.closed() => {
+                                    // P1-1: Zero DMA ever started -> drop slice & unblock
+                                    // `wait_dma_stopped()` immediately, then drain `create_fut`
+                                    // ONLY if it was actually polled (preventing ghost 0-byte file
+                                    // creation on pre-poll cancel!) and close any returned handle
+                                    // so `writer_count` never leaks.
+                                    drop(slice_opt.take());
+                                    drop(dma_signal.take());
+                                    if create_started
+                                        && let Ok((fh, _)) = create_fut.await
+                                    {
+                                        let _ = client
+                                            .close_with_origin(&fh, MutationOrigin::Usrbio)
+                                            .await;
+                                    }
+                                    return;
+                                }
+                                res = std::future::poll_fn(|cx| {
+                                    create_started = true;
+                                    create_fut.as_mut().poll(cx)
+                                }) => res,
+                            };
+                            let res = match create_res {
                                 Ok((fh, _)) => {
-                                    let wres = client
-                                        .pwrite_with_origin(
-                                            &fh,
-                                            offset,
-                                            &data,
-                                            MutationOrigin::Usrbio,
-                                        )
-                                        .await;
+                                    let dma_slice =
+                                        slice_opt.take().expect("dma_slice present before DMA");
+                                    let wres = run_with_usrbio_recorders(
+                                        peer_rec,
+                                        detached_rec,
+                                        barrier_reg,
+                                        async {
+                                            tokio::select! {
+                                                biased;
+                                                _ = tx.closed() => Err(ZulufsError::TransportClosed(
+                                                    "USRBIO pwrite cancelled during DMA".into(),
+                                                )),
+                                                res = client.pwrite_dma_with_origin(
+                                                    &fh,
+                                                    offset,
+                                                    dma_slice,
+                                                    MutationOrigin::Usrbio,
+                                                ) => res,
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                    drop(dma_signal.take());
                                     let _ =
                                         client.close_with_origin(&fh, MutationOrigin::Usrbio).await;
                                     wres
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    drop(slice_opt.take());
+                                    drop(dma_signal.take());
+                                    Err(e)
+                                }
                             };
                             let _ = tx.send(res);
                         });
@@ -781,36 +1088,100 @@ impl UsrbioClientBridge {
             UsrbioRequest::ReadRangesPath {
                 items,
                 total_slab_bytes,
+                dst,
             } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let mut out = vec![0u8; total_slab_bytes];
                 let mut resolved_cache: HashMap<String, InodeId> = HashMap::new();
-                for it in items {
-                    let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
-                        cached_ino
-                    } else {
-                        let (ino, _attr, _) = self
-                            .client
-                            .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
-                            .await?;
-                        self.tables.lock().authorize(ctx.session_id, ino);
-                        resolved_cache.insert(it.path.clone(), ino);
-                        ino
-                    };
-                    let got = self
-                        .read_inode_data_close_to_open(ino, it.offset, it.len as usize, false)
-                        .await?;
-                    let dst_off = it.dst_offset as usize;
-                    let copy_len = got.len().min(it.len as usize);
-                    if dst_off + copy_len <= out.len() {
-                        out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                if let Some(target) = dst {
+                    target.zero_volatile(0, total_slab_bytes)?;
+                    let mut fallback: Option<Vec<u8>> = None;
+                    for it in items {
+                        let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
+                            cached_ino
+                        } else {
+                            let (ino, _attr, _) = self
+                                .client
+                                .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
+                                .await?;
+                            self.tables.lock().authorize(ctx.session_id, ino);
+                            resolved_cache.insert(it.path.clone(), ino);
+                            ino
+                        };
+                        let dst_off = it.dst_offset as usize;
+                        let req_len = it.len as usize;
+                        if let Some(ref mut out) = fallback {
+                            let got = self
+                                .read_inode_data_close_to_open(ino, it.offset, req_len, false)
+                                .await?;
+                            let copy_len = got.len().min(req_len);
+                            if dst_off + copy_len <= out.len() {
+                                out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                            }
+                            continue;
+                        }
+                        let sub = target.subslice(dst_off, req_len)?;
+                        match self
+                            .read_inode_data_close_to_open_dma(
+                                ino,
+                                it.offset,
+                                sub.into_dma_slice(),
+                                false,
+                            )
+                            .await?
+                        {
+                            DmaReadOutcome::DirectInPlace(_) => {}
+                            DmaReadOutcome::FallbackBytes(got) => {
+                                let mut out = target.as_dma_slice().to_vec_volatile();
+                                let clear_end = dst_off.saturating_add(req_len).min(out.len());
+                                if dst_off < clear_end {
+                                    out[dst_off..clear_end].fill(0);
+                                }
+                                let copy_len = got.len().min(req_len);
+                                if dst_off + copy_len <= out.len() {
+                                    out[dst_off..dst_off + copy_len]
+                                        .copy_from_slice(&got[..copy_len]);
+                                }
+                                fallback = Some(out);
+                            }
+                        }
                     }
+                    match fallback {
+                        Some(out) => Ok(UsrbioResponse::Bytes(out)),
+                        None => Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: total_slab_bytes,
+                            aux_flags: 0,
+                        }),
+                    }
+                } else {
+                    let mut out = vec![0u8; total_slab_bytes];
+                    for it in items {
+                        let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
+                            cached_ino
+                        } else {
+                            let (ino, _attr, _) = self
+                                .client
+                                .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
+                                .await?;
+                            self.tables.lock().authorize(ctx.session_id, ino);
+                            resolved_cache.insert(it.path.clone(), ino);
+                            ino
+                        };
+                        let got = self
+                            .read_inode_data_close_to_open(ino, it.offset, it.len as usize, false)
+                            .await?;
+                        let dst_off = it.dst_offset as usize;
+                        let copy_len = got.len().min(it.len as usize);
+                        if dst_off + copy_len <= out.len() {
+                            out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                        }
+                    }
+                    Ok(UsrbioResponse::Bytes(out))
                 }
-                Ok(UsrbioResponse::Bytes(out))
             }
             UsrbioRequest::ReadRangesInode {
                 specs,
                 total_slab_bytes,
+                dst,
             } => {
                 // Enforce strict per-session raw `InodeId` authorization (`P1-2`)!
                 {
@@ -825,19 +1196,71 @@ impl UsrbioClientBridge {
                         }
                     }
                 }
-                let mut out = vec![0u8; total_slab_bytes];
-                for sp in specs {
-                    let ino = InodeId::from_raw(sp.inode_id);
-                    let got = self
-                        .read_inode_data_close_to_open(ino, sp.offset, sp.len as usize, false)
-                        .await?;
-                    let dst_off = sp.dst_offset as usize;
-                    let copy_len = got.len().min(sp.len as usize);
-                    if dst_off + copy_len <= out.len() {
-                        out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                if let Some(target) = dst {
+                    target.zero_volatile(0, total_slab_bytes)?;
+                    let mut fallback: Option<Vec<u8>> = None;
+                    for sp in specs {
+                        let ino = InodeId::from_raw(sp.inode_id);
+                        let dst_off = sp.dst_offset as usize;
+                        let req_len = sp.len as usize;
+                        if let Some(ref mut out) = fallback {
+                            let got = self
+                                .read_inode_data_close_to_open(ino, sp.offset, req_len, false)
+                                .await?;
+                            let copy_len = got.len().min(req_len);
+                            if dst_off + copy_len <= out.len() {
+                                out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                            }
+                            continue;
+                        }
+                        let sub = target.subslice(dst_off, req_len)?;
+                        match self
+                            .read_inode_data_close_to_open_dma(
+                                ino,
+                                sp.offset,
+                                sub.into_dma_slice(),
+                                false,
+                            )
+                            .await?
+                        {
+                            DmaReadOutcome::DirectInPlace(_) => {}
+                            DmaReadOutcome::FallbackBytes(got) => {
+                                let mut out = target.as_dma_slice().to_vec_volatile();
+                                let clear_end = dst_off.saturating_add(req_len).min(out.len());
+                                if dst_off < clear_end {
+                                    out[dst_off..clear_end].fill(0);
+                                }
+                                let copy_len = got.len().min(req_len);
+                                if dst_off + copy_len <= out.len() {
+                                    out[dst_off..dst_off + copy_len]
+                                        .copy_from_slice(&got[..copy_len]);
+                                }
+                                fallback = Some(out);
+                            }
+                        }
                     }
+                    match fallback {
+                        Some(out) => Ok(UsrbioResponse::Bytes(out)),
+                        None => Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: total_slab_bytes,
+                            aux_flags: 0,
+                        }),
+                    }
+                } else {
+                    let mut out = vec![0u8; total_slab_bytes];
+                    for sp in specs {
+                        let ino = InodeId::from_raw(sp.inode_id);
+                        let got = self
+                            .read_inode_data_close_to_open(ino, sp.offset, sp.len as usize, false)
+                            .await?;
+                        let dst_off = sp.dst_offset as usize;
+                        let copy_len = got.len().min(sp.len as usize);
+                        if dst_off + copy_len <= out.len() {
+                            out[dst_off..dst_off + copy_len].copy_from_slice(&got[..copy_len]);
+                        }
+                    }
+                    Ok(UsrbioResponse::Bytes(out))
                 }
-                Ok(UsrbioResponse::Bytes(out))
             }
             UsrbioRequest::SealAndAtomicRename {
                 handle_id,
@@ -1070,7 +1493,7 @@ impl UsrbioClientBridge {
                 let written = self
                     .client
                     .chunk_kv()
-                    .put_chunk(key, &data, replicas)
+                    .put_chunk_dma(key, data.into_dma_slice(), replicas)
                     .await?;
                 Ok(UsrbioResponse::U64(written as u64))
             }
@@ -1079,18 +1502,34 @@ impl UsrbioClientBridge {
                 prefix_hash_128,
                 max_len,
                 replicas,
+                dst,
             } => {
                 let key = zulufs_common::ChunkKvKey::new(
                     ctx.kv_namespace_id,
                     zulufs_common::ModelLayoutSalt(model_layout_salt),
                     prefix_hash_128,
                 );
-                let got = self
-                    .client
-                    .chunk_kv()
-                    .get_chunk(key, max_len, replicas)
-                    .await?;
-                Ok(UsrbioResponse::OptionalBytes(got.map(|b| b.to_vec())))
+                if let Some(target) = dst {
+                    match self
+                        .client
+                        .chunk_kv()
+                        .get_chunk_into_dma(key, target.into_dma_slice(), replicas)
+                        .await?
+                    {
+                        Some(n) => Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: n,
+                            aux_flags: 1,
+                        }),
+                        None => Ok(UsrbioResponse::OptionalBytes(None)),
+                    }
+                } else {
+                    let got = self
+                        .client
+                        .chunk_kv()
+                        .get_chunk(key, max_len, replicas)
+                        .await?;
+                    Ok(UsrbioResponse::OptionalBytes(got.map(|b| b.to_vec())))
+                }
             }
             UsrbioRequest::ChunkKvBatchGet {
                 model_layout_salt,
@@ -1150,10 +1589,26 @@ impl UsrbioBackend for UsrbioClientBridge {
         active_peers: ActivePeersTracker,
     ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
         Box::pin(async move {
+            let peers_for_active = active_peers.clone();
+            let peers_for_detached = active_peers.clone();
+            let peers_for_barrier = active_peers;
             let recorder = Arc::new(move |ep: &zulufs_transport::EndpointAddr| {
-                active_peers.record_peer(ep.clone());
+                peers_for_active.record_peer(ep.clone());
             });
-            with_peer_recorder(recorder, self.handle_op_inner(ctx, req)).await
+            let detached_recorder = Arc::new(move |ep: &zulufs_transport::EndpointAddr| {
+                peers_for_detached.record_detached_dma_peer(ep.clone());
+            });
+            let barrier_reg: DmaBarrierRegistrar = Arc::new(move |rx: watch::Receiver<bool>| {
+                peers_for_barrier.register_dma_stopped_barrier(rx);
+            });
+            with_dma_barrier_registrar(
+                barrier_reg,
+                with_peer_recorder(
+                    recorder,
+                    with_detached_dma_recorder(detached_recorder, self.handle_op_inner(ctx, req)),
+                ),
+            )
+            .await
         })
     }
 

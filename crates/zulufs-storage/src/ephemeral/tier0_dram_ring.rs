@@ -2,19 +2,24 @@
 //! exact O(active-spills) anti-ABA spill guards, and seamless NVMe `Ephemeral` spill
 //! (`ADR-0005` / Milestone M5 `#6`).
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 use zulufs_common::{ChunkKvKey, Result, ZulufsError, ephemeral_block_xxh3_64};
+use zulufs_io::FixedBufSlice;
 use zulufs_kv::KvEngine;
+use zulufs_transport::{ExternalDmaRegion, RdmaDualPdServer, UnregisteredExternalRegion};
 
 use crate::engine::meta_store::EphemeralKey;
 use crate::ephemeral::dma_lease::{DramDmaReadLease, PinnedDramRead};
 use crate::worker::{
-    EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, StorageTarget,
+    EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq,
+    PinnedEphemeralReadOutcome, StorageTarget,
 };
 
 /// Configuration for [`Tier0DramRing`].
@@ -54,6 +59,85 @@ pub enum Tier0GetOutcome {
     Miss,
 }
 
+/// Zero-copy RMA-oriented outcome of [`Tier0DramRing::get_pinned_or_spill_rma`] avoiding heap
+/// bounce copies for `< 2 MiB` `Fifo4K` NVMe spill hits (`P1-2`).
+pub enum Tier0RmaGetOutcome {
+    /// Zero-copy DMA-pinned hit directly in Tier-0 DRAM Ring (carrying hardware `lkey` when RDMA active).
+    DramHit(PinnedDramRead),
+    /// Zero-copy `AlignedBufferPool` `FixedBufSlice` hit spilled in NVMe `Fifo4K` (`0` copies!).
+    SpillHitPinned(FixedBufSlice),
+    /// Multi-subblock `Slot2M64M` hit spilled on NVMe.
+    SpillHitBytes(Bytes),
+    /// Clean `CacheMiss`.
+    Miss,
+}
+
+/// Contiguous page-aligned pre-allocated DRAM arena backing all slots of a [`Tier0DramRing`] so
+/// the entire ring can be registered with a single `ibv_reg_mr` under `Client-Facing PD` (`P1-2`).
+///
+/// Uses `std::alloc::alloc_zeroed` with `4 KiB` alignment (O(1) OS zero-pages) and raw-pointer
+/// disjoint slot access synchronized strictly by `RingInner` mutex + `slot.active_dma_pins` +
+/// `slot.busy`: writers NEVER touch `[slot_offset..slot_offset+slot_bytes)` while
+/// `active_dma_pins > 0` or `busy == true`.
+struct DramArena {
+    ptr: NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: Disjoint slot ranges are synchronized by `Tier0DramRing::inner` mutex and per-slot
+// `active_dma_pins` / `busy` invariants; concurrent readers only read immutable pinned slots.
+unsafe impl Send for DramArena {}
+// SAFETY: Shared read/write access to disjoint slots is synchronized by `RingInner` + DMA leases.
+unsafe impl Sync for DramArena {}
+
+impl DramArena {
+    fn new(total_bytes: usize) -> Arc<Self> {
+        let len = total_bytes.max(4096);
+        let layout = std::alloc::Layout::from_size_align(len, 4096)
+            .expect("valid Tier0DramRing DramArena layout");
+        // SAFETY: `layout.size() > 0`; `alloc_zeroed` allocates zeroed page-aligned memory.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Arc::new(Self { ptr, layout })
+    }
+
+    #[inline]
+    fn base_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.layout.size()
+    }
+
+    /// SAFETY: Caller must hold `RingInner` lock and guarantee `active_dma_pins == 0 && !busy`
+    /// on the slot covering `[offset .. offset + src.len())`.
+    unsafe fn write_slot(&self, offset: usize, src: &[u8]) {
+        debug_assert!(offset.saturating_add(src.len()) <= self.len());
+        // SAFETY: Exclusive write to disjoint unpinned slot range inside the arena allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.base_ptr().add(offset), src.len());
+        }
+    }
+
+    /// SAFETY: Caller must guarantee `busy == true` (or `active_dma_pins > 0`) on the slot
+    /// covering `[offset .. offset + len)` so no concurrent writer mutates it.
+    unsafe fn copy_slot_bytes(&self, offset: usize, len: usize) -> Bytes {
+        debug_assert!(offset.saturating_add(len) <= self.len());
+        // SAFETY: Immutable slice over pinned/busy slot range inside the arena allocation.
+        let slice = unsafe { std::slice::from_raw_parts(self.base_ptr().add(offset), len) };
+        Bytes::copy_from_slice(slice)
+    }
+}
+
+impl Drop for DramArena {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `std::alloc::alloc_zeroed(self.layout)`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
 /// Live telemetry counters for [`Tier0DramRing`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tier0DramRingStats {
@@ -69,9 +153,8 @@ pub struct Tier0DramRingStats {
 }
 
 struct DramSlot {
-    /// Pre-allocated fixed-capacity backing buffer (`Arc` permits zero-copy pinned DMA reads
-    /// while `active_dma_pins > 0` and zero-copy in-place reuse when `active_dma_pins == 0`).
-    buf: Arc<Vec<u8>>,
+    /// Byte offset inside the contiguous [`DramArena`] backing this slot.
+    slot_offset: usize,
     len: usize,
     xxh3_64_digest: u64,
     key: Option<ChunkKvKey>,
@@ -110,7 +193,7 @@ enum ClaimResult {
         put_seq: u64,
         victim_key: ChunkKvKey,
         victim_spill_seq: u64,
-        victim_buf: Arc<Vec<u8>>,
+        victim_offset: usize,
         victim_len: usize,
     },
     AllSlotsPinned {
@@ -157,9 +240,12 @@ impl Drop for SpillCancelGuard<'_> {
     }
 }
 
-/// Pre-allocated Tier-0 DRAM Ring with CQE-bounded `DramDmaReadLease` and NVMe spill fallback.
+/// Pre-allocated Tier-0 DRAM Ring with CQE-bounded `DramDmaReadLease`, contiguous single-MR
+/// `Client-Facing PD` RDMA registration (`P1-2`), and NVMe spill fallback.
 pub struct Tier0DramRing {
     config: Tier0DramRingConfig,
+    arena: Arc<DramArena>,
+    region: Arc<dyn ExternalDmaRegion>,
     inner: Mutex<RingInner>,
     dram_hits: AtomicU64,
     dram_misses: AtomicU64,
@@ -170,14 +256,65 @@ pub struct Tier0DramRing {
 }
 
 impl Tier0DramRing {
-    /// Allocates a new [`Tier0DramRing`] with `config.slot_count` pre-allocated slots.
+    /// Allocates a new [`Tier0DramRing`] with `config.slot_count` pre-allocated contiguous slots.
     pub fn new(config: Tier0DramRingConfig) -> Self {
+        Self::new_with_rdma(config, None)
+    }
+
+    /// Allocates a new [`Tier0DramRing`] over one contiguous arena and registers it with
+    /// `RdmaDualPdServer::register_client_facing_local_region` when `rdma` is present (`P1-2`).
+    pub fn new_with_rdma(config: Tier0DramRingConfig, rdma: Option<&RdmaDualPdServer>) -> Self {
         let slot_count = config.slot_count.max(1);
         let slot_bytes = config.slot_bytes.max(4096);
+        let total_bytes = slot_count
+            .checked_mul(slot_bytes)
+            .expect("Tier0DramRing total arena size overflow");
+        let arena = DramArena::new(total_bytes);
+        let backing_owner: Arc<dyn Any + Send + Sync> =
+            Arc::clone(&arena) as Arc<dyn Any + Send + Sync>;
+        let region: Arc<dyn ExternalDmaRegion> = if let Some(server) = rdma {
+            // SAFETY: `arena` stays validly allocated inside `backing_owner` until after
+            // `ibv_dereg_mr` runs on `RegisteredExternalMr::drop`.
+            match unsafe {
+                server.register_client_facing_local_region(
+                    arena.base_ptr(),
+                    arena.len(),
+                    Arc::clone(&backing_owner),
+                )
+            } {
+                Ok(reg) => {
+                    tracing::info!(
+                        arena_bytes = total_bytes,
+                        lkey = ?reg.rdma_lkey(),
+                        "registered Tier0DramRing contiguous arena under Client-Facing PD"
+                    );
+                    reg
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        arena_bytes = total_bytes,
+                        error = %err,
+                        "Tier0DramRing Client-Facing PD registration failed; falling back to unregistered arena"
+                    );
+                    // SAFETY: `arena` stays alive for the lifetime of `backing_owner`.
+                    unsafe {
+                        UnregisteredExternalRegion::new(
+                            arena.base_ptr(),
+                            arena.len(),
+                            backing_owner,
+                        )
+                    }
+                }
+            }
+        } else {
+            // SAFETY: `arena` stays alive for the lifetime of `backing_owner`.
+            unsafe { UnregisteredExternalRegion::new(arena.base_ptr(), arena.len(), backing_owner) }
+        };
+
         let mut slots = Vec::with_capacity(slot_count);
-        for _ in 0..slot_count {
+        for idx in 0..slot_count {
             slots.push(DramSlot {
-                buf: Arc::new(vec![0u8; slot_bytes]),
+                slot_offset: idx * slot_bytes,
                 len: 0,
                 xxh3_64_digest: 0,
                 key: None,
@@ -191,6 +328,8 @@ impl Tier0DramRing {
                 slot_count,
                 slot_bytes,
             },
+            arena,
+            region,
             inner: Mutex::new(RingInner {
                 slots,
                 key_to_slot: HashMap::with_capacity(slot_count),
@@ -207,6 +346,12 @@ impl Tier0DramRing {
             dram_bypasses: AtomicU64::new(0),
             anti_aba_aborts: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the hardware `lkey` of the contiguous DRAM arena if registered under RDMA (`P1-2`).
+    #[inline]
+    pub fn arena_rdma_lkey(&self) -> Option<u32> {
+        self.region.rdma_lkey()
     }
 
     #[inline]
@@ -252,20 +397,19 @@ impl Tier0DramRing {
             if let Some(&existing_idx) = inner.key_to_slot.get(&key) {
                 let is_pinned_or_busy = {
                     let s = &inner.slots[existing_idx];
-                    s.busy
-                        || s.active_dma_pins.load(Ordering::Acquire) > 0
-                        || Arc::strong_count(&s.buf) > 1
+                    s.busy || s.active_dma_pins.load(Ordering::Acquire) > 0
                 };
                 if !is_pinned_or_busy {
                     let had_spill = inner.spill_index.remove(&key);
                     let slot = &mut inner.slots[existing_idx];
-                    Self::write_slot_in_place(slot, key, data, digest);
+                    Self::write_slot_in_place(&self.arena, slot, key, data, digest);
                     ClaimResult::InstalledInPlace { had_spill }
                 } else {
                     // Detach pinned slot into anonymous pinned state without mutating in-flight DMA buffer!
                     inner.key_to_slot.remove(&key);
                     inner.slots[existing_idx].key = None;
                     Self::claim_free_or_victim_locked(
+                        &self.arena,
                         &mut inner,
                         key,
                         data,
@@ -275,6 +419,7 @@ impl Tier0DramRing {
                 }
             } else {
                 Self::claim_free_or_victim_locked(
+                    &self.arena,
                     &mut inner,
                     key,
                     data,
@@ -304,7 +449,7 @@ impl Tier0DramRing {
                 put_seq,
                 victim_key,
                 victim_spill_seq,
-                victim_buf,
+                victim_offset,
                 victim_len,
             } => {
                 let mut cancel_guard = SpillCancelGuard {
@@ -314,15 +459,15 @@ impl Tier0DramRing {
                     busy_slot: Some(slot_idx),
                 };
 
+                // SAFETY: `slot.busy == true` blocks all concurrent readers & writers on `slot_idx`.
+                let victim_bytes = unsafe { self.arena.copy_slot_bytes(victim_offset, victim_len) };
                 // Spill detached victim OUTSIDE the ring mutex.
                 let spill_res = target
                     .write_ephemeral(EphemeralWriteReq {
                         key: EphemeralKey::ChunkKv(victim_key),
-                        data: Bytes::copy_from_slice(&victim_buf[..victim_len]),
+                        data: victim_bytes,
                     })
                     .await;
-                // Drop temporary Arc clone BEFORE re-acquiring the slot for in-place write!
-                drop(victim_buf);
 
                 let mut delete_stale_victim = false;
                 let mut delete_stale_key_spill = false;
@@ -359,11 +504,8 @@ impl Tier0DramRing {
                     let can_install = {
                         let slot = &mut inner.slots[slot_idx];
                         slot.busy = false;
-                        if put_token_valid
-                            && slot.active_dma_pins.load(Ordering::Acquire) == 0
-                            && Arc::strong_count(&slot.buf) == 1
-                        {
-                            Self::write_slot_in_place(slot, key, data, digest);
+                        if put_token_valid && slot.active_dma_pins.load(Ordering::Acquire) == 0 {
+                            Self::write_slot_in_place(&self.arena, slot, key, data, digest);
                             true
                         } else {
                             slot.key = None;
@@ -398,9 +540,15 @@ impl Tier0DramRing {
         }
     }
 
-    fn write_slot_in_place(slot: &mut DramSlot, key: ChunkKvKey, data: &[u8], digest: u64) {
-        let buf_mut = Arc::make_mut(&mut slot.buf);
-        buf_mut[..data.len()].copy_from_slice(data);
+    fn write_slot_in_place(
+        arena: &DramArena,
+        slot: &mut DramSlot,
+        key: ChunkKvKey,
+        data: &[u8],
+        digest: u64,
+    ) {
+        // SAFETY: Caller holds `RingInner` lock with `!slot.busy && slot.active_dma_pins == 0`.
+        unsafe { arena.write_slot(slot.slot_offset, data) };
         slot.len = data.len();
         slot.xxh3_64_digest = digest;
         slot.key = Some(key);
@@ -487,7 +635,8 @@ impl Tier0DramRing {
                     );
                     let pinned = PinnedDramRead::new(
                         lease,
-                        Arc::clone(&slot.buf),
+                        Arc::clone(&self.region),
+                        slot.slot_offset,
                         slot.len,
                         slot.xxh3_64_digest,
                     );
@@ -517,6 +666,64 @@ impl Tier0DramRing {
             EphemeralReadOutcome::CacheMiss => {
                 self.inner.lock().spill_index.remove(&key);
                 Ok(Tier0GetOutcome::Miss)
+            }
+        }
+    }
+
+    /// Zero-copy RMA variant of [`Self::get_pinned_or_spill`] returning `PinnedPool`
+    /// (`FixedBufSlice`) directly for `< 2 MiB` `Fifo4K` NVMe spill hits without copying (`P1-2`).
+    pub async fn get_pinned_or_spill_rma<K: KvEngine>(
+        &self,
+        target: &StorageTarget<K>,
+        key: ChunkKvKey,
+    ) -> Result<Tier0RmaGetOutcome> {
+        let check_spill = {
+            let inner = self.inner.lock();
+            if let Some(&idx) = inner.key_to_slot.get(&key) {
+                let slot = &inner.slots[idx];
+                if !slot.busy && slot.key == Some(key) {
+                    let lease = DramDmaReadLease::acquire(
+                        idx,
+                        slot.slot_epoch,
+                        Arc::clone(&slot.active_dma_pins),
+                    );
+                    let pinned = PinnedDramRead::new(
+                        lease,
+                        Arc::clone(&self.region),
+                        slot.slot_offset,
+                        slot.len,
+                        slot.xxh3_64_digest,
+                    );
+                    self.dram_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Tier0RmaGetOutcome::DramHit(pinned));
+                }
+            }
+            self.dram_misses.fetch_add(1, Ordering::Relaxed);
+            inner.spill_index.contains(&key)
+        };
+
+        if !check_spill {
+            return Ok(Tier0RmaGetOutcome::Miss);
+        }
+
+        match target
+            .read_ephemeral_pinned(EphemeralReadReq {
+                key: EphemeralKey::ChunkKv(key),
+                caller: EphemeralCaller::ChunkKv,
+            })
+            .await?
+        {
+            PinnedEphemeralReadOutcome::HitPinned(slice) => {
+                self.spill_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Tier0RmaGetOutcome::SpillHitPinned(slice))
+            }
+            PinnedEphemeralReadOutcome::HitBytes(bytes) => {
+                self.spill_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Tier0RmaGetOutcome::SpillHitBytes(bytes))
+            }
+            PinnedEphemeralReadOutcome::CacheMiss => {
+                self.inner.lock().spill_index.remove(&key);
+                Ok(Tier0RmaGetOutcome::Miss)
             }
         }
     }
@@ -570,6 +777,7 @@ impl Tier0DramRing {
     }
 
     fn claim_free_or_victim_locked(
+        arena: &DramArena,
         inner: &mut RingInner,
         key: ChunkKvKey,
         data: &[u8],
@@ -581,14 +789,11 @@ impl Tier0DramRing {
         for offset in 0..n {
             let idx = (inner.clock_hand + offset) % n;
             let slot = &inner.slots[idx];
-            if slot.key.is_none()
-                && !slot.busy
-                && slot.active_dma_pins.load(Ordering::Acquire) == 0
-                && Arc::strong_count(&slot.buf) == 1
+            if slot.key.is_none() && !slot.busy && slot.active_dma_pins.load(Ordering::Acquire) == 0
             {
                 inner.clock_hand = (idx + 1) % n;
                 let had_spill = inner.spill_index.remove(&key);
-                Self::write_slot_in_place(&mut inner.slots[idx], key, data, digest);
+                Self::write_slot_in_place(arena, &mut inner.slots[idx], key, data, digest);
                 inner.key_to_slot.insert(key, idx);
                 return ClaimResult::InstalledInPlace { had_spill };
             }
@@ -600,7 +805,6 @@ impl Tier0DramRing {
             let slot = &inner.slots[idx];
             if !slot.busy
                 && slot.active_dma_pins.load(Ordering::Acquire) == 0
-                && Arc::strong_count(&slot.buf) == 1
                 && let Some(victim_key) = slot.key
             {
                 inner.clock_hand = (idx + 1) % n;
@@ -612,7 +816,7 @@ impl Tier0DramRing {
                 let slot = &mut inner.slots[idx];
                 slot.busy = true;
                 slot.key = None;
-                let victim_buf = Arc::clone(&slot.buf);
+                let victim_offset = slot.slot_offset;
                 let victim_len = slot.len;
                 spill_evictions.fetch_add(1, Ordering::Relaxed);
                 return ClaimResult::SpillVictim {
@@ -620,7 +824,7 @@ impl Tier0DramRing {
                     put_seq,
                     victim_key,
                     victim_spill_seq,
-                    victim_buf,
+                    victim_offset,
                     victim_len,
                 };
             }

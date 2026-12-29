@@ -38,7 +38,7 @@ pub use scrubber::{BackgroundScrubber, ScrubReport};
 pub use worker::{
     ActiveIoBackend, BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp,
     EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,
-    EvacuationReport, ReadRangeReq, ReadRangeResp, RecoveryStats, SliceStats, SliceWorkerOwnership,
-    StorageTarget, TargetMetrics, TruncateChunkReq, TruncateChunkResp, WorkerRuntimeInfo,
-    WriteChecksums,
+    EvacuationReport, PinnedReadResp, PinnedReadSegment, ReadRangeReq, ReadRangeResp,
+    RecoveryStats, SliceStats, SliceWorkerOwnership, StorageTarget, TargetMetrics,
+    TruncateChunkReq, TruncateChunkResp, WorkerRuntimeInfo, WriteChecksums,
 };

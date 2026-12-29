@@ -1972,6 +1972,13 @@ impl FixedBufSlice {
     }
 }
 
+impl AsRef<[u8]> for FixedBufMut {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl Deref for FixedBufSlice {
     type Target = [u8];
 
@@ -1982,6 +1989,13 @@ impl Deref for FixedBufSlice {
         unsafe {
             std::slice::from_raw_parts(self.shared.lease.ptr.as_ptr(), self.shared.len as usize)
         }
+    }
+}
+
+impl AsRef<[u8]> for FixedBufSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
     }
 }
 
