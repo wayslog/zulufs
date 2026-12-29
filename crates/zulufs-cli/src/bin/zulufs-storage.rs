@@ -13,9 +13,12 @@ use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
     StorageInitOptions, build_storage_serve_config, emit_cli_report, format_storage_inspect_table,
     init_cli_tracing, init_storage_target_with_options_and_io_mode,
-    inspect_storage_target_with_io_mode, wait_for_shutdown_signal,
+    inspect_storage_target_with_io_mode, load_node_credential_from_file_or_env,
+    load_optional_secret_token_from_file_or_env, wait_for_shutdown_signal,
 };
-use zulufs_common::{HostId, TargetId};
+use zulufs_common::{
+    HostId, NodeAuthCredential, TargetId, default_admin_auth_secret, default_node_auth_secret,
+};
 use zulufs_storage::{
     IoDriverMode, StorageAutonomyConfig, StorageRpcServer, StorageRpcServerConfig, StorageTarget,
     Tier0DramRingConfig,
@@ -102,6 +105,14 @@ struct ServeArgs {
     /// Optional override for number of runtime worker contexts (`None` uses manifest or `4`).
     #[arg(long)]
     workers: Option<usize>,
+    /// Path to file containing a target-scoped (`zulufs-target-v1:<64-hex>`) or cluster node token
+    /// (required when `--meta-addrs` is non-empty, or set `ZULUFS_NODE_AUTH_TOKEN`).
+    #[arg(long)]
+    node_token_file: Option<PathBuf>,
+    /// Optional path to file containing the operator admin token for authenticating `zulufs target scrub`
+    /// (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
     /// Explicitly opt into portable bounded-thread-pool pread/pwrite fallback instead of Linux
     /// per-worker io_uring FixedBuffers reactors.
     #[arg(long, default_value_t = false)]
@@ -146,6 +157,34 @@ async fn main() -> ExitCode {
             )
         }
         StorageCommand::Serve(args) => {
+            let node_cred = if !args.meta_addrs.is_empty() || args.node_token_file.is_some() {
+                match load_node_credential_from_file_or_env(
+                    args.node_token_file.as_deref(),
+                    "ZULUFS_NODE_AUTH_TOKEN",
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("zulufs-storage serve authentication error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                load_node_credential_from_file_or_env(None, "ZULUFS_NODE_AUTH_TOKEN")
+                    .unwrap_or_else(|_| {
+                        NodeAuthCredential::ClusterSecret(default_node_auth_secret())
+                    })
+            };
+            let admin_secret = match load_optional_secret_token_from_file_or_env(
+                args.admin_token_file.as_deref(),
+                "ZULUFS_ADMIN_AUTH_TOKEN",
+            ) {
+                Ok(Some(s)) => s,
+                Ok(None) => default_admin_auth_secret(),
+                Err(e) => {
+                    eprintln!("zulufs-storage serve admin token error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let (mut cfg, rack_id) = match build_storage_serve_config(
                 &args.data_dir,
                 TargetId(args.target_id),
@@ -199,11 +238,23 @@ async fn main() -> ExitCode {
                 rack_id,
                 ..StorageAutonomyConfig::default()
             };
-            match StorageRpcServer::start_with_autonomy(
+            let break_glass_secret =
+                match load_optional_secret_token_from_file_or_env(None, "ZULUFS_BREAK_GLASS_TOKEN")
+                {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        eprintln!("zulufs-storage serve break-glass token error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            match StorageRpcServer::start_with_autonomy_and_auth(
                 srv_cfg,
                 Arc::clone(&target),
                 Tier0DramRingConfig::default(),
                 autonomy_cfg,
+                node_cred,
+                admin_secret,
+                break_glass_secret,
             )
             .await
             {

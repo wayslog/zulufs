@@ -6,17 +6,193 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CancelTargetDrainReq, ChainEpoch, ChunkVersion, GetChainTableReq,
-    GetChainTableResp, GetClusterStatusReq, GetClusterStatusResp, GetDrainStatusReq, Result,
-    RpcOpCode, StartTargetDrainReq, StorageTriggerScrubReq, StorageTriggerScrubResp,
-    TargetDrainPhase, TargetDrainStatusResp, TargetId, TryPivotRebuildReq, TryPivotRebuildResp,
-    WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
+    CHUNK_SIZE_BYTES, CancelTargetDrainReq, ChainEpoch, ChunkVersion, ControlAuthRole,
+    EnrollTargetReq, EnrollTargetResp, GetChainTableReq, GetChainTableResp, GetClusterStatusReq,
+    GetClusterStatusResp, GetDrainStatusReq, HostId, NodeAuthCredential, RackId, Result, RpcOpCode,
+    StartTargetDrainReq, StorageTriggerScrubReq, StorageTriggerScrubResp, TargetDrainPhase,
+    TargetDrainStatusResp, TargetId, TryPivotRebuildReq, TryPivotRebuildResp,
+    WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms,
+    default_admin_auth_secret, default_break_glass_auth_secret, seal_authenticated_payload,
+    secret_from_token_str,
 };
 use zulufs_storage::{DEFAULT_DRIVE_BYTES, StorageTargetConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
+
+/// Explicit operator or break-glass authentication context for administrative RPCs.
+#[derive(Clone, Copy)]
+pub struct AdminRpcAuth {
+    pub role: ControlAuthRole,
+    pub secret: [u8; 32],
+}
+
+impl AdminRpcAuth {
+    /// Resolves operator credentials for in-process library callers (defaulting to the per-process
+    /// `default_admin_auth_secret`, or `default_break_glass_auth_secret` when `require_break_glass`).
+    pub fn in_process_default(require_break_glass: bool) -> Result<Self> {
+        if require_break_glass {
+            let secret = default_break_glass_auth_secret().ok_or_else(|| {
+                ZulufsError::PermissionDenied(
+                    "destructive force operation requires break-glass credential (ZULUFS_BREAK_GLASS_TOKEN)".into(),
+                )
+            })?;
+            Ok(Self {
+                role: ControlAuthRole::BreakGlassAdmin,
+                secret,
+            })
+        } else {
+            Ok(Self {
+                role: ControlAuthRole::OperatorAdmin,
+                secret: default_admin_auth_secret(),
+            })
+        }
+    }
+
+    /// Resolves explicit CLI operator credentials strictly from `--admin-token-file` /
+    /// `ZULUFS_ADMIN_AUTH_TOKEN` (or `--break-glass-token-file` / `ZULUFS_BREAK_GLASS_TOKEN` when
+    /// `require_break_glass == true`). Never falls back to random ephemeral process secrets.
+    pub fn resolve_for_cli(
+        admin_token_file: Option<&Path>,
+        break_glass_token_file: Option<&Path>,
+        require_break_glass: bool,
+    ) -> Result<Self> {
+        if require_break_glass {
+            let secret = load_secret_token_from_file_or_env(
+                break_glass_token_file,
+                "ZULUFS_BREAK_GLASS_TOKEN",
+                "break-glass admin (--break-glass-token-file)",
+            )?;
+            Ok(Self {
+                role: ControlAuthRole::BreakGlassAdmin,
+                secret,
+            })
+        } else {
+            let secret = load_secret_token_from_file_or_env(
+                admin_token_file,
+                "ZULUFS_ADMIN_AUTH_TOKEN",
+                "operator admin (--admin-token-file)",
+            )?;
+            Ok(Self {
+                role: ControlAuthRole::OperatorAdmin,
+                secret,
+            })
+        }
+    }
+}
+
+/// Loads a `256-bit` secret from `file` (if provided) or `env_var`.
+pub fn load_secret_token_from_file_or_env(
+    file: Option<&Path>,
+    env_var: &str,
+    role_label: &str,
+) -> Result<[u8; 32]> {
+    if let Some(path) = file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            ZulufsError::InvalidArgument(format!(
+                "failed to read {role_label} token file {}: {e}",
+                path.display()
+            ))
+        })?;
+        return secret_from_token_str(&raw);
+    }
+    if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        return secret_from_token_str(&raw);
+    }
+    Err(ZulufsError::PermissionDenied(format!(
+        "missing {role_label} credential: provide token file flag or set {env_var}"
+    )))
+}
+
+/// Loads an optional `256-bit` secret from `file` (if provided) or `env_var`.
+pub fn load_optional_secret_token_from_file_or_env(
+    file: Option<&Path>,
+    env_var: &str,
+) -> Result<Option<[u8; 32]>> {
+    if let Some(path) = file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            ZulufsError::InvalidArgument(format!(
+                "failed to read token file {}: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(Some(secret_from_token_str(&raw)?));
+    }
+    if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        return Ok(Some(secret_from_token_str(&raw)?));
+    }
+    Ok(None)
+}
+
+/// Loads either a cluster node secret or a per-target `zulufs-target-v1:<64-hex>` admission token.
+pub fn load_node_credential_from_file_or_env(
+    file: Option<&Path>,
+    env_var: &str,
+) -> Result<NodeAuthCredential> {
+    if let Some(path) = file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            ZulufsError::InvalidArgument(format!(
+                "failed to read node token file {}: {e}",
+                path.display()
+            ))
+        })?;
+        return NodeAuthCredential::parse_token_str(&raw);
+    }
+    if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        return NodeAuthCredential::parse_token_str(&raw);
+    }
+    Err(ZulufsError::PermissionDenied(format!(
+        "missing storage node credential: pass --node-token-file or set {env_var}"
+    )))
+}
+
+/// Parses an enrolled target identity spec of the form `TID@HID:RID=HOST:PORT` (e.g. `1@1:1=10.0.0.11:9101`).
+pub fn parse_enrolled_target_spec(spec: &str) -> Result<EnrollTargetReq> {
+    let trimmed = spec.trim();
+    let Some((lhs, endpoint)) = trimmed.split_once('=') else {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "invalid enrolled target spec '{spec}', expected TID@HID:RID=HOST:PORT"
+        )));
+    };
+    let Some((tid_str, host_rack)) = lhs.split_once('@') else {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "invalid enrolled target spec '{spec}', expected TID@HID:RID=HOST:PORT"
+        )));
+    };
+    let Some((hid_str, rid_str)) = host_rack.split_once(':') else {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "invalid enrolled target spec '{spec}', expected TID@HID:RID=HOST:PORT"
+        )));
+    };
+    let tid = tid_str.parse::<u32>().map_err(|_| {
+        ZulufsError::InvalidArgument(format!("invalid TargetId '{tid_str}' in '{spec}'"))
+    })?;
+    let hid = hid_str.parse::<u32>().map_err(|_| {
+        ZulufsError::InvalidArgument(format!("invalid HostId '{hid_str}' in '{spec}'"))
+    })?;
+    let rid = rid_str.parse::<u16>().map_err(|_| {
+        ZulufsError::InvalidArgument(format!("invalid RackId '{rid_str}' in '{spec}'"))
+    })?;
+    if endpoint.trim().is_empty() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "empty endpoint in enrolled target spec '{spec}'"
+        )));
+    }
+    Ok(EnrollTargetReq {
+        target_id: TargetId(tid),
+        host_id: HostId(hid),
+        rack_id: RackId(rid),
+        endpoint: endpoint.trim().to_owned(),
+    })
+}
 
 /// Probes total physical filesystem capacity (`f_blocks * f_frsize`) at `path` (or its nearest
 /// existing ancestor) via `libc::statvfs`, falling back to [`DEFAULT_DRIVE_BYTES`] if unavailable.
@@ -122,6 +298,7 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
     meta_endpoints: &[EndpointAddr],
     op: RpcOpCode,
     mutating: bool,
+    auth: Option<&AdminRpcAuth>,
     req: &Req,
 ) -> Result<Resp> {
     if meta_endpoints.is_empty() {
@@ -136,24 +313,37 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
             ..DualModeConfig::default()
         },
     );
-    let payload = zulufs_common::encode_compact_bytes(req)?;
+    let inner_payload = zulufs_common::encode_compact(req)?;
     let mut candidates: Vec<EndpointAddr> = meta_endpoints.to_vec();
-    let flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+    let base_flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
     let mut last_err = ZulufsError::TransportClosed("no reachable PlacementGroup leader".into());
 
     for round in 0..20 {
         let mut retry_immediately = false;
         for ep in candidates.clone() {
+            let (flags, payload) = match auth {
+                Some(a) => (
+                    base_flags | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                    Bytes::from(seal_authenticated_payload(
+                        a.role,
+                        &a.secret,
+                        op as u16,
+                        current_wall_ms(),
+                        &inner_payload,
+                    )),
+                ),
+                None => (base_flags, Bytes::copy_from_slice(&inner_payload)),
+            };
             let hdr = WireFrameHeader::new(
                 op as u16,
                 flags,
                 transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                0,
+                payload.len() as u32,
                 0,
             );
-            match transport.call_rpc(&ep, hdr, payload.clone()).await {
+            match transport.call_rpc(&ep, hdr, payload).await {
                 Ok(raw) => {
                     return zulufs_common::decode_compact(&raw);
                 }
@@ -194,11 +384,46 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
 
 /// Queries cluster-wide topology, target 5-state health, chain healing, and `AllocView` status.
 pub async fn run_cluster_status(meta_endpoints: Vec<EndpointAddr>) -> Result<GetClusterStatusResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_cluster_status_with_auth(meta_endpoints, auth).await
+}
+
+/// Queries cluster-wide topology using explicit operator credentials.
+pub async fn run_cluster_status_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    auth: AdminRpcAuth,
+) -> Result<GetClusterStatusResp> {
     call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementGetClusterStatus,
         false,
+        Some(&auth),
         &GetClusterStatusReq {},
+    )
+    .await
+}
+
+/// Enrolls or updates a storage target's pinned `(TargetId -> HostId, RackId, endpoint)` identity.
+pub async fn run_target_enroll(
+    meta_endpoints: Vec<EndpointAddr>,
+    req: EnrollTargetReq,
+) -> Result<EnrollTargetResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_target_enroll_with_auth(meta_endpoints, req, auth).await
+}
+
+/// Enrolls a storage target identity using explicit operator credentials.
+pub async fn run_target_enroll_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    req: EnrollTargetReq,
+    auth: AdminRpcAuth,
+) -> Result<EnrollTargetResp> {
+    call_placement_leader(
+        &meta_endpoints,
+        RpcOpCode::PlacementEnrollTarget,
+        true,
+        Some(&auth),
+        &req,
     )
     .await
 }
@@ -212,10 +437,24 @@ pub async fn run_target_drain(
     wait: bool,
     timeout: Duration,
 ) -> Result<TargetDrainStatusResp> {
+    let auth = AdminRpcAuth::in_process_default(force)?;
+    run_target_drain_with_auth(meta_endpoints, target_id, force, wait, timeout, auth).await
+}
+
+/// Starts a `Target Drain` using explicit operator or break-glass credentials.
+pub async fn run_target_drain_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    target_id: TargetId,
+    force: bool,
+    wait: bool,
+    timeout: Duration,
+    auth: AdminRpcAuth,
+) -> Result<TargetDrainStatusResp> {
     let mut status: TargetDrainStatusResp = call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementStartTargetDrain,
         true,
+        Some(&auth),
         &StartTargetDrainReq { target_id, force },
     )
     .await?;
@@ -231,6 +470,7 @@ pub async fn run_target_drain(
             &meta_endpoints,
             RpcOpCode::PlacementGetDrainStatus,
             false,
+            Some(&auth),
             &GetDrainStatusReq { target_id },
         )
         .await?;
@@ -255,10 +495,21 @@ pub async fn run_target_undrain(
     meta_endpoints: Vec<EndpointAddr>,
     target_id: TargetId,
 ) -> Result<TargetDrainStatusResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_target_undrain_with_auth(meta_endpoints, target_id, auth).await
+}
+
+/// Cancels an active `Target Drain` using explicit operator credentials.
+pub async fn run_target_undrain_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    target_id: TargetId,
+    auth: AdminRpcAuth,
+) -> Result<TargetDrainStatusResp> {
     call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementCancelTargetDrain,
         true,
+        Some(&auth),
         &CancelTargetDrainReq { target_id },
     )
     .await
@@ -269,10 +520,21 @@ pub async fn run_target_drain_status(
     meta_endpoints: Vec<EndpointAddr>,
     target_id: TargetId,
 ) -> Result<TargetDrainStatusResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_target_drain_status_with_auth(meta_endpoints, target_id, auth).await
+}
+
+/// Queries live `Target Drain` status using explicit operator credentials.
+pub async fn run_target_drain_status_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    target_id: TargetId,
+    auth: AdminRpcAuth,
+) -> Result<TargetDrainStatusResp> {
     call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementGetDrainStatus,
         false,
+        Some(&auth),
         &GetDrainStatusReq { target_id },
     )
     .await
@@ -289,10 +551,30 @@ pub async fn run_target_scrub(
     throttle_per_chunk_ms: u64,
     timeout_secs: u64,
 ) -> Result<StorageTriggerScrubResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_target_scrub_with_auth(
+        meta_endpoints,
+        target_id,
+        throttle_per_chunk_ms,
+        timeout_secs,
+        auth,
+    )
+    .await
+}
+
+/// Triggers an on-demand `BackgroundScrubber` pass using explicit operator credentials.
+pub async fn run_target_scrub_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    target_id: TargetId,
+    throttle_per_chunk_ms: u64,
+    timeout_secs: u64,
+    auth: AdminRpcAuth,
+) -> Result<StorageTriggerScrubResp> {
     let ct_resp: GetChainTableResp = call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementGetChainTable,
         false,
+        None,
         &GetChainTableReq { min_epoch: None },
     )
     .await?;
@@ -314,19 +596,26 @@ pub async fn run_target_scrub(
             ..DualModeConfig::default()
         },
     );
-    let payload = zulufs_common::encode_compact_bytes(&StorageTriggerScrubReq {
+    let inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
         throttle_per_chunk_ms,
     })?;
+    let sealed = Bytes::from(seal_authenticated_payload(
+        auth.role,
+        &auth.secret,
+        RpcOpCode::StorageTriggerScrub as u16,
+        current_wall_ms(),
+        &inner,
+    ));
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageTriggerScrub as u16,
-        0,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
         transport.tcp().next_request_id(),
         ChainEpoch(ct_resp.chain_table.table_epoch),
         ChunkVersion::ZERO,
-        0,
+        sealed.len() as u32,
         0,
     );
-    let raw = transport.call_rpc(&ep, hdr, payload).await?;
+    let raw = transport.call_rpc(&ep, hdr, sealed).await?;
     zulufs_common::decode_compact(&raw)
 }
 
@@ -335,13 +624,33 @@ pub async fn run_target_pivot_rebuild(
     meta_endpoints: Vec<EndpointAddr>,
     req: TryPivotRebuildReq,
 ) -> Result<TryPivotRebuildResp> {
+    let auth = AdminRpcAuth::in_process_default(false)?;
+    run_target_pivot_rebuild_with_auth(meta_endpoints, req, auth).await
+}
+
+/// Evaluates an explicit `4-Gate` pivot using explicit operator credentials.
+pub async fn run_target_pivot_rebuild_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    req: TryPivotRebuildReq,
+    auth: AdminRpcAuth,
+) -> Result<TryPivotRebuildResp> {
     call_placement_leader(
         &meta_endpoints,
         RpcOpCode::PlacementTryPivotRebuild,
         true,
+        Some(&auth),
         &req,
     )
     .await
+}
+
+/// Formats [`EnrollTargetResp`] as a concise status report.
+pub fn format_enroll_target_table(r: &EnrollTargetResp) -> String {
+    let mut out = String::with_capacity(192);
+    let _ = writeln!(out, "=== ZuluFS Storage Target Enrollment ===");
+    let _ = writeln!(out, "Total Enrolled     : {}", r.enrolled_count);
+    let _ = writeln!(out, "Table Epoch        : {}", r.table_epoch);
+    out
 }
 
 /// Formats [`GetClusterStatusResp`] as a human-readable cluster topology & health table.

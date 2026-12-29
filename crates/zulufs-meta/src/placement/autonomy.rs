@@ -49,6 +49,32 @@ pub struct TargetDrainRecord {
     pub draining_chains: Vec<ChainId>,
 }
 
+/// Persisted operator-enrolled or first-admission-pinned identity for a `Storage Target`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledTargetIdentity {
+    pub target_id: TargetId,
+    pub host_id: HostId,
+    pub rack_id: RackId,
+    pub endpoint: String,
+    /// When `true`, `(host_id, rack_id, endpoint)` was explicitly enrolled by an operator and
+    /// `endpoint` must match verbatim; when `false`, `(host_id, rack_id, endpoint_host_part)` was
+    /// pinned upon authenticated initial admission.
+    pub operator_locked: bool,
+}
+
+/// Persisted per-chain read-retirement fence ensuring a live retiring replica has stopped serving
+/// `Read-Any` reads (`StorageFenceChainRead` ACK or `target_grace_ms` lease-expiry barrier) before
+/// `PromoteTailLearner` opens the promoted `ChainEpoch` for writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainRetirementFence {
+    pub chain_id: ChainId,
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub fenced_up_to_epoch: ChainEpoch,
+    pub confirmed: bool,
+    pub initiated_ts_ms: u64,
+}
+
 /// Extended `PlacementGroup` orchestration state persisted under [`KEY_PLACEMENT_EXT_STATE`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementExtState {
@@ -60,6 +86,10 @@ pub struct PlacementExtState {
     pub pending_purges: BTreeMap<u32, BTreeMap<u32, u64>>,
     /// Evicted former members per chain awaiting spare rebuild (`chain_id.0 -> Vec<TargetId>`).
     pub evicted_missing: BTreeMap<u32, Vec<TargetId>>,
+    /// Operator-enrolled or admission-pinned target identities (`target_id.0 -> identity`).
+    pub enrolled_targets: BTreeMap<u32, EnrolledTargetIdentity>,
+    /// Per-chain read-retirement barriers (`chain_id.0 -> fence`).
+    pub fenced_retiring_members: BTreeMap<u32, ChainRetirementFence>,
 }
 
 impl PlacementExtState {
@@ -81,6 +111,57 @@ impl PlacementExtState {
     #[inline]
     pub fn is_draining_or_drained(&self, target_id: TargetId) -> bool {
         self.drain_phase(target_id) != TargetDrainPhase::NotDraining
+    }
+
+    /// Verifies that `info` matches its pinned/enrolled `(target_id, host_id, rack_id, endpoint)`
+    /// record before admitting it into automatic chain expansion (`maybe_expand_chains`).
+    pub fn is_target_identity_enrolled(
+        &self,
+        info: &TargetInfo,
+        require_operator_locked: bool,
+    ) -> bool {
+        let Some(id_rec) = self.enrolled_targets.get(&info.target_id.0) else {
+            return false;
+        };
+        if require_operator_locked && !id_rec.operator_locked {
+            return false;
+        }
+        if id_rec.host_id != info.host_id || id_rec.rack_id != info.rack_id {
+            return false;
+        }
+        if id_rec.operator_locked {
+            id_rec.endpoint == info.endpoint
+        } else {
+            zulufs_common::endpoint_host_part(&id_rec.endpoint)
+                == zulufs_common::endpoint_host_part(&info.endpoint)
+        }
+    }
+
+    /// Returns `true` if `target_id` currently has an unconfirmed per-chain retirement barrier
+    /// (requiring the coordinator to withhold lease renewal until retirement is confirmed).
+    pub fn has_unconfirmed_retirement(&self, target_id: TargetId) -> bool {
+        self.fenced_retiring_members
+            .values()
+            .any(|f| f.target_id == target_id && !f.confirmed)
+    }
+
+    /// Returns `true` when `target_id` at `boot_instance_id` has a confirmed read-retirement fence
+    /// on `chain_id` covering `>= chain_epoch`.
+    pub fn is_retirement_fence_confirmed(
+        &self,
+        chain_id: ChainId,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        chain_epoch: ChainEpoch,
+    ) -> bool {
+        self.fenced_retiring_members
+            .get(&chain_id.0)
+            .is_some_and(|f| {
+                f.confirmed
+                    && f.target_id == target_id
+                    && f.boot_instance_id == boot_instance_id
+                    && f.fenced_up_to_epoch >= chain_epoch
+            })
     }
 
     /// Returns `true` when `learner` is actively replacing a `Draining` member on a full `RF` chain.
@@ -252,9 +333,8 @@ fn compute_target_chain_loads(st: &PlacementState) -> BTreeMap<TargetId, usize> 
 /// Incrementally appends balanced distinct-`HostId` (and rack-preferring) permanent virtual
 /// `ChainId`s whenever new `HealthyActive` non-draining targets lack `chains_per_target` Head chains.
 ///
-/// Preserves exact initial rotational triplet order when `st.chain_table.chains.is_empty()` and
-/// `chains_per_target == 1`, then seamlessly scales out `3 -> 4..N` drives/hosts with zero
-/// migration of existing chains!
+/// Only targets with bound/enrolled `(target_id, host_id, rack_id, endpoint)` identities are
+/// eligible for chain formation and expansion.
 pub fn maybe_expand_chains(st: &mut PlacementState, cfg: PlacementConfig) -> Result<bool> {
     let rf = cfg.replication_factor.max(1);
     let target_head_chains = cfg.chains_per_target.max(1);
@@ -264,7 +344,11 @@ pub fn maybe_expand_chains(st: &mut PlacementState, cfg: PlacementConfig) -> Res
         .targets
         .values()
         .filter(|t| {
-            t.state == TargetState::HealthyActive && !st.ext.is_draining_or_drained(t.target_id)
+            t.state == TargetState::HealthyActive
+                && !st.ext.is_draining_or_drained(t.target_id)
+                && st
+                    .ext
+                    .is_target_identity_enrolled(t, cfg.require_target_enrollment)
         })
         .cloned()
         .collect();
@@ -448,6 +532,7 @@ pub fn select_best_replacement_target(
                 && !st.ext.is_draining_or_drained(cand.target_id)
                 && !chain.members.contains(&cand.target_id)
                 && !forbidden_hosts.contains(&cand.host_id)
+                && st.ext.is_target_identity_enrolled(cand, false)
         })
         .min_by(|a, b| {
             let a_diff_rack = !current_racks.contains(&a.rack_id);
@@ -1297,13 +1382,24 @@ pub fn reconcile_healing_and_drains_in_state(
         }
     }
 
-    // 4. Clean `evicted_missing` entries for chains already restored to `>= rf` active members.
+    // 4. Clean `evicted_missing` entries for chains already restored to `>= rf` active members,
+    //    and prune obsolete `fenced_retiring_members` entries if `tail_learner` detached or `target_id` exited.
     st.ext.evicted_missing.retain(|&raw_cid, _| {
         st.chain_table
             .chains
             .get(&ChainId(raw_cid))
             .is_some_and(|c| c.members.len() < rf)
     });
+    let before_fences = st.ext.fenced_retiring_members.len();
+    st.ext.fenced_retiring_members.retain(|&raw_cid, f| {
+        st.chain_table
+            .chains
+            .get(&ChainId(raw_cid))
+            .is_some_and(|c| c.members.contains(&f.target_id) && c.tail_learner.is_some())
+    });
+    if st.ext.fenced_retiring_members.len() != before_fences {
+        mutated = true;
+    }
 
     let minted = if need_mint_view {
         mint_alloc_view_drain_aware(st, proposed_ts_ms)

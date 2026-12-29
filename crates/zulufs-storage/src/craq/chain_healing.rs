@@ -13,14 +13,14 @@ use zulufs_common::{
     PromoteTailLearnerReq, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES, SpliceChunkEntry,
     SpliceChunkState, TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, ZulufsError,
 };
-use zulufs_io::{BufClass, HopChannel};
+use zulufs_io::HopChannel;
 use zulufs_kv::KvEngine;
 use zulufs_transport::{EndpointAddr, RpcContext};
 
 use crate::craq::pipeline::{fetch_chunk_raw_from_peer, local_to_wire_checksums};
 use crate::engine::meta_store::CHAIN_MUTATION_LOG_CAPACITY;
 use crate::rpc_server::StorageRpcServer;
-use crate::worker::{ReadRangeReq, WriteChecksums};
+use crate::worker::ReadRangeReq;
 
 /// Ensures the `< 1 ms` `Epoch E+1` `PendingDirty` splice handshake has completed for `(chain_id, chain_epoch)`.
 ///
@@ -561,14 +561,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         payload: Bytes,
     ) -> Result<Bytes> {
         let req: CraqFetchChunkRawReq = zulufs_common::decode_compact(&payload)?;
+        let _read_gate = self.chain_read_gate(req.chain_id).read_owned().await;
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
 
-        // B-P0-6: Read `truncate_seq` atomically from the epoch-verified, DMA-pinned `ReadRangeResp`
-        // (eliminating the separate racy pre-read `get_chunk_meta` call!).
+        // B-P0-6: Read `truncate_seq` atomically from the epoch-verified, DMA-pinned `PinnedReadResp`
+        // (eliminating both the racy pre-read `get_chunk_meta` call AND intermediate heap copies!).
         let eff_len = req.len.min(SUBBLOCK_SIZE_BYTES as u32);
         let rd = match self
             .target()
-            .read_range_with_hop_scoped(
+            .read_range_pinned_with_hop_scoped(
                 req.chain_id,
                 ReadRangeReq {
                     chunk_id: req.chunk_id,
@@ -591,34 +592,25 @@ impl<K: KvEngine> StorageRpcServer<K> {
         };
 
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
-        let cs = WriteChecksums::compute(req.offset, &rd.data);
-        let bytes_read = rd.data.len() as u32;
+        let cs = rd.compute_checksums(req.offset);
+        let bytes_read = rd.len() as u32;
 
         let inline_data = if let Some(win) = req.rma_window {
-            if !rd.data.is_empty() {
-                let mut pinned = self
-                    .target()
-                    .pool()
-                    .alloc(HopChannel::AdminBg, BufClass::for_len(rd.data.len())?)?;
-                pinned[..rd.data.len()].copy_from_slice(&rd.data);
-                let frozen = pinned.freeze_len(rd.data.len())?;
-                ctx.rma
-                    .rma_write_to_remote(
-                        ctx.peer_instance_id,
-                        win,
-                        0,
-                        Bytes::copy_from_slice(&frozen[..]),
-                    )
-                    .await?;
+            if !rd.is_empty() {
+                crate::rpc_server::push_pinned_read_to_rma(ctx, win, &rd, || {
+                    self.validate_read_any(req.chain_id, req.chain_epoch)
+                })
+                .await?;
+                self.validate_read_any(req.chain_id, req.chain_epoch)?;
             }
             None
         } else {
-            if rd.data.len() > TINY_KV_MAX_BYTES {
+            if rd.len() > TINY_KV_MAX_BYTES {
                 return Err(ZulufsError::InvalidArgument(
                     "CraqFetchChunkRaw > 64 KiB requires rma_window".into(),
                 ));
             }
-            Some(rd.data.to_vec())
+            Some(rd.to_bytes().to_vec())
         };
 
         let resp = CraqFetchChunkRawResp {

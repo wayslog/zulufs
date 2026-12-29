@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AllocView, BeginTailLearnerSyncReq, CancelTargetDrainReq, ChainTable, CompleteProbationReq,
-    DecommissionTargetReq, DetachTailLearnerReq, HomeShardId, PlacementRegisterShardReq,
-    PollHealingTasksReq, PromoteTailLearnerReq, RegisterTargetReq, ReportFatalIoReq,
-    ReportHealthAndWitnessReq, StartTargetDrainReq, TargetId, TryPivotRebuildReq,
+    AllocView, BeginTailLearnerSyncReq, CancelTargetDrainReq, ChainEpoch, ChainId, ChainTable,
+    CompleteProbationReq, DecommissionTargetReq, DetachTailLearnerReq, EnrollTargetReq,
+    HomeShardId, PlacementRegisterShardReq, PollHealingTasksReq, PromoteTailLearnerReq,
+    RegisterTargetReq, ReportFatalIoReq, ReportHealthAndWitnessReq, StartTargetDrainReq, TargetId,
+    TryPivotRebuildReq,
 };
 
 use crate::placement::autonomy::PlacementExtState;
@@ -22,6 +23,10 @@ pub struct PlacementConfig {
     pub chains_per_target: usize,
     /// Automatically expand permanent virtual chains & mint a new `AllocView` when new targets join.
     pub auto_expand_chains: bool,
+    /// Require targets to be pre-enrolled by an operator (`PlacementEnrollTarget`) before admission
+    /// and automatic chain expansion (`false` allows authenticated node admission to auto-pin
+    /// `(target_id -> host_id, rack_id, endpoint_host)` on first registration).
+    pub require_target_enrollment: bool,
     /// Minimum capacity skew ratio before minting a new `AllocView` (`0.20` = `20%`).
     pub alloc_view_skew_threshold: f64,
     /// Minimum deterministic `proposed_ts_ms` cooldown between skew-triggered `AllocView` mints (`3_600_000 ms` = `1 h`).
@@ -38,6 +43,7 @@ impl Default for PlacementConfig {
             replication_factor: 3,
             chains_per_target: 1,
             auto_expand_chains: true,
+            require_target_enrollment: false,
             alloc_view_skew_threshold: 0.20,
             alloc_view_cooldown_ms: 3_600_000,
             target_grace_ms: zulufs_common::DEFAULT_TARGET_LEASE_COORDINATOR_GRACE_MS,
@@ -73,6 +79,19 @@ pub enum PlacementCmd {
     StartTargetDrain(StartTargetDrainReq),
     CancelTargetDrain(CancelTargetDrainReq),
     ReconcileHealingAndDrains,
+    EnrollTarget(EnrollTargetReq),
+    InitiateChainMemberRetirement {
+        chain_id: ChainId,
+        target_id: TargetId,
+        expected_chain_epoch: ChainEpoch,
+    },
+    ConfirmChainMemberRetirement {
+        chain_id: ChainId,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        fenced_up_to_epoch: ChainEpoch,
+        via_lease_expiry: bool,
+    },
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.

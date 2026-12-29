@@ -16,5 +16,5 @@ Each `zulufs-storage` node registers its `AlignedBufferPool` Super-Regions under
 
 ## Consequences
 
-- Even if a storage node's internal `Peer-Cluster PD` `rkey` were leaked to an untrusted compute node, the NIC hardware rejects any remote DMA attempt over a `Client-Facing PD` Queue Pair (`QP.pd != MR.pd`) with `IBV_WC_REM_ACCESS_ERR`, preserving strict multi-tenant memory isolation alongside zero-copy `Head -> Mid -> Tail` and `/dev/shm` data paths.
+- Even if a storage node's internal `Peer-Cluster PD` `rkey` were leaked to an untrusted compute node, the NIC hardware rejects any remote DMA attempt over a `Client-Facing PD` Queue Pair with `IBV_WC_REM_ACCESS_ERR` (`QP.pd != MR.pd`) or `IBV_WC_REM_INV_REQ_ERR` (when `qp_access_flags = 0` is checked first), preserving strict multi-tenant memory isolation alongside zero-copy `Head -> Mid -> Tail` and `/dev/shm` data paths.
 - `UsrbioBackend`, `ZulufsClient`, and `ServerRmaResponder` pass pinned DMA buffer views (`ShmRegion` slab leases and `FixedBufSlice` / `FixedBufMut`) end-to-end rather than intermediate `Vec<u8>` or `Bytes` heap copies, while cleanly falling back to `TcpTransport` on hosts without RDMA HCAs.

@@ -284,7 +284,29 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
     );
 
     let zulufs_bin = env!("CARGO_BIN_EXE_zulufs");
+    let admin_token = zulufs_common::hex_encode_32(&meta.auth_config().admin_secret);
+
+    // Unauthenticated CLI scrub invocation MUST be rejected!
+    let unauth_scrub = Command::new(zulufs_bin)
+        .env_remove("ZULUFS_ADMIN_AUTH_TOKEN")
+        .args([
+            "target",
+            "scrub",
+            "--meta",
+            meta_ep.as_str(),
+            "--target-id",
+            "1",
+            "--json",
+        ])
+        .output()
+        .expect("invoke unauthenticated zulufs target scrub");
+    assert!(
+        !unauth_scrub.status.success(),
+        "unauthenticated zulufs target scrub must fail closed"
+    );
+
     let scrub_out = Command::new(zulufs_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", &admin_token)
         .args([
             "target",
             "scrub",
@@ -331,6 +353,7 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
     storages.push(srv4);
 
     let status_out = Command::new(zulufs_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", &admin_token)
         .args(["cluster", "status", "--meta", meta_ep.as_str(), "--json"])
         .output()
         .expect("invoke zulufs cluster status");
@@ -343,8 +366,10 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
     // Non-destructively drain `TargetId(3)` with `--wait` via the `zulufs` CLI!
     let meta_arg = meta_ep.as_str().to_owned();
     let bin_path = zulufs_bin.to_owned();
+    let admin_tok_clone = admin_token.clone();
     let drain_out = tokio::task::spawn_blocking(move || {
         Command::new(bin_path)
+            .env("ZULUFS_ADMIN_AUTH_TOKEN", admin_tok_clone)
             .args([
                 "target",
                 "drain",
@@ -465,4 +490,905 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
         s.shutdown();
     }
     meta.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_break_glass_drain_rbac()
+ {
+    use bytes::Bytes;
+    use zulufs_cli::AdminRpcAuth;
+    use zulufs_common::{
+        BeginTailLearnerSyncReq, ChainEpoch, ChunkVersion, ControlAuthRole, DecommissionTargetReq,
+        EnrollTargetReq, NodeAuthCredential, PromoteTailLearnerReq, RegisterTargetReq, RpcOpCode,
+        StartTargetDrainReq, StorageReadChunkReq, StorageTriggerScrubReq, TargetHeartbeatReq,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
+        current_wall_ms, hex_encode_32, seal_authenticated_payload, secret_from_token_str,
+    };
+    use zulufs_meta::MetaAuthConfig;
+    use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
+
+    let node_secret = secret_from_token_str("test-cluster-node-secret-2026-abcdef").unwrap();
+    let admin_secret = secret_from_token_str("test-operator-admin-secret-2026-abcdef").unwrap();
+    let break_glass_secret = secret_from_token_str("test-break-glass-secret-2026-abcdef").unwrap();
+
+    // 1. Start `MetaServer` with `require_target_enrollment: true` and `break_glass_secret: None`
+    //    (secure-by-default: un-enrolled targets cannot auto-expand chains, and `--force` drain is closed!).
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                replication_factor: 3,
+                chains_per_target: 1,
+                auto_expand_chains: true,
+                require_target_enrollment: true,
+                target_grace_ms: 450,
+                ..PlacementConfig::default()
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            auth: MetaAuthConfig {
+                node_secret,
+                admin_secret,
+                break_glass_secret: None,
+            },
+            ..MetaServerConfig::default()
+        },
+        meta_kv,
+    )
+    .await
+    .unwrap();
+    let meta_ep = meta.endpoint().clone();
+    let mut members = BTreeMap::new();
+    members.insert(1, meta_ep.clone());
+    meta.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !meta.placement().is_leader() || !meta.namespace().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    meta.namespace().bootstrap_root().await.unwrap();
+
+    let raw_client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let admin_auth = AdminRpcAuth {
+        role: ControlAuthRole::OperatorAdmin,
+        secret: admin_secret,
+    };
+
+    // =========================================================================
+    // P1 Security #2 (`PRRT_kwDOWc4Yj87J7XP5`): Unauthenticated / spoofed / un-enrolled
+    // target registration on shared Meta listener MUST fail closed!
+    // =========================================================================
+    let fake_reg = RegisterTargetReq {
+        target_id: TargetId(99),
+        host_id: HostId(99),
+        rack_id: RackId(99),
+        endpoint: "127.0.0.1:29999".into(),
+        boot_instance_id: 1,
+        total_bytes: 1_000_000_000,
+        free_bytes: 900_000_000,
+    };
+    let fake_bytes = zulufs_common::encode_compact_bytes(&fake_reg).unwrap();
+    let unauth_reg_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementRegisterTarget as u16,
+        WIRE_FLAG_MUTATING,
+        1,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        fake_bytes.len() as u32,
+        0,
+    );
+    let unauth_reg_res = raw_client
+        .call_rpc(&meta_ep, unauth_reg_hdr, fake_bytes.clone())
+        .await;
+    assert!(
+        matches!(unauth_reg_res, Err(ZulufsError::PermissionDenied(_))),
+        "unauthenticated PlacementRegisterTarget must fail with PermissionDenied: {unauth_reg_res:?}"
+    );
+    assert!(
+        meta.placement()
+            .get_chain_table()
+            .await
+            .unwrap()
+            .chain_table
+            .targets
+            .is_empty(),
+        "rogue unauthenticated target must NEVER enter ChainTable or expand chains"
+    );
+
+    // Even with a valid target-scoped token, `require_target_enrollment: true` blocks admission
+    // until an authenticated `OperatorAdmin` enrolls the target!
+    let pre_enroll_tok =
+        meta.issue_target_admission_token(TargetId(99), HostId(99), RackId(99), "127.0.0.1:29999");
+    let NodeAuthCredential::TargetScoped(t99_key) =
+        NodeAuthCredential::parse_token_str(&pre_enroll_tok).unwrap()
+    else {
+        panic!("expected target-scoped token");
+    };
+    let sealed_un_enrolled = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &t99_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        current_wall_ms(),
+        &fake_bytes,
+    ));
+    let un_enrolled_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementRegisterTarget as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        2,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        sealed_un_enrolled.len() as u32,
+        0,
+    );
+    let un_enrolled_res = raw_client
+        .call_rpc(&meta_ep, un_enrolled_hdr, sealed_un_enrolled)
+        .await;
+    assert!(
+        matches!(un_enrolled_res, Err(ZulufsError::PermissionDenied(_))),
+        "un-enrolled target must be rejected even with valid HMAC token when require_target_enrollment=true: {un_enrolled_res:?}"
+    );
+
+    // Cross-IP spoofing (`endpoint: "10.99.99.99:29999"` from loopback `127.0.0.1` peer socket)
+    // MUST be rejected by `verify_peer_matches_advertised_endpoint`!
+    let spoof_ip_req = RegisterTargetReq {
+        endpoint: "10.99.99.99:29999".into(),
+        ..fake_reg.clone()
+    };
+    let spoof_ip_tok = meta.issue_target_admission_token(
+        TargetId(99),
+        HostId(99),
+        RackId(99),
+        "10.99.99.99:29999",
+    );
+    let NodeAuthCredential::TargetScoped(spoof_ip_key) =
+        NodeAuthCredential::parse_token_str(&spoof_ip_tok).unwrap()
+    else {
+        panic!("expected target-scoped token");
+    };
+    let spoof_ip_inner = zulufs_common::encode_compact(&spoof_ip_req).unwrap();
+    let spoof_ip_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &spoof_ip_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        current_wall_ms(),
+        &spoof_ip_inner,
+    ));
+    let spoof_ip_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementRegisterTarget as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        3,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        spoof_ip_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_ep, spoof_ip_hdr, spoof_ip_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "loopback peer advertising non-loopback endpoint IP must be rejected"
+    );
+
+    // Boot 4 real `StorageRpcServer` targets WITHOUT `--meta-addrs` first so we know their bound
+    // ephemeral ports, enroll them as `OperatorAdmin`, mint target-scoped tokens (`TargetScoped`),
+    // and register them!
+    let mut dirs = Vec::new();
+    let mut storages: Vec<Arc<StorageRpcServer<MemoryEngine>>> = Vec::new();
+    for tid in 1..=4u32 {
+        let td = tempfile::tempdir().unwrap();
+        let kv = Arc::new(MemoryEngine::new());
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(tid);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        tcfg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+        tcfg.buffer_pool_config.super_region_count = 2;
+        let driver = IoDriver::with_default_portable().unwrap();
+        let target = Arc::new(StorageTarget::open_with_kv(tcfg, kv, driver).await.unwrap());
+
+        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep_str = probe_listener.local_addr().unwrap().to_string();
+        drop(probe_listener);
+
+        // Operator enrolls `(tid, host_id=tid, rack_id=tid, endpoint=ep_str)`.
+        zulufs_cli::run_target_enroll_with_auth(
+            vec![meta_ep.clone()],
+            EnrollTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: ep_str.clone(),
+            },
+            admin_auth,
+        )
+        .await
+        .unwrap();
+
+        // Mint target-scoped admission token (`zulufs-target-v1:<64-hex>`) — target NEVER holds `node_secret`!
+        let scoped_tok = meta.issue_target_admission_token(
+            TargetId(tid),
+            HostId(tid),
+            RackId(tid as u16),
+            &ep_str,
+        );
+        let scoped_cred = NodeAuthCredential::parse_token_str(&scoped_tok).unwrap();
+        assert!(matches!(scoped_cred, NodeAuthCredential::TargetScoped(_)));
+
+        let scfg = StorageRpcServerConfig {
+            target_id: TargetId(tid),
+            host_id: HostId(tid),
+            bind_addr: ep_str.clone(),
+            meta_endpoints: vec![meta_ep.clone()],
+            boot_instance_id: 100 + u64::from(tid),
+            // Manual heartbeat control so we can assert exact lease & retirement fence states!
+            heartbeat_interval: Duration::from_secs(3600),
+        };
+        let mut acfg = fast_autonomy(tid as u16);
+        acfg.enabled = false;
+
+        // Verify target-scoped token minted for `T1` is REJECTED if installed on `T2`!
+        if tid == 2 {
+            let t1_tok = meta.issue_target_admission_token(
+                TargetId(1),
+                HostId(1),
+                RackId(1),
+                storages[0].endpoint().as_str(),
+            );
+            let bad_res = StorageRpcServer::start_with_autonomy_and_auth(
+                scfg.clone(),
+                Arc::clone(&target),
+                Tier0DramRingConfig::default(),
+                acfg.clone(),
+                NodeAuthCredential::parse_token_str(&t1_tok).unwrap(),
+                admin_secret,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(bad_res, Err(ZulufsError::PermissionDenied(_))),
+                "target-scoped credential for T1 must fail closed when used by T2"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let srv = StorageRpcServer::start_with_autonomy_and_auth(
+            scfg,
+            target,
+            Tier0DramRingConfig::default(),
+            acfg,
+            scoped_cred,
+            admin_secret,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(srv.is_locally_readable());
+        dirs.push(td);
+        storages.push(srv);
+    }
+
+    for s in &storages {
+        s.refresh_chain_table().await.unwrap();
+        s.send_heartbeat_once().await.unwrap();
+    }
+
+    // =========================================================================
+    // P1 Code Review #1 (`PRRT_kwDOWc4Yj87J7qvM`): Fence retiring replica BEFORE opening
+    // promoted ChainEpoch (`StorageFenceChainRead` fast path + lease-expiry barrier fallback)!
+    // =========================================================================
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta_ep.clone()]))
+        .await
+        .unwrap();
+    let (fh, attr) = client
+        .create(InodeId::ROOT, "fenced_drain.bin", 0o644, None)
+        .await
+        .unwrap();
+    let v1_bytes = vec![0x11u8; 32 * 1024];
+    client.pwrite(&fh, 0, &v1_bytes).await.unwrap();
+    client.fsync(&fh).await.unwrap();
+
+    // Locate which chain physically stores `ChunkId(attr.inode_id, 0)`.
+    let chunk_id = ChunkId::new(attr.inode_id, 0);
+    let mut found_cid: Option<ChainId> = None;
+    'find_chain: for s in &storages {
+        for raw_c in 1..=4u32 {
+            let metas = s
+                .target()
+                .meta_store()
+                .scan_chain_chunk_metas(&**s.target().kv(), ChainId(raw_c))
+                .await
+                .unwrap();
+            if metas.iter().any(|(ck, _)| *ck == chunk_id) {
+                found_cid = Some(ChainId(raw_c));
+                break 'find_chain;
+            }
+        }
+    }
+    let cid = found_cid.expect("chunk must exist on its assigned CRAQ chain");
+    let pre_ct = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    let chain_before = pre_ct.chains[&cid].clone();
+    assert_eq!(chain_before.members.len(), 3);
+    let learner_tid = (1..=4u32)
+        .map(TargetId)
+        .find(|t| !chain_before.members.contains(t))
+        .expect("4th target outside 3-member chain");
+    let retire_tid = chain_before.members[2]; // live Tail being replaced!
+    let retire_srv = &storages[(retire_tid.0 - 1) as usize];
+    let learner_srv = &storages[(learner_tid.0 - 1) as usize];
+    // Find a sibling chain where `retire_tid` IS a member and is NOT being retired!
+    let sibling_cid = pre_ct
+        .chains
+        .values()
+        .find(|c| c.chain_id != cid && c.members.contains(&retire_tid))
+        .map(|c| c.chain_id)
+        .expect("sibling chain containing retire_tid");
+    let sibling_ep = pre_ct.chains[&sibling_cid].chain_epoch;
+
+    // 1) Attach `learner_tid` in `4b`, refresh tables, and replicate `4a/4b` chunk onto `learner_tid`
+    //    via `run_probation_catchup_4a` / `BeginTailLearnerSync` + client write so `learner_tid` has data.
+    meta.placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: cid,
+            learner_target: learner_tid,
+        })
+        .await
+        .unwrap();
+    for s in &storages {
+        s.refresh_chain_table().await.unwrap();
+        s.send_heartbeat_once().await.unwrap();
+    }
+    let ct_4b = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    let ep_4b = ct_4b.chains[&cid].chain_epoch;
+
+    // Re-write `v1_bytes` at `ep_4b` so all 3 members AND `tail_learner` hold committed `v1_bytes`.
+    client.pwrite(&fh, 0, &v1_bytes).await.unwrap();
+    client.fsync(&fh).await.unwrap();
+    assert!(
+        retire_srv.is_locally_readable(),
+        "retire_srv holds a freshly renewed 1.5s local TargetLeaseAnchor right before promotion"
+    );
+
+    // Confirm a client holding `ep_4b` CAN currently `Read-Any` from `retire_srv` before promotion:
+    let read_req = StorageReadChunkReq {
+        chain_id: cid,
+        chain_epoch: ep_4b,
+        chunk_id,
+        offset: 0,
+        len: 4096,
+        min_valid_truncate_seq: 0,
+        rma_window: None,
+    };
+    let read_payload = zulufs_common::encode_compact_bytes(&read_req).unwrap();
+    let pre_read_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        10,
+        ep_4b,
+        ChunkVersion::ZERO,
+        read_payload.len() as u32,
+        0,
+    )
+    .with_chain_scope(cid, ep_4b, false);
+    assert!(
+        raw_client
+            .call_rpc(retire_srv.endpoint(), pre_read_hdr, read_payload.clone())
+            .await
+            .is_ok(),
+        "Read-Any at ep_4b on retire_srv must succeed prior to promotion"
+    );
+
+    // 2) Now execute `PromoteTailLearner` replacing `retire_tid` with `learner_tid`, WITHOUT calling
+    //    `retire_srv.refresh_chain_table()` (simulating a lagging `retire_srv` + lagging client
+    //    still caching `ChainTable(ep_4b)` while new writes commit in `ep_4b + 1`!).
+    let promoted = meta
+        .placement()
+        .promote_tail_learner(PromoteTailLearnerReq {
+            chain_id: cid,
+            replace_member: retire_tid,
+            expected_chain_epoch: Some(ep_4b),
+        })
+        .await
+        .unwrap();
+    let ep_promoted = promoted.chain_table.chains[&cid].chain_epoch;
+    assert_eq!(ep_promoted, ChainEpoch(ep_4b.0 + 1));
+
+    // Refresh ONLY the remaining active members (`!= retire_tid`) and overwrite with `v2_bytes` in `ep_promoted`!
+    for s in &storages {
+        if s.target().config().target_id != retire_tid {
+            s.refresh_chain_table().await.unwrap();
+        }
+    }
+    let v2_bytes = vec![0x22u8; 32 * 1024];
+    client.router().refresh_chain_table().await.unwrap();
+    client.pwrite(&fh, 0, &v2_bytes).await.unwrap();
+    client.fsync(&fh).await.unwrap();
+    let _ = learner_srv;
+
+    // CRITICAL ASSERTION (`PRRT_kwDOWc4Yj87J7qvM`):
+    // `retire_srv`'s `TargetLeaseAnchor` is STILL LIVE (`is_locally_readable() == true` for its
+    // sibling chains!) AND `retire_srv` has NOT refreshed its `ChainTable`, YET a lagging client
+    // querying `retire_srv` at `ep_4b` MUST IMMEDIATELY receive `StaleChainEpoch` (NEVER `v1_bytes`!)!
+    assert!(
+        retire_srv.is_locally_readable(),
+        "per-chain retirement fence must keep retire_srv's lease alive for its non-retired sibling chains"
+    );
+    let post_read_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        11,
+        ep_4b,
+        ChunkVersion::ZERO,
+        read_payload.len() as u32,
+        0,
+    )
+    .with_chain_scope(cid, ep_4b, false);
+    let stale_read_res = raw_client
+        .call_rpc(retire_srv.endpoint(), post_read_hdr, read_payload)
+        .await;
+    assert!(
+        matches!(stale_read_res, Err(ZulufsError::StaleChainEpoch { .. })),
+        "fenced retiring replica MUST reject stale Read-Any at ep_4b immediately after PromoteTailLearner: {stale_read_res:?}"
+    );
+
+    // Meanwhile, `retire_srv` remains healthy for its non-retired `sibling_cid` (`ChunkNotFound`
+    // rather than `StaleChainEpoch` or `TargetLeaseExpired` for an unwritten chunk on `sibling_cid`)!
+    let sib_req = StorageReadChunkReq {
+        chain_id: sibling_cid,
+        chain_epoch: sibling_ep,
+        chunk_id: ChunkId::new(InodeId::ROOT, 999),
+        offset: 0,
+        len: 4096,
+        min_valid_truncate_seq: 0,
+        rma_window: None,
+    };
+    let sib_bytes = zulufs_common::encode_compact_bytes(&sib_req).unwrap();
+    let sib_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        12,
+        sibling_ep,
+        ChunkVersion::ZERO,
+        sib_bytes.len() as u32,
+        0,
+    )
+    .with_chain_scope(sibling_cid, sibling_ep, false);
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(retire_srv.endpoint(), sib_hdr, sib_bytes)
+                .await,
+            Err(ZulufsError::ChunkNotFound(_))
+        ),
+        "non-retired sibling chain on retire_srv must continue serving Read-Any without disruption"
+    );
+
+    // Also verify the unreachable retiring-replica fallback (`target_grace_ms = 450 ms` barrier +
+    // Raft-persisted lease renewal withholding):
+    // Attach `retire_tid` onto `sibling_cid` replacement (`learner_on_sib`) and shut down `retire_srv`'s
+    // listener right before `promote_tail_learner` so `StorageFenceChainRead` fails!
+    let cur_ct = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    let sib_entry = cur_ct.chains[&sibling_cid].clone();
+    let learner_on_sib = (1..=4u32)
+        .map(TargetId)
+        .find(|t| !sib_entry.members.contains(t))
+        .expect("non-member for sibling_cid");
+    let unreachable_tid = *sib_entry
+        .members
+        .iter()
+        .find(|&&m| m != retire_tid)
+        .expect("member on sibling_cid without prior pooled meta->storage socket");
+    let unreachable_srv = &storages[(unreachable_tid.0 - 1) as usize];
+    meta.placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: sibling_cid,
+            learner_target: learner_on_sib,
+        })
+        .await
+        .unwrap();
+    let sib_4b_ep = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table
+        .chains[&sibling_cid]
+        .chain_epoch;
+
+    // Shut down `unreachable_srv`'s TCP listener so `StorageFenceChainRead` cannot connect to it!
+    let unreachable_boot_id = 100 + u64::from(unreachable_tid.0);
+    unreachable_srv.shutdown();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let t_start = Instant::now();
+    let meta_for_prom = Arc::clone(&meta);
+    let prom_handle = tokio::spawn(async move {
+        meta_for_prom
+            .placement()
+            .promote_tail_learner(PromoteTailLearnerReq {
+                chain_id: sibling_cid,
+                replace_member: unreachable_tid,
+                expected_chain_epoch: Some(sib_4b_ep),
+            })
+            .await
+    });
+
+    // Wait briefly until `InitiateChainMemberRetirement` is committed in Raft, then send a
+    // heartbeat for `unreachable_tid` and verify `PlacementService` WITHHOLDS `lease_renewed` (`false`)!
+    let withhold_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if meta
+            .placement()
+            .fsm()
+            .snapshot_state()
+            .ext
+            .has_unconfirmed_retirement(unreachable_tid)
+        {
+            break;
+        }
+        assert!(Instant::now() < withhold_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let withheld_hb = meta
+        .placement()
+        .target_heartbeat(TargetHeartbeatReq {
+            target_id: unreachable_tid,
+            boot_instance_id: unreachable_boot_id,
+            heartbeat_seq: 99,
+            free_bytes: 500_000_000,
+            total_bytes: 1_000_000_000,
+            worker_progress_tickets: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !withheld_hb.lease_renewed,
+        "heartbeat during unconfirmed retirement barrier MUST withhold lease renewal"
+    );
+
+    let fallback_prom = prom_handle.await.unwrap().unwrap();
+    let elapsed_barrier = t_start.elapsed();
+    assert!(
+        elapsed_barrier >= Duration::from_millis(450),
+        "unreachable retiring replica must wait full target_grace_ms (450 ms) before opening promoted epoch, elapsed={elapsed_barrier:?}"
+    );
+    assert_eq!(
+        fallback_prom.chain_table.chains[&sibling_cid].chain_epoch,
+        ChainEpoch(sib_4b_ep.0 + 1)
+    );
+
+    // =========================================================================
+    // P1 Security #3 (`PRRT_kwDOWc4Yj87J7ykE`): Role-separated authorization on drain/scrub
+    // RPCs and protected break-glass credential (disabled by default!) for `--force` drain!
+    // =========================================================================
+    let drain_norm_bytes = zulufs_common::encode_compact(&StartTargetDrainReq {
+        target_id: TargetId(1),
+        force: false,
+    })
+    .unwrap();
+    let drain_force_bytes = zulufs_common::encode_compact(&StartTargetDrainReq {
+        target_id: TargetId(1),
+        force: true,
+    })
+    .unwrap();
+
+    // 1) Unauthenticated `PlacementStartTargetDrain` -> `PermissionDenied`!
+    let unauth_drain_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING,
+        20,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        drain_norm_bytes.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client
+            .call_rpc(
+                &meta_ep,
+                unauth_drain_hdr,
+                Bytes::copy_from_slice(&drain_norm_bytes)
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 2) `ClusterNode` (`node_secret`) attempting `PlacementStartTargetDrain` -> `PermissionDenied`!
+    let node_drain_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        current_wall_ms(),
+        &drain_norm_bytes,
+    ));
+    let node_drain_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        21,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        node_drain_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_ep, node_drain_hdr, node_drain_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "ClusterNode secret MUST NOT authorize PlacementStartTargetDrain"
+    );
+
+    // 3) `ClusterNode` attempting `StorageTriggerScrub` on `StorageRpcServer` -> `PermissionDenied`!
+    let scrub_inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
+        throttle_per_chunk_ms: 0,
+    })
+    .unwrap();
+    let node_scrub_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::StorageTriggerScrub as u16,
+        current_wall_ms(),
+        &scrub_inner,
+    ));
+    let node_scrub_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageTriggerScrub as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        22,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        node_scrub_sealed.len() as u32,
+        0,
+    );
+    let live_scrub_ep = storages
+        .iter()
+        .find(|s| s.target().config().target_id != unreachable_tid)
+        .unwrap()
+        .endpoint();
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(live_scrub_ep, node_scrub_hdr, node_scrub_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "ClusterNode secret MUST NOT authorize StorageTriggerScrub"
+    );
+
+    // 4) `OperatorAdmin` attempting `PlacementStartTargetDrain { force: true }` -> `PermissionDenied`!
+    let admin_force_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        current_wall_ms(),
+        &drain_force_bytes,
+    ));
+    let admin_force_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        23,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        admin_force_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_ep, admin_force_hdr, admin_force_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "OperatorAdmin MUST NOT authorize destructive force=true drain without BreakGlassAdmin"
+    );
+
+    // 5) Even `BreakGlassAdmin` fails closed (`PermissionDenied`) while `break_glass_secret` is `None`!
+    let bg_disabled_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::BreakGlassAdmin,
+        &break_glass_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        current_wall_ms(),
+        &drain_force_bytes,
+    ));
+    let bg_disabled_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        24,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        bg_disabled_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_ep, bg_disabled_hdr, bg_disabled_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "BreakGlassAdmin must fail closed when break_glass_secret is disabled (None)"
+    );
+
+    // 6) `PlacementDecommissionTarget` is also rejected for `OperatorAdmin` (`PermissionDenied`)!
+    let decom_inner = zulufs_common::encode_compact(&DecommissionTargetReq {
+        target_id: TargetId(1),
+    })
+    .unwrap();
+    let admin_decom_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementDecommissionTarget as u16,
+        current_wall_ms(),
+        &decom_inner,
+    ));
+    let admin_decom_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementDecommissionTarget as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        25,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        admin_decom_sealed.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client
+            .call_rpc(&meta_ep, admin_decom_hdr, admin_decom_sealed)
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    client.close(&fh).await.unwrap();
+    client.shutdown();
+    for s in storages {
+        s.shutdown();
+    }
+    meta.shutdown().await;
+    drop(dirs);
+
+    // 7) Finally, start a `MetaServer` with `break_glass_secret: Some(break_glass_secret)` explicitly
+    //    enabled, register a live `StorageRpcServer`, and verify `zulufs target drain --force` with
+    //    `ZULUFS_BREAK_GLASS_TOKEN` succeeds AND immediately revokes the live target's local lease!
+    let meta_bg_kv = Arc::new(MemoryEngine::new());
+    let meta_bg = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                replication_factor: 1,
+                chains_per_target: 1,
+                auto_expand_chains: true,
+                ..PlacementConfig::default()
+            },
+            auth: MetaAuthConfig {
+                node_secret,
+                admin_secret,
+                break_glass_secret: Some(break_glass_secret),
+            },
+            ..MetaServerConfig::default()
+        },
+        meta_bg_kv,
+    )
+    .await
+    .unwrap();
+    let meta_bg_ep = meta_bg.endpoint().clone();
+    let mut m_bg = BTreeMap::new();
+    m_bg.insert(1, meta_bg_ep.clone());
+    meta_bg.initialize_cluster(m_bg).await.unwrap();
+    let bg_deadline = Instant::now() + Duration::from_secs(5);
+    while !meta_bg.placement().is_leader() {
+        assert!(Instant::now() < bg_deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let td_bg = tempfile::tempdir().unwrap();
+    let kv_bg = Arc::new(MemoryEngine::new());
+    let mut tcfg_bg = StorageTargetConfig::miniaturized_for_test(td_bg.path());
+    tcfg_bg.target_id = TargetId(1);
+    tcfg_bg.virtual_slices = 4;
+    tcfg_bg.workers = 2;
+    tcfg_bg.direct_io = false;
+    tcfg_bg.sync_wal = false;
+    tcfg_bg.sync_data_on_write = false;
+    tcfg_bg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+    tcfg_bg.buffer_pool_config.super_region_count = 2;
+    let target_bg = Arc::new(
+        StorageTarget::open_with_kv(tcfg_bg, kv_bg, IoDriver::with_default_portable().unwrap())
+            .await
+            .unwrap(),
+    );
+    let mut acfg_bg = fast_autonomy(1);
+    acfg_bg.enabled = false;
+    let srv_bg = StorageRpcServer::start_with_autonomy_and_auth(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta_bg_ep.clone()],
+            boot_instance_id: 701,
+            heartbeat_interval: Duration::from_secs(3600),
+        },
+        target_bg,
+        Tier0DramRingConfig::default(),
+        acfg_bg,
+        NodeAuthCredential::ClusterSecret(node_secret),
+        admin_secret,
+        Some(break_glass_secret),
+    )
+    .await
+    .unwrap();
+    srv_bg.register_and_heartbeat_once().await.unwrap();
+    assert!(srv_bg.is_locally_readable());
+
+    let zulufs_bin = env!("CARGO_BIN_EXE_zulufs");
+    // Operator token alone still fails on `--force`:
+    let force_with_admin = Command::new(zulufs_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", hex_encode_32(&admin_secret))
+        .env_remove("ZULUFS_BREAK_GLASS_TOKEN")
+        .args([
+            "target",
+            "drain",
+            "--meta",
+            meta_bg_ep.as_str(),
+            "--target-id",
+            "1",
+            "--force",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!force_with_admin.status.success());
+    assert!(srv_bg.is_locally_readable());
+
+    // Break-glass token succeeds AND immediately fences `srv_bg` (`revoke_target_lease: true`)!
+    let force_with_bg = Command::new(zulufs_bin)
+        .env(
+            "ZULUFS_BREAK_GLASS_TOKEN",
+            hex_encode_32(&break_glass_secret),
+        )
+        .args([
+            "target",
+            "drain",
+            "--meta",
+            meta_bg_ep.as_str(),
+            "--target-id",
+            "1",
+            "--force",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        force_with_bg.status.success(),
+        "break-glass force drain failed: {}",
+        String::from_utf8_lossy(&force_with_bg.stderr)
+    );
+    assert!(
+        !srv_bg.is_locally_readable(),
+        "force drain must immediately revoke the live target's local TargetLeaseAnchor via StorageFenceChainRead"
+    );
+
+    srv_bg.shutdown();
+    meta_bg.shutdown().await;
 }

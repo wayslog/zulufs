@@ -100,7 +100,12 @@ impl UsrbioBackend for InMemoryBackend {
                         data.len() as u64,
                     )))
                 }
-                UsrbioRequest::PreadPath { path, offset, len } => {
+                UsrbioRequest::PreadPath {
+                    path,
+                    offset,
+                    len,
+                    dst,
+                } => {
                     let delay_cfg = self.delay_path.lock().clone();
                     if let Some((dp, dur, peers)) = delay_cfg
                         && dp == path
@@ -116,7 +121,18 @@ impl UsrbioBackend for InMemoryBackend {
                         .ok_or_else(|| ZulufsError::EntryNotFound(path.clone()))?;
                     let start = (offset as usize).min(data.len());
                     let end = start.saturating_add(len).min(data.len());
-                    Ok(UsrbioResponse::Bytes(data[start..end].to_vec()))
+                    if let Some(target) = dst {
+                        let slice = &data[start..end];
+                        if !slice.is_empty() {
+                            target.write_volatile(0, slice)?;
+                        }
+                        Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: slice.len(),
+                            aux_flags: 0,
+                        })
+                    } else {
+                        Ok(UsrbioResponse::Bytes(data[start..end].to_vec()))
+                    }
                 }
                 UsrbioRequest::PwritePath { path, offset, data } => {
                     let delay_cfg = self.delay_path.lock().clone();
@@ -128,63 +144,108 @@ impl UsrbioBackend for InMemoryBackend {
                         }
                         tokio::time::sleep(dur).await;
                     }
+                    let bytes = data.to_vec_volatile();
                     let mut g = self.files.lock();
                     let entry = g.entry(path.clone()).or_insert_with(|| {
                         let ino = InodeId::from_raw(self.next_ino.fetch_add(1, Ordering::Relaxed));
                         self.inode_to_path.lock().insert(ino, path.clone());
                         (ino, Vec::new())
                     });
-                    let end = (offset as usize) + data.len();
+                    let end = (offset as usize) + bytes.len();
                     if entry.1.len() < end {
                         entry.1.resize(end, 0);
                     }
-                    entry.1[offset as usize..end].copy_from_slice(&data);
-                    Ok(UsrbioResponse::Written(data.len()))
+                    entry.1[offset as usize..end].copy_from_slice(&bytes);
+                    Ok(UsrbioResponse::Written(bytes.len()))
                 }
                 UsrbioRequest::ReadRangesPath {
                     items,
                     total_slab_bytes,
+                    dst,
                 } => {
                     let g = self.files.lock();
-                    let mut out = vec![0u8; total_slab_bytes];
-                    for it in items {
-                        let (_ino, data) = g
-                            .get(&it.path)
-                            .ok_or_else(|| ZulufsError::EntryNotFound(it.path.clone()))?;
-                        let start = (it.offset as usize).min(data.len());
-                        let avail = data.len().saturating_sub(start).min(it.len as usize);
-                        let dst_start = it.dst_offset as usize;
-                        if dst_start + avail <= out.len() {
-                            out[dst_start..dst_start + avail]
-                                .copy_from_slice(&data[start..start + avail]);
+                    if let Some(target) = dst {
+                        target.zero_volatile(0, total_slab_bytes)?;
+                        for it in items {
+                            let (_ino, data) = g
+                                .get(&it.path)
+                                .ok_or_else(|| ZulufsError::EntryNotFound(it.path.clone()))?;
+                            let start = (it.offset as usize).min(data.len());
+                            let avail = data.len().saturating_sub(start).min(it.len as usize);
+                            let dst_start = it.dst_offset as usize;
+                            if dst_start + avail <= total_slab_bytes && avail > 0 {
+                                target.write_volatile(dst_start, &data[start..start + avail])?;
+                            }
                         }
+                        Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: total_slab_bytes,
+                            aux_flags: 0,
+                        })
+                    } else {
+                        let mut out = vec![0u8; total_slab_bytes];
+                        for it in items {
+                            let (_ino, data) = g
+                                .get(&it.path)
+                                .ok_or_else(|| ZulufsError::EntryNotFound(it.path.clone()))?;
+                            let start = (it.offset as usize).min(data.len());
+                            let avail = data.len().saturating_sub(start).min(it.len as usize);
+                            let dst_start = it.dst_offset as usize;
+                            if dst_start + avail <= out.len() {
+                                out[dst_start..dst_start + avail]
+                                    .copy_from_slice(&data[start..start + avail]);
+                            }
+                        }
+                        Ok(UsrbioResponse::Bytes(out))
                     }
-                    Ok(UsrbioResponse::Bytes(out))
                 }
                 UsrbioRequest::ReadRangesInode {
                     specs,
                     total_slab_bytes,
+                    dst,
                 } => {
                     let i2p = self.inode_to_path.lock();
                     let g = self.files.lock();
-                    let mut out = vec![0u8; total_slab_bytes];
-                    for sp in specs {
-                        let ino = InodeId::from_raw(sp.inode_id);
-                        let path = i2p
-                            .get(&ino)
-                            .ok_or_else(|| ZulufsError::PermissionDenied(format!("{ino:?}")))?;
-                        let (_i, data) = g
-                            .get(path)
-                            .ok_or_else(|| ZulufsError::EntryNotFound(path.clone()))?;
-                        let start = (sp.offset as usize).min(data.len());
-                        let avail = data.len().saturating_sub(start).min(sp.len as usize);
-                        let dst_start = sp.dst_offset as usize;
-                        if dst_start + avail <= out.len() {
-                            out[dst_start..dst_start + avail]
-                                .copy_from_slice(&data[start..start + avail]);
+                    if let Some(target) = dst {
+                        target.zero_volatile(0, total_slab_bytes)?;
+                        for sp in specs {
+                            let ino = InodeId::from_raw(sp.inode_id);
+                            let path = i2p
+                                .get(&ino)
+                                .ok_or_else(|| ZulufsError::PermissionDenied(format!("{ino:?}")))?;
+                            let (_i, data) = g
+                                .get(path)
+                                .ok_or_else(|| ZulufsError::EntryNotFound(path.clone()))?;
+                            let start = (sp.offset as usize).min(data.len());
+                            let avail = data.len().saturating_sub(start).min(sp.len as usize);
+                            let dst_start = sp.dst_offset as usize;
+                            if dst_start + avail <= total_slab_bytes && avail > 0 {
+                                target.write_volatile(dst_start, &data[start..start + avail])?;
+                            }
                         }
+                        Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred: total_slab_bytes,
+                            aux_flags: 0,
+                        })
+                    } else {
+                        let mut out = vec![0u8; total_slab_bytes];
+                        for sp in specs {
+                            let ino = InodeId::from_raw(sp.inode_id);
+                            let path = i2p
+                                .get(&ino)
+                                .ok_or_else(|| ZulufsError::PermissionDenied(format!("{ino:?}")))?;
+                            let (_i, data) = g
+                                .get(path)
+                                .ok_or_else(|| ZulufsError::EntryNotFound(path.clone()))?;
+                            let start = (sp.offset as usize).min(data.len());
+                            let avail = data.len().saturating_sub(start).min(sp.len as usize);
+                            let dst_start = sp.dst_offset as usize;
+                            if dst_start + avail <= out.len() {
+                                out[dst_start..dst_start + avail]
+                                    .copy_from_slice(&data[start..start + avail]);
+                            }
+                        }
+                        Ok(UsrbioResponse::Bytes(out))
                     }
-                    Ok(UsrbioResponse::Bytes(out))
                 }
                 _ => Ok(UsrbioResponse::Empty),
             }
@@ -641,5 +702,329 @@ async fn multiprocess_sigkill_chaos_zero_leaked_slabs() {
         (0, 0, 0, 0),
         "0 permanently leaked slabs"
     );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_session_shm_mr_registration_and_zero_copy_read_write_quarantine() {
+    use zulufs_transport::SimulatedRdmaBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("usrbio-mr.sock");
+
+    let tcp = TcpTransport::new();
+    let cfg = DualModeConfig {
+        rdma_rpc_timeout: Duration::from_millis(80),
+        tcp_rpc_timeout: Duration::from_millis(200),
+        rebuild_interval: Duration::from_millis(50),
+    };
+    let sim_rdma = SimulatedRdmaBackend::new(Arc::clone(&tcp), cfg.rdma_rpc_timeout);
+    let transport = DualModeTransport::with_rma(tcp, sim_rdma.clone(), cfg);
+
+    let backend = InMemoryBackend::new();
+    let mut dcfg = UsrbioDaemonConfig::new(sock_path.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_millis(120);
+    let backend_dyn: Arc<dyn UsrbioBackend> = backend.clone();
+    let daemon = UsrbioDaemon::start(dcfg, backend_dyn, transport)
+        .await
+        .expect("start daemon");
+
+    // Connect two isolated USRBIO sessions -> each gets its own `/dev/shm` MR registered!
+    let sp1 = sock_path.clone();
+    let sp2 = sock_path.clone();
+    let c1 = tokio::task::spawn_blocking(move || {
+        UsrbioClient::connect(UsrbioClientConfig::new(sp1)).expect("connect c1")
+    })
+    .await
+    .unwrap();
+    let c2 = tokio::task::spawn_blocking(move || {
+        UsrbioClient::connect(UsrbioClientConfig::new(sp2)).expect("connect c2")
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(daemon.registered_session_mr_count(), 2);
+    assert_eq!(daemon.hw_registered_session_mr_count(), 2);
+    assert_eq!(sim_rdma.registered_external_mr_count(), 2);
+
+    // Zero-copy 256 KiB write + read round-trip through `/dev/shm` slabs.
+    let payload: Vec<u8> = (0..256 * 1024)
+        .map(|i| ((i * 19 + 3) & 0xFF) as u8)
+        .collect();
+    let p_clone = payload.clone();
+    let c1 = tokio::task::spawn_blocking(move || {
+        let written = c1
+            .pwrite("/zero-copy.bin", 0, &p_clone)
+            .expect("pwrite 256 KiB");
+        assert_eq!(written, p_clone.len());
+        let mut out = vec![0u8; p_clone.len()];
+        let n = c1
+            .pread_into("/zero-copy.bin", 0, &mut out)
+            .expect("pread 256 KiB");
+        assert_eq!(n, p_clone.len());
+        assert_eq!(out, p_clone);
+        c1
+    })
+    .await
+    .unwrap();
+
+    // Inject read timeout with an attributed storage peer -> pre-acquired Read slab MUST enter
+    // quarantine and drain via `QpDrainFenceToken` (`ADR-0004`)!
+    let peer = EndpointAddr::from("127.0.0.1:49991");
+    backend.set_delay("/zero-copy.bin", Duration::from_millis(500), vec![peer]);
+    let c1 = tokio::task::spawn_blocking(move || {
+        let mut out = vec![0u8; 64 * 1024];
+        let err = c1
+            .pread_into("/zero-copy.bin", 0, &mut out)
+            .expect_err("expected ETIMEDOUT on stalled read");
+        assert!(matches!(err, ZulufsError::Io(_)));
+        c1
+    })
+    .await
+    .unwrap();
+
+    // Wait for `QpDrainFenceToken` to drain and release the quarantined Read slab!
+    for _ in 0..80 {
+        if sim_rdma.total_fences() >= 1 && daemon.quarantine().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sim_rdma.total_fences() >= 1);
+    assert!(daemon.quarantine().is_empty());
+
+    // Disconnect both clients -> both per-session `/dev/shm` MRs deregister cleanly (`0` leaked)!
+    drop(c1);
+    drop(c2);
+    for _ in 0..60 {
+        if daemon.active_session_count() == 0 && sim_rdma.registered_external_mr_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(daemon.active_session_count(), 0);
+    assert_eq!(sim_rdma.registered_external_mr_count(), 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn detached_dma_peer_quarantines_read_slab_on_fallback_and_dma_completed() {
+    use zulufs_transport::SimulatedRdmaBackend;
+
+    struct DetachedDmaBackend {
+        peer_fallback: EndpointAddr,
+        peer_sparse: EndpointAddr,
+        peer_dma: EndpointAddr,
+    }
+
+    impl UsrbioBackend for DetachedDmaBackend {
+        fn handle_op<'a>(
+            &'a self,
+            _ctx: &'a SessionIsolationCtx,
+            req: UsrbioRequest,
+            active_peers: ActivePeersTracker,
+        ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
+            Box::pin(async move {
+                match req {
+                    UsrbioRequest::PreadPath { path, len, .. } => {
+                        if path == "/fallback-after-detached" {
+                            active_peers.record_peer(self.peer_fallback.clone());
+                            active_peers.record_detached_dma_peer(self.peer_fallback.clone());
+                            Ok(UsrbioResponse::Bytes(vec![0xAB; len]))
+                        } else if path == "/sparse-not-found-after-detached" {
+                            // Models `P0-4`: hedged secondary won with `ChunkNotFound` -> client
+                            // returns `DmaReadOutcome::FallbackBytes(Vec::new())` -> `Bytes(vec![])`
+                            // so daemon quarantines Read slab AND returns 0 bytes (never EBUSY!).
+                            active_peers.record_peer(self.peer_sparse.clone());
+                            active_peers.record_detached_dma_peer(self.peer_sparse.clone());
+                            Ok(UsrbioResponse::Bytes(Vec::new()))
+                        } else {
+                            active_peers.record_peer(self.peer_dma.clone());
+                            active_peers.record_detached_dma_peer(self.peer_dma.clone());
+                            Ok(UsrbioResponse::DmaReadCompleted {
+                                bytes_transferred: len,
+                                aux_flags: 0,
+                            })
+                        }
+                    }
+                    _ => Ok(UsrbioResponse::Empty),
+                }
+            })
+        }
+
+        fn on_session_closed<'a>(
+            &'a self,
+            _session_id: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("usrbio-detached.sock");
+    let tcp = TcpTransport::new();
+    let cfg = DualModeConfig::default();
+    let sim_rdma = SimulatedRdmaBackend::new(Arc::clone(&tcp), cfg.rdma_rpc_timeout);
+    let transport = DualModeTransport::with_rma(tcp, sim_rdma.clone(), cfg);
+
+    let mut dcfg = UsrbioDaemonConfig::new(sock_path.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    let backend: Arc<dyn UsrbioBackend> = Arc::new(DetachedDmaBackend {
+        peer_fallback: EndpointAddr::from("127.0.0.1:49998"),
+        peer_sparse: EndpointAddr::from("127.0.0.1:49997"),
+        peer_dma: EndpointAddr::from("127.0.0.1:49999"),
+    });
+    let daemon = UsrbioDaemon::start(dcfg, backend, transport)
+        .await
+        .expect("start daemon");
+
+    let sp = sock_path.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let c = UsrbioClient::connect(UsrbioClientConfig::new(sp)).expect("connect");
+        // 1. Hedged fallback after detached primary returns fallback bytes AND quarantines original Read slab.
+        let mut out = vec![0u8; 4096];
+        let n = c
+            .pread_into("/fallback-after-detached", 0, &mut out)
+            .expect("fallback bytes read must succeed");
+        assert_eq!(n, 4096);
+        assert!(out.iter().all(|&b| b == 0xAB));
+
+        // 1b (P0-4). Hedged sparse `ChunkNotFound` after detached primary returns 0 bytes cleanly
+        //     (NEVER `EBUSY`!) while still quarantining & fencing the original Read slab.
+        let n_sparse = c
+            .pread_into("/sparse-not-found-after-detached", 0, &mut out)
+            .expect("sparse ChunkNotFound fallback must succeed with 0 bytes, never EBUSY");
+        assert_eq!(n_sparse, 0);
+
+        // 2. Defense-in-depth: even if `DmaReadCompleted` ever arrived with a detached primary peer,
+        //    daemon MUST quarantine the slab and refuse to hand it to the client (returning EBUSY).
+        let err = c
+            .pread_into("/dma-completed-with-detached", 0, &mut out)
+            .expect_err("DmaReadCompleted with detached primary must reject with EBUSY");
+        assert!(matches!(err, ZulufsError::Busy(_)));
+        c
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..80 {
+        if sim_rdma.total_fences() >= 3 && daemon.quarantine().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sim_rdma.total_fences() >= 3,
+        "all three detached DMA events must trigger hardware QpDrainFenceToken, got {}",
+        sim_rdma.total_fences()
+    );
+    assert!(daemon.quarantine().is_empty());
+
+    drop(client);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn unfenced_write_slice_and_dma_barrier_quarantine_write_slab() {
+    use std::sync::atomic::AtomicBool;
+    use zulufs_transport::SimulatedRdmaBackend;
+
+    struct UnfencedWriteBackend {
+        peer: EndpointAddr,
+        barrier_awaited: Arc<AtomicBool>,
+    }
+
+    impl UsrbioBackend for UnfencedWriteBackend {
+        fn handle_op<'a>(
+            &'a self,
+            _ctx: &'a SessionIsolationCtx,
+            req: UsrbioRequest,
+            active_peers: ActivePeersTracker,
+        ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
+            Box::pin(async move {
+                match req {
+                    UsrbioRequest::PwritePath { data, .. } => {
+                        let slice = data.into_dma_slice();
+                        let peer = self.peer.clone();
+                        let flag = Arc::clone(&self.barrier_awaited);
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        active_peers.register_dma_stopped_barrier(rx);
+                        // Simulate a spawned bridge task that finishes cancelling DMA slightly
+                        // after `handle_op` returns, recording `peer` on `slice.unfenced_peers`.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let _ = slice.record_unfenced_peer(peer);
+                            flag.store(true, Ordering::Release);
+                            let _ = tx.send(true);
+                        });
+                        Err(ZulufsError::TransportClosed(
+                            "simulated unfenced write".into(),
+                        ))
+                    }
+                    _ => Ok(UsrbioResponse::Empty),
+                }
+            })
+        }
+
+        fn on_session_closed<'a>(
+            &'a self,
+            _session_id: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("usrbio-unfenced-write.sock");
+    let tcp = TcpTransport::new();
+    let cfg = DualModeConfig::default();
+    let sim_rdma = SimulatedRdmaBackend::new(Arc::clone(&tcp), cfg.rdma_rpc_timeout);
+    let transport = DualModeTransport::with_rma(tcp, sim_rdma.clone(), cfg);
+
+    let barrier_awaited = Arc::new(AtomicBool::new(false));
+    let mut dcfg = UsrbioDaemonConfig::new(sock_path.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    let backend: Arc<dyn UsrbioBackend> = Arc::new(UnfencedWriteBackend {
+        peer: EndpointAddr::from("127.0.0.1:49997"),
+        barrier_awaited: Arc::clone(&barrier_awaited),
+    });
+    let daemon = UsrbioDaemon::start(dcfg, backend, transport)
+        .await
+        .expect("start daemon");
+
+    let sp = sock_path.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let c = UsrbioClient::connect(UsrbioClientConfig::new(sp)).expect("connect");
+        let err = c
+            .pwrite("/unfenced-write.bin", 0, &[0x77u8; 4096])
+            .expect_err("simulated unfenced write should return error");
+        assert!(matches!(
+            err,
+            ZulufsError::TransportClosed(_) | ZulufsError::Io(_)
+        ));
+        c
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        barrier_awaited.load(Ordering::Acquire),
+        "UsrbioDaemon MUST await dma_stopped_barrier before releasing/quarantining Write slab"
+    );
+    for _ in 0..80 {
+        if sim_rdma.total_fences() >= 1 && daemon.quarantine().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sim_rdma.total_fences() >= 1,
+        "unfenced Write slab MUST be quarantined and fenced via QpDrainFenceToken, got {}",
+        sim_rdma.total_fences()
+    );
+    assert!(daemon.quarantine().is_empty());
+
+    drop(client);
     daemon.shutdown().await;
 }

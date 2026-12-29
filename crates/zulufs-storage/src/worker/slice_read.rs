@@ -21,22 +21,45 @@ use crate::worker::slice_state::{
 };
 use crate::worker::types::{
     ChunkDmaReadLease, EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq,
-    EphemeralWriteResp, ReadRangeReq, ReadRangeResp,
+    EphemeralWriteResp, PinnedEphemeralReadOutcome, PinnedReadResp, PinnedReadSegment,
+    ReadRangeReq, ReadRangeResp,
 };
 
 const MAX_EPOCH_READ_RETRIES: usize = 3;
 
-/// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`,
-/// strictly masked against `(logical_byte_len, subblock_valid_bitmap)` and verified against
-/// in-RAM `4 KiB` `CRC32C`s (`1.0x` single-I/O disk reads) or `TinyKvHeader` CRCs.
-pub(crate) async fn read_range<K: KvEngine>(
+/// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`
+/// directly into pinned [`zulufs_io::FixedBufSlice`] segments (`0` heap bounce copies on
+/// `SubSlot256K`, `Medium2M`, and `Large64M`), strictly masked against `(logical_byte_len,
+/// subblock_valid_bitmap)` and verified against in-RAM `4 KiB` `CRC32C`s.
+pub(crate) async fn read_range_pinned<K: KvEngine>(
     shared: &WorkerIoEnv<K>,
     slice: &LocalSlice,
     chain_id: ChainId,
     req: ReadRangeReq,
     min_valid_truncate_seq: u32,
     hop: HopChannel,
-) -> Result<ReadRangeResp> {
+) -> Result<PinnedReadResp> {
+    read_range_pinned_impl(
+        shared,
+        slice,
+        chain_id,
+        req,
+        min_valid_truncate_seq,
+        hop,
+        true,
+    )
+    .await
+}
+
+async fn read_range_pinned_impl<K: KvEngine>(
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
+    chain_id: ChainId,
+    req: ReadRangeReq,
+    min_valid_truncate_seq: u32,
+    hop: HopChannel,
+    pin_multi_segments: bool,
+) -> Result<PinnedReadResp> {
     let _ = validate_chunk_range(req.offset, req.len as usize)?;
     shared.tick_worker(slice.worker_id);
 
@@ -62,14 +85,13 @@ pub(crate) async fn read_range<K: KvEngine>(
             .counters
             .durable_reads
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(ReadRangeResp {
-            chunk_id: req.chunk_id,
-            committed_version: ChunkVersion::ZERO,
-            tier: SlotTier::Empty,
-            logical_byte_len: 0,
-            truncate_seq: meta.truncate_seq,
-            data: Bytes::new(),
-        });
+        return Ok(PinnedReadResp::empty(
+            req.chunk_id,
+            ChunkVersion::ZERO,
+            SlotTier::Empty,
+            0,
+            meta.truncate_seq,
+        ));
     }
 
     // Uncommitted v==1 chunks (`committed_version == ZERO`) expose clean empty state consistently.
@@ -78,14 +100,13 @@ pub(crate) async fn read_range<K: KvEngine>(
             .counters
             .durable_reads
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(ReadRangeResp {
-            chunk_id: req.chunk_id,
-            committed_version: ChunkVersion::ZERO,
-            tier: SlotTier::Empty,
-            logical_byte_len: 0,
-            truncate_seq: meta.truncate_seq,
-            data: Bytes::new(),
-        });
+        return Ok(PinnedReadResp::empty(
+            req.chunk_id,
+            ChunkVersion::ZERO,
+            SlotTier::Empty,
+            0,
+            meta.truncate_seq,
+        ));
     }
 
     let logical_len = meta.logical_byte_len;
@@ -99,18 +120,19 @@ pub(crate) async fn read_range<K: KvEngine>(
             .counters
             .durable_reads
             .fetch_add(1, Ordering::Relaxed);
-        return Ok(ReadRangeResp {
-            chunk_id: req.chunk_id,
-            committed_version: meta.committed_version,
-            tier: meta.tier,
-            logical_byte_len: logical_len,
-            truncate_seq: meta.truncate_seq,
-            data: Bytes::new(),
-        });
+        return Ok(PinnedReadResp::empty(
+            req.chunk_id,
+            meta.committed_version,
+            meta.tier,
+            logical_len,
+            meta.truncate_seq,
+        ));
     }
 
     let out_len = end - start;
-    let data = match meta.tier {
+    let mut segments = Vec::new();
+    let mut total_len = 0usize;
+    match meta.tier {
         SlotTier::TinyKv => {
             let (_hdr, payload) = shared
                 .tiny_kv
@@ -118,10 +140,10 @@ pub(crate) async fn read_range<K: KvEngine>(
                 .await?
                 .ok_or(ZulufsError::ChunkNotFound(req.chunk_id))?;
             let clamped_end = end.min(payload.len());
-            if start >= clamped_end {
-                Bytes::new()
-            } else {
-                payload.slice(start..clamped_end)
+            if start < clamped_end {
+                let sl = payload.slice(start..clamped_end);
+                total_len = sl.len();
+                segments.push(PinnedReadSegment::Inline(sl));
             }
         }
         SlotTier::SubSlot256K => {
@@ -138,7 +160,12 @@ pub(crate) async fn read_range<K: KvEngine>(
                     .get_or_open_segment(&mut st, addr.segment_id, hop)
                     .await?
             };
-            let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
+            let rbuf = crate::engine::segment::alloc_with_backpressure(
+                &shared.pool,
+                hop,
+                BufClass::for_len(read_len)?,
+            )
+            .await?;
             let rbuf = seg
                 .read_blocks_verified(
                     subslot_256k_data_offset(addr) + aligned_start as u64,
@@ -147,29 +174,36 @@ pub(crate) async fn read_range<K: KvEngine>(
                 )
                 .await?;
             let inner_off = start - aligned_start;
-            Bytes::copy_from_slice(&rbuf[inner_off..inner_off + out_len])
+            let frozen = rbuf.freeze_len(read_len)?;
+            total_len = out_len;
+            segments.push(PinnedReadSegment::PoolSlice {
+                buf: frozen,
+                offset: inner_off,
+                len: out_len,
+            });
         }
         SlotTier::Medium2M | SlotTier::Large64M => {
-            let mut out = vec![0u8; out_len];
             let first_sb = start / SUBBLOCK_SIZE_BYTES;
             let last_sb = ((end - 1) / SUBBLOCK_SIZE_BYTES).min(SUBBLOCKS_PER_CHUNK - 1);
+            segments.reserve(last_sb - first_sb + 1);
 
             for sb in first_sb..=last_sb {
                 let sb_start = sb * SUBBLOCK_SIZE_BYTES;
                 let sb_end = sb_start + SUBBLOCK_SIZE_BYTES;
                 let req_sb_start = start.max(sb_start);
                 let req_sb_end = end.min(sb_end);
-                let dst_start = req_sb_start - start;
-                let dst_end = req_sb_end - start;
+                let sb_len = req_sb_end - req_sb_start;
 
                 // Strict `(logical_byte_len, subblock_valid_bitmap)` masking: sparse/unwritten
-                // sub-blocks are zero-filled in RAM with 0 disk I/O and 0 recycled-slot bleed!
+                // sub-blocks emit `ZeroFill` with 0 disk I/O and 0 recycled-slot bleed!
                 if (meta.subblock_valid_bitmap & (1u32 << sb)) == 0 {
-                    out[dst_start..dst_end].fill(0);
+                    segments.push(PinnedReadSegment::ZeroFill { len: sb_len });
+                    total_len += sb_len;
                     continue;
                 }
                 let Some((seg_id, unit_2m)) = resolve_subblock_unit(&meta, sb) else {
-                    out[dst_start..dst_end].fill(0);
+                    segments.push(PinnedReadSegment::ZeroFill { len: sb_len });
+                    total_len += sb_len;
                     continue;
                 };
 
@@ -183,7 +217,38 @@ pub(crate) async fn read_range<K: KvEngine>(
                     let mut st = slice.state.lock().await;
                     shared.get_or_open_segment(&mut st, seg_id, hop).await?
                 };
-                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
+                let rbuf = match crate::engine::segment::alloc_with_backpressure(
+                    &shared.pool,
+                    hop,
+                    BufClass::for_len(read_len)?,
+                )
+                .await
+                {
+                    Ok(buf) => buf,
+                    Err(ZulufsError::BufferPoolExhausted { .. })
+                        if segments
+                            .iter()
+                            .any(|s| matches!(s, PinnedReadSegment::PoolSlice { .. })) =>
+                    {
+                        // Self-pressure release on huge multi-subblock reads: detach earlier
+                        // `PoolSlice` segments in this same call to free their `ReadStaging` pages
+                        // before retrying allocation so a single wide read can never self-deadlock.
+                        for s in &mut segments {
+                            if let PinnedReadSegment::PoolSlice { buf, offset, len } = s {
+                                *s = PinnedReadSegment::Inline(Bytes::copy_from_slice(
+                                    &buf[*offset..*offset + *len],
+                                ));
+                            }
+                        }
+                        crate::engine::segment::alloc_with_backpressure(
+                            &shared.pool,
+                            hop,
+                            BufClass::for_len(read_len)?,
+                        )
+                        .await?
+                    }
+                    Err(other) => return Err(other),
+                };
                 let rbuf = seg
                     .read_blocks_verified(
                         unit_2m_data_offset(unit_2m) + aligned_start as u64,
@@ -192,26 +257,61 @@ pub(crate) async fn read_range<K: KvEngine>(
                     )
                     .await?;
                 let inner_off = off_in_sb - aligned_start;
-                out[dst_start..dst_end]
-                    .copy_from_slice(&rbuf[inner_off..inner_off + (dst_end - dst_start)]);
+                if pin_multi_segments || first_sb == last_sb {
+                    let frozen = rbuf.freeze_len(read_len)?;
+                    segments.push(PinnedReadSegment::PoolSlice {
+                        buf: frozen,
+                        offset: inner_off,
+                        len: sb_len,
+                    });
+                } else {
+                    segments.push(PinnedReadSegment::Inline(Bytes::copy_from_slice(
+                        &rbuf[inner_off..inner_off + sb_len],
+                    )));
+                }
+                total_len += sb_len;
             }
-            Bytes::from(out)
         }
-        SlotTier::Empty | SlotTier::EphemeralFifo4K => Bytes::new(),
-    };
+        SlotTier::Empty | SlotTier::EphemeralFifo4K => {}
+    }
 
     shared
         .counters
         .durable_reads
         .fetch_add(1, Ordering::Relaxed);
-    Ok(ReadRangeResp {
+    Ok(PinnedReadResp {
         chunk_id: req.chunk_id,
         committed_version: meta.committed_version,
         tier: meta.tier,
         logical_byte_len: logical_len,
         truncate_seq: meta.truncate_seq,
-        data,
+        segments,
+        total_len,
     })
+}
+
+/// Reads `[req.offset, req.offset + req.len)` from committed `Clean(v)` data of `req.chunk_id`,
+/// strictly masked against `(logical_byte_len, subblock_valid_bitmap)` and verified against
+/// in-RAM `4 KiB` `CRC32C`s (`1.0x` single-I/O disk reads) or `TinyKvHeader` CRCs.
+pub(crate) async fn read_range<K: KvEngine>(
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
+    chain_id: ChainId,
+    req: ReadRangeReq,
+    min_valid_truncate_seq: u32,
+    hop: HopChannel,
+) -> Result<ReadRangeResp> {
+    let pinned = read_range_pinned_impl(
+        shared,
+        slice,
+        chain_id,
+        req,
+        min_valid_truncate_seq,
+        hop,
+        false,
+    )
+    .await?;
+    Ok(pinned.into_read_range_resp())
 }
 
 /// Snapshots `chunk_mutation_epoch`, reads `LocalChunkMeta` (sync `Poll::Ready` on `BlockCache` hit,
@@ -441,6 +541,20 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
     slice: &LocalSlice,
     req: EphemeralReadReq,
 ) -> Result<EphemeralReadOutcome> {
+    match read_ephemeral_pinned(shared, slice, req).await? {
+        PinnedEphemeralReadOutcome::HitPinned(pinned) => {
+            Ok(EphemeralReadOutcome::Hit(Bytes::copy_from_slice(&pinned)))
+        }
+        PinnedEphemeralReadOutcome::HitBytes(bytes) => Ok(EphemeralReadOutcome::Hit(bytes)),
+        PinnedEphemeralReadOutcome::CacheMiss => Ok(EphemeralReadOutcome::CacheMiss),
+    }
+}
+
+pub(crate) async fn read_ephemeral_pinned<K: KvEngine>(
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
+    req: EphemeralReadReq,
+) -> Result<PinnedEphemeralReadOutcome> {
     let (file, entry) = {
         let mut st = slice.state.lock().await;
         if let Some(entry) = st.ephemeral_ring.get_live(&req.key) {
@@ -454,12 +568,12 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
             let file = shared.get_or_open_ephemeral_large_file(&mut st, seg_id)?;
             (file, entry)
         } else {
-            return Ok(EphemeralReadOutcome::CacheMiss);
+            return Ok(PinnedEphemeralReadOutcome::CacheMiss);
         }
     };
 
     let expected_digest = entry.xxh3_64_digest();
-    let payload: Bytes = match entry {
+    let outcome = match entry {
         EphemeralEntryMeta::Fifo4K {
             physical_offset,
             byte_len,
@@ -478,14 +592,18 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                 .fetch_add(1, Ordering::Relaxed);
             if n < byte_len as usize {
                 return match req.caller {
-                    EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
+                    EphemeralCaller::ChunkKv => Ok(PinnedEphemeralReadOutcome::CacheMiss),
                     EphemeralCaller::PosixScratch => Err(ZulufsError::EphemeralDigestMismatch {
                         expected: expected_digest,
                         actual: 0,
                     }),
                 };
             }
-            Bytes::copy_from_slice(&rbuf[..byte_len as usize])
+            let frozen = rbuf.freeze_len(byte_len as usize)?;
+            match verify_ephemeral_block_xxh3_64(&frozen, expected_digest) {
+                Ok(()) => Ok(PinnedEphemeralReadOutcome::HitPinned(frozen)),
+                Err(err) => Err(err),
+            }
         }
         EphemeralEntryMeta::Slot2M64M {
             extents, byte_len, ..
@@ -509,7 +627,7 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                 let n = read_res?;
                 if n < want {
                     return match req.caller {
-                        EphemeralCaller::ChunkKv => Ok(EphemeralReadOutcome::CacheMiss),
+                        EphemeralCaller::ChunkKv => Ok(PinnedEphemeralReadOutcome::CacheMiss),
                         EphemeralCaller::PosixScratch => {
                             Err(ZulufsError::EphemeralDigestMismatch {
                                 expected: expected_digest,
@@ -524,12 +642,16 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                 .counters
                 .ephemeral_reads
                 .fetch_add(1, Ordering::Relaxed);
-            Bytes::from(out)
+            let payload = Bytes::from(out);
+            match verify_ephemeral_block_xxh3_64(&payload, expected_digest) {
+                Ok(()) => Ok(PinnedEphemeralReadOutcome::HitBytes(payload)),
+                Err(err) => Err(err),
+            }
         }
     };
 
-    match verify_ephemeral_block_xxh3_64(&payload, expected_digest) {
-        Ok(()) => Ok(EphemeralReadOutcome::Hit(payload)),
+    match outcome {
+        Ok(hit) => Ok(hit),
         Err(err) => {
             shared
                 .counters
@@ -546,7 +668,7 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                         .meta_store
                         .delete_ephemeral_meta(&*shared.kv, &req.key)
                         .await;
-                    Ok(EphemeralReadOutcome::CacheMiss)
+                    Ok(PinnedEphemeralReadOutcome::CacheMiss)
                 }
                 EphemeralCaller::PosixScratch => Err(err),
             }

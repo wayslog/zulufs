@@ -8,17 +8,98 @@
 //!   `UnsupportedOperation` diagnostics.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use zulufs_common::{
-    BeginTailLearnerSyncReq, ChainEpoch, ChainId, CheckUnsupportedOpReq, ChunkId, CreateReq,
-    FlockMode, FlockReq, GetAllocViewReq, GetattrReq, HostId, InodeId, LookupReq, MkdirReq,
-    PromoteTailLearnerReq, RecordChunkStripeOverrideReq, RegisterTargetReq, TargetHeartbeatReq,
-    TargetId, UnlinkReq, UnsupportedOpKind, ZulufsError,
+    BeginTailLearnerSyncReq, ChainEpoch, ChainId, CheckUnsupportedOpReq, ChunkId, ControlAuthRole,
+    CreateReq, DEFAULT_AUTH_MAX_SKEW_MS, FlockMode, FlockReq, GetAllocViewReq, GetattrReq, HostId,
+    InodeId, LookupReq, MkdirReq, PromoteTailLearnerReq, RackId, RecordChunkStripeOverrideReq,
+    RegisterTargetReq, RpcOpCode, StorageFenceChainReadReq, StorageFenceChainReadResp,
+    TargetHeartbeatReq, TargetId, UnlinkReq, UnsupportedOpKind, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    ZulufsError, current_wall_ms, default_node_auth_secret, derive_target_node_key,
+    open_authenticated_payload,
 };
 use zulufs_kv::{KvEngine, MemoryEngine, RocksDbConfig, RocksDbEngine};
 use zulufs_meta::{MetaServer, MetaServerConfig, NamespaceConfig, PlacementConfig};
+use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+struct MockFenceHandler {
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    boot_instance_id: u64,
+    endpoint_cell: parking_lot::RwLock<String>,
+}
+
+impl RpcHandler for MockFenceHandler {
+    fn handle_rpc(
+        &self,
+        ctx: RpcContext,
+        payload: Bytes,
+    ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<Bytes>> + Send + '_>> {
+        Box::pin(async move {
+            assert_eq!(ctx.header.op_code, RpcOpCode::StorageFenceChainRead as u16);
+            assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
+            let ep = self.endpoint_cell.read().clone();
+            let key = derive_target_node_key(
+                &default_node_auth_secret(),
+                self.target_id,
+                self.host_id,
+                self.rack_id,
+                &ep,
+            );
+            let (role, inner) = open_authenticated_payload(
+                &payload,
+                ctx.header.op_code,
+                current_wall_ms(),
+                DEFAULT_AUTH_MAX_SKEW_MS,
+                |r, _| {
+                    assert_eq!(r, ControlAuthRole::TargetNode);
+                    Ok(key)
+                },
+            )?;
+            assert_eq!(role, ControlAuthRole::TargetNode);
+            let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
+            assert_eq!(req.target_id, self.target_id);
+            let resp = StorageFenceChainReadResp {
+                target_id: self.target_id,
+                boot_instance_id: self.boot_instance_id,
+                fenced_up_to_epoch: req.fence_up_to_epoch,
+            };
+            zulufs_common::encode_compact_bytes(&resp)
+        })
+    }
+}
+
+async fn spawn_mock_fence_target(
+    tid: u32,
+    host_id: u32,
+    rack_id: u16,
+    boot_instance_id: u64,
+) -> (Arc<TcpTransport>, String) {
+    let tcp = TcpTransport::new();
+    let handler = Arc::new(MockFenceHandler {
+        target_id: TargetId(tid),
+        host_id: HostId(host_id),
+        rack_id: RackId(rack_id),
+        boot_instance_id,
+        endpoint_cell: parking_lot::RwLock::new(String::new()),
+    });
+    let ep = tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::clone(&handler) as Arc<dyn RpcHandler>,
+            None,
+        )
+        .await
+        .expect("bind mock fence target");
+    *handler.endpoint_cell.write() = ep.as_str().to_owned();
+    (tcp, ep.as_str().to_owned())
+}
 
 async fn wait_for_leader<K: KvEngine + zulufs_kv::DirIndexStore>(
     nodes: &[Arc<MetaServer<K>>],
@@ -80,15 +161,19 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
 
     // 1. Register 3 distinct-host StorageTargets -> forms 3 rotated 3-host permanent virtual chains
     //    and mints initial AllocView #1.
+    let mut mock_tcps = Vec::new();
     for i in 1..=3u32 {
+        let boot_id = 100 + u64::from(i);
+        let (mtcp, ep) = spawn_mock_fence_target(i, i, i as u16, boot_id).await;
+        mock_tcps.push(mtcp);
         servers[p_leader_idx]
             .placement()
             .register_target(RegisterTargetReq {
                 target_id: TargetId(i),
                 host_id: HostId(i),
                 rack_id: zulufs_common::RackId(i as u16),
-                endpoint: format!("127.0.0.1:{}", 19000 + i),
-                boot_instance_id: 100 + u64::from(i),
+                endpoint: ep,
+                boot_instance_id: boot_id,
                 total_bytes: 1_000_000_000,
                 free_bytes: 900_000_000,
             })
@@ -127,13 +212,15 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
 
     // 3. TailLearner replica migration on permanent virtual ChainId(1): register Host 4 target,
     //    BeginTailLearnerSync -> PromoteTailLearner replaces TargetId(3) without deleting ChainId(1).
+    let (mtcp4, ep4) = spawn_mock_fence_target(4, 4, 4, 104).await;
+    mock_tcps.push(mtcp4);
     servers[p_leader_idx]
         .placement()
         .register_target(RegisterTargetReq {
             target_id: TargetId(4),
             host_id: HostId(4),
             rack_id: zulufs_common::RackId(4),
-            endpoint: "127.0.0.1:19004".into(),
+            endpoint: ep4,
             boot_instance_id: 104,
             total_bytes: 1_000_000_000,
             free_bytes: 900_000_000,
@@ -694,13 +781,16 @@ async fn placement_alloc_view_skew_cooldown_gating() {
     }
     // Register 3 hosts with RF=2: initial formation creates ChainId(1)=[T1,T2], ChainId(2)=[T2,T1];
     // migrate ChainId(2) to [T2,T3] so ChainId(1) and ChainId(2) have independent free weights!
+    let mut mock_tcps2 = Vec::new();
     for i in 1..=3u32 {
+        let (mtcp, ep) = spawn_mock_fence_target(i, i, i as u16, 1).await;
+        mock_tcps2.push(mtcp);
         srv2.placement()
             .register_target(RegisterTargetReq {
                 target_id: TargetId(i),
                 host_id: HostId(i),
                 rack_id: zulufs_common::RackId(i as u16),
-                endpoint: format!("127.0.0.1:1930{i}"),
+                endpoint: ep,
                 boot_instance_id: 1,
                 total_bytes: 1_000_000,
                 free_bytes: 900_000,

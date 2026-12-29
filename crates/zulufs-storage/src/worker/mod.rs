@@ -494,17 +494,62 @@ impl<K: KvEngine> StorageTarget<K> {
     /// Performs a durable write (supporting write-once `v==1` `TinyKV`, `v>=2` promotion to
     /// `256 KiB` / `2 MiB` / `64 MiB`, `O(1)` `64M -> 32x2M` demotion, and `Shadow Slot` CoW).
     pub async fn write_durable(&self, req: DurableWriteReq) -> Result<DurableWriteResp> {
+        self.write_durable_pinned(req, None).await
+    }
+
+    /// Zero-copy variant reusing an already-pinned [`zulufs_io::FixedBufSlice`] directly for
+    /// `O_DIRECT` / `io_uring` NVMe writes when aligned, eliminating redundant `2 MiB` copies and
+    /// halving per-`HopChannel` page pressure (`ADR-0015`).
+    pub(crate) async fn write_durable_pinned(
+        &self,
+        req: DurableWriteReq,
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
+    ) -> Result<DurableWriteResp> {
         let fg = req.hop_channel != HopChannel::AdminBg;
         let slice_id = self.slice_for_chunk(req.chunk_id);
-        let (resp, _prev) = self
+        let (resp, _prev, _bytes, _pinned) = self
             .observe_local_op(
                 fg,
                 self.dispatch_slice(slice_id, move |ctx, slice| async move {
-                    slice_write::write_durable_inner(&ctx.env, &slice, req, None).await
+                    slice_write::write_durable_inner(
+                        &ctx.env,
+                        &slice,
+                        req,
+                        None,
+                        pinned_data,
+                        false,
+                    )
+                    .await
                 }),
             )
             .await?;
         Ok(resp)
+    }
+
+    /// Variant of [`Self::write_durable_pinned`] returning `(resp, detached_or_view_bytes,
+    /// optional_still_pinned_slice)` so forwarding hops (`Mid`) transfer ownership without
+    /// retaining a duplicate `FixedBufSlice` reference during shadow allocation/hydration.
+    pub(crate) async fn write_durable_pinned_returning(
+        &self,
+        req: DurableWriteReq,
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
+    ) -> Result<(
+        DurableWriteResp,
+        bytes::Bytes,
+        Option<zulufs_io::FixedBufSlice>,
+    )> {
+        let fg = req.hop_channel != HopChannel::AdminBg;
+        let slice_id = self.slice_for_chunk(req.chunk_id);
+        let (resp, _prev, ret_bytes, ret_pinned) = self
+            .observe_local_op(
+                fg,
+                self.dispatch_slice(slice_id, move |ctx, slice| async move {
+                    slice_write::write_durable_inner(&ctx.env, &slice, req, None, pinned_data, true)
+                        .await
+                }),
+            )
+            .await?;
+        Ok((resp, ret_bytes, ret_pinned))
     }
 
     /// Performs a `Head` durable write where `(assigned_version, prev_version)` is stamped
@@ -513,14 +558,28 @@ impl<K: KvEngine> StorageTarget<K> {
         &self,
         req: DurableWriteReq,
         stamper: Arc<slice_write::HeadVersionStamper>,
-    ) -> Result<(DurableWriteResp, ChunkVersion)> {
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
+        retain_pinned_for_caller: bool,
+    ) -> Result<(
+        DurableWriteResp,
+        ChunkVersion,
+        bytes::Bytes,
+        Option<zulufs_io::FixedBufSlice>,
+    )> {
         let fg = req.hop_channel != HopChannel::AdminBg;
         let slice_id = self.slice_for_chunk(req.chunk_id);
         self.observe_local_op(
             fg,
             self.dispatch_slice(slice_id, move |ctx, slice| async move {
-                slice_write::write_durable_inner(&ctx.env, &slice, req, Some(stamper.as_ref()))
-                    .await
+                slice_write::write_durable_inner(
+                    &ctx.env,
+                    &slice,
+                    req,
+                    Some(stamper.as_ref()),
+                    pinned_data,
+                    retain_pinned_for_caller,
+                )
+                .await
             }),
         )
         .await
@@ -878,6 +937,50 @@ impl<K: KvEngine> StorageTarget<K> {
             .await
     }
 
+    /// Chain-scoped verified read returning pinned [`zulufs_io::FixedBufSlice`] segments with
+    /// zero intermediate heap copies (`ADR-0015`).
+    pub async fn read_range_pinned_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+    ) -> Result<PinnedReadResp> {
+        self.read_range_pinned_with_hop_scoped(
+            chain_id,
+            req,
+            min_valid_truncate_seq,
+            HopChannel::ReadStaging,
+        )
+        .await
+    }
+
+    /// Chain-scoped zero-copy read using an explicit [`HopChannel`] (`ReadStaging` or `AdminBg`).
+    pub async fn read_range_pinned_with_hop_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+        hop: HopChannel,
+    ) -> Result<PinnedReadResp> {
+        let fg = hop != HopChannel::AdminBg;
+        let slice_id = self.slice_for_chunk(req.chunk_id);
+        self.observe_local_op(
+            fg,
+            self.dispatch_slice(slice_id, move |ctx, slice| async move {
+                slice_read::read_range_pinned(
+                    &ctx.env,
+                    &slice,
+                    chain_id,
+                    req,
+                    min_valid_truncate_seq,
+                    hop,
+                )
+                .await
+            }),
+        )
+        .await
+    }
+
     /// Chain-scoped verified read of `[req.offset, req.offset + req.len)` on `(chain_id, req.chunk_id)`.
     pub async fn read_range_scoped(
         &self,
@@ -1091,6 +1194,19 @@ impl<K: KvEngine> StorageTarget<K> {
                 slice_read::read_ephemeral(&ctx.env, &slice, req).await
             }),
         )
+        .await
+    }
+
+    /// Zero-copy pinned variant of [`Self::read_ephemeral`] keeping `< 2 MiB` `Fifo4K` hits
+    /// directly in `AlignedBufferPool` (`FixedBufSlice`) for zero-copy RDMA (`P1-2`).
+    pub async fn read_ephemeral_pinned(
+        &self,
+        req: EphemeralReadReq,
+    ) -> Result<PinnedEphemeralReadOutcome> {
+        let slice_id = self.slice_for_ephemeral(&req.key);
+        self.dispatch_slice(slice_id, move |ctx, slice| async move {
+            slice_read::read_ephemeral_pinned(&ctx.env, &slice, req).await
+        })
         .await
     }
 
@@ -1776,7 +1892,7 @@ mod tests {
         let target_w = Arc::clone(&target);
         let write_handle = tokio::spawn(async move {
             target_w
-                .write_durable_with_head_stamper(wreq, stamper)
+                .write_durable_with_head_stamper(wreq, stamper, None, false)
                 .await
         });
         // Give the write task time to enqueue and park on `slice.state.lock()`.
@@ -1810,6 +1926,8 @@ mod tests {
             .write_durable_with_head_stamper(
                 DurableWriteReq::new(chunk_id, ChainEpoch(1), 0, payload.clone()),
                 fail_stamper,
+                None,
+                false,
             )
             .await
             .expect_err("stamper error must propagate");

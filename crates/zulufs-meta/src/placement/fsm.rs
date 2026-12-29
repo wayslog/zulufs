@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
     AllocView, ChainEntry, ChainEpoch, ChainId, ChainTable, CompleteProbationResp,
-    DetachTailLearnerResp, GetChainTableResp, RegisterTargetResp, ReportFatalIoResp,
-    ReportHealthAndWitnessResp, Result, TargetId, TargetInfo, TargetState, TryPivotRebuildResp,
-    WireRpcError, ZulufsError,
+    DetachTailLearnerResp, EnrollTargetResp, GetChainTableResp, RegisterTargetResp,
+    ReportFatalIoResp, ReportHealthAndWitnessResp, Result, TargetId, TargetInfo, TargetState,
+    TryPivotRebuildResp, WireRpcError, ZulufsError, endpoint_host_part,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
+use crate::placement::autonomy::{ChainRetirementFence, EnrolledTargetIdentity};
 use crate::placement::fault_state::{
     ChainMemberStage, check_min_in_ratio, is_active_serving_state, is_fatal_media_errno,
 };
@@ -107,7 +108,90 @@ impl PlacementFsm {
 
         match cmd {
             PlacementCmd::RegisterTarget(req) => {
+                if req.endpoint.trim().is_empty() {
+                    return Err(ZulufsError::InvalidArgument(
+                        "RegisterTarget endpoint must not be empty".into(),
+                    ));
+                }
+                if let Some((&other_tid, _)) = st
+                    .chain_table
+                    .targets
+                    .iter()
+                    .find(|&(&tid, t)| tid != req.target_id && t.endpoint == req.endpoint)
+                {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "endpoint {} is already bound to {:?}",
+                        req.endpoint, other_tid
+                    )));
+                }
+                if let Some((&other_raw, _)) =
+                    st.ext.enrolled_targets.iter().find(|&(&raw_tid, e)| {
+                        TargetId(raw_tid) != req.target_id && e.endpoint == req.endpoint
+                    })
+                {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "endpoint {} is already enrolled for TargetId({other_raw})",
+                        req.endpoint
+                    )));
+                }
+
+                let prev_enrolled = st.ext.enrolled_targets.get(&req.target_id.0).cloned();
+                if let Some(ref enrolled) = prev_enrolled {
+                    if enrolled.host_id != req.host_id || enrolled.rack_id != req.rack_id {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "{:?} identity mismatch: claimed ({:?}, {:?}) != bound ({:?}, {:?})",
+                            req.target_id,
+                            req.host_id,
+                            req.rack_id,
+                            enrolled.host_id,
+                            enrolled.rack_id
+                        )));
+                    }
+                    let ep_ok = if enrolled.operator_locked {
+                        enrolled.endpoint == req.endpoint
+                    } else {
+                        endpoint_host_part(&enrolled.endpoint) == endpoint_host_part(&req.endpoint)
+                    };
+                    if !ep_ok {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "{:?} endpoint {} does not match bound identity {}",
+                            req.target_id, req.endpoint, enrolled.endpoint
+                        )));
+                    }
+                } else if self.config.require_target_enrollment {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "{:?} is not enrolled in PlacementGroup target allowlist",
+                        req.target_id
+                    )));
+                }
+
                 let prev_opt = st.chain_table.targets.get(&req.target_id).cloned();
+                if let Some(ref prev) = prev_opt {
+                    if prev.host_id != req.host_id || prev.rack_id != req.rack_id {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "cannot hijack existing {:?} ({:?}, {:?}) with ({:?}, {:?})",
+                            req.target_id, prev.host_id, prev.rack_id, req.host_id, req.rack_id
+                        )));
+                    }
+                    if req.boot_instance_id < prev.boot_instance_id {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "stale RegisterTarget boot_instance_id {} < current {} for {:?}",
+                            req.boot_instance_id, prev.boot_instance_id, req.target_id
+                        )));
+                    }
+                }
+                let operator_locked = prev_enrolled.as_ref().is_some_and(|e| e.operator_locked);
+                st.ext.enrolled_targets.insert(
+                    req.target_id.0,
+                    EnrolledTargetIdentity {
+                        target_id: req.target_id,
+                        host_id: req.host_id,
+                        rack_id: req.rack_id,
+                        endpoint: req.endpoint.clone(),
+                        operator_locked,
+                    },
+                );
+
                 let restarted = prev_opt
                     .as_ref()
                     .is_some_and(|prev| prev.boot_instance_id != req.boot_instance_id);
@@ -974,6 +1058,21 @@ impl PlacementFsm {
                 }
                 let mut new_members: Vec<TargetId> = if chain.members.contains(&req.replace_member)
                 {
+                    if req.replace_member != learner
+                        && let Some(rep_info) = st.chain_table.targets.get(&req.replace_member)
+                        && is_active_serving_state(rep_info.state)
+                        && !st.ext.is_retirement_fence_confirmed(
+                            req.chain_id,
+                            req.replace_member,
+                            rep_info.boot_instance_id,
+                            chain.chain_epoch,
+                        )
+                    {
+                        return Err(ZulufsError::LockConflict(format!(
+                            "retiring replica {:?} on {:?} must acknowledge StorageFenceChainRead or pass lease-expiry barrier at {:?} before opening promoted ChainEpoch",
+                            req.replace_member, req.chain_id, chain.chain_epoch
+                        )));
+                    }
                     chain
                         .members
                         .into_iter()
@@ -991,6 +1090,7 @@ impl PlacementFsm {
                     )));
                 };
                 new_members.push(learner);
+                st.ext.fenced_retiring_members.remove(&req.chain_id.0);
 
                 if let Some(tmut) = st.chain_table.targets.get_mut(&learner)
                     && tmut.state != TargetState::DegradedSlow
@@ -1222,6 +1322,196 @@ impl PlacementFsm {
                 let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, minted))
             }
+            PlacementCmd::EnrollTarget(req) => {
+                if req.endpoint.trim().is_empty() {
+                    return Err(ZulufsError::InvalidArgument(
+                        "EnrollTarget endpoint must not be empty".into(),
+                    ));
+                }
+                if let Some((&other_tid, _)) = st
+                    .chain_table
+                    .targets
+                    .iter()
+                    .find(|&(&tid, t)| tid != req.target_id && t.endpoint == req.endpoint)
+                {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "endpoint {} is already registered to {:?}",
+                        req.endpoint, other_tid
+                    )));
+                }
+                if let Some((&other_raw, _)) =
+                    st.ext.enrolled_targets.iter().find(|&(&raw_tid, e)| {
+                        TargetId(raw_tid) != req.target_id && e.endpoint == req.endpoint
+                    })
+                {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "endpoint {} is already enrolled for TargetId({other_raw})",
+                        req.endpoint
+                    )));
+                }
+                if let Some(existing) = st.chain_table.targets.get(&req.target_id)
+                    && existing.host_id != req.host_id
+                {
+                    let mut sim_targets = st.chain_table.targets.clone();
+                    if let Some(t) = sim_targets.get_mut(&req.target_id) {
+                        t.host_id = req.host_id;
+                        t.rack_id = req.rack_id;
+                        t.endpoint = req.endpoint.clone();
+                    }
+                    for c in st.chain_table.chains.values() {
+                        if c.members.contains(&req.target_id)
+                            || c.tail_learner == Some(req.target_id)
+                        {
+                            c.validate_distinct_hosts(&sim_targets)?;
+                        }
+                    }
+                }
+                if let Some(tmut) = st.chain_table.targets.get_mut(&req.target_id) {
+                    tmut.host_id = req.host_id;
+                    tmut.rack_id = req.rack_id;
+                    tmut.endpoint = req.endpoint.clone();
+                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                }
+                st.ext.enrolled_targets.insert(
+                    req.target_id.0,
+                    EnrolledTargetIdentity {
+                        target_id: req.target_id,
+                        host_id: req.host_id,
+                        rack_id: req.rack_id,
+                        endpoint: req.endpoint,
+                        operator_locked: true,
+                    },
+                );
+                if crate::placement::autonomy::maybe_expand_chains(st, self.config)? {
+                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                    newly_minted_view = crate::placement::autonomy::mint_alloc_view_drain_aware(
+                        st,
+                        proposed_ts_ms,
+                    )?;
+                }
+                let resp = EnrollTargetResp {
+                    enrolled_count: st.ext.enrolled_targets.len() as u32,
+                    table_epoch: st.chain_table.table_epoch,
+                };
+                let bytes = zulufs_common::encode_compact(&resp)?;
+                Ok((bytes, newly_minted_view))
+            }
+            PlacementCmd::InitiateChainMemberRetirement {
+                chain_id,
+                target_id,
+                expected_chain_epoch,
+            } => {
+                let chain = st.chain_table.chains.get(&chain_id).ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("chain {chain_id:?} not found"))
+                })?;
+                if chain.chain_epoch != expected_chain_epoch {
+                    return Err(ZulufsError::StaleChainEpoch {
+                        expected: chain.chain_epoch,
+                        actual: expected_chain_epoch,
+                    });
+                }
+                let info = st.chain_table.targets.get(&target_id).ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("target {target_id:?} not found"))
+                })?;
+                let needs_insert = match st.ext.fenced_retiring_members.get(&chain_id.0) {
+                    Some(existing) => {
+                        existing.target_id != target_id
+                            || existing.boot_instance_id != info.boot_instance_id
+                            || existing.fenced_up_to_epoch < expected_chain_epoch
+                    }
+                    None => true,
+                };
+                if needs_insert {
+                    st.ext.fenced_retiring_members.insert(
+                        chain_id.0,
+                        ChainRetirementFence {
+                            chain_id,
+                            target_id,
+                            boot_instance_id: info.boot_instance_id,
+                            fenced_up_to_epoch: expected_chain_epoch,
+                            confirmed: false,
+                            initiated_ts_ms: proposed_ts_ms,
+                        },
+                    );
+                }
+                Ok((Vec::new(), None))
+            }
+            PlacementCmd::ConfirmChainMemberRetirement {
+                chain_id,
+                target_id,
+                boot_instance_id,
+                fenced_up_to_epoch,
+                via_lease_expiry,
+            } => {
+                let chain = st.chain_table.chains.get(&chain_id).ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("chain {chain_id:?} not found"))
+                })?;
+                if fenced_up_to_epoch < chain.chain_epoch {
+                    return Err(ZulufsError::StaleChainEpoch {
+                        expected: chain.chain_epoch,
+                        actual: fenced_up_to_epoch,
+                    });
+                }
+                let info = st.chain_table.targets.get(&target_id).ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("target {target_id:?} not found"))
+                })?;
+                if via_lease_expiry {
+                    let existing = st
+                        .ext
+                        .fenced_retiring_members
+                        .get(&chain_id.0)
+                        .copied()
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument(format!(
+                                "lease-expiry retirement confirmation requires prior InitiateChainMemberRetirement on {chain_id:?}"
+                            ))
+                        })?;
+                    if existing.target_id != target_id
+                        || existing.fenced_up_to_epoch < chain.chain_epoch
+                    {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "retirement barrier target/epoch mismatch on {chain_id:?}"
+                        )));
+                    }
+                    let elapsed_ms = proposed_ts_ms.saturating_sub(existing.initiated_ts_ms);
+                    if elapsed_ms < self.config.target_grace_ms {
+                        return Err(ZulufsError::LockConflict(format!(
+                            "retiring replica {target_id:?} lease-expiry barrier incomplete ({elapsed_ms} ms < {} ms)",
+                            self.config.target_grace_ms
+                        )));
+                    }
+                    st.ext.fenced_retiring_members.insert(
+                        chain_id.0,
+                        ChainRetirementFence {
+                            chain_id,
+                            target_id,
+                            boot_instance_id: info.boot_instance_id,
+                            fenced_up_to_epoch: existing.fenced_up_to_epoch.max(fenced_up_to_epoch),
+                            confirmed: true,
+                            initiated_ts_ms: existing.initiated_ts_ms,
+                        },
+                    );
+                } else {
+                    if info.boot_instance_id != boot_instance_id {
+                        return Err(ZulufsError::StaleChainEpoch {
+                            expected: ChainEpoch(info.boot_instance_id),
+                            actual: ChainEpoch(boot_instance_id),
+                        });
+                    }
+                    st.ext.fenced_retiring_members.insert(
+                        chain_id.0,
+                        ChainRetirementFence {
+                            chain_id,
+                            target_id,
+                            boot_instance_id,
+                            fenced_up_to_epoch,
+                            confirmed: true,
+                            initiated_ts_ms: proposed_ts_ms,
+                        },
+                    );
+                }
+                Ok((Vec::new(), None))
+            }
         }
     }
 }
@@ -1423,6 +1713,9 @@ fn remove_target_from_chains(
                 .set_chain_stage(cid, target_id, ChainMemberStage::CatchUp4a);
         }
     }
+    st.ext
+        .fenced_retiring_members
+        .retain(|_, f| f.target_id != target_id);
 }
 
 fn rejoin_target_on_chains(

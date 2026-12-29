@@ -591,3 +591,167 @@ proptest! {
         prop_assert_eq!((h1, p1, t1).cmp(&(h2, p2, t2)), c1.cmp(&c2));
     }
 }
+
+#[test]
+fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
+    use zulufs_common::{
+        ControlAuthRole, HmacSha256, HostId, NodeAuthCredential, RackId, RpcOpCode, Sha256,
+        TargetId, ZulufsError, derive_target_node_key, endpoint_host_part,
+        format_target_node_token, hex_decode_32, hex_encode_32, open_authenticated_payload,
+        seal_authenticated_payload, secret_from_token_str,
+    };
+
+    // 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 448-bit multi-block).
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // 2. RFC 4231 HMAC-SHA256 Test Cases 1 & 2.
+    assert_eq!(
+        hex_encode_32(&HmacSha256::compute(&[0x0bu8; 20], b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        hex_encode_32(&HmacSha256::compute(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // 3. Token parsing, minimum length enforcement, and target-scoped identity binding.
+    assert!(secret_from_token_str("too-short").is_err());
+    let cluster_key = secret_from_token_str("cluster-node-secret-passphrase-2026").unwrap();
+    assert_eq!(
+        hex_decode_32(&hex_encode_32(&cluster_key)).unwrap(),
+        cluster_key
+    );
+    let scoped_tok = format_target_node_token(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    match NodeAuthCredential::parse_token_str(&scoped_tok).unwrap() {
+        NodeAuthCredential::TargetScoped(k) => {
+            assert_eq!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(2),
+                    "10.10.2.4:9101"
+                )
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(5),
+                    RackId(2),
+                    "10.10.2.4:9101"
+                ),
+                "host_id change must invalidate target-scoped key"
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(3),
+                    "10.10.2.4:9101"
+                ),
+                "rack_id change must invalidate target-scoped key"
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(2),
+                    "10.10.2.5:9101"
+                ),
+                "endpoint change must invalidate target-scoped key"
+            );
+        }
+        NodeAuthCredential::ClusterSecret(_) => panic!("expected TargetScoped credential"),
+    }
+    assert_eq!(endpoint_host_part("127.0.0.1:9101"), "127.0.0.1");
+    assert_eq!(endpoint_host_part("[::1]:9101"), "::1");
+
+    // 4. Replay-bounded HMAC-SHA256 envelope verification and tamper rejection.
+    let admin_key = secret_from_token_str("operator-admin-secret-passphrase-2026").unwrap();
+    let body = b"drain-target-3";
+    let sealed = seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_key,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_000_000,
+        body,
+    );
+    let (role, opened) = open_authenticated_payload(
+        &sealed,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_005_000,
+        30_000,
+        |r, _| {
+            assert_eq!(r, ControlAuthRole::OperatorAdmin);
+            Ok(admin_key)
+        },
+    )
+    .unwrap();
+    assert_eq!(role, ControlAuthRole::OperatorAdmin);
+    assert_eq!(opened, body);
+
+    // Skew > max_skew_ms must fail closed with PermissionDenied.
+    assert!(matches!(
+        open_authenticated_payload(
+            &sealed,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_100_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // Wrong opcode or tampered payload byte must fail closed with PermissionDenied.
+    assert!(matches!(
+        open_authenticated_payload(
+            &sealed,
+            RpcOpCode::PlacementCancelTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 0x01;
+    assert!(matches!(
+        open_authenticated_payload(
+            &tampered,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+}

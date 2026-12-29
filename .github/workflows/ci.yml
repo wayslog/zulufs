@@ -114,11 +114,16 @@ jobs:
       - name: Clippy zulufs-storage (linux-uring)
         run: cargo clippy -p zulufs-storage --features linux-uring --all-targets -- -D warnings
 
-      - name: Clippy zulufs-transport (rdma)
-        run: cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
-
-      - name: Clippy zulufs-cli (linux-uring + rdma + jemalloc)
-        run: cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+      - name: Clippy RDMA & Linux-uring crates (all targets)
+        run: |
+          cargo clippy \
+            -p zulufs-transport \
+            -p zulufs-usrbio \
+            -p zulufs-storage \
+            -p zulufs-client \
+            -p zulufs-fuse \
+            --features rdma --all-targets -- -D warnings
+          cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
 
       - name: Clippy zulufs-cli (--no-default-features, jemalloc opt-out)
         run: cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
@@ -159,10 +164,14 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited || true
           cargo test -p zulufs-cli --features linux-uring --test cli_tests
 
-      - name: Test zulufs-transport (rdma)
+      - name: Test RDMA crates (rdma feature)
         run: |
           sudo prlimit --pid $$ --memlock=unlimited || true
           cargo test -p zulufs-transport --features rdma
+          cargo test -p zulufs-usrbio --features rdma
+          cargo test -p zulufs-storage --features rdma
+          cargo test -p zulufs-client --features rdma
+          cargo test -p zulufs-fuse --features rdma
 
       - name: Build & test Python SDK (bindings/zulufs-py)
         run: |

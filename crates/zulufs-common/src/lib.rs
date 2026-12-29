@@ -2,6 +2,7 @@
 //!
 //! Zero system FFI, zero async runtime binding.
 
+pub mod auth;
 pub mod checksum;
 pub mod codec;
 pub mod error;
@@ -11,6 +12,14 @@ pub mod protocol;
 pub mod rpc_types;
 pub mod topology;
 
+pub use auth::{
+    CONTROL_AUTH_ENVELOPE_LEN, ControlAuthRole, DEFAULT_AUTH_MAX_SKEW_MS, HmacSha256,
+    MIN_AUTH_TOKEN_CHARS, NodeAuthCredential, Sha256, TARGET_SCOPED_TOKEN_PREFIX, ct_eq_32,
+    current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
+    default_node_auth_secret, derive_target_node_key, endpoint_host_part, format_target_node_token,
+    hex_decode_32, hex_encode_32, hmac_sha256, open_authenticated_payload,
+    seal_authenticated_payload, secret_from_token_str, sha256,
+};
 pub use checksum::{
     DirCursor, MAX_DIR_CURSOR_TIE_IDX, TINY_KV_HEADER_MAGIC, TINY_KV_HEADER_VERSION,
     TINY_KV_MAX_CRC_BLOCKS, TinyKvHeader, compute_subblock_crc_vec, crc32c_block_4k, crc32c_exact,
@@ -32,9 +41,10 @@ pub use protocol::{
     CHUNK_STATE_CLEAN, CHUNK_STATE_DIRTY, CHUNK_STATE_REDIRECTED_TOMBSTONE,
     CHUNK_STATE_WRITE_FROZEN, ChunkDmaPinCounter, ExtentRun, LOCAL_CHUNK_META_FAST_PATH_LEN,
     LocalChunkMeta, PhysicalSlotAddr, RmaWindowDesc, SegmentRole, ShadowSlotDesc, SlotTier,
-    WIRE_FLAG_HAS_CHAIN_EPOCH, WIRE_FLAG_HAS_TARGET_SHARD, WIRE_FLAG_IS_ERROR,
-    WIRE_FLAG_IS_RESPONSE, WIRE_FLAG_MUTATING, WIRE_FLAG_READ_COMPAT_EPOCH, WIRE_FLAG_TCP_FALLBACK,
-    WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION, WireFrameHeader,
+    WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_HAS_CHAIN_EPOCH, WIRE_FLAG_HAS_TARGET_SHARD,
+    WIRE_FLAG_IS_ERROR, WIRE_FLAG_IS_RESPONSE, WIRE_FLAG_MUTATING, WIRE_FLAG_RDMA_RKEY,
+    WIRE_FLAG_READ_COMPAT_EPOCH, WIRE_FLAG_TCP_FALLBACK, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION,
+    WireFrameHeader,
 };
 pub use rpc_types::*;
 pub use topology::{

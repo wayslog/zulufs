@@ -822,3 +822,58 @@ proptest! {
         let _ = decode_compact::<WireRpcError>(&raw);
     }
 }
+
+#[test]
+fn enroll_target_and_storage_fence_chain_read_compact_codec_roundtrips() {
+    use zulufs_common::{
+        EnrollTargetReq, EnrollTargetResp, RpcOpCode, StorageFenceChainReadReq,
+        StorageFenceChainReadResp,
+    };
+
+    assert_eq!(
+        RpcOpCode::from_u16(0x0225),
+        Some(RpcOpCode::PlacementEnrollTarget)
+    );
+    assert_eq!(
+        RpcOpCode::from_u16(0x0531),
+        Some(RpcOpCode::StorageFenceChainRead)
+    );
+
+    let enroll_req = EnrollTargetReq {
+        target_id: TargetId(7),
+        host_id: HostId(7),
+        rack_id: RackId(3),
+        endpoint: "10.0.3.7:9101".into(),
+    };
+    let enroll_req_dec: EnrollTargetReq =
+        decode_compact(&encode_compact(&enroll_req).unwrap()).unwrap();
+    assert_eq!(enroll_req_dec, enroll_req);
+
+    let enroll_resp = EnrollTargetResp {
+        enrolled_count: 4,
+        table_epoch: 12,
+    };
+    let enroll_resp_dec: EnrollTargetResp =
+        decode_compact(&encode_compact(&enroll_resp).unwrap()).unwrap();
+    assert_eq!(enroll_resp_dec, enroll_resp);
+
+    let fence_req = StorageFenceChainReadReq {
+        chain_id: ChainId(2),
+        target_id: TargetId(3),
+        expected_boot_instance_id: 103,
+        fence_up_to_epoch: ChainEpoch(9),
+        revoke_target_lease: true,
+    };
+    let fence_req_dec: StorageFenceChainReadReq =
+        decode_compact(&encode_compact(&fence_req).unwrap()).unwrap();
+    assert_eq!(fence_req_dec, fence_req);
+
+    let fence_resp = StorageFenceChainReadResp {
+        target_id: TargetId(3),
+        boot_instance_id: 103,
+        fenced_up_to_epoch: ChainEpoch(9),
+    };
+    let fence_resp_dec: StorageFenceChainReadResp =
+        decode_compact(&encode_compact(&fence_resp).unwrap()).unwrap();
+    assert_eq!(fence_resp_dec, fence_resp);
+}

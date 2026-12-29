@@ -12,6 +12,7 @@ use zulufs_common::{
     CompleteProbationResp, HealingTask, HostId, PollHealingTasksReq, PollHealingTasksResp,
     PromoteTailLearnerReq, RackId, RegisterTargetReq, ReportFatalIoReq, StartTargetDrainReq,
     TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetState, TryPivotRebuildReq,
+    ZulufsError,
 };
 use zulufs_kv::{RocksDbConfig, RocksDbEngine};
 use zulufs_meta::placement::{FaultConfig, PlacementCmd, PlacementConfig, PlacementFsm};
@@ -245,6 +246,29 @@ fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_repl
                         "authorized drain replacement must attach onto RF=3 chain"
                     );
                     let ep = cp.chain_table.chains[&chain_id].chain_epoch;
+                    let unconfirmed = fsm.apply_cmd_for_test(
+                        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+                            chain_id,
+                            replace_member: TargetId(3),
+                            expected_chain_epoch: Some(ep),
+                        }),
+                        6_060 + step * 100,
+                    );
+                    assert!(
+                        matches!(unconfirmed, Err(ZulufsError::LockConflict(_))),
+                        "PromoteTailLearner must refuse opening promoted epoch before retiring replica T3 acknowledges read fence: {unconfirmed:?}"
+                    );
+                    fsm.apply_cmd_for_test(
+                        PlacementCmd::ConfirmChainMemberRetirement {
+                            chain_id,
+                            target_id: TargetId(3),
+                            boot_instance_id: 1,
+                            fenced_up_to_epoch: ep,
+                            via_lease_expiry: false,
+                        },
+                        6_070 + step * 100,
+                    )
+                    .unwrap();
                     fsm.apply_cmd_for_test(
                         PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
                             chain_id,
@@ -260,6 +284,17 @@ fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_repl
                     replace_member,
                     expected_chain_epoch,
                 } => {
+                    fsm.apply_cmd_for_test(
+                        PlacementCmd::ConfirmChainMemberRetirement {
+                            chain_id,
+                            target_id: replace_member,
+                            boot_instance_id: 1,
+                            fenced_up_to_epoch: expected_chain_epoch,
+                            via_lease_expiry: false,
+                        },
+                        6_085 + step * 100,
+                    )
+                    .unwrap();
                     fsm.apply_cmd_for_test(
                         PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
                             chain_id,
@@ -1391,5 +1426,192 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
         resume_poll.tasks.len(),
         3,
         "bounced member T1 recovering from second transient blip must resume CatchUp4a on all 3 chains"
+    );
+}
+
+#[test]
+fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
+    let fsm = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: true,
+        require_target_enrollment: true,
+        target_grace_ms: 2_500,
+        ..PlacementConfig::default()
+    });
+
+    // 1. With `require_target_enrollment: true`, un-enrolled `RegisterTarget` is rejected with
+    //    `PermissionDenied` and CANNOT trigger automatic chain expansion!
+    let un_enrolled =
+        fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(1, 1, 1, 1)), 1_000);
+    assert!(
+        matches!(un_enrolled, Err(ZulufsError::PermissionDenied(_))),
+        "un-enrolled target must be rejected when require_target_enrollment=true: {un_enrolled:?}"
+    );
+    assert!(fsm.snapshot_state().chain_table.chains.is_empty());
+
+    // 2. Operator enrolls T1..=T4 with pinned `(host_id, rack_id, endpoint)` identities.
+    for i in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::EnrollTarget(zulufs_common::EnrollTargetReq {
+                target_id: TargetId(i),
+                host_id: HostId(i),
+                rack_id: RackId(i as u16),
+                endpoint: format!("127.0.0.1:{}", 24000 + i),
+            }),
+            1_010 + u64::from(i),
+        )
+        .unwrap();
+    }
+
+    // Mismatched `host_id` / `rack_id` / `endpoint` claims against enrolled identity MUST fail!
+    let spoofed_host =
+        fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(1, 99, 1, 1)), 1_100);
+    assert!(matches!(
+        spoofed_host,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    let spoofed_rack =
+        fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(1, 1, 99, 1)), 1_101);
+    assert!(matches!(
+        spoofed_rack,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    let mut wrong_ep_req = reg_req(1, 1, 1, 1);
+    wrong_ep_req.endpoint = "127.0.0.1:19001".into();
+    let spoofed_ep = fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(wrong_ep_req), 1_102);
+    assert!(matches!(spoofed_ep, Err(ZulufsError::PermissionDenied(_))));
+
+    for i in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 10)),
+            1_200 + u64::from(i),
+        )
+        .unwrap();
+    }
+    assert_eq!(fsm.snapshot_state().chain_table.chains.len(), 4);
+
+    // Monotonic `boot_instance_id` check: stale pre-reboot registration packet is rejected!
+    let stale_reg =
+        fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(4, 4, 4, 9)), 1_305);
+    assert!(matches!(stale_reg, Err(ZulufsError::PermissionDenied(_))));
+
+    // 3. Test lease-expiry retirement barrier (`InitiateChainMemberRetirement` -> `ConfirmChainMemberRetirement(via_lease_expiry=true)`):
+    let cid = ChainId(1);
+    let orig_members = fsm.snapshot_state().chain_table.chains[&cid]
+        .members
+        .clone();
+    let retiring = *orig_members
+        .iter()
+        .find(|&&m| m != TargetId(4))
+        .expect("member != T4");
+    assert!(!orig_members.contains(&TargetId(4)) || retiring != TargetId(4));
+    // Pick a chain where T4 is NOT already a member so T4 can attach as TailLearner.
+    let (test_cid, test_retiring) = fsm
+        .snapshot_state()
+        .chain_table
+        .chains
+        .values()
+        .find(|c| !c.members.contains(&TargetId(4)))
+        .map(|c| (c.chain_id, c.members[2]))
+        .expect("chain without T4");
+
+    fsm.apply_cmd_for_test(
+        PlacementCmd::BeginTailLearnerSync(zulufs_common::BeginTailLearnerSyncReq {
+            chain_id: test_cid,
+            learner_target: TargetId(4),
+        }),
+        2_000,
+    )
+    .unwrap();
+    let ep_4b = fsm.snapshot_state().chain_table.chains[&test_cid].chain_epoch;
+
+    // `ConfirmChainMemberRetirement(via_lease_expiry=true)` without prior `InitiateChainMemberRetirement` fails!
+    let without_init = fsm.apply_cmd_for_test(
+        PlacementCmd::ConfirmChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            boot_instance_id: 1,
+            fenced_up_to_epoch: ep_4b,
+            via_lease_expiry: true,
+        },
+        5_000,
+    );
+    assert!(without_init.is_err());
+
+    fsm.apply_cmd_for_test(
+        PlacementCmd::InitiateChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            expected_chain_epoch: ep_4b,
+        },
+        5_000,
+    )
+    .unwrap();
+    assert!(
+        fsm.snapshot_state()
+            .ext
+            .has_unconfirmed_retirement(test_retiring)
+    );
+
+    // Premature confirmation (`elapsed = 2_499 ms < 2_500 ms target_grace_ms`) MUST be rejected!
+    let too_early = fsm.apply_cmd_for_test(
+        PlacementCmd::ConfirmChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            boot_instance_id: 1,
+            fenced_up_to_epoch: ep_4b,
+            via_lease_expiry: true,
+        },
+        7_499,
+    );
+    assert!(
+        matches!(too_early, Err(ZulufsError::LockConflict(_))),
+        "lease-expiry barrier must block until full target_grace_ms elapses: {too_early:?}"
+    );
+
+    // At `elapsed = 2_500 ms`, confirmation succeeds and `PromoteTailLearner` opens `ep_4b + 1`!
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ConfirmChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            boot_instance_id: 1,
+            fenced_up_to_epoch: ep_4b,
+            via_lease_expiry: true,
+        },
+        7_500,
+    )
+    .unwrap();
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .has_unconfirmed_retirement(test_retiring)
+    );
+
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+            chain_id: test_cid,
+            replace_member: test_retiring,
+            expected_chain_epoch: Some(ep_4b),
+        }),
+        7_501,
+    )
+    .unwrap();
+    let after = fsm.snapshot_state();
+    assert_eq!(
+        after.chain_table.chains[&test_cid].chain_epoch,
+        zulufs_common::ChainEpoch(ep_4b.0 + 1)
+    );
+    assert!(
+        !after.chain_table.chains[&test_cid]
+            .members
+            .contains(&test_retiring)
+    );
+    assert!(
+        after.chain_table.chains[&test_cid]
+            .members
+            .contains(&TargetId(4))
     );
 }

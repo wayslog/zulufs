@@ -10,16 +10,21 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
-    Acceptance4dConfig, Acceptance4dSuite, CodecBenchConfig, EngineBenchConfig,
+    Acceptance4dConfig, Acceptance4dSuite, AdminRpcAuth, CodecBenchConfig, EngineBenchConfig,
     ImportStormBenchConfig, connect_admin_client, emit_cli_report, format_acceptance_4d_table,
     format_cluster_status_table, format_codec_bench_table, format_drain_status_table,
-    format_engine_bench_table, format_fsck_table, format_import_storm_table,
-    format_pivot_rebuild_table, format_scrub_report_table, init_cli_tracing,
-    run_acceptance_4d_bench, run_cluster_status, run_codec_micro_bench, run_engine_micro_bench,
-    run_import_storm_bench, run_online_fsck, run_target_drain, run_target_drain_status,
-    run_target_pivot_rebuild, run_target_scrub, run_target_undrain,
+    format_engine_bench_table, format_enroll_target_table, format_fsck_table,
+    format_import_storm_table, format_pivot_rebuild_table, format_scrub_report_table,
+    init_cli_tracing, load_secret_token_from_file_or_env, run_acceptance_4d_bench,
+    run_cluster_status_with_auth, run_codec_micro_bench, run_engine_micro_bench,
+    run_import_storm_bench, run_online_fsck, run_target_drain_status_with_auth,
+    run_target_drain_with_auth, run_target_enroll_with_auth, run_target_pivot_rebuild_with_auth,
+    run_target_scrub_with_auth, run_target_undrain_with_auth,
 };
-use zulufs_common::{ChainId, HomeShardId, InodeId, TargetId, TryPivotRebuildReq};
+use zulufs_common::{
+    ChainId, EnrollTargetReq, HomeShardId, HostId, InodeId, RackId, TargetId, TryPivotRebuildReq,
+    format_target_node_token,
+};
 use zulufs_transport::EndpointAddr;
 
 #[derive(Debug, Parser)]
@@ -44,7 +49,7 @@ enum TopCommand {
         #[command(subcommand)]
         action: ClusterCommand,
     },
-    /// Drain, undrain, scrub, or pivot-rebuild individual Storage Targets.
+    /// Enroll, issue tokens for, drain, undrain, scrub, or pivot-rebuild individual Storage Targets.
     Target {
         #[command(subcommand)]
         action: TargetCommand,
@@ -70,6 +75,9 @@ enum ClusterCommand {
         /// Comma-separated MetaServer endpoints (e.g. `127.0.0.1:9001`).
         #[arg(long, value_delimiter = ',', required = true)]
         meta: Vec<String>,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         /// Emit structured JSON instead of a human-readable table.
         #[arg(long)]
         json: bool,
@@ -78,13 +86,46 @@ enum ClusterCommand {
 
 #[derive(Debug, Subcommand)]
 enum TargetCommand {
+    /// Enroll or update a StorageTarget's pinned `(TargetId -> HostId, RackId, endpoint)` identity.
+    Enroll {
+        #[arg(long, value_delimiter = ',', required = true)]
+        meta: Vec<String>,
+        #[arg(long)]
+        target_id: u32,
+        #[arg(long)]
+        host_id: u32,
+        #[arg(long)]
+        rack_id: u16,
+        #[arg(long)]
+        endpoint: String,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Issue a target-scoped admission token (`zulufs-target-v1:<64-hex>`) bound to `(TargetId, HostId, RackId, endpoint)`.
+    IssueToken {
+        /// Path to cluster node secret file (or set `ZULUFS_NODE_AUTH_TOKEN`).
+        #[arg(long)]
+        node_token_file: Option<PathBuf>,
+        #[arg(long)]
+        target_id: u32,
+        #[arg(long)]
+        host_id: u32,
+        #[arg(long)]
+        rack_id: u16,
+        #[arg(long)]
+        endpoint: String,
+    },
     /// Start a preflight-validated non-destructive Target Drain (or `--force` immediate eviction).
     Drain {
         #[arg(long, value_delimiter = ',', required = true)]
         meta: Vec<String>,
         #[arg(long)]
         target_id: u32,
-        /// Immediately evict into `EvictedRebuilding` without waiting for preflight 3-replica swap.
+        /// Immediately evict into `EvictedRebuilding` without waiting for preflight 3-replica swap
+        /// (requires `--break-glass-token-file` or `ZULUFS_BREAK_GLASS_TOKEN`).
         #[arg(long)]
         force: bool,
         /// Block and poll until all chains have finished migrating off `--target-id`.
@@ -93,6 +134,12 @@ enum TargetCommand {
         /// Maximum wait timeout in seconds when `--wait` is passed.
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
+        /// Path to break-glass token file required when `--force` is specified (or set `ZULUFS_BREAK_GLASS_TOKEN`).
+        #[arg(long)]
+        break_glass_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -102,6 +149,9 @@ enum TargetCommand {
         meta: Vec<String>,
         #[arg(long)]
         target_id: u32,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -111,6 +161,9 @@ enum TargetCommand {
         meta: Vec<String>,
         #[arg(long)]
         target_id: u32,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -126,6 +179,9 @@ enum TargetCommand {
         /// Maximum RPC timeout in seconds (`0` = no timeout limit, default `3600` = `1 h`).
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -145,6 +201,9 @@ enum TargetCommand {
         remaining_bytes: u64,
         #[arg(long, default_value_t = 0)]
         original_delta_bytes: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -364,13 +423,22 @@ async fn main() -> ExitCode {
             )
         }
         TopCommand::Cluster { action } => match action {
-            ClusterCommand::Status { meta, json } => {
+            ClusterCommand::Status {
+                meta,
+                admin_token_file,
+                json,
+            } => {
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => run_cluster_status_with_auth(eps, auth).await,
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_cluster_status(eps).await,
+                    res,
                     json,
                     format_cluster_status_table,
                     |_| true,
@@ -380,27 +448,102 @@ async fn main() -> ExitCode {
             }
         },
         TopCommand::Target { action } => match action {
-            TargetCommand::Drain {
+            TargetCommand::Enroll {
                 meta,
                 target_id,
-                force,
-                wait,
-                timeout_secs,
+                host_id,
+                rack_id,
+                endpoint,
+                admin_token_file,
                 json,
             } => {
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
+                let req = EnrollTargetReq {
+                    target_id: TargetId(target_id),
+                    host_id: HostId(host_id),
+                    rack_id: RackId(rack_id),
+                    endpoint,
+                };
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => run_target_enroll_with_auth(eps, req, auth).await,
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_target_drain(
-                        eps,
-                        TargetId(target_id),
-                        force,
-                        wait,
-                        Duration::from_secs(timeout_secs.max(1)),
-                    )
-                    .await,
+                    res,
+                    json,
+                    format_enroll_target_table,
+                    |_| true,
+                    "target enroll failed",
+                    "target enroll reported failure",
+                )
+            }
+            TargetCommand::IssueToken {
+                node_token_file,
+                target_id,
+                host_id,
+                rack_id,
+                endpoint,
+            } => {
+                match load_secret_token_from_file_or_env(
+                    node_token_file.as_deref(),
+                    "ZULUFS_NODE_AUTH_TOKEN",
+                    "cluster node (--node-token-file)",
+                ) {
+                    Ok(node_secret) => {
+                        let tok = format_target_node_token(
+                            &node_secret,
+                            TargetId(target_id),
+                            HostId(host_id),
+                            RackId(rack_id),
+                            &endpoint,
+                        );
+                        println!("{tok}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: target issue-token failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            TargetCommand::Drain {
+                meta,
+                target_id,
+                force,
+                wait,
+                timeout_secs,
+                admin_token_file,
+                break_glass_token_file,
+                json,
+            } => {
+                let eps = meta
+                    .iter()
+                    .map(|s| EndpointAddr::from(s.as_str()))
+                    .collect();
+                let res = match AdminRpcAuth::resolve_for_cli(
+                    admin_token_file.as_deref(),
+                    break_glass_token_file.as_deref(),
+                    force,
+                ) {
+                    Ok(auth) => {
+                        run_target_drain_with_auth(
+                            eps,
+                            TargetId(target_id),
+                            force,
+                            wait,
+                            Duration::from_secs(timeout_secs.max(1)),
+                            auth,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                emit_cli_report(
+                    res,
                     json,
                     format_drain_status_table,
                     |_| true,
@@ -411,14 +554,22 @@ async fn main() -> ExitCode {
             TargetCommand::Undrain {
                 meta,
                 target_id,
+                admin_token_file,
                 json,
             } => {
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => {
+                            run_target_undrain_with_auth(eps, TargetId(target_id), auth).await
+                        }
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_target_undrain(eps, TargetId(target_id)).await,
+                    res,
                     json,
                     format_drain_status_table,
                     |_| true,
@@ -429,14 +580,22 @@ async fn main() -> ExitCode {
             TargetCommand::DrainStatus {
                 meta,
                 target_id,
+                admin_token_file,
                 json,
             } => {
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => {
+                            run_target_drain_status_with_auth(eps, TargetId(target_id), auth).await
+                        }
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_target_drain_status(eps, TargetId(target_id)).await,
+                    res,
                     json,
                     format_drain_status_table,
                     |_| true,
@@ -449,14 +608,29 @@ async fn main() -> ExitCode {
                 target_id,
                 throttle_ms,
                 timeout_secs,
+                admin_token_file,
                 json,
             } => {
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
                     .collect();
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => {
+                            run_target_scrub_with_auth(
+                                eps,
+                                TargetId(target_id),
+                                throttle_ms,
+                                timeout_secs,
+                                auth,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_target_scrub(eps, TargetId(target_id), throttle_ms, timeout_secs).await,
+                    res,
                     json,
                     format_scrub_report_table,
                     |r| r.bitmap_consistent && r.repair_errors.is_empty(),
@@ -472,6 +646,7 @@ async fn main() -> ExitCode {
                 progress_pct,
                 remaining_bytes,
                 original_delta_bytes,
+                admin_token_file,
                 json,
             } => {
                 let eps = meta
@@ -486,8 +661,13 @@ async fn main() -> ExitCode {
                     replacement_remaining_bytes: remaining_bytes,
                     original_delta_bytes,
                 };
+                let res =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(auth) => run_target_pivot_rebuild_with_auth(eps, req, auth).await,
+                        Err(e) => Err(e),
+                    };
                 emit_cli_report(
-                    run_target_pivot_rebuild(eps, req).await,
+                    res,
                     json,
                     format_pivot_rebuild_table,
                     |r| r.pivoted,

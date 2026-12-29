@@ -15,7 +15,7 @@ use zulufs_common::{
     StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq, StorageWriteChunkResp,
     TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums, ZulufsError,
 };
-use zulufs_io::{BufClass, HopChannel};
+use zulufs_io::{BufClass, FixedBufSlice, HopChannel};
 use zulufs_kv::KvEngine;
 use zulufs_transport::{DualModeTransport, EndpointAddr, RmaBufferOwner, RpcContext};
 
@@ -61,6 +61,125 @@ pub fn wire_to_local_checksums(
     })
 }
 
+/// Zero-copy write payload carried across `StorageRpcServer` and `CRAQ` `Head -> Mid -> Tail`
+/// hops without bouncing through intermediate `Vec<u8>` heap copies (`ADR-0015`).
+#[derive(Clone)]
+pub enum PinnedWriteBuf {
+    /// Directly pinned `AlignedBufferPool` `FixedBufSlice` populated via `rma_read_into_pinned`.
+    Pinned(FixedBufSlice),
+    /// Small inline (`<= 64 KiB`) or multi-subblock assembled `Bytes`.
+    Bytes(Bytes),
+}
+
+impl PinnedWriteBuf {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(b) => &b[..],
+            Self::Bytes(b) => &b[..],
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_pinned(&self) -> Option<&FixedBufSlice> {
+        match self {
+            Self::Pinned(b) => Some(b),
+            Self::Bytes(_) => None,
+        }
+    }
+
+    /// Consumes `self` into `(Bytes, Option<FixedBufSlice>)` without retaining an extra caller ref.
+    #[inline]
+    pub fn into_parts(self) -> (Bytes, Option<FixedBufSlice>) {
+        match self {
+            Self::Pinned(b) => (Bytes::from_owner(b.clone()), Some(b)),
+            Self::Bytes(b) => (b, None),
+        }
+    }
+
+    /// Converts into a [`Bytes`] view with **0 payload copies** (backed directly by `FixedBufSlice`
+    /// via `Bytes::from_owner` when pinned!).
+    #[inline]
+    pub fn to_bytes(&self) -> Bytes {
+        match self {
+            Self::Pinned(b) => Bytes::from_owner(b.clone()),
+            Self::Bytes(b) => b.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for PinnedWriteBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Sends a payload-carrying CRAQ RPC enforcing strict wire size discipline (`P1-6`):
+/// `inline_data` is permitted ONLY for `<= 64 KiB` (`TINY_KV_MAX_BYTES`); all `> 64 KiB ..= 2 MiB`
+/// payloads travel strictly via `RmaBufferOwner::ReadOnly` (`BufClass::Size2M`).
+/// When `data` is [`PinnedWriteBuf::Pinned`], reuses the existing pinned `FixedBufSlice` directly
+/// over `Peer-Cluster PD` with **0 copies** (`ADR-0015`)!
+pub async fn send_craq_pinned_rpc<F>(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    header: WireFrameHeader,
+    data: &PinnedWriteBuf,
+    build_payload: F,
+) -> Result<Bytes>
+where
+    F: Fn(Option<Vec<u8>>, Option<RmaWindowDesc>) -> Result<Bytes>,
+{
+    let slice = data.as_slice();
+    if slice.len() <= TINY_KV_MAX_BYTES {
+        let payload = build_payload(Some(slice.to_vec()), None)?;
+        return transport.call_rpc(peer_ep, header, payload).await;
+    }
+    if slice.len() > SUBBLOCK_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "CRAQ single-hop payload {} B exceeds 2 MiB SUBBLOCK_SIZE_BYTES",
+            slice.len()
+        )));
+    }
+    let frozen = match data {
+        PinnedWriteBuf::Pinned(buf) => buf.clone(),
+        PinnedWriteBuf::Bytes(b) => {
+            let mut pinned = crate::engine::segment::alloc_with_backpressure(
+                pool,
+                hop,
+                BufClass::for_len(b.len())?,
+            )
+            .await?;
+            pinned[..b.len()].copy_from_slice(b);
+            pinned.freeze_len(b.len())?
+        }
+    };
+    let (resp_bytes, _owner) = transport
+        .call_rpc_with_rma(
+            peer_ep,
+            header,
+            RmaBufferOwner::ReadOnly(frozen),
+            slice.len() as u32,
+            |win| build_payload(None, Some(win)),
+        )
+        .await?;
+    Ok(resp_bytes)
+}
+
 /// Sends a payload-carrying CRAQ RPC enforcing strict wire size discipline (`P1-6`):
 /// `inline_data` is permitted ONLY for `<= 64 KiB` (`TINY_KV_MAX_BYTES`); all `> 64 KiB ..= 2 MiB`
 /// payloads travel strictly via client-exported `RmaBufferOwner::ReadOnly` (`BufClass::Size2M`).
@@ -86,7 +205,9 @@ where
             data.len()
         )));
     }
-    let mut pinned = pool.alloc(hop, BufClass::for_len(data.len())?)?;
+    let mut pinned =
+        crate::engine::segment::alloc_with_backpressure(pool, hop, BufClass::for_len(data.len())?)
+            .await?;
     pinned[..data.len()].copy_from_slice(data);
     let frozen = pinned.freeze_len(data.len())?;
     let (resp_bytes, _owner) = transport
@@ -99,6 +220,52 @@ where
         )
         .await?;
     Ok(resp_bytes)
+}
+
+/// Fetches payload bytes for an incoming CRAQ RPC directly into a pinned `AlignedBufferPool`
+/// `FixedBufSlice` via `rma_read_into_pinned` (`0` intermediate heap bounce copies, `ADR-0015`).
+pub async fn receive_craq_payload_pinned(
+    ctx: &RpcContext,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    len: u32,
+    inline_data: &Option<Vec<u8>>,
+    rma_window: Option<RmaWindowDesc>,
+) -> Result<PinnedWriteBuf> {
+    let n = len as usize;
+    if n > SUBBLOCK_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "CRAQ hop payload len {n} exceeds 2 MiB limit"
+        )));
+    }
+    if let Some(inline) = inline_data {
+        if inline.len() > TINY_KV_MAX_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "CRAQ inline_data {} B exceeds 64 KiB TINY_KV_MAX_BYTES limit",
+                inline.len()
+            )));
+        }
+        if inline.len() != n {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "CRAQ inline_data len {} != declared len {n}",
+                inline.len()
+            )));
+        }
+        return Ok(PinnedWriteBuf::Bytes(Bytes::copy_from_slice(inline)));
+    }
+    if n == 0 {
+        return Ok(PinnedWriteBuf::Bytes(Bytes::new()));
+    }
+    let win = rma_window.ok_or_else(|| {
+        ZulufsError::InvalidArgument("CRAQ hop requires inline_data or rma_window".into())
+    })?;
+    let dst =
+        crate::engine::segment::alloc_with_backpressure(pool, hop, BufClass::for_len(n)?).await?;
+    let filled = ctx
+        .rma
+        .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, len)
+        .await?;
+    Ok(PinnedWriteBuf::Pinned(filled.freeze_len(n)?))
 }
 
 /// Fetches payload bytes for an incoming RPC carrying either `inline_data` (`<= 64 KiB`) or `rma_window`.
@@ -141,10 +308,12 @@ pub async fn receive_craq_payload(
 }
 
 /// Fetches `[offset..offset+len)` (or entire chunk when `len == u32::MAX`) from a peer replica in
-/// `<= 2 MiB` steps via `CraqFetchChunkRaw`, verifying end-to-end `CRC32C` checksums on every step
-/// AND cross-step `(committed_version, truncate_seq)` snapshot consistency (`B-P0-6`)!
+/// `<= 2 MiB` steps via `CraqFetchChunkRaw` into a zero-copy [`crate::worker::PinnedReadResp`],
+/// preserving single-step `<= 2 MiB` RMA pulls directly in `PinnedReadSegment::PoolSlice` without
+/// a `Vec<u8>` bounce copy (`P1-3`), while verifying end-to-end `CRC32C` checksums and cross-step
+/// `(committed_version, truncate_seq)` snapshot consistency (`B-P0-6`)!
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch_chunk_raw_from_peer(
+pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
     transport: &Arc<DualModeTransport>,
     pool: &zulufs_io::AlignedBufferPool,
     hop: HopChannel,
@@ -155,12 +324,15 @@ pub async fn fetch_chunk_raw_from_peer(
     start_offset: u32,
     requested_len: u32,
     min_valid_truncate_seq: u32,
-) -> Result<(CraqFetchChunkRawResp, Bytes)> {
+) -> Result<(CraqFetchChunkRawResp, crate::worker::PinnedReadResp)> {
+    use crate::worker::{PinnedReadResp, PinnedReadSegment};
+
     'snapshot_loop: for _snapshot_try in 0..4 {
         let mut out = Vec::new();
         let mut cur_off = start_offset;
         let mut remaining = requested_len;
         let mut first_ver: Option<(ChunkVersion, u32)> = None;
+        let mut is_first_step = true;
         let mut last_meta;
 
         loop {
@@ -176,7 +348,20 @@ pub async fn fetch_chunk_raw_from_peer(
             )
             .with_chain_scope(chain_id, chain_epoch, true);
 
-            let (resp, step_bytes) = if step as usize <= TINY_KV_MAX_BYTES {
+            enum StepData {
+                Inline(Vec<u8>),
+                Pinned(zulufs_io::FixedBufSlice),
+            }
+            impl StepData {
+                fn as_slice(&self) -> &[u8] {
+                    match self {
+                        Self::Inline(v) => v.as_slice(),
+                        Self::Pinned(b) => b.as_ref(),
+                    }
+                }
+            }
+
+            let (resp, step_data) = if step as usize <= TINY_KV_MAX_BYTES {
                 let req = CraqFetchChunkRawReq {
                     chain_id,
                     chain_epoch,
@@ -190,7 +375,7 @@ pub async fn fetch_chunk_raw_from_peer(
                 let raw = transport.call_rpc(peer_ep, hdr, payload).await?;
                 let resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
                 let bytes = resp.inline_data.clone().unwrap_or_default();
-                (resp, bytes)
+                (resp, StepData::Inline(bytes))
             } else {
                 let dst_buf = pool.alloc(hop, BufClass::for_len(step as usize)?)?;
                 let (raw, owner) = transport
@@ -224,8 +409,8 @@ pub async fn fetch_chunk_raw_from_peer(
                         filled.len()
                     )));
                 }
-                let bytes = filled[..got].to_vec();
-                (resp, bytes)
+                let frozen = filled.freeze_len(got)?;
+                (resp, StepData::Pinned(frozen))
             };
 
             let step_ver = (resp.committed_version, resp.truncate_seq);
@@ -239,24 +424,84 @@ pub async fn fetch_chunk_raw_from_peer(
                 Some(_) => {}
             }
 
-            if !step_bytes.is_empty() {
-                let local_cs = wire_to_local_checksums(&resp.checksums, cur_off, &step_bytes)?;
-                local_cs.verify(cur_off, &step_bytes)?;
-                out.extend_from_slice(&step_bytes);
+            let step_slice = step_data.as_slice();
+            if !step_slice.is_empty() {
+                let local_cs = wire_to_local_checksums(&resp.checksums, cur_off, step_slice)?;
+                local_cs.verify(cur_off, step_slice)?;
             }
 
             let logical_len = resp.logical_byte_len;
             let bytes_read = resp.bytes_read;
-            last_meta = resp;
+            let next_off = cur_off.saturating_add(bytes_read);
+            let done_after_step = bytes_read == 0
+                || next_off >= logical_len
+                || (requested_len != u32::MAX && remaining.saturating_sub(bytes_read) == 0);
 
-            cur_off = cur_off.saturating_add(bytes_read);
+            // P1-3 zero-copy fast path: single-step `<= 2 MiB` RMA pull stays in `PoolSlice`!
+            if is_first_step && done_after_step {
+                let pinned_resp = match step_data {
+                    StepData::Pinned(frozen) => {
+                        let len = frozen.len();
+                        let segments = if len == 0 {
+                            Vec::new()
+                        } else {
+                            vec![PinnedReadSegment::PoolSlice {
+                                buf: frozen,
+                                offset: 0,
+                                len,
+                            }]
+                        };
+                        PinnedReadResp {
+                            chunk_id,
+                            committed_version: resp.committed_version,
+                            tier: resp.tier,
+                            logical_byte_len: resp.logical_byte_len,
+                            truncate_seq: resp.truncate_seq,
+                            total_len: len,
+                            segments,
+                        }
+                    }
+                    StepData::Inline(v) => PinnedReadResp::from_bytes(
+                        chunk_id,
+                        resp.committed_version,
+                        resp.tier,
+                        resp.logical_byte_len,
+                        resp.truncate_seq,
+                        Bytes::from(v),
+                    ),
+                };
+                return Ok((resp, pinned_resp));
+            }
+
+            if !step_slice.is_empty() {
+                out.extend_from_slice(step_slice);
+            }
+            is_first_step = false;
+            last_meta = resp;
+            cur_off = next_off;
             if bytes_read == 0 || cur_off >= logical_len {
-                return Ok((last_meta, Bytes::from(out)));
+                let pinned_resp = PinnedReadResp::from_bytes(
+                    chunk_id,
+                    last_meta.committed_version,
+                    last_meta.tier,
+                    last_meta.logical_byte_len,
+                    last_meta.truncate_seq,
+                    Bytes::from(out),
+                );
+                return Ok((last_meta, pinned_resp));
             }
             if requested_len != u32::MAX {
                 remaining = remaining.saturating_sub(bytes_read);
                 if remaining == 0 {
-                    return Ok((last_meta, Bytes::from(out)));
+                    let pinned_resp = PinnedReadResp::from_bytes(
+                        chunk_id,
+                        last_meta.committed_version,
+                        last_meta.tier,
+                        last_meta.logical_byte_len,
+                        last_meta.truncate_seq,
+                        Bytes::from(out),
+                    );
+                    return Ok((last_meta, pinned_resp));
                 }
             }
         }
@@ -268,30 +513,173 @@ pub async fn fetch_chunk_raw_from_peer(
     ))
 }
 
+/// Fetches raw chunk bytes from a peer (`CraqFetchChunkRaw = 0x050E`), delegating to the
+/// pinned single-step zero-copy reader (`fetch_chunk_raw_pinned_from_peer`).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_chunk_raw_from_peer(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    start_offset: u32,
+    requested_len: u32,
+    min_valid_truncate_seq: u32,
+) -> Result<(CraqFetchChunkRawResp, Bytes)> {
+    let (meta, pinned) = fetch_chunk_raw_pinned_from_peer(
+        transport,
+        pool,
+        hop,
+        peer_ep,
+        chain_id,
+        chain_epoch,
+        chunk_id,
+        start_offset,
+        requested_len,
+        min_valid_truncate_seq,
+    )
+    .await?;
+    Ok((meta, pinned.to_bytes()))
+}
+
 impl<K: KvEngine> StorageRpcServer<K> {
-    /// Executes a client write on `Head`:
+    /// Executes a client write on `Head` from a pinned [`PinnedWriteBuf`] (`FixedBufSlice` or
+    /// `Bytes`):
     /// - Single-replica chains without `tail_learner` commit directly locally.
     /// - Multi-replica chains run `Head -> Mid -> Tail` (`ClientHop1 -> ChainHop2 -> TailHop3`)
     ///   strictly after `SpliceGate`, RAM `CRC32C` verification, and safe sub-block locking!
-    pub(crate) async fn replicate_write_as_head(
+    pub(crate) async fn replicate_write_as_head_pinned(
         &self,
         req: &StorageWriteChunkReq,
-        data: Bytes,
+        data: PinnedWriteBuf,
         checksums: WriteChecksums,
     ) -> Result<StorageWriteChunkResp> {
         self.replicate_write_as_head_inner(req, data, checksums, false)
             .await
     }
 
+    /// Replicates a multi-part `StorageStreamSubblock` assembly directly from its pinned
+    /// `<= 2 MiB` [`PinnedWriteBuf`] segments without flattening or cloning a `<= 64 MiB`
+    /// `Vec<u8>` (`P1-3`), reusing each segment's already-verified [`WriteChecksums`].
+    pub(crate) async fn replicate_stream_parts_as_head(
+        &self,
+        req: &StorageWriteChunkReq,
+        base_offset: u32,
+        parts: &mut [(usize, PinnedWriteBuf, WriteChecksums)],
+    ) -> Result<StorageWriteChunkResp> {
+        self.validate_head_write(req.chain_id, req.chain_epoch)?;
+        ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
+
+        let _multi_hop_guard = self
+            .head_coord()
+            .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
+            .await;
+
+        if parts.is_empty() {
+            return self
+                .replicate_single_hop_write_as_head(
+                    req.chain_id,
+                    req.chain_epoch,
+                    req.chunk_id,
+                    base_offset,
+                    PinnedWriteBuf::Bytes(Bytes::new()),
+                    req.truncate_seq,
+                    req.min_valid_truncate_seq,
+                    WriteChecksums::default(),
+                    req.commit_immediately,
+                    true,
+                )
+                .await;
+        }
+
+        let mut last_resp = None;
+        let num_parts = parts.len();
+        for (idx, (rel_off, part, part_cs)) in parts.iter_mut().enumerate() {
+            let is_last_part = idx + 1 == num_parts;
+            let part_off = base_offset.saturating_add(*rel_off as u32);
+            let part_len = part.len();
+            if part_len == 0 {
+                continue;
+            }
+            let sb_rem = SUBBLOCK_SIZE_BYTES - (part_off as usize % SUBBLOCK_SIZE_BYTES);
+            if part_len <= sb_rem && part_len <= SUBBLOCK_SIZE_BYTES {
+                // Detach non-2MiB-aligned pinned stream segments before writing so partial
+                // overwrites never hold an extra ClientHop1 page ref while allocating a shadow
+                // buffer; full 2 MiB aligned segments remain zero-copy (`can_reuse_pinned`).
+                let is_full_aligned_2m = part_off.is_multiple_of(SUBBLOCK_SIZE_BYTES as u32)
+                    && part_len == SUBBLOCK_SIZE_BYTES;
+                if !is_full_aligned_2m && let PinnedWriteBuf::Pinned(slice) = part {
+                    *part = PinnedWriteBuf::Bytes(Bytes::copy_from_slice(slice));
+                }
+                let resp = self
+                    .replicate_single_hop_write_as_head(
+                        req.chain_id,
+                        req.chain_epoch,
+                        req.chunk_id,
+                        part_off,
+                        part.clone(),
+                        req.truncate_seq,
+                        req.min_valid_truncate_seq,
+                        part_cs.clone(),
+                        req.commit_immediately || !is_last_part,
+                        true,
+                    )
+                    .await?;
+                last_resp = Some(resp);
+            } else {
+                // Part straddles a 2 MiB boundary: detach into heap `Bytes` before splitting
+                // into aligned sub-block hops so no straddling slice retains a hidden pool pin.
+                let bytes = match part {
+                    PinnedWriteBuf::Pinned(slice) => {
+                        let detached = Bytes::copy_from_slice(slice);
+                        *part = PinnedWriteBuf::Bytes(detached.clone());
+                        detached
+                    }
+                    PinnedWriteBuf::Bytes(b) => b.clone(),
+                };
+                let mut cur = 0usize;
+                while cur < bytes.len() {
+                    let cur_off = part_off.saturating_add(cur as u32);
+                    let rem_sb = SUBBLOCK_SIZE_BYTES - (cur_off as usize % SUBBLOCK_SIZE_BYTES);
+                    let step = (bytes.len() - cur).min(rem_sb).min(SUBBLOCK_SIZE_BYTES);
+                    let sub = PinnedWriteBuf::Bytes(bytes.slice(cur..cur + step));
+                    let cs = WriteChecksums::compute(cur_off, sub.as_slice());
+                    let is_final = is_last_part && (cur + step == bytes.len());
+                    let resp = self
+                        .replicate_single_hop_write_as_head(
+                            req.chain_id,
+                            req.chain_epoch,
+                            req.chunk_id,
+                            cur_off,
+                            sub,
+                            req.truncate_seq,
+                            req.min_valid_truncate_seq,
+                            cs,
+                            req.commit_immediately || !is_final,
+                            true,
+                        )
+                        .await?;
+                    last_resp = Some(resp);
+                    cur += step;
+                }
+            }
+        }
+        last_resp.ok_or_else(|| {
+            ZulufsError::InvalidArgument("StorageStreamSubblock produced empty commit".into())
+        })
+    }
+
     async fn replicate_write_as_head_inner(
         &self,
         req: &StorageWriteChunkReq,
-        data: Bytes,
+        data: PinnedWriteBuf,
         checksums: WriteChecksums,
         already_locked_full: bool,
     ) -> Result<StorageWriteChunkResp> {
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
-        checksums.verify(req.offset, &data)?;
+        checksums.verify(req.offset, data.as_slice())?;
 
         // B-P0-5 / R7 P0-2: Ensure `Epoch E+1` splice handshake completed and route ALL chains
         // (including single-replica chains!) through `head_coord` locking, post-NVMe version
@@ -308,6 +696,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let multi_hop = total > SUBBLOCK_SIZE_BYTES
             || (total > 0
                 && (req.offset as usize % SUBBLOCK_SIZE_BYTES) + total > SUBBLOCK_SIZE_BYTES);
+        let (mut single_data_opt, multi_bytes) = if multi_hop {
+            let detached = match data {
+                PinnedWriteBuf::Pinned(slice) => Bytes::copy_from_slice(&slice),
+                PinnedWriteBuf::Bytes(b) => b,
+            };
+            (None, Some(detached))
+        } else {
+            (Some(data), None)
+        };
         let _multi_hop_guard = if multi_hop && !already_locked_full {
             Some(
                 self.head_coord()
@@ -329,14 +726,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 (total - cursor).min(sb_rem).min(SUBBLOCK_SIZE_BYTES)
             };
             let step_data = if step_len == 0 {
-                Bytes::new()
+                PinnedWriteBuf::Bytes(Bytes::new())
+            } else if !multi_hop {
+                single_data_opt.take().expect("single hop data present")
             } else {
-                data.slice(cursor..cursor + step_len)
+                let bytes = multi_bytes.as_ref().expect("multi hop bytes present");
+                PinnedWriteBuf::Bytes(bytes.slice(cursor..cursor + step_len))
             };
             let step_cs = if total <= SUBBLOCK_SIZE_BYTES && cursor == 0 {
                 checksums.clone()
             } else {
-                WriteChecksums::compute(cur_off, &step_data)
+                WriteChecksums::compute(cur_off, step_data.as_slice())
             };
             let is_final_hop = cursor + step_len >= total;
             let resp = self
@@ -371,7 +771,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         chain_epoch: ChainEpoch,
         chunk_id: ChunkId,
         offset: u32,
-        data: Bytes,
+        data: PinnedWriteBuf,
         truncate_seq: u32,
         min_valid_truncate_seq: u32,
         checksums: WriteChecksums,
@@ -434,6 +834,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let is_tiny_v1 =
             active_fresh.is_none() && (offset as usize + data.len()) <= TINY_KV_MAX_BYTES;
         let sb_mask = touched_subblock_mask(offset, data.len()).max(1);
+        let (members_pre, tail_learner_pre) =
+            self.chain_members_and_learner(chain_id, chain_epoch)?;
+        let retain_for_forward = members_pre.len() > 1 || tail_learner_pre.is_some();
 
         // 1. Persist local `Dirty(assigned_version)` on `Head` (`HopChannel::ClientHop1`), stamping
         //    `(assigned_version, prev_chunk_version)` strictly AFTER slot allocation and NVMe I/O
@@ -478,12 +881,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 *gate = HeadStampGateState::Stamped(pair.0);
                 Ok(pair)
             });
+        let (data_bytes, pinned_opt) = data.into_parts();
         let wreq = DurableWriteReq {
             chain_id,
             chunk_id,
             chain_epoch,
             offset,
-            data: data.clone(),
+            data: data_bytes,
             truncate_seq,
             min_valid_truncate_seq,
             checksums: checksums.clone(),
@@ -507,11 +911,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
         };
         let write_res = self
             .target()
-            .write_durable_with_head_stamper(wreq, stamper)
+            .write_durable_with_head_stamper(wreq, stamper, pinned_opt, retain_for_forward)
             .await;
         lock_guard = cancel_guard.disarm();
-        let (local_dirty, prev_chunk_version) = match write_res {
-            Ok(pair) => pair,
+        let (local_dirty, prev_chunk_version, ret_bytes, ret_pinned) = match write_res {
+            Ok(quad) => quad,
             Err(err) => {
                 let stamped_ver = match *stamp_gate.lock() {
                     HeadStampGateState::Stamped(ver) => Some(ver),
@@ -538,6 +942,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
         };
         let assigned_version = local_dirty.version;
+        let data = match ret_pinned {
+            Some(p) => PinnedWriteBuf::Pinned(p),
+            None => PinnedWriteBuf::Bytes(ret_bytes),
+        };
 
         // 2. Forward to downstream peer (next member or `tail_learner` if Head == Tail).
         let (members, tail_learner) = self.chain_members_and_learner(chain_id, chain_epoch)?;
@@ -558,7 +966,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     0,
                 )
                 .with_chain_scope(chain_id, chain_epoch, false);
-                let resp_bytes = match send_craq_payload_rpc(
+                let resp_bytes = match send_craq_pinned_rpc(
                     self.peer_client(),
                     self.target().pool(),
                     HopChannel::ClientHop1,
@@ -740,13 +1148,30 @@ impl<K: KvEngine> StorageRpcServer<K> {
         payload: Bytes,
     ) -> Result<Bytes> {
         let req: CraqForwardWriteReq = zulufs_common::decode_compact(&payload)?;
-        let data = receive_craq_payload(ctx, req.len, &req.inline_data, req.rma_window).await?;
-        let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
-        checksums.verify(req.offset, &data)?;
-
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        let recv_hop = if tail_learner == Some(my_tid) {
+            HopChannel::AdminBg
+        } else if members.last() == Some(&my_tid) {
+            HopChannel::TailHop3
+        } else {
+            HopChannel::ChainHop2
+        };
+        let recv_pool = self
+            .target()
+            .pool_for_slice(self.target().slice_for_chunk(req.chunk_id))?;
+        let data = receive_craq_payload_pinned(
+            ctx,
+            &recv_pool,
+            recv_hop,
+            req.len,
+            &req.inline_data,
+            req.rma_window,
+        )
+        .await?;
+        let checksums = wire_to_local_checksums(&req.checksums, req.offset, data.as_slice())?;
+        checksums.verify(req.offset, data.as_slice())?;
 
         // Role A: `4b. TailSyncing` learner receiving synchronous forward from `Tail` (`R3 P0-4`).
         if tail_learner == Some(my_tid) {
@@ -808,12 +1233,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
             }
 
+            // Consume `data` by value on `4b` learner so `write_blocks_with_crcs` drops the last
+            // `AdminBg` `FixedBufSlice` ref immediately after NVMe write finishes!
+            let (data_bytes, pinned_opt) = data.into_parts();
             let wreq = DurableWriteReq {
                 chain_id: req.chain_id,
                 chunk_id: req.chunk_id,
                 chain_epoch: req.chain_epoch,
                 offset: req.offset,
-                data,
+                data: data_bytes,
                 truncate_seq: req.truncate_seq,
                 min_valid_truncate_seq: req.min_valid_truncate_seq,
                 checksums,
@@ -821,7 +1249,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 hop_channel: HopChannel::AdminBg,
                 assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
             };
-            let wresp = self.target().write_durable(wreq).await?;
+            let wresp = self.target().write_durable_pinned(wreq, pinned_opt).await?;
             let resp = CraqForwardWriteResp {
                 chunk_id: req.chunk_id,
                 committed_version: wresp.version,
@@ -857,20 +1285,59 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
 
         // Persist local `Dirty(assigned_version)` BEFORE forwarding downstream or committing!
-        let wreq = DurableWriteReq {
-            chain_id: req.chain_id,
-            chunk_id: req.chunk_id,
-            chain_epoch: req.chain_epoch,
-            offset: req.offset,
-            data: data.clone(),
-            truncate_seq: req.truncate_seq,
-            min_valid_truncate_seq: req.min_valid_truncate_seq,
-            checksums: checksums.clone(),
-            commit_immediately: false,
-            hop_channel: hop,
-            assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
+        // On `Tail`, snapshot `tail_learner_data` (if any) and move `data` by value into
+        // `write_durable_pinned` so `TailHop3` releases its `2 MiB` page immediately inside
+        // `write_blocks_with_crcs` (preventing both single-page CRC starvation and out-of-order
+        // `tail_queue` waiter deadlock!).
+        // On `Mid`, transfer ownership via `write_durable_pinned_returning` so shadow allocation
+        // can detach the pinned ingestion page under pressure without a duplicate stack ref.
+        let (tail_learner_data, data_for_mid, local_dirty) = if is_tail {
+            let learner_copy = if tail_learner.is_some() {
+                Some(Bytes::copy_from_slice(data.as_slice()))
+            } else {
+                None
+            };
+            let (data_bytes, pinned_opt) = data.into_parts();
+            let wreq = DurableWriteReq {
+                chain_id: req.chain_id,
+                chunk_id: req.chunk_id,
+                chain_epoch: req.chain_epoch,
+                offset: req.offset,
+                data: data_bytes,
+                truncate_seq: req.truncate_seq,
+                min_valid_truncate_seq: req.min_valid_truncate_seq,
+                checksums: checksums.clone(),
+                commit_immediately: false,
+                hop_channel: hop,
+                assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
+            };
+            let ld = self.target().write_durable_pinned(wreq, pinned_opt).await?;
+            (learner_copy, None, ld)
+        } else {
+            let (data_bytes, pinned_opt) = data.into_parts();
+            let wreq = DurableWriteReq {
+                chain_id: req.chain_id,
+                chunk_id: req.chunk_id,
+                chain_epoch: req.chain_epoch,
+                offset: req.offset,
+                data: data_bytes,
+                truncate_seq: req.truncate_seq,
+                min_valid_truncate_seq: req.min_valid_truncate_seq,
+                checksums: checksums.clone(),
+                commit_immediately: false,
+                hop_channel: hop,
+                assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
+            };
+            let (ld, ret_bytes, ret_pinned) = self
+                .target()
+                .write_durable_pinned_returning(wreq, pinned_opt)
+                .await?;
+            let retained = match ret_pinned {
+                Some(p) => PinnedWriteBuf::Pinned(p),
+                None => PinnedWriteBuf::Bytes(ret_bytes),
+            };
+            (None, Some(retained), ld)
         };
-        let local_dirty = self.target().write_durable(wreq).await?;
 
         if is_tail {
             if !req.commit_immediately {
@@ -938,7 +1405,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         clean.committed_version,
                     );
                     // Synchronous `4b` forwarding with `250 ms` CB (`P0-5`, `P1-4`, `B-P0-2`)!
-                    if let Some(learner_tid) = tail_learner {
+                    if let (Some(learner_tid), Some(learner_bytes)) =
+                        (tail_learner, tail_learner_data.as_deref())
+                    {
                         self.forward_write_to_4b_learner_cb(
                             learner_tid,
                             req.chain_id,
@@ -947,7 +1416,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             req.assigned_version,
                             req.prev_chunk_version,
                             req.offset,
-                            &data,
+                            learner_bytes,
                             req.subblock_mask,
                             req.truncate_seq,
                             req.min_valid_truncate_seq,
@@ -995,7 +1464,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             } else {
                                 None
                             };
-                            if let Some(learner_tid) = tail_learner
+                            if let (Some(learner_tid), Some(learner_bytes)) =
+                                (tail_learner, tail_learner_data.as_deref())
                                 && !self.is_4b_epoch_sealed(req.chain_id, req.chain_epoch)
                             {
                                 self.forward_write_to_4b_learner_cb(
@@ -1006,7 +1476,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                     req.assigned_version,
                                     req.prev_chunk_version,
                                     req.offset,
-                                    &data,
+                                    learner_bytes,
                                     req.subblock_mask,
                                     req.truncate_seq,
                                     req.min_valid_truncate_seq,
@@ -1073,7 +1543,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                 clean.committed_version,
                             );
                             if clean.committed_version >= req.assigned_version {
-                                if let Some(learner_tid) = tail_learner {
+                                if let (Some(learner_tid), Some(learner_bytes)) =
+                                    (tail_learner, tail_learner_data.as_deref())
+                                {
                                     self.forward_write_to_4b_learner_cb(
                                         learner_tid,
                                         req.chain_id,
@@ -1082,7 +1554,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                         req.assigned_version,
                                         req.prev_chunk_version,
                                         req.offset,
-                                        &data,
+                                        learner_bytes,
                                         req.subblock_mask,
                                         req.truncate_seq,
                                         req.min_valid_truncate_seq,
@@ -1159,6 +1631,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
 
         // Mid: forward to `members[pos + 1]`, then commit prefix-complete clean on ACK!
+        let data = data_for_mid.expect("Mid retains data for downstream CRAQ forwarding");
         let next_tid = members[pos + 1];
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let next_ep = self.target_endpoint(next_tid)?;
@@ -1172,7 +1645,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let resp_bytes = match send_craq_payload_rpc(
+        let resp_bytes = match send_craq_pinned_rpc(
             self.peer_client(),
             self.target().pool(),
             HopChannel::ChainHop2,
@@ -3085,11 +3558,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
 
-        // Fetch and verify patch bytes BEFORE acquiring chunk lock.
-        let patch_bytes =
-            receive_craq_payload(ctx, req.patch_len, &req.inline_data, req.rma_window).await?;
-        let patch_cs = wire_to_local_checksums(&req.checksums, req.patch_offset, &patch_bytes)?;
-        patch_cs.verify(req.patch_offset, &patch_bytes)?;
+        // Fetch and verify patch bytes directly into a pinned pool buffer (`P1-3`) BEFORE acquiring
+        // the chunk lock.
+        let patch_pinned = receive_craq_payload_pinned(
+            ctx,
+            self.target().pool(),
+            HopChannel::ClientHop1,
+            req.patch_len,
+            &req.inline_data,
+            req.rma_window,
+        )
+        .await?;
+        let patch_bytes = patch_pinned.as_slice();
+        let patch_cs = wire_to_local_checksums(&req.checksums, req.patch_offset, patch_bytes)?;
+        patch_cs.verify(req.patch_offset, patch_bytes)?;
 
         // B-P1-1: Ensure `new_chain` completed its Epoch splice unconditionally (including
         // single-member degraded chains) BEFORE checking destination CAS!
@@ -3180,7 +3662,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let final_len = old_bytes.len().max(patch_end);
         let mut merged = vec![0u8; final_len];
         merged[..old_bytes.len()].copy_from_slice(&old_bytes);
-        merged[req.patch_offset as usize..patch_end].copy_from_slice(&patch_bytes);
+        merged[req.patch_offset as usize..patch_end].copy_from_slice(patch_bytes);
 
         let merged_bytes = Bytes::from(merged);
         let full_cs = WriteChecksums::compute(0, &merged_bytes);
@@ -3213,7 +3695,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             rma_window: None,
         };
         let wresp = match self
-            .replicate_write_as_head_inner(&synth_req, merged_bytes, full_cs, true)
+            .replicate_write_as_head_inner(
+                &synth_req,
+                PinnedWriteBuf::Bytes(merged_bytes),
+                full_cs,
+                true,
+            )
             .await
         {
             Ok(r) => {
@@ -3379,13 +3866,13 @@ mod tests {
             rma_window: None,
         };
         let v1_resp = r1
-            .replicate_write_as_head(&v1_req, v1_data, v1_cs)
+            .replicate_write_as_head_pinned(&v1_req, PinnedWriteBuf::Bytes(v1_data), v1_cs)
             .await
             .expect("initial v1 write");
         assert!(v1_resp.committed);
 
-        // Block Head's owning slice lock, start replicate_write_as_head, abort it while parked
-        // inside write_durable_with_head_stamper, then release the lock and verify clean state.
+        // Block Head's owning slice lock, start replicate_write_as_head_pinned, abort it while
+        // parked inside write_durable_with_head_stamper, then release the lock and verify clean state.
         let (entered, release) = r1.target().block_slice_for_test(slice_id);
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
@@ -3411,7 +3898,7 @@ mod tests {
         let head_c = Arc::clone(&r1);
         let cancel_task = tokio::spawn(async move {
             let _ = head_c
-                .replicate_write_as_head(&v2_req, v2_data, v2_cs)
+                .replicate_write_as_head_pinned(&v2_req, PinnedWriteBuf::Bytes(v2_data), v2_cs)
                 .await;
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3456,7 +3943,7 @@ mod tests {
             rma_window: None,
         };
         let v3_resp = r1
-            .replicate_write_as_head(&v3_req, v3_data.clone(), v3_cs)
+            .replicate_write_as_head_pinned(&v3_req, PinnedWriteBuf::Bytes(v3_data.clone()), v3_cs)
             .await
             .expect("subsequent replicate_write_as_head must commit cleanly");
         assert!(v3_resp.committed);

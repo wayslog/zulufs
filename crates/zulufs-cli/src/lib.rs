@@ -35,10 +35,16 @@ pub use bench::{
     run_acceptance_4d_bench, run_codec_micro_bench, run_engine_micro_bench, run_import_storm_bench,
 };
 pub use cluster_admin::{
-    apply_drive_capacity_to_config, format_cluster_status_table, format_drain_status_table,
-    format_pivot_rebuild_table, format_scrub_report_table, probe_filesystem_total_bytes,
-    run_cluster_status, run_target_drain, run_target_drain_status, run_target_pivot_rebuild,
-    run_target_scrub, run_target_undrain, wait_for_shutdown_signal,
+    AdminRpcAuth, apply_drive_capacity_to_config, format_cluster_status_table,
+    format_drain_status_table, format_enroll_target_table, format_pivot_rebuild_table,
+    format_scrub_report_table, load_node_credential_from_file_or_env,
+    load_optional_secret_token_from_file_or_env, load_secret_token_from_file_or_env,
+    parse_enrolled_target_spec, probe_filesystem_total_bytes, run_cluster_status,
+    run_cluster_status_with_auth, run_target_drain, run_target_drain_status,
+    run_target_drain_status_with_auth, run_target_drain_with_auth, run_target_enroll,
+    run_target_enroll_with_auth, run_target_pivot_rebuild, run_target_pivot_rebuild_with_auth,
+    run_target_scrub, run_target_scrub_with_auth, run_target_undrain, run_target_undrain_with_auth,
+    wait_for_shutdown_signal,
 };
 pub use fsck::{
     FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,
