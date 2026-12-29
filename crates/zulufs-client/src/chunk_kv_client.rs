@@ -526,17 +526,21 @@ impl ChunkKvClient {
                         .await
                     {
                         Ok(resp) if resp.items.len() == chunk.len() => {
-                            for (&(idx, key, has_fallback), item_resp) in
-                                chunk.iter().zip(resp.items)
+                            for (pos, (&(idx, key, has_fallback), item_resp)) in
+                                chunk.iter().zip(resp.items).enumerate()
                             {
                                 if item_resp.hit {
                                     if let Some(inline) = item_resp.inline_data {
                                         if inline.len() != item_resp.byte_len as usize {
                                             self.trip_target(tid);
                                             target_failed = true;
-                                            if has_fallback {
-                                                fallback_indices.push((idx, tid));
-                                            }
+                                            fallback_indices.extend(
+                                                chunk[pos..]
+                                                    .iter()
+                                                    .filter(|&&(_, _, rem_fallback)| rem_fallback)
+                                                    .map(|&(rem_idx, _, _)| (rem_idx, tid)),
+                                            );
+                                            break;
                                         } else if inline.len() <= max_item_len {
                                             results[idx] = Some(Bytes::from(inline));
                                         }

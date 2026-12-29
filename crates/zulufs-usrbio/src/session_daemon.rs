@@ -26,9 +26,10 @@ use zulufs_transport::{
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
-    CqEntry, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
-    SQE_FLAG_CHUNK_KV_HAS_TTL, SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken,
-    SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
+    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
+    SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
+    default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
@@ -2672,8 +2673,6 @@ fn decode_sqe_request_zero_copy(
         }
     }
 }
-
-const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
 
 fn validate_chunk_kv_batch_get_bounds(
     count: usize,

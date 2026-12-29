@@ -463,6 +463,37 @@ async fn usrbio_chunk_kv_batch_get_skips_oversized_items_for_slab_sized_and_hete
         assert_eq!(slab_res, vec![None, Some(v_small_exp.len())]);
         assert_eq!(&dst_ok[..v_small_exp.len()], v_small_exp.as_slice());
 
+        // Case 3: 1025 small (32 B) items fit inside a single 64 KiB slab by byte size
+        // (`4 + 1025 * 37 = 37,929 <= 65,536`), so `chunk_kv_batch_get_into_raw` must split at
+        // `MAX_USRBIO_CHUNK_KV_BATCH_ITEMS` (1024) rather than failing the whole batch.
+        let ph_tiny = 0x1004u128;
+        let v_tiny = vec![0xDDu8; 32];
+        // SAFETY: `v_tiny` is readable for 32 bytes.
+        unsafe {
+            assert_eq!(
+                ucli.chunk_kv_put_raw(salt, ph_tiny, v_tiny.as_ptr(), v_tiny.len(), 1)
+                    .unwrap(),
+                1
+            );
+        }
+        let many_count = 1025usize;
+        let many_keys = vec![ph_tiny; many_count];
+        let mut many_bufs: Vec<Vec<u8>> = (0..many_count).map(|_| vec![0u8; 32]).collect();
+        let many_dsts: Vec<(*mut u8, usize)> = many_bufs
+            .iter_mut()
+            .map(|b| (b.as_mut_ptr(), b.len()))
+            .collect();
+        // SAFETY: all 1025 buffers are distinct and writable for 32 bytes.
+        let many_res = unsafe {
+            ucli.chunk_kv_batch_get_into_raw(salt, &many_keys, &many_dsts, 1)
+                .expect("1025-item batch must split at MAX_USRBIO_CHUNK_KV_BATCH_ITEMS")
+        };
+        assert_eq!(many_res.len(), many_count);
+        for (i, res) in many_res.into_iter().enumerate() {
+            assert_eq!(res, Some(32), "item {i} must hit");
+            assert_eq!(many_bufs[i], v_tiny, "item {i} bytes mismatch");
+        }
+
         ucli.close_session();
     })
     .await

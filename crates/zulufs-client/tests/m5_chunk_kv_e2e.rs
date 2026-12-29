@@ -761,6 +761,49 @@ async fn concurrent_multi_window_chunk_kv_puts_on_single_client_preserve_stream_
         "corrupted put must not be installed"
     );
 
+    // Forged RMA window larger than `SUBBLOCK_SIZE_BYTES` (2 MiB) must be rejected before
+    // allocating or pulling RMA bytes (closes staging admission bypass).
+    let oversized_len = (zulufs_common::SUBBLOCK_SIZE_BYTES + 1) as u32;
+    let oversized_req = zulufs_common::ChunkKvPutReq {
+        key: bad_key,
+        byte_len: oversized_len,
+        inline_data: None,
+        rma_window: Some(zulufs_common::RmaWindowDesc {
+            iova: 0x1000,
+            rkey: 1,
+            len: oversized_len,
+        }),
+        stream_offset: 0,
+        total_byte_len: None,
+        commit_final: None,
+        stream_id: None,
+        expected_xxh3_64: None,
+        ttl_ms: None,
+    };
+    let oversized_payload = zulufs_common::encode_compact_bytes(&oversized_req).expect("encode");
+    let oversized_hdr = zulufs_common::WireFrameHeader::new(
+        zulufs_common::RpcOpCode::ChunkKvPut as u16,
+        0,
+        0,
+        zulufs_common::ChainEpoch(0),
+        zulufs_common::ChunkVersion::ZERO,
+        oversized_payload.len() as u32,
+        0,
+    );
+    let oversized_err = client
+        .router()
+        .transport()
+        .call_rpc(srv.endpoint(), oversized_hdr, oversized_payload)
+        .await
+        .expect_err("oversized rma_window ChunkKvPutReq must fail");
+    assert!(
+        matches!(
+            oversized_err,
+            zulufs_common::ZulufsError::InvalidArgument(_)
+        ),
+        "expected InvalidArgument for oversized rma_window, got {oversized_err:?}"
+    );
+
     client.shutdown();
     srv.shutdown();
     meta.shutdown().await;

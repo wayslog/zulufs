@@ -2165,6 +2165,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     win.len
                 )));
             }
+            if slice_len > zulufs_common::SUBBLOCK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut rma_window byte_len {slice_len} exceeds maximum {}",
+                    zulufs_common::SUBBLOCK_SIZE_BYTES
+                )));
+            }
             if let Some((total_len, off, stage_key, false)) = staged_meta {
                 // Fast pre-check before pulling a 2 MiB RMA window so saturated Window-0 retries
                 // avoid wasted bandwidth and orphaned `off > 0` windows fail fast.
@@ -2187,41 +2193,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     )));
                 }
             }
-            if slice_len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
-                let dst = self
-                    .alloc_client_hop1_with_stream_pressure(
-                        self.target.pool(),
-                        BufClass::for_len(slice_len)?,
-                    )
-                    .await?;
-                let filled = ctx
-                    .rma
-                    .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
-                    .await?;
-                // Copy out and immediately release `target.pool()` `ClientHop1` buffer so
-                // `put_or_spill_with_ttl` / `alloc_ephemeral_write_buf` cannot self-deadlock
-                // waiting on the very `ClientHop1` page held by this request.
-                Bytes::copy_from_slice(&filled[..slice_len])
-            } else {
-                let mut out = Vec::with_capacity(slice_len);
-                let mut off = 0u32;
-                while off < req.byte_len {
-                    let step = (req.byte_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
-                    let dst = self
-                        .alloc_client_hop1_with_stream_pressure(
-                            self.target.pool(),
-                            BufClass::for_len(step as usize)?,
-                        )
-                        .await?;
-                    let filled = ctx
-                        .rma
-                        .rma_read_into_pinned(ctx.peer_instance_id, win, off, dst, step)
-                        .await?;
-                    out.extend_from_slice(&filled[..step as usize]);
-                    off = off.saturating_add(step);
-                }
-                Bytes::from(out)
-            }
+            let dst = self
+                .alloc_client_hop1_with_stream_pressure(
+                    self.target.pool(),
+                    BufClass::for_len(slice_len)?,
+                )
+                .await?;
+            let filled = ctx
+                .rma
+                .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
+                .await?;
+            // Copy out and immediately release `target.pool()` `ClientHop1` buffer so
+            // `put_or_spill_with_ttl` / `alloc_ephemeral_write_buf` cannot self-deadlock
+            // waiting on the very `ClientHop1` page held by this request.
+            Bytes::copy_from_slice(&filled[..slice_len])
         };
 
         let (final_data, final_ttl_ms): (Bytes, Option<u64>) = if let Some((

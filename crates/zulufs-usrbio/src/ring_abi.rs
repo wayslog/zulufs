@@ -29,6 +29,8 @@ pub const DEFAULT_WRITE_SLABS: u32 = 16;
 /// Default per-slab payload size (`256 KiB` — fits compact control payloads + `64 KiB`/`256 KiB` data bursts
 /// while keeping per-session `/dev/shm` footprint lean under 16-worker chaos tests).
 pub const DEFAULT_SLAB_SIZE: u32 = 256 * 1024;
+/// Maximum number of items allowed in a single `UsrbioOp::ChunkKvBatchGet` SQE.
+pub const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
 
 /// USRBIO submission opcode (`u16`).
 #[repr(u16)]

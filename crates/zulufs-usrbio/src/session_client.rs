@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{InodeAttr, InodeId, Result, ZulufsError};
 
 use crate::ring_abi::{
-    CqEntry, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
-    SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
+    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion,
+    SlabToken, SqEntry, UsrbioOp, errno_to_error,
 };
 use crate::scm_rights::{
     HandshakeReq, HandshakeResp, SessionRingConfig, configure_socket_nosigpipe,
@@ -1987,8 +1988,12 @@ impl UsrbioClient {
                 // `4 + next_count * (5 + next_max) <= slab_size` (`R1 P2-2`).
                 let worst_resp = 4usize
                     .saturating_add(next_count.saturating_mul(5usize.saturating_add(next_max)));
-                let req_len = 4usize.saturating_add(next_count * 16);
-                if (worst_resp > slab_size || req_len > slab_size) && batch_end > idx {
+                let req_len = 4usize.saturating_add(next_count.saturating_mul(16));
+                if (next_count > MAX_USRBIO_CHUNK_KV_BATCH_ITEMS
+                    || worst_resp > slab_size
+                    || req_len > slab_size)
+                    && batch_end > idx
+                {
                     break;
                 }
                 if worst_resp > slab_size || req_len > slab_size {
