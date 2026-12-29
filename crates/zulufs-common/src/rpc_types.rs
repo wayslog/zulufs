@@ -281,11 +281,12 @@ pub enum WireRpcError {
     Busy(String),
     StaleHandle(String),
     RdmaUnavailable(String),
-    UringUnavailable(String),
     TransportClosed(String),
     Io(String),
     Kv(String),
     Codec(String),
+    /// Appended at the end because `zulufs_common::codec` encodes enum variants by declaration-order index.
+    UringUnavailable(String),
 }
 
 impl From<&ZulufsError> for WireRpcError {
@@ -392,11 +393,11 @@ impl From<&ZulufsError> for WireRpcError {
             ZulufsError::Busy(s) => Self::Busy(s.clone()),
             ZulufsError::StaleHandle(s) => Self::StaleHandle(s.clone()),
             ZulufsError::RdmaUnavailable(s) => Self::RdmaUnavailable(s.clone()),
-            ZulufsError::UringUnavailable(s) => Self::UringUnavailable(s.clone()),
             ZulufsError::TransportClosed(s) => Self::TransportClosed(s.clone()),
             ZulufsError::Io(e) => Self::Io(e.to_string()),
             ZulufsError::Kv(s) => Self::Kv(s.clone()),
             ZulufsError::Codec(s) => Self::Codec(s.clone()),
+            ZulufsError::UringUnavailable(s) => Self::UringUnavailable(s.clone()),
         }
     }
 }
@@ -504,11 +505,11 @@ impl From<WireRpcError> for ZulufsError {
             WireRpcError::Busy(s) => Self::Busy(s),
             WireRpcError::StaleHandle(s) => Self::StaleHandle(s),
             WireRpcError::RdmaUnavailable(s) => Self::RdmaUnavailable(s),
-            WireRpcError::UringUnavailable(s) => Self::UringUnavailable(s),
             WireRpcError::TransportClosed(s) => Self::TransportClosed(s),
             WireRpcError::Io(s) => Self::Io(std::io::Error::other(s)),
             WireRpcError::Kv(s) => Self::Kv(s),
             WireRpcError::Codec(s) => Self::Codec(s),
+            WireRpcError::UringUnavailable(s) => Self::UringUnavailable(s),
         }
     }
 }

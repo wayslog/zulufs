@@ -20,10 +20,10 @@ use zulufs_kv::KvEngine;
 use zulufs_transport::{DualModeTransport, EndpointAddr, RmaBufferOwner, RpcContext};
 
 use crate::craq::chain_healing::ensure_chain_spliced;
-use crate::craq::replica_fsm::{SubblockLockGuard, compute_safe_lock_mask};
+use crate::craq::replica_fsm::{ChunkHeadCoordinator, SubblockLockGuard, compute_safe_lock_mask};
 use crate::rpc_server::StorageRpcServer;
 use crate::worker::slice_state::touched_subblock_mask;
-use crate::worker::{DurableWriteReq, WriteChecksums};
+use crate::worker::{DurableWriteReq, StorageTarget, WriteChecksums};
 
 /// Synchronous `4b. TailSyncing` forward circuit-breaker timeout (`ADR-0012`).
 pub const TAIL_LEARNER_CB_TIMEOUT: Duration = Duration::from_millis(250);
@@ -437,11 +437,36 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
         // 1. Persist local `Dirty(assigned_version)` on `Head` (`HopChannel::ClientHop1`), stamping
         //    `(assigned_version, prev_chunk_version)` strictly AFTER slot allocation and NVMe I/O
-        //    succeed so local `ENOSPC`/`EIO` leaves `0` version holes (`P0-2`)!
+        //    succeed so local `ENOSPC`/`EIO` leaves `0` version holes (`P0-2`).
+        //    Also guard against caller cancellation across the worker dispatch boundary:
+        //    - If cancelled before stamping, `stamp_gate` flips to `Cancelled` so the worker
+        //      never stamps a version or persists a `Dirty` shadow.
+        //    - If cancelled (or local KV commit fails) after stamping, reconcile the abandoned
+        //      version and reseed `head_coord` before allowing subsequent writes.
+        let (cancel_next_ep, cancel_tail_ep) =
+            match self.chain_members_and_learner(chain_id, chain_epoch) {
+                Ok((members, _)) => {
+                    let next_ep = members.get(1).and_then(|&t| self.target_endpoint(t).ok());
+                    let tail_ep = members
+                        .last()
+                        .filter(|&&t| t != self.target_id())
+                        .and_then(|&t| self.target_endpoint(t).ok());
+                    (next_ep, tail_ep)
+                }
+                Err(_) => (None, None),
+            };
+        let stamp_gate = Arc::new(parking_lot::Mutex::new(HeadStampGateState::Pending));
+        let stamp_gate_c = Arc::clone(&stamp_gate);
         let head_coord = Arc::clone(self.head_coord());
         let stamper: Arc<crate::worker::slice_write::HeadVersionStamper> =
             Arc::new(move |eff_committed: ChunkVersion, alloc_seq: u64| {
-                head_coord.stamp_next_version(
+                let mut gate = stamp_gate_c.lock();
+                if matches!(*gate, HeadStampGateState::Cancelled) {
+                    return Err(ZulufsError::TransportClosed(
+                        "Head write cancelled before version stamping".into(),
+                    ));
+                }
+                let pair = head_coord.stamp_next_version(
                     chain_id,
                     chunk_id,
                     chain_epoch,
@@ -449,7 +474,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     alloc_seq,
                     truncate_seq,
                     min_valid_truncate_seq,
-                )
+                );
+                *gate = HeadStampGateState::Stamped(pair.0);
+                Ok(pair)
             });
         let wreq = DurableWriteReq {
             chain_id,
@@ -464,10 +491,52 @@ impl<K: KvEngine> StorageRpcServer<K> {
             hop_channel: HopChannel::ClientHop1,
             assigned_version: None,
         };
-        let (local_dirty, prev_chunk_version) = self
+        let mut cancel_guard = HeadLocalWriteCancelGuard {
+            stamp_gate: Arc::clone(&stamp_gate),
+            target: Arc::clone(self.target()),
+            head_coord: Arc::clone(self.head_coord()),
+            peer_client: Arc::clone(self.peer_client()),
+            next_ep: cancel_next_ep.clone(),
+            tail_ep: cancel_tail_ep.clone(),
+            chain_id,
+            chain_epoch,
+            chunk_id,
+            min_valid_truncate_seq,
+            lock_guard: lock_guard.take(),
+            armed: true,
+        };
+        let write_res = self
             .target()
             .write_durable_with_head_stamper(wreq, stamper)
-            .await?;
+            .await;
+        lock_guard = cancel_guard.disarm();
+        let (local_dirty, prev_chunk_version) = match write_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let stamped_ver = match *stamp_gate.lock() {
+                    HeadStampGateState::Stamped(ver) => Some(ver),
+                    HeadStampGateState::Pending | HeadStampGateState::Cancelled => None,
+                };
+                if let Some(abandoned_ver) = stamped_ver {
+                    if let Some(ref next_ep) = cancel_next_ep {
+                        self.rollback_whole_chain_from_head(
+                            next_ep,
+                            chain_id,
+                            chain_epoch,
+                            chunk_id,
+                            min_valid_truncate_seq,
+                            lock_guard.take(),
+                            abandoned_ver,
+                        )
+                        .await;
+                    } else {
+                        self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                            .await;
+                    }
+                }
+                return Err(err);
+            }
+        };
         let assigned_version = local_dirty.version;
 
         // 2. Forward to downstream peer (next member or `tail_learner` if Head == Tail).
@@ -1276,7 +1345,326 @@ impl<K: KvEngine> StorageRpcServer<K> {
             )
             .await;
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadStampGateState {
+    Pending,
+    Cancelled,
+    Stamped(ChunkVersion),
+}
+
+struct HeadLocalWriteCancelGuard<K: KvEngine> {
+    stamp_gate: Arc<parking_lot::Mutex<HeadStampGateState>>,
+    target: Arc<StorageTarget<K>>,
+    head_coord: Arc<ChunkHeadCoordinator>,
+    peer_client: Arc<DualModeTransport>,
+    next_ep: Option<EndpointAddr>,
+    tail_ep: Option<EndpointAddr>,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    min_valid_truncate_seq: u32,
+    lock_guard: Option<SubblockLockGuard>,
+    armed: bool,
+}
+
+impl<K: KvEngine> HeadLocalWriteCancelGuard<K> {
+    fn disarm(&mut self) -> Option<SubblockLockGuard> {
+        self.armed = false;
+        self.lock_guard.take()
+    }
+}
+
+impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let stamped_ver = {
+            let mut gate = self.stamp_gate.lock();
+            match *gate {
+                HeadStampGateState::Pending => {
+                    *gate = HeadStampGateState::Cancelled;
+                    return;
+                }
+                HeadStampGateState::Cancelled => return,
+                HeadStampGateState::Stamped(ver) => ver,
+            }
+        };
+        let lock_guard = self.lock_guard.take();
+        let target = Arc::clone(&self.target);
+        let head_coord = Arc::clone(&self.head_coord);
+        let peer_client = Arc::clone(&self.peer_client);
+        let next_ep = self.next_ep.take();
+        let tail_ep = self.tail_ep.take();
+        let chain_id = self.chain_id;
+        let chain_epoch = self.chain_epoch;
+        let chunk_id = self.chunk_id;
+        let min_valid_truncate_seq = self.min_valid_truncate_seq;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(ref next_ep) = next_ep {
+                    reconcile_head_with_downstream(
+                        &target,
+                        &head_coord,
+                        &peer_client,
+                        next_ep,
+                        tail_ep.as_ref(),
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        min_valid_truncate_seq,
+                        lock_guard,
+                        stamped_ver,
+                        true,
+                    )
+                    .await;
+                } else {
+                    reconcile_single_replica_head_inner(
+                        &target,
+                        &head_coord,
+                        chain_id,
+                        chunk_id,
+                        lock_guard,
+                        true,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+}
+
+async fn send_chain_rollback_uncommitted_with_client(
+    peer_client: &Arc<DualModeTransport>,
+    next_ep: &EndpointAddr,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    committed_ceiling: ChunkVersion,
+) -> Result<ChunkVersion> {
+    let req = CraqCommitCleanReq {
+        chain_id,
+        chain_epoch,
+        chunk_id,
+        committed_version: committed_ceiling,
+        clean_subblock_mask: 0,
+        rollback_uncommitted_above: true,
+    };
+    let hdr = WireFrameHeader::new(
+        RpcOpCode::CraqCommitClean as u16,
+        0,
+        0,
+        chain_epoch,
+        committed_ceiling,
+        0,
+        0,
+    )
+    .with_chain_scope(chain_id, chain_epoch, false);
+    let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
+    let raw = peer_client.call_rpc(next_ep, hdr, payload).await?;
+    let resp: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
+    Ok(resp.committed_version)
+}
+
+async fn reconcile_single_replica_head_inner<K: KvEngine>(
+    target: &StorageTarget<K>,
+    head_coord: &ChunkHeadCoordinator,
+    chain_id: ChainId,
+    chunk_id: ChunkId,
+    lock_guard: Option<SubblockLockGuard>,
+    acquire_full_if_none: bool,
+) {
+    let _full_guard = match lock_guard {
+        Some(g) => Some(head_coord.upgrade_to_full(g).await),
+        None if acquire_full_if_none => Some(
+            head_coord
+                .lock_subblocks(chain_id, chunk_id, u32::MAX)
+                .await,
+        ),
+        None => None,
+    };
+    let local_committed = target
+        .rollback_uncommitted_above_local_scoped(chain_id, chunk_id, ChunkVersion::ZERO)
+        .await
+        .map_or(ChunkVersion::ZERO, |(_, v)| v);
+    let cur_tseq = target
+        .meta_store()
+        .get_chunk_meta(&**target.kv(), chain_id, chunk_id)
+        .await
+        .ok()
+        .flatten()
+        .map_or(0, |m| m.truncate_seq);
+    head_coord.reseed_version(chain_id, chunk_id, local_committed, cur_tseq);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_head_with_downstream<K: KvEngine>(
+    target: &StorageTarget<K>,
+    head_coord: &ChunkHeadCoordinator,
+    peer_client: &Arc<DualModeTransport>,
+    next_ep: &EndpointAddr,
+    tail_ep: Option<&EndpointAddr>,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    min_valid_truncate_seq: u32,
+    lock_guard: Option<SubblockLockGuard>,
+    failed_version: ChunkVersion,
+    acquire_full_if_none: bool,
+) {
+    let _full_guard = if let Some(g) = lock_guard {
+        if failed_version != ChunkVersion::ZERO {
+            let wakeup_ceiling = ChunkVersion::new(
+                failed_version.epoch,
+                zulufs_common::SliceSeq(failed_version.seq.0.saturating_sub(1)),
+            );
+            let _ = send_chain_rollback_uncommitted_with_client(
+                peer_client,
+                next_ep,
+                chain_id,
+                chain_epoch,
+                chunk_id,
+                wakeup_ceiling,
+            )
+            .await;
+        }
+        Some(head_coord.upgrade_to_full(g).await)
+    } else if acquire_full_if_none {
+        if failed_version != ChunkVersion::ZERO {
+            let wakeup_ceiling = ChunkVersion::new(
+                failed_version.epoch,
+                zulufs_common::SliceSeq(failed_version.seq.0.saturating_sub(1)),
+            );
+            let _ = send_chain_rollback_uncommitted_with_client(
+                peer_client,
+                next_ep,
+                chain_id,
+                chain_epoch,
+                chunk_id,
+                wakeup_ceiling,
+            )
+            .await;
+        }
+        Some(
+            head_coord
+                .lock_subblocks(chain_id, chunk_id, u32::MAX)
+                .await,
+        )
+    } else {
+        None
+    };
+    match send_chain_rollback_uncommitted_with_client(
+        peer_client,
+        next_ep,
+        chain_id,
+        chain_epoch,
+        chunk_id,
+        ChunkVersion::ZERO,
+    )
+    .await
+    {
+        Ok(tail_committed) => {
+            if tail_committed != ChunkVersion::ZERO {
+                match target
+                    .commit_clean_up_to_scoped(
+                        chain_id,
+                        chunk_id,
+                        tail_committed,
+                        HopChannel::ClientHop1,
+                    )
+                    .await
+                {
+                    Ok(_)
+                    | Err(ZulufsError::ChunkNotFound(_))
+                    | Err(ZulufsError::InvalidArgument(_)) => {}
+                    Err(_) => {}
+                }
+            }
+            let _ = target
+                .rollback_dirty_above_scoped(chain_id, chunk_id, tail_committed)
+                .await;
+            // R6 P0-2: If `Head` still trails `tail_committed` (e.g., an earlier sibling
+            // committed on `Tail` without committing on `Head`), repair from `Tail` snapshot!
+            let local_after = target
+                .meta_store()
+                .get_chunk_meta(&**target.kv(), chain_id, chunk_id)
+                .await
+                .ok()
+                .flatten();
+            let local_ver = local_after
+                .as_ref()
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+            if local_ver < tail_committed
+                && let Some(tail_ep) = tail_ep
+                && let Ok((raw_meta, bytes)) = fetch_chunk_raw_from_peer(
+                    peer_client,
+                    target.pool(),
+                    HopChannel::AdminBg,
+                    tail_ep,
+                    chain_id,
+                    chain_epoch,
+                    chunk_id,
+                    0,
+                    u32::MAX,
+                    0,
+                )
+                .await
+            {
+                let _ = target
+                    .install_full_chunk_snapshot_scoped(
+                        chain_id,
+                        chunk_id,
+                        raw_meta.committed_version,
+                        raw_meta.truncate_seq,
+                        &bytes,
+                        HopChannel::AdminBg,
+                    )
+                    .await;
+            }
+            let cur_meta = target
+                .meta_store()
+                .get_chunk_meta(&**target.kv(), chain_id, chunk_id)
+                .await
+                .ok()
+                .flatten();
+            let cur_ver = cur_meta
+                .as_ref()
+                .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+            let cur_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
+            head_coord.reseed_version(chain_id, chunk_id, cur_ver.max(tail_committed), cur_tseq);
+        }
+        Err(_) => {
+            // Downstream unreachable/stale-epoch: remove our definitely-uncommitted shadow,
+            // and reseed `head_coord` only if no other local shadows remain.
+            let _ = target
+                .rollback_specific_dirty_version_scoped(chain_id, chunk_id, failed_version)
+                .await;
+            let remaining_dsh = target
+                .meta_store()
+                .scan_dirty_shadows_for_chunk(&**target.kv(), chain_id, chunk_id)
+                .await
+                .unwrap_or_default();
+            if remaining_dsh.is_empty() {
+                let cur_meta = target
+                    .meta_store()
+                    .get_chunk_meta(&**target.kv(), chain_id, chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let local_ver = cur_meta
+                    .as_ref()
+                    .filter(|m| m.truncate_seq >= min_valid_truncate_seq)
+                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
+                let local_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
+                head_coord.reseed_version(chain_id, chunk_id, local_ver, local_tseq);
+            }
+        }
+    }
+}
+
+impl<K: KvEngine> StorageRpcServer<K> {
     async fn send_chain_rollback_uncommitted(
         &self,
         next_ep: &EndpointAddr,
@@ -1285,28 +1673,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         chunk_id: ChunkId,
         committed_ceiling: ChunkVersion,
     ) -> Result<ChunkVersion> {
-        let req = CraqCommitCleanReq {
+        send_chain_rollback_uncommitted_with_client(
+            self.peer_client(),
+            next_ep,
             chain_id,
             chain_epoch,
             chunk_id,
-            committed_version: committed_ceiling,
-            clean_subblock_mask: 0,
-            rollback_uncommitted_above: true,
-        };
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::CraqCommitClean as u16,
-            0,
-            0,
-            chain_epoch,
             committed_ceiling,
-            0,
-            0,
         )
-        .with_chain_scope(chain_id, chain_epoch, false);
-        let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
-        let raw = self.peer_client().call_rpc(next_ep, hdr, payload).await?;
-        let resp: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
-        Ok(resp.committed_version)
+        .await
     }
 
     /// Cleans up uncommitted shadows and reseeds `head_coord` on a single-replica (`Head == Tail`)
@@ -1318,25 +1693,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         chunk_id: ChunkId,
         lock_guard: Option<SubblockLockGuard>,
     ) {
-        let _full_guard = match lock_guard {
-            Some(g) => Some(self.head_coord().upgrade_to_full(g).await),
-            None => None,
-        };
-        let local_committed = self
-            .target()
-            .rollback_uncommitted_above_local_scoped(chain_id, chunk_id, ChunkVersion::ZERO)
-            .await
-            .map_or(ChunkVersion::ZERO, |(_, v)| v);
-        let cur_tseq = self
-            .target()
-            .meta_store()
-            .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
-            .await
-            .ok()
-            .flatten()
-            .map_or(0, |m| m.truncate_seq);
-        self.head_coord()
-            .reseed_version(chain_id, chunk_id, local_committed, cur_tseq);
+        reconcile_single_replica_head_inner(
+            self.target(),
+            self.head_coord(),
+            chain_id,
+            chunk_id,
+            lock_guard,
+            false,
+        )
+        .await;
     }
 
     /// Drives authoritative `Tail`-ceiling rollback across `Tail -> Mid -> Head` (`B-P0-1`, `R6 P0-2`):
@@ -1359,150 +1724,31 @@ impl<K: KvEngine> StorageRpcServer<K> {
         lock_guard: Option<SubblockLockGuard>,
         failed_version: ChunkVersion,
     ) {
-        let _full_guard = if let Some(g) = lock_guard {
-            if failed_version != ChunkVersion::ZERO {
-                let wakeup_ceiling = ChunkVersion::new(
-                    failed_version.epoch,
-                    zulufs_common::SliceSeq(failed_version.seq.0.saturating_sub(1)),
-                );
-                let _ = self
-                    .send_chain_rollback_uncommitted(
-                        next_ep,
-                        chain_id,
-                        chain_epoch,
-                        chunk_id,
-                        wakeup_ceiling,
-                    )
-                    .await;
-            }
-            Some(self.head_coord().upgrade_to_full(g).await)
-        } else {
-            None
-        };
-        match self
-            .send_chain_rollback_uncommitted(
-                next_ep,
-                chain_id,
-                chain_epoch,
-                chunk_id,
-                ChunkVersion::ZERO,
-            )
-            .await
-        {
-            Ok(tail_committed) => {
-                if tail_committed != ChunkVersion::ZERO {
-                    match self
-                        .target()
-                        .commit_clean_up_to_scoped(
-                            chain_id,
-                            chunk_id,
-                            tail_committed,
-                            HopChannel::ClientHop1,
-                        )
-                        .await
-                    {
-                        Ok(_)
-                        | Err(ZulufsError::ChunkNotFound(_))
-                        | Err(ZulufsError::InvalidArgument(_)) => {}
-                        Err(_) => {}
-                    }
-                }
-                let _ = self
-                    .target()
-                    .rollback_dirty_above_scoped(chain_id, chunk_id, tail_committed)
-                    .await;
-                // R6 P0-2: If `Head` still trails `tail_committed` (e.g., an earlier sibling
-                // committed on `Tail` without committing on `Head`), repair from `Tail` snapshot!
-                let local_after = self
-                    .target()
-                    .meta_store()
-                    .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
-                    .await
-                    .ok()
-                    .flatten();
-                let local_ver = local_after
-                    .as_ref()
-                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
-                if local_ver < tail_committed
-                    && let Ok((members, _)) = self.chain_members_and_learner(chain_id, chain_epoch)
-                    && let Some(&tail_tid) = members.last()
-                    && tail_tid != self.target_id()
-                    && let Ok(tail_ep) = self.target_endpoint(tail_tid)
-                    && let Ok((raw_meta, bytes)) = fetch_chunk_raw_from_peer(
-                        self.peer_client(),
-                        self.target().pool(),
-                        HopChannel::AdminBg,
-                        &tail_ep,
-                        chain_id,
-                        chain_epoch,
-                        chunk_id,
-                        0,
-                        u32::MAX,
-                        0,
-                    )
-                    .await
-                {
-                    let _ = self
-                        .target()
-                        .install_full_chunk_snapshot_scoped(
-                            chain_id,
-                            chunk_id,
-                            raw_meta.committed_version,
-                            raw_meta.truncate_seq,
-                            &bytes,
-                            HopChannel::AdminBg,
-                        )
-                        .await;
-                }
-                let cur_meta = self
-                    .target()
-                    .meta_store()
-                    .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
-                    .await
-                    .ok()
-                    .flatten();
-                let cur_ver = cur_meta
-                    .as_ref()
-                    .map_or(ChunkVersion::ZERO, |m| m.committed_version);
-                let cur_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
-                self.head_coord().reseed_version(
-                    chain_id,
-                    chunk_id,
-                    cur_ver.max(tail_committed),
-                    cur_tseq,
-                );
-            }
-            Err(_) => {
-                // Downstream unreachable/stale-epoch: remove our definitely-uncommitted shadow,
-                // and reseed `head_coord` only if no other local shadows remain.
-                let _ = self
-                    .target()
-                    .rollback_specific_dirty_version_scoped(chain_id, chunk_id, failed_version)
-                    .await;
-                let remaining_dsh = self
-                    .target()
-                    .meta_store()
-                    .scan_dirty_shadows_for_chunk(&**self.target().kv(), chain_id, chunk_id)
-                    .await
-                    .unwrap_or_default();
-                if remaining_dsh.is_empty() {
-                    let cur_meta = self
-                        .target()
-                        .meta_store()
-                        .get_chunk_meta(&**self.target().kv(), chain_id, chunk_id)
-                        .await
-                        .ok()
-                        .flatten();
-                    let local_ver = cur_meta
-                        .as_ref()
-                        .filter(|m| m.truncate_seq >= min_valid_truncate_seq)
-                        .map_or(ChunkVersion::ZERO, |m| m.committed_version);
-                    let local_tseq = cur_meta.as_ref().map_or(0, |m| m.truncate_seq);
-                    self.head_coord()
-                        .reseed_version(chain_id, chunk_id, local_ver, local_tseq);
-                }
-            }
-        }
+        let tail_ep = self
+            .chain_members_and_learner(chain_id, chain_epoch)
+            .ok()
+            .and_then(|(members, _)| {
+                members
+                    .last()
+                    .copied()
+                    .filter(|&tid| tid != self.target_id())
+            })
+            .and_then(|tail_tid| self.target_endpoint(tail_tid).ok());
+        reconcile_head_with_downstream(
+            self.target(),
+            self.head_coord(),
+            self.peer_client(),
+            next_ep,
+            tail_ep.as_ref(),
+            chain_id,
+            chain_epoch,
+            chunk_id,
+            min_valid_truncate_seq,
+            lock_guard,
+            failed_version,
+            false,
+        )
+        .await;
     }
 
     /// Handles explicit `CraqCommitClean` (`0x0509`), including `Tail`-authoritative whole-chain
@@ -3023,5 +3269,218 @@ impl<K: KvEngine> StorageRpcServer<K> {
             committed: wresp.committed,
         };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zulufs_common::{ChainEntry, ChainTable, HostId, InodeId, RackId, TargetInfo, TargetState};
+    use zulufs_io::IoDriver;
+    use zulufs_kv::MemoryEngine;
+
+    use super::*;
+    use crate::engine::segment::StorageTargetConfig;
+    use crate::rpc_server::StorageRpcServerConfig;
+    use crate::worker::ReadRangeReq;
+
+    async fn spawn_test_replica(
+        tid: u32,
+    ) -> (Arc<StorageRpcServer<MemoryEngine>>, tempfile::TempDir) {
+        let td = tempfile::tempdir().expect("tempdir");
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(tid);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        tcfg.buffer_pool_config.super_region_bytes = 16 * 1024 * 1024;
+        let kv = Arc::new(MemoryEngine::new());
+        let driver = IoDriver::with_default_portable().expect("portable driver");
+        let target = Arc::new(
+            StorageTarget::open_with_kv(tcfg, kv, driver)
+                .await
+                .expect("open target"),
+        );
+        let scfg = StorageRpcServerConfig {
+            target_id: TargetId(tid),
+            host_id: HostId(tid),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: Vec::new(),
+            boot_instance_id: 3000 + u64::from(tid),
+            heartbeat_interval: Duration::from_secs(60),
+        };
+        let srv = StorageRpcServer::start(scfg, target)
+            .await
+            .expect("start server");
+        (srv, td)
+    }
+
+    #[tokio::test]
+    async fn replicate_write_as_head_cancellation_while_slice_blocked_leaves_clean_state() {
+        let (r1, _d1) = spawn_test_replica(1).await;
+        let (r2, _d2) = spawn_test_replica(2).await;
+        let (r3, _d3) = spawn_test_replica(3).await;
+        let all = [&r1, &r2, &r3];
+
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        for srv in &all {
+            let tid = srv.target_id();
+            ct.targets.insert(
+                tid,
+                TargetInfo {
+                    target_id: tid,
+                    host_id: HostId(tid.0),
+                    rack_id: RackId(tid.0 as u16),
+                    endpoint: srv.endpoint().as_str().to_owned(),
+                    state: TargetState::HealthyActive,
+                    capacity_bytes: 1_000_000_000,
+                    free_bytes: 900_000_000,
+                    boot_instance_id: 3000 + u64::from(tid.0),
+                },
+            );
+        }
+        ct.chains.insert(
+            ChainId(1),
+            ChainEntry {
+                chain_id: ChainId(1),
+                chain_epoch: ChainEpoch(1),
+                last_serving: vec![TargetId(1), TargetId(2), TargetId(3)],
+                members: vec![TargetId(1), TargetId(2), TargetId(3)],
+                tail_learner: None,
+                read_only_degraded: false,
+            },
+        );
+        for srv in &all {
+            srv.set_test_lease_and_table(ct.clone());
+        }
+
+        let chunk_id = ChunkId::new(InodeId::from_raw(88_801), 0);
+        let slice_id = chunk_id.virtual_slice(4);
+
+        let v1_data = Bytes::from(vec![0x11u8; 96_000]);
+        let v1_cs = WriteChecksums::compute(0, &v1_data);
+        let v1_req = StorageWriteChunkReq {
+            chain_id: ChainId(1),
+            chain_epoch: ChainEpoch(1),
+            chunk_id,
+            offset: 0,
+            len: v1_data.len() as u32,
+            truncate_seq: 1,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: local_to_wire_checksums(&v1_cs),
+            inline_data: None,
+            rma_window: None,
+        };
+        let v1_resp = r1
+            .replicate_write_as_head(&v1_req, v1_data, v1_cs)
+            .await
+            .expect("initial v1 write");
+        assert!(v1_resp.committed);
+
+        // Block Head's owning slice lock, start replicate_write_as_head, abort it while parked
+        // inside write_durable_with_head_stamper, then release the lock and verify clean state.
+        let (entered, release) = r1.target().block_slice_for_test(slice_id);
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("slice lock acquired on Head");
+
+        let v2_data = Bytes::from(vec![0x22u8; 96_000]);
+        let v2_cs = WriteChecksums::compute(0, &v2_data);
+        let v2_req = StorageWriteChunkReq {
+            chain_id: ChainId(1),
+            chain_epoch: ChainEpoch(1),
+            chunk_id,
+            offset: 0,
+            len: v2_data.len() as u32,
+            truncate_seq: 1,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: local_to_wire_checksums(&v2_cs),
+            inline_data: None,
+            rma_window: None,
+        };
+        let head_c = Arc::clone(&r1);
+        let cancel_task = tokio::spawn(async move {
+            let _ = head_c
+                .replicate_write_as_head(&v2_req, v2_data, v2_cs)
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cancel_task.abort();
+        let _ = cancel_task.await;
+
+        release.notify_one();
+        let _ = r1.target().probe_workers_liveness().await;
+
+        let head_dsh = r1
+            .target()
+            .meta_store()
+            .scan_dirty_shadows_for_chunk(&**r1.target().kv(), ChainId(1), chunk_id)
+            .await
+            .expect("scan Head dsh");
+        assert!(
+            head_dsh.is_empty(),
+            "aborted replicate_write_as_head must not leave Dirty shadows: {head_dsh:?}"
+        );
+        let verify = r1.target().verify_bitmaps_online().await.expect("verify");
+        assert!(
+            verify.is_consistent(),
+            "bitmap mismatches after aborted replicate_write_as_head: {:?}",
+            verify.mismatches
+        );
+
+        let v3_data = Bytes::from(vec![0x33u8; 96_000]);
+        let v3_cs = WriteChecksums::compute(0, &v3_data);
+        let v3_req = StorageWriteChunkReq {
+            chain_id: ChainId(1),
+            chain_epoch: ChainEpoch(1),
+            chunk_id,
+            offset: 0,
+            len: v3_data.len() as u32,
+            truncate_seq: 1,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: local_to_wire_checksums(&v3_cs),
+            inline_data: None,
+            rma_window: None,
+        };
+        let v3_resp = r1
+            .replicate_write_as_head(&v3_req, v3_data.clone(), v3_cs)
+            .await
+            .expect("subsequent replicate_write_as_head must commit cleanly");
+        assert!(v3_resp.committed);
+
+        for srv in &all {
+            let rd = srv
+                .target()
+                .read_range_scoped(
+                    ChainId(1),
+                    ReadRangeReq {
+                        chunk_id,
+                        offset: 0,
+                        len: v3_data.len() as u32,
+                    },
+                    0,
+                )
+                .await
+                .expect("read from replica");
+            assert_eq!(rd.committed_version, v3_resp.version);
+            assert_eq!(&rd.data[..], &v3_data[..]);
+        }
+
+        for srv in &all {
+            srv.shutdown();
+        }
     }
 }

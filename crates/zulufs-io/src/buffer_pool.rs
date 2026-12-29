@@ -616,16 +616,153 @@ impl CoreShard {
     }
 }
 
+/// Per-partition priority-preserving quota limits (`TailHop3 > ChainHop2 > {ClientHop1,
+/// ReadStaging, AdminBg}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartitionQuotaLimits {
+    client_hop1_cap: usize,
+    read_staging_cap: usize,
+    admin_bg_cap: usize,
+    low_priority_limit: usize,
+    non_tail_limit: usize,
+}
+
+impl PartitionQuotaLimits {
+    #[inline]
+    fn low_channel_cap(self, channel: HopChannel) -> usize {
+        match channel {
+            HopChannel::ClientHop1 => self.client_hop1_cap,
+            HopChannel::ReadStaging => self.read_staging_cap,
+            HopChannel::AdminBg => self.admin_bg_cap,
+            HopChannel::ChainHop2 | HopChannel::TailHop3 => 0,
+        }
+    }
+
+    fn from_partition_quotas(pq: ChannelQuotas, part_pages: usize) -> Self {
+        Self {
+            client_hop1_cap: pq.client_hop1_pages,
+            read_staging_cap: pq.read_staging_pages,
+            admin_bg_cap: pq.admin_bg_pages,
+            low_priority_limit: part_pages
+                .saturating_sub(pq.chain_hop2_pages.saturating_add(pq.tail_hop3_pages)),
+            non_tail_limit: part_pages.saturating_sub(pq.tail_hop3_pages),
+        }
+    }
+
+    fn distribute_weighted<const N: usize>(
+        budget: usize,
+        mins: [usize; N],
+        caps: [usize; N],
+    ) -> [usize; N] {
+        let mut alloc = mins;
+        let min_sum: usize = mins.iter().sum();
+        let rem = budget.saturating_sub(min_sum);
+        if rem == 0 {
+            return alloc;
+        }
+        let surplus: [usize; N] = std::array::from_fn(|i| caps[i].saturating_sub(mins[i]));
+        let total_surplus: usize = surplus.iter().sum();
+        if rem >= total_surplus {
+            return caps;
+        }
+
+        let mut fracs: [(u128, usize); N] = [(0, 0); N];
+        let mut leftover = rem;
+        let total_u = total_surplus as u128;
+        let rem_u = rem as u128;
+        for i in 0..N {
+            let num = rem_u * (surplus[i] as u128);
+            let add = (num / total_u) as usize;
+            alloc[i] += add;
+            leftover -= add;
+            fracs[i] = (num % total_u, i);
+        }
+
+        if leftover > 0 {
+            let mut order: Vec<(u128, usize)> = fracs
+                .into_iter()
+                .filter(|&(_, i)| alloc[i] < caps[i])
+                .collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, i) in order.into_iter().take(leftover) {
+                alloc[i] += 1;
+            }
+        }
+        alloc
+    }
+
+    fn derive_for_partition(global: ChannelQuotas, part_pages: usize) -> Result<Self> {
+        let q_tail = global.tail_hop3_pages;
+        let q_chain = global.chain_hop2_pages;
+        let q_c1 = global.client_hop1_pages;
+        let q_rs = global.read_staging_pages;
+        let q_bg = global.admin_bg_pages;
+        let q_low = q_c1.saturating_add(q_rs).saturating_add(q_bg);
+
+        let need_tail = usize::from(q_tail > 0);
+        let need_chain = usize::from(q_chain > 0);
+        let has_low = usize::from(q_low > 0);
+        let min_drain_pages = need_tail + need_chain + has_low;
+        if part_pages < min_drain_pages {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "partition has {part_pages} base pages, fewer than minimum {min_drain_pages} required to preserve per-partition drain channel isolation for quotas {global:?}"
+            )));
+        }
+
+        let active_channels = need_tail
+            + need_chain
+            + usize::from(q_c1 > 0)
+            + usize::from(q_rs > 0)
+            + usize::from(q_bg > 0);
+        let sum_q = global.total_pages();
+        let budget = part_pages.min(sum_q);
+
+        if part_pages >= active_channels {
+            let mins = [
+                need_tail,
+                need_chain,
+                usize::from(q_c1 > 0),
+                usize::from(q_rs > 0),
+                usize::from(q_bg > 0),
+            ];
+            let caps = [q_tail, q_chain, q_c1, q_rs, q_bg];
+            let [p_tail, p_chain, p_c1, p_rs, p_bg] = Self::distribute_weighted(budget, mins, caps);
+            Ok(Self {
+                client_hop1_cap: p_c1,
+                read_staging_cap: p_rs,
+                admin_bg_cap: p_bg,
+                low_priority_limit: part_pages.saturating_sub(p_tail.saturating_add(p_chain)),
+                non_tail_limit: part_pages.saturating_sub(p_tail),
+            })
+        } else {
+            let mins = [need_tail, need_chain, has_low];
+            let caps = [q_tail, q_chain, q_low];
+            let [p_tail, _p_chain, p_low] = Self::distribute_weighted(budget, mins, caps);
+            Ok(Self {
+                client_hop1_cap: q_c1.min(p_low),
+                read_staging_cap: q_rs.min(p_low),
+                admin_bg_cap: q_bg.min(p_low),
+                low_priority_limit: p_low,
+                non_tail_limit: part_pages.saturating_sub(p_tail),
+            })
+        }
+    }
+}
+
 /// Disjoint Super-Region partition owned by one worker `io_uring` instance (`1x` `RLIMIT_MEMLOCK`).
 struct PartitionMeta {
     region_range: std::ops::Range<usize>,
     total_pages: usize,
     pages_in_use: AtomicUsize,
     /// Pages held by all non-`TailHop3` channels (`ClientHop1 + ReadStaging + AdminBg + ChainHop2`),
-    /// strictly capped at `total_pages - pq.tail_hop3_pages` when `quotas == Some(pq)` so `TailHop3`
-    /// drain hops can NEVER be starved inside any worker partition.
+    /// strictly capped at `limits.non_tail_limit` so `TailHop3` drain hops can NEVER be starved
+    /// inside any worker partition.
     non_tail_pages_in_use: AtomicUsize,
-    quotas: Option<ChannelQuotas>,
+    /// Aggregate pages held by low-priority channels (`ClientHop1 + ReadStaging + AdminBg`),
+    /// strictly capped at `limits.low_priority_limit` so neither `ChainHop2` nor `TailHop3` can
+    /// be starved even on tight partitions with fewer pages than active channels.
+    low_priority_pages_in_use: AtomicUsize,
+    limits: Option<PartitionQuotaLimits>,
     channel_pages_in_use: [AtomicUsize; HopChannel::COUNT],
 }
 
@@ -633,14 +770,15 @@ impl PartitionMeta {
     fn new(
         region_range: std::ops::Range<usize>,
         total_pages: usize,
-        quotas: Option<ChannelQuotas>,
+        limits: Option<PartitionQuotaLimits>,
     ) -> Self {
         Self {
             region_range,
             total_pages,
             pages_in_use: AtomicUsize::new(0),
             non_tail_pages_in_use: AtomicUsize::new(0),
-            quotas,
+            low_priority_pages_in_use: AtomicUsize::new(0),
+            limits,
             channel_pages_in_use: std::array::from_fn(|_| AtomicUsize::new(0)),
         }
     }
@@ -693,10 +831,10 @@ impl BufferPoolInner {
     /// Reserves a `2 MiB` base page strictly inside `partition_id`, enforcing:
     /// 1. Global hard [`ChannelQuotas`] (`self.quotas`).
     /// 2. Priority-preserving per-partition hop isolation (`TailHop3 > ChainHop2 > {ClientHop1,
-    ///    ReadStaging, AdminBg}`): ingress/read/bg channels are capped at `pq.quota_for(channel)`
-    ///    so they can NEVER starve `ChainHop2` or `TailHop3` on this partition, while `ChainHop2`
-    ///    and `TailHop3` may burst up to the global channel quota on a hot `Mid`/`Tail` worker
-    ///    partition without ever encroaching on `TailHop3`'s reserved headroom.
+    ///    ReadStaging, AdminBg}`): ingress/read/bg channels are capped individually and in
+    ///    aggregate so they can NEVER starve `ChainHop2` or `TailHop3` on this partition, while
+    ///    `ChainHop2` and `TailHop3` may burst up to the global channel quota on a hot `Mid`/`Tail`
+    ///    worker partition without ever encroaching on `TailHop3`'s reserved headroom.
     /// 3. Strict per-partition physical page capacity (`part.total_pages`).
     fn try_reserve_page_in_partition(
         &self,
@@ -706,28 +844,44 @@ impl BufferPoolInner {
         self.try_reserve_channel_page(channel)?;
         let part = &self.partitions[partition_id];
         let mut reserved_part_channel = false;
+        let mut reserved_low_priority = false;
         let mut reserved_non_tail = false;
 
-        if let Some(pq) = part.quotas {
+        if let Some(lim) = part.limits {
             if matches!(
                 channel,
                 HopChannel::ClientHop1 | HopChannel::ReadStaging | HopChannel::AdminBg
             ) {
                 if let Err(err) = Self::try_reserve_counter(
                     &part.channel_pages_in_use[channel.index()],
-                    pq.quota_for(channel),
+                    lim.low_channel_cap(channel),
                     channel,
                 ) {
                     self.release_channel_page(channel);
                     return Err(err);
                 }
                 reserved_part_channel = true;
+                if let Err(err) = Self::try_reserve_counter(
+                    &part.low_priority_pages_in_use,
+                    lim.low_priority_limit,
+                    channel,
+                ) {
+                    part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
+                    self.release_channel_page(channel);
+                    return Err(err);
+                }
+                reserved_low_priority = true;
             }
             if channel != HopChannel::TailHop3 {
-                let non_tail_limit = part.total_pages.saturating_sub(pq.tail_hop3_pages);
-                if let Err(err) =
-                    Self::try_reserve_counter(&part.non_tail_pages_in_use, non_tail_limit, channel)
-                {
+                if let Err(err) = Self::try_reserve_counter(
+                    &part.non_tail_pages_in_use,
+                    lim.non_tail_limit,
+                    channel,
+                ) {
+                    if reserved_low_priority {
+                        part.low_priority_pages_in_use
+                            .fetch_sub(1, Ordering::Release);
+                    }
                     if reserved_part_channel {
                         part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
                     }
@@ -741,6 +895,10 @@ impl BufferPoolInner {
         if let Err(err) = Self::try_reserve_counter(&part.pages_in_use, part.total_pages, channel) {
             if reserved_non_tail {
                 part.non_tail_pages_in_use.fetch_sub(1, Ordering::Release);
+            }
+            if reserved_low_priority {
+                part.low_priority_pages_in_use
+                    .fetch_sub(1, Ordering::Release);
             }
             if reserved_part_channel {
                 part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
@@ -1134,7 +1292,7 @@ impl BufferPoolInner {
             let part = &self.partitions[page.partition_id as usize];
             let prev_part = part.pages_in_use.fetch_sub(1, Ordering::Release);
             debug_assert!(prev_part > 0, "partition page count underflow");
-            if part.quotas.is_some() {
+            if part.limits.is_some() {
                 if channel != HopChannel::TailHop3 {
                     let prev_nt = part.non_tail_pages_in_use.fetch_sub(1, Ordering::Release);
                     debug_assert!(prev_nt > 0, "partition non-tail page count underflow");
@@ -1143,6 +1301,10 @@ impl BufferPoolInner {
                     channel,
                     HopChannel::ClientHop1 | HopChannel::ReadStaging | HopChannel::AdminBg
                 ) {
+                    let prev_lp = part
+                        .low_priority_pages_in_use
+                        .fetch_sub(1, Ordering::Release);
+                    debug_assert!(prev_lp > 0, "partition low-priority page count underflow");
                     let prev_pch =
                         part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
                     debug_assert!(prev_pch > 0, "partition channel quota underflow");
@@ -1318,22 +1480,36 @@ impl AlignedBufferPool {
                     )));
                 }
                 for (range, part_pages) in &partition_ranges {
-                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, None));
+                    let lim = if num_partitions > 1 {
+                        Some(PartitionQuotaLimits::derive_for_partition(q, *part_pages)?)
+                    } else {
+                        None
+                    };
+                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, lim));
                 }
                 q
             }
             None => {
-                let all_fit_default_quotas =
-                    num_partitions > 1 && partition_ranges.iter().all(|(_, pp)| *pp >= 5);
+                let global_quotas = ChannelQuotas::default_for_pages(total_pages)?;
                 for (range, part_pages) in &partition_ranges {
-                    let pq = if all_fit_default_quotas {
-                        Some(ChannelQuotas::default_for_pages(*part_pages)?)
+                    let lim = if num_partitions > 1 {
+                        if *part_pages >= 5 {
+                            Some(PartitionQuotaLimits::from_partition_quotas(
+                                ChannelQuotas::default_for_pages(*part_pages)?,
+                                *part_pages,
+                            ))
+                        } else {
+                            Some(PartitionQuotaLimits::derive_for_partition(
+                                global_quotas,
+                                *part_pages,
+                            )?)
+                        }
                     } else {
                         None
                     };
-                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, pq));
+                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, lim));
                 }
-                ChannelQuotas::default_for_pages(total_pages)?
+                global_quotas
             }
         };
 
@@ -2466,5 +2642,187 @@ mod tests {
             assert_eq!(craq_pool.channel_pages_in_use(ch), 0);
         }
         assert_eq!(craq_pool.stats().active_buffers, 0);
+    }
+
+    #[test]
+    fn explicit_quotas_preserve_partition_drain_reserves_and_reject_undersized_layouts() {
+        // 1. Exact repro: 16 MiB (8 base pages) split across 2 workers (4 pages/worker) with all
+        //    5 channels active and ClientHop1 = 4. ClientHop1 MUST be capped so ChainHop2 and
+        //    TailHop3 each retain their partition-local reserve page on every worker.
+        let tight_pool = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 16 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 4,
+                    chain_hop2_pages: 1,
+                    tail_hop3_pages: 1,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 1,
+                }),
+            },
+            2,
+        )
+        .expect("create 16 MiB 2-way partitioned explicit-quota pool");
+        let p0 = tight_pool.partition_handle(0).unwrap();
+        let p1 = tight_pool.partition_handle(1).unwrap();
+
+        let mut p0_hop1 = Vec::new();
+        for _ in 0..2 {
+            p0_hop1.push(
+                p0.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                    .expect("ClientHop1 fits within partition 0 low-priority budget"),
+            );
+        }
+        assert!(
+            matches!(
+                p0.alloc(HopChannel::ClientHop1, BufClass::Size2M),
+                Err(ZulufsError::BufferPoolExhausted {
+                    channel: "client_hop1",
+                })
+            ),
+            "3rd ClientHop1 page on partition 0 must not encroach on drain reserves"
+        );
+        // Drain reserves remain available on partition 0 even while low-priority cap is saturated.
+        let p0_h2 = p0
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .expect("ChainHop2 reserve preserved on partition 0");
+        let p0_h3 = p0
+            .alloc(HopChannel::TailHop3, BufClass::Size2M)
+            .expect("TailHop3 reserve preserved on partition 0");
+        drop((p0_h2, p0_h3, p0_hop1));
+
+        // Partition 1 has the same protection independently.
+        let p1_h1_a = p1.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        let p1_h1_b = p1.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        assert!(matches!(
+            p1.alloc(HopChannel::ClientHop1, BufClass::Size2M),
+            Err(ZulufsError::BufferPoolExhausted {
+                channel: "client_hop1",
+            })
+        ));
+        let p1_h2 = p1.alloc(HopChannel::ChainHop2, BufClass::Size2M).unwrap();
+        let p1_h3 = p1.alloc(HopChannel::TailHop3, BufClass::Size2M).unwrap();
+        drop((p1_h1_a, p1_h1_b, p1_h2, p1_h3));
+
+        // 2. Explicit quotas with part_pages >= active_channels preserve full per-channel isolation
+        //    AND allow ChainHop2 bursting without starving TailHop3.
+        let roomy = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 20 * 1024 * 1024, // 10 pages = 5 pages/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 4,
+                    chain_hop2_pages: 2,
+                    tail_hop3_pages: 2,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 1,
+                }),
+            },
+            2,
+        )
+        .expect("create 20 MiB 2-way partitioned explicit-quota pool");
+        let rp0 = roomy.partition_handle(0).unwrap();
+        let mut r_ingress = Vec::new();
+        for ch in [
+            HopChannel::ClientHop1,
+            HopChannel::ReadStaging,
+            HopChannel::AdminBg,
+        ] {
+            while let Ok(b) = rp0.alloc(ch, BufClass::Size2M) {
+                r_ingress.push(b);
+            }
+        }
+        let rh2 = rp0
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .expect("ChainHop2 preserved under explicit-quota ingress saturation");
+        let rh3 = rp0
+            .alloc(HopChannel::TailHop3, BufClass::Size2M)
+            .expect("TailHop3 preserved under explicit-quota ingress saturation");
+        drop((rh2, rh3, r_ingress));
+
+        let roomy64 = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 64 * 1024 * 1024, // 32 pages = 16 pages/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 12,
+                    chain_hop2_pages: 6,
+                    tail_hop3_pages: 6,
+                    read_staging_pages: 4,
+                    admin_bg_pages: 4,
+                }),
+            },
+            2,
+        )
+        .expect("create 64 MiB 2-way partitioned explicit-quota pool");
+        let sp0 = roomy64.partition_handle(0).unwrap();
+        let mut burst_h2 = Vec::new();
+        for _ in 0..5 {
+            burst_h2.push(
+                sp0.alloc(HopChannel::ChainHop2, BufClass::Size2M)
+                    .expect("ChainHop2 bursts without starving TailHop3"),
+            );
+        }
+        let mut held_h3 = Vec::new();
+        for _ in 0..3 {
+            held_h3.push(
+                sp0.alloc(HopChannel::TailHop3, BufClass::Size2M)
+                    .expect("TailHop3 keeps reserved pages during ChainHop2 burst"),
+            );
+        }
+        drop((burst_h2, held_h3));
+
+        // 3. Reject layouts with fewer pages per partition than required to isolate active drain
+        //    channels (ClientHop1 + ChainHop2 + TailHop3 needs >= 3 pages/partition).
+        assert!(matches!(
+            AlignedBufferPool::new_partitioned(
+                BufferPoolConfig {
+                    super_region_bytes: 8 * 1024 * 1024, // 4 pages = 2 pages/worker
+                    super_region_count: 1,
+                    num_cores: 2,
+                    quotas: Some(ChannelQuotas {
+                        client_hop1_pages: 2,
+                        chain_hop2_pages: 1,
+                        tail_hop3_pages: 1,
+                        read_staging_pages: 0,
+                        admin_bg_pages: 0,
+                    }),
+                },
+                2,
+            ),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        // 4. Minimal non-CRAQ layout (4 MiB / 2 workers, ChainHop2=0, TailHop3=0) stays valid.
+        let minimal = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 4 * 1024 * 1024, // 2 pages = 1 page/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 1,
+                    chain_hop2_pages: 0,
+                    tail_hop3_pages: 0,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 0,
+                }),
+            },
+            2,
+        )
+        .expect("minimal non-CRAQ layout remains valid");
+        let mp0 = minimal.partition_handle(0).unwrap();
+        let mb = mp0.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        drop(mb);
+
+        for pool in [tight_pool, roomy, roomy64, minimal] {
+            for ch in HopChannel::ALL {
+                assert_eq!(pool.channel_pages_in_use(ch), 0);
+            }
+            assert_eq!(pool.stats().active_buffers, 0);
+        }
     }
 }

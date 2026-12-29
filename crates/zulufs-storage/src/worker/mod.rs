@@ -1478,3 +1478,209 @@ pub(crate) fn apply_chunk_bits(
     }
     Ok(())
 }
+
+#[cfg(test)]
+impl<K: KvEngine> StorageTarget<K> {
+    /// Holds `slice_id`'s exclusive `LocalAsyncMutex` on its owning pinned worker until the
+    /// returned `release` `Notify` is signalled. Returns `(entered, release)`.
+    pub(crate) fn block_slice_for_test(
+        &self,
+        slice_id: SliceId,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let wid = self.worker_for_slice(slice_id);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_c = Arc::clone(&entered);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_c = Arc::clone(&release);
+        self.workers
+            .send_job(wid, move |ctx| async move {
+                let slice = Rc::clone(ctx.slice(slice_id).expect("slice exists"));
+                let _guard = slice.state.lock().await;
+                entered_c.notify_one();
+                release_c.notified().await;
+            })
+            .expect("enqueue block_slice_for_test job");
+        (entered, release)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use zulufs_common::{ChainEpoch, InodeId};
+    use zulufs_kv::MemoryEngine;
+
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_cancellation_drops_worker_future_and_skips_head_stamper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = StorageTargetConfig::miniaturized_for_test(dir.path());
+        cfg.virtual_slices = 4;
+        cfg.workers = 2;
+        cfg.io_driver_mode = IoDriverMode::Portable;
+
+        let target = Arc::new(
+            StorageTarget::open_with_kv_configured(cfg, Arc::new(MemoryEngine::new()))
+                .await
+                .expect("open target"),
+        );
+
+        // 1. Direct SliceWorkerPool::dispatch cancellation drops worker-side future promptly.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_c = Arc::clone(&entered);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_c = Arc::clone(&dropped);
+        let never = Arc::new(tokio::sync::Notify::new());
+        let never_c = Arc::clone(&never);
+
+        let target_c = Arc::clone(&target);
+        let caller = tokio::spawn(async move {
+            target_c
+                .workers
+                .dispatch(0, move |_ctx| async move {
+                    let _flag = DropFlag(dropped_c);
+                    entered_c.notify_one();
+                    never_c.notified().await;
+                    Ok(())
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("worker task entered");
+        caller.abort();
+        let _ = caller.await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled dispatch must drop worker-side future promptly");
+
+        // 2. Cancelling `write_durable_with_head_stamper` while blocked behind the slice lock
+        //    never invokes `stamper`, leaves zero `dsh/` shadows, and keeps bitmaps consistent.
+        let chunk_id = (1u64..10_000)
+            .map(|ino| ChunkId::new(InodeId::from_raw(ino), 0))
+            .find(|c| c.virtual_slice(4) == SliceId(0))
+            .expect("find chunk on slice 0");
+
+        let hold_entered = Arc::new(tokio::sync::Notify::new());
+        let hold_entered_c = Arc::clone(&hold_entered);
+        let hold_release = Arc::new(tokio::sync::Notify::new());
+        let hold_release_c = Arc::clone(&hold_release);
+        target
+            .workers
+            .send_job(0, move |ctx| async move {
+                let slice = Rc::clone(ctx.slice(SliceId(0)).expect("slice 0"));
+                let _guard = slice.state.lock().await;
+                hold_entered_c.notify_one();
+                hold_release_c.notified().await;
+            })
+            .expect("enqueue lock holder");
+        tokio::time::timeout(Duration::from_secs(2), hold_entered.notified())
+            .await
+            .expect("lock holder acquired slice 0");
+
+        let stamper_called = Arc::new(AtomicBool::new(false));
+        let stamper_called_c = Arc::clone(&stamper_called);
+        let stamper: Arc<slice_write::HeadVersionStamper> = Arc::new(move |_eff, alloc_seq| {
+            stamper_called_c.store(true, Ordering::Release);
+            Ok((
+                ChunkVersion::new(ChainEpoch(1), zulufs_common::SliceSeq(alloc_seq.max(1))),
+                ChunkVersion::ZERO,
+            ))
+        });
+
+        let payload = vec![0x42u8; 96_000];
+        let wreq = DurableWriteReq::new(chunk_id, ChainEpoch(1), 0, payload.clone());
+        let target_w = Arc::clone(&target);
+        let write_handle = tokio::spawn(async move {
+            target_w
+                .write_durable_with_head_stamper(wreq, stamper)
+                .await
+        });
+        // Give the write task time to enqueue and park on `slice.state.lock()`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        write_handle.abort();
+        let _ = write_handle.await;
+
+        // Release the lock holder and flush worker queue so any leaked work would have run.
+        hold_release.notify_one();
+        let _ = target.probe_workers_liveness().await;
+
+        assert!(
+            !stamper_called.load(Ordering::Acquire),
+            "cancelled pre-stamp Head write must not invoke stamper"
+        );
+        let dsh = target
+            .meta_store()
+            .scan_dirty_shadows_for_chunk(&**target.kv(), ChainId(0), chunk_id)
+            .await
+            .expect("scan dsh");
+        assert!(dsh.is_empty(), "expected no Dirty shadow, found {dsh:?}");
+
+        // 3. Returning Err from HeadVersionStamper after Phase 2b NVMe I/O rolls back tentative
+        //    allocations cleanly and allows subsequent writes to succeed.
+        let fail_stamper: Arc<slice_write::HeadVersionStamper> = Arc::new(|_eff, _seq| {
+            Err(ZulufsError::TransportClosed(
+                "simulated pre-stamp cancellation".into(),
+            ))
+        });
+        let err = target
+            .write_durable_with_head_stamper(
+                DurableWriteReq::new(chunk_id, ChainEpoch(1), 0, payload.clone()),
+                fail_stamper,
+            )
+            .await
+            .expect_err("stamper error must propagate");
+        assert!(matches!(err, ZulufsError::TransportClosed(_)));
+
+        let dsh_after = target
+            .meta_store()
+            .scan_dirty_shadows_for_chunk(&**target.kv(), ChainId(0), chunk_id)
+            .await
+            .expect("scan dsh after stamper error");
+        assert!(
+            dsh_after.is_empty(),
+            "expected no Dirty shadow after stamper error, found {dsh_after:?}"
+        );
+        let verify = target.verify_bitmaps_online().await.expect("verify");
+        assert!(
+            verify.is_consistent(),
+            "bitmap mismatches after stamper error rollback: {:?}",
+            verify.mismatches
+        );
+
+        target
+            .write_durable(DurableWriteReq::new(
+                chunk_id,
+                ChainEpoch(1),
+                0,
+                payload.clone(),
+            ))
+            .await
+            .expect("subsequent write succeeds");
+        let rd = target
+            .read_range(ReadRangeReq {
+                chunk_id,
+                offset: 0,
+                len: payload.len() as u32,
+            })
+            .await
+            .expect("read succeeds");
+        assert_eq!(&rd.data[..], &payload[..]);
+    }
+}

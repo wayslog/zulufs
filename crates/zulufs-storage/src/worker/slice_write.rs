@@ -54,29 +54,37 @@ enum ShadowAllocPlan {
 /// Post-NVMe `Head` version stamper invoked under `slice.state.lock()` strictly AFTER slot
 /// allocation and NVMe I/O succeed so local `ENOSPC` / `EIO` leaves `0` version holes (`P0-2`).
 pub(crate) type HeadVersionStamper =
-    dyn Fn(ChunkVersion, u64) -> (ChunkVersion, ChunkVersion) + Send + Sync;
+    dyn Fn(ChunkVersion, u64) -> Result<(ChunkVersion, ChunkVersion)> + Send + Sync;
 
-/// Cancel-safe RAII rollback guard for tentative Phase 2a allocator bits while `slice.state`
-/// is released across lock-free Phase 2b NVMe I/O (`B-P2-4`).
-struct Phase2bTentativeGuard {
+/// Cancel-safe RAII rollback guard for tentative Phase 2a/2b allocator bits and newly created
+/// segment handles across any `.await` cancellation or early error return (`B-P2-4`).
+struct TentativeAllocGuard {
     slice: Rc<LocalSlice>,
     seg_deltas: Vec<(u16, zulufs_kv::SliceSegMetaDelta)>,
+    new_segments: Vec<NewlyCreatedSegment>,
 }
 
-impl Drop for Phase2bTentativeGuard {
+impl Drop for TentativeAllocGuard {
     fn drop(&mut self) {
-        if self.seg_deltas.is_empty() {
+        if self.seg_deltas.is_empty() && self.new_segments.is_empty() {
             return;
         }
         let deltas = std::mem::take(&mut self.seg_deltas);
+        let new_segs = std::mem::take(&mut self.new_segments);
         let slice = Rc::clone(&self.slice);
         if let Some(mut state) = slice.state.try_lock() {
-            state.allocator.rollback_tentative_alloc(&deltas, &[]);
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
+                state.segments.remove(&ns.segment_id);
+            }
             slice.refresh_cached_free(&state);
         } else {
             tokio::task::spawn_local(async move {
                 let mut state = slice.state.lock().await;
-                state.allocator.rollback_tentative_alloc(&deltas, &[]);
+                state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+                for ns in &new_segs {
+                    state.segments.remove(&ns.segment_id);
+                }
                 slice.refresh_cached_free(&state);
             });
         }
@@ -118,6 +126,14 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
 
     // ADR-0001 / ADR-0010: bump mutation epoch synchronously BEFORE the first `.await`.
     slice.sync_state.lock().bump_epoch(scoped);
+
+    // Declare BEFORE acquiring `slice.state` so Rust drops `state` first on future cancellation,
+    // allowing `TentativeAllocGuard::drop` to acquire `slice.state.try_lock()` synchronously.
+    let mut tentative_guard = TentativeAllocGuard {
+        slice: Rc::clone(slice),
+        seg_deltas: Vec::new(),
+        new_segments: Vec::new(),
+    };
 
     // Phase 1: Acquire slice lock, validate fences, allocate slots, persist NewlyCreatedSegment
     // base `Put`s BEFORE releasing lock for parallel NVMe I/O (`P0-1`).
@@ -263,7 +279,7 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             None => {
                 let stamper = head_stamper.expect("head_stamper present");
                 let alloc_seq = state.next_seq;
-                let (av, pv) = stamper(ChunkVersion::ZERO, alloc_seq);
+                let (av, pv) = stamper(ChunkVersion::ZERO, alloc_seq)?;
                 if state.next_seq <= av.seq.0 {
                     state.next_seq = av.seq.0.saturating_add(1);
                 }
@@ -436,8 +452,6 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
         .as_ref()
         .map_or(req.truncate_seq, |m| m.truncate_seq.max(req.truncate_seq));
 
-    let mut seg_deltas: Vec<(u16, SliceSegMetaDelta)> = Vec::new();
-    let mut new_segments: Vec<NewlyCreatedSegment> = Vec::new();
     let mut hydration_segs: HashMap<u16, Arc<SegmentFile>> = HashMap::new();
 
     let alloc_plan_res: Result<ShadowAllocPlan> = async {
@@ -478,8 +492,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 AllocIntent::NewChunk
             };
             let alloc = state.allocator.alloc_subslot_256k(intent)?;
-            seg_deltas.extend(alloc.deltas);
-            new_segments.extend(alloc.new_segments);
+            tentative_guard.seg_deltas.extend(alloc.deltas);
+            tentative_guard.new_segments.extend(alloc.new_segments);
             let dest_seg = shared
                 .get_or_open_segment(&mut state, alloc.addr.segment_id, hop)
                 .await?;
@@ -500,8 +514,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     deltas,
                     new_segments: ns,
                 } => {
-                    seg_deltas.extend(deltas);
-                    new_segments.extend(ns);
+                    tentative_guard.seg_deltas.extend(deltas);
+                    tentative_guard.new_segments.extend(ns);
                     let dest_seg = shared
                         .get_or_open_segment(&mut state, addr.segment_id, hop)
                         .await?;
@@ -512,8 +526,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     deltas,
                     new_segments: ns,
                 } => {
-                    seg_deltas.extend(deltas);
-                    new_segments.extend(ns);
+                    tentative_guard.seg_deltas.extend(deltas);
+                    tentative_guard.new_segments.extend(ns);
                     let map = expand_extent_runs(&runs);
                     let mut dest_slots = Vec::with_capacity(SUBBLOCKS_PER_CHUNK);
                     for (sb, slot) in map.iter().enumerate() {
@@ -569,8 +583,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 AllocIntent::NewChunk
             };
             let alloc = state.allocator.alloc_medium_2m_units(1, intent, None)?;
-            seg_deltas.extend(alloc.deltas);
-            new_segments.extend(alloc.new_segments);
+            tentative_guard.seg_deltas.extend(alloc.deltas);
+            tentative_guard.new_segments.extend(alloc.new_segments);
             let (dest_seg_id, dest_unit_2m) = alloc.units[0];
             let dest_seg = shared
                 .get_or_open_segment(&mut state, dest_seg_id, hop)
@@ -588,21 +602,22 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     let alloc_plan = match alloc_plan_res {
         Ok(p) => p,
         Err(err) => {
-            state
-                .allocator
-                .rollback_tentative_alloc(&seg_deltas, &new_segments);
-            for ns in &new_segments {
+            let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+            let new_segs = std::mem::take(&mut tentative_guard.new_segments);
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
                 state.segments.remove(&ns.segment_id);
             }
+            slice.refresh_cached_free(&state);
             return Err(err);
         }
     };
 
     // P0-1: Commit any `NewlyCreatedSegment` base `Put`s BEFORE releasing `slice.state.lock()` so
     // sibling concurrent writers can safely allocate from those segments without late base-Put wipes!
-    if !new_segments.is_empty() {
+    if !tentative_guard.new_segments.is_empty() {
         let mut init_batch = shared.kv.write_batch();
-        for ns in &new_segments {
+        for ns in &tentative_guard.new_segments {
             shared.meta_store.stage_put_seg_meta_base(
                 &mut init_batch,
                 state.slice_id,
@@ -615,15 +630,16 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             .commit_batch(init_batch, shared.config.sync_wal)
             .await
         {
-            state
-                .allocator
-                .rollback_tentative_alloc(&seg_deltas, &new_segments);
-            for ns in &new_segments {
+            let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+            let new_segs = std::mem::take(&mut tentative_guard.new_segments);
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
                 state.segments.remove(&ns.segment_id);
             }
+            slice.refresh_cached_free(&state);
             return Err(err);
         }
-        new_segments.clear();
+        tentative_guard.new_segments.clear();
     }
 
     let slice_id = state.slice_id;
@@ -642,13 +658,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     } else {
         None
     };
-    // B-P2-4: Arm cancel-safe RAII rollback guard for `seg_deltas` BEFORE dropping `slice.state.lock()`
-    // so dropping/cancelling this future mid-NVMe-I/O can never leak tentative in-memory bitmap bits!
-    let mut tentative_guard = Phase2bTentativeGuard {
-        slice: Rc::clone(slice),
-        seg_deltas,
-    };
     // Release `slice.state.lock()` so disjoint `2 MiB` sub-block NVMe writes execute in parallel!
+    // `tentative_guard` remains armed across Phase 2b/2c until `commit_batch` succeeds.
     drop(state);
 
     // Phase 2b (LOCK-FREE NVMe data + CRC I/O): hydrate + splice + write using `hop`.
@@ -792,7 +803,15 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
         None => {
             let stamper = head_stamper.expect("head_stamper present");
             let alloc_seq = state.next_seq;
-            let (av, pv) = stamper(eff_committed_fresh, alloc_seq);
+            let (av, pv) = match stamper(eff_committed_fresh, alloc_seq) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+                    state.allocator.rollback_tentative_alloc(&deltas, &[]);
+                    slice.refresh_cached_free(&state);
+                    return Err(err);
+                }
+            };
             if state.next_seq <= av.seq.0 {
                 state.next_seq = av.seq.0.saturating_add(1);
             }

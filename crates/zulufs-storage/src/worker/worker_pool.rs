@@ -228,6 +228,9 @@ impl<K: KvEngine> SliceWorkerPool<K> {
 
     /// Dispatches an async operation exclusively onto pinned worker `worker_id`'s `LocalSet`
     /// and awaits its result.
+    ///
+    /// Dropping the returned future closes the response oneshot channel, which cancels the
+    /// worker-side future promptly at its next poll point.
     pub(crate) async fn dispatch<R, F, Fut>(&self, worker_id: usize, f: F) -> Result<R>
     where
         R: Send + 'static,
@@ -244,11 +247,19 @@ impl<K: KvEngine> SliceWorkerPool<K> {
             ))
         })?;
 
-        let (resp_tx, resp_rx) = oneshot::channel();
+        let (mut resp_tx, resp_rx) = oneshot::channel();
         let task: LocalWorkerTask<K> = Box::new(move |ctx| {
             Box::pin(async move {
-                let res = f(ctx).await;
-                let _ = resp_tx.send(res);
+                if resp_tx.is_closed() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = resp_tx.closed() => {}
+                    res = f(ctx) => {
+                        let _ = resp_tx.send(res);
+                    }
+                }
             })
         });
         tx.send(task).map_err(|_| {
