@@ -831,20 +831,21 @@ async fn csi_v1_grpc_full_lifecycle_identity_controller_node_over_uds() {
         .await
         .expect("NodeStageVolume beta");
 
-    // Verify provisioned volume directory mode is 0o777 (non-root Pod writable) while
+    // Verify provisioned volume directory mode is 0o1777 (non-root Pod writable with sticky-bit
+    // cross-UID unlink/rename protection under kernel `default_permissions`) while
     // `volumes_root` stays 0o755.
     let vols_root_attr = cluster
         .client
         .lookup(InodeId::ROOT, "csi_vols")
         .await
         .expect("lookup csi_vols");
-    assert_eq!(vols_root_attr.mode & 0o777, 0o755);
+    assert_eq!(vols_root_attr.mode & 0o7777, 0o755);
     let vol_a_attr = cluster
         .client
         .lookup(vols_root_attr.inode_id, "pvc-alpha")
         .await
         .expect("lookup pvc-alpha");
-    assert_eq!(vol_a_attr.mode & 0o777, 0o777);
+    assert_eq!(vol_a_attr.mode & 0o7777, 0o1777);
 
     let target_a = cluster.root.join("kubelet/pods/pod-a/mount");
     let mut ctx_a = vol_a.volume_context.clone();

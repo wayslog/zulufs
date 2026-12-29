@@ -278,10 +278,12 @@ impl CsiControllerService {
                 (attr.inode_id, false)
             }
             Err(ZulufsError::EntryNotFound(_)) => {
-                // Use mode `0o777` on provisioned PVC directories (while keeping `<volumes_root>`
-                // `0o755`) so non-root Kubernetes Pod containers can create and write files inside
-                // their own bind-mounted PVC directory.
-                match self.client.mkdir(root_ino, &req.volume_id, 0o777).await {
+                // Use mode `0o1777` (sticky bit + `rwxrwxrwx`, like `/tmp`) on provisioned PVC
+                // directories (while keeping `<volumes_root>` `0o755`) so non-root Kubernetes Pod
+                // UIDs can write inside their PVC while kernel `default_permissions` prevents a
+                // non-owner UID sharing an RWX volume from unlinking/renaming another UID's
+                // top-level entries.
+                match self.client.mkdir(root_ino, &req.volume_id, 0o1777).await {
                     Ok(attr) => (attr.inode_id, true),
                     Err(ZulufsError::AlreadyExists(_)) => {
                         let attr = self.client.lookup(root_ino, &req.volume_id).await?;
