@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zulufs_client::{SessionAgentSnapshot, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{KvNamespaceId, Result, ZulufsError, crc32c_exact};
+use zulufs_io::AlignedBufferPool;
+use zulufs_transport::{
+    DualModeConfig, DualModeTransport, RdmaMrRole, RegisteredDmaRegion, TcpTransport,
+};
 use zulufs_usrbio::{
     PrewarmSessionMeta, ShmLayout, ShmRegion, UsrbioBackend, UsrbioDaemon, UsrbioDaemonConfig,
     recv_framed_with_fd, send_framed_with_fd,
@@ -351,9 +355,12 @@ impl MountUpgradeCoordinator {
         })
     }
 
-    /// Standby side: receives and `mmap`s pre-warm `shm_fd`s during Phase 1 (`0 ms` pause, no
-    /// single-threaded socketpair replay), then adopts `SessionAgent`, `HandleTable`,
-    /// `UsrbioClientBridge`, delta `shm_fd`s, live USRBIO sessions, and bound CSI listeners (`ADR-0007`).
+    /// Standby side: initializes its `AlignedBufferPool` + `DualModeTransport` (finishing slow
+    /// RDMA `ibv_reg_mr` pinning on internal Super-Regions), receives and `mmap`s every active
+    /// `USRBIO Session` `shm_fd` via `SCM_RIGHTS`, AND pre-registers each duplicated `/dev/shm`
+    /// arena via `ibv_reg_mr` during Phase 1 (`0 ms` pause, strictly BEFORE sending `PREWARM_OK`!),
+    /// then adopts `SessionAgent`, `HandleTable`, `UsrbioClientBridge`, delta `shm_fd`s, live
+    /// USRBIO sessions, and bound CSI listeners inside the `< 50 ms` cutover window (`ADR-0007`).
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_standby_adopt(
         standby_sock: &UnixStream,
@@ -368,50 +375,129 @@ impl MountUpgradeCoordinator {
         Arc<UsrbioDaemon>,
         usize,
     )> {
-        // Phase 1 (0 ms pause): Receive and immediately `mmap` pre-warm `shm_fd`s before `PREWARM_OK`.
-        let sock_pw = standby_sock.try_clone()?;
-        let prewarmed: Vec<(PrewarmSessionMeta, Arc<ShmRegion>)> = tokio::task::spawn_blocking(
-            move || -> Result<Vec<(PrewarmSessionMeta, Arc<ShmRegion>)>> {
-                let (cnt_bytes, _) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64)?;
-                if cnt_bytes.len() != 4 {
-                    return Err(ZulufsError::Codec("bad standby prewarm count".into()));
-                }
-                let prewarm_count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
-                let mut out = Vec::with_capacity(prewarm_count);
-                for _ in 0..prewarm_count {
-                    let (meta_bytes, fd_opt) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64 * 1024)?;
-                    let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes)?;
-                    let fd = fd_opt
-                        .ok_or_else(|| ZulufsError::Codec("missing prewarm shm_fd".into()))?;
-                    let layout = ShmLayout::compute(
-                        meta.ring_config.sq_capacity,
-                        meta.ring_config.cq_capacity,
-                        meta.ring_config.read_slab_count,
-                        meta.ring_config.write_slab_count,
-                        meta.ring_config.slab_size,
-                    )?;
-                    let shm = Arc::new(ShmRegion::from_fd(fd, layout)?);
-                    out.push((meta, shm));
-                }
-                Ok(out)
-            },
+        let pool = Arc::new(AlignedBufferPool::new(client_cfg.buffer_pool)?);
+        let transport = DualModeTransport::auto_with_pool(
+            TcpTransport::new(),
+            &pool,
+            RdmaMrRole::Client,
+            None,
+            DualModeConfig::default(),
+        );
+        Self::execute_standby_adopt_with_transport_and_pool(
+            standby_sock,
+            client_cfg,
+            vfs_cfg,
+            bridge_cfg,
+            daemon_cfg,
+            transport,
+            pool,
         )
         .await
-        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+    }
+
+    /// Standby adoption accepting an explicit pre-created `(transport, pool)` pair (used by tests
+    /// to inject `SimulatedRdmaBackend` and assert pre-cutover `ibv_reg_mr` registration).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_standby_adopt_with_transport_and_pool(
+        standby_sock: &UnixStream,
+        client_cfg: ZulufsClientConfig,
+        vfs_cfg: ZulufsVfsConfig,
+        bridge_cfg: UsrbioBridgeConfig,
+        daemon_cfg: UsrbioDaemonConfig,
+        transport: Arc<DualModeTransport>,
+        pool: Arc<AlignedBufferPool>,
+    ) -> Result<(
+        Arc<ZulufsClient>,
+        Arc<ZulufsVfs>,
+        Arc<UsrbioClientBridge>,
+        Arc<UsrbioDaemon>,
+        usize,
+    )> {
+        // Phase 1 (0 ms pause): Receive, `mmap`, AND `ibv_reg_mr`-pin EVERY active `shm_fd`
+        // BEFORE sending `PREWARM_OK` (`ADR-0007`)!
+        let sock_pw = standby_sock.try_clone()?;
+        let transport_pw = Arc::clone(&transport);
+        let prewarmed: Vec<(PrewarmSessionMeta, Arc<ShmRegion>, RegisteredDmaRegion)> =
+            tokio::task::spawn_blocking(
+                move || -> Result<Vec<(PrewarmSessionMeta, Arc<ShmRegion>, RegisteredDmaRegion)>> {
+                    let (cnt_bytes, _) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64)?;
+                    if cnt_bytes.len() != 4 {
+                        return Err(ZulufsError::Codec("bad standby prewarm count".into()));
+                    }
+                    let prewarm_count =
+                        u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+                    let mut out = Vec::with_capacity(prewarm_count);
+                    for _ in 0..prewarm_count {
+                        let (meta_bytes, fd_opt) =
+                            recv_framed_with_fd(sock_pw.as_raw_fd(), 64 * 1024)?;
+                        let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes)?;
+                        let fd = fd_opt
+                            .ok_or_else(|| ZulufsError::Codec("missing prewarm shm_fd".into()))?;
+                        let layout = ShmLayout::compute(
+                            meta.ring_config.sq_capacity,
+                            meta.ring_config.cq_capacity,
+                            meta.ring_config.read_slab_count,
+                            meta.ring_config.write_slab_count,
+                            meta.ring_config.slab_size,
+                        )?;
+                        let shm = Arc::new(ShmRegion::from_fd(fd, layout)?);
+                        // SAFETY: `shm` (`Arc<ShmRegion>`) stays pinned inside `RegisteredDmaRegion`
+                        // until after `ibv_dereg_mr` executes on Drop; fall back cleanly to
+                        // `UnregisteredExternalRegion` on `RdmaUnavailable` (`P2-1`).
+                        let registered = match unsafe {
+                            transport_pw.register_external_dma_region(
+                                shm.base_ptr(),
+                                shm.len(),
+                                Arc::clone(&shm),
+                            )
+                        } {
+                            Ok(reg) => reg,
+                            Err(ZulufsError::RdmaUnavailable(reason)) => {
+                                tracing::warn!(
+                                    shm_bytes = shm.len(),
+                                    %reason,
+                                    "standby Phase 1 ibv_reg_mr unavailable; falling back to UnregisteredExternalRegion"
+                                );
+                                // SAFETY: `shm` stays alive for the lifetime of `backing_owner`.
+                                let fallback = unsafe {
+                                    zulufs_transport::UnregisteredExternalRegion::new(
+                                        shm.base_ptr(),
+                                        shm.len(),
+                                        Arc::clone(&shm) as Arc<dyn std::any::Any + Send + Sync>,
+                                    )
+                                };
+                                RegisteredDmaRegion::new(fallback, false)
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        out.push((meta, shm, registered));
+                    }
+                    Ok(out)
+                },
+            )
+            .await
+            .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
         send_framed_async(standby_sock, b"PREWARM_OK".to_vec(), None).await?;
 
-        // Phase 2: Receive `DaemonHandoffSnapshot` and build standby client/VFS/bridge/daemon.
+        // Phase 2 (< 50 ms cutover): Receive `DaemonHandoffSnapshot` and reuse the pre-pinned
+        // `(transport, pool)` + pre-registered `/dev/shm` `ibv_mr`s with 0 ms MR pinning!
         let (snap_bytes, _) = recv_framed_async(standby_sock, 16 * 1024 * 1024).await?;
         let snap: DaemonHandoffSnapshot = zulufs_common::decode_compact(&snap_bytes)?;
 
-        let client =
-            match ZulufsClient::connect_adopting_session(client_cfg, snap.session_agent).await {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = standby_sock.shutdown(std::net::Shutdown::Both);
-                    return Err(err);
-                }
-            };
+        let client = match ZulufsClient::connect_adopting_session_with_transport_and_pool(
+            client_cfg,
+            Arc::clone(&transport),
+            pool,
+            snap.session_agent,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+                return Err(err);
+            }
+        };
         let vfs = ZulufsVfs::new(Arc::clone(&client), vfs_cfg);
         vfs.handles().import_snapshot(snap.handle_table);
         let bridge = UsrbioClientBridge::new(Arc::clone(&client), bridge_cfg);
@@ -422,8 +508,8 @@ impl MountUpgradeCoordinator {
             Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
             Arc::clone(client.router().transport()),
         );
-        for (meta, shm) in prewarmed {
-            daemon.insert_prewarmed_shm(meta, shm);
+        for (meta, shm, registered) in prewarmed {
+            daemon.insert_prewarmed_shm_with_mr(meta, shm, registered);
         }
 
         // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s + paused bound

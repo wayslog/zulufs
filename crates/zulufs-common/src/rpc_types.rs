@@ -111,6 +111,7 @@ pub enum RpcOpCode {
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
+    RdmaVerifyPeer = 0x0602,
 }
 
 impl RpcOpCode {
@@ -201,6 +202,7 @@ impl RpcOpCode {
             0x0523 => Some(Self::ChunkKvBatchGet),
             0x0524 => Some(Self::StorageListChunks),
             0x0601 => Some(Self::RdmaExchangeQp),
+            0x0602 => Some(Self::RdmaVerifyPeer),
             _ => None,
         }
     }
@@ -1195,13 +1197,70 @@ pub struct StorageTombstoneRedirectedReq {
     pub freeze_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaQpConnectInfo {
     pub qpn: u32,
     pub psn: u32,
     pub lid: u16,
     pub gid: [u8; 16],
     pub port_num: u8,
+}
+
+/// Hardware RDMA Protection Domain class negotiated during `RdmaExchangeQp` (`ADR-0015`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RdmaProtectionDomain {
+    /// Storage node's `Client-Facing PD` (`IBV_ACCESS_LOCAL_WRITE` only; never exports `rkey`).
+    /// Bound to all compute-node (`Mount Daemon` / `ZulufsClient`) Queue Pairs.
+    ClientFacing,
+    /// Storage node's `Peer-Cluster PD` (`IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
+    /// IBV_ACCESS_REMOTE_WRITE`). Bound exclusively to storage-to-storage Queue Pairs for
+    /// inter-replica CRAQ `Head -> Mid -> Tail` forwarding and peer hydration.
+    PeerCluster,
+}
+
+/// Out-of-band QP/GID/PSN handshake request sent over the TCP `Control` lane (`0x0601`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaExchangeQpReq {
+    /// Calling peer's `TcpTransport::instance_id()`, correlating subsequent RPCs to this QP.
+    pub peer_instance_id: u128,
+    /// Server-side Protection Domain requested by the caller (`ADR-0015`).
+    pub domain: RdmaProtectionDomain,
+    /// Caller's local RC Queue Pair connection parameters (`qpn`, `psn`, `lid`, `gid`, `port_num`).
+    pub connect_info: RdmaQpConnectInfo,
+    /// Peer storage node's `TargetId` (required when `domain == RdmaProtectionDomain::PeerCluster`).
+    pub sender_target_id: Option<TargetId>,
+    /// Monotonic client-side QP generation preventing delayed `WIRE_FLAG_TCP_FALLBACK` frames
+    /// from fencing a newer rebuilt Queue Pair.
+    pub qp_generation: u64,
+    /// Optional pre-shared cluster authentication token for `Peer-Cluster PD` admission (`ADR-0015`).
+    pub cluster_token: Option<String>,
+}
+
+/// Out-of-band QP/GID/PSN handshake response (`0x0601`) carrying the server's RTS QP parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaExchangeQpResp {
+    /// Server's `TcpTransport::instance_id()`.
+    pub server_instance_id: u128,
+    /// Server-side Protection Domain bound to the newly established Queue Pair.
+    pub domain: RdmaProtectionDomain,
+    /// Server's newly created RC Queue Pair parameters transitioned to `RTR -> RTS`.
+    pub connect_info: RdmaQpConnectInfo,
+}
+
+/// Lightweight `Control`-lane peer-identity callback (`0x0602`) verifying that the live
+/// `StorageRpcServer` at a `PlacementGroup`-registered `target_info.endpoint` owns
+/// `peer_instance_id` before granting `Peer-Cluster PD` QP admission (`ADR-0015`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaVerifyPeerReq {
+    pub expected_target_id: TargetId,
+    pub peer_instance_id: u128,
+}
+
+/// Response to [`RdmaVerifyPeerReq`] (`0x0602`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdmaVerifyPeerResp {
+    pub target_id: TargetId,
+    pub owns_peer_instance: bool,
 }
 
 /// Helper for `Create` / `Mkdir` / `Symlink` / `Lookup` returning `InodeAttr`.

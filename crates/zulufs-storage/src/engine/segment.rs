@@ -174,7 +174,21 @@ impl StorageTargetConfig {
             sync_data_on_write: true,
             io_driver_mode: IoDriverMode::Auto,
             uring_ring_entries: 256,
-            buffer_pool_config: BufferPoolConfig::default(),
+            // P1-3: Production pool allocates `8 x 64 MiB = 512 MiB` (`256` base pages) with a
+            // `128 MiB` (`64` pages) `ReadStaging` budget so full `64 MiB` `read_range_pinned`
+            // scans stay 100% pinned without detaching to heap `Bytes`.
+            buffer_pool_config: BufferPoolConfig {
+                super_region_bytes: zulufs_io::DEFAULT_SUPER_REGION_BYTES,
+                super_region_count: 8,
+                num_cores: BufferPoolConfig::default().num_cores,
+                quotas: Some(zulufs_io::ChannelQuotas {
+                    client_hop1_pages: 80,
+                    chain_hop2_pages: 48,
+                    tail_hop3_pages: 48,
+                    read_staging_pages: 64,
+                    admin_bg_pages: 16,
+                }),
+            },
             rocksdb_config: RocksDbConfig::default(),
         }
     }
@@ -588,7 +602,7 @@ impl SegmentFile {
             sector_guards.push(self.header_sector_locks[idx].lock().await);
         }
 
-        let mut crc_buf = pool.alloc_for_len(channel, header_write_len)?;
+        let mut crc_buf = alloc_crc_header_buf(pool, channel, header_write_len).await?;
         {
             let mut mirror = self.crc_mirror.write();
             mirror[first_block..last_block_excl].copy_from_slice(block_crcs);
@@ -649,5 +663,68 @@ impl std::fmt::Debug for SegmentFile {
             .field("layout", &self.layout)
             .field("path", &self.file.path())
             .finish()
+    }
+}
+
+/// Allocates a tiny `4 KiB`/`8 KiB` CRC header buffer for `write_blocks_with_crcs`.
+///
+/// Prefers `channel` directly; if `channel` is 100% saturated by caller-held zero-copy `2 MiB`
+/// `FixedBufSlice`s (e.g., `AdminBg` with `quota == 1` or `N == quota` concurrent `2 MiB` writes
+/// on `ClientHop1`/`ChainHop2`), falls back non-blockingly to `AdminBg`/`ReadStaging` (NEVER
+/// encroaching on `ChainHop2`/`TailHop3` reserves per `ADR-0003`) before waiting with backpressure.
+async fn alloc_crc_header_buf(
+    pool: &AlignedBufferPool,
+    channel: HopChannel,
+    len: usize,
+) -> Result<FixedBufMut> {
+    let class = BufClass::for_len(len)?;
+    match pool.alloc(channel, class) {
+        Ok(buf) => return Ok(buf),
+        Err(ZulufsError::BufferPoolExhausted { .. }) => {}
+        Err(other) => return Err(other),
+    }
+    // Brief yield on the primary channel before borrowing a tiny CRC header slot.
+    tokio::task::yield_now().await;
+    if let Ok(buf) = pool.alloc(channel, class) {
+        return Ok(buf);
+    }
+    if channel != HopChannel::AdminBg
+        && let Ok(buf) = pool.alloc(HopChannel::AdminBg, class)
+    {
+        return Ok(buf);
+    }
+    if channel != HopChannel::ReadStaging
+        && let Ok(buf) = pool.alloc(HopChannel::ReadStaging, class)
+    {
+        return Ok(buf);
+    }
+    alloc_with_backpressure(pool, channel, class).await
+}
+
+/// Allocates a `class` buffer from `channel`, retrying briefly on transient `BufferPoolExhausted`
+/// bursts up to `500 ms` so concurrent `2 MiB` pipelines drain smoothly without false failures.
+pub(crate) async fn alloc_with_backpressure(
+    pool: &AlignedBufferPool,
+    channel: HopChannel,
+    class: BufClass,
+) -> Result<FixedBufMut> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut yields = 0u32;
+    loop {
+        match pool.alloc(channel, class) {
+            Ok(buf) => return Ok(buf),
+            Err(err @ ZulufsError::BufferPoolExhausted { .. }) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                if yields < 4 {
+                    yields += 1;
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+            Err(other) => return Err(other),
+        }
     }
 }

@@ -16,6 +16,8 @@ rdma = [
     "zulufs-storage/rdma",
     "zulufs-meta/rdma",
     "zulufs-client/rdma",
+    "zulufs-usrbio/rdma",
+    "zulufs-fuse/rdma",
 ]
 jemalloc = ["dep:tikv-jemallocator"]
 

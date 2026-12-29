@@ -700,6 +700,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .await?,
                 )
             }
+            RpcOpCode::RdmaExchangeQp => Err(ZulufsError::RdmaUnavailable(
+                "MetaServer serves control-plane RPCs over the TCP Control lane (ADR-0004)".into(),
+            )),
             other => Err(ZulufsError::InvalidArgument(format!(
                 "unsupported MetaServer RPC op_code {other:?}"
             ))),

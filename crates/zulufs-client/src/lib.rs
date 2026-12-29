@@ -38,13 +38,19 @@ use zulufs_common::{
     ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
-use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
+use zulufs_transport::{
+    DualModeConfig, DualModeTransport, EndpointAddr, ExternalRmaSlice, RdmaMrRole, TcpTransport,
+};
 
 pub use chunk_kv_client::{ChunkKvClient, ChunkKvClientConfig};
 pub use ckpt_writer::{CheckpointWriter, DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS};
 pub use coherence::{CoherenceBus, FuseInvalidator, LocalCacheInvalidator, MutationOrigin};
-pub use file_io::{PeerRecorder, with_peer_recorder};
-pub use hedged_reader::{HedgedReader, HedgedReaderConfig, HedgedReaderStats};
+pub use file_io::{
+    DmaBarrierRegistrar, PeerRecorder, current_detached_dma_recorder,
+    current_dma_barrier_registrar, current_peer_recorder, register_active_dma_barrier,
+    with_detached_dma_recorder, with_dma_barrier_registrar, with_peer_recorder,
+};
+pub use hedged_reader::{DmaReadOutcome, HedgedReader, HedgedReaderConfig, HedgedReaderStats};
 pub use l1_disk_cache::{
     L1_BLOCK_SIZE_BYTES, L1_BLOCKS_PER_CHUNK, L1BlockKey, L1CacheConfig, L1CacheStats, L1DiskCache,
 };
@@ -243,10 +249,19 @@ pub struct ZulufsClient {
 }
 
 impl ZulufsClient {
-    /// Connects a new [`ZulufsClient`] using default `TcpTransport` (`DualModeTransport::tcp_only`).
+    /// Connects a new [`ZulufsClient`], automatically initializing hardware `RdmaTransport` over
+    /// the client's `AlignedBufferPool` when an RDMA HCA is present and cleanly falling back to
+    /// `TcpTransport` otherwise (`ADR-0004`, `ADR-0015`).
     pub async fn connect(config: ZulufsClientConfig) -> Result<Arc<Self>> {
-        let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
-        Self::connect_with_transport(config, transport).await
+        let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
+        let transport = DualModeTransport::auto_with_pool(
+            TcpTransport::new(),
+            &pool,
+            RdmaMrRole::Client,
+            None,
+            DualModeConfig::default(),
+        );
+        Self::connect_with_transport_and_pool(config, transport, pool).await
     }
 
     /// Connects a [`ZulufsClient`] with an explicit [`DualModeTransport`].
@@ -255,6 +270,16 @@ impl ZulufsClient {
         transport: Arc<DualModeTransport>,
     ) -> Result<Arc<Self>> {
         let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
+        Self::connect_with_transport_and_pool(config, transport, pool).await
+    }
+
+    /// Connects a [`ZulufsClient`] with an explicit [`DualModeTransport`] and pre-pinned
+    /// [`AlignedBufferPool`].
+    pub async fn connect_with_transport_and_pool(
+        config: ZulufsClientConfig,
+        transport: Arc<DualModeTransport>,
+        pool: Arc<AlignedBufferPool>,
+    ) -> Result<Arc<Self>> {
         let router = RouterCache::with_negative_dentry_ttl(
             transport,
             config.meta_endpoints,
@@ -301,8 +326,16 @@ impl ZulufsClient {
         config: ZulufsClientConfig,
         snapshot: SessionAgentSnapshot,
     ) -> Result<Arc<Self>> {
-        let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
-        Self::connect_adopting_session_with_transport(config, transport, snapshot).await
+        let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
+        let transport = DualModeTransport::auto_with_pool(
+            TcpTransport::new(),
+            &pool,
+            RdmaMrRole::Client,
+            None,
+            DualModeConfig::default(),
+        );
+        Self::connect_adopting_session_with_transport_and_pool(config, transport, pool, snapshot)
+            .await
     }
 
     pub async fn connect_adopting_session_with_transport(
@@ -311,6 +344,18 @@ impl ZulufsClient {
         snapshot: SessionAgentSnapshot,
     ) -> Result<Arc<Self>> {
         let pool = Arc::new(AlignedBufferPool::new(config.buffer_pool)?);
+        Self::connect_adopting_session_with_transport_and_pool(config, transport, pool, snapshot)
+            .await
+    }
+
+    /// Connects a standby [`ZulufsClient`] reusing an already-pre-warmed `(transport, pool)` pair
+    /// (with RDMA `ibv_reg_mr` pinning finished during Phase 1 at `0 ms` pause, `ADR-0007`).
+    pub async fn connect_adopting_session_with_transport_and_pool(
+        config: ZulufsClientConfig,
+        transport: Arc<DualModeTransport>,
+        pool: Arc<AlignedBufferPool>,
+        snapshot: SessionAgentSnapshot,
+    ) -> Result<Arc<Self>> {
         let router = RouterCache::with_negative_dentry_ttl(
             transport,
             config.meta_endpoints,
@@ -1502,15 +1547,11 @@ impl ZulufsClient {
     }
 
     /// Flushes local buffered writes and commits an explicit `fsync` `CommitWriteBarrier` on Meta.
-    /// Read-only handles short-circuit without issuing Raft write barriers or cache invalidations.
     pub async fn fsync_with_origin(
         &self,
         handle: &FileHandle,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
-        if !handle.writable {
-            return Ok(handle.open_attr.clone());
-        }
         let (flushed_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,
@@ -1999,6 +2040,198 @@ impl ZulufsClient {
         Ok(data.len())
     }
 
+    /// Zero-copy DMA `pwrite` exporting an externally-pinned [`ExternalRmaSlice`] (e.g., per-session
+    /// `/dev/shm` USRBIO Write slab) directly via `RmaBufferOwner::ExternalReadOnly` (`ADR-0004`).
+    pub async fn pwrite_dma_with_origin(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        data: ExternalRmaSlice,
+        origin: MutationOrigin,
+    ) -> Result<usize> {
+        if !handle.writable {
+            return Err(ZulufsError::InvalidArgument(
+                "file handle not opened for writing".into(),
+            ));
+        }
+        if !self
+            .session
+            .is_locally_writable_for(handle.inode_id.home_shard())
+        {
+            return Err(ZulufsError::ClientLeaseExpired {
+                session_id: self.session.session_id(),
+            });
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        let total_len = data.len();
+        let end = offset
+            .checked_add(total_len as u64)
+            .ok_or_else(|| ZulufsError::InvalidArgument("pwrite offset overflow".into()))?;
+        // Small writes (`<= 64 KiB`) may coalesce into `ExclusiveBuffered` `TinyKV v == 1`.
+        if end <= TINY_KV_MAX_BYTES as u64 {
+            let inline = data.to_vec_volatile();
+            return self
+                .pwrite_with_origin(handle, offset, &inline, origin)
+                .await;
+        }
+
+        let ino = handle.inode_id;
+        let io_lock = self.session.inode_io_lock(ino);
+        let _io_guard = io_lock.lock().await;
+
+        let state = match self.session.get_inode_state(ino) {
+            Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
+            _ => {
+                let ga = self.getattr(ino).await?;
+                if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
+                    let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
+                    if seq_changed {
+                        prev.buffered_small = None;
+                        prev.persisted_size = ga.attr.size;
+                        prev.dirty_size_reported = true;
+                    } else {
+                        prev.persisted_size = prev.persisted_size.max(ga.attr.size);
+                    }
+                    prev.attr = ga.attr.clone();
+                    prev.truncate_fence = ga.truncate_fence.clone();
+                    prev.clone()
+                }) {
+                    updated
+                } else {
+                    let st = LocalInodeState {
+                        persisted_size: ga.attr.size,
+                        attr: ga.attr,
+                        truncate_fence: ga.truncate_fence,
+                        write_mode: handle.write_mode,
+                        buffered_small: None,
+                        dirty_size_reported: true,
+                        open_handles: 1,
+                        writer_handles: 1,
+                    };
+                    self.session.upsert_inode_state(st.clone());
+                    st
+                }
+            }
+        };
+
+        if state.truncate_fence.pending_zero_offset.is_some() {
+            let _: () = self
+                .router
+                .call_meta_shard(
+                    ino.home_shard(),
+                    RpcOpCode::NsDrainPendingZero,
+                    true,
+                    &DrainPendingZeroReq { inode_id: ino },
+                )
+                .await?;
+            self.session.with_inode_state_mut(ino, |st| {
+                st.truncate_fence.pending_zero_offset = None;
+                st.attr.pending_zero_offset = None;
+            });
+        }
+
+        let _ = file_io::flush_local_small_buffer_locked(
+            &self.router,
+            &self.session,
+            &self.pool,
+            ino,
+            false,
+        )
+        .await?;
+
+        let mut cur_state = self
+            .session
+            .get_inode_state(ino)
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{ino:?}")))?;
+
+        let mut written = 0usize;
+        while written < total_len {
+            let file_off = offset + written as u64;
+            let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
+            let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
+            let step = (total_len - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
+            let sub = data.subslice(written, step)?;
+
+            if !cur_state.attr.alloc_map.is_allocated(chunk_idx) {
+                let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
+                let res: ReserveChunksResp = self
+                    .router
+                    .call_meta_shard(
+                        ino.home_shard(),
+                        RpcOpCode::NsReserveChunks,
+                        true,
+                        &ReserveChunksReq {
+                            inode_id: ino,
+                            target_chunk_idx: chunk_idx,
+                            sparse,
+                        },
+                    )
+                    .await?;
+                cur_state.attr.alloc_map = res.alloc_map;
+                if res.truncate_seq != cur_state.attr.truncate_seq {
+                    let ga = self.getattr(ino).await?;
+                    cur_state.attr = ga.attr;
+                    cur_state.truncate_fence = ga.truncate_fence;
+                    if cur_state.truncate_fence.pending_zero_offset.is_some() {
+                        let _: () = self
+                            .router
+                            .call_meta_shard(
+                                ino.home_shard(),
+                                RpcOpCode::NsDrainPendingZero,
+                                true,
+                                &DrainPendingZeroReq { inode_id: ino },
+                            )
+                            .await?;
+                        cur_state.truncate_fence.pending_zero_offset = None;
+                        cur_state.attr.pending_zero_offset = None;
+                    }
+                }
+            }
+
+            let _ = file_io::write_chunk_dma_with_enospc_fallback(
+                &self.router,
+                &self.pool,
+                &mut cur_state.attr,
+                &mut cur_state.truncate_fence,
+                chunk_idx,
+                chunk_off,
+                sub,
+            )
+            .await?;
+
+            written += step;
+        }
+
+        self.session.with_inode_state_mut(ino, |st| {
+            let seq_changed = cur_state.attr.truncate_seq != st.attr.truncate_seq;
+            if seq_changed {
+                st.buffered_small = None;
+                st.persisted_size = cur_state.attr.size;
+                st.attr.size = cur_state.attr.size;
+                st.dirty_size_reported = true;
+            }
+            st.attr.alloc_map = cur_state.attr.alloc_map;
+            st.attr.has_stripe_overrides = cur_state.attr.has_stripe_overrides;
+            st.attr.truncate_seq = cur_state.attr.truncate_seq;
+            st.attr.pending_zero_offset = cur_state.attr.pending_zero_offset;
+            st.truncate_fence = cur_state.truncate_fence;
+            if end > st.persisted_size {
+                st.persisted_size = end;
+                st.dirty_size_reported = false;
+            }
+            if end > st.attr.size {
+                st.attr.size = end;
+            }
+        });
+        drop(_io_guard);
+        self.coherence.on_data_mutated(origin, ino).await;
+
+        Ok(total_len)
+    }
+
     /// Close-to-Open handle read (`ADR-0004`):
     /// - Serves sealed files (`writer_count == 0`, no concurrent local writer, no post-open local
     ///   mutation, no active `pending_zero_offset` straddling the chunk) from the aligned `256 KiB`
@@ -2236,6 +2469,423 @@ impl ZulufsClient {
             open_fence: fence.clone(),
         };
         self.pread_handle(&synthetic_fh, offset, len).await
+    }
+
+    /// Zero-copy DMA handle read landing bytes directly into `dst` (e.g., `/dev/shm` USRBIO Read
+    /// slab) when bypassing `L1DiskCache`, or serving sealed L1 hits straight into `dst` (`ADR-0004`).
+    pub async fn pread_handle_into_dma(
+        &self,
+        handle: &FileHandle,
+        offset: u64,
+        dst: ExternalRmaSlice,
+    ) -> Result<DmaReadOutcome> {
+        if dst.is_empty() {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
+        let ino = handle.inode_id;
+        let has_active_writer = handle.open_writer_count > 0
+            || handle.writable
+            || self.session.local_writer_count(ino) > 0;
+        let mutated_since_open =
+            self.coherence.last_mutation_epoch(ino) > handle.open_coherence_epoch;
+
+        let Some(ref l1) = self.l1_cache else {
+            return self.pread_into_dma(ino, offset, dst).await;
+        };
+
+        if has_active_writer || mutated_since_open {
+            if has_active_writer {
+                l1.record_bypass_active_writer();
+            }
+            return self.pread_into_dma(ino, offset, dst).await;
+        }
+
+        // L1DiskCache-enabled sealed file path (`P1-1`): check `l1.get_block(key)` per `256 KiB`
+        // window — hits copy straight into `dst`, misses DMA directly into `dst.subslice(...)`
+        // via `read_chunk_into_dma_with_refresh` and populate `l1` from the verified `dst` slice!
+        let file_size = handle.open_attr.size;
+        if offset >= file_size {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
+        let read_end = offset.saturating_add(dst.len() as u64).min(file_size);
+        let total = (read_end - offset) as usize;
+        let mut fallback_out: Option<Vec<u8>> = None;
+        let mut done = 0usize;
+
+        let loop_res: Result<()> = async {
+            while done < total {
+                let file_off = offset + done as u64;
+                let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
+                let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
+                let block_idx = (chunk_off as usize / L1_BLOCK_SIZE_BYTES) as u16;
+                let block_in_chunk_off = (block_idx as usize) * L1_BLOCK_SIZE_BYTES;
+                let in_block_off = (chunk_off as usize) - block_in_chunk_off;
+                let step = (total - done).min(L1_BLOCK_SIZE_BYTES - in_block_off);
+
+                if !handle.open_attr.alloc_map.is_allocated(chunk_idx) {
+                    if let Some(ref mut out) = fallback_out {
+                        out[done..done + step].fill(0);
+                    } else {
+                        dst.zero_volatile(done, step)?;
+                    }
+                    done += step;
+                    continue;
+                }
+
+                let pz_on_chunk = handle
+                    .open_fence
+                    .pending_zero_offset
+                    .is_some_and(|pz| (pz / CHUNK_SIZE_BYTES as u64) as u32 == chunk_idx);
+                if pz_on_chunk {
+                    l1.record_bypass_pending_zero();
+                    if let Some(ref mut out) = fallback_out {
+                        let got = file_io::read_chunk_with_refresh(
+                            &self.router,
+                            &self.pool,
+                            &handle.open_attr,
+                            &handle.open_fence,
+                            chunk_idx,
+                            chunk_off,
+                            step as u32,
+                        )
+                        .await?;
+                        let copy_len = got.len().min(step);
+                        out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                    } else {
+                        let sub_dst = dst.subslice(done, step)?;
+                        match file_io::read_chunk_into_dma_with_refresh(
+                            &self.router,
+                            &self.pool,
+                            &handle.open_attr,
+                            &handle.open_fence,
+                            chunk_idx,
+                            chunk_off,
+                            sub_dst,
+                        )
+                        .await?
+                        {
+                            DmaReadOutcome::DirectInPlace(got) => {
+                                if got < step {
+                                    dst.zero_volatile(done + got, step - got)?;
+                                }
+                            }
+                            DmaReadOutcome::FallbackBytes(got) => {
+                                let mut out = vec![0u8; total];
+                                if done > 0 {
+                                    dst.read_volatile_into(0, &mut out[..done])?;
+                                }
+                                let copy_len = got.len().min(step);
+                                out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                                fallback_out = Some(out);
+                            }
+                        }
+                    }
+                    if let Some(pz) = handle.open_fence.pending_zero_offset {
+                        let pz_chunk_end = ((pz / CHUNK_SIZE_BYTES as u64) + 1)
+                            .saturating_mul(CHUNK_SIZE_BYTES as u64);
+                        let mask_start = pz.max(file_off);
+                        let mask_end = (file_off + step as u64).min(pz_chunk_end);
+                        if mask_end > mask_start {
+                            let from = done + (mask_start - file_off) as usize;
+                            let to = done + (mask_end - file_off) as usize;
+                            if let Some(ref mut out) = fallback_out {
+                                out[from..to].fill(0);
+                            } else {
+                                dst.zero_volatile(from, to - from)?;
+                            }
+                        }
+                    }
+                    done += step;
+                    continue;
+                }
+
+                let key = L1BlockKey {
+                    inode_id: ino,
+                    data_generation: handle.open_data_generation,
+                    chunk_idx,
+                    block_idx,
+                };
+                if let Some(hit) = l1.get_block(key) {
+                    let avail = hit.len().saturating_sub(in_block_off).min(step);
+                    if let Some(ref mut out) = fallback_out {
+                        if avail > 0 {
+                            out[done..done + avail]
+                                .copy_from_slice(&hit[in_block_off..in_block_off + avail]);
+                        }
+                        if avail < step {
+                            out[done + avail..done + step].fill(0);
+                        }
+                    } else {
+                        if avail > 0 {
+                            dst.write_volatile_from(
+                                done,
+                                &hit[in_block_off..in_block_off + avail],
+                            )?;
+                        }
+                        if avail < step {
+                            dst.zero_volatile(done + avail, step - avail)?;
+                        }
+                    }
+                    done += step;
+                    continue;
+                }
+
+                // L1 miss: compute full valid block length for cache-consistent population.
+                let block_file_start =
+                    u64::from(chunk_idx) * CHUNK_SIZE_BYTES as u64 + block_in_chunk_off as u64;
+                let block_valid_len = file_size
+                    .saturating_sub(block_file_start)
+                    .min(L1_BLOCK_SIZE_BYTES as u64) as usize;
+                let is_full_block_window = in_block_off == 0 && step == block_valid_len;
+
+                if let Some(ref mut out) = fallback_out {
+                    let mut fetched = file_io::read_chunk_with_refresh(
+                        &self.router,
+                        &self.pool,
+                        &handle.open_attr,
+                        &handle.open_fence,
+                        chunk_idx,
+                        block_in_chunk_off as u32,
+                        block_valid_len as u32,
+                    )
+                    .await?;
+                    if fetched.len() < block_valid_len {
+                        fetched.resize(block_valid_len, 0);
+                    }
+                    if !fetched.is_empty()
+                        && self.session.local_writer_count(ino) == 0
+                        && self.coherence.last_mutation_epoch(ino) <= handle.open_coherence_epoch
+                    {
+                        let _ = l1.put_block(key, &fetched);
+                    }
+                    let avail = fetched.len().saturating_sub(in_block_off).min(step);
+                    if avail > 0 {
+                        out[done..done + avail]
+                            .copy_from_slice(&fetched[in_block_off..in_block_off + avail]);
+                    }
+                    done += step;
+                    continue;
+                }
+
+                let sub_dst = dst.subslice(done, step)?;
+                match file_io::read_chunk_into_dma_with_refresh(
+                    &self.router,
+                    &self.pool,
+                    &handle.open_attr,
+                    &handle.open_fence,
+                    chunk_idx,
+                    chunk_off,
+                    sub_dst.clone(),
+                )
+                .await?
+                {
+                    DmaReadOutcome::DirectInPlace(got) => {
+                        if got < step {
+                            dst.zero_volatile(done + got, step - got)?;
+                        }
+                        if is_full_block_window
+                            && step > 0
+                            && !sub_dst.has_unfenced_peers()
+                            && self.session.local_writer_count(ino) == 0
+                            && self.coherence.last_mutation_epoch(ino)
+                                <= handle.open_coherence_epoch
+                        {
+                            let block_bytes = sub_dst.to_vec_volatile();
+                            let _ = l1.put_block(key, &block_bytes);
+                        }
+                    }
+                    DmaReadOutcome::FallbackBytes(mut got) => {
+                        let mut out = vec![0u8; total];
+                        if done > 0 {
+                            dst.read_volatile_into(0, &mut out[..done])?;
+                        }
+                        let copy_len = got.len().min(step);
+                        out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                        if is_full_block_window
+                            && step > 0
+                            && self.session.local_writer_count(ino) == 0
+                            && self.coherence.last_mutation_epoch(ino)
+                                <= handle.open_coherence_epoch
+                        {
+                            if got.len() < step {
+                                got.resize(step, 0);
+                            }
+                            let _ = l1.put_block(key, &got[..step]);
+                        }
+                        fallback_out = Some(out);
+                    }
+                }
+                done += step;
+            }
+            Ok(())
+        }
+        .await;
+
+        let drain_res = file_io::drain_unfenced_if_direct_sdk(self.router.transport(), &dst).await;
+        loop_res?;
+        drain_res?;
+        match fallback_out {
+            Some(bytes) => Ok(DmaReadOutcome::FallbackBytes(bytes)),
+            None => Ok(DmaReadOutcome::DirectInPlace(total)),
+        }
+    }
+
+    /// Zero-copy DMA read landing bytes directly into `dst` (`/dev/shm` Read slab) on the primary
+    /// replica path with `0` intermediate `Vec<u8>` copies (`ADR-0004`, `ADR-0015`).
+    pub async fn pread_into_dma(
+        &self,
+        inode_id: InodeId,
+        offset: u64,
+        dst: ExternalRmaSlice,
+    ) -> Result<DmaReadOutcome> {
+        if dst.is_empty() {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
+        if let Some(st) = self.session.get_inode_state(inode_id)
+            && let Some(ref buf) = st.buffered_small
+        {
+            let start = (offset as usize).min(buf.len());
+            let end = (offset as usize).saturating_add(dst.len()).min(buf.len());
+            if end > start {
+                dst.write_volatile_from(0, &buf[start..end])?;
+            }
+            return Ok(DmaReadOutcome::DirectInPlace(end - start));
+        }
+
+        let ga = self.getattr(inode_id).await?;
+        let attr = ga.attr;
+        let fence = ga.truncate_fence;
+
+        let effective_size = match self.session.get_inode_state(inode_id) {
+            Some(local) if local.attr.truncate_seq == attr.truncate_seq => {
+                attr.size.max(local.persisted_size)
+            }
+            _ => attr.size,
+        };
+
+        if offset >= effective_size {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
+        let read_end = offset.saturating_add(dst.len() as u64).min(effective_size);
+        let total = (read_end - offset) as usize;
+
+        let mut fallback_out: Option<Vec<u8>> = None;
+        let mut done = 0usize;
+        let loop_res: Result<()> = async {
+            while done < total {
+                let file_off = offset + done as u64;
+                let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
+                let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
+                let step = (total - done).min(CHUNK_SIZE_BYTES - chunk_off as usize);
+
+                if !attr.alloc_map.is_allocated(chunk_idx) {
+                    if let Some(ref mut out) = fallback_out {
+                        out[done..done + step].fill(0);
+                    } else {
+                        dst.zero_volatile(done, step)?;
+                    }
+                    done += step;
+                    continue;
+                }
+
+                if let Some(ref mut out) = fallback_out {
+                    let got = file_io::read_chunk_with_refresh(
+                        &self.router,
+                        &self.pool,
+                        &attr,
+                        &fence,
+                        chunk_idx,
+                        chunk_off,
+                        step as u32,
+                    )
+                    .await?;
+                    let copy_len = got.len().min(step);
+                    out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                    done += step;
+                    continue;
+                }
+
+                let sub_dst = dst.subslice(done, step)?;
+                match file_io::read_chunk_into_dma_with_refresh(
+                    &self.router,
+                    &self.pool,
+                    &attr,
+                    &fence,
+                    chunk_idx,
+                    chunk_off,
+                    sub_dst,
+                )
+                .await?
+                {
+                    DmaReadOutcome::DirectInPlace(got) => {
+                        if got < step {
+                            dst.zero_volatile(done + got, step - got)?;
+                        }
+                    }
+                    DmaReadOutcome::FallbackBytes(got) => {
+                        let mut out = vec![0u8; total];
+                        if done > 0 {
+                            dst.read_volatile_into(0, &mut out[..done])?;
+                        }
+                        let copy_len = got.len().min(step);
+                        out[done..done + copy_len].copy_from_slice(&got[..copy_len]);
+                        fallback_out = Some(out);
+                    }
+                }
+                done += step;
+            }
+
+            if let Some(pz) = fence.pending_zero_offset {
+                let pz_chunk_end =
+                    ((pz / CHUNK_SIZE_BYTES as u64) + 1).saturating_mul(CHUNK_SIZE_BYTES as u64);
+                let mask_start = pz.max(offset);
+                let mask_end = read_end.min(pz_chunk_end);
+                if mask_end > mask_start {
+                    let from = (mask_start - offset) as usize;
+                    let to = (mask_end - offset) as usize;
+                    if let Some(ref mut out) = fallback_out {
+                        out[from..to].fill(0);
+                    } else {
+                        dst.zero_volatile(from, to - from)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let drain_res = file_io::drain_unfenced_if_direct_sdk(self.router.transport(), &dst).await;
+        loop_res?;
+        drain_res?;
+        match fallback_out {
+            Some(bytes) => Ok(DmaReadOutcome::FallbackBytes(bytes)),
+            None => Ok(DmaReadOutcome::DirectInPlace(total)),
+        }
+    }
+
+    /// Zero-copy DMA sealed snapshot read (used by `UsrbioClientBridge` for handleless reads).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pread_sealed_with_l1_into_dma(
+        &self,
+        attr: &InodeAttr,
+        fence: &InodeTruncateFence,
+        writer_count: u32,
+        snapshot_coherence_epoch: u64,
+        offset: u64,
+        dst: ExternalRmaSlice,
+    ) -> Result<DmaReadOutcome> {
+        let synthetic_fh = FileHandle {
+            inode_id: attr.inode_id,
+            handle_id: 0,
+            writable: false,
+            write_mode: WriteBufferMode::None,
+            open_data_generation: attr.data_generation,
+            open_writer_count: writer_count,
+            open_coherence_epoch: snapshot_coherence_epoch,
+            open_attr: attr.clone(),
+            open_fence: fence.clone(),
+        };
+        self.pread_handle_into_dma(&synthetic_fh, offset, dst).await
     }
 
     // =========================================================================
