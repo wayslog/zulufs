@@ -2827,6 +2827,7 @@ dependencies = [
 name = "zulufs-usrbio"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "libc",
  "parking_lot",
  "serde",
