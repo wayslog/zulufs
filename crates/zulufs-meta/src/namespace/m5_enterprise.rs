@@ -303,6 +303,66 @@ pub(crate) fn stage_aborted_split_epochs<B: KvWriteBatch>(
     Ok(())
 }
 
+pub(crate) async fn load_home_displaced_partitions<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    dir_ino: InodeId,
+) -> Result<Vec<zulufs_common::DirectoryPartitionRange>> {
+    match kv
+        .get(cfs.state_cf, &encode_ino_key3(b"DP/", dir_ino))
+        .await?
+    {
+        Some(raw) => Ok(zulufs_common::decode_compact(&raw).unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn stage_home_displaced_partitions<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    dir_ino: InodeId,
+    ranges: &Vec<zulufs_common::DirectoryPartitionRange>,
+) -> Result<()> {
+    let key = encode_ino_key3(b"DP/", dir_ino);
+    if ranges.is_empty() {
+        batch.delete(cfs.state_cf, &key);
+    } else {
+        let raw = zulufs_common::encode_compact(ranges)?;
+        batch.put(cfs.state_cf, &key, &raw);
+    }
+    Ok(())
+}
+
+pub(crate) async fn load_home_pending_split_aborts<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    dir_ino: InodeId,
+) -> Result<Vec<(HomeShardId, u16, u16, u64)>> {
+    match kv
+        .get(cfs.state_cf, &encode_ino_key3(b"DH/", dir_ino))
+        .await?
+    {
+        Some(raw) => Ok(zulufs_common::decode_compact(&raw).unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn stage_home_pending_split_aborts<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    dir_ino: InodeId,
+    aborts: &Vec<(HomeShardId, u16, u16, u64)>,
+) -> Result<()> {
+    let key = encode_ino_key3(b"DH/", dir_ino);
+    if aborts.is_empty() {
+        batch.delete(cfs.state_cf, &key);
+    } else {
+        let raw = zulufs_common::encode_compact(aborts)?;
+        batch.put(cfs.state_cf, &key, &raw);
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn encode_quota_grant_needed(qroot: InodeId, def_bytes: u64, def_inodes: u64) -> String {
     format!(
@@ -614,6 +674,8 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DQ/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DA/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"DP/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"DH/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
     if dir_ino.home_shard() == self_shard {
@@ -1503,8 +1565,11 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         CrossShardOutboxOp::UpdateDirParent {
             dir_ino,
             new_parent,
+            expected_old_parent,
         } => {
-            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
+                && expected_old_parent.is_none_or(|exp| dm.parent_ino == exp)
+            {
                 dm.parent_ino = new_parent;
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
             }
@@ -1513,11 +1578,12 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             dir_ino,
             old_range_start,
             old_range_end,
-            new_left,
-            new_right,
+            mut new_left,
+            mut new_right,
         } => {
             if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
                 let self_shard = fsm.config().home_shard;
+                let is_home = self_shard == dir_ino.home_shard();
                 let valid_geometry = old_range_start <= old_range_end
                     && new_left.start_hash == old_range_start
                     && new_left.start_hash <= new_left.end_hash
@@ -1556,13 +1622,79 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                     && has_source_owner
                     && all_valid_predecessors
                 {
-                    // Replace `[old_range_start..=old_range_end]` strictly without ever creating
-                    // overlapping partition intervals (`R5 Blocking 2`).
-                    dm.partitions
-                        .retain(|p| p.end_hash < old_range_start || p.start_hash > old_range_end);
-                    dm.partitions.push(new_left);
-                    dm.partitions.push(new_right);
-                    dm.partitions.sort_by_key(|p| p.start_hash);
+                    if is_home {
+                        let mut pending_aborts =
+                            load_home_pending_split_aborts(kv, cfs, dir_ino).await?;
+                        if !pending_aborts.is_empty() {
+                            for part in [&mut new_left, &mut new_right] {
+                                for &(ab_owner, ab_s, ab_e, ab_ep) in &pending_aborts {
+                                    if ab_owner == part.owner_shard
+                                        && ab_s <= part.end_hash
+                                        && ab_e >= part.start_hash
+                                        && ab_ep > part.partition_epoch
+                                    {
+                                        part.partition_epoch = ab_ep;
+                                    }
+                                }
+                            }
+                        }
+                        // Replace `[old_range_start..=old_range_end]` strictly without ever creating
+                        // overlapping partition intervals (`R5 Blocking 2`).
+                        dm.partitions.retain(|p| {
+                            p.end_hash < old_range_start || p.start_hash > old_range_end
+                        });
+                        dm.partitions.push(new_left);
+                        dm.partitions.push(new_right);
+                        dm.partitions.sort_by_key(|p| p.start_hash);
+
+                        if !pending_aborts.is_empty() {
+                            let prev_ab_len = pending_aborts.len();
+                            pending_aborts.retain(|&(ab_owner, ab_s, ab_e, ab_ep)| {
+                                let mut rem = vec![(ab_s, ab_e)];
+                                for p in &dm.partitions {
+                                    if (p.owner_shard == ab_owner && p.partition_epoch >= ab_ep)
+                                        || p.partition_epoch > ab_ep
+                                    {
+                                        rem = subtract_u16_range(rem, p.start_hash, p.end_hash);
+                                    }
+                                }
+                                !rem.is_empty()
+                            });
+                            if pending_aborts.len() != prev_ab_len {
+                                stage_home_pending_split_aborts(
+                                    cfs,
+                                    batch,
+                                    dir_ino,
+                                    &pending_aborts,
+                                )?;
+                            }
+                        }
+
+                        let mut displaced =
+                            load_home_displaced_partitions(kv, cfs, dir_ino).await?;
+                        if !displaced.is_empty() {
+                            let prev_disp_len = displaced.len();
+                            displaced.retain(|orig| {
+                                !(orig.start_hash <= old_range_end
+                                    && orig.end_hash >= old_range_start)
+                                    && dm.partitions.iter().any(|p| {
+                                        p.owner_shard == self_shard
+                                            && p.start_hash <= orig.end_hash
+                                            && p.end_hash >= orig.start_hash
+                                    })
+                            });
+                            if displaced.len() != prev_disp_len {
+                                stage_home_displaced_partitions(cfs, batch, dir_ino, &displaced)?;
+                            }
+                        }
+                    } else {
+                        dm.partitions.retain(|p| {
+                            p.end_hash < old_range_start || p.start_hash > old_range_end
+                        });
+                        dm.partitions.push(new_left);
+                        dm.partitions.push(new_right);
+                        dm.partitions.sort_by_key(|p| p.start_hash);
+                    }
                     if dm.staging_partition.is_some_and(|sp| {
                         sp.start_hash == new_right.start_hash && sp.end_hash == new_right.end_hash
                     }) {
@@ -1749,6 +1881,12 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                     }
                 }
 
+                let mut displaced = if is_home {
+                    load_home_displaced_partitions(kv, cfs, dir_ino).await?
+                } else {
+                    Vec::new()
+                };
+                let mut reverted_from_self: Vec<(HomeShardId, u16, u16)> = Vec::new();
                 let mut rebuilt: Vec<zulufs_common::DirectoryPartitionRange> =
                     Vec::with_capacity(dm.partitions.len() + 2);
                 for mut p in dm.partitions.drain(..) {
@@ -1758,17 +1896,33 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                         && p.end_hash >= start_hash
                     {
                         dm_changed = true;
+                        let sub_s = p.start_hash.max(start_hash);
+                        let sub_e = p.end_hash.min(end_hash);
                         if p.start_hash < start_hash {
                             let mut left = p;
                             left.end_hash = start_hash - 1;
                             rebuilt.push(left);
                         }
                         if is_home {
+                            let (eff_owner, eff_ep) = if let Some(orig) = displaced
+                                .iter()
+                                .find(|o| o.start_hash <= sub_s && o.end_hash >= sub_e)
+                                && orig.owner_shard != restore_owner_shard
+                            {
+                                // Predecessor's `UpdateDirPartitionTable` transferring ownership to
+                                // `restore_owner_shard` has not arrived yet: restore to `orig` so
+                                // `all_valid_predecessors` stays valid and buffer `shipped_epoch`
+                                // in `b"DH/{dir_ino}"` below!
+                                (orig.owner_shard, orig.partition_epoch)
+                            } else {
+                                (restore_owner_shard, p.partition_epoch.max(shipped_epoch))
+                            };
+                            reverted_from_self.push((eff_owner, sub_s, sub_e));
                             rebuilt.push(zulufs_common::DirectoryPartitionRange {
-                                start_hash: p.start_hash.max(start_hash),
-                                end_hash: p.end_hash.min(end_hash),
-                                owner_shard: restore_owner_shard,
-                                partition_epoch: p.partition_epoch.max(shipped_epoch),
+                                start_hash: sub_s,
+                                end_hash: sub_e,
+                                owner_shard: eff_owner,
+                                partition_epoch: eff_ep,
                             });
                         }
                         if p.end_hash > end_hash {
@@ -1792,21 +1946,93 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 }
                 rebuilt.sort_by_key(|p| p.start_hash);
                 if is_home {
-                    let mut merged: Vec<zulufs_common::DirectoryPartitionRange> =
-                        Vec::with_capacity(rebuilt.len());
-                    for p in rebuilt {
-                        if let Some(last) = merged.last_mut()
-                            && last.owner_shard == restore_owner_shard
-                            && p.owner_shard == restore_owner_shard
-                            && last.end_hash.checked_add(1) == Some(p.start_hash)
-                        {
-                            last.end_hash = p.end_hash;
-                            last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
-                        } else {
-                            merged.push(p);
+                    if !reverted_from_self.is_empty() {
+                        let mut merged: Vec<zulufs_common::DirectoryPartitionRange> =
+                            Vec::with_capacity(rebuilt.len());
+                        for p in rebuilt {
+                            let can_coalesce = if let Some(last) = merged.last() {
+                                last.owner_shard != self_shard
+                                    && last.owner_shard == p.owner_shard
+                                    && last.end_hash.checked_add(1) == Some(p.start_hash)
+                                    && if !displaced.is_empty() {
+                                        displaced.iter().any(|orig| {
+                                            orig.owner_shard == p.owner_shard
+                                                && last.start_hash >= orig.start_hash
+                                                && p.end_hash <= orig.end_hash
+                                        })
+                                    } else {
+                                        reverted_from_self.iter().any(|&(ro, rs, re)| {
+                                            ro == p.owner_shard
+                                                && (last.end_hash + 1 == rs
+                                                    || re.checked_add(1) == Some(p.start_hash))
+                                        })
+                                    }
+                            } else {
+                                false
+                            };
+                            if can_coalesce {
+                                let last = merged.last_mut().unwrap();
+                                last.end_hash = p.end_hash;
+                                last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
+                            } else {
+                                merged.push(p);
+                            }
+                        }
+                        dm.partitions = merged;
+                    } else {
+                        dm.partitions = rebuilt;
+                    }
+
+                    if !displaced.is_empty() {
+                        let prev_disp_len = displaced.len();
+                        displaced.retain(|orig| {
+                            dm.partitions.iter().any(|p| {
+                                p.owner_shard == self_shard
+                                    && p.start_hash <= orig.end_hash
+                                    && p.end_hash >= orig.start_hash
+                            })
+                        });
+                        if displaced.len() != prev_disp_len {
+                            stage_home_displaced_partitions(cfs, batch, dir_ino, &displaced)?;
                         }
                     }
-                    dm.partitions = merged;
+
+                    if restore_owner_shard != self_shard {
+                        let mut unapplied = vec![(start_hash, end_hash)];
+                        for p in &dm.partitions {
+                            if (p.owner_shard == restore_owner_shard
+                                && p.partition_epoch >= shipped_epoch)
+                                || p.partition_epoch > shipped_epoch
+                            {
+                                unapplied = subtract_u16_range(unapplied, p.start_hash, p.end_hash);
+                            }
+                        }
+                        if !unapplied.is_empty() {
+                            let mut pending_aborts =
+                                load_home_pending_split_aborts(kv, cfs, dir_ino).await?;
+                            for &(us, ue) in &unapplied {
+                                if let Some(existing) =
+                                    pending_aborts.iter_mut().find(|(sh, s, e, _)| {
+                                        *sh == restore_owner_shard && *s == us && *e == ue
+                                    })
+                                {
+                                    existing.3 = existing.3.max(shipped_epoch);
+                                } else {
+                                    if pending_aborts.len() >= 64 {
+                                        pending_aborts.remove(0);
+                                    }
+                                    pending_aborts.push((
+                                        restore_owner_shard,
+                                        us,
+                                        ue,
+                                        shipped_epoch,
+                                    ));
+                                }
+                            }
+                            stage_home_pending_split_aborts(cfs, batch, dir_ino, &pending_aborts)?;
+                        }
+                    }
+
                     if dm_changed {
                         fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
                     }

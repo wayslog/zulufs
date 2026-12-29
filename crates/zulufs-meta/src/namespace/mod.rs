@@ -1432,8 +1432,40 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             && req.src_parent.home_shard() == self_shard
             && req.dst_parent.home_shard() == self_shard
         {
-            let _ = self.propose_quota_aware(NamespaceCmd::Rename(req)).await?;
-            return Ok(());
+            let src_home_local = self
+                .kv
+                .get_dentry(
+                    self.cfs.dir_cf,
+                    req.src_parent,
+                    src_h16,
+                    req.src_name.as_bytes(),
+                )
+                .await?
+                .is_none_or(|d| d.inode_id.home_shard() == self_shard);
+            let dst_home_local = self
+                .kv
+                .get_dentry(
+                    self.cfs.dir_cf,
+                    req.dst_parent,
+                    dst_h16,
+                    req.dst_name.as_bytes(),
+                )
+                .await?
+                .is_none_or(|d| d.inode_id.home_shard() == self_shard);
+            if src_home_local && dst_home_local {
+                match self
+                    .propose_quota_aware(NamespaceCmd::Rename(req.clone()))
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
+                        // Fall through: either re-validates partition writability (returning
+                        // `StaleDirPartitionEpoch` on a real split) or executes the cross-shard
+                        // `RenameIntent` saga if a remote-home inode raced into `src`/`dst`.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         if src_dm.quota_root_ino != dst_dm.quota_root_ino {
@@ -1738,6 +1770,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     op: zulufs_common::CrossShardOutboxOp::UpdateDirParent {
                         dir_ino: src_entry.inode_id,
                         new_parent: req.dst_parent,
+                        expected_old_parent: None,
                     },
                 },
                 sender_acked_watermark: wm,
@@ -4855,7 +4888,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::CrossShardRenameCommit(req))
             .await?;
-        zulufs_common::decode_compact(&raw)
+        let resp: zulufs_common::CrossShardRenameCommitResp = zulufs_common::decode_compact(&raw)?;
+        if resp.overwritten.is_some() {
+            self.flush_pending_outbox_best_effort().await;
+        }
+        Ok(resp)
     }
 
     pub async fn run_outbox_delivery_pass(&self) -> zulufs_common::Result<usize> {
@@ -5154,6 +5191,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     op: zulufs_common::CrossShardOutboxOp::UpdateDirParent {
                                         dir_ino: intent.moved_inode,
                                         new_parent: intent.dst_parent,
+                                        expected_old_parent: Some(intent.src_parent),
                                     },
                                 },
                                 sender_acked_watermark: wm,

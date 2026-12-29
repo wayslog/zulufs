@@ -12014,3 +12014,536 @@ async fn chained_dir_rename_sweep_outbox_per_target_fifo_link_abort_fence_and_ho
     srv_s1.shutdown().await;
     srv.shutdown().await;
 }
+
+/// Regression coverage for:
+/// 1. `dir_ino.home_shard()` displaced-owner tracking (`b"DP/"`) when a full remote partition
+///    `[0x8000..=0xFFFF]` (`Shard 1`) is pre-installed onto `Shard 0` next to an adjacent `[0x4000..=0x7FFF]`
+///    owned by `Shard 2`, and then superseded by a narrower retry `[0xC000..=0xFFFF]` (reverting
+///    `[0x8000..=0xBFFF]` back to `Shard 1`, NEVER neighbor `Shard 2`).
+/// 2. Crashed cross-shard directory rename `A/d -> B/d1` followed by intra-directory `B/d1 -> B/d2`
+///    (both `d` born on `Shard 1` and `d` born on `Shard 0`) + expired `RenameIntent` sweep +
+///    cycle detection + `UpdateDirParent` `expected_old_parent` CAS.
+/// 3. Renaming and overwriting remote-home files inside local-partition directories without false
+///    `EntryNotFound` and with immediate `DirQuota` reclamation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn displaced_home_partition_revert_intradir_rename_parent_cas_and_remote_home_local_rename() {
+    use zulufs_common::{DirectoryPartitionRange, FileType, InstallPartitionEntriesReq};
+    use zulufs_meta::namespace::types::{
+        PREFIX_RENAME_INTENT, RenameIntentRecord, encode_ino_key3,
+    };
+
+    let srv = start_manual_sweep_meta(&[0, 1, 2], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let _s2 = srv.namespace_shard(HomeShardId(2)).unwrap();
+
+    // --- 1) Displaced home partition (`b"DP/"`) revert preserves exact remote owner (`Shard 1`, NOT `Shard 2`) ---
+    let dp_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "displaced_home_owner_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // `[0x8000..=0xFFFF]` -> `Shard 1`, `[0x4000..=0x7FFF]` -> `Shard 2`:
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dp_dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dp_dir,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+
+    // Pre-install full `[0x8000..=0xFFFF]` (`owner = Shard 0, ep = 6, final_batch = true`) onto `Shard 0`,
+    // then supersede with narrower `[0xC000..=0xFFFF]` (`ep = 8, final_batch = true`):
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: dp_dir,
+        parent_ino: InodeId::ROOT,
+        partition: DirectoryPartitionRange::new(0x8000, 0xFFFF, HomeShardId(0), 6).unwrap(),
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    assert!(
+        srv.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"DP/", dp_dir))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let dm_reverted = s0
+        .install_partition_entries(InstallPartitionEntriesReq {
+            dir_ino: dp_dir,
+            parent_ino: InodeId::ROOT,
+            partition: DirectoryPartitionRange::new(0xC000, 0xFFFF, HomeShardId(0), 8).unwrap(),
+            quota_root_ino: None,
+            entries: Vec::new(),
+            append_batch: false,
+            final_batch: true,
+        })
+        .await
+        .unwrap();
+    let mid_part = dm_reverted
+        .partitions
+        .iter()
+        .find(|p| p.start_hash == 0x8000 && p.end_hash == 0xBFFF)
+        .copied()
+        .expect("[0x8000..=0xBFFF] must be restored as its own partition");
+    assert_eq!(
+        mid_part.owner_shard,
+        HomeShardId(1),
+        "superseded pre-install must restore [0x8000..=0xBFFF] to displaced owner Shard 1, NOT neighbor Shard 2"
+    );
+    assert!(
+        dm_reverted.partitions.iter().any(|p| {
+            p.start_hash == 0x4000 && p.end_hash == 0x7FFF && p.owner_shard == HomeShardId(2)
+        }),
+        "[0x4000..=0x7FFF] owned by Shard 2 must remain untouched"
+    );
+
+    // --- 2) Crashed `A/d -> B/d1` followed by intra-directory `B/d1 -> B/d2` + sweep + cycle guard
+    //        (for BOTH `d` born on `Shard 1` AND `d` born on `Shard 0`) + `UpdateDirParent` CAS ---
+    let root_s1_host = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "s1_birth_host".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: root_s1_host,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    for (case_idx, birth_on_s1) in [(0usize, true), (1usize, false)] {
+        let dir_a = s0
+            .mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name: format!("intra_rn_a_{case_idx}"),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id;
+        // `dir_b` is born on `Shard 1` (`dir_b.home_shard() == Shard 1`, unsplit on `Shard 1`!):
+        let dir_b = s1
+            .mkdir(MkdirReq {
+                parent: root_s1_host,
+                name: format!("intra_rn_b_{case_idx}"),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id;
+        assert_eq!(dir_b.home_shard(), HomeShardId(1));
+
+        let moving_d = if birth_on_s1 {
+            let d = s1
+                .mkdir(MkdirReq {
+                    parent: root_s1_host,
+                    name: format!("d_born_s1_{case_idx}"),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                })
+                .await
+                .unwrap()
+                .attr
+                .inode_id;
+            s1.rename(RenameReq {
+                src_parent: root_s1_host,
+                src_name: format!("d_born_s1_{case_idx}"),
+                dst_parent: dir_a,
+                dst_name: "d".into(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(d.home_shard(), HomeShardId(1));
+            d
+        } else {
+            let d = s0
+                .mkdir(MkdirReq {
+                    parent: dir_a,
+                    name: "d".into(),
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                })
+                .await
+                .unwrap()
+                .attr
+                .inode_id;
+            assert_eq!(d.home_shard(), HomeShardId(0));
+            d
+        };
+        let d_home_ns = srv.namespace_shard(moving_d.home_shard()).unwrap();
+        assert_eq!(
+            d_home_ns
+                .get_dir_meta(GetDirMetaReq { dir_ino: moving_d })
+                .await
+                .unwrap()
+                .dir_meta
+                .parent_ino,
+            dir_a
+        );
+
+        // Simulate crashed Rename 1 (`A/d -> B/d1`): `InstallDst` committed on `Shard 1`, crashed
+        // before `RemoveSrc` and before `UpdateDirParent` (`moving_d.parent_ino` is STILL `dir_a`!).
+        let crashed_intent_id = (1u64 << 47) | (960_100 + case_idx as u64);
+        s0.raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::RecordRenameIntent(
+                    RenameIntentRecord {
+                        intent_id: crashed_intent_id,
+                        src_parent: dir_a,
+                        src_name: "d".into(),
+                        src_partition_shard: HomeShardId(0),
+                        dst_parent: dir_b,
+                        dst_name: "d1".into(),
+                        dst_partition_shard: HomeShardId(1),
+                        moved_inode: moving_d,
+                        moved_file_type: FileType::Directory,
+                        expires_at_ms: 1,
+                    },
+                ))
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        s1.cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: crashed_intent_id,
+                dst_parent: dir_b,
+                dst_name: "d1".into(),
+                entry: DirEntry {
+                    inode_id: moving_d,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"d1"),
+                },
+            },
+        })
+        .await
+        .unwrap();
+
+        // Foreground intra-directory Rename 2 (`B/d1 -> B/d2`) on `Shard 1`:
+        s1.rename(RenameReq {
+            src_parent: dir_b,
+            src_name: "d1".into(),
+            dst_parent: dir_b,
+            dst_name: "d2".into(),
+        })
+        .await
+        .expect(
+            "intra-directory rename B/d1 -> B/d2 must succeed for both local and remote-home dirs",
+        );
+
+        // Sweep expired `crashed_intent_id` on `Shard 0`:
+        let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+        assert!(
+            srv.kv()
+                .scan_prefix(s0.cfs().state_cf, PREFIX_RENAME_INTENT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            d_home_ns
+                .get_dir_meta(GetDirMetaReq { dir_ino: moving_d })
+                .await
+                .unwrap()
+                .dir_meta
+                .parent_ino,
+            dir_b,
+            "moving_d.parent_ino must converge to dir_b after A/d -> B/d1 crash + B/d1 -> B/d2 + sweep"
+        );
+
+        // Attempting to move `dir_b` inside its own child `moving_d` MUST be rejected as a cycle!
+        let cycle_err = s1
+            .rename(RenameReq {
+                src_parent: root_s1_host,
+                src_name: format!("intra_rn_b_{case_idx}"),
+                dst_parent: moving_d,
+                dst_name: "illegal_cycle".into(),
+            })
+            .await
+            .expect_err("renaming B into B/d2/illegal_cycle must be rejected by cycle check");
+        assert!(matches!(cycle_err, ZulufsError::InvalidArgument(_)));
+
+        // Direct `UpdateDirParent` CAS (`expected_old_parent: Some(dir_a)`) must be a no-op now that
+        // `parent_ino == dir_b != dir_a`!
+        let fake_c = s0
+            .mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name: format!("cas_guard_c_{case_idx}"),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id;
+        d_home_ns
+            .apply_outbox_op(ApplyOutboxOpReq {
+                item: CrossShardOutboxItem {
+                    op_id: (1u64 << 48) | (960_500 + case_idx as u64),
+                    target_shard: moving_d.home_shard(),
+                    op: CrossShardOutboxOp::UpdateDirParent {
+                        dir_ino: moving_d,
+                        new_parent: fake_c,
+                        expected_old_parent: Some(dir_a),
+                    },
+                },
+                sender_acked_watermark: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            d_home_ns
+                .get_dir_meta(GetDirMetaReq { dir_ino: moving_d })
+                .await
+                .unwrap()
+                .dir_meta
+                .parent_ino,
+            dir_b,
+            "UpdateDirParent with mismatched expected_old_parent CAS must not clobber parent_ino"
+        );
+    }
+
+    // --- 3) Remote-home regular file renamed & overwritten inside local-partition directories under `DirQuota` ---
+    let qroot_rn = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "remote_home_local_rn_qroot".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot_rn,
+        max_bytes: 10_000,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let s1_sub = s0
+        .mkdir(MkdirReq {
+            parent: qroot_rn,
+            name: "s1_sub".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: s1_sub,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let local_a = s0
+        .mkdir(MkdirReq {
+            parent: qroot_rn,
+            name: "local_a".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let local_c = s0
+        .mkdir(MkdirReq {
+            parent: qroot_rn,
+            name: "local_c".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+
+    // Create `remote_f` (`6_000` bytes) born on `Shard 1`, move into `local_a` (`Shard 0`):
+    let remote_f = s1
+        .create(CreateReq {
+            parent: s1_sub,
+            name: "born_s1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9610,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(remote_f.inode_id.home_shard(), HomeShardId(1));
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: remote_f.inode_id,
+        session_id: 9610,
+        min_size: 6_000,
+        observed_truncate_seq: remote_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: remote_f.inode_id,
+        session_id: 9610,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: remote_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.rename(RenameReq {
+        src_parent: s1_sub,
+        src_name: "born_s1.bin".into(),
+        dst_parent: local_a,
+        dst_name: "remote_f.bin".into(),
+    })
+    .await
+    .unwrap();
+
+    // Rename `local_a/remote_f.bin -> local_a/remote_f2.bin -> local_c/remote_f2.bin` on `Shard 0`:
+    s0.rename(RenameReq {
+        src_parent: local_a,
+        src_name: "remote_f.bin".into(),
+        dst_parent: local_a,
+        dst_name: "remote_f2.bin".into(),
+    })
+    .await
+    .expect("renaming remote-home file within Shard 0 directory must succeed");
+    s0.rename(RenameReq {
+        src_parent: local_a,
+        src_name: "remote_f2.bin".into(),
+        dst_parent: local_c,
+        dst_name: "remote_f2.bin".into(),
+    })
+    .await
+    .expect("renaming remote-home file across Shard 0 directories must succeed");
+
+    // Create `local_c/replacement.bin` (`4_000` bytes on `Shard 0`), overwrite `local_c/remote_f2.bin`,
+    // and verify `6_000` bytes from `remote_f` are freed so a subsequent `5_000`-byte write fits in `10_000`!
+    let repl_f = s0
+        .create(CreateReq {
+            parent: local_c,
+            name: "replacement.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9611,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: repl_f.inode_id,
+        session_id: 9611,
+        min_size: 4_000,
+        observed_truncate_seq: repl_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: repl_f.inode_id,
+        session_id: 9611,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: repl_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    s0.rename(RenameReq {
+        src_parent: local_c,
+        src_name: "replacement.bin".into(),
+        dst_parent: local_c,
+        dst_name: "remote_f2.bin".into(),
+    })
+    .await
+    .expect("overwriting remote-home destination file inside Shard 0 directory must succeed");
+
+    let after_ow = s0
+        .create(CreateReq {
+            parent: local_c,
+            name: "post_overwrite_fit.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9612,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: after_ow.inode_id,
+        session_id: 9612,
+        min_size: 5_000,
+        observed_truncate_seq: after_ow.truncate_seq,
+    })
+    .await
+    .expect("overwritten remote-home file quota must be reclaimed without EDQUOT");
+    s0.close_file(CloseFileReq {
+        inode_id: after_ow.inode_id,
+        session_id: 9612,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: after_ow.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    srv.shutdown().await;
+}

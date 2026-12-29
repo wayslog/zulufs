@@ -445,6 +445,12 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     let src_attr: &mut InodeAttr = match sealed_src_override {
         Some(sa) => sa,
         None => {
+            if src_entry.inode_id.home_shard() != self_shard {
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: sp_dm.max_partition_epoch().saturating_add(1),
+                    actual: sp_dm.max_partition_epoch(),
+                });
+            }
             loaded_src_attr = fsm
                 .load_inode(kv, cfs, src_entry.inode_id)
                 .await?
@@ -508,6 +514,12 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
 
     let mut replaced_dir = false;
     if let Some(de) = dst_entry {
+        if de.inode_id.home_shard() != self_shard {
+            return Err(ZulufsError::StaleDirPartitionEpoch {
+                expected: dp_dm.max_partition_epoch().saturating_add(1),
+                actual: dp_dm.max_partition_epoch(),
+            });
+        }
         let mut dst_attr = fsm
             .load_inode(kv, cfs, de.inode_id)
             .await?
@@ -610,6 +622,14 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             p_attr.mtime_ns = now_ns;
             p_attr.ctime_ns = now_ns;
             fsm.stage_inode(cfs, batch, p_attr)?;
+        }
+        if src_attr.file_type == FileType::Directory
+            && src_entry.inode_id.home_shard() == self_shard
+            && let Some(mut moved_dm) = fsm.load_dir_meta(kv, cfs, src_entry.inode_id).await?
+            && moved_dm.parent_ino != req.dst_parent
+        {
+            moved_dm.parent_ino = req.dst_parent;
+            fsm.stage_dir_meta(cfs, batch, src_entry.inode_id, &moved_dm)?;
         }
         fsm.stage_dir_meta(cfs, batch, req.src_parent, &sp_dm)?;
     } else {

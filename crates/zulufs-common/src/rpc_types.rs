@@ -1792,6 +1792,7 @@ pub enum CrossShardOutboxOp {
     UpdateDirParent {
         dir_ino: InodeId,
         new_parent: InodeId,
+        expected_old_parent: Option<InodeId>,
     },
     UpdateDirPartitionTable {
         dir_ino: InodeId,

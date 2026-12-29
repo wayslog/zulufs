@@ -15,9 +15,9 @@ use crate::namespace::fsm::{NamespaceFsm, validate_name};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
     QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_aborted_split_epochs,
-    load_dir_quota, load_quota_ledger, mark_rename_dedup_done, rename_dedup_key,
-    retire_deleted_directory, retired_quota_bytes, stage_aborted_split_epochs, stage_outbox_item,
-    stage_quota_ledger,
+    load_dir_quota, load_home_displaced_partitions, load_quota_ledger, mark_rename_dedup_done,
+    rename_dedup_key, retire_deleted_directory, retired_quota_bytes, stage_aborted_split_epochs,
+    stage_home_displaced_partitions, stage_outbox_item, stage_quota_ledger,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -241,6 +241,53 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
     zulufs_common::encode_compact(&dm)
 }
 
+fn record_displaced_home_partitions(
+    self_shard: HomeShardId,
+    dm: &DirMeta,
+    new_part: DirectoryPartitionRange,
+    displaced: &mut Vec<DirectoryPartitionRange>,
+) -> bool {
+    let mut dirty = false;
+    for p in &dm.partitions {
+        if p.owner_shard != self_shard
+            && p.start_hash <= new_part.end_hash
+            && p.end_hash >= new_part.start_hash
+        {
+            let already_covered = displaced.iter().any(|orig| {
+                orig.owner_shard == p.owner_shard
+                    && orig.start_hash <= p.start_hash
+                    && orig.end_hash >= p.end_hash
+            });
+            if !already_covered {
+                displaced.retain(|orig| {
+                    !(orig.owner_shard != p.owner_shard
+                        && orig.start_hash >= p.start_hash
+                        && orig.end_hash <= p.end_hash)
+                });
+                displaced.push(*p);
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
+fn prune_displaced_home_partitions(
+    self_shard: HomeShardId,
+    dm: &DirMeta,
+    displaced: &mut Vec<DirectoryPartitionRange>,
+) -> bool {
+    let prev_len = displaced.len();
+    displaced.retain(|orig| {
+        dm.partitions.iter().any(|p| {
+            p.owner_shard == self_shard
+                && p.start_hash <= orig.end_hash
+                && p.end_hash >= orig.start_hash
+        })
+    });
+    displaced.len() != prev_len
+}
+
 fn activate_installed_partition(dm: &mut DirMeta, partition: DirectoryPartitionRange) {
     let (ns, ne) = (partition.start_hash, partition.end_hash);
     let mut rebuilt = Vec::with_capacity(dm.partitions.len() + 2);
@@ -438,7 +485,27 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             (req.partition.start_hash, req.partition.end_hash)
         };
         if req.final_batch {
+            let mut displaced = if is_dir_home {
+                load_home_displaced_partitions(kv, cfs, req.dir_ino).await?
+            } else {
+                Vec::new()
+            };
+            let mut disp_dirty = false;
+            if is_dir_home {
+                disp_dirty |= record_displaced_home_partitions(
+                    self_shard,
+                    &dm,
+                    req.partition,
+                    &mut displaced,
+                );
+            }
             activate_installed_partition(&mut dm, req.partition);
+            if is_dir_home {
+                disp_dirty |= prune_displaced_home_partitions(self_shard, &dm, &mut displaced);
+                if disp_dirty {
+                    stage_home_displaced_partitions(cfs, batch, req.dir_ino, &displaced)?;
+                }
+            }
             if !aborted_ranges.is_empty() {
                 let prev_len = aborted_ranges.len();
                 aborted_ranges.retain(|&(ab_s, ab_e, ab_ep)| {
@@ -538,6 +605,12 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         batch.delete(cfs.state_cf, &pending_qroot_key);
     }
 
+    let mut displaced = if is_dir_home {
+        load_home_displaced_partitions(kv, cfs, req.dir_ino).await?
+    } else {
+        Vec::new()
+    };
+    let mut displaced_dirty = false;
     let mut cleanup_ranges = vec![(ns, ne)];
     let mut fence_bounds = (ns, ne);
     if let Some(sp) = dm.staging_partition {
@@ -574,9 +647,10 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         // On `dir_ino.home_shard()`, `dm.installing_subrange` marks the exact subrange of any
         // earlier pre-installed cascading split whose `UpdateDirPartitionTable` / `AbortPartitionSplit`
         // has not arrived yet. Revert any superseded `< nep` pre-installed subrange back to its
-        // adjacent remote source owner so uncovered live subranges remain routable without stalling
-        // clients while `installing_subrange` fences only `(ns, ne)`.
+        // displaced remote source owner (`b"DP/{dir_ino}"`, or adjacent neighbor fallback) without
+        // ever merging distinct adjacent partitions outside the original displaced partition bounds!
         let mut reverted_any = false;
+        let mut revert_merge_bounds: Vec<(HomeShardId, u16, u16)> = Vec::new();
         let snapshot = dm.partitions.clone();
         let mut rebuilt: Vec<DirectoryPartitionRange> = Vec::with_capacity(snapshot.len() + 2);
         for p in snapshot {
@@ -588,21 +662,46 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 let sub_s = p.start_hash.max(oi_s);
                 let sub_e = p.end_hash.min(oi_e);
                 cleanup_ranges.push((sub_s, sub_e));
-                let neighbor = dm
-                    .partitions
+                let orig_target = displaced
                     .iter()
-                    .find(|q| {
-                        q.owner_shard != self_shard && q.end_hash.checked_add(1) == Some(sub_s)
+                    .find(|orig| {
+                        orig.owner_shard != self_shard
+                            && orig.start_hash <= sub_s
+                            && orig.end_hash >= sub_e
+                    })
+                    .map(|orig| {
+                        (
+                            orig.owner_shard,
+                            orig.partition_epoch,
+                            orig.start_hash,
+                            orig.end_hash,
+                        )
                     })
                     .or_else(|| {
-                        dm.partitions.iter().find(|q| {
-                            q.owner_shard != self_shard
-                                && sub_e.checked_add(1) == Some(q.start_hash)
-                        })
-                    })
-                    .map(|q| (q.owner_shard, q.partition_epoch));
-                if let Some((restore_owner, restore_ep)) = neighbor {
+                        dm.partitions
+                            .iter()
+                            .find(|q| {
+                                q.owner_shard != self_shard
+                                    && q.end_hash.checked_add(1) == Some(sub_s)
+                            })
+                            .or_else(|| {
+                                dm.partitions.iter().find(|q| {
+                                    q.owner_shard != self_shard
+                                        && sub_e.checked_add(1) == Some(q.start_hash)
+                                })
+                            })
+                            .map(|q| {
+                                (
+                                    q.owner_shard,
+                                    q.partition_epoch,
+                                    q.start_hash.min(sub_s),
+                                    q.end_hash.max(sub_e),
+                                )
+                            })
+                    });
+                if let Some((restore_owner, restore_ep, bound_s, bound_e)) = orig_target {
                     reverted_any = true;
+                    revert_merge_bounds.push((restore_owner, bound_s, bound_e));
                     if p.start_hash < sub_s {
                         let mut left = p;
                         left.end_hash = sub_s - 1;
@@ -632,11 +731,18 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             rebuilt.sort_by_key(|p| p.start_hash);
             let mut merged: Vec<DirectoryPartitionRange> = Vec::with_capacity(rebuilt.len());
             for p in rebuilt {
-                if let Some(last) = merged.last_mut()
-                    && last.owner_shard != self_shard
-                    && last.owner_shard == p.owner_shard
-                    && last.end_hash.checked_add(1) == Some(p.start_hash)
-                {
+                let can_coalesce = if let Some(last) = merged.last() {
+                    last.owner_shard != self_shard
+                        && last.owner_shard == p.owner_shard
+                        && last.end_hash.checked_add(1) == Some(p.start_hash)
+                        && revert_merge_bounds.iter().any(|&(bo, bs, be)| {
+                            bo == p.owner_shard && last.start_hash >= bs && p.end_hash <= be
+                        })
+                } else {
+                    false
+                };
+                if can_coalesce {
+                    let last = merged.last_mut().unwrap();
                     last.end_hash = p.end_hash;
                     last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
                 } else {
@@ -644,6 +750,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 }
             }
             dm.partitions = merged;
+            displaced_dirty |= prune_displaced_home_partitions(self_shard, &dm, &mut displaced);
         }
     }
 
@@ -671,7 +778,14 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         dm.quota_root_ino = effective_qroot;
     }
     if req.final_batch {
+        if is_dir_home {
+            displaced_dirty |=
+                record_displaced_home_partitions(self_shard, &dm, req.partition, &mut displaced);
+        }
         activate_installed_partition(&mut dm, req.partition);
+        if is_dir_home {
+            displaced_dirty |= prune_displaced_home_partitions(self_shard, &dm, &mut displaced);
+        }
         if !aborted_ranges.is_empty() {
             let prev_len = aborted_ranges.len();
             aborted_ranges.retain(|&(ab_s, ab_e, ab_ep)| {
@@ -708,6 +822,9 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         fsm.stage_dentry(cfs, batch, req.dir_ino, name, entry);
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
+    if is_dir_home && displaced_dirty {
+        stage_home_displaced_partitions(cfs, batch, req.dir_ino, &displaced)?;
+    }
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
     zulufs_common::encode_compact(&dm)
 }

@@ -971,3 +971,332 @@ async fn nonhome_cascading_split_abort_syncs_home_epoch_for_client_readdir_looku
     client.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adjacent_same_owner_partitions_and_multihop_out_of_order_split_aborts_converge_for_client_and_rmdir()
+ {
+    use zulufs_common::{
+        CommitPartitionSplitReq, DirectoryPartitionRange, FreezeSubrangeReq, GetDirMetaReq,
+        HomeShardId, InstallPartitionEntriesReq, SplitDirSubrangeReq, dir_name_hash16,
+    };
+    use zulufs_meta::NamespaceConfig;
+
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            shards: vec![HomeShardId(0), HomeShardId(1), HomeShardId(2)],
+            background_sweep_interval: Duration::from_secs(3600),
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            ..Default::default()
+        },
+        meta_kv,
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.unwrap();
+    for _ in 0..80 {
+        if meta.placement().is_leader()
+            && [HomeShardId(0), HomeShardId(1), HomeShardId(2)]
+                .iter()
+                .all(|&sh| meta.namespace_shard(sh).unwrap().is_leader())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.unwrap();
+    for sh in [HomeShardId(0), HomeShardId(1), HomeShardId(2)] {
+        meta.namespace_shard(sh)
+            .unwrap()
+            .ensure_shard_registered_once()
+            .await
+            .unwrap();
+    }
+    let s0 = meta.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = meta.namespace_shard(HomeShardId(1)).unwrap();
+    let s2 = meta.namespace_shard(HomeShardId(2)).unwrap();
+
+    let mut ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    ccfg.negative_dentry_ttl = Duration::from_secs(30);
+    let client = ZulufsClient::connect(ccfg).await.unwrap();
+
+    // --- Part A: Two distinct adjacent partitions owned by `Shard 1` (`[0x4000..=0x7FFF]` and
+    //             `[0x8000..=0xFFFF]`) must NEVER be merged on `home_shard` across cascading split
+    //             aborts (`dest != home_shard` AND `dest == home_shard` pre-installed `final_batch`)! ---
+    let adj_name = "adjacent_same_owner_abort_dir";
+    let adj_dir = client
+        .mkdir(InodeId::ROOT, adj_name, 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    // Split 1: `Shard 0` splits `[0x8000..=0xFFFF]` -> `Shard 1`.
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: adj_dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    // Split 2: `Shard 0` splits `[0x4000..=0x7FFF]` -> `Shard 1`!
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: adj_dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: adj_dir })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .iter()
+            .filter(|p| p.owner_shard == HomeShardId(1))
+            .count(),
+        2
+    );
+
+    // 1) `Shard 1` freezes `[0xC000..=0xFFFF]` -> `Shard 2` (`dest != home_shard`) and aborts:
+    let _ = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: adj_dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(2),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let _ = s1.sweep_expired_freezes_and_trash().await.unwrap();
+
+    // 2) `Shard 1` freezes `[0xC000..=0xFFFF]` -> `Shard 0` (`dest == home_shard`), installs
+    //    `final_batch = true` on `Shard 0`, and aborts:
+    let fdm_adj = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: adj_dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(0),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    let shipped_adj_ep = fdm_adj.max_partition_epoch() + 1;
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: adj_dir,
+        parent_ino: InodeId::ROOT,
+        partition: DirectoryPartitionRange::new(0xC000, 0xFFFF, HomeShardId(0), shipped_adj_ep)
+            .unwrap(),
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let _ = s1.sweep_expired_freezes_and_trash().await.unwrap();
+
+    let home_s1_parts: Vec<_> = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: adj_dir })
+        .await
+        .unwrap()
+        .dir_meta
+        .partitions
+        .into_iter()
+        .filter(|p| p.owner_shard == HomeShardId(1))
+        .collect();
+    let local_s1_parts: Vec<_> = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: adj_dir })
+        .await
+        .unwrap()
+        .dir_meta
+        .partitions
+        .into_iter()
+        .filter(|p| p.owner_shard == HomeShardId(1))
+        .collect();
+    assert_eq!(
+        home_s1_parts, local_s1_parts,
+        "home_shard must preserve distinct adjacent Shard 1 partitions [0x4000..=0x7FFF] and [0x8000..=0xFFFF]"
+    );
+    assert_eq!(home_s1_parts.len(), 2);
+
+    // Subsequent `Shard 1 -> Shard 2` split must cleanly apply `UpdateDirPartitionTable` on `Shard 0`
+    // (would silently drop if `Shard 0` had collapsed `[0x4000..=0xFFFF]`) AND `rmdir` must succeed!
+    let f_upper = (0u32..)
+        .map(|i| format!("adj_upper_{i}.txt"))
+        .find(|n| dir_name_hash16(n.as_bytes()) >= 0xC000)
+        .unwrap();
+    let (fh_u, _) = client.create(adj_dir, &f_upper, 0o644, None).await.unwrap();
+    client.close(&fh_u).await.unwrap();
+    s1.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: adj_dir,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: adj_dir })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .iter()
+            .any(|p| p.owner_shard == HomeShardId(2)
+                && p.start_hash == 0xC000
+                && p.end_hash == 0xFFFF),
+        "Shard 0 UpdateDirPartitionTable must apply Shard 1 -> Shard 2 split after earlier aborts"
+    );
+    client.router().invalidate_dir_meta(adj_dir);
+    assert_eq!(
+        client
+            .readdir(adj_dir, None, 64)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    client.unlink(adj_dir, &f_upper).await.unwrap();
+    client
+        .rmdir(InodeId::ROOT, adj_name)
+        .await
+        .expect("rmdir must succeed when Shard 1 held two adjacent partitions across aborts");
+
+    // --- Part B: Multi-hop out-of-order cascading split abort (`Shard 2 -> Shard 0` `AbortPartitionSplit`
+    //             arriving BEFORE `Shard 1 -> Shard 0` `UpdateDirPartitionTable`) ---
+    let mh_name = "multihop_ooo_abort_dir";
+    let mh_dir = client
+        .mkdir(InodeId::ROOT, mh_name, 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: mh_dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+
+    // `Shard 1` manually executes Freeze-Ship-Switch of `[0xC000..=0xFFFF]` -> `Shard 2` WITHOUT
+    // flushing `Shard 1`'s outbox (`UpdateDirPartitionTable` to `Shard 0` stays buffered on `Shard 1`!):
+    let fdm_s1 = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: mh_dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(2),
+            lease_ms: 20_000,
+        })
+        .await
+        .unwrap();
+    let s1_to_s2_ep = fdm_s1.max_partition_epoch() + 1;
+    let s1_left =
+        DirectoryPartitionRange::new(0x8000, 0xBFFF, HomeShardId(1), s1_to_s2_ep).unwrap();
+    let s2_right =
+        DirectoryPartitionRange::new(0xC000, 0xFFFF, HomeShardId(2), s1_to_s2_ep).unwrap();
+    s2.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: mh_dir,
+        parent_ino: InodeId::ROOT,
+        partition: s2_right,
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    s1.commit_partition_split(CommitPartitionSplitReq {
+        dir_ino: mh_dir,
+        new_local_partition: s1_left,
+        shipped_partition: s2_right,
+        migrated_names: Vec::new(),
+        delete_by_shipped_range: true,
+    })
+    .await
+    .unwrap();
+
+    // Now `Shard 2` freezes `[0xE000..=0xFFFF]` -> `Shard 0` (and pre-installs `final_batch = true`
+    // onto `Shard 0`), then expires & delivers `Shard 2 -> Shard 0` `AbortPartitionSplit` BEFORE
+    // `Shard 1`'s `UpdateDirPartitionTable` is delivered to `Shard 0`!
+    let fdm_s2 = s2
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: mh_dir,
+            freeze_start: 0xE000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(0),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    let s2_abort_ep = fdm_s2.max_partition_epoch() + 1;
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: mh_dir,
+        parent_ino: InodeId::ROOT,
+        partition: DirectoryPartitionRange::new(0xE000, 0xFFFF, HomeShardId(0), s2_abort_ep)
+            .unwrap(),
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let _ = s2.sweep_expired_freezes_and_trash().await.unwrap();
+
+    // Now flush `Shard 1`'s delayed `UpdateDirPartitionTable(ep = s1_to_s2_ep)` to `Shard 0`!
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+
+    let dm_mh_home = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: mh_dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let dm_mh_s2 = s2
+        .get_dir_meta(GetDirMetaReq { dir_ino: mh_dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let home_s2_part = dm_mh_home
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(2))
+        .copied()
+        .expect("Shard 1 UpdateDirPartitionTable must succeed on Shard 0");
+    let local_s2_part = dm_mh_s2
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(2))
+        .copied()
+        .unwrap();
+    assert_eq!(
+        home_s2_part, local_s2_part,
+        "out-of-order multi-hop cascading split abort must advance Shard 2 epoch on home_shard"
+    );
+    assert_eq!(home_s2_part.partition_epoch, s2_abort_ep);
+
+    client.router().invalidate_dir_meta(mh_dir);
+    assert!(
+        client
+            .readdir(mh_dir, None, 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    client
+        .rmdir(InodeId::ROOT, mh_name)
+        .await
+        .expect("split-directory rmdir must succeed after out-of-order multi-hop split abort");
+
+    client.shutdown();
+    meta.shutdown().await;
+}

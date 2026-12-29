@@ -47,6 +47,10 @@ pub const PREFIX_QUOTA: &[u8] = b"K/";
 pub const PREFIX_PENDING_DIR_QUOTA_ROOT: &[u8] = b"DQ/";
 /// Per-subrange aborted split epoch watermarks fencing delayed pre-abort `InstallPartitionEntries` (`b"DA/{dir_ino_be8}"`).
 pub const PREFIX_ABORTED_SPLIT_EPOCHS: &[u8] = b"DA/";
+/// Displaced remote-owner partition ranges on `dir_ino.home_shard()` before pre-installed splits (`b"DP/{dir_ino_be8}"`).
+pub const PREFIX_HOME_DISPLACED_PARTITIONS: &[u8] = b"DP/";
+/// Pending out-of-order cascading split abort epoch watermarks on `dir_ino.home_shard()` (`b"DH/{dir_ino_be8}"`).
+pub const PREFIX_HOME_PENDING_SPLIT_ABORTS: &[u8] = b"DH/";
 /// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
 pub const PREFIX_QUOTA_LEDGER: &[u8] = b"KL/";
 /// Persisted remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).
