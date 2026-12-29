@@ -1357,7 +1357,6 @@ impl Tier0DramRing {
         // without blocking foreground latency (bg-worker mode).
         loop {
             let mut deferred_drops: Vec<Arc<Vec<FixedBufSlice>>> = Vec::new();
-            let now_ms = monotonic_now_ms();
             let decision = {
                 let mut inner = self.inner.lock();
                 inner.prune_detached_pins();
@@ -1372,6 +1371,7 @@ impl Tier0DramRing {
                     inner.maybe_compact_eviction_queue();
                 }
 
+                let now_ms = monotonic_now_ms();
                 // Purge any expired unpinned entries in place before checking capacity.
                 if !self.fits_new_entry_locked(&inner, reserved_bytes) {
                     let dropped = self.collect_expired_unpinned_locked(&mut inner, now_ms);
@@ -1387,9 +1387,12 @@ impl Tier0DramRing {
                     if had_spill && self.has_bg_worker() {
                         inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfNoLiveSpill);
                     }
-                    // Anchor `expires_at_ms` strictly at publication time (`now_ms`) so hashing,
-                    // retries, or sync spills can never install already-expired ("born-dead") entries.
-                    let expires_at_ms = effective_ttl_ms.map_or(0, |ms| now_ms.saturating_add(ms));
+                    // Anchor `expires_at_ms` strictly at publication time (`publish_now_ms`)
+                    // after lock contention and cleanup so retries or lock waits cannot install
+                    // already-expired ("born-dead") entries.
+                    let publish_now_ms = monotonic_now_ms();
+                    let expires_at_ms =
+                        effective_ttl_ms.map_or(0, |ms| publish_now_ms.saturating_add(ms));
                     let entry_id = inner.next_entry_id();
                     let entry_epoch = inner.next_token();
                     inner.used_reserved_bytes =
@@ -1979,10 +1982,14 @@ impl Tier0DramRing {
                         }
                         Err(err) => {
                             for rem in reusable_muts.drain(..) {
-                                inner.dec_page_ref(base_page_key_for_mut(&rem));
+                                let pk = base_page_key_for_mut(&rem);
+                                drop(rem);
+                                inner.dec_page_ref(pk);
                             }
                             for done in new_segs.drain(..) {
-                                inner.dec_page_ref(base_page_key_for_slice(&done));
+                                let pk = base_page_key_for_slice(&done);
+                                drop(done);
+                                inner.dec_page_ref(pk);
                             }
                             inner.maybe_compact_eviction_queue();
                             return Err(err);

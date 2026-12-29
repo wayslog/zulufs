@@ -382,6 +382,7 @@ impl ChunkKvClient {
                     return Ok(Some(bytes.len()));
                 }
                 Ok(None) => continue,
+                Err(TargetOpErr::LocalPool(ZulufsError::BufferPoolExhausted { .. })) => break,
                 Err(TargetOpErr::LocalPool(e)) => return Err(e),
                 Err(TargetOpErr::Remote(e @ ZulufsError::InvalidArgument(_))) => return Err(e),
                 Err(TargetOpErr::Remote(
@@ -447,6 +448,7 @@ impl ChunkKvClient {
             {
                 Ok(Some(bytes)) => return Ok(Some(bytes)),
                 Ok(None) => continue,
+                Err(TargetOpErr::LocalPool(ZulufsError::BufferPoolExhausted { .. })) => break,
                 Err(TargetOpErr::LocalPool(e)) => return Err(e),
                 Err(TargetOpErr::Remote(e @ ZulufsError::InvalidArgument(_))) => return Err(e),
                 Err(TargetOpErr::Remote(
@@ -529,9 +531,13 @@ impl ChunkKvClient {
                             {
                                 if item_resp.hit {
                                     if let Some(inline) = item_resp.inline_data {
-                                        if inline.len() == item_resp.byte_len as usize
-                                            && inline.len() <= max_item_len
-                                        {
+                                        if inline.len() != item_resp.byte_len as usize {
+                                            self.trip_target(tid);
+                                            target_failed = true;
+                                            if has_fallback {
+                                                fallback_indices.push((idx, tid));
+                                            }
+                                        } else if inline.len() <= max_item_len {
                                             results[idx] = Some(Bytes::from(inline));
                                         }
                                     } else if (item_resp.byte_len as usize) <= max_item_len {
@@ -743,7 +749,7 @@ impl ChunkKvClient {
         ttl_ms: Option<u64>,
     ) -> std::result::Result<ChunkKvPutResp, TargetOpErr> {
         crate::file_io::record_active_peer(ep);
-        let class = BufClass::for_len(slice.len()).map_err(TargetOpErr::Remote)?;
+        let class = BufClass::for_len(slice.len()).map_err(TargetOpErr::LocalPool)?;
         let mut wbuf = self
             .alloc_rma_buf_with_backoff(
                 HopChannel::ClientHop1,
@@ -753,7 +759,9 @@ impl ChunkKvClient {
             .await
             .map_err(TargetOpErr::LocalPool)?;
         wbuf[..slice.len()].copy_from_slice(slice);
-        let frozen = wbuf.freeze_len(slice.len()).map_err(TargetOpErr::Remote)?;
+        let frozen = wbuf
+            .freeze_len(slice.len())
+            .map_err(TargetOpErr::LocalPool)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::ChunkKvPut as u16,
             0,
@@ -909,7 +917,7 @@ impl ChunkKvClient {
         win_len: usize,
     ) -> std::result::Result<Option<(usize, Option<u64>, Bytes)>, TargetOpErr> {
         crate::file_io::record_active_peer(ep);
-        let class = BufClass::for_len(win_len).map_err(TargetOpErr::Remote)?;
+        let class = BufClass::for_len(win_len).map_err(TargetOpErr::LocalPool)?;
         let rbuf = self
             .alloc_rma_buf_with_backoff(
                 HopChannel::ReadStaging,

@@ -175,11 +175,12 @@ impl StagedStream {
 
 const MAX_STAGED_CHUNK_KV_BYTES_PER_PEER: usize = 128 * 1024 * 1024;
 const MAX_STAGED_CHUNK_KV_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SPILLED_READ_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER: usize = 32;
 const MAX_STAGED_CHUNK_KV_STREAMS: usize = 64;
 const MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES: usize = zulufs_common::TINY_KV_MAX_BYTES;
 const CHUNK_KV_STAGING_IDLE_TTL: Duration = Duration::from_secs(5);
-const INITIAL_STAGED_CHUNK_KV_CAP: usize = 8 * 1024 * 1024;
+const CHUNK_KV_STAGING_MAX_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_BATCH_INLINE_CHUNK_KV_BYTES: usize = 512 * 1024;
 const MAX_CHUNK_KV_BATCH_GET_ITEMS: usize = 1024;
 
@@ -190,6 +191,7 @@ struct StagedChunkKv {
     expected_next_offset: usize,
     buf: Vec<u8>,
     ttl_ms: Option<u64>,
+    created_at: Instant,
     last_touch: Instant,
 }
 
@@ -2131,8 +2133,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             let stage_key = (ctx.peer_instance_id, req.key, req.stream_id.unwrap_or(0));
             let single_window_commit = off == 0 && req.commit_final == Some(true);
-            if !single_window_commit
-                && req.commit_final != Some(true)
+            if req.commit_final != Some(true)
                 && slice_len < MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES
             {
                 return Err(ZulufsError::InvalidArgument(format!(
@@ -2164,18 +2165,26 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     win.len
                 )));
             }
-            if let Some((total_len, 0, stage_key, false)) = staged_meta {
-                // Fast admission pre-check before pulling a 2 MiB RMA window so `Busy` retries
-                // avoid unnecessary data-plane bandwidth without evicting active streams.
+            if let Some((total_len, off, stage_key, false)) = staged_meta {
+                // Fast pre-check before pulling a 2 MiB RMA window so saturated Window-0 retries
+                // avoid wasted bandwidth and orphaned `off > 0` windows fail fast.
                 let mut staging = self.chunk_kv_staging.lock();
                 let now = Instant::now();
                 staging.retain(|_, v| {
                     now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
+                        && now.saturating_duration_since(v.created_at)
+                            < CHUNK_KV_STAGING_MAX_LIFETIME
                 });
-                if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
-                    return Err(ZulufsError::Busy(
-                        "ChunkKv staging memory budget exhausted".into(),
-                    ));
+                if off == 0 {
+                    if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
+                        return Err(ZulufsError::Busy(
+                            "ChunkKv staging memory budget exhausted".into(),
+                        ));
+                    }
+                } else if !staging.contains_key(&stage_key) {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ChunkKvPut missing prior stream state at offset {off}"
+                    )));
                 }
             }
             if slice_len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
@@ -2233,20 +2242,22 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let now = Instant::now();
                 staging.retain(|_, v| {
                     now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
+                        && now.saturating_duration_since(v.created_at)
+                            < CHUNK_KV_STAGING_MAX_LIFETIME
                 });
 
                 if off == 0 {
                     // Non-evicting admission control (`[P1-R3-1]`): never cannibalize active
                     // non-expired streams (including an existing entry under `stage_key` if this
                     // competing Window 0 is rejected); reserve full `total_len` against the
-                    // 128 MiB / 64-stream cap and return `Busy` when saturated.
+                    // `128 MiB` per-peer (`32` streams) / `256 MiB` global (`64` streams) caps
+                    // and return `Busy` when saturated.
                     if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
                         return Err(ZulufsError::Busy(
                             "ChunkKv staging memory budget exhausted".into(),
                         ));
                     }
-                    let initial_cap = total_len.min(INITIAL_STAGED_CHUNK_KV_CAP).max(slice_len);
-                    let mut buf = Vec::with_capacity(initial_cap);
+                    let mut buf = Vec::with_capacity(slice_len);
                     buf.extend_from_slice(&slice_bytes);
                     staging.insert(
                         stage_key,
@@ -2255,6 +2266,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             expected_next_offset: slice_len,
                             buf,
                             ttl_ms: req.ttl_ms,
+                            created_at: now,
                             last_touch: now,
                         },
                     );
@@ -2612,7 +2624,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let should_stage = opts.rma_window.is_some()
                     && total_len > zulufs_common::SUBBLOCK_SIZE_BYTES
                     && end < total_len
-                    && total_len <= MAX_STAGED_CHUNK_KV_BYTES;
+                    && total_len <= MAX_SPILLED_READ_CACHE_BYTES;
                 let staged_data = should_stage.then(|| data.clone());
                 let served = self
                     .serve_spill_bytes(ctx, data, xxh3_64_digest, opts)
@@ -2634,7 +2646,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         cache.remove(&cache_key);
                         let mut cur_bytes: usize = cache.values().map(|v| v.data.len()).sum();
                         while (cache.len() >= 64
-                            || cur_bytes.saturating_add(total_len) > MAX_STAGED_CHUNK_KV_BYTES)
+                            || cur_bytes.saturating_add(total_len) > MAX_SPILLED_READ_CACHE_BYTES)
                             && let Some(oldest) = cache
                                 .iter()
                                 .min_by_key(|(_, v)| v.last_touch)
@@ -2644,7 +2656,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                 cur_bytes = cur_bytes.saturating_sub(evicted.data.len());
                             }
                         }
-                        if cur_bytes.saturating_add(total_len) <= MAX_STAGED_CHUNK_KV_BYTES {
+                        if cur_bytes.saturating_add(total_len) <= MAX_SPILLED_READ_CACHE_BYTES {
                             cache.insert(
                                 cache_key,
                                 StagedSpillRead {

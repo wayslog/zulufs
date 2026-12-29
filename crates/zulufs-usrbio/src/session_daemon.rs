@@ -2632,8 +2632,9 @@ fn decode_sqe_request_zero_copy(
                 ));
             }
             let count = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
-            let expected = 4usize
-                .checked_add(count.saturating_mul(16))
+            let expected = count
+                .checked_mul(16)
+                .and_then(|n| 4usize.checked_add(n))
                 .ok_or_else(|| ZulufsError::InvalidArgument("ChunkKvBatchGet overflow".into()))?;
             if p.len() != expected {
                 return Err(ZulufsError::InvalidArgument(format!(
@@ -2672,11 +2673,18 @@ fn decode_sqe_request_zero_copy(
     }
 }
 
+const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
+
 fn validate_chunk_kv_batch_get_bounds(
     count: usize,
     max_item_len: usize,
     slab_size: usize,
 ) -> Result<()> {
+    if count > MAX_USRBIO_CHUNK_KV_BATCH_ITEMS {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ChunkKvBatchGet count {count} exceeds maximum {MAX_USRBIO_CHUNK_KV_BATCH_ITEMS}"
+        )));
+    }
     if max_item_len > slab_size {
         return Err(ZulufsError::InvalidArgument(format!(
             "ChunkKvBatchGet max_item_len {max_item_len} exceeds slab_size {slab_size}"
@@ -2734,6 +2742,8 @@ mod tests {
         assert!(validate_chunk_kv_batch_get_bounds(131_071, m2, m2).is_err());
         let k256 = 256 * 1024;
         assert!(validate_chunk_kv_batch_get_bounds(16_383, k256, k256).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1025, 1, m2).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1024, 1, m2).is_ok());
         assert!(validate_chunk_kv_batch_get_bounds(usize::MAX, 1024, m2).is_err());
         assert!(validate_chunk_kv_batch_get_bounds(1, m2, m2).is_err());
         assert!(validate_chunk_kv_batch_get_bounds(1, m2 - 9, m2).is_ok());

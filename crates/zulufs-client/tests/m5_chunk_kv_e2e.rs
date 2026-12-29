@@ -2032,7 +2032,7 @@ async fn chunk_kv_dma_multi_mib_ttl_and_p0_5_fencing() {
             .expect("open target"),
         );
         let mut dram_cfg = Tier0DramRingConfig::miniaturized_for_test(32 * 1024 * 1024);
-        dram_cfg.max_ttl_ms = 800;
+        dram_cfg.max_ttl_ms = 500;
         let srv = StorageRpcServer::start_with_dram_ring(
             StorageRpcServerConfig {
                 target_id: TargetId(tid),
@@ -2089,8 +2089,9 @@ async fn chunk_kv_dma_multi_mib_ttl_and_p0_5_fencing() {
     let dst_slice = ExternalRmaSlice::new(dst_region, 0, len, None).expect("dst slice");
 
     let key = ChunkKvKey::new(KvNamespaceId(94), ModelLayoutSalt(0x4D1A), 0xBEEF);
+    // Request 60s TTL to verify storage daemon clamps it down to `max_ttl_ms = 500`.
     let written = kv
-        .put_chunk_dma_with_ttl(key, src_slice.clone(), 1, Some(500))
+        .put_chunk_dma_with_ttl(key, src_slice.clone(), 1, Some(60_000))
         .await
         .expect("put_chunk_dma_with_ttl 4 MiB");
     assert_eq!(written, 1);
@@ -2109,7 +2110,7 @@ async fn chunk_kv_dma_multi_mib_ttl_and_p0_5_fencing() {
             .await
             .expect("get expired 4 MiB DMA")
             .is_none(),
-        "4 MiB DMA Chunk KV entry must expire after TTL"
+        "4 MiB DMA Chunk KV entry must expire after clamped max_ttl_ms"
     );
 
     // P0-5 fencing: refuse retry/reuse of unfenced slices on both put and get.
