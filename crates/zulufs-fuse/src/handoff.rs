@@ -85,7 +85,6 @@ pub struct DaemonHandoffSnapshot {
     pub handle_table: HandleTableSnapshot,
     pub usrbio_bridge: UsrbioClientBridgeSnapshot,
     pub bound_listeners: Vec<(PathBuf, String, KvNamespaceId)>,
-    #[serde(default)]
     pub readonly_bound_listeners: Vec<(PathBuf, String, KvNamespaceId, bool)>,
 }
 

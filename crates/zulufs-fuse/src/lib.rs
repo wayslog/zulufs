@@ -58,4 +58,6 @@ pub use fuse_backend::{
     mount_and_serve_fuse, mount_and_serve_fuse_with_options,
 };
 #[cfg(target_os = "linux")]
-pub use fuse_uring::{dispatch_fuse_uring_entry, mount_and_serve_fuse_uring};
+pub use fuse_uring::{
+    dispatch_fuse_uring_entry, mount_and_serve_fuse_uring, mount_and_serve_fuse_uring_with_options,
+};

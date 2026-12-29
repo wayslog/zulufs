@@ -2116,12 +2116,28 @@ pub fn mount_and_serve_fuse_uring(
     config: FuseUringConfig,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
+    mount_and_serve_fuse_uring_with_options(vfs, mountpoint, config, false, rt)
+}
+
+/// Mounts `vfs` onto `mountpoint` via Linux `6.14+` `FUSE_OVER_IO_URING` with explicit
+/// `allow_other` FUSE option (needed for Kubernetes non-root Pods accessing bind-mounted subpaths
+/// under the root-owned `Mount Daemon` FUSE mount).
+///
+/// Fails fast and unmounts cleanly if the host kernel does not echo `FUSE_OVER_IO_URING` in
+/// `FUSE_INIT` or rejects `FUSE_IO_URING_CMD_REGISTER` — never falling back to `/dev/fuse`.
+pub fn mount_and_serve_fuse_uring_with_options(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    config: FuseUringConfig,
+    allow_other: bool,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
     config.validate()?;
     let page_size = host_page_size();
 
     let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
         .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
-    session.set_allow_other(false);
+    session.set_allow_other(allow_other);
     session.mount().map_err(|e| {
         ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
     })?;

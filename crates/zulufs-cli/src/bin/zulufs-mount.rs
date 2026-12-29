@@ -459,10 +459,11 @@ async fn main() -> ExitCode {
                 }
             }
         } else if args.fuse_uring {
-            match zulufs_fuse::mount_and_serve_fuse_uring(
+            match zulufs_fuse::mount_and_serve_fuse_uring_with_options(
                 Arc::clone(&vfs),
                 mp,
                 zulufs_fuse::FuseUringConfig::with_queue_depth(args.fuse_uring_queue_depth),
+                args.allow_other,
                 tokio::runtime::Handle::current(),
             ) {
                 Ok(h) => Some(h),

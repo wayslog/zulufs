@@ -62,7 +62,6 @@ pub struct PrewarmSessionMeta {
     pub session_id: u64,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
-    #[serde(default)]
     pub readonly: bool,
     pub ring_config: SessionRingConfig,
 }
@@ -101,7 +100,6 @@ pub struct HandoffSessionCursor {
     pub next_session_id: u64,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
-    #[serde(default)]
     pub readonly: bool,
     pub ring_config: SessionRingConfig,
     pub sq_head: u64,
@@ -119,7 +117,6 @@ pub struct HandoffBoundListenerMeta {
     pub sock_path: PathBuf,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
-    #[serde(default)]
     pub readonly: bool,
 }
 
