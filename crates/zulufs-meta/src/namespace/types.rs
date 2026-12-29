@@ -37,17 +37,21 @@ pub const PREFIX_OUTBOX_DEDUP: &[u8] = b"V/";
 pub const PREFIX_OUTBOX_DEDUP_WATERMARK: &[u8] = b"VW/";
 /// Persisted short-lease cross-shard `RenameIntent` records (`b"M/{intent_id_be8}"`).
 pub const PREFIX_RENAME_INTENT: &[u8] = b"M/";
+/// Persisted short-lease cross-shard `LinkIntent` records (`b"ML/{intent_id_be8}"`, `ADR-0013`).
+pub const PREFIX_LINK_INTENT: &[u8] = b"ML/";
 /// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` records (`b"W/{dir_ino_be8}"`).
 pub const PREFIX_SPLIT_INTENT: &[u8] = b"W/";
 /// Persisted directory quota records (`b"K/{quota_root_ino_be8}"`).
 pub const PREFIX_QUOTA: &[u8] = b"K/";
-/// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0015`).
+/// Pending `SetPartitionQuotaRoot` marker staged before `InstallPartitionEntries` creates `b"D/"` (`b"DQ/{dir_ino_be8}"`).
+pub const PREFIX_PENDING_DIR_QUOTA_ROOT: &[u8] = b"DQ/";
+/// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
 pub const PREFIX_QUOTA_LEDGER: &[u8] = b"KL/";
-/// Persisted remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0015`).
+/// Persisted remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).
 pub const PREFIX_QUOTA_GRANT: &[u8] = b"KQ/";
 /// Persisted delayed-trash records (`b"H/{op_id_be8}"`).
 pub const PREFIX_TRASH: &[u8] = b"H/";
-/// Expiration-timestamp-prefixed `Trash Entry` index (`b"HE/{expires_at_ms_be8}{op_id_be8}"`, `ADR-0015`).
+/// Expiration-timestamp-prefixed `Trash Entry` index (`b"HE/{expires_at_ms_be8}{op_id_be8}"`, `ADR-0016`).
 pub const PREFIX_TRASH_EXPIRY: &[u8] = b"HE/";
 /// Persisted short-lease cross-shard `TrashRestoreIntent` records (`b"HI/{op_id_be8}"`).
 pub const PREFIX_TRASH_RESTORE_INTENT: &[u8] = b"HI/";
@@ -207,6 +211,21 @@ pub struct RenameIntentRecord {
     pub expires_at_ms: u64,
 }
 
+/// Persisted short-lease cross-shard `LinkIntent` (`b"ML/{intent_id}"`, `ADR-0013`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkIntentRecord {
+    pub intent_id: u64,
+    pub inc_op_id: u64,
+    pub dec_op_id: u64,
+    pub inode_id: InodeId,
+    pub quota_root_ino: Option<InodeId>,
+    pub new_parent: InodeId,
+    pub new_name: String,
+    pub dst_partition_shard: HomeShardId,
+    pub tried_dst_shards: Vec<HomeShardId>,
+    pub expires_at_ms: u64,
+}
+
 /// Persisted monotonic per-sender watermark for `Cross-Shard Outbox` dedup pruning (`b"VW/{shard}"`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxDedupWatermarkRecord {
@@ -232,7 +251,7 @@ pub struct TrashRestoreIntentRecord {
     pub expires_at_ms: u64,
 }
 
-/// Home-shard ledger tracking pre-allocated remote `Quota Grant`s (`b"KL/{quota_root_ino_be8}"`, `ADR-0015`).
+/// Home-shard ledger tracking pre-allocated remote `Quota Grant`s (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaRootLedger {
     /// Monotonic configuration epoch incremented whenever `SetDirQuota` mutates limits.
@@ -251,7 +270,7 @@ pub struct QuotaRootLedger {
     pub synced_epoch_by_shard: BTreeMap<HomeShardId, u64>,
 }
 
-/// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0015`).
+/// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaGrantRecord {
     pub quota_root_ino: InodeId,
@@ -482,12 +501,12 @@ pub enum NamespaceCmd {
     },
     /// Monotonically prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) for a sender shard.
     PruneOutboxDedup(PruneOutboxDedupReq),
-    /// Pre-allocates an adaptive `Quota Grant` batch on `quota_root_ino.home_shard()` (`ADR-0015`).
+    /// Pre-allocates an adaptive `Quota Grant` batch on `quota_root_ino.home_shard()` (`ADR-0016`).
     AllocateQuotaGrant {
         req: AcquireQuotaGrantReq,
         active_shard_count: usize,
     },
-    /// Installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0015`).
+    /// Installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0016`).
     InstallQuotaGrant(AcquireQuotaGrantResp),
     /// Recalls idle `Quota Grant` capacity from a remote shard when root headroom `< 10%` or exhausted.
     RecallQuotaGrant(RecallQuotaGrantReq),
@@ -517,5 +536,13 @@ pub enum NamespaceCmd {
     /// Reserves a persisted monotonic batch of coordinator saga sequence IDs in `NamespaceCounters` (`b"X/meta"`).
     ReserveSagaSeqBatch {
         count: u64,
+    },
+    /// Records a crash-safe cross-shard `LinkIntent` (`b"ML/{intent_id}"`) before `IncrementNlink`.
+    RecordLinkIntent(LinkIntentRecord),
+    /// Clears a completed or aborted cross-shard `LinkIntent`, optionally staging a durable
+    /// `RollbackIncrementNlink` item into `Cross-Shard Outbox` (`b"U/"`) in the same Raft batch.
+    ClearLinkIntent {
+        intent_id: u64,
+        stage_rollback_outbox: bool,
     },
 }

@@ -541,6 +541,8 @@ impl CheckpointWriter {
             name: self.tmp_name.clone(),
         };
         let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut unlinked = false;
+        let mut last_unlink_err: Option<ZulufsError> = None;
         for attempt in 0..512u16 {
             if attempt > 0 {
                 let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
@@ -556,26 +558,39 @@ impl CheckpointWriter {
                 .call_meta_shard::<_, ()>(unlink_shard, RpcOpCode::NsUnlink, true, &unlink_req)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
+                    unlinked = true;
+                    last_unlink_err = None;
+                    break;
+                }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
                     if attempt < 63 || std::time::Instant::now() < split_deadline =>
                 {
                     self.router.invalidate_dir_meta(self.tmp_parent);
                     continue;
                 }
-                Err(_) => break,
+                Err(e) => {
+                    last_unlink_err = Some(e);
+                    break;
+                }
             }
         }
-        self.coherence
-            .on_entry_removed(
-                self.origin,
-                self.tmp_parent,
-                &self.tmp_name,
-                Some(self.inode_id),
-                false,
-            )
-            .await;
         self.session.release_inode_handle(self.inode_id, true);
-        Ok(())
+        if unlinked {
+            self.coherence
+                .on_entry_removed(
+                    self.origin,
+                    self.tmp_parent,
+                    &self.tmp_name,
+                    Some(self.inode_id),
+                    false,
+                )
+                .await;
+            Ok(())
+        } else {
+            Err(last_unlink_err.unwrap_or_else(|| {
+                ZulufsError::Busy("ckpt abort exceeded dir partition epoch retries".into())
+            }))
+        }
     }
 }

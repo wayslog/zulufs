@@ -29,7 +29,7 @@ use crate::namespace::m5_enterprise::{
     apply_allocate_quota_grant, apply_complete_cross_shard_trash_restore,
     apply_install_quota_grant, apply_outbox_op, apply_prune_outbox_dedup, apply_purge_trash,
     apply_recall_quota_grant, apply_release_recalled_quota, apply_restore_trash,
-    apply_set_dir_quota, check_and_charge_quota,
+    apply_set_dir_quota, check_and_charge_quota, stage_outbox_item,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
@@ -769,6 +769,11 @@ impl NamespaceFsm {
             }
             NamespaceCmd::Link(req) => {
                 validate_name(&req.new_name)?;
+                let h16 = dir_name_hash16(req.new_name.as_bytes());
+                let mut parent_dm = self
+                    .load_existing_parent_dir_meta(kv, cfs, req.new_parent)
+                    .await?;
+                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
                 let mut target_attr = self
                     .load_inode(kv, cfs, req.inode_id)
                     .await?
@@ -784,21 +789,20 @@ impl NamespaceFsm {
                         "cannot hardlink directory".into(),
                     ));
                 }
-                let mut parent_attr = self
-                    .load_inode(kv, cfs, req.new_parent)
-                    .await?
-                    .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.new_parent)))?;
-                if parent_attr.file_type != FileType::Directory {
-                    return Err(ZulufsError::NotADirectory(format!("{:?}", req.new_parent)));
-                }
-                let h16 = dir_name_hash16(req.new_name.as_bytes());
-                let mut parent_dm = self
-                    .load_dir_meta(kv, cfs, req.new_parent)
-                    .await?
-                    .unwrap_or_else(|| {
-                        DirMeta::single_partition(req.new_parent, self.default_partition())
-                    });
-                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
+                let mut parent_attr = if req.new_parent.home_shard() == self.config.home_shard {
+                    let pa = self
+                        .load_inode(kv, cfs, req.new_parent)
+                        .await?
+                        .ok_or_else(|| {
+                            ZulufsError::EntryNotFound(format!("{:?}", req.new_parent))
+                        })?;
+                    if pa.file_type != FileType::Directory {
+                        return Err(ZulufsError::NotADirectory(format!("{:?}", req.new_parent)));
+                    }
+                    Some(pa)
+                } else {
+                    None
+                };
                 if kv
                     .get_dentry(cfs.dir_cf, req.new_parent, h16, req.new_name.as_bytes())
                     .await?
@@ -813,8 +817,11 @@ impl NamespaceFsm {
                 }
                 target_attr.nlink = target_attr.nlink.saturating_add(1);
                 target_attr.ctime_ns = now_ns;
-                parent_attr.mtime_ns = now_ns;
-                parent_attr.ctime_ns = now_ns;
+                if let Some(ref mut pa) = parent_attr {
+                    pa.mtime_ns = now_ns;
+                    pa.ctime_ns = now_ns;
+                    self.stage_inode(cfs, batch, pa)?;
+                }
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_add(1);
 
                 let dentry = DirEntry {
@@ -823,7 +830,6 @@ impl NamespaceFsm {
                     name: Bytes::from(req.new_name.clone()),
                 };
                 self.stage_inode(cfs, batch, &target_attr)?;
-                self.stage_inode(cfs, batch, &parent_attr)?;
                 self.stage_dir_meta(cfs, batch, req.new_parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.new_parent, &req.new_name, &dentry);
 
@@ -1060,6 +1066,38 @@ impl NamespaceFsm {
                 counters.next_saga_seq = start.saturating_add(span);
                 self.stage_counters(cfs, batch, &counters)?;
                 zulufs_common::encode_compact(&(start, counters.next_saga_seq))
+            }
+            NamespaceCmd::RecordLinkIntent(rec) => {
+                let raw = zulufs_common::encode_compact(&rec)?;
+                batch.put(cfs.state_cf, &encode_u64_key3(b"ML/", rec.intent_id), &raw);
+                Ok(Vec::new())
+            }
+            NamespaceCmd::ClearLinkIntent {
+                intent_id,
+                stage_rollback_outbox,
+            } => {
+                let key = encode_u64_key3(b"ML/", intent_id);
+                if stage_rollback_outbox
+                    && let Some(raw) = kv.get(cfs.state_cf, &key).await?
+                    && let Ok(rec) = zulufs_common::decode_compact::<LinkIntentRecord>(&raw)
+                {
+                    let mut counters = self.load_counters(kv, cfs).await?;
+                    stage_outbox_item(
+                        self.config.home_shard,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        rec.inode_id.home_shard(),
+                        zulufs_common::CrossShardOutboxOp::RollbackIncrementNlink {
+                            inode_id: rec.inode_id,
+                            inc_op_id: rec.inc_op_id,
+                            quota_root_ino: rec.quota_root_ino,
+                        },
+                    )?;
+                    self.stage_counters(cfs, batch, &counters)?;
+                }
+                batch.delete(cfs.state_cf, &key);
+                Ok(Vec::new())
             }
             other => {
                 fsm_leases::apply_lease_or_data_cmd(self, kv, cfs, batch, other, ts_ms, now_ns)

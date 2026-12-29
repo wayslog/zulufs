@@ -656,6 +656,32 @@ async fn m5_dedicated_shard_follower_discovery_dead_first_seed_and_router_leader
         .await
         .expect("Shard 1 mkdir must clear dead namespace_leader on TransportClosed and fail over");
 
+    // 6. Connect a brand-new `cold_client` seeded with `[survivor_a, dead_ep]` (trailing dead seed!)
+    //    WITHOUT calling `get_shard_map()` first, and immediately issue a Shard 1 `mkdir`:
+    //    `RouterCache::call_meta_shard` MUST refresh `shard_routes` for uncached `HomeShardId(1)`
+    //    without letting the trailing `dead_ep` `TransportClosed` mask `"is not hosted on this"`!
+    let cold_client = ZulufsClient::connect(ZulufsClientConfig::new(vec![
+        survivors_a[0].endpoint().clone(),
+        dead_ep,
+    ]))
+    .await
+    .expect("connect cold client with trailing dead seed");
+    let t_cold = Instant::now();
+    let s1_dir_name_3 = (0u32..)
+        .map(|i| format!("s1_cold_route_{i}"))
+        .find(|n| dir_name_hash16(n.as_bytes()) >= 0x8000)
+        .unwrap();
+    cold_client
+        .mkdir(dir_ino, &s1_dir_name_3, 0o755)
+        .await
+        .expect("cold client with trailing dead seed must auto-discover dedicated Shard 1 route");
+    assert!(
+        t_cold.elapsed() < Duration::from_secs(2),
+        "cold client Shard 1 discovery took {:?} (must not spin 35 retries on trailing dead seed)",
+        t_cold.elapsed()
+    );
+    cold_client.shutdown();
+
     client.shutdown();
     for n in survivors_b {
         n.shutdown().await;

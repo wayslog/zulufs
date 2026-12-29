@@ -42,9 +42,12 @@ pub(crate) async fn fetch_chain_table(
     }
     let payload = zulufs_common::encode_compact_bytes(&GetChainTableReq { min_epoch: None })?;
     for _round in 0..2u8 {
-        let candidates = placement.placement_rpc_candidates();
+        let mut candidates = placement.placement_rpc_candidates();
         let mut saw_hint = false;
-        for ep in candidates {
+        let mut idx = 0usize;
+        while idx < candidates.len() {
+            let ep = candidates[idx].clone();
+            idx += 1;
             let hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetChainTable as u16,
                 0,
@@ -65,8 +68,16 @@ pub(crate) async fn fetch_chain_table(
                     leader_addr: Some(addr),
                     ..
                 }) => {
-                    placement.observe_remote_leader(&addr);
-                    saw_hint = true;
+                    let hinted = EndpointAddr::from(addr.as_str());
+                    if hinted == ep {
+                        placement.invalidate_remote_leader(&ep);
+                    } else {
+                        placement.observe_remote_leader(&addr);
+                        if !candidates.contains(&hinted) {
+                            candidates.insert(idx, hinted);
+                        }
+                        saw_hint = true;
+                    }
                 }
                 Err(ZulufsError::TransportClosed(_))
                 | Err(ZulufsError::NotLeader {
@@ -103,9 +114,12 @@ pub(crate) async fn fetch_alloc_view(
         alloc_view_id: view_id,
     })?;
     for _round in 0..2u8 {
-        let candidates = placement.placement_rpc_candidates();
+        let mut candidates = placement.placement_rpc_candidates();
         let mut saw_hint = false;
-        for ep in candidates {
+        let mut idx = 0usize;
+        while idx < candidates.len() {
+            let ep = candidates[idx].clone();
+            idx += 1;
             let hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetAllocView as u16,
                 0,
@@ -126,8 +140,16 @@ pub(crate) async fn fetch_alloc_view(
                     leader_addr: Some(addr),
                     ..
                 }) => {
-                    placement.observe_remote_leader(&addr);
-                    saw_hint = true;
+                    let hinted = EndpointAddr::from(addr.as_str());
+                    if hinted == ep {
+                        placement.invalidate_remote_leader(&ep);
+                    } else {
+                        placement.observe_remote_leader(&addr);
+                        if !candidates.contains(&hinted) {
+                            candidates.insert(idx, hinted);
+                        }
+                        saw_hint = true;
+                    }
                 }
                 Err(ZulufsError::TransportClosed(_))
                 | Err(ZulufsError::NotLeader {

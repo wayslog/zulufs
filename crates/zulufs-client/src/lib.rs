@@ -3246,7 +3246,50 @@ mod split_retry_tests {
                         );
                         zulufs_common::encode_compact_bytes(&GetDirMetaResp { dir_meta: dm })
                     }
-                    Some(RpcOpCode::NsUnlink | RpcOpCode::NsRmdir | RpcOpCode::NsRename) => {
+                    Some(RpcOpCode::NsCreate) => {
+                        let attr = InodeAttr {
+                            inode_id: InodeId::new(HomeShardId(0), 42).unwrap(),
+                            file_type: FileType::Regular,
+                            mode: 0o644,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            atime_ns: 0,
+                            mtime_ns: 0,
+                            ctime_ns: 0,
+                            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+                            data_generation: 2,
+                            truncate_seq: 0,
+                            pending_zero_offset: None,
+                            stripe_seed: zulufs_common::StripeSeed::default(),
+                            has_stripe_overrides: false,
+                            symlink_target: None,
+                            quota_root_ino: None,
+                            alloc_map: zulufs_common::ChunkAllocMap::default(),
+                        };
+                        zulufs_common::encode_compact_bytes(&OpenFileResp {
+                            attr,
+                            alloc_map: zulufs_common::ChunkAllocMap::default(),
+                            truncate_fence: InodeTruncateFence::default(),
+                            write_mode: WriteBufferMode::DirectUnbuffered,
+                            writer_count: 1,
+                            dir_partition_epoch: 1,
+                        })
+                    }
+                    Some(RpcOpCode::NsCloseFile) => Ok(Bytes::new()),
+                    Some(RpcOpCode::NsUnlink) => {
+                        let req: UnlinkReq = zulufs_common::decode_compact(&_payload)?;
+                        if req.name == "fail_perm.tmp" {
+                            Err(ZulufsError::PermissionDenied("unlink denied".into()))
+                        } else {
+                            Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: 2,
+                                actual: 1,
+                            })
+                        }
+                    }
+                    Some(RpcOpCode::NsRmdir | RpcOpCode::NsRename) => {
                         Err(ZulufsError::StaleDirPartitionEpoch {
                             expected: 2,
                             actual: 1,
@@ -3326,6 +3369,26 @@ mod split_retry_tests {
         assert!(
             matches!(rename_err, ZulufsError::Busy(_)),
             "expected Busy, got {rename_err:?}"
+        );
+
+        // `CheckpointWriter::abort` MUST release its local writer handle AND surface `.tmp`
+        // `NsUnlink` errors without emitting a false `CoherenceBus` removal!
+        let cw = client
+            .create_checkpoint_writer(InodeId::ROOT, "fail_perm.tmp", 0o644, Some(4096), 2)
+            .await
+            .expect("create mock ckpt writer");
+        let tmp_ino = cw.inode_id();
+        let pre_epoch = client.coherence().current_epoch();
+        let abort_err = cw
+            .abort()
+            .await
+            .expect_err("failed .tmp unlink on abort must surface error");
+        assert!(matches!(abort_err, ZulufsError::PermissionDenied(_)));
+        assert_eq!(client.session().local_writer_count(tmp_ino), 0);
+        assert_eq!(
+            client.coherence().current_epoch(),
+            pre_epoch,
+            "failed .tmp unlink must not emit false CoherenceBus entry-removed invalidation"
         );
 
         client.shutdown();

@@ -14,7 +14,7 @@ use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 use crate::namespace::fsm::{NamespaceFsm, validate_name};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, load_dir_quota, load_quota_ledger,
+    QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_dir_quota, load_quota_ledger,
     mark_rename_dedup_done, rename_dedup_key, retire_deleted_directory, retired_quota_bytes,
     stage_outbox_item, stage_quota_ledger,
 };
@@ -211,6 +211,17 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
 ) -> Result<Vec<u8>> {
     let self_shard = fsm.config().home_shard;
     let is_dir_home = self_shard == req.dir_ino.home_shard();
+    let pending_qroot_key = encode_ino_key3(b"DQ/", req.dir_ino);
+    let pending_qroot = match kv.get(cfs.state_cf, &pending_qroot_key).await? {
+        Some(raw) => {
+            batch.delete(cfs.state_cf, &pending_qroot_key);
+            zulufs_common::decode_compact::<Option<InodeId>>(&raw)
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    let effective_qroot = pending_qroot.or(req.quota_root_ino);
     let mut dm = fsm
         .load_dir_meta(kv, cfs, req.dir_ino)
         .await?
@@ -218,7 +229,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             parent_ino: req.parent_ino,
             local_dentry_count: 0,
             partitions: Vec::new(),
-            quota_root_ino: req.quota_root_ino,
+            quota_root_ino: effective_qroot,
             frozen_subrange: None,
             deleting: false,
             freeze_lease_expires_ms: 0,
@@ -253,8 +264,8 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             }
             fsm.stage_dentry(cfs, batch, req.dir_ino, name, entry);
         }
-        if req.quota_root_ino.is_some() {
-            dm.quota_root_ino = req.quota_root_ino;
+        if effective_qroot.is_some() {
+            dm.quota_root_ino = effective_qroot;
         }
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
         if req.final_batch {
@@ -289,8 +300,8 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                     || p.owner_shard == self_shard)
         });
     if stale_or_installed {
-        if req.quota_root_ino.is_some() && dm.quota_root_ino != req.quota_root_ino {
-            dm.quota_root_ino = req.quota_root_ino;
+        if effective_qroot.is_some() && dm.quota_root_ino != effective_qroot {
+            dm.quota_root_ino = effective_qroot;
             fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
         }
         return zulufs_common::encode_compact(&dm);
@@ -321,8 +332,8 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         }
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_sub(stale_removed);
-    if req.quota_root_ino.is_some() {
-        dm.quota_root_ino = req.quota_root_ino;
+    if effective_qroot.is_some() {
+        dm.quota_root_ino = effective_qroot;
     }
     if req.final_batch {
         activate_installed_partition(&mut dm, req.partition);
@@ -871,11 +882,24 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             zulufs_common::encode_compact(&resp)
         }
         CrossShardRenameAction::InsertLink {
+            intent_id,
             dst_parent,
             dst_name,
             entry,
         } => {
             validate_name(&dst_name)?;
+            let lkey = link_dedup_key(intent_id);
+            if let Some(existing_state) = kv.get(cfs.state_cf, &lkey).await? {
+                if existing_state.as_ref() == [1u8] {
+                    let resp = CrossShardRenameCommitResp { overwritten: None };
+                    return zulufs_common::encode_compact(&resp);
+                }
+                if existing_state.as_ref() == [2u8] {
+                    return Err(ZulufsError::StaleHandle(
+                        "cross-shard link intent expired and aborted".into(),
+                    ));
+                }
+            }
             let mut dst_dm = fsm
                 .load_existing_parent_dir_meta(kv, cfs, dst_parent)
                 .await?;
@@ -901,6 +925,32 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 pattr.ctime_ns = now_ns;
                 fsm.stage_inode(cfs, batch, &pattr)?;
             }
+            batch.put(cfs.state_cf, &lkey, &[1u8]);
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
+        CrossShardRenameAction::AbortLink {
+            intent_id,
+            dst_parent: _,
+            dst_name,
+            expected_inode,
+        } => {
+            let lkey = link_dedup_key(intent_id);
+            if kv
+                .get(cfs.state_cf, &lkey)
+                .await?
+                .is_some_and(|v| v.as_ref() == [1u8])
+            {
+                let resp = CrossShardRenameCommitResp {
+                    overwritten: Some(zulufs_common::DirEntry {
+                        inode_id: expected_inode,
+                        file_type: FileType::Regular,
+                        name: bytes::Bytes::from(dst_name),
+                    }),
+                };
+                return zulufs_common::encode_compact(&resp);
+            }
+            batch.put(cfs.state_cf, &lkey, &[2u8]);
             let resp = CrossShardRenameCommitResp { overwritten: None };
             zulufs_common::encode_compact(&resp)
         }

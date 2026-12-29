@@ -1811,6 +1811,14 @@ pub enum CrossShardOutboxOp {
         shipped_epoch: u64,
         restore_owner_shard: HomeShardId,
     },
+    /// Conditionally rolls back an aborted cross-shard `link`'s `IncrementNlink(inc_op_id)` on
+    /// `inode_id.home_shard()`: decrements `nlink` iff `b"V/{inc_op_id}" == [1u8]`, otherwise
+    /// pre-tombstones `b"V/{inc_op_id}" = [2u8]` so a late `IncrementNlink` can never apply.
+    RollbackIncrementNlink {
+        inode_id: InodeId,
+        inc_op_id: u64,
+        quota_root_ino: Option<InodeId>,
+    },
 }
 
 /// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
@@ -1950,18 +1958,27 @@ pub enum CrossShardRenameAction {
         expected_inode: InodeId,
     },
     InsertLink {
+        intent_id: u64,
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
     },
     /// Idempotently restores a trashed dentry onto the partition shard currently owning `name`
-    /// after `parent` split post-unlink (`ADR-0008`, `ADR-0015`).
+    /// after `parent` split post-unlink (`ADR-0008`, `ADR-0016`).
     RestoreTrashDentry {
         trash_shard: HomeShardId,
         op_id: u64,
         parent: InodeId,
         name: String,
         entry: DirEntry,
+    },
+    /// Fences an expired/aborted cross-shard `InsertLink(intent_id)`: returns `overwritten: Some(_)`
+    /// if `b"NL/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NL/{intent_id}" = [2u8]`.
+    AbortLink {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        expected_inode: InodeId,
     },
 }
 
@@ -2018,7 +2035,7 @@ pub struct PruneOutboxDedupResp {
     pub pruned_count: u64,
 }
 
-/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0332`, `ADR-0015`).
+/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0332`, `ADR-0016`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcquireQuotaGrantReq {
     pub grant_id: u64,
@@ -2050,7 +2067,7 @@ pub struct UnconfirmedGrantSpec {
 }
 
 /// Unacknowledged recalled `Quota Grant` delta retained on a remote shard until confirmed by
-/// `quota_root_ino.home_shard()` (`ADR-0015`).
+/// `quota_root_ino.home_shard()` (`ADR-0016`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRecalledDelta {
     pub recall_id: u64,
@@ -2062,7 +2079,7 @@ pub struct PendingRecalledDelta {
 }
 
 /// Recalls idle `Quota Grant` allowance from a remote `Namespace Group` when root headroom `< 10%`
-/// or exhausted (`0x0333`, `ADR-0015`).
+/// or exhausted (`0x0333`, `ADR-0016`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallQuotaGrantReq {
     pub recall_id: u64,

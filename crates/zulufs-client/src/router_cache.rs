@@ -415,8 +415,8 @@ impl RouterCache {
     }
 
     /// Calls a `NamespaceGroup` RPC routed explicitly to `shard` via `WireFrameHeader::with_target_shard`
-    /// and `PlacementGroup`'s `shard_routes`, refreshing the shard map once if a cached endpoint no
-    /// longer hosts `shard`.
+    /// and `PlacementGroup`'s `shard_routes`, refreshing the shard map when `shard` is not yet cached
+    /// or if a cached endpoint no longer hosts `shard`.
     pub async fn call_meta_shard<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         shard: HomeShardId,
@@ -424,11 +424,28 @@ impl RouterCache {
         mutating: bool,
         req: &Req,
     ) -> Result<Resp> {
+        let missing_non_zero_route = shard != HomeShardId(0) && {
+            let st = self.state.read();
+            !st.shard_routes.contains_key(&shard)
+        };
+        if missing_non_zero_route {
+            let _ = self.refresh_shard_map().await;
+        }
         match self.call_meta_inner(Some(shard), op, mutating, req).await {
             Ok(resp) => Ok(resp),
             Err(ZulufsError::EntryNotFound(msg)) if msg.contains("is not hosted on this") => {
                 let _ = self.refresh_shard_map().await;
                 self.call_meta_inner(Some(shard), op, mutating, req).await
+            }
+            Err(err @ ZulufsError::TransportClosed(_)) => {
+                let prev_routes = self.state.read().shard_routes.get(&shard).cloned();
+                if let Ok(fresh) = self.refresh_shard_map().await
+                    && fresh.get(&shard) != prev_routes.as_ref()
+                    && fresh.contains_key(&shard)
+                {
+                    return self.call_meta_inner(Some(shard), op, mutating, req).await;
+                }
+                Err(err)
             }
             Err(other) => Err(other),
         }
@@ -481,7 +498,7 @@ impl RouterCache {
 
             let mut retry_immediately = false;
             let mut saw_not_hosted = false;
-            let mut saw_retriable_host_candidate = false;
+            let mut saw_hosting_not_leader = false;
             let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
             for ep in candidates {
                 tried_in_round.push(ep.clone());
@@ -513,7 +530,7 @@ impl RouterCache {
                         leader_addr: Some(addr),
                         ..
                     }) => {
-                        saw_retriable_host_candidate = true;
+                        saw_hosting_not_leader = true;
                         let lep = EndpointAddr::from(addr.as_str());
                         let is_self_redirect = lep == ep;
                         let already_tried = is_self_redirect || tried_in_round.contains(&lep);
@@ -556,8 +573,7 @@ impl RouterCache {
                             last_err.get_or_insert(nl);
                         }
                     }
-                    Err(e @ ZulufsError::NotLeader { .. })
-                    | Err(e @ ZulufsError::TransportClosed(_)) => {
+                    Err(e @ ZulufsError::NotLeader { .. }) => {
                         {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
@@ -568,8 +584,26 @@ impl RouterCache {
                                 st.placement_leader = None;
                             }
                         }
-                        saw_retriable_host_candidate = true;
+                        saw_hosting_not_leader = true;
                         last_err = Some(e);
+                    }
+                    Err(e @ ZulufsError::TransportClosed(_)) => {
+                        {
+                            let mut st = self.state.write();
+                            if let Some(sh) = target_shard {
+                                if st.namespace_leaders.get(&sh) == Some(&ep) {
+                                    st.namespace_leaders.remove(&sh);
+                                }
+                            } else if st.placement_leader.as_ref() == Some(&ep) {
+                                st.placement_leader = None;
+                            }
+                        }
+                        // Never overwrite an authoritative `"is not hosted on this MetaServer"`
+                        // error with a trailing dead seed's `TransportClosed` when no candidate
+                        // in this round actually hosted `target_shard`!
+                        if !(saw_not_hosted && !saw_hosting_not_leader) {
+                            last_err = Some(e);
+                        }
                     }
                     Err(ZulufsError::EntryNotFound(msg))
                         if target_shard.is_some() && msg.contains("is not hosted on this") =>
@@ -583,7 +617,7 @@ impl RouterCache {
                     Err(other) => return Err(other),
                 }
             }
-            if saw_not_hosted && !saw_retriable_host_candidate {
+            if saw_not_hosted && !saw_hosting_not_leader {
                 break;
             }
             if !retry_immediately {

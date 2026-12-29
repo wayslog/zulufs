@@ -1,7 +1,7 @@
 //! M5 Enterprise FSM transitions: durable `Cross-Shard Outbox` (`b"U/"`), watermark-pruned Raft
 //! idempotency dedup (`b"V/"`, `b"VW/"`), Directory Quotas & adaptive `Quota Grant` batching
-//! (`b"K/"`, `b"KL/"`, `b"KQ/"`, `EDQUOT`, `ADR-0015`), and timestamp-indexed `Trash Entry`
-//! retention + quota-pressure FIFO eviction (`b"H/"`, `b"HE/"`, `--trash-hours`, `ADR-0015`).
+//! (`b"K/"`, `b"KL/"`, `b"KQ/"`, `EDQUOT`, `ADR-0016`), and timestamp-indexed `Trash Entry`
+//! retention + quota-pressure FIFO eviction (`b"H/"`, `b"HE/"`, `--trash-hours`, `ADR-0016`).
 //!
 //! Strictly avoids single-byte key prefix `b'S'` (`CHUNK_STRIPE_KEY_TAG`).
 
@@ -62,6 +62,11 @@ pub(crate) fn mark_rename_dedup_done<B: KvWriteBatch>(
         &rename_dedup_key(is_remove_src, intent_id),
         &[1u8],
     );
+}
+
+/// Builds a disjoint cross-shard `InsertLink` / `AbortLink` dedup & fence key (`b"NL/{intent_id}"`).
+pub(crate) fn link_dedup_key(intent_id: u64) -> [u8; 11] {
+    encode_u64_key3(b"NL/", intent_id)
 }
 
 /// Mints a globally unique `(source_shard << 48) | seq` cross-shard `op_id` (`R1 P0-5`).
@@ -575,6 +580,7 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     };
     batch.delete(cfs.state_cf, &encode_ino_key(b"I/", dir_ino));
     fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"DQ/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
     if dir_ino.home_shard() == self_shard {
@@ -980,7 +986,42 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             .retain(|&id| id != spec.grant_id);
     }
 
-    // 2. Recall idle `avail_*` above `(keep_max_bytes, keep_max_inodes)`, flush any accumulated
+    // 2. Fence stale-epoch recall packets (`expected_quota_epoch < grant.quota_epoch`) so a
+    //    delayed recall from an older epoch or stepped-down leader NEVER drains fresh grants
+    //    installed at a newer epoch!
+    if req.expected_quota_epoch > 0 && grant.quota_epoch > req.expected_quota_epoch {
+        if recalled_bytes > 0 || recalled_inodes > 0 || !refunded_grant_ids.is_empty() {
+            grant.pending_ack_recalls.insert(
+                req.recall_id,
+                zulufs_common::PendingRecalledDelta {
+                    recall_id: req.recall_id,
+                    recalled_bytes,
+                    recalled_inodes,
+                    net_unlimited_bytes: 0,
+                    net_unlimited_inodes: 0,
+                    refunded_grant_ids,
+                },
+            );
+            stage_quota_grant(cfs, batch, &grant)?;
+        } else if pruned_acked {
+            stage_quota_grant(cfs, batch, &grant)?;
+        }
+        let pending_recalls: Vec<zulufs_common::PendingRecalledDelta> =
+            grant.pending_ack_recalls.values().cloned().collect();
+        let resp = RecallQuotaGrantResp {
+            recalled_bytes,
+            recalled_inodes,
+            net_unlimited_bytes: 0,
+            net_unlimited_inodes: 0,
+            pending_recalls,
+            flushed_outbox_items: 0,
+        };
+        let encoded = zulufs_common::encode_compact(&resp)?;
+        batch.put(cfs.state_cf, &recall_dedup, &encoded);
+        return Ok(encoded);
+    }
+
+    // 3. Recall idle `avail_*` above `(keep_max_bytes, keep_max_inodes)`, flush any accumulated
     //    unlimited-dimension deltas back to `quota_root_ino.home_shard()`, and ALWAYS advance
     //    `grant.quota_epoch` (even when previously uninitialized) so late in-flight grants from
     //    an earlier epoch are strictly fenced and subsequent credits stay synchronous!
@@ -1096,12 +1137,11 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
     let mut ledger = load_quota_ledger(kv, cfs, quota_root_ino).await?;
 
     // Prune previously acknowledged `recall_id`s that the remote shard has already dropped from
-    // `pending_recalls`, keeping both `acked_recalls_by_shard` and `b"KRR/"` bounded.
-    if !pending_recalls.is_empty()
-        && let Some(acked_vec) = ledger.acked_recalls_by_shard.get_mut(&shard_id)
-    {
+    // `pending_recalls` (including when `pending_recalls` drains completely empty!), keeping both
+    // `acked_recalls_by_shard` and `b"KRR/"` strictly bounded to `0` at steady state.
+    if let Some(acked_vec) = ledger.acked_recalls_by_shard.get_mut(&shard_id) {
         let still_pending: std::collections::BTreeSet<u64> =
-            pending_recalls.iter().map(|d| d.recall_id).collect();
+            deltas.iter().map(|d| d.recall_id).collect();
         let mut kept = Vec::with_capacity(acked_vec.len());
         for old_id in acked_vec.drain(..) {
             if still_pending.contains(&old_id) {
@@ -1194,12 +1234,15 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     } else {
         seq > 0 && seq <= sender_wm.acked_outbox_seq
     };
-    if already_pruned_by_wm
-        || kv
-            .get(cfs.state_cf, &encode_u64_key(b"V/", op_id))
-            .await?
-            .is_some()
+    let existing_dedup = kv.get(cfs.state_cf, &encode_u64_key(b"V/", op_id)).await?;
+    if existing_dedup.as_ref().is_some_and(|v| v.as_ref() == [2u8])
+        && matches!(req.item.op, CrossShardOutboxOp::IncrementNlink { .. })
     {
+        return Err(ZulufsError::StaleHandle(
+            "cross-shard IncrementNlink fenced by prior rollback".into(),
+        ));
+    }
+    if already_pruned_by_wm || existing_dedup.is_some() {
         return Ok(Vec::new());
     }
 
@@ -1234,10 +1277,59 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             }
         }
         CrossShardOutboxOp::IncrementNlink { inode_id } => {
-            if let Some(mut attr) = fsm.load_inode(kv, cfs, inode_id).await? {
-                attr.nlink = attr.nlink.saturating_add(1);
-                attr.ctime_ns = now_ns;
-                fsm.stage_inode(cfs, batch, &attr)?;
+            let mut attr = fsm
+                .load_inode(kv, cfs, inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{inode_id:?}")))?;
+            if attr.nlink == 0 {
+                return Err(ZulufsError::EntryNotFound(format!(
+                    "cannot hardlink unlinked inode {inode_id:?}"
+                )));
+            }
+            attr.nlink = attr.nlink.saturating_add(1);
+            attr.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, &attr)?;
+        }
+        CrossShardOutboxOp::RollbackIncrementNlink {
+            inode_id,
+            inc_op_id,
+            quota_root_ino: _hint_qroot,
+        } => {
+            let inc_key = encode_u64_key(b"V/", inc_op_id);
+            match kv.get(cfs.state_cf, &inc_key).await? {
+                Some(v) if v.as_ref() == [1u8] => {
+                    batch.put(cfs.state_cf, &inc_key, &[3u8]);
+                    if let Some(mut attr) = fsm.load_inode(kv, cfs, inode_id).await? {
+                        attr.nlink = attr.nlink.saturating_sub(1);
+                        attr.ctime_ns = now_ns;
+                        if attr.nlink == 0 {
+                            let qroot = attr.quota_root_ino.take();
+                            fsm.stage_inode(cfs, batch, &attr)?;
+                            retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+                            let mut counters = fsm.load_counters(kv, cfs).await?;
+                            check_and_charge_quota(
+                                fsm,
+                                kv,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                qroot,
+                                retired_quota_bytes(&attr),
+                                -1,
+                            )
+                            .await?;
+                            fsm.stage_counters(cfs, batch, &counters)?;
+                        } else {
+                            fsm.stage_inode(cfs, batch, &attr)?;
+                        }
+                    }
+                }
+                None => {
+                    // `inc_op_id` never committed: pre-tombstone `b"V/{inc_op_id}" = [2u8]` so any
+                    // delayed in-flight `IncrementNlink(inc_op_id)` is strictly rejected!
+                    batch.put(cfs.state_cf, &inc_key, &[2u8]);
+                }
+                Some(_) => {}
             }
         }
         CrossShardOutboxOp::UpdateDirParent {
@@ -1465,9 +1557,16 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             dir_ino,
             quota_root_ino,
         } => {
+            let pending_key = encode_ino_key3(b"DQ/", dir_ino);
             if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
                 dm.quota_root_ino = quota_root_ino;
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                batch.delete(cfs.state_cf, &pending_key);
+            } else if quota_root_ino.is_some() {
+                let raw = zulufs_common::encode_compact(&quota_root_ino)?;
+                batch.put(cfs.state_cf, &pending_key, &raw);
+            } else {
+                batch.delete(cfs.state_cf, &pending_key);
             }
         }
     }

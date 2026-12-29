@@ -697,11 +697,14 @@ impl PlacementService {
         if let Some(ref transport) = self.transport {
             let payload = Bytes::new();
             for _attempt in 0..4u8 {
-                let candidates = self.placement_rpc_candidates();
+                let mut candidates = self.placement_rpc_candidates();
                 if candidates.is_empty() {
                     break;
                 }
-                for ep in candidates {
+                let mut idx = 0usize;
+                while idx < candidates.len() {
+                    let ep = candidates[idx].clone();
+                    idx += 1;
                     let hdr = WireFrameHeader::new(
                         RpcOpCode::PlacementGetShardMap as u16,
                         0,
@@ -726,7 +729,15 @@ impl PlacementService {
                             leader_addr: Some(addr),
                             ..
                         }) => {
-                            self.observe_remote_leader(&addr);
+                            let hinted = EndpointAddr::from(addr.as_str());
+                            if hinted == ep {
+                                self.invalidate_remote_leader(&ep);
+                            } else {
+                                self.observe_remote_leader(&addr);
+                                if !candidates.contains(&hinted) {
+                                    candidates.insert(idx, hinted);
+                                }
+                            }
                         }
                         Err(ZulufsError::TransportClosed(_))
                         | Err(ZulufsError::NotLeader {
@@ -769,7 +780,11 @@ impl PlacementService {
                 return Ok(resp);
             }
             if let Some(ref transport) = self.transport {
-                for ep in self.placement_rpc_candidates() {
+                let mut candidates = self.placement_rpc_candidates();
+                let mut idx = 0usize;
+                while idx < candidates.len() {
+                    let ep = candidates[idx].clone();
+                    idx += 1;
                     let hdr = WireFrameHeader::new(
                         RpcOpCode::PlacementRegisterShard as u16,
                         WIRE_FLAG_MUTATING,
@@ -792,12 +807,25 @@ impl PlacementService {
                             leader_addr: Some(addr),
                             ..
                         }) => {
-                            self.observe_remote_leader(&addr);
-                            last_err = ZulufsError::NotLeader {
-                                group_id: PLACEMENT_GROUP_ID,
-                                leader_id: None,
-                                leader_addr: Some(addr),
-                            };
+                            let hinted = EndpointAddr::from(addr.as_str());
+                            if hinted == ep {
+                                self.invalidate_remote_leader(&ep);
+                                last_err = ZulufsError::NotLeader {
+                                    group_id: PLACEMENT_GROUP_ID,
+                                    leader_id: None,
+                                    leader_addr: None,
+                                };
+                            } else {
+                                self.observe_remote_leader(&addr);
+                                if !candidates.contains(&hinted) {
+                                    candidates.insert(idx, hinted);
+                                }
+                                last_err = ZulufsError::NotLeader {
+                                    group_id: PLACEMENT_GROUP_ID,
+                                    leader_id: None,
+                                    leader_addr: Some(addr),
+                                };
+                            }
                         }
                         Err(e) => {
                             if matches!(

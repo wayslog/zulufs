@@ -393,33 +393,49 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     validate_name(&req.src_name)?;
     validate_name(&req.dst_name)?;
 
-    // Validate both parent directories exist and are `FileType::Directory` BEFORE staging anything.
-    let src_parent_attr = fsm
-        .load_inode(kv, cfs, req.src_parent)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
-    if src_parent_attr.file_type != FileType::Directory {
-        return Err(ZulufsError::NotADirectory(format!("{:?}", req.src_parent)));
-    }
+    // Validate partition ownership & writability BEFORE loading parent inodes or dentries so
+    // post-split and non-home shard renames return `StaleDirPartitionEpoch` instead of `EntryNotFound`.
+    let self_shard = fsm.config().home_shard;
     let src_h16 = dir_name_hash16(req.src_name.as_bytes());
     let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
-    let src_dm_opt = fsm.load_dir_meta(kv, cfs, req.src_parent).await?;
-    if let Some(ref src_dm) = src_dm_opt {
-        validate_partition_writable(fsm.config().home_shard, src_dm, src_h16, ts_ms)?;
-    }
-    if req.dst_parent != req.src_parent {
-        let dst_parent_attr = fsm
+    let mut sp_dm = fsm
+        .load_existing_parent_dir_meta(kv, cfs, req.src_parent)
+        .await?;
+    validate_partition_writable(self_shard, &sp_dm, src_h16, ts_ms)?;
+    let mut sp_attr = if req.src_parent.home_shard() == self_shard {
+        let pa = fsm
+            .load_inode(kv, cfs, req.src_parent)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
+        if pa.file_type != FileType::Directory {
+            return Err(ZulufsError::NotADirectory(format!("{:?}", req.src_parent)));
+        }
+        Some(pa)
+    } else {
+        None
+    };
+
+    let mut dp_dm = if req.dst_parent == req.src_parent {
+        sp_dm.clone()
+    } else {
+        fsm.load_existing_parent_dir_meta(kv, cfs, req.dst_parent)
+            .await?
+    };
+    validate_partition_writable(self_shard, &dp_dm, dst_h16, ts_ms)?;
+    let mut dp_attr = if req.dst_parent == req.src_parent {
+        None
+    } else if req.dst_parent.home_shard() == self_shard {
+        let pa = fsm
             .load_inode(kv, cfs, req.dst_parent)
             .await?
             .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
-        if dst_parent_attr.file_type != FileType::Directory {
+        if pa.file_type != FileType::Directory {
             return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
         }
-    }
-    let dst_dm_opt = fsm.load_dir_meta(kv, cfs, req.dst_parent).await?;
-    if let Some(ref dst_dm) = dst_dm_opt {
-        validate_partition_writable(fsm.config().home_shard, dst_dm, dst_h16, ts_ms)?;
-    }
+        Some(pa)
+    } else {
+        None
+    };
 
     let src_entry = kv
         .get_dentry(cfs.dir_cf, req.src_parent, src_h16, req.src_name.as_bytes())
@@ -449,8 +465,8 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         return Ok(Vec::new());
     }
 
-    let src_dir_qroot = src_dm_opt.as_ref().and_then(|d| d.quota_root_ino);
-    let dst_dir_qroot = dst_dm_opt.as_ref().and_then(|d| d.quota_root_ino);
+    let src_dir_qroot = sp_dm.quota_root_ino;
+    let dst_dir_qroot = dp_dm.quota_root_ino;
     let crosses_quota_domain = src_dir_qroot != dst_dir_qroot;
     if crosses_quota_domain && (src_attr.file_type == FileType::Directory || src_attr.nlink > 1) {
         return Err(ZulufsError::UnsupportedOperation(
@@ -584,63 +600,46 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     fsm.stage_dentry(cfs, batch, req.dst_parent, &req.dst_name, &new_entry);
 
     if req.src_parent == req.dst_parent {
-        let mut p_attr = fsm
-            .load_inode(kv, cfs, req.src_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
-        let mut p_dm = fsm
-            .load_dir_meta(kv, cfs, req.src_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
         if dst_existed {
-            p_dm.local_dentry_count = p_dm.local_dentry_count.saturating_sub(1);
-            if replaced_dir {
+            sp_dm.local_dentry_count = sp_dm.local_dentry_count.saturating_sub(1);
+            if replaced_dir && let Some(ref mut p_attr) = sp_attr {
                 p_attr.nlink = p_attr.nlink.saturating_sub(1);
             }
         }
-        p_attr.mtime_ns = now_ns;
-        p_attr.ctime_ns = now_ns;
-        fsm.stage_inode(cfs, batch, &p_attr)?;
-        fsm.stage_dir_meta(cfs, batch, req.src_parent, &p_dm)?;
+        if let Some(ref mut p_attr) = sp_attr {
+            p_attr.mtime_ns = now_ns;
+            p_attr.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, p_attr)?;
+        }
+        fsm.stage_dir_meta(cfs, batch, req.src_parent, &sp_dm)?;
     } else {
-        let mut sp_attr = fsm
-            .load_inode(kv, cfs, req.src_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
-        let mut sp_dm = fsm
-            .load_dir_meta(kv, cfs, req.src_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.src_parent)))?;
-        let mut dp_attr = fsm
-            .load_inode(kv, cfs, req.dst_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
-        let mut dp_dm = fsm
-            .load_dir_meta(kv, cfs, req.dst_parent)
-            .await?
-            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))?;
-
         sp_dm.local_dentry_count = sp_dm.local_dentry_count.saturating_sub(1);
         if !dst_existed {
             dp_dm.local_dentry_count = dp_dm.local_dentry_count.saturating_add(1);
         }
         if src_attr.file_type == FileType::Directory {
-            sp_attr.nlink = sp_attr.nlink.saturating_sub(1);
-            if !replaced_dir {
-                dp_attr.nlink = dp_attr.nlink.saturating_add(1);
+            if let Some(ref mut sa) = sp_attr {
+                sa.nlink = sa.nlink.saturating_sub(1);
+            }
+            if !replaced_dir && let Some(ref mut da) = dp_attr {
+                da.nlink = da.nlink.saturating_add(1);
             }
             if let Some(mut moved_dm) = fsm.load_dir_meta(kv, cfs, src_entry.inode_id).await? {
                 moved_dm.parent_ino = req.dst_parent;
                 fsm.stage_dir_meta(cfs, batch, src_entry.inode_id, &moved_dm)?;
             }
         }
-        sp_attr.mtime_ns = now_ns;
-        sp_attr.ctime_ns = now_ns;
-        dp_attr.mtime_ns = now_ns;
-        dp_attr.ctime_ns = now_ns;
-        fsm.stage_inode(cfs, batch, &sp_attr)?;
+        if let Some(ref mut sa) = sp_attr {
+            sa.mtime_ns = now_ns;
+            sa.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, sa)?;
+        }
         fsm.stage_dir_meta(cfs, batch, req.src_parent, &sp_dm)?;
-        fsm.stage_inode(cfs, batch, &dp_attr)?;
+        if let Some(ref mut da) = dp_attr {
+            da.mtime_ns = now_ns;
+            da.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, da)?;
+        }
         fsm.stage_dir_meta(cfs, batch, req.dst_parent, &dp_dm)?;
     }
 
@@ -1340,7 +1339,21 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
         }
         NamespaceCmd::SealAndAtomicRename(req) => {
             ensure_session_not_evicted(kv, cfs, req.session_id).await?;
+            validate_name(&req.tmp_name)?;
+            validate_name(&req.dst_name)?;
             let src_h16 = dir_name_hash16(req.tmp_name.as_bytes());
+            let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
+            let tmp_dm = fsm
+                .load_existing_parent_dir_meta(kv, cfs, req.tmp_parent)
+                .await?;
+            validate_partition_writable(fsm.config().home_shard, &tmp_dm, src_h16, ts_ms)?;
+            let dst_dm = if req.dst_parent == req.tmp_parent {
+                tmp_dm
+            } else {
+                fsm.load_existing_parent_dir_meta(kv, cfs, req.dst_parent)
+                    .await?
+            };
+            validate_partition_writable(fsm.config().home_shard, &dst_dm, dst_h16, ts_ms)?;
             let src_entry = kv
                 .get_dentry(cfs.dir_cf, req.tmp_parent, src_h16, req.tmp_name.as_bytes())
                 .await?
