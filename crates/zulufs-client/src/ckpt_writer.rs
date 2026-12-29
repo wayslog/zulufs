@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId, InodeTruncateFence,
     ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
-    SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
+    SealAndAtomicRenameReq, TruncateReq, UnlinkReq, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, FixedBufSlice, HopChannel};
 
@@ -414,11 +414,12 @@ impl CheckpointWriter {
             g.0.truncate_seq
         };
         self.session.with_inode_state_mut(self.inode_id, |st| {
-            st.persisted_size = st.persisted_size.max(max_end);
-            st.attr.size = st.attr.size.max(max_end);
-            st.dirty_size_reported = true;
+            if max_end > st.persisted_size {
+                st.persisted_size = max_end;
+                st.dirty_size_reported = false;
+            }
         });
-        let _: InodeAttr = self
+        let committed_attr: InodeAttr = self
             .router
             .call_meta_shard(
                 self.inode_id.home_shard(),
@@ -432,16 +433,18 @@ impl CheckpointWriter {
                 },
             )
             .await?;
+        self.session.with_inode_state_mut(self.inode_id, |st| {
+            st.attr.size = st.attr.size.max(committed_attr.size);
+            st.dirty_size_reported = true;
+        });
         self.coherence
             .on_data_mutated(self.origin, self.inode_id)
             .await;
         Ok(max_end)
     }
 
-    /// Flushes the entire pipeline (`flush_chain`) and atomically seals + renames the `.tmp`
-    /// checkpoint file into `(dst_parent, dst_name)` via `NsSealAndAtomicRename`.
-    pub async fn seal_and_atomic_rename(
-        mut self,
+    async fn seal_and_atomic_rename_inner(
+        &mut self,
         dst_parent: InodeId,
         dst_name: &str,
     ) -> Result<InodeAttr> {
@@ -493,9 +496,32 @@ impl CheckpointWriter {
                 Err(e) => return Err(e),
             }
         }
-        let attr = attr_opt.ok_or_else(|| {
+        attr_opt.ok_or_else(|| {
             ZulufsError::Busy("ckpt finish exceeded dir partition epoch retries".into())
-        })?;
+        })
+    }
+
+    /// Flushes the entire pipeline (`flush_chain`) and atomically seals + renames the `.tmp`
+    /// checkpoint file into `(dst_parent, dst_name)` via `NsSealAndAtomicRename`.
+    ///
+    /// On any failure (`EDQUOT`, poisoned state, invalid destination, etc.), automatically aborts
+    /// and cleans up the `.tmp` handle, `.tmp` dentry, uncharged storage blocks, and session state
+    /// before returning the error.
+    pub async fn seal_and_atomic_rename(
+        mut self,
+        dst_parent: InodeId,
+        dst_name: &str,
+    ) -> Result<InodeAttr> {
+        let attr = match self
+            .seal_and_atomic_rename_inner(dst_parent, dst_name)
+            .await
+        {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = self.abort().await;
+                return Err(err);
+            }
+        };
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
         self.coherence
             .on_entry_renamed(
@@ -511,37 +537,28 @@ impl CheckpointWriter {
         Ok(attr)
     }
 
-    /// Aborts an in-progress or poisoned `CheckpointWriter`, cancelling in-flight tasks, closing
-    /// the `.tmp` handle, unlinking the `.tmp` file, and releasing session handle refcount (`P1-9`).
+    /// Aborts an in-progress or poisoned `CheckpointWriter`, cancelling in-flight tasks, unlinking
+    /// the `.tmp` file, reclaiming uncharged/aborted storage chunks, closing the `.tmp` handle,
+    /// and releasing session handle refcount (`P1-9`).
     pub async fn abort(mut self) -> Result<()> {
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
+        self.session.with_inode_state_mut(self.inode_id, |st| {
+            st.buffered_small = None;
+            st.persisted_size = 0;
+            st.dirty_size_reported = true;
+        });
         let obs_tseq = {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
-        let _ = self
-            .router
-            .call_meta_shard::<_, ()>(
-                self.inode_id.home_shard(),
-                RpcOpCode::NsCloseFile,
-                true,
-                &CloseFileReq {
-                    inode_id: self.inode_id,
-                    session_id: self.session.session_id(),
-                    handle_id: self.handle_id,
-                    write: true,
-                    final_size: None,
-                    observed_truncate_seq: obs_tseq,
-                },
-            )
-            .await;
         let unlink_req = UnlinkReq {
             parent: self.tmp_parent,
             name: self.tmp_name.clone(),
         };
         let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut unlinked = false;
+        let mut actually_unlinked = false;
         let mut last_unlink_err: Option<ZulufsError> = None;
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -558,7 +575,13 @@ impl CheckpointWriter {
                 .call_meta_shard::<_, ()>(unlink_shard, RpcOpCode::NsUnlink, true, &unlink_req)
                 .await
             {
-                Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
+                Ok(()) => {
+                    unlinked = true;
+                    actually_unlinked = true;
+                    last_unlink_err = None;
+                    break;
+                }
+                Err(ZulufsError::EntryNotFound(_)) => {
                     unlinked = true;
                     last_unlink_err = None;
                     break;
@@ -575,6 +598,41 @@ impl CheckpointWriter {
                 }
             }
         }
+        if actually_unlinked
+            && (self.reserved_chunks > 0 || self.total_written > 0)
+            && self
+                .session
+                .is_locally_writable_for(self.inode_id.home_shard())
+        {
+            let _ = self
+                .router
+                .call_meta_shard::<_, InodeAttr>(
+                    self.inode_id.home_shard(),
+                    RpcOpCode::NsTruncate,
+                    true,
+                    &TruncateReq {
+                        inode_id: self.inode_id,
+                        new_size: 0,
+                    },
+                )
+                .await;
+        }
+        let _ = self
+            .router
+            .call_meta_shard::<_, ()>(
+                self.inode_id.home_shard(),
+                RpcOpCode::NsCloseFile,
+                true,
+                &CloseFileReq {
+                    inode_id: self.inode_id,
+                    session_id: self.session.session_id(),
+                    handle_id: self.handle_id,
+                    write: true,
+                    final_size: None,
+                    observed_truncate_seq: obs_tseq,
+                },
+            )
+            .await;
         self.session.release_inode_handle(self.inode_id, true);
         if unlinked {
             self.coherence

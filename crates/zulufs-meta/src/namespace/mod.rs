@@ -11,7 +11,7 @@ pub mod graveyard_gc;
 pub mod m5_enterprise;
 pub mod types;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -580,15 +580,34 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .flush_or_expire_holder(req.inode_id, holder_session, false)
                     .await?;
             }
-            let raw = self
+            let raw = match self
                 .propose_quota_aware(NamespaceCmd::OpenRead {
                     inode_id: req.inode_id,
                     session_id: req.session_id,
                     handle_id: req.handle_id,
-                    callback_endpoint: req.callback_endpoint,
+                    callback_endpoint: req.callback_endpoint.clone(),
                     flushed_barrier,
+                    mark_over_quota_pending_trim: false,
                 })
-                .await?;
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(ZulufsError::QuotaExceeded(_)) if flushed_barrier.is_some() => {
+                    // Innocent reader open (`O_RDONLY`) must succeed at committed `attr.size`
+                    // (`0` overdraft) while marking `crashed_writer_pending_trim` for the
+                    // over-quota writer's flushed tail chunks!
+                    self.propose_internal(NamespaceCmd::OpenRead {
+                        inode_id: req.inode_id,
+                        session_id: req.session_id,
+                        handle_id: req.handle_id,
+                        callback_endpoint: req.callback_endpoint,
+                        flushed_barrier: None,
+                        mark_over_quota_pending_trim: true,
+                    })
+                    .await?
+                }
+                Err(e) => return Err(e),
+            };
             {
                 let _op_guard = self.lease_op_lock.lock().await;
                 let post_ms = self.leases.lock().now_mono_ms();
@@ -601,7 +620,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         // `ExclusiveBuffered` between pre-check and Raft `OpenWrite` commit!
         let mut revoked_flushed: Option<(u64, u32)> = None;
         let mut revoked_holder: Option<u64> = None;
-        for _attempt in 0..6 {
+        let mut mark_over_quota_pending_trim = false;
+        for _attempt in 0..8 {
             let open_st = self
                 .fsm
                 .load_open_state(self.kv.as_ref(), self.cfs, req.inode_id)
@@ -633,6 +653,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     expected_size: req.expected_size,
                     revoked_flushed,
                     revoked_holder,
+                    mark_over_quota_pending_trim,
                 })
                 .await
             {
@@ -643,6 +664,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         self.touch_session_lease(req.session_id, post_ms.max(now_ms));
                     }
                     return zulufs_common::decode_compact(&raw);
+                }
+                Err(ZulufsError::QuotaExceeded(_)) if !req.trunc && revoked_flushed.is_some() => {
+                    // Existing file `OpenWrite(!trunc)` must succeed at committed `attr.size`
+                    // (`0` overdraft), clear `WriteBufferMode::Revoking`, and schedule tail-chunk
+                    // trim on final writer close!
+                    revoked_flushed = None;
+                    mark_over_quota_pending_trim = true;
+                    continue;
                 }
                 Err(ZulufsError::LockConflict(msg))
                     if msg.starts_with("BUFFER_REVOKE_REQUIRED:") =>
@@ -849,17 +878,69 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
+    async fn finish_revoked_buffer_after_quota_error(
+        &self,
+        inode_id: InodeId,
+        revoked_holder: Option<u64>,
+        revoked_flushed: Option<(u64, u32)>,
+    ) {
+        let Some(holder_session) = revoked_holder else {
+            return;
+        };
+        if let Err(ZulufsError::QuotaExceeded(_)) = self
+            .propose_quota_aware(NamespaceCmd::FinishBufferRevoke {
+                inode_id,
+                holder_session,
+                revoked_flushed,
+                skip_over_quota: false,
+            })
+            .await
+        {
+            let _ = self
+                .propose_internal(NamespaceCmd::FinishBufferRevoke {
+                    inode_id,
+                    holder_session,
+                    revoked_flushed,
+                    skip_over_quota: true,
+                })
+                .await;
+        }
+    }
+
     pub async fn close_file(&self, req: CloseFileReq) -> zulufs_common::Result<()> {
         let sess_id = req.session_id;
-        let _ = self
-            .propose_quota_aware(NamespaceCmd::CloseFile(req))
-            .await?;
+        let close_res = match self
+            .propose_quota_aware(NamespaceCmd::CloseFile {
+                req: req.clone(),
+                mark_pending_trim: false,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(ZulufsError::QuotaExceeded(msg)) if req.write && req.final_size.is_some() => {
+                // POSIX/FUSE `close(2)` is single-shot even when returning `EDQUOT`: close the
+                // writer handle at committed `attr.size`, retire any `nlink == 0` `OrphanInode`
+                // to `GraveyardInode`, mark `crashed_writer_pending_trim` for uncharged tail
+                // chunks, refresh the active session lease, and return `Err(QuotaExceeded)`!
+                let _ = self
+                    .propose_internal(NamespaceCmd::CloseFile {
+                        req: CloseFileReq {
+                            final_size: None,
+                            ..req
+                        },
+                        mark_pending_trim: true,
+                    })
+                    .await?;
+                Err(ZulufsError::QuotaExceeded(msg))
+            }
+            Err(e) => return Err(e),
+        };
         {
             let _op_guard = self.lease_op_lock.lock().await;
             let now_ms = self.ensure_term_seeded().await?;
             self.refresh_existing_session_lease(sess_id, now_ms);
         }
-        Ok(())
+        close_res
     }
 
     pub async fn lookup(&self, req: LookupReq) -> zulufs_common::Result<InodeAttrResp> {
@@ -1038,6 +1119,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         continue;
                     }
                     return Err(ZulufsError::LockConflict(msg));
+                }
+                Err(ZulufsError::QuotaExceeded(msg)) => {
+                    self.finish_revoked_buffer_after_quota_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
+                    return Err(ZulufsError::QuotaExceeded(msg));
                 }
                 Err(e) => return Err(e),
             }
@@ -1326,6 +1416,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         continue;
                     }
                     return Err(ZulufsError::LockConflict(msg));
+                }
+                Err(ZulufsError::QuotaExceeded(msg)) => {
+                    self.finish_revoked_buffer_after_quota_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
+                    return Err(ZulufsError::QuotaExceeded(msg));
                 }
                 Err(e) => return Err(e),
             }
@@ -2694,13 +2793,34 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             return Err(ZulufsError::IsADirectory(req.dst_name));
         }
 
-        // 2. Seal & close writer handle on `tmp_ino.home_shard()`.
+        // 2. Commit `req.final_size` quota barrier BEFORE closing `req.handle_id` on
+        //    `tmp_ino.home_shard()` so an `EDQUOT` error never prematurely closes a borrowed
+        //    caller `FileHandle` (`ZulufsClient::seal_and_atomic_rename(&fh, ...)` / `Usrbio`).
+        let barrier_req = CommitWriteBarrierReq {
+            inode_id: tmp_ino,
+            session_id: req.session_id,
+            min_size: req.final_size,
+            observed_truncate_seq: req.observed_truncate_seq,
+        };
+        if tmp_ino.home_shard() == self_shard {
+            let _ = self.commit_write_barrier(barrier_req).await?;
+        } else {
+            let _: InodeAttr = self
+                .call_remote_shard(
+                    tmp_ino.home_shard(),
+                    RpcOpCode::NsCommitWriteBarrier,
+                    true,
+                    &barrier_req,
+                )
+                .await?;
+        }
+
         let close_req = CloseFileReq {
             inode_id: tmp_ino,
             session_id: req.session_id,
             handle_id: req.handle_id,
             write: true,
-            final_size: Some(req.final_size),
+            final_size: None,
             observed_truncate_seq: req.observed_truncate_seq,
         };
         if tmp_ino.home_shard() == self_shard {
@@ -2773,13 +2893,115 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             false
         };
         if !req.reported_sizes.is_empty() || cb_changed {
-            let _ = self
+            match self
                 .propose_quota_aware(NamespaceCmd::ReportSessionState {
                     session_id: req.session_id,
-                    callback_endpoint: req.callback_endpoint,
-                    reported_sizes: req.reported_sizes,
+                    callback_endpoint: req.callback_endpoint.clone(),
+                    reported_sizes: req.reported_sizes.clone(),
+                    skip_over_quota: false,
                 })
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(ZulufsError::QuotaExceeded(_)) => {
+                    // Genuine `EDQUOT` on one or more dirty open files must NEVER kill the
+                    // compute node's `ClientSessionLease` (which would drop healthy files and
+                    // `flock` locks across the entire node!). Order multi-inode reports by delta
+                    // ascending, pre-fetch fitting grants/trash headroom per quota root, and
+                    // commit `skip_over_quota: true` so `callback_endpoint` and within-quota
+                    // sizes persist while over-quota files stay at committed `attr.size` (`0`
+                    // overdraft) with `crashed_writer_pending_trim = true` (explicit `fsync` /
+                    // `close` still surface deterministic `EDQUOT`).
+                    let mut fallback_sizes = req.reported_sizes;
+                    if fallback_sizes.len() > 1 {
+                        let self_shard = self.fsm.config().home_shard;
+                        let mut annotated: Vec<(
+                            u64,
+                            Option<InodeId>,
+                            zulufs_common::ReportedInodeSize,
+                        )> = Vec::with_capacity(fallback_sizes.len());
+                        for rep in fallback_sizes {
+                            let (delta, qroot) = match self
+                                .fsm
+                                .load_inode(self.kv.as_ref(), self.cfs, rep.inode_id)
+                                .await?
+                            {
+                                Some(attr)
+                                    if rep.observed_truncate_seq == attr.truncate_seq
+                                        && rep.size > attr.size =>
+                                {
+                                    (rep.size - attr.size, attr.quota_root_ino)
+                                }
+                                Some(attr) => (0, attr.quota_root_ino),
+                                None => (0, None),
+                            };
+                            annotated.push((delta, qroot, rep));
+                        }
+                        annotated.sort_by_key(|(delta, _, rep)| (*delta, rep.inode_id.as_raw()));
+                        let mut deltas_by_root: HashMap<InodeId, Vec<u64>> = HashMap::new();
+                        for &(delta, qroot_opt, _) in &annotated {
+                            if delta > 0
+                                && let Some(qr) = qroot_opt
+                            {
+                                deltas_by_root.entry(qr).or_default().push(delta);
+                            }
+                        }
+                        fallback_sizes = annotated.into_iter().map(|(_, _, r)| r).collect();
+                        let probe_cmd = NamespaceCmd::ReportSessionState {
+                            session_id: req.session_id,
+                            callback_endpoint: req.callback_endpoint.clone(),
+                            reported_sizes: fallback_sizes.clone(),
+                            skip_over_quota: true,
+                        };
+                        for (qr, deltas) in deltas_by_root {
+                            let mut cum = 0u64;
+                            for d in deltas {
+                                cum = cum.saturating_add(d);
+                                if qr.home_shard() != self_shard {
+                                    match self
+                                        .acquire_remote_quota_grant(qr, cum, 0, &probe_cmd)
+                                        .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(ZulufsError::QuotaExceeded(_)) => break,
+                                        Err(other) => return Err(other),
+                                    }
+                                } else {
+                                    let fits = match m5_enterprise::load_dir_quota(
+                                        self.kv.as_ref(),
+                                        self.cfs,
+                                        qr,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(q)) if q.max_bytes > 0 => {
+                                            if q.used_bytes.saturating_add(cum) <= q.max_bytes {
+                                                true
+                                            } else {
+                                                self.reclaim_home_quota_headroom(qr, cum, 0).await?
+                                            }
+                                        }
+                                        Ok(_) => true,
+                                        Err(other) => return Err(other),
+                                    };
+                                    if !fits {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = self
+                        .propose_internal(NamespaceCmd::ReportSessionState {
+                            session_id: req.session_id,
+                            callback_endpoint: req.callback_endpoint,
+                            reported_sizes: fallback_sizes,
+                            skip_over_quota: true,
+                        })
+                        .await?;
+                }
+                Err(other) => return Err(other),
+            }
         }
         self.touch_session_lease(req.session_id, t_recv);
         Ok(SessionHeartbeatResp {
@@ -4019,10 +4241,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::Mkdir(r) => dirs.push(r.parent),
             NamespaceCmd::Create(r) => dirs.push(r.parent),
             NamespaceCmd::Symlink(r) => dirs.push(r.parent),
-            NamespaceCmd::OpenRead { inode_id, .. } | NamespaceCmd::OpenWrite { inode_id, .. } => {
+            NamespaceCmd::OpenRead { inode_id, .. }
+            | NamespaceCmd::OpenWrite { inode_id, .. }
+            | NamespaceCmd::FinishBufferRevoke { inode_id, .. } => {
                 inodes.push(*inode_id);
             }
-            NamespaceCmd::CloseFile(r) => inodes.push(r.inode_id),
+            NamespaceCmd::CloseFile { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Setattr { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
@@ -4755,52 +4979,84 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok((total_b, total_i, total_flushed_outbox))
     }
 
-    /// Lists `Trash Entry` summaries belonging to `req.quota_root_ino` in FIFO expiration order (`0x0335`).
+    /// Lists `Trash Entry` summaries belonging to `req.quota_root_ino` in FIFO expiration order (`0x0335`),
+    /// bounded to `<= MAX_QUOTA_TRASH_PAGE_LIMIT` (`2,048`) items per page with `(expires_at_ms, op_id)` cursor.
     pub async fn list_quota_trash(
         &self,
         req: zulufs_common::ListQuotaTrashReq,
     ) -> zulufs_common::Result<zulufs_common::ListQuotaTrashResp> {
         let _ = self.ensure_linearizable_leader().await?;
         let self_shard = self.fsm.config().home_shard;
-        let indexed = self.fsm.trash_entries_for_quota_root(req.quota_root_ino);
-        let cap = req.limit.max(1);
-        let mut items = Vec::with_capacity(indexed.len().min(cap));
-        for (_exp_ms, op_id) in indexed {
-            if items.len() >= cap {
+        let cap = req
+            .limit
+            .clamp(1, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT);
+        let mut items = Vec::with_capacity(cap.min(256));
+        let mut scan_cursor = req.after;
+        while items.len() < cap {
+            let batch_scan =
+                (cap - items.len()).clamp(64, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT * 2);
+            let indexed = self.fsm.trash_entries_for_quota_root_page(
+                req.quota_root_ino,
+                scan_cursor,
+                batch_scan,
+            );
+            if indexed.is_empty() {
                 break;
             }
-            if self
-                .kv
-                .get(self.cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
-                .await?
-                .is_some()
-            {
-                continue;
-            }
-            if let Some(raw) = self
-                .kv
-                .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
-                .await?
-                && let Ok(rec) = zulufs_common::decode_compact::<zulufs_common::TrashRecord>(&raw)
-            {
-                let mut qbytes = rec.quota_bytes;
-                if rec.file_type == FileType::Regular
-                    && rec.inode_id.home_shard() == self_shard
-                    && let Ok(Some(attr)) = self
-                        .fsm
-                        .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
-                        .await
+            let fetched_len = indexed.len();
+            for (exp_ms, op_id) in indexed {
+                scan_cursor = Some((exp_ms, op_id));
+                if self
+                    .kv
+                    .get(self.cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
+                    .await?
+                    .is_some()
                 {
-                    qbytes = attr.size;
+                    continue;
                 }
-                items.push(zulufs_common::QuotaTrashSummary {
-                    trash_shard: self_shard,
-                    op_id: rec.op_id,
-                    inode_id: rec.inode_id,
-                    file_type: rec.file_type,
-                    expires_at_ms: rec.expires_at_ms,
-                    quota_bytes: qbytes,
-                });
+                if let Some(raw) = self
+                    .kv
+                    .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
+                    .await?
+                    && let Ok(rec) =
+                        zulufs_common::decode_compact::<zulufs_common::TrashRecord>(&raw)
+                {
+                    let mut qbytes = rec.quota_bytes;
+                    let mut verified_nlink = None;
+                    if rec.inode_id.home_shard() == self_shard {
+                        let Some(attr) = self
+                            .fsm
+                            .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+                            .await?
+                        else {
+                            continue;
+                        };
+                        if attr.quota_root_ino != Some(req.quota_root_ino) {
+                            continue;
+                        }
+                        qbytes = if attr.file_type == FileType::Regular {
+                            attr.size
+                        } else {
+                            0
+                        };
+                        verified_nlink = Some(attr.nlink.max(1));
+                    }
+                    items.push(zulufs_common::QuotaTrashSummary {
+                        trash_shard: self_shard,
+                        op_id: rec.op_id,
+                        inode_id: rec.inode_id,
+                        file_type: rec.file_type,
+                        expires_at_ms: exp_ms,
+                        quota_bytes: qbytes,
+                        verified_nlink,
+                    });
+                    if items.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            if items.len() >= cap || fetched_len < batch_scan {
+                break;
             }
         }
         Ok(zulufs_common::ListQuotaTrashResp { items })
@@ -4945,153 +5201,62 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         all_shards.sort_by_key(|s| s.0);
         all_shards.dedup();
 
-        let initial_page_limit: usize = 2048;
-        let mut all_items: Vec<zulufs_common::QuotaTrashSummary> = Vec::new();
-        let mut truncated_shards: Vec<zulufs_common::HomeShardId> = Vec::new();
-        for sh in &all_shards {
-            let lreq = zulufs_common::ListQuotaTrashReq {
-                quota_root_ino: qroot,
-                limit: initial_page_limit,
-            };
-            let res = if *sh == self_shard {
-                self.list_quota_trash(lreq).await
-            } else {
-                self.call_remote_shard(*sh, RpcOpCode::NsListQuotaTrash, false, &lreq)
-                    .await
-            };
-            if let Ok(resp) = res {
-                if resp.items.len() >= initial_page_limit {
-                    truncated_shards.push(*sh);
-                }
-                all_items.extend(resp.items);
-            }
+        let page_limit: usize = zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT;
+        struct ShardTrashStream {
+            shard: zulufs_common::HomeShardId,
+            buf: VecDeque<zulufs_common::QuotaTrashSummary>,
+            cursor: Option<(u64, u64)>,
+            exhausted: bool,
         }
-
-        let mut expanded_truncated = false;
-        let approx_bytes: u64 = all_items
-            .iter()
-            .fold(0u64, |acc, it| acc.saturating_add(it.quota_bytes));
-        if !truncated_shards.is_empty()
-            && (approx_bytes < def_bytes || (all_items.len() as u64) < def_inodes)
-        {
-            all_items.retain(|it| !truncated_shards.contains(&it.trash_shard));
-            for &sh in &truncated_shards {
-                let lreq = zulufs_common::ListQuotaTrashReq {
-                    quota_root_ino: qroot,
-                    limit: usize::MAX / 2,
-                };
-                let res = if sh == self_shard {
-                    self.list_quota_trash(lreq).await
-                } else {
-                    self.call_remote_shard(sh, RpcOpCode::NsListQuotaTrash, false, &lreq)
-                        .await
-                };
-                if let Ok(resp) = res {
-                    all_items.extend(resp.items);
-                }
-            }
-            expanded_truncated = true;
-        }
+        let mut streams: Vec<ShardTrashStream> = all_shards
+            .into_iter()
+            .map(|shard| ShardTrashStream {
+                shard,
+                buf: VecDeque::new(),
+                cursor: None,
+                exhausted: false,
+            })
+            .collect();
 
         let mut inode_meta: HashMap<InodeId, Option<(u64, u32)>> = HashMap::new();
+        let mut pending_hardlinks: HashMap<InodeId, Vec<zulufs_common::QuotaTrashSummary>> =
+            HashMap::new();
+        let mut seen_op_ids: HashSet<u64> = HashSet::new();
         let mut purged_op_ids: HashSet<u64> = HashSet::new();
         let mut freed_any = false;
         let mut did_fallback_recall = false;
         loop {
+            if def_bytes == 0 && def_inodes == 0 {
+                break;
+            }
+            let mut plan: Vec<(zulufs_common::QuotaTrashSummary, u64, u64)> = Vec::new();
+            let mut plan_free_b = 0u64;
+            let mut plan_free_i = 0u64;
+
             let evict_plan = loop {
-                all_items.retain(|it| !purged_op_ids.contains(&it.op_id));
-                all_items.sort_by_key(|it| (it.expires_at_ms, it.trash_shard.0, it.op_id));
-                // Resolve exact `(size, nlink, belongs_to_qroot)` per candidate inode so pre-quota files,
-                // hardlinks, and remote-home files are checked before purging anything!
-                for it in &all_items {
-                    if inode_meta.contains_key(&it.inode_id) {
-                        continue;
-                    }
-                    let home = it.inode_id.home_shard();
-                    let ga_res: zulufs_common::Result<GetattrResp> = if home == self_shard {
-                        self.getattr(GetattrReq {
-                            inode_id: it.inode_id,
-                        })
-                        .await
-                    } else {
-                        self.call_remote_shard(
-                            home,
-                            RpcOpCode::NsGetattr,
-                            false,
-                            &GetattrReq {
-                                inode_id: it.inode_id,
-                            },
-                        )
-                        .await
-                    };
-                    match ga_res {
-                        Ok(ga) => {
-                            if ga.attr.quota_root_ino != Some(qroot) {
-                                inode_meta.insert(it.inode_id, None);
-                            } else {
-                                let sz = if ga.attr.file_type == FileType::Regular {
-                                    ga.attr.size
-                                } else {
-                                    0
-                                };
-                                inode_meta.insert(it.inode_id, Some((sz, ga.attr.nlink.max(1))));
+                if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
+                    break plan;
+                }
+                // Refill any non-exhausted shard stream whose local page buffer is empty,
+                // using bounded `<= 2,048` cursor pagination and NEVER discarding items already
+                // fetched from earlier pages if a subsequent page RPC fails!
+                for st in &mut streams {
+                    if st.buf.is_empty() && !st.exhausted {
+                        let lreq = zulufs_common::ListQuotaTrashReq {
+                            quota_root_ino: qroot,
+                            limit: page_limit,
+                            after: st.cursor,
+                        };
+                        let mut page_opt = None;
+                        for try_idx in 0..2u8 {
+                            if try_idx > 0 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
                             }
-                        }
-                        Err(ZulufsError::EntryNotFound(ref msg))
-                            if !Self::is_shard_routing_not_found(msg) =>
-                        {
-                            inode_meta.insert(it.inode_id, None);
-                        }
-                        Err(_) => {
-                            inode_meta.insert(it.inode_id, Some((it.quota_bytes, 1)));
-                        }
-                    }
-                }
-
-                let mut total_trashed_links: HashMap<InodeId, u32> = HashMap::new();
-                for it in &all_items {
-                    let c = total_trashed_links.entry(it.inode_id).or_insert(0);
-                    *c = c.saturating_add(1);
-                }
-
-                let mut seen_links: HashMap<InodeId, u32> = HashMap::new();
-                let mut plan: Vec<(zulufs_common::QuotaTrashSummary, u64, u64)> =
-                    Vec::with_capacity(all_items.len());
-                let mut max_free_b = 0u64;
-                let mut max_free_i = 0u64;
-                for it in &all_items {
-                    let Some((sz, nlink)) = inode_meta
-                        .get(&it.inode_id)
-                        .copied()
-                        .unwrap_or(Some((it.quota_bytes, 1)))
-                    else {
-                        continue;
-                    };
-                    // Skip partially-unlinked multi-hardlink inodes (`total_trashed_links < nlink`)
-                    // whose remaining live hardlinks prevent releasing any quota bytes or inodes!
-                    if total_trashed_links.get(&it.inode_id).copied().unwrap_or(0) < nlink {
-                        continue;
-                    }
-                    let cnt = seen_links.entry(it.inode_id).or_insert(0);
-                    *cnt = cnt.saturating_add(1);
-                    let (fb, fi) = if *cnt == nlink { (sz, 1u64) } else { (0, 0) };
-                    max_free_b = max_free_b.saturating_add(fb);
-                    max_free_i = max_free_i.saturating_add(fi);
-                    plan.push((it.clone(), fb, fi));
-                }
-                if max_free_b < def_bytes || max_free_i < def_inodes {
-                    if !truncated_shards.is_empty() && !expanded_truncated {
-                        all_items.retain(|it| !truncated_shards.contains(&it.trash_shard));
-                        for &sh in &truncated_shards {
-                            let lreq = zulufs_common::ListQuotaTrashReq {
-                                quota_root_ino: qroot,
-                                limit: usize::MAX / 2,
-                            };
-                            let res = if sh == self_shard {
+                            let res = if st.shard == self_shard {
                                 self.list_quota_trash(lreq).await
                             } else {
                                 self.call_remote_shard(
-                                    sh,
+                                    st.shard,
                                     RpcOpCode::NsListQuotaTrash,
                                     false,
                                     &lreq,
@@ -5099,12 +5264,49 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 .await
                             };
                             if let Ok(resp) = res {
-                                all_items.extend(resp.items);
+                                page_opt = Some(resp.items);
+                                break;
                             }
                         }
-                        expanded_truncated = true;
-                        continue;
+                        match page_opt {
+                            Some(items) => {
+                                if let Some(last) = items.last() {
+                                    st.cursor = Some((last.expires_at_ms, last.op_id));
+                                }
+                                if items.len() < page_limit {
+                                    st.exhausted = true;
+                                }
+                                st.buf.extend(items);
+                                if st.buf.is_empty() {
+                                    st.exhausted = true;
+                                }
+                            }
+                            None => {
+                                st.exhausted = true;
+                            }
+                        }
                     }
+                }
+
+                // Pop the globally oldest FIFO item across all active shard streams.
+                let mut best_idx: Option<usize> = None;
+                for (idx, st) in streams.iter().enumerate() {
+                    if let Some(front) = st.buf.front() {
+                        let key = (front.expires_at_ms, front.trash_shard.0, front.op_id);
+                        let better = match best_idx {
+                            None => true,
+                            Some(bi) => {
+                                let bf = streams[bi].buf.front().expect("non-empty");
+                                key < (bf.expires_at_ms, bf.trash_shard.0, bf.op_id)
+                            }
+                        };
+                        if better {
+                            best_idx = Some(idx);
+                        }
+                    }
+                }
+
+                let Some(win_idx) = best_idx else {
                     if !did_fallback_recall {
                         did_fallback_recall = true;
                         if self
@@ -5126,13 +5328,110 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         if def_bytes == 0 && def_inodes == 0 {
                             return Ok(true);
                         }
-                        if max_free_b >= def_bytes && max_free_i >= def_inodes {
+                        if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
                             break plan;
                         }
                     }
                     return Ok(false);
+                };
+
+                let it = streams[win_idx].buf.pop_front().expect("non-empty");
+                if purged_op_ids.contains(&it.op_id) || !seen_op_ids.insert(it.op_id) {
+                    continue;
                 }
-                break plan;
+
+                // Lazy FIFO candidate resolution:
+                // 1) `verified_nlink.is_some()`: pre-verified on `trash_shard == home_shard` (`0` RPCs);
+                // 2) `home == self_shard`: direct local KV `load_inode` (`0` extra `ensure_linearizable()`);
+                // 3) `verified_nlink.is_none() && home != self_shard`: on-demand remote `NsGetattr`.
+                let meta_opt = if let Some(&cached) = inode_meta.get(&it.inode_id) {
+                    cached
+                } else if let Some(nlink) = it.verified_nlink {
+                    let sz = if it.file_type == FileType::Regular {
+                        it.quota_bytes
+                    } else {
+                        0
+                    };
+                    let m = Some((sz, nlink.max(1)));
+                    inode_meta.insert(it.inode_id, m);
+                    m
+                } else if it.inode_id.home_shard() == self_shard {
+                    let m = match self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, it.inode_id)
+                        .await
+                    {
+                        Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
+                            let sz = if attr.file_type == FileType::Regular {
+                                attr.size
+                            } else {
+                                0
+                            };
+                            Some((sz, attr.nlink.max(1)))
+                        }
+                        Ok(Some(_)) | Ok(None) => None,
+                        Err(_) => Some((it.quota_bytes, 1)),
+                    };
+                    inode_meta.insert(it.inode_id, m);
+                    m
+                } else {
+                    let home = it.inode_id.home_shard();
+                    let m = match self
+                        .call_remote_shard::<_, GetattrResp>(
+                            home,
+                            RpcOpCode::NsGetattr,
+                            false,
+                            &GetattrReq {
+                                inode_id: it.inode_id,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(ga) => {
+                            if ga.attr.quota_root_ino != Some(qroot) {
+                                None
+                            } else {
+                                let sz = if ga.attr.file_type == FileType::Regular {
+                                    ga.attr.size
+                                } else {
+                                    0
+                                };
+                                Some((sz, ga.attr.nlink.max(1)))
+                            }
+                        }
+                        Err(ZulufsError::EntryNotFound(ref msg))
+                            if !Self::is_shard_routing_not_found(msg) =>
+                        {
+                            None
+                        }
+                        Err(_) => Some((it.quota_bytes, 1)),
+                    };
+                    inode_meta.insert(it.inode_id, m);
+                    m
+                };
+
+                let Some((sz, nlink)) = meta_opt else {
+                    continue;
+                };
+                if nlink <= 1 {
+                    plan_free_b = plan_free_b.saturating_add(sz);
+                    plan_free_i = plan_free_i.saturating_add(1);
+                    plan.push((it, sz, 1));
+                } else {
+                    let ino = it.inode_id;
+                    let group = pending_hardlinks.entry(ino).or_default();
+                    group.push(it);
+                    if group.len() as u32 >= nlink {
+                        let complete = pending_hardlinks.remove(&ino).unwrap_or_default();
+                        let last_pos = complete.len().saturating_sub(1);
+                        for (pos, link_it) in complete.into_iter().enumerate() {
+                            let (fb, fi) = if pos == last_pos { (sz, 1u64) } else { (0, 0) };
+                            plan.push((link_it, fb, fi));
+                        }
+                        plan_free_b = plan_free_b.saturating_add(sz);
+                        plan_free_i = plan_free_i.saturating_add(1);
+                    }
+                }
             };
 
             for (it, fb, fi) in evict_plan {
@@ -5183,31 +5482,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
 
-            if (def_bytes > 0 || def_inodes > 0)
-                && !truncated_shards.is_empty()
-                && !expanded_truncated
-            {
-                all_items.retain(|it| !truncated_shards.contains(&it.trash_shard));
-                for &sh in &truncated_shards {
-                    let lreq = zulufs_common::ListQuotaTrashReq {
-                        quota_root_ino: qroot,
-                        limit: usize::MAX / 2,
-                    };
-                    let res = if sh == self_shard {
-                        self.list_quota_trash(lreq).await
-                    } else {
-                        self.call_remote_shard(sh, RpcOpCode::NsListQuotaTrash, false, &lreq)
-                            .await
-                    };
-                    if let Ok(resp) = res {
-                        all_items.extend(resp.items);
-                    }
-                }
-                expanded_truncated = true;
-                inode_meta.clear();
-                continue;
+            if def_bytes == 0 && def_inodes == 0 {
+                break;
             }
-            if (def_bytes > 0 || def_inodes > 0) && !did_fallback_recall {
+            let any_stream_remaining = streams.iter().any(|s| !s.buf.is_empty() || !s.exhausted);
+            if any_stream_remaining || !did_fallback_recall {
                 continue;
             }
             break;

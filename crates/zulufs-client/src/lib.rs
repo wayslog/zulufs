@@ -852,7 +852,7 @@ impl ZulufsClient {
                 .map_or(0, |s| s.attr.truncate_seq);
             (None, seq)
         };
-        let _: () = self
+        let close_res: Result<()> = self
             .router
             .call_meta_shard(
                 handle.inode_id.home_shard(),
@@ -867,16 +867,64 @@ impl ZulufsClient {
                     observed_truncate_seq: obs_seq,
                 },
             )
-            .await?;
-        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
-        if handle.writable {
-            self.coherence
-                .on_data_mutated(origin, handle.inode_id)
-                .await;
+            .await;
+        match close_res {
+            Ok(()) => {
+                // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
+                if handle.writable {
+                    self.coherence
+                        .on_data_mutated(origin, handle.inode_id)
+                        .await;
+                }
+                self.session
+                    .release_inode_handle(handle.inode_id, handle.writable);
+                Ok(())
+            }
+            Err(ZulufsError::QuotaExceeded(msg)) => {
+                // Meta already closed `handle.handle_id` at committed `attr.size` and fenced
+                // uncharged tail chunks; release local handle refcount (and clamp any remaining
+                // open sibling reader handle's cached EOF to committed `Getattr`) before returning `EDQUOT`.
+                if handle.writable {
+                    self.coherence
+                        .on_data_mutated(origin, handle.inode_id)
+                        .await;
+                }
+                self.session
+                    .release_inode_handle(handle.inode_id, handle.writable);
+                if handle.writable
+                    && self.session.get_inode_state(handle.inode_id).is_some()
+                    && self.session.local_writer_count(handle.inode_id) == 0
+                {
+                    if let Ok(ga) = self
+                        .router
+                        .call_meta_shard::<_, GetattrResp>(
+                            handle.inode_id.home_shard(),
+                            RpcOpCode::NsGetattr,
+                            false,
+                            &GetattrReq {
+                                inode_id: handle.inode_id,
+                            },
+                        )
+                        .await
+                    {
+                        self.session.with_inode_state_mut(handle.inode_id, |st| {
+                            st.attr = ga.attr.clone();
+                            st.truncate_fence = ga.truncate_fence;
+                            st.persisted_size = ga.attr.size;
+                            st.dirty_size_reported = true;
+                            st.buffered_small = None;
+                        });
+                    } else {
+                        self.session.with_inode_state_mut(handle.inode_id, |st| {
+                            st.dirty_size_reported = true;
+                            st.buffered_small = None;
+                        });
+                    }
+                }
+                Err(ZulufsError::QuotaExceeded(msg))
+            }
+            Err(other) => Err(other),
         }
-        self.session
-            .release_inode_handle(handle.inode_id, handle.writable);
-        Ok(())
     }
 
     /// Partition-generation-validated `lookup` utilizing `NegativeDentryCache` + per-`(parent, name)`

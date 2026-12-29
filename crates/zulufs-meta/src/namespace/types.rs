@@ -433,10 +433,17 @@ pub enum NamespaceCmd {
         handle_id: u64,
         callback_endpoint: Option<String>,
         flushed_barrier: Option<(u64, u32)>,
+        mark_over_quota_pending_trim: bool,
     },
     BeginBufferRevoke {
         inode_id: InodeId,
         holder_session: u64,
+    },
+    FinishBufferRevoke {
+        inode_id: InodeId,
+        holder_session: u64,
+        revoked_flushed: Option<(u64, u32)>,
+        skip_over_quota: bool,
     },
     OpenWrite {
         inode_id: InodeId,
@@ -447,8 +454,12 @@ pub enum NamespaceCmd {
         expected_size: Option<u64>,
         revoked_flushed: Option<(u64, u32)>,
         revoked_holder: Option<u64>,
+        mark_over_quota_pending_trim: bool,
     },
-    CloseFile(CloseFileReq),
+    CloseFile {
+        req: CloseFileReq,
+        mark_pending_trim: bool,
+    },
     Setattr {
         req: SetattrReq,
         revoked_flushed: Option<(u64, u32)>,
@@ -482,6 +493,7 @@ pub enum NamespaceCmd {
         session_id: u64,
         callback_endpoint: Option<String>,
         reported_sizes: Vec<ReportedInodeSize>,
+        skip_over_quota: bool,
     },
     Flock(FlockReq),
     ExpireClientSession {

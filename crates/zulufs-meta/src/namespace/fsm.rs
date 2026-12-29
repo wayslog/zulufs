@@ -135,11 +135,23 @@ impl NamespaceFsm {
             .collect()
     }
 
-    pub(crate) fn trash_entries_for_quota_root(&self, qroot: InodeId) -> Vec<(u64, u64)> {
+    pub(crate) fn trash_entries_for_quota_root_page(
+        &self,
+        qroot: InodeId,
+        after: Option<(u64, u64)>,
+        max_scan: usize,
+    ) -> Vec<(u64, u64)> {
+        use std::ops::Bound::{Excluded, Included};
+        let start = match after {
+            Some((exp_ms, op_id)) => Excluded((qroot, exp_ms, op_id)),
+            None => Included((qroot, 0, 0)),
+        };
+        let end = Included((qroot, u64::MAX, u64::MAX));
         self.trash_index
             .read()
             .by_quota_root
-            .range((qroot, 0, 0)..=(qroot, u64::MAX, u64::MAX))
+            .range((start, end))
+            .take(max_scan)
             .map(|&(_qr, exp_ms, op_id)| (exp_ms, op_id))
             .collect()
     }

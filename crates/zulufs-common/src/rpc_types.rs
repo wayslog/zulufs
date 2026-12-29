@@ -2169,6 +2169,10 @@ pub struct GetQuotaGrantStatusResp {
     pub pending_recalls: Vec<PendingRecalledDelta>,
 }
 
+/// Maximum `Trash Entry` summaries returned per `NsListQuotaTrash` page (`<= 2,048`,
+/// `< 100 KiB` compact wire payload — well below `4 MiB` `MAX_CONTROL_FRAME_BYTES`).
+pub const MAX_QUOTA_TRASH_PAGE_LIMIT: usize = 2048;
+
 /// Summary of a `Trash Entry` belonging to a specific `quota_root_ino` for FIFO quota-pressure eviction (`0x0335`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaTrashSummary {
@@ -2178,12 +2182,19 @@ pub struct QuotaTrashSummary {
     pub file_type: FileType,
     pub expires_at_ms: u64,
     pub quota_bytes: u64,
+    /// Pre-verified `attr.nlink.max(1)` populated when `inode_id.home_shard() == trash_shard`
+    /// (after confirming `attr.quota_root_ino == Some(req.quota_root_ino)`), eliminating redundant
+    /// `NsGetattr` RPCs during FIFO quota-pressure eviction.
+    pub verified_nlink: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ListQuotaTrashReq {
     pub quota_root_ino: InodeId,
     pub limit: usize,
+    /// Optional exclusive `(expires_at_ms, op_id)` cursor for bounded incremental pagination
+    /// over `TrashIndexState::by_quota_root`.
+    pub after: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

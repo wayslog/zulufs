@@ -16884,3 +16884,842 @@ async fn auto_split_pass_transient_leadership_loss_preserves_all_remaining_split
     }
     p_srv.shutdown().await;
 }
+
+/// Verifies over real `TcpTransport` across 3 independent `MetaServer` shards (`Shard 0`, `Shard 1`,
+/// `Shard 2`) fronted by counting/fault-injecting RPC proxies:
+/// 1. `QuotaTrashSummary::verified_nlink` eliminates `100%` of `NsGetattr` RPCs for entries trashed
+///    on their own `home_shard`, `home == self_shard` resolves locally with `0` `NsGetattr` RPCs,
+///    and remote-home items (`verified_nlink == None && home != self_shard`) issue `NsGetattr`
+///    strictly lazily up to the FIFO deficit frontier (`0` eager `NsGetattr`s for items behind it).
+/// 2. `NsListQuotaTrash` cursor pagination (`after: Option<(u64, u64)>`, `limit <= 2,048`) evicts
+///    `> 2,048` trashed items over real `TcpTransport`, groups `2`-hardlink files split across
+///    Page 1 (`#0`) and Page 2 (`#2,056`) via `pending_hardlinks`, survives a 1-shot transient
+///    Page-2 RPC error, and NEVER discards Page-1 items even when Page 2 fails permanently!
+#[tokio::test]
+async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_page2_fault_resilience()
+ {
+    use std::sync::atomic::AtomicBool;
+    use zulufs_common::{ListQuotaTrashReq, MAX_QUOTA_TRASH_PAGE_LIMIT};
+
+    let srv_s0 = start_manual_sweep_meta(&[0], 0, 24 * 3_600_000).await;
+    let s0 = srv_s0.namespace_shard(HomeShardId(0)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv_s0.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 24 * 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    let srv_s2 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(2)],
+            host_placement: false,
+            placement_endpoints: vec![srv_s0.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(2),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 24 * 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s2 = BTreeMap::new();
+    mem_s2.insert(1, srv_s2.endpoint().clone());
+    srv_s2.initialize_cluster(mem_s2).await.unwrap();
+    while !srv_s2.namespace_shard(HomeShardId(2)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s2 = srv_s2.namespace_shard(HomeShardId(2)).unwrap();
+
+    struct PaginatedTrashCountingProxy {
+        fwd_tcp: Arc<zulufs_transport::TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        ns_getattr_calls: AtomicU64,
+        list_page1_calls: AtomicU64,
+        list_page2_plus_calls: AtomicU64,
+        max_seen_limit: AtomicU64,
+        fail_page2_once: AtomicBool,
+        fail_page2_always: AtomicBool,
+    }
+    impl zulufs_transport::RpcHandler for PaginatedTrashCountingProxy {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let op = ctx.header.op_code;
+                if op == zulufs_common::RpcOpCode::NsGetattr as u16 {
+                    self.ns_getattr_calls.fetch_add(1, Ordering::SeqCst);
+                } else if op == zulufs_common::RpcOpCode::NsListQuotaTrash as u16 {
+                    let req: ListQuotaTrashReq =
+                        zulufs_common::decode_compact(&payload).expect("decode ListQuotaTrashReq");
+                    self.max_seen_limit
+                        .fetch_max(req.limit as u64, Ordering::SeqCst);
+                    assert!(
+                        req.limit <= MAX_QUOTA_TRASH_PAGE_LIMIT,
+                        "NsListQuotaTrash limit {} exceeded MAX_QUOTA_TRASH_PAGE_LIMIT ({})",
+                        req.limit,
+                        MAX_QUOTA_TRASH_PAGE_LIMIT
+                    );
+                    if req.after.is_some() {
+                        self.list_page2_plus_calls.fetch_add(1, Ordering::SeqCst);
+                        if self.fail_page2_always.load(Ordering::SeqCst)
+                            || self.fail_page2_once.swap(false, Ordering::SeqCst)
+                        {
+                            return Err(ZulufsError::Busy(
+                                "injected transient NsListQuotaTrash page-2 error".into(),
+                            ));
+                        }
+                    } else {
+                        self.list_page1_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = zulufs_transport::TcpTransport::new();
+    let proxy_s1 = Arc::new(PaginatedTrashCountingProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        ns_getattr_calls: AtomicU64::new(0),
+        list_page1_calls: AtomicU64::new(0),
+        list_page2_plus_calls: AtomicU64::new(0),
+        max_seen_limit: AtomicU64::new(0),
+        fail_page2_once: AtomicBool::new(false),
+        fail_page2_always: AtomicBool::new(false),
+    });
+    let proxy_s1_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy_s1) as _, None)
+        .await
+        .unwrap();
+    let proxy_s2 = Arc::new(PaginatedTrashCountingProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s2.endpoint().clone(),
+        ns_getattr_calls: AtomicU64::new(0),
+        list_page1_calls: AtomicU64::new(0),
+        list_page2_plus_calls: AtomicU64::new(0),
+        max_seen_limit: AtomicU64::new(0),
+        fail_page2_once: AtomicBool::new(false),
+        fail_page2_always: AtomicBool::new(false),
+    });
+    let proxy_s2_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy_s2) as _, None)
+        .await
+        .unwrap();
+
+    for (sh, ep) in [
+        (HomeShardId(1), proxy_s1_ep.as_str().to_owned()),
+        (HomeShardId(2), proxy_s2_ep.as_str().to_owned()),
+    ] {
+        srv_s0
+            .placement()
+            .register_shard(zulufs_common::PlacementRegisterShardReq {
+                shard_id: sh,
+                endpoints: vec![ep],
+            })
+            .await
+            .unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Part A: Zero redundant / lazy `NsGetattr` verification
+    // -------------------------------------------------------------------------
+    let qdir_lazy = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_lazy_getattr".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // Split `[0x0000..=0x7FFF]` (Shard 0), `[0x8000..=0xBFFF]` (Shard 1), `[0xC000..=0xFFFF]` (Shard 2).
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_lazy,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s1.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_lazy,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_lazy,
+        max_bytes: 20_000,
+        max_inodes: 128,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // Helper creating an inode on `born_ns` (`born_range`), moving/unlinking it on `Shard 1` so the
+    // `TrashRecord` lives on `Shard 1` while `inode_id.home_shard() == born_shard`.
+    let create_and_trash_on_s1 = |born_ns: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+                                  born_lo: u16,
+                                  born_hi: u16,
+                                  tag: usize,
+                                  bytes: u64,
+                                  sess: u64| {
+        let s1 = Arc::clone(s1);
+        async move {
+            let born_nm = find_name_in_range("lazy_born", born_lo, born_hi, tag);
+            let a = born_ns
+                .create(CreateReq {
+                    parent: qdir_lazy,
+                    name: born_nm.clone(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    session_id: sess,
+                    handle_id: 1,
+                    callback_endpoint: None,
+                    expected_size: None,
+                    alloc_view_id: 1,
+                })
+                .await
+                .unwrap()
+                .attr;
+            born_ns
+                .commit_write_barrier(CommitWriteBarrierReq {
+                    inode_id: a.inode_id,
+                    session_id: sess,
+                    min_size: bytes,
+                    observed_truncate_seq: a.truncate_seq,
+                })
+                .await
+                .unwrap();
+            born_ns
+                .close_file(CloseFileReq {
+                    inode_id: a.inode_id,
+                    session_id: sess,
+                    handle_id: 1,
+                    write: true,
+                    final_size: None,
+                    observed_truncate_seq: a.truncate_seq,
+                })
+                .await
+                .unwrap();
+            if born_ns.fsm().config().home_shard != HomeShardId(1) {
+                let s1_nm = find_name_in_range("lazy_on_s1", 0x8000, 0xBFFF, tag);
+                born_ns
+                    .link(LinkReq {
+                        inode_id: a.inode_id,
+                        new_parent: qdir_lazy,
+                        new_name: s1_nm.clone(),
+                    })
+                    .await
+                    .unwrap();
+                born_ns
+                    .unlink(UnlinkReq {
+                        parent: qdir_lazy,
+                        name: born_nm,
+                    })
+                    .await
+                    .unwrap();
+                let born_op = born_ns
+                    .list_trash()
+                    .await
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .find(|r| r.inode_id == a.inode_id)
+                    .unwrap()
+                    .op_id;
+                born_ns
+                    .purge_trash(PurgeTrashReq {
+                        op_id: Some(born_op),
+                    })
+                    .await
+                    .unwrap();
+                s1.unlink(UnlinkReq {
+                    parent: qdir_lazy,
+                    name: s1_nm,
+                })
+                .await
+                .unwrap();
+            } else {
+                s1.unlink(UnlinkReq {
+                    parent: qdir_lazy,
+                    name: born_nm,
+                })
+                .await
+                .unwrap();
+            }
+            a.inode_id
+        }
+    };
+
+    // #1 (oldest): `Shard 1` local-home (`verified_nlink == Some(1)`, `1,000 B` -> `0` NsGetattr).
+    let _ino1 = create_and_trash_on_s1(Arc::clone(s1), 0x8000, 0xBFFF, 1, 1_000, 12_001).await;
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    // #2: `Shard 0` home trashed on `Shard 1` (`home == self_shard` -> direct local KV load, `0` NsGetattr).
+    let _ino2 = create_and_trash_on_s1(Arc::clone(s0), 0x0000, 0x7FFF, 2, 1_000, 12_002).await;
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    // #3: `Shard 2` home trashed on `Shard 1` (`home == Shard 2 != self_shard` -> `1` lazy NsGetattr!).
+    let _ino3 = create_and_trash_on_s1(Arc::clone(s2), 0xC000, 0xFFFF, 3, 1_000, 12_003).await;
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    // #4..=#11 (`8` newer `Shard 2`-home items trashed on `Shard 1` BEHIND the `3,000 B` FIFO prefix!):
+    for idx in 4..=11usize {
+        let _ = create_and_trash_on_s1(
+            Arc::clone(s2),
+            0xC000,
+            0xFFFF,
+            idx,
+            1_000,
+            12_000 + idx as u64,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Fill remaining `9,000 B` (`11,000 B` trash + `9,000 B` live = `20,000 B` full quota):
+    let fill_nm = find_name_in_range("lazy_fill", 0x0000, 0x7FFF, 0);
+    let fill_a = s0
+        .create(CreateReq {
+            parent: qdir_lazy,
+            name: fill_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 12_050,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: fill_a.inode_id,
+        session_id: 12_050,
+        min_size: 9_000,
+        observed_truncate_seq: fill_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: fill_a.inode_id,
+        session_id: 12_050,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: fill_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Reset proxy `NsGetattr` counters right before triggering a `3,000 B` quota-pressure write!
+    proxy_s1.ns_getattr_calls.store(0, Ordering::SeqCst);
+    proxy_s2.ns_getattr_calls.store(0, Ordering::SeqCst);
+
+    let trig_nm = find_name_in_range("lazy_trigger", 0x0000, 0x7FFF, 0);
+    let trig_a = s0
+        .create(CreateReq {
+            parent: qdir_lazy,
+            name: trig_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 12_051,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: trig_a.inode_id,
+        session_id: 12_051,
+        min_size: 3_000,
+        observed_truncate_seq: trig_a.truncate_seq,
+    })
+    .await
+    .expect("3,000 B write must evict strictly the oldest 3 FIFO trash items");
+    s0.close_file(CloseFileReq {
+        inode_id: trig_a.inode_id,
+        session_id: 12_051,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: trig_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        proxy_s1.ns_getattr_calls.load(Ordering::SeqCst),
+        0,
+        "verified_nlink must eliminate 100% of NsGetattr calls to Shard 1"
+    );
+    assert_eq!(
+        proxy_s2.ns_getattr_calls.load(Ordering::SeqCst),
+        1,
+        "lazy FIFO resolution must issue NsGetattr ONLY for item #3 and 0 for the 8 newer Shard-2 items"
+    );
+    assert_eq!(
+        s1.list_trash().await.unwrap().items.len(),
+        8,
+        "the 8 newer Shard-2 items on Shard 1 must remain un-evicted"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part B: `> 2,048` cursor-paginated `NsListQuotaTrash` over `TcpTransport` +
+    //         cross-page `2`-hardlink group eviction + 1-shot Page-2 transient error
+    // -------------------------------------------------------------------------
+    let qdir_paged = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_paged_2048_tcp".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_paged,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    // Total capacity: `2,055 * 100 B + 2,000 B (2-hardlink) = 207,500 B`, `2,057` inodes.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_paged,
+        max_bytes: 207_500,
+        max_inodes: 2_100,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // 1) Create `2`-hardlink file (`2,000 B`) on `Shard 1` and unlink Link 1 FIRST (`position #0`, Page 1)!
+    let hl_early_nm = find_name_in_range("hl_p1", 0x8000, 0xFFFF, 0);
+    let hl_late_nm = find_name_in_range("hl_p2", 0x8000, 0xFFFF, 1);
+    let hl_attr = s1
+        .create(CreateReq {
+            parent: qdir_paged,
+            name: hl_early_nm.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 13_000,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: hl_attr.inode_id,
+        session_id: 13_000,
+        min_size: 2_000,
+        observed_truncate_seq: hl_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: hl_attr.inode_id,
+        session_id: 13_000,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: hl_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: hl_attr.inode_id,
+        new_parent: qdir_paged,
+        new_name: hl_late_nm.clone(),
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qdir_paged,
+        name: hl_early_nm,
+    })
+    .await
+    .unwrap();
+
+    // 2) Create & unlink `2,055` single-link `100 B` files on `Shard 1` (`positions #1..=#2,055`).
+    for i in 0..2_055usize {
+        let nm = find_name_in_range("pg_item", 0x8000, 0xFFFF, i + 10);
+        let a = s1
+            .create(CreateReq {
+                parent: qdir_paged,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 13_100 + (i % 16) as u64,
+                handle_id: (i + 1) as u64,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s1.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 13_100 + (i % 16) as u64,
+            min_size: 100,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 13_100 + (i % 16) as u64,
+            handle_id: (i + 1) as u64,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: qdir_paged,
+            name: nm,
+        })
+        .await
+        .unwrap();
+    }
+
+    // 3) Unlink Link 2 LAST so it lands at `position #2,056` on Page 2 (`2,057` total trash entries)!
+    s1.unlink(UnlinkReq {
+        parent: qdir_paged,
+        name: hl_late_nm,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_paged)
+            .count(),
+        2_057
+    );
+
+    proxy_s1.ns_getattr_calls.store(0, Ordering::SeqCst);
+    proxy_s1.list_page1_calls.store(0, Ordering::SeqCst);
+    proxy_s1.list_page2_plus_calls.store(0, Ordering::SeqCst);
+    proxy_s1.fail_page2_once.store(true, Ordering::SeqCst);
+
+    // 4) Write `207,500 B` on `Shard 0`: requires ALL `2,055` single-link files PLUS the cross-page
+    //    `2`-hardlink group (`#0` on Page 1 + `#2,056` on Page 2), surviving the 1-shot Page-2 error!
+    let big_nm = find_name_in_range("big_after_2057", 0x0000, 0x7FFF, 0);
+    let big_a = s0
+        .create(CreateReq {
+            parent: qdir_paged,
+            name: big_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 13_999,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: big_a.inode_id,
+        session_id: 13_999,
+        min_size: 207_500,
+        observed_truncate_seq: big_a.truncate_seq,
+    })
+    .await
+    .expect("cursor-paginated eviction must pair cross-page 2-hardlinks and survive 1-shot Page-2 fault");
+    s0.close_file(CloseFileReq {
+        inode_id: big_a.inode_id,
+        session_id: 13_999,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: big_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        proxy_s1.max_seen_limit.load(Ordering::SeqCst) <= MAX_QUOTA_TRASH_PAGE_LIMIT as u64,
+        "every NsListQuotaTrash call must clamp limit <= 2,048"
+    );
+    assert_eq!(
+        proxy_s1.list_page1_calls.load(Ordering::SeqCst),
+        1,
+        "Page 1 must not be re-fetched or discarded when Page 2 hits a transient error"
+    );
+    assert!(
+        proxy_s1.list_page2_plus_calls.load(Ordering::SeqCst) >= 2,
+        "Page 2 must be retried with cursor after 1-shot transient failure"
+    );
+    assert_eq!(
+        proxy_s1.ns_getattr_calls.load(Ordering::SeqCst),
+        0,
+        "0 NsGetattr calls should be issued for 2,057 verified_nlink Shard-1 items"
+    );
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_paged)
+            .count(),
+        0
+    );
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_lazy)
+            .count(),
+        8,
+        "evicting qdir_paged's 2,057 items must leave qdir_lazy's 8 items untouched"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part C: Permanent Page-2 failure NEVER discards already-fetched Page 1 (`2,048` items)
+    // -------------------------------------------------------------------------
+    let qdir_p2_down = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_page2_permanent_fault".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_p2_down,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    // `2,060 x 100 B` on Shard 1 (`206,000 B`; Page 1 = `204,800 B`, Page 2 = `1,200 B`) +
+    // `100 x 100 B` newer items on Shard 0 (`10,000 B`) = `216,000 B` total.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_p2_down,
+        max_bytes: 216_000,
+        max_inodes: 2_200,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    for i in 0..2_060usize {
+        let nm = find_name_in_range("p2f_s1", 0x8000, 0xFFFF, i);
+        let a = s1
+            .create(CreateReq {
+                parent: qdir_p2_down,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 14_100 + (i % 16) as u64,
+                handle_id: (i + 1) as u64,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s1.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 14_100 + (i % 16) as u64,
+            min_size: 100,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 14_100 + (i % 16) as u64,
+            handle_id: (i + 1) as u64,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: qdir_p2_down,
+            name: nm,
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for i in 0..100usize {
+        let nm = find_name_in_range("p2f_s0", 0x0000, 0x7FFF, i);
+        let a = s0
+            .create(CreateReq {
+                parent: qdir_p2_down,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 14_200 + (i % 16) as u64,
+                handle_id: (i + 1) as u64,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s0.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 14_200 + (i % 16) as u64,
+            min_size: 100,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s0.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 14_200 + (i % 16) as u64,
+            handle_id: (i + 1) as u64,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s0.unlink(UnlinkReq {
+            parent: qdir_p2_down,
+            name: nm,
+        })
+        .await
+        .unwrap();
+    }
+
+    // Fail EVERY Page-2 request (`req.after.is_some()`) to `Shard 1`!
+    // Writing `210,000 B` (`> 204,800 B` of Shard 1 Page 1 AND `> 10,000 B` of Shard 0) can ONLY
+    // succeed if Shard 1's `2,048` Page-1 items are retained (`204,800 B`) + `52` items from Shard 0 (`5,200 B`)!
+    proxy_s1.fail_page2_always.store(true, Ordering::SeqCst);
+    let p2_write_nm = find_name_in_range("p2f_survivor", 0x0000, 0x7FFF, 999);
+    let p2_write_a = s0
+        .create(CreateReq {
+            parent: qdir_p2_down,
+            name: p2_write_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 14_999,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: p2_write_a.inode_id,
+        session_id: 14_999,
+        min_size: 210_000,
+        observed_truncate_seq: p2_write_a.truncate_seq,
+    })
+    .await
+    .expect("Page-2 RPC failure must NEVER discard Shard 1's already-fetched 2,048 Page-1 items");
+    s0.close_file(CloseFileReq {
+        inode_id: p2_write_a.inode_id,
+        session_id: 14_999,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: p2_write_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_p2_down)
+            .count(),
+        12,
+        "Shard 1's 2,048 Page-1 items must be evicted while 12 unreached Page-2 items remain"
+    );
+    assert_eq!(
+        s0.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_p2_down)
+            .count(),
+        48,
+        "Shard 0 must supply the remaining 52 items (leaving 48 of 100)"
+    );
+
+    proxy_tcp.shutdown();
+    srv_s2.shutdown().await;
+    srv_s1.shutdown().await;
+    srv_s0.shutdown().await;
+}

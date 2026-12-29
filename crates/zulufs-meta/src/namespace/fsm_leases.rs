@@ -743,6 +743,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             handle_id,
             callback_endpoint,
             flushed_barrier,
+            mark_over_quota_pending_trim,
         } => {
             ensure_session_not_evicted(kv, cfs, session_id).await?;
             let mut attr = fsm
@@ -773,6 +774,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
             let mut open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            if mark_over_quota_pending_trim && open_st.total_writer_handles() > 0 {
+                open_st.crashed_writer_pending_trim = true;
+            }
             open_st
                 .reader_handles
                 .entry(session_id)
@@ -816,6 +820,64 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             Ok(Vec::new())
         }
+        NamespaceCmd::FinishBufferRevoke {
+            inode_id,
+            holder_session,
+            revoked_flushed,
+            skip_over_quota,
+        } => {
+            let mut open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            let mut open_st_dirty = false;
+            if open_st.write_mode == (WriteBufferMode::Revoking { holder_session })
+                || open_st.write_mode == (WriteBufferMode::ExclusiveBuffered { holder_session })
+            {
+                open_st.write_mode = if open_st.total_writer_handles() == 0 {
+                    WriteBufferMode::None
+                } else {
+                    WriteBufferMode::DirectUnbuffered
+                };
+                open_st_dirty = true;
+            }
+            if let Some((flushed_sz, obs_seq)) = revoked_flushed
+                && let Some(mut attr) = fsm.load_inode(kv, cfs, inode_id).await?
+                && obs_seq == attr.truncate_seq
+                && flushed_sz > attr.size
+            {
+                let delta = (flushed_sz - attr.size) as i64;
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                match check_and_charge_quota(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    attr.quota_root_ino,
+                    delta,
+                    0,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        fsm.stage_counters(cfs, batch, &counters)?;
+                        attr.size = flushed_sz;
+                        attr.mtime_ns = now_ns;
+                        attr.data_generation = attr.data_generation.saturating_add(1);
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    }
+                    Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                        if open_st.total_writer_handles() > 0 {
+                            open_st.crashed_writer_pending_trim = true;
+                            open_st_dirty = true;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if open_st_dirty {
+                fsm.stage_open_state(cfs, batch, inode_id, &open_st)?;
+            }
+            Ok(Vec::new())
+        }
         NamespaceCmd::OpenWrite {
             inode_id,
             session_id,
@@ -825,6 +887,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             expected_size,
             revoked_flushed,
             revoked_holder,
+            mark_over_quota_pending_trim,
         } => {
             ensure_session_not_evicted(kv, cfs, session_id).await?;
             let mut attr = fsm
@@ -897,6 +960,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
 
             let prev_writers = open_st.total_writer_handles();
+            if mark_over_quota_pending_trim {
+                open_st.crashed_writer_pending_trim = true;
+            }
             open_st
                 .writer_handles
                 .entry(session_id)
@@ -947,18 +1013,25 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             };
             zulufs_common::encode_compact(&resp)
         }
-        NamespaceCmd::CloseFile(req) => {
+        NamespaceCmd::CloseFile {
+            req,
+            mark_pending_trim,
+        } => {
             if req.write && req.final_size.is_some() {
                 ensure_session_not_evicted(kv, cfs, req.session_id).await?;
             }
             let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
             let prev_writers = open_st.total_writer_handles();
+            let mut removed_writer_handle = false;
             if req.write {
                 if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
-                    handles.remove(&req.handle_id);
+                    removed_writer_handle = handles.remove(&req.handle_id);
                     if handles.is_empty() {
                         open_st.writer_handles.remove(&req.session_id);
                     }
+                }
+                if mark_pending_trim && removed_writer_handle {
+                    open_st.crashed_writer_pending_trim = true;
                 }
             } else if let Some(handles) = open_st.reader_handles.get_mut(&req.session_id) {
                 handles.remove(&req.handle_id);
@@ -970,6 +1043,15 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let cur_writers = open_st.total_writer_handles();
             if cur_writers == 0 {
                 open_st.write_mode = WriteBufferMode::None;
+            } else if !open_st.writer_handles.contains_key(&req.session_id)
+                && matches!(
+                    open_st.write_mode,
+                    WriteBufferMode::ExclusiveBuffered { holder_session }
+                        | WriteBufferMode::Revoking { holder_session }
+                        if holder_session == req.session_id
+                )
+            {
+                open_st.write_mode = WriteBufferMode::DirectUnbuffered;
             } else if open_st.distinct_writer_sessions() == 1
                 && open_st.write_mode == WriteBufferMode::DirectUnbuffered
             {
@@ -992,33 +1074,48 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
             if let Some(mut attr) = fsm.load_inode(kv, cfs, req.inode_id).await? {
                 let mut changed = false;
-                if req.write {
-                    let mut counters_opt: Option<NamespaceCounters> = None;
-                    if let Some(fsz) = req.final_size
-                        && req.observed_truncate_seq == attr.truncate_seq
-                        && fsz > attr.size
-                    {
-                        let delta = (fsz - attr.size) as i64;
-                        let counters = match counters_opt.as_mut() {
-                            Some(c) => c,
-                            None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
-                        };
-                        check_and_charge_quota(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            counters,
-                            attr.quota_root_ino,
-                            delta,
-                            0,
-                        )
-                        .await?;
-                        attr.size = fsz;
-                        attr.mtime_ns = now_ns;
-                        changed = true;
+                let mut counters_opt: Option<NamespaceCounters> = None;
+                if req.write
+                    && let Some(fsz) = req.final_size
+                    && req.observed_truncate_seq == attr.truncate_seq
+                    && fsz > attr.size
+                {
+                    let delta = (fsz - attr.size) as i64;
+                    let counters = match counters_opt.as_mut() {
+                        Some(c) => c,
+                        None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                    };
+                    check_and_charge_quota(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        attr.quota_root_ino,
+                        delta,
+                        0,
+                    )
+                    .await?;
+                    attr.size = fsz;
+                    attr.mtime_ns = now_ns;
+                    changed = true;
+                }
+                if attr.nlink == 0 && !open_st.has_any_open() {
+                    if open_st.crashed_writer_pending_trim {
+                        open_st.crashed_writer_pending_trim = false;
+                        fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
                     }
-                    if prev_writers > 0 && cur_writers == 0 {
+                    if let Some(counters) = counters_opt.as_ref() {
+                        fsm.stage_counters(cfs, batch, counters)?;
+                    }
+                    if changed {
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    }
+                    // Pass untrimmed `attr` directly to `GraveyardInode` so all allocated/uncommitted
+                    // chunks and `historical_chains` tombstones are reclaimed in one unified pass!
+                    enqueue_graveyard(cfs, batch, &attr)?;
+                } else {
+                    if req.write && prev_writers > 0 && cur_writers == 0 {
                         // Normal close trim of over-reserved watermark + second data_generation bump!
                         let kept = aligned_chunks_ceil(attr.size);
                         if open_st.crashed_writer_pending_trim {
@@ -1109,12 +1206,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     if let Some(counters) = counters_opt.as_ref() {
                         fsm.stage_counters(cfs, batch, counters)?;
                     }
-                }
-                if changed {
-                    fsm.stage_inode(cfs, batch, &attr)?;
-                }
-                if attr.nlink == 0 && !open_st.has_any_open() {
-                    enqueue_graveyard(cfs, batch, &attr)?;
+                    if changed {
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    }
                 }
             }
             Ok(Vec::new())
@@ -1590,6 +1684,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             session_id,
             callback_endpoint,
             reported_sizes,
+            skip_over_quota,
         } => {
             ensure_session_not_evicted(kv, cfs, session_id).await?;
             let mut sess = fsm.load_session(kv, cfs, session_id).await?;
@@ -1614,7 +1709,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && rep.size > attr.size
                 {
                     let delta = (rep.size - attr.size) as i64;
-                    check_and_charge_quota_cached(
+                    match check_and_charge_quota_cached(
                         fsm,
                         kv,
                         cfs,
@@ -1625,11 +1720,25 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         delta,
                         0,
                     )
-                    .await?;
-                    attr.size = rep.size;
-                    attr.mtime_ns = now_ns;
-                    fsm.stage_inode(cfs, batch, attr)?;
-                    any_updated = true;
+                    .await
+                    {
+                        Ok(()) => {
+                            attr.size = rep.size;
+                            attr.mtime_ns = now_ns;
+                            fsm.stage_inode(cfs, batch, attr)?;
+                            any_updated = true;
+                        }
+                        Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                            let mut open_st = fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                            if open_st.total_writer_handles() > 0
+                                && !open_st.crashed_writer_pending_trim
+                            {
+                                open_st.crashed_writer_pending_trim = true;
+                                fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             if any_updated {
