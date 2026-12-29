@@ -691,8 +691,7 @@ impl UsrbioDaemon {
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 ring_config: sess.ring_config,
             };
-            let payload =
-                serde_json::to_vec(&meta).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let payload = zulufs_common::encode_compact(&meta)?;
             send_framed_with_fd(standby_sock.as_raw_fd(), &payload, Some(sess.shm.raw_fd()))?;
             exported.insert(sess.ctx.session_id);
         }
@@ -725,8 +724,7 @@ impl UsrbioDaemon {
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 ring_config: sess.ring_config,
             };
-            let payload =
-                serde_json::to_vec(&meta).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let payload = zulufs_common::encode_compact(&meta)?;
             send_framed_with_fd(standby_sock.as_raw_fd(), &payload, Some(sess.shm.raw_fd()))?;
         }
         Ok(count)
@@ -762,8 +760,7 @@ impl UsrbioDaemon {
                 allocator_snapshot: sess.allocator.export_snapshot(),
             };
             drop(c);
-            let payload =
-                serde_json::to_vec(&cursor).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let payload = zulufs_common::encode_compact(&cursor)?;
             // Hold `sock_fd` guard across `send_framed_with_fd` so disconnect cleanup cannot close
             // and recycle `fd` concurrently with `SCM_RIGHTS` sendmsg!
             let fd_guard = sess.sock_fd.lock();
@@ -785,8 +782,7 @@ impl UsrbioDaemon {
         let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
         for _ in 0..count {
             let (meta_bytes, fd_opt) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64 * 1024)?;
-            let meta: PrewarmSessionMeta = serde_json::from_slice(&meta_bytes)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes)?;
             let shm_fd = fd_opt
                 .ok_or_else(|| ZulufsError::Codec("missing shm_fd in prewarm frame".into()))?;
             let layout = ShmLayout::compute(
@@ -823,8 +819,7 @@ impl UsrbioDaemon {
         for _ in 0..count {
             let (cur_bytes, sock_fd_opt) =
                 recv_framed_with_fd(outgoing_sock.as_raw_fd(), 256 * 1024)?;
-            let cursor: HandoffSessionCursor = serde_json::from_slice(&cur_bytes)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let cursor: HandoffSessionCursor = zulufs_common::decode_compact(&cur_bytes)?;
             let Some((_, shm)) = prewarmed.remove(&cursor.session_id) else {
                 return Err(ZulufsError::EntryNotFound(format!(
                     "missing prewarmed shm_fd for session {}",
@@ -1043,8 +1038,7 @@ impl UsrbioDaemon {
                 Err(e) => return Err(ZulufsError::Io(e)),
             }
         };
-        let req: HandshakeReq =
-            serde_json::from_slice(&req_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let req: HandshakeReq = zulufs_common::decode_compact(&req_bytes)?;
 
         if self.upgrading.load(Ordering::Acquire) {
             let resp = HandshakeResp {
@@ -1055,7 +1049,7 @@ impl UsrbioDaemon {
                 daemon_epoch: 0,
                 ring_config: req.ring_config,
             };
-            let bytes = serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let bytes = zulufs_common::encode_compact(&resp)?;
             let _ = send_with_fd_async(&stream, &bytes, None).await;
             return Ok(());
         }
@@ -1155,8 +1149,7 @@ impl UsrbioDaemon {
                     daemon_epoch: 0,
                     ring_config: clamped_cfg,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 let _ = send_with_fd_async(&stream, &bytes, None).await;
                 return Ok(());
             }
@@ -1171,8 +1164,7 @@ impl UsrbioDaemon {
             daemon_epoch: 1,
             ring_config: clamped_cfg,
         };
-        let resp_bytes =
-            serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp_bytes = zulufs_common::encode_compact(&resp)?;
         if let Err(err) = send_with_fd_async(&stream, &resp_bytes, Some(shm.raw_fd())).await {
             self.sessions.lock().remove(&session_id);
             return Err(err);
@@ -1620,30 +1612,38 @@ impl UsrbioDaemon {
                 result2_u64: size,
                 ..CqEntry::default()
             }),
-            UsrbioResponse::Attr(attr) => match serde_json::to_vec(&attr) {
+            UsrbioResponse::Attr(attr) => match zulufs_common::encode_compact(&attr) {
                 Ok(bytes) => {
                     self.send_bytes_cqe(sess, req_id, &bytes, attr.inode_id.as_raw(), attr.size)
                         .await;
                 }
                 Err(e) => sess.post_cq_entry(CqEntry {
                     req_id,
-                    status_errno: error_to_errno(&ZulufsError::Codec(e.to_string())),
+                    status_errno: error_to_errno(&e),
                     slab_index: NO_SLAB_INDEX,
                     ..CqEntry::default()
                 }),
             },
-            UsrbioResponse::HandleAttr { handle_id, attr } => match serde_json::to_vec(&attr) {
-                Ok(bytes) => {
-                    self.send_bytes_cqe(sess, req_id, &bytes, handle_id, attr.inode_id.as_raw())
+            UsrbioResponse::HandleAttr { handle_id, attr } => {
+                match zulufs_common::encode_compact(&attr) {
+                    Ok(bytes) => {
+                        self.send_bytes_cqe(
+                            sess,
+                            req_id,
+                            &bytes,
+                            handle_id,
+                            attr.inode_id.as_raw(),
+                        )
                         .await;
+                    }
+                    Err(e) => sess.post_cq_entry(CqEntry {
+                        req_id,
+                        status_errno: error_to_errno(&e),
+                        slab_index: NO_SLAB_INDEX,
+                        ..CqEntry::default()
+                    }),
                 }
-                Err(e) => sess.post_cq_entry(CqEntry {
-                    req_id,
-                    status_errno: error_to_errno(&ZulufsError::Codec(e.to_string())),
-                    slab_index: NO_SLAB_INDEX,
-                    ..CqEntry::default()
-                }),
-            },
+            }
             UsrbioResponse::Bytes(bytes) => {
                 self.send_bytes_cqe(sess, req_id, &bytes, 0, 0).await;
             }
@@ -1811,16 +1811,14 @@ fn decode_sqe_request(
             path: require_str()?,
         }),
         UsrbioOp::Mkdir => {
-            let p: UsrbioMkdirPayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioMkdirPayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Mkdir {
                 path: p.path,
                 mode: p.mode,
             })
         }
         UsrbioOp::Create => {
-            let p: UsrbioCreatePayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioCreatePayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Create {
                 path: p.path,
                 mode: p.mode,
@@ -1828,8 +1826,7 @@ fn decode_sqe_request(
             })
         }
         UsrbioOp::Open => {
-            let p: UsrbioOpenPayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioOpenPayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Open {
                 path: p.path,
                 write: p.write,
@@ -1944,8 +1941,7 @@ fn decode_sqe_request(
                     total_slab_bytes,
                 })
             } else {
-                let items: Vec<ReadRangeItem> =
-                    serde_json::from_slice(p).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let items: Vec<ReadRangeItem> = zulufs_common::decode_compact(p)?;
                 for it in &items {
                     let end = (it.dst_offset as usize)
                         .checked_add(it.len as usize)
@@ -1965,8 +1961,7 @@ fn decode_sqe_request(
             }
         }
         UsrbioOp::SealAndAtomicRename => {
-            let p: UsrbioSealRenamePayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioSealRenamePayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::SealAndAtomicRename {
                 handle_id: p.handle_id,
                 tmp_path: p.tmp_path,
@@ -1980,16 +1975,14 @@ fn decode_sqe_request(
             path: require_str()?,
         }),
         UsrbioOp::Rename => {
-            let p: UsrbioTwoPathPayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Rename {
                 src: p.src,
                 dst: p.dst,
             })
         }
         UsrbioOp::Symlink => {
-            let p: UsrbioTwoPathPayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Symlink {
                 target: p.src,
                 link_path: p.dst,
@@ -1999,16 +1992,14 @@ fn decode_sqe_request(
             path: require_str()?,
         }),
         UsrbioOp::Link => {
-            let p: UsrbioTwoPathPayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Link {
                 src: p.src,
                 dst: p.dst,
             })
         }
         UsrbioOp::Truncate => {
-            let p: UsrbioTruncatePayload = serde_json::from_slice(require_payload()?)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let p: UsrbioTruncatePayload = zulufs_common::decode_compact(require_payload()?)?;
             Ok(UsrbioRequest::Truncate {
                 path: p.path,
                 new_size: p.new_size,

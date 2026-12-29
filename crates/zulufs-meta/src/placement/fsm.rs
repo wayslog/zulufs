@@ -185,8 +185,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, newly_minted_view))
             }
             PlacementCmd::UpdateTargetCapacity {
@@ -218,8 +217,7 @@ impl PlacementFsm {
                         chain_table: st.chain_table.clone(),
                         active_alloc_view_id: st.active_alloc_view_id,
                     };
-                    let bytes =
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let bytes = zulufs_common::encode_compact(&resp)?;
                     return Ok((bytes, None));
                 }
 
@@ -257,8 +255,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, newly_minted_view))
             }
             PlacementCmd::FenceExpiredTargets { target_ids } => {
@@ -309,8 +306,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::ReportHealthAndWitness(req) => {
@@ -327,8 +323,7 @@ impl PlacementFsm {
                         chain_table: st.chain_table.clone(),
                         active_alloc_view_id: st.active_alloc_view_id,
                     };
-                    let bytes =
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let bytes = zulufs_common::encode_compact(&resp)?;
                     return Ok((bytes, None));
                 }
                 let mut table_changed = false;
@@ -413,8 +408,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::ReportFatalIo(req) => {
@@ -448,8 +442,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::TryPivotRebuild(req) => {
@@ -544,8 +537,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::CompleteProbation(req) => {
@@ -583,8 +575,7 @@ impl PlacementFsm {
                         chain_table: st.chain_table.clone(),
                         active_alloc_view_id: st.active_alloc_view_id,
                     };
-                    let bytes =
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let bytes = zulufs_common::encode_compact(&resp)?;
                     return Ok((bytes, None));
                 }
 
@@ -599,8 +590,7 @@ impl PlacementFsm {
                         chain_table: st.chain_table.clone(),
                         active_alloc_view_id: st.active_alloc_view_id,
                     };
-                    let bytes =
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let bytes = zulufs_common::encode_compact(&resp)?;
                     return Ok((bytes, None));
                 }
 
@@ -636,8 +626,7 @@ impl PlacementFsm {
                         chain_table: st.chain_table.clone(),
                         active_alloc_view_id: st.active_alloc_view_id,
                     };
-                    let bytes =
-                        serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                    let bytes = zulufs_common::encode_compact(&resp)?;
                     return Ok((bytes, None));
                 }
 
@@ -648,8 +637,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::DetachTailLearner(req) => {
@@ -690,8 +678,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::BeginTailLearnerSync(req) => {
@@ -743,8 +730,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::PromoteTailLearner(req) => {
@@ -856,8 +842,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::DecommissionTarget(req) => {
@@ -876,8 +861,7 @@ impl PlacementFsm {
                     chain_table: st.chain_table.clone(),
                     active_alloc_view_id: st.active_alloc_view_id,
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
             PlacementCmd::RegisterShard(req) => {
@@ -891,8 +875,7 @@ impl PlacementFsm {
                 let resp = zulufs_common::PlacementGetShardMapResp {
                     shard_routes: st.shard_routes.clone(),
                 };
-                let bytes =
-                    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+                let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, None))
             }
         }
@@ -1339,14 +1322,14 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
         batch: &mut K::Batch,
         req: &MetaRaftRequest,
     ) -> MetaRaftResponse {
-        let cmd: PlacementCmd = match serde_json::from_slice(&req.payload) {
+        let cmd: PlacementCmd = match zulufs_common::decode_compact(&req.payload) {
             Ok(c) => c,
             Err(e) => return MetaRaftResponse::Err(WireRpcError::Codec(e.to_string())),
         };
         let mut candidate = self.state.read().clone();
         match self.apply_inner(&mut candidate, cmd, req.proposed_ts_ms) {
             Ok((resp_bytes, newly_minted)) => {
-                let Ok(encoded_state) = serde_json::to_vec(&candidate) else {
+                let Ok(encoded_state) = zulufs_common::encode_compact(&candidate) else {
                     return MetaRaftResponse::Err(WireRpcError::Codec(
                         "failed encoding PlacementState".into(),
                     ));
@@ -1375,8 +1358,7 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
     async fn reload_from_kv(&self, kv: &K, cfs: GroupCfHandles) -> Result<()> {
         *self.staged.lock() = None;
         let mut loaded = match kv.get(cfs.state_cf, KEY_PLACEMENT_STATE).await? {
-            Some(raw) => serde_json::from_slice::<PlacementState>(&raw)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?,
+            Some(raw) => zulufs_common::decode_compact::<PlacementState>(&raw)?,
             None => PlacementState {
                 next_chain_id: 1,
                 ..PlacementState::default()

@@ -59,7 +59,7 @@ flowchart TD
     L2_STOR["L2: zulufs-storage<br/>(Three-tier ChunkEngine / CRAQ / Tier-0 DRAM Ring)"]
     L2_USRBIO["L2: zulufs-usrbio<br/>(Session-isolated /dev/shm IPC, --no-default-features lean client)"]
     L3_CLI["L3: zulufs-client<br/>(RouterCache / SessionAgent / HedgedReader / ChunkKvClient / L1 cache)"]
-    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / CoherenceBus / SCM_RIGHTS upgrade / FUSE_URING guard)"]
+    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / Linux 6.14+ FUSE_OVER_IO_URING / CoherenceBus / SCM_RIGHTS upgrade)"]
     L4_BIN["L4: zulufs-cli<br/>(zulufs / zulufs-meta / zulufs-storage / zulufs-mount / zulufs-csi)"]
     L4_FD["Standalone: zulufs-fd-holder<br/>(<300-line libc-only /dev/fuse FD holder)"]
     L4_PY["Python SDK: bindings/zulufs-py<br/>(PyO3 zero-copy client, links only zulufs-common + zulufs-usrbio)"]
@@ -87,7 +87,7 @@ flowchart TD
 
 | Layer | Crate / Path | Core Responsibilities |
 | :--- | :--- | :--- |
-| L0 | `crates/zulufs-common` | Domain IDs, wire protocol headers, Inode/Chunk types, error codes, and `CRC32C` (zero `libc`) |
+| L0 | `crates/zulufs-common` | Domain IDs, wire protocol headers, `1-Byte`-versioned compact binary codec, Inode/Chunk types, error codes, and `CRC32C` (zero `libc`) |
 | L1 | `crates/zulufs-kv` | Multi-column-family `RocksDB` engine, bitmap MergeOperator, SST snapshots, and `DynamicCompactionGovernor` |
 | L1 | `crates/zulufs-io` | `64 MiB` Super-Region `AlignedBufferPool`, `io_uring`, and portable async I/O drivers |
 | L2 | `crates/zulufs-transport` | TCP and Linux RDMA Verbs (`rdma-mummy-sys`) dual-mode control/bulk data channels with RPC deduplication |
@@ -95,7 +95,7 @@ flowchart TD
 | L2 | `crates/zulufs-storage` | Per-drive `StorageTarget`, three-tier `ChunkEngine`, CRAQ replication, self-healing scrub, and `Tier-0 DRAM Ring` |
 | L2 | `crates/zulufs-usrbio` | Session-isolated `/dev/shm` IPC, `SCM_RIGHTS` handshake, watermark `QuarantineQueue` (supports daemon-free lean client mode) |
 | L3 | `crates/zulufs-client` | `ZulufsClient`, `RouterCache`, `SessionAgent`, `HedgedReader`, `CheckpointWriter`, `ChunkKvClient`, and local NVMe L1 cache |
-| L4 | `crates/zulufs-fuse` | `ZulufsVfs`, Linux `fuse-backend-rs` mount, `CoherenceBus`, `SIGHUP` live-upgrade coordinator, and `FUSE_URING` mutual-exclusion guard |
+| L4 | `crates/zulufs-fuse` | `ZulufsVfs`, Linux `/dev/fuse` (`fuse-backend-rs`) and native `6.14+` `FUSE_OVER_IO_URING` per-core transport driver, `CoherenceBus`, and `SIGHUP` live-upgrade coordinator |
 | L4 | `crates/zulufs-cli` | Five core server/client/admin binaries and the 4D acceptance benchmark suite |
 | Standalone | `crates/zulufs-fd-holder` | `< 300`-line `libc`-only `/dev/fuse` file-descriptor holder companion process |
 | Binding | `bindings/zulufs-py` | PyO3 zero-copy `fork()`-safe Python SDK (`ZulufsClient` / `ZulufsDataset` / `ZulufsStorageWriter` / `ZulufsKvConnector`) |
@@ -115,7 +115,7 @@ flowchart TD
 - System architecture and core mechanisms: [docs/architecture.md](docs/architecture.md)
 - Master engineering blueprint: [docs/master-plan.md](docs/master-plan.md)
 - Module development plan: [docs/module-development-plan.md](docs/module-development-plan.md)
-- Architecture Decision Records (ADR 0001–0013): [docs/adr/](docs/adr/)
+- Architecture Decision Records (ADR 0001–0016): [docs/adr/](docs/adr/)
 
 ---
 
@@ -129,7 +129,7 @@ flowchart TD
 - **Linux Production Feature Dependencies (optional)**:
   - `libfuse3-dev`, `fuse3` (POSIX FUSE mounting)
   - `libibverbs-dev`, `librdmacm-dev`, `rdma-core`, `ibverbs-providers` (RDMA Verbs)
-  - Linux Kernel `>= 5.10` (`io_uring`); Linux Kernel `>= 6.14` when enabling `--fuse-uring`
+  - Linux Kernel `>= 5.10` (`io_uring`); Linux Kernel `>= 6.14` (`CONFIG_FUSE_IO_URING=y` and `/sys/module/fuse/parameters/enable_uring=Y`) when enabling `--fuse-uring`
 
 ### Installing System Dependencies
 
@@ -154,6 +154,8 @@ brew install cmake llvm pkg-config python@3.13
 
 #### 1. Default Cross-Platform Build (Linux / macOS, TCP + Portable I/O)
 
+> Note: On Linux (`*-linux-gnu`), `zulufs-cli` enables the `jemalloc` feature by default (unifying Rust and `RocksDB` C++ FFI arenas); pass `--no-default-features` to disable it (for example, when running sanitizers).
+
 ```bash
 # Build all 6 binaries (zulufs, zulufs-meta, zulufs-storage, zulufs-mount, zulufs-fd-holder, zulufs-csi)
 cargo build --release --workspace --bins
@@ -172,7 +174,7 @@ cargo build --release -p zulufs-fd-holder
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | Enables the Linux `io_uring` async direct-I/O and fixed-buffer backend | Linux |
 | `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | Enables one-sided `RDMA_WRITE` data channels via `rdma-mummy-sys` RDMA Verbs | Linux |
-| `zulufs-cli` | `jemalloc` | Enables `tikv-jemallocator` as the global allocator to reduce multi-threaded heap fragmentation | Linux |
+| `zulufs-cli` | `jemalloc` (enabled by default on Linux) | Enables `tikv-jemallocator` as `#[global_allocator]` across all 5 `zulufs-cli` binaries (the 4 daemons `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` plus the `zulufs` CLI/benchmark binary) with `unprefixed_malloc_on_supported_platforms`: `*-linux-gnu` strips the `_rjem_` prefix to unify Rust and `RocksDB` C++ FFI allocations and reduce glibc multi-arena fragmentation; `*-linux-musl` retains the `_rjem_` prefix (managing Rust allocations only) | Linux |
 | `zulufs-usrbio` | `daemon` (enabled by default) | Enables server-side `UsrbioDaemon`; disable with `--no-default-features` for the lean synchronous client only | Linux / macOS |
 
 ### Building and Installing the Python SDK (`bindings/zulufs-py`)
@@ -285,6 +287,21 @@ zulufs-mount \
 
 > **`< 50 ms` `SIGHUP` Hitless Live Upgrade**: Launch the new binary as a standby instance with `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` and the same `--fd-holder-sock` / `--handoff-marker`, then send `kill -HUP <old_pid>` to the running daemon to hand off `/dev/fuse` and active `USRBIO Session` connections via Start-Before-Drain + `SCM_RIGHTS`.
 
+On Linux `>= 6.14` hosts (`CONFIG_FUSE_IO_URING=y` and `/sys/module/fuse/parameters/enable_uring=Y`), enable native per-core `FUSE_OVER_IO_URING` high-IOPS mode (mutually exclusive with `--fd-holder-sock` and live-upgrade sockets, `ADR-0007`):
+
+```bash
+zulufs-mount \
+  --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
+  --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --mountpoint /mnt/zulufs \
+  --fuse-uring \
+  --fuse-uring-queue-depth 8 \
+  --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
+  --l1-cache-mb 4096 \
+  --negative-dentry-ttl-ms 3000 \
+  --ready-file /var/run/zulufs/mount.ready
+```
+
 ### 3. Cluster Operations and Built-in Benchmarks (`zulufs` CLI)
 
 ```bash
@@ -309,6 +326,9 @@ zulufs bench import-storm --workers 16 --missing-names 16 --rounds 4 --rand-read
 
 # Full 4D acceptance benchmark suite (all | usrbio-fio | mdtest | dlio | chunkkv-chaos)
 zulufs bench acceptance-4d --suite all
+
+# 1-Byte versioned compact binary codec vs JSON (CPU latency and RocksDB SST/BlockCache footprint comparison)
+zulufs bench codec --iterations 2000 --rocksdb-records 2000
 ```
 
 ### 4. Python Zero-Copy USRBIO SDK (`zulufs`)
@@ -404,6 +424,7 @@ Issues and Pull Requests are welcome! Before modifying code, please review the d
    - `zulufs-common` (L0) must not depend on `libc`, `tokio`, `rocksdb`, `openraft`, `io-uring`, or `rdma-mummy-sys`.
    - `zulufs-usrbio --no-default-features` and `bindings/zulufs-py` must not depend on `tokio`, `zulufs-transport`, `zulufs-io`, `zulufs-client`, `zulufs-storage`, `zulufs-meta`, `rocksdb`, `openraft`, `io-uring`, or `rdma-mummy-sys`.
    - `crates/zulufs-fd-holder` must remain a standalone crate depending **solely on `libc`**, with formatted `crates/zulufs-fd-holder/src/main.rs` strictly **`< 300` lines**.
+   - All 10 core hot-path crates (`zulufs-common`, `zulufs-kv`, `zulufs-io`, `zulufs-transport`, `zulufs-storage`, `zulufs-meta`, `zulufs-client`, `zulufs-usrbio`, `zulufs-fuse`, `zulufs-fd-holder`) and `bindings/zulufs-py` must not pull `serde_json` into normal dependencies (retained strictly in `zulufs-cli` for human-readable `--json` output, diagnostic reports, and CSI JSON-RPC).
 2. **`unsafe` Code Policy**:
    - The workspace enforces `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`; every `unsafe` block must include a rigorous `// SAFETY:` comment.
 3. **Pure `RocksDB` and Storage Invariants**:
@@ -432,10 +453,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 cargo clippy -p zulufs-io --features linux-uring --all-targets -- -D warnings
 cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
 
 # 4. Full Rust test suite and Python SDK tests
 cargo build --workspace --bins
 cargo test --workspace
+cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 .venv/bin/pytest -v bindings/zulufs-py/tests
 ```
 
@@ -446,10 +469,10 @@ cargo test --workspace
 - **`rust-linux` (`ubuntu-latest`)**:
   - Installs system dependencies and configures software RDMA (`rdma_rxe` / `siw`);
   - Verifies formatting for the workspace and `bindings/zulufs-py`;
-  - Enforces architectural guardrails and the L0–L4 Cargo DAG (`zulufs-fd-holder` `< 300` lines and `libc`-only, pure `zulufs-common`, lean `zulufs-usrbio --no-default-features` and `zulufs-py`, banned-identifier scan);
+  - Enforces architectural guardrails and the L0–L4 Cargo DAG (`zulufs-fd-holder` `< 300` lines and `libc`-only, pure `zulufs-common`, lean `zulufs-usrbio --no-default-features` and `zulufs-py`, zero-`serde_json` dependency check for core hot-path crates and `bindings/zulufs-py`, banned-identifier scan);
   - Runs `clippy -D warnings` across default, `linux-uring`, `rdma`, `jemalloc`, `--no-default-features`, and `zulufs-py`, plus `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`;
   - Builds all 6 binaries and runs CLI `--help` / `zulufs-csi render-manifests` smoke checks;
-  - Runs `cargo test --workspace`, `zulufs-io --features linux-uring`, `zulufs-transport --features rdma`, and Python SDK `maturin develop` + `pytest`.
+  - Runs `cargo test --workspace`, `zulufs-cli --no-default-features --test codec_bench_tests`, `zulufs-io --features linux-uring`, `zulufs-transport --features rdma`, and Python SDK `maturin develop` + `pytest`.
 - **`rust-macos` (`macos-latest`)**:
   - Runs `clippy -D warnings` for the workspace, lean `zulufs-usrbio`, and `bindings/zulufs-py`;
   - Builds all 6 binaries and executes `cargo test --workspace` and Python SDK `pytest`.
@@ -463,8 +486,10 @@ cargo test --workspace
 
 ## Operational Caveats
 
-1. **`--fuse-uring` and `--fd-holder-sock` Are Strictly Mutually Exclusive (`ADR-0007`)**
-   - Linux `>= 6.14` `FUSE_URING` binds an `io_uring` ring context in the kernel that cannot be migrated across `SCM_RIGHTS`, so `zulufs-mount` rejects combining `--fuse-uring` with `--fd-holder-sock`. Use `--fd-holder-sock` for clusters requiring `< 50 ms` `SIGHUP` hitless live upgrades; enable `--fuse-uring` for clusters upgraded via rolling Pod replacement.
+1. **`--fuse-uring` Native Per-Core `FUSE_OVER_IO_URING` Driver, Fail-Fast Guard, and Strict Mutual Exclusion with `--fd-holder-sock` (`ADR-0007`)**
+   - When launching `zulufs-mount --mountpoint <DIR> --fuse-uring` (per-core queue depth configurable via `--fuse-uring-queue-depth <N>`, default `8`), `zulufs-fuse` bypasses the `fuse-backend-rs` `/dev/fuse` byte-stream loop: it negotiates `FUSE_INIT_EXT` and `FUSE_OVER_IO_URING` in `init_out.flags2` during `FUSE_INIT`, spins up one `IORING_SETUP_SQE128` ring per CPU (`num_possible_cpus()`), and dispatches requests directly into `ZulufsFuseFs` over page-aligned pre-registered `[fuse_uring_req_header, payload]` buffers via `IORING_OP_URING_CMD` (`FUSE_IO_URING_CMD_REGISTER` / `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`).
+   - If the host kernel is `< 6.14`, lacks `CONFIG_FUSE_IO_URING=y`, does not have `/sys/module/fuse/parameters/enable_uring=Y` enabled, or rejects `FUSE_IO_URING_CMD_REGISTER`, `zulufs-mount --fuse-uring` fails fast on startup, unmounts, and exits—**never silently falling back to standard `/dev/fuse`**.
+   - Linux `>= 6.14` `FUSE_OVER_IO_URING` binds a process-private `io_uring` ring context in the kernel that cannot be migrated across `SCM_RIGHTS`, so `zulufs-mount` rejects combining `--fuse-uring` with `--fd-holder-sock` / `--standby-upgrade-sock` / `--outgoing-upgrade-sock` / `--handoff-marker`. Use `--fd-holder-sock` for clusters requiring `< 50 ms` `SIGHUP` hitless live upgrades; enable `--fuse-uring` for clusters upgraded via node maintenance windows or rolling Pod replacement.
 2. **`zulufs-storage serve` Requires `--meta-addrs` and Cross-Host Replica Topology**
    - Omitting `--meta-addrs` leaves the `Storage Target` with an expired `Target Lease`, causing all `Read-Any` reads to be safely rejected to prevent split-brain stale reads during network partitions.
    - The default `PlacementConfig` replication factor is `3`; production clusters require at least 3 active `Storage Target` instances with distinct `--host-id` values to allocate new 3-replica `CRAQ Chain` triplets.
@@ -486,7 +511,7 @@ cargo test --workspace
 | `USRBIO` UNIX domain socket zero-copy IPC & Python SDK (`bindings/zulufs-py`) | Full support | Full support |
 | `zulufs-fd-holder` `SCM_RIGHTS` descriptor-holder protocol | Full support | Full support |
 | POSIX `/dev/fuse` kernel mount (`fuse-backend-rs`) & `FUSE_URING` (`>= 6.14`) | Full support | Unsupported (user-space USRBIO only) |
-| `linux-uring` (`io_uring`), `rdma` (`ibverbs`), `jemalloc` | Full support | Unsupported (falls back to portable async I/O & TCP) |
+| `linux-uring` (`io_uring`), `rdma` (`ibverbs`), `jemalloc` | Full support | Unsupported (falls back to portable async I/O, TCP & system allocator) |
 
 ---
 

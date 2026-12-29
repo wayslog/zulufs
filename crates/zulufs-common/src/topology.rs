@@ -76,7 +76,6 @@ pub struct ChainEntry {
     /// True when the chain is reduced to a single surviving replica (`min_write_replicas = 2`).
     pub read_only_degraded: bool,
     /// Last set of active serving targets before full/partial outage (`LASTSRV` lineage, `ADR-0012`).
-    #[serde(default)]
     pub last_serving: Vec<TargetId>,
 }
 
@@ -256,8 +255,7 @@ impl<'de> Deserialize<'de> for AllocView {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::decode(&bytes).map_err(serde::de::Error::custom)
+        crate::codec::deserialize_bytes_with(deserializer, Self::decode)
     }
 }
 

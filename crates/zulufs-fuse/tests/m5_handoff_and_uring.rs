@@ -346,3 +346,1313 @@ fn m5_fuse_uring_mutual_exclusion_and_kernel_version_parsing() {
     );
     assert!(parse_kernel_release("7.0.0").unwrap().supports_fuse_uring());
 }
+
+#[test]
+fn fuse_uring_uapi_layouts_sqe128_encoding_and_cpu_mask_parsing() {
+    use std::mem::size_of;
+    use zulufs_fuse::{
+        FUSE_CAP_BIG_WRITES, FUSE_CAP_MAX_PAGES, FUSE_INIT_EXT_FLAG, FUSE_OVER_IO_URING_BIT,
+        FUSE_OVER_IO_URING_FLAGS2, FUSE_URING_IN_OUT_HEADER_SZ, FUSE_URING_IOV_SEGS,
+        FUSE_URING_OP_IN_OUT_SZ, FUSE_URING_SQE_CMD_AREA_SZ, FuseUringCmd, FuseUringCmdReq,
+        FuseUringConfig, FuseUringEntInOut, FuseUringReqHeader, FuseWireInHeader, FuseWireInitOut,
+        FuseWireOutHeader, compute_fuse_uring_payload_size, detect_fuse_uring_queue_count,
+        normalize_fuse_reply_errno, op_in_byte_len, parse_possible_cpu_count,
+        validate_fuse_uring_mount_options,
+    };
+
+    assert_eq!(FUSE_INIT_EXT_FLAG, 1u32 << 30);
+    assert_eq!(FUSE_OVER_IO_URING_BIT, 1u64 << 41);
+    assert_eq!(FUSE_OVER_IO_URING_FLAGS2, 1u32 << 9);
+    assert_eq!(FUSE_URING_IN_OUT_HEADER_SZ, 128);
+    assert_eq!(FUSE_URING_OP_IN_OUT_SZ, 128);
+    assert_eq!(FUSE_URING_IOV_SEGS, 2);
+    assert_eq!(FUSE_URING_SQE_CMD_AREA_SZ, 80);
+    assert_eq!(FuseUringCmd::Invalid as u32, 0);
+    assert_eq!(FuseUringCmd::Register as u32, 1);
+    assert_eq!(FuseUringCmd::CommitAndFetch as u32, 2);
+
+    assert_eq!(size_of::<FuseUringEntInOut>(), 32);
+    assert_eq!(size_of::<FuseUringReqHeader>(), 288);
+    assert_eq!(size_of::<FuseUringCmdReq>(), 24);
+    assert_eq!(size_of::<FuseWireInHeader>(), 40);
+    assert_eq!(size_of::<FuseWireOutHeader>(), 16);
+    assert_eq!(size_of::<FuseWireInitOut>(), 64);
+
+    // SQE128 80B command serialization must zero all trailing bytes (24..80) and roundtrip cleanly.
+    let reg_req = FuseUringCmdReq::register(7);
+    let reg_bytes = reg_req.to_sqe128_cmd_bytes();
+    assert!(reg_bytes[24..].iter().all(|&b| b == 0));
+    assert_eq!(FuseUringCmdReq::from_sqe128_cmd_bytes(&reg_bytes), reg_req);
+
+    let commit_req = FuseUringCmdReq::commit_and_fetch(15, 0xdead_beef_cafe_1234);
+    let commit_bytes = commit_req.to_sqe128_cmd_bytes();
+    assert!(commit_bytes[18..].iter().all(|&b| b == 0));
+    assert_eq!(
+        FuseUringCmdReq::from_sqe128_cmd_bytes(&commit_bytes),
+        commit_req
+    );
+
+    // `write_reply_headers` must force `payload_sz = 0` whenever `error < 0`.
+    let mut rrh = FuseUringReqHeader::default();
+    rrh.write_reply_headers(99, 0, 128);
+    let oh_ok = FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]);
+    assert_eq!(oh_ok.unique, 99);
+    assert_eq!(oh_ok.error, 0);
+    assert_eq!(oh_ok.len, 16 + 128);
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 128);
+
+    rrh.write_reply_headers(99, -libc::ENOENT, 128);
+    let oh_err = FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]);
+    assert_eq!(oh_err.unique, 99);
+    assert_eq!(oh_err.error, -libc::ENOENT);
+    assert_eq!(oh_err.len, 16);
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+    // `op_in_byte_len` mathematical identity & bounds checking.
+    let hdr_create = FuseWireInHeader {
+        len: 40 + 16 + 9,
+        opcode: 35,
+        unique: 1,
+        nodeid: 1,
+        ..FuseWireInHeader::default()
+    };
+    assert_eq!(op_in_byte_len(&hdr_create, 9).unwrap(), 16);
+    assert!(op_in_byte_len(&hdr_create, 30).is_err());
+    let hdr_too_short = FuseWireInHeader {
+        len: 32,
+        ..FuseWireInHeader::default()
+    };
+    assert!(op_in_byte_len(&hdr_too_short, 0).is_err());
+    let hdr_op_overflow = FuseWireInHeader {
+        len: 40 + 129,
+        ..FuseWireInHeader::default()
+    };
+    assert!(op_in_byte_len(&hdr_op_overflow, 0).is_err());
+
+    // `normalize_fuse_reply_errno` clamps >= ERESTARTSYS (512) and 0 to -EIO.
+    assert_eq!(
+        normalize_fuse_reply_errno(Some(libc::ENOENT)),
+        -libc::ENOENT
+    );
+    assert_eq!(
+        normalize_fuse_reply_errno(Some(-libc::EACCES)),
+        -libc::EACCES
+    );
+    assert_eq!(normalize_fuse_reply_errno(Some(0)), -libc::EIO);
+    assert_eq!(normalize_fuse_reply_errno(Some(512)), -libc::EIO);
+    assert_eq!(normalize_fuse_reply_errno(Some(-600)), -libc::EIO);
+    assert_eq!(normalize_fuse_reply_errno(Some(i32::MIN)), -libc::EIO);
+    assert_eq!(normalize_fuse_reply_errno(Some(i32::MAX)), -libc::EIO);
+    assert_eq!(normalize_fuse_reply_errno(None), -libc::EIO);
+
+    // `io_error_to_fuse_reply_errno` preserves both raw OS errnos and synthetic `io::ErrorKind`s.
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from_raw_os_error(libc::EPERM)),
+        -libc::EPERM
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )),
+        -libc::ENOENT
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )),
+        -libc::EINVAL
+    );
+    assert_eq!(
+        zulufs_fuse::io_error_to_fuse_reply_errno(&std::io::Error::other("synthetic")),
+        -libc::EIO
+    );
+
+    // Payload sizing (`max_pages == 0` defaults to kernel `FUSE_DEFAULT_MAX_PAGES_PER_REQ == 32`),
+    // 64 KiB ARM64 pages, & saturating overflow safety.
+    assert_eq!(
+        compute_fuse_uring_payload_size(4096, 0, 4096),
+        zulufs_fuse::FUSE_DEFAULT_KERNEL_MAX_PAGES_PER_REQ as usize * 4096
+    );
+    assert_eq!(
+        compute_fuse_uring_payload_size(4096, 256, 65_536),
+        256 * 65_536
+    );
+    assert_eq!(
+        compute_fuse_uring_payload_size(usize::MAX - 10, 1, 4096),
+        usize::MAX
+    );
+    assert_eq!(compute_fuse_uring_payload_size(4096, 1, 4096), 8192);
+    assert_eq!(
+        compute_fuse_uring_payload_size(1024 * 1024, 256, 4096),
+        1024 * 1024
+    );
+    assert_eq!(compute_fuse_uring_payload_size(10_000, 1, 4096), 12_288);
+    let _ = FUSE_CAP_BIG_WRITES | FUSE_CAP_MAX_PAGES;
+
+    assert_eq!(parse_possible_cpu_count("0"), Some(1));
+    assert_eq!(parse_possible_cpu_count("0-15\n"), Some(16));
+    assert_eq!(parse_possible_cpu_count("0-3,8-11"), Some(8));
+    assert_eq!(parse_possible_cpu_count("0, 2, 4-7"), Some(6));
+    assert_eq!(parse_possible_cpu_count(""), None);
+    assert_eq!(parse_possible_cpu_count("7-3"), None);
+    assert_eq!(parse_possible_cpu_count("0-abc"), None);
+    assert_eq!(parse_possible_cpu_count("0,0"), None);
+    assert_eq!(parse_possible_cpu_count("0-3,2-5"), None);
+    assert_eq!(parse_possible_cpu_count("4,2"), None);
+    assert!(detect_fuse_uring_queue_count() >= 1);
+
+    // Mount option validation guards.
+    assert!(FuseUringConfig::with_queue_depth(0).validate().is_err());
+    assert!(FuseUringConfig::with_queue_depth(2048).validate().is_err());
+    assert!(FuseUringConfig::with_queue_depth(8).validate().is_ok());
+
+    assert!(matches!(
+        validate_fuse_uring_mount_options(
+            true,
+            Some(Path::new("/mnt/z")),
+            Some(Path::new("/tmp/fh.sock")),
+            None,
+            None,
+            8,
+        ),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_fuse_uring_mount_options(
+            true,
+            Some(Path::new("/mnt/z")),
+            None,
+            Some(Path::new("/tmp/standby.sock")),
+            None,
+            8,
+        ),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_fuse_uring_mount_options(
+            true,
+            Some(Path::new("/mnt/z")),
+            None,
+            None,
+            Some(Path::new("/tmp/outgoing.sock")),
+            8,
+        ),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_fuse_uring_mount_options(true, None, None, None, None, 8),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        validate_fuse_uring_mount_options(true, Some(Path::new("/mnt/z")), None, None, None, 0),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn fuse_uring_init_handshake_negotiates_flags2_and_fails_fast_when_unsupported() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use zulufs_fuse::{
+        FUSE_CAP_BIG_WRITES, FUSE_CAP_MAX_PAGES, FUSE_INIT_EXT_FLAG, FUSE_OPCODE_INIT,
+        FUSE_OVER_IO_URING_FLAGS2, FUSE_URING_KERNEL_MINOR_VERSION, FuseWireInHeader,
+        FuseWireInitOut, FuseWireOutHeader, complete_fuse_uring_init_fd,
+    };
+
+    fn build_init_in_frame(
+        unique: u64,
+        opcode: u32,
+        major: u32,
+        minor: u32,
+        flags: u32,
+        flags2: u32,
+        ext_body: bool,
+    ) -> Vec<u8> {
+        let body_len: u32 = if ext_body { 64 } else { 16 };
+        let hdr = FuseWireInHeader {
+            len: 40 + body_len,
+            opcode,
+            unique,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        let mut out = Vec::with_capacity((40 + body_len) as usize);
+        out.extend_from_slice(&hdr.to_ne_bytes());
+        out.extend_from_slice(&major.to_ne_bytes());
+        out.extend_from_slice(&minor.to_ne_bytes());
+        out.extend_from_slice(&131072u32.to_ne_bytes()); // max_readahead
+        out.extend_from_slice(&flags.to_ne_bytes());
+        if ext_body {
+            out.extend_from_slice(&flags2.to_ne_bytes());
+            out.extend_from_slice(&[0u8; 44]); // unused[11]
+        }
+        out
+    }
+
+    let wanted = FUSE_CAP_BIG_WRITES | FUSE_CAP_MAX_PAGES;
+
+    // 1. Happy path over O_NONBLOCK socketpair: kernel 7.42 advertises FUSE_INIT_EXT + FUSE_OVER_IO_URING.
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        daemon_end.set_nonblocking(true).expect("O_NONBLOCK");
+        let kern_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let frame = build_init_in_frame(
+                101,
+                FUSE_OPCODE_INIT,
+                7,
+                44,
+                FUSE_INIT_EXT_FLAG | (wanted as u32),
+                FUSE_OVER_IO_URING_FLAGS2,
+                true,
+            );
+            kern_end.write_all(&frame).expect("write FUSE_INIT");
+            let mut reply = [0u8; 80];
+            kern_end.read_exact(&mut reply).expect("read FUSE_INIT out");
+            let oh = FuseWireOutHeader::from_ne_slice(&reply[..16]);
+            let init_out = FuseWireInitOut::from_ne_slice(&reply[16..80]);
+            (oh, init_out)
+        });
+
+        let neg = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(2),
+        )
+        .expect("FUSE_INIT negotiation must succeed");
+        assert_eq!(neg.unique, 101);
+        assert_eq!(neg.min_payload_sz, 256 * 4096);
+        let (oh, init_out) = kern_thread.join().unwrap();
+        assert_eq!(oh.unique, 101);
+        assert_eq!(oh.error, 0);
+        assert_eq!(oh.len, 80);
+        assert_eq!(init_out.major, 7);
+        assert_eq!(init_out.minor, FUSE_URING_KERNEL_MINOR_VERSION);
+        assert_ne!(init_out.flags & FUSE_INIT_EXT_FLAG, 0);
+        assert_ne!(init_out.flags2 & FUSE_OVER_IO_URING_FLAGS2, 0);
+        assert_eq!(init_out.max_pages, 256);
+        assert_eq!(init_out.max_write, 256 * 4096);
+    }
+
+    // 2. Fail-fast path: kernel omits `FUSE_OVER_IO_URING` in `flags2` (e.g. CONFIG_FUSE_IO_URING=n).
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        daemon_end.set_nonblocking(true).expect("O_NONBLOCK");
+        let frame = build_init_in_frame(
+            202,
+            FUSE_OPCODE_INIT,
+            7,
+            42,
+            FUSE_INIT_EXT_FLAG | (wanted as u32),
+            0, // missing FUSE_OVER_IO_URING!
+            true,
+        );
+        kern_end.write_all(&frame).expect("write FUSE_INIT");
+
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("missing FUSE_OVER_IO_URING must fail fast");
+        assert!(matches!(err, ZulufsError::UnsupportedOperation(_)));
+
+        let mut err_reply = [0u8; 16];
+        kern_end
+            .read_exact(&mut err_reply)
+            .expect("read -EOPNOTSUPP");
+        let oh = FuseWireOutHeader::from_ne_slice(&err_reply);
+        assert_eq!(oh.unique, 202);
+        assert_eq!(oh.error, -libc::EOPNOTSUPP);
+    }
+
+    // 3. Fail-fast path: kernel omits `FUSE_INIT_EXT` altogether (legacy 16B init_in).
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        let frame = build_init_in_frame(303, FUSE_OPCODE_INIT, 7, 35, wanted as u32, 0, false);
+        kern_end.write_all(&frame).expect("write legacy FUSE_INIT");
+
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("missing FUSE_INIT_EXT must fail fast");
+        assert!(matches!(err, ZulufsError::UnsupportedOperation(_)));
+    }
+
+    // 4. Two-round `major > 7` version downgrade followed by `7.42` with `FUSE_OVER_IO_URING`.
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        let kern_thread = std::thread::spawn(move || {
+            let v8 = build_init_in_frame(401, FUSE_OPCODE_INIT, 8, 0, 0, 0, false);
+            kern_end.write_all(&v8).expect("write v8 init");
+            let mut down = [0u8; 80];
+            kern_end.read_exact(&mut down).expect("read downgrade");
+            let down_out = FuseWireInitOut::from_ne_slice(&down[16..80]);
+            assert_eq!(down_out.major, 7);
+
+            let v7 = build_init_in_frame(
+                402,
+                FUSE_OPCODE_INIT,
+                7,
+                42,
+                FUSE_INIT_EXT_FLAG | (wanted as u32),
+                FUSE_OVER_IO_URING_FLAGS2,
+                true,
+            );
+            kern_end.write_all(&v7).expect("write v7 init");
+            let mut ok_reply = [0u8; 80];
+            kern_end.read_exact(&mut ok_reply).expect("read final init");
+            FuseWireInitOut::from_ne_slice(&ok_reply[16..80])
+        });
+
+        let neg = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(2),
+        )
+        .expect("downgrade + 7.42 negotiation must succeed");
+        assert_eq!(neg.unique, 402);
+        let final_out = kern_thread.join().unwrap();
+        assert_ne!(final_out.flags2 & FUSE_OVER_IO_URING_FLAGS2, 0);
+    }
+
+    // 5. `7.41` (`minor < 42`), `major < 7`, and EOF fail cleanly with explicit errors.
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        let v7_41 = build_init_in_frame(
+            500,
+            FUSE_OPCODE_INIT,
+            7,
+            41,
+            FUSE_INIT_EXT_FLAG | (wanted as u32),
+            FUSE_OVER_IO_URING_FLAGS2,
+            true,
+        );
+        kern_end.write_all(&v7_41).expect("write v7.41 init");
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("v7.41 (< 7.42) must fail fast");
+        assert!(matches!(err, ZulufsError::UnsupportedOperation(_)));
+        let mut err_reply = [0u8; 16];
+        kern_end
+            .read_exact(&mut err_reply)
+            .expect("read -EOPNOTSUPP");
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&err_reply).error,
+            -libc::EOPNOTSUPP
+        );
+    }
+    {
+        let (mut kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        let v6 = build_init_in_frame(501, FUSE_OPCODE_INIT, 6, 9, 0, 0, false);
+        kern_end.write_all(&v6).expect("write v6 init");
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("v6 must fail");
+        assert!(matches!(err, ZulufsError::UnsupportedOperation(_)));
+        let mut err_reply = [0u8; 16];
+        kern_end.read_exact(&mut err_reply).expect("read -EPROTO");
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&err_reply).error,
+            -libc::EPROTO
+        );
+    }
+    {
+        let (kern_end, daemon_end) = UnixStream::pair().expect("pair");
+        drop(kern_end);
+        let err = complete_fuse_uring_init_fd(
+            daemon_end.as_raw_fd(),
+            wanted,
+            4096,
+            Duration::from_secs(1),
+        )
+        .expect_err("EOF must fail");
+        assert!(matches!(err, ZulufsError::Io(_)));
+    }
+    // 6. Malformed `unique == 0` in `FUSE_INIT` header must be rejected so `oh.unique == 0`
+    // (kernel notify sentinel) is never written back as an init reply.
+    {
+        let zero_unique = build_init_in_frame(
+            0,
+            FUSE_OPCODE_INIT,
+            7,
+            42,
+            FUSE_INIT_EXT_FLAG | (wanted as u32),
+            FUSE_OVER_IO_URING_FLAGS2,
+            true,
+        );
+        let err = zulufs_fuse::negotiate_fuse_uring_init(&zero_unique, wanted, 4096)
+            .expect_err("unique == 0 must fail Codec validation");
+        assert!(matches!(err, ZulufsError::Codec(_)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse_fs() {
+    use fuse_backend_rs::abi::fuse_abi::{
+        AttrOut, BatchForgetIn, CreateIn, Dirent, EntryOut, FileLock as AbiFileLock, FlushIn,
+        ForgetIn, ForgetOne, FsyncIn, GetattrIn, IoctlIn, Kstatfs, LinkIn, LkIn, MkdirIn, Opcode,
+        OpenIn, OpenOut, ReadIn, ReleaseIn, Rename2In, RenameIn, SetattrIn, SetattrValid, WriteIn,
+        WriteOut,
+    };
+    use std::mem::size_of;
+    use std::ptr;
+    use zulufs_common::InodeId;
+    use zulufs_fuse::{
+        FUSE_OPCODE_BATCH_FORGET, FUSE_OPCODE_FORGET, FuseUringReqHeader, FuseWireInHeader,
+        FuseWireOutHeader, ZulufsFuseFs, dispatch_fuse_uring_entry,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_entry<T: Copy>(
+        rrh: &mut FuseUringReqHeader,
+        payload_buf: &mut [u8],
+        unique: u64,
+        commit_id: u64,
+        opcode: u32,
+        nodeid: u64,
+        op_arg: Option<&T>,
+        req_payload: &[u8],
+    ) {
+        *rrh = FuseUringReqHeader::default();
+        let op_sz = if let Some(val) = op_arg {
+            let n = size_of::<T>();
+            // SAFETY: `n <= 128` for all FUSE `op_in` structs and `val` is POD.
+            unsafe {
+                ptr::copy_nonoverlapping((val as *const T).cast::<u8>(), rrh.op_in.as_mut_ptr(), n);
+            }
+            n
+        } else {
+            0
+        };
+        payload_buf[..req_payload.len()].copy_from_slice(req_payload);
+        let in_hdr = FuseWireInHeader {
+            len: (40 + op_sz + req_payload.len()) as u32,
+            opcode,
+            unique,
+            nodeid,
+            uid: 1000,
+            gid: 1000,
+            pid: 4242,
+            total_extlen: 0,
+            padding: 0,
+        };
+        rrh.in_out[..40].copy_from_slice(&in_hdr.to_ne_bytes());
+        rrh.ring_ent_in_out.commit_id = commit_id;
+        rrh.ring_ent_in_out.payload_sz = req_payload.len() as u32;
+    }
+
+    fn read_reply_pod<T: Copy>(buf: &[u8]) -> T {
+        assert!(buf.len() >= size_of::<T>());
+        // SAFETY: `T` is a `#[repr(C)]` POD FUSE reply struct and `buf` has sufficient bytes.
+        unsafe { ptr::read_unaligned(buf.as_ptr().cast::<T>()) }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (meta, st_srv, client, fs) = rt.block_on(async {
+        let (meta, st_srv) = start_mini_cluster(tmp.path()).await;
+        let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+            .await
+            .expect("connect client");
+        let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+        let fs = ZulufsFuseFs::new(vfs, tokio::runtime::Handle::current());
+        (meta, st_srv, client, fs)
+    });
+
+    let mut rrh = FuseUringReqHeader::default();
+    let mut payload = vec![0u8; 64 * 1024];
+
+    // 0. Invalid `commit_id == 0` or `in_header.unique == 0` MUST return `Err(Codec)` without
+    // executing the VFS operation.
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        1,
+        0,
+        Opcode::Statfs as u32,
+        InodeId::ROOT.as_raw(),
+        None,
+        &[],
+    );
+    assert!(matches!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload),
+        Err(ZulufsError::Codec(_))
+    ));
+
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        0,
+        1,
+        Opcode::Statfs as u32,
+        InodeId::ROOT.as_raw(),
+        None,
+        &[],
+    );
+    assert!(matches!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload),
+        Err(ZulufsError::Codec(_))
+    ));
+
+    // 1. STATFS
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        10,
+        10,
+        Opcode::Statfs as u32,
+        InodeId::ROOT.as_raw(),
+        None,
+        &[],
+    );
+    assert_eq!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap(),
+        10
+    );
+    let oh = FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]);
+    assert_eq!(oh.error, 0);
+    assert_eq!(
+        rrh.ring_ent_in_out.payload_sz as usize,
+        size_of::<Kstatfs>()
+    );
+    let kst: Kstatfs = read_reply_pod(&payload);
+    assert!(kst.bsize > 0);
+
+    // 2. MKDIR `/train`
+    let mkdir_in = MkdirIn {
+        mode: 0o755,
+        umask: 0o022,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        11,
+        11,
+        Opcode::Mkdir as u32,
+        InodeId::ROOT.as_raw(),
+        Some(&mkdir_in),
+        b"train\0",
+    );
+    assert_eq!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap(),
+        11
+    );
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let train_entry: EntryOut = read_reply_pod(&payload);
+    let train_ino = train_entry.nodeid;
+    assert!(train_ino > 1);
+
+    // 3. Negative LOOKUP `/train/missing.bin` -> nodeid == 0 (Negative Dentry cacheable!)
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        12,
+        12,
+        Opcode::Lookup as u32,
+        train_ino,
+        None,
+        b"missing.bin\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let neg_entry: EntryOut = read_reply_pod(&payload);
+    assert_eq!(neg_entry.nodeid, 0);
+
+    // 4. CREATE `/train/weights.bin` + WRITE + FLUSH + FSYNC + SETATTR + GETATTR + READ + SETLK/GETLK + RELEASE
+    let create_in = CreateIn {
+        flags: libc::O_RDWR as u32,
+        mode: 0o644,
+        umask: 0,
+        fuse_flags: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        13,
+        13,
+        Opcode::Create as u32,
+        train_ino,
+        Some(&create_in),
+        b"weights.bin\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    assert_eq!(
+        rrh.ring_ent_in_out.payload_sz as usize,
+        size_of::<EntryOut>() + size_of::<OpenOut>()
+    );
+    let file_entry: EntryOut = read_reply_pod(&payload);
+    let open_out: OpenOut = read_reply_pod(&payload[size_of::<EntryOut>()..]);
+    let file_ino = file_entry.nodeid;
+    let fh = open_out.fh;
+
+    let data = b"tensor-checkpoint-over-fuse-io-uring!";
+    let write_in = WriteIn {
+        fh,
+        offset: 0,
+        size: data.len() as u32,
+        fuse_flags: 0,
+        lock_owner: 0,
+        flags: 0,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        14,
+        14,
+        Opcode::Write as u32,
+        file_ino,
+        Some(&write_in),
+        data,
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let write_out: WriteOut = read_reply_pod(&payload);
+    assert_eq!(write_out.size as usize, data.len());
+
+    // FLUSH + FSYNC
+    let flush_in = FlushIn {
+        fh,
+        unused: 0,
+        padding: 0,
+        lock_owner: 77,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        15,
+        15,
+        Opcode::Flush as u32,
+        file_ino,
+        Some(&flush_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    let fsync_in = FsyncIn {
+        fh,
+        fsync_flags: 0,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        16,
+        16,
+        Opcode::Fsync as u32,
+        file_ino,
+        Some(&fsync_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    // READ back
+    let read_in = ReadIn {
+        fh,
+        offset: 0,
+        size: 4096,
+        read_flags: 0,
+        lock_owner: 0,
+        flags: 0,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        17,
+        17,
+        Opcode::Read as u32,
+        file_ino,
+        Some(&read_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let read_sz = rrh.ring_ent_in_out.payload_sz as usize;
+    assert_eq!(&payload[..read_sz], data);
+
+    // SETATTR chmod + GETATTR
+    let setattr_in = SetattrIn {
+        valid: SetattrValid::MODE.bits(),
+        mode: libc::S_IFREG | 0o600,
+        ..SetattrIn::default()
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        18,
+        18,
+        Opcode::Setattr as u32,
+        file_ino,
+        Some(&setattr_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let attr_out: AttrOut = read_reply_pod(&payload);
+    assert_eq!(attr_out.attr.mode & 0o777, 0o600);
+    assert_eq!(attr_out.attr.size as usize, data.len());
+
+    let getattr_in = GetattrIn {
+        flags: 0,
+        dummy: 0,
+        fh: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        19,
+        19,
+        Opcode::Getattr as u32,
+        file_ino,
+        Some(&getattr_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    // SETLK whole-file flock (0..u64::MAX) + unlock, and GETLK -> -EOPNOTSUPP (ADR-0006)
+    let lk_lock = LkIn {
+        fh,
+        owner: 888,
+        lk: AbiFileLock {
+            start: 0,
+            end: u64::MAX,
+            type_: libc::F_WRLCK as u32,
+            pid: 4242,
+        },
+        lk_flags: 1,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        20,
+        20,
+        Opcode::Setlk as u32,
+        file_ino,
+        Some(&lk_lock),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    let lk_unlock = LkIn {
+        lk: AbiFileLock {
+            type_: libc::F_UNLCK as u32,
+            ..lk_lock.lk
+        },
+        ..lk_lock
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        21,
+        21,
+        Opcode::Setlkw as u32,
+        file_ino,
+        Some(&lk_unlock),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        22,
+        22,
+        Opcode::Getlk as u32,
+        file_ino,
+        Some(&lk_lock),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(
+        FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+        -libc::EOPNOTSUPP
+    );
+
+    // RELEASE + OPEN + RELEASE
+    let rel_in = ReleaseIn {
+        fh,
+        flags: 0,
+        release_flags: 0,
+        lock_owner: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        23,
+        23,
+        Opcode::Release as u32,
+        file_ino,
+        Some(&rel_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    let open_in = OpenIn {
+        flags: libc::O_RDONLY as u32,
+        fuse_flags: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        24,
+        24,
+        Opcode::Open as u32,
+        file_ino,
+        Some(&open_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let ro_open: OpenOut = read_reply_pod(&payload);
+    let rel_ro = ReleaseIn {
+        fh: ro_open.fh,
+        flags: 0,
+        release_flags: 0,
+        lock_owner: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        25,
+        25,
+        Opcode::Release as u32,
+        file_ino,
+        Some(&rel_ro),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+
+    // 5. SYMLINK (`name\0target\0`) + READLINK + LINK
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        26,
+        26,
+        Opcode::Symlink as u32,
+        train_ino,
+        None,
+        b"latest.bin\0weights.bin\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let sym_entry: EntryOut = read_reply_pod(&payload);
+
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        27,
+        27,
+        Opcode::Readlink as u32,
+        sym_entry.nodeid,
+        None,
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let link_len = rrh.ring_ent_in_out.payload_sz as usize;
+    assert_eq!(&payload[..link_len], b"weights.bin");
+
+    let link_in = LinkIn {
+        oldnodeid: file_ino,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        28,
+        28,
+        Opcode::Link as u32,
+        train_ino,
+        Some(&link_in),
+        b"weights.hard\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    // 6. OPENDIR + READDIR + READDIRPLUS + RELEASEDIR
+    let opendir_in = OpenIn {
+        flags: 0,
+        fuse_flags: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        29,
+        29,
+        Opcode::Opendir as u32,
+        train_ino,
+        Some(&opendir_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    let dir_open: OpenOut = read_reply_pod(&payload);
+
+    let readdir_in = ReadIn {
+        fh: dir_open.fh,
+        offset: 0,
+        size: 4096,
+        read_flags: 0,
+        lock_owner: 0,
+        flags: 0,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        30,
+        30,
+        Opcode::Readdir as u32,
+        train_ino,
+        Some(&readdir_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let rd_sz = rrh.ring_ent_in_out.payload_sz as usize;
+    assert!(rd_sz >= size_of::<Dirent>());
+    assert_eq!(rd_sz % 8, 0, "FUSE dirent stream must be 8-byte aligned");
+
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        31,
+        31,
+        Opcode::Readdirplus as u32,
+        train_ino,
+        Some(&readdir_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    let rdp_sz = rrh.ring_ent_in_out.payload_sz as usize;
+    assert!(rdp_sz >= size_of::<EntryOut>() + size_of::<Dirent>());
+    assert_eq!(rdp_sz % 8, 0);
+
+    let reldir_in = ReleaseIn {
+        fh: dir_open.fh,
+        flags: 0,
+        release_flags: 0,
+        lock_owner: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        32,
+        32,
+        Opcode::Releasedir as u32,
+        train_ino,
+        Some(&reldir_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    // 7. RENAME + RENAME2 (flags != 0 -> -EINVAL; flags == 0 -> ok) + FORGET/BATCH_FORGET + UNLINK + RMDIR
+    let rename_in = RenameIn { newdir: train_ino };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        33,
+        33,
+        Opcode::Rename as u32,
+        train_ino,
+        Some(&rename_in),
+        b"weights.hard\0weights.renamed\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    let rename2_bad = Rename2In {
+        newdir: train_ino,
+        flags: libc::RENAME_EXCHANGE,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        34,
+        34,
+        Opcode::Rename2 as u32,
+        train_ino,
+        Some(&rename2_bad),
+        b"weights.renamed\0weights.bin\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(
+        FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+        -libc::EINVAL
+    );
+
+    let rename2_ok = Rename2In {
+        newdir: train_ino,
+        flags: 0,
+        padding: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        35,
+        35,
+        Opcode::Rename2 as u32,
+        train_ino,
+        Some(&rename2_ok),
+        b"weights.renamed\0weights.v2\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    let forget_in = ForgetIn { nlookup: 1 };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        36,
+        36,
+        FUSE_OPCODE_FORGET,
+        file_ino,
+        Some(&forget_in),
+        &[],
+    );
+    assert_eq!(
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap(),
+        36
+    );
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+    let bf_in = BatchForgetIn { count: 1, dummy: 0 };
+    let bf_item = ForgetOne {
+        nodeid: file_ino,
+        nlookup: 2,
+    };
+    // SAFETY: `ForgetOne` is a 16-byte POD struct.
+    let bf_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&bf_item as *const ForgetOne).cast::<u8>(),
+            size_of::<ForgetOne>(),
+        )
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        37,
+        37,
+        FUSE_OPCODE_BATCH_FORGET,
+        InodeId::ROOT.as_raw(),
+        Some(&bf_in),
+        bf_bytes,
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    for (idx, name) in [
+        b"latest.bin\0".as_slice(),
+        b"weights.v2\0",
+        b"weights.bin\0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let u = 40 + idx as u64;
+        prepare_entry::<u8>(
+            &mut rrh,
+            &mut payload,
+            u,
+            u,
+            Opcode::Unlink as u32,
+            train_ino,
+            None,
+            name,
+        );
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+    }
+
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        50,
+        50,
+        Opcode::Rmdir as u32,
+        InodeId::ROOT.as_raw(),
+        None,
+        b"train\0",
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+    // 8. IOCTL -> `-ENOTTY` (matching POSIX `isatty()` and `fuse-backend-rs` `/dev/fuse` parity).
+    let ioctl_in = IoctlIn {
+        fh: 0,
+        flags: 0,
+        cmd: 0x5401,
+        arg: 0,
+        in_size: 0,
+        out_size: 0,
+    };
+    prepare_entry(
+        &mut rrh,
+        &mut payload,
+        59,
+        59,
+        Opcode::Ioctl as u32,
+        InodeId::ROOT.as_raw(),
+        Some(&ioctl_in),
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(
+        FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+        -libc::ENOTTY
+    );
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+    // 9. Boundary checks: `total_extlen` extension stripping + overflow, oversized `WriteIn.size`,
+    // and oversized `ReadIn.size`.
+    {
+        // Valid `total_extlen = 1` (8 trailing extension bytes) on Negative LOOKUP: stripped cleanly.
+        prepare_entry::<u8>(
+            &mut rrh,
+            &mut payload,
+            61,
+            61,
+            Opcode::Lookup as u32,
+            InodeId::ROOT.as_raw(),
+            None,
+            b"ext_probe\0\xaa\xbb\xcc\xdd\x11\x22\x33\x44",
+        );
+        let mut hdr = rrh.read_in_header();
+        hdr.total_extlen = 1;
+        rrh.in_out[..40].copy_from_slice(&hdr.to_ne_bytes());
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error, 0);
+
+        // Overflowing `total_extlen` (`total_extlen * 8 > payload_sz`) -> `-EINVAL`.
+        prepare_entry::<u8>(
+            &mut rrh,
+            &mut payload,
+            62,
+            62,
+            Opcode::Lookup as u32,
+            InodeId::ROOT.as_raw(),
+            None,
+            b"x\0",
+        );
+        let mut bad_ext_hdr = rrh.read_in_header();
+        bad_ext_hdr.total_extlen = 4;
+        rrh.in_out[..40].copy_from_slice(&bad_ext_hdr.to_ne_bytes());
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::EINVAL
+        );
+
+        // `WriteIn.size > req_payload_sz` -> `-EINVAL`.
+        let bad_write = WriteIn {
+            fh: 1,
+            offset: 0,
+            size: 128,
+            fuse_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        prepare_entry(
+            &mut rrh,
+            &mut payload,
+            63,
+            63,
+            Opcode::Write as u32,
+            InodeId::ROOT.as_raw(),
+            Some(&bad_write),
+            b"short",
+        );
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::EINVAL
+        );
+
+        // `ReadIn.size > payload.len()` -> `-ENOMEM`.
+        let huge_read = ReadIn {
+            fh: 1,
+            offset: 0,
+            size: (payload.len() + 4096) as u32,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        prepare_entry(
+            &mut rrh,
+            &mut payload,
+            64,
+            64,
+            Opcode::Read as u32,
+            InodeId::ROOT.as_raw(),
+            Some(&huge_read),
+            &[],
+        );
+        dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+        assert_eq!(
+            FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+            -libc::ENOMEM
+        );
+    }
+
+    // 10. Unknown opcode -> `-ENOSYS` so Linux kernel probes fall back cleanly.
+    prepare_entry::<u8>(
+        &mut rrh,
+        &mut payload,
+        60,
+        60,
+        999,
+        InodeId::ROOT.as_raw(),
+        None,
+        &[],
+    );
+    dispatch_fuse_uring_entry(&fs, &mut rrh, &mut payload).unwrap();
+    assert_eq!(
+        FuseWireOutHeader::from_ne_slice(&rrh.in_out[..16]).error,
+        -libc::ENOSYS
+    );
+    assert_eq!(rrh.ring_ent_in_out.payload_sz, 0);
+
+    rt.block_on(async {
+        client.shutdown();
+        st_srv.shutdown();
+        meta.shutdown().await;
+    });
+}

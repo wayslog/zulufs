@@ -1,12 +1,15 @@
-//! Optional Linux `6.14+` `FUSE_URING` transport validation & mutual-exclusion guard (`ADR-0007`).
+//! Linux `6.14+` `FUSE_OVER_IO_URING` startup validation & `ADR-0007` mutual-exclusion guards.
 //!
-//! Because kernel `FUSE_URING` binds per-CPU `io_uring` submission/completion rings directly to
-//! the hosting process's `mm_struct`, live `/dev/fuse` FD handoff via `zulufs-fd-holder` is
+//! Because kernel `FUSE_OVER_IO_URING` (`fs/fuse/dev_uring.c`) binds per-CPU `io_uring`
+//! submission/completion rings directly to the hosting process's `mm_struct`, live `/dev/fuse`
+//! FD handoff via `zulufs-fd-holder` (`SCM_RIGHTS`) and `SIGHUP` `Start-Before-Drain` sockets are
 //! mutually exclusive with `--fuse-uring`. Simultaneous flags MUST be hard-rejected at startup.
 
 use std::path::Path;
 
 use zulufs_common::{Result, ZulufsError};
+
+use crate::uring_proto::FuseUringConfig;
 
 /// Parsed `(major, minor)` kernel release pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,4 +89,37 @@ pub fn validate_fuse_uring_options(fuse_uring: bool, fd_holder_sock: Option<&Pat
     } else {
         Ok(())
     }
+}
+
+/// Validates complete `zulufs-mount` CLI combinations when `--fuse-uring` is requested:
+/// - Rejects `--fd-holder-sock`, `--standby-upgrade-sock`, and `--outgoing-upgrade-sock` (`ADR-0007`).
+/// - Requires `--mountpoint` so `--fuse-uring` never silently runs without mounting FUSE.
+/// - Validates per-CPU `queue_depth` bounds (`1..=1024`).
+/// - Verifies host Linux kernel release `>= 6.14`.
+pub fn validate_fuse_uring_mount_options(
+    fuse_uring: bool,
+    mountpoint: Option<&Path>,
+    fd_holder_sock: Option<&Path>,
+    standby_upgrade_sock: Option<&Path>,
+    outgoing_upgrade_sock: Option<&Path>,
+    queue_depth: u32,
+) -> Result<()> {
+    if !fuse_uring {
+        return Ok(());
+    }
+    if fd_holder_sock.is_some() {
+        return validate_fuse_uring_options(true, fd_holder_sock);
+    }
+    if standby_upgrade_sock.is_some() || outgoing_upgrade_sock.is_some() {
+        return Err(ZulufsError::InvalidArgument(
+            "--fuse-uring is mutually exclusive with --standby-upgrade-sock and --outgoing-upgrade-sock (ADR-0007): FUSE_OVER_IO_URING rings cannot be transferred across SIGHUP upgrades".into(),
+        ));
+    }
+    if mountpoint.is_none() {
+        return Err(ZulufsError::InvalidArgument(
+            "--fuse-uring requires --mountpoint".into(),
+        ));
+    }
+    FuseUringConfig::with_queue_depth(queue_depth).validate()?;
+    validate_fuse_uring_options(true, None)
 }

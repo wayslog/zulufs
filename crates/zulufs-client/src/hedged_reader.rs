@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use parking_lot::Mutex;
 use zulufs_common::{
     ChainEntry, ChainEpoch, ChainId, ChainTable, ChunkId, ChunkVersion, Result, RpcOpCode,
@@ -632,12 +631,9 @@ pub(crate) async fn execute_verified_replica_read(
                 min_valid_truncate_seq,
                 rma_window: None,
             };
-            let payload = Bytes::from(
-                serde_json::to_vec(&req).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-            );
+            let payload = zulufs_common::encode_compact_bytes(&req)?;
             let resp_bytes = transport.call_rpc(replica_ep, hdr, payload).await?;
-            let resp: StorageReadChunkResp = serde_json::from_slice(&resp_bytes)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: StorageReadChunkResp = zulufs_common::decode_compact(&resp_bytes)?;
             let bytes = resp.inline_data.clone().unwrap_or_default();
             // A-P2-3: Enforce strict length consistency on inline responses matching RMA branch!
             if bytes.len() != resp.bytes_read as usize || bytes.len() > step as usize {
@@ -666,14 +662,11 @@ pub(crate) async fn execute_verified_replica_read(
                             min_valid_truncate_seq,
                             rma_window: Some(desc),
                         };
-                        serde_json::to_vec(&req)
-                            .map(Bytes::from)
-                            .map_err(|e| ZulufsError::Codec(e.to_string()))
+                        zulufs_common::encode_compact_bytes(&req)
                     },
                 )
                 .await?;
-            let resp: StorageReadChunkResp = serde_json::from_slice(&resp_bytes)
-                .map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: StorageReadChunkResp = zulufs_common::decode_compact(&resp_bytes)?;
             let got = resp.bytes_read as usize;
             let bytes = match owner {
                 RmaBufferOwner::WriteOnly(b) => {

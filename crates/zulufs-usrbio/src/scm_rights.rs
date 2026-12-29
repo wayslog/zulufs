@@ -82,7 +82,7 @@ pub enum SlabState {
     Quarantined { generation: u32, quarantine_id: u64 },
 }
 
-/// Serializable snapshot of a session's [`SlabAllocator`] transferred at cutover (`ADR-0007`).
+/// Serializable snapshot of a session's `SlabAllocator` transferred at cutover (`ADR-0007`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlabAllocatorSnapshot {
     pub read_slab_count: u32,
@@ -94,9 +94,7 @@ pub struct SlabAllocatorSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffSessionCursor {
     pub session_id: u64,
-    #[serde(default)]
     pub client_pid: u32,
-    #[serde(default)]
     pub next_session_id: u64,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
@@ -105,7 +103,6 @@ pub struct HandoffSessionCursor {
     pub cq_tail: u64,
     pub free_write_tail: u64,
     pub return_read_head: u64,
-    #[serde(default)]
     pub allocator_snapshot: SlabAllocatorSnapshot,
 }
 

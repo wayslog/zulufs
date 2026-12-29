@@ -65,6 +65,7 @@ flowchart TB
 ### 核心架构要点
 * **控制流不在大块 I/O 热路径上**：文件打开或 Checkpoint 预分配完成后，客户端在本地缓存文件的 `StripeLayout`（每个 `64 MiB` Chunk 对应的 CRAQ 3 副本节点列表与链版本号），后续成千上万次随机读直接由客户端与存储节点点对点通过 RDMA 完成，零元数据节点开销。
 * **网卡与传输容错**：所有节点间连接均由 `zulufs-transport` 统一管理；控制面小报文走双边 RPC（RDMA Send/Recv 或 TCP），`>= 64 KiB` 的数据块走预注册内存单边 DMA，并在 RoCEv2 链路异常时自动透明降级至 `TcpTransport`。
+* **`1-Byte` 版本化紧凑二进制编解码（[`ADR-0014`](./adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）**：全链路热路径 wire RPC 载荷（含每 `2 MiB` Pipeline Sub-block `512 × u32` 定长小端 `CRC32C` 向量与 `opt_bytes`/`bytes_vec` 整块拷贝）统一采用 `COMPACT_CODEC_VERSION_V1 (0x01)` 紧凑二进制编码，核心 crate 零 `serde_json` 依赖（仅 `zulufs-cli` 保留面向人类 `--json`、诊断报告、清单与 CSI JSON-RPC）。
 
 ---
 
@@ -109,6 +110,7 @@ flowchart TD
 传统文件系统常将文件的 Extent 存为区间树并在删除/截断时向 `RocksDB` 刷入海量删除墓碑或执行重型范围扫描。`zulufs` 采用固定 **`64 MiB` Chunk** 切分文件并在 `InodeAttr` 内嵌 `16 Bytes` **`Stripe Seed`（`{ alloc_view_id, stripe_width, flags, seed }`，引用 `Chain Table` 内不可变的余量加权分配视图 `AllocView`）**（[`ADR-0011`](./adr/0011-algorithmic-stripe-seeds-and-write-reservation-watermarks.md)）：
 * `99.99%` 的正常文件直接通过 `(StripeSeed, chunk_index) -> ChainId` 在本地 `O(1)` 算出终身虚拟链号（再经 `Chain Table` 映射至跨物理机的 `Storage Target` 三元组），**哪怕 `10 TiB` 超大文件在 `ChunkStripe` 中也是 `0` 条 KV 记录**；`AllocView` 仅在新增虚拟链或 `>= 20%` 容量偏斜时门控签发并由客户端按 `alloc_view_id` 懒加载永久缓存（不随高频切链广播），`1~2` 台扩容与旧机退役均复用 `Tail Learner` 后台平滑迁副本而不删除虚拟 `ChainId`，确保历史老文件永久可解析；
 * 仅当某条虚拟链满盘（`ENOSPC`）或处于 3 坏 2 `ReadOnlyDegraded` 触发单块改道时，才以 **`(inode_id_be8, chunk_index_be4)`** 定长点键在 `g{gid}_state`（`ChunkStripe` 子表）记录稀疏覆盖项，并在两阶段 `Graveyard` 释放完物理盘位后由 `CompactionFilter` 静默清理——**彻底根除了大文件删除与 Checkpoint 轮转在 `RocksDB` 中引发的百万级墓碑写放大与 `Seek` 读延迟雪崩**。
+* **紧凑二进制 KV 编码与 Linux 默认 `tikv-jemallocator` 跨 FFI 内存治理（[`ADR-0014`](./adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）**：除既有专属定长二进制记录（`InodeAttr`、`DirEntry`、`AllocView`、`LocalChunkMeta`、`SliceSegMeta`、`PurgedInodeBitmap`）保持原布局外，所有 `serde` 持久化的 `RocksDB` 状态与 Raft 日志记录（`DirMeta`、`ClientSessionRecord`、`InodeOpenState`、`InodeLockState`、`PlacementState`、`AppliedSysState`、Raft `Vote`/`LogId`/`Entry`、`DirtyShadowRecord`、`PendingDirtyEntry`、`ChainMutationEntry`、`PersistedCfCatalog` 等）统一采用 `COMPACT_CODEC_VERSION_V1 (0x01)` 紧凑二进制编码；全部 5 个 Linux `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）默认以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`），在 `*-linux-gnu` 上去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存 Arena 管理（`*-linux-musl` 保留 `_rjem_` 仅接管 Rust 分配）。
 
 ### 2.2 `zulufs-kv` 原生动态列族（`ColumnFamily`）核心 Rust Trait 接口规范
 
@@ -414,6 +416,12 @@ flowchart TD
 ### 平滑热升级与崩溃防死锁边界
 1. **计划内 `Start-Before-Drain` 双平面优雅热升级**：首次挂载标准 `/dev/fuse` 时，`zulufs-mount-pod` 通过 UNIX Socket（`SCM_RIGHTS`）将 `/dev/fuse` `fd` 备份给极简 `zulufs-fd-holder`。滚动升级时，**新版 Mount Daemon 先以待命态启动，在后台（`0 ms` 业务停顿）同步完成自身缓冲池与旧进程通过 `SCM_RIGHTS` 提前复制的多容器活跃 `USRBIO Session` `shm_fd`（`4–8+ GiB` `/dev/shm`）的 `ibv_reg_mr` 内存锁页注册、预建连与路由表拉取**，就绪后才通知旧进程排空在途 `USRBIO` 与 `fpq->processing` 请求、续满一次 `ClientSessionLease`、落盘句柄/游标/锁状态，并将 `/dev/fuse` 与活跃会话 `session_sock_fd` + 环游标一次性过户（`< 50 ms` 完成接管，稳守 `3.5 s` 会话租约，上百个 PyTorch 子进程全程零断连、切流期零 `ibv_reg_mr`；同时保留 `RING_FLAG_DAEMON_UPGRADING` 兜底建连半途的新会话）。
 2. **意外崩溃快速失败保护（严防内核 `D` 状态死锁）**：若旧 Mount Pod 遭遇 `SIGKILL` / OOM / Panic 非正常退出（未写优雅交接标记，内核 `fpq->processing` 残留无法重放的在途请求），`zulufs-fd-holder` 检测到异常退出后**立即主动关闭所持 `/dev/fuse` `fd`**，放行内核 `fuse_abort_conn()` 让受影响调用快速报错重试，绝不让宿主机业务线程永久卡死在不可杀的 `TASK_UNINTERRUPTIBLE` (`D`) 状态。（注：开启 Linux 6.14 `FUSE_URING` 模式时队列与进程私有 `io_uring` 绑定，不启用跨进程 `SCM_RIGHTS` 换环）。
+
+### 原生 Linux 6.14+ `FUSE_OVER_IO_URING` 每核传输驱动（`--fuse-uring`）
+当宿主运行于 Linux `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）并通过 `zulufs-mount --mountpoint <DIR> --fuse-uring` 挂载时，`crates/zulufs-fuse` 启动原生 `FUSE_OVER_IO_URING`（FUSE ABI `7.42`）传输层替代传统 `/dev/fuse` 多线程 `read`/`write`：
+1. **`FUSE_INIT` `flags2` 强协商与快速失败（零静默回退）**：首次在 `/dev/fuse` 上完成 `FUSE_INIT` 握手时严格校验内核是否通告 `FUSE_INIT_EXT` 与 `FUSE_OVER_IO_URING`（`flags2` bit `9`），并在 `init_out.flags2` 中回显 `FUSE_OVER_IO_URING`；若宿主内核未回显该标志或后续 `FUSE_IO_URING_CMD_REGISTER` 被拒绝，守护进程立即向内核返回错误、卸载挂载点并以非零状态退出，绝不静默降级至 `/dev/fuse`。
+2. **覆盖 `num_possible_cpus()` 的每核 `SQE128` 环与预注册缓冲池**：严格对齐 `fs/fuse/dev_uring.c:is_ring_ready()` 门禁，按 `/sys/devices/system/cpu/possible`（回退 `_SC_NPROCESSORS_CONF`）为每个 `qid` 启动独立绑核线程与 `IORING_SETUP_SQE128` `io_uring` 实例，将 `/dev/fuse` 注册为固定文件槽 `0`（`IOSQE_FIXED_FILE`），为每队列分配连续页对齐 `[fuse_uring_req_header (4 KiB), payload (>= 1 MiB)]` 匿名映射区（尽力执行 `io_uring_register_buffers` 锁页加速），并发出 `IORING_OP_URING_CMD`（`FUSE_IO_URING_CMD_REGISTER` 与 `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`）零额外拷贝直调 `ZulufsFuseFs`。
+3. **辅助通道协同与 `ADR-0007` 互斥守卫**：保留独立 `FORGET`/`BATCH_FORGET`/`INTERRUPT` 轮询排空线程（适配 `fuse_io_uring_ops.send_forget` 防止内核 `fuse_forget_link` 累积）与 `KernelFuseNotifier` 正向失效写线程，并在 CLI 与运行时双层拒绝 `--fd-holder-sock` 及 `SIGHUP` 热交接套接字。
 
 ---
 

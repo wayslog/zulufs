@@ -73,10 +73,8 @@ pub struct PlacementState {
     /// Per-target `serving_since_epoch` tracking backward-compatible read epochs per chain.
     pub chain_serving_since: BTreeMap<u32, u64>,
     /// Five-state fault isolation, `RFC 7196`, `Perseus`, `Panorama`, and `4-Gate` pivot state.
-    #[serde(default)]
     pub fault: FaultTrackerState,
     /// Multi-Raft `NamespaceGroup` shard routing map (`HomeShardId -> Vec<endpoint>`).
-    #[serde(default)]
     pub shard_routes: BTreeMap<HomeShardId, Vec<String>>,
     /// Cached immutable `AllocView`s indexed by `alloc_view_id`.
     #[serde(skip)]

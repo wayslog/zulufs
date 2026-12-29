@@ -49,7 +49,7 @@ impl RaftNetworkFactory<MetaTypeConfig> for TransportRaftNetworkFactory {
     }
 }
 
-/// Per-peer Raft RPC client sending framed JSON consensus RPCs on `TransportLane::Control`.
+/// Per-peer Raft RPC client sending compact binary consensus RPCs on `TransportLane::Control`.
 pub struct TransportRaftNetwork {
     group_id: u32,
     target_id: u64,
@@ -73,8 +73,8 @@ impl TransportRaftNetwork {
             group_id: self.group_id,
             rpc,
         };
-        let payload =
-            serde_json::to_vec(&wire).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let payload = zulufs_common::encode_compact(&wire)
+            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         let hdr = WireFrameHeader::new(
             op_code as u16,
             0,
@@ -89,7 +89,7 @@ impl TransportRaftNetwork {
             .call_rpc(&self.target_addr, hdr, Bytes::from(payload))
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        let remote_res: Result<Resp, E> = serde_json::from_slice(&resp_bytes)
+        let remote_res: Result<Resp, E> = zulufs_common::decode_compact(&resp_bytes)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         remote_res
             .map_err(|raft_err| RPCError::RemoteError(RemoteError::new(self.target_id, raft_err)))

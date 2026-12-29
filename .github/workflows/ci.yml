@@ -5,6 +5,14 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,8 +50,60 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting (workspace & Python SDK)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path bindings/zulufs-py/Cargo.toml -- --check
+
+      - name: Verify architectural invariants & L0-L4 Cargo DAG
+        run: |
+          set -euo pipefail
+
+          LINES=$(wc -l < crates/zulufs-fd-holder/src/main.rs | tr -d ' ')
+          echo "zulufs-fd-holder/src/main.rs lines: $LINES"
+          test "$LINES" -lt 300
+
+          FD_TREE=$(cargo tree -p zulufs-fd-holder --depth 1 --prefix none)
+          echo "$FD_TREE"
+          test "$(printf '%s\n' "$FD_TREE" | wc -l | tr -d ' ')" -eq 2
+          printf '%s\n' "$FD_TREE" | grep -q '^libc '
+
+          COMMON_TREE=$(cargo tree -p zulufs-common --edges normal --prefix none)
+          if printf '%s\n' "$COMMON_TREE" | grep -Eq '^(libc|tokio|rocksdb|librocksdb-sys|openraft|io-uring|rdma-mummy-sys) '; then
+            echo "ERROR: forbidden dependency in zulufs-common" >&2
+            exit 1
+          fi
+
+          for TREE_CMD in \
+            "cargo tree -p zulufs-usrbio --no-default-features --edges normal --prefix none" \
+            "cargo tree --manifest-path bindings/zulufs-py/Cargo.toml --edges normal --prefix none"
+          do
+            OUT=$($TREE_CMD)
+            if printf '%s\n' "$OUT" | grep -Eq '^(tokio|zulufs-transport|zulufs-io|zulufs-client|zulufs-storage|zulufs-meta|rocksdb|librocksdb-sys|openraft|io-uring|rdma-mummy-sys) '; then
+              echo "ERROR: forbidden heavy dependency in lean client tree: $TREE_CMD" >&2
+              exit 1
+            fi
+          done
+
+          for CORE_CRATE in \
+            zulufs-common zulufs-kv zulufs-io zulufs-transport zulufs-storage \
+            zulufs-meta zulufs-client zulufs-usrbio zulufs-fuse zulufs-fd-holder
+          do
+            if cargo tree -p "$CORE_CRATE" --edges normal --prefix none | grep -q '^serde_json '; then
+              echo "ERROR: forbidden serde_json dependency in hot-path crate $CORE_CRATE" >&2
+              exit 1
+            fi
+          done
+
+          if cargo tree --manifest-path bindings/zulufs-py/Cargo.toml --edges normal --prefix none | grep -q '^serde_json '; then
+            echo "ERROR: forbidden serde_json dependency in bindings/zulufs-py" >&2
+            exit 1
+          fi
+
+          if grep -RInE --exclude-dir=target --exclude-dir=.venv --exclude-dir=__pycache__ 'RasterKV|FasterKv|FALLOC_FL_PUNCH_HOLE|fetch_update' crates bindings; then
+            echo "ERROR: forbidden storage/concurrency identifier detected" >&2
+            exit 1
+          fi
 
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -57,24 +117,31 @@ jobs:
       - name: Clippy zulufs-cli (linux-uring + rdma + jemalloc)
         run: cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
 
+      - name: Clippy zulufs-cli (--no-default-features, jemalloc opt-out)
+        run: cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
+
       - name: Clippy zulufs-usrbio (client-only --no-default-features)
         run: cargo clippy -p zulufs-usrbio --no-default-features -- -D warnings
 
-      - name: Verify zulufs-fd-holder <300 lines & libc-only DAG
-        run: |
-          LINES=$(wc -l < crates/zulufs-fd-holder/src/main.rs)
-          echo "zulufs-fd-holder/src/main.rs lines: $LINES"
-          test "$LINES" -lt 300
-          TREE=$(cargo tree -p zulufs-fd-holder --depth 1 --prefix none)
-          echo "$TREE"
-          test "$(printf '%s\n' "$TREE" | wc -l | tr -d ' ')" -eq 2
-          printf '%s\n' "$TREE" | grep -q '^libc '
+      - name: Clippy bindings/zulufs-py
+        run: cargo clippy --manifest-path bindings/zulufs-py/Cargo.toml -- -D warnings
 
-      - name: Build daemon & sidecar binaries
-        run: cargo build --bin zulufs-mount --bin zulufs-fd-holder --bin zulufs-csi
+      - name: Check Rustdoc (zero broken intra-doc links)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
+
+      - name: Build all workspace binaries & CLI smoke check
+        run: |
+          cargo build --workspace --bins
+          for bin in zulufs zulufs-meta zulufs-storage zulufs-mount zulufs-csi; do
+            cargo run --quiet --bin "$bin" -- --help >/dev/null
+          done
+          cargo run --quiet --bin zulufs-csi -- render-manifests >/dev/null
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Test zulufs-cli (--no-default-features, jemalloc opt-out)
+        run: cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 
       - name: Test zulufs-io (linux-uring)
         run: cargo test -p zulufs-io --features linux-uring
@@ -84,14 +151,8 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited || true
           cargo test -p zulufs-transport --features rdma
 
-      - name: Check formatting & Clippy (bindings/zulufs-py)
+      - name: Build & test Python SDK (bindings/zulufs-py)
         run: |
-          cargo fmt --manifest-path bindings/zulufs-py/Cargo.toml -- --check
-          cargo clippy --manifest-path bindings/zulufs-py/Cargo.toml -- -D warnings
-
-      - name: Build zulufs-mount & test Python SDK (bindings/zulufs-py)
-        run: |
-          cargo build --bin zulufs-mount
           python3 -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path bindings/zulufs-py/Cargo.toml
@@ -107,18 +168,28 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
 
-      - name: Clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy workspace & lean client crates
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p zulufs-usrbio --no-default-features -- -D warnings
+          cargo clippy --manifest-path bindings/zulufs-py/Cargo.toml -- -D warnings
 
-      - name: Build daemon & sidecar binaries
-        run: cargo build --bin zulufs-mount --bin zulufs-fd-holder --bin zulufs-csi
+      - name: Build all workspace binaries
+        run: cargo build --workspace --bins
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Build & test Python SDK (bindings/zulufs-py)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --manifest-path bindings/zulufs-py/Cargo.toml
+          .venv/bin/pytest -v bindings/zulufs-py/tests

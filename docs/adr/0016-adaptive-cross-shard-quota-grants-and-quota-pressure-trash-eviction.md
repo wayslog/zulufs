@@ -4,6 +4,8 @@ status: accepted
 
 # Adaptive cross-shard `Quota Grant` batching and quota-pressure `Trash Entry` eviction
 
+> Note: This ADR fulfills the adaptive cross-shard `Quota Grant` and `Trash Entry` eviction specification originally referenced as `ADR-0015` in Issue #17; it was renumbered to `ADR-0016` after PR #21 claimed `ADR-0014` (`docs/adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md`) and shifted Dual RDMA Protection Domains to `ADR-0015`.
+
 When a quota-governed directory tree spans multiple `Namespace Group`s (via `Directory Partition` splits or cross-shard subdirectories), remote shards enforce hard `EDQUOT` limits locally by pre-allocating persisted **`Quota Grant`** batches (bytes and inodes) from the quota root's home `Namespace Group` rather than posting unchecked asynchronous `AdjustQuota` outbox deltas. Retained **`Trash Entry`** items continue to count against their directory's quota to prevent free-space abuse, but automatically purge oldest-first (`FIFO`) into `Graveyard Inode`s whenever new writes in that quota domain would otherwise fail with `EDQUOT`.
 
 ## Considered Options

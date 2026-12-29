@@ -59,7 +59,7 @@ flowchart TD
     L2_STOR["L2: zulufs-storage<br/>(三级 ChunkEngine / CRAQ / Tier-0 DRAM Ring)"]
     L2_USRBIO["L2: zulufs-usrbio<br/>(会话隔离 /dev/shm IPC，支持 --no-default-features 轻量客户端)"]
     L3_CLI["L3: zulufs-client<br/>(RouterCache / SessionAgent / HedgedReader / ChunkKvClient / L1 缓存)"]
-    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / CoherenceBus / SCM_RIGHTS 热升级 / FUSE_URING 守卫)"]
+    L4_FUSE["L4: zulufs-fuse<br/>(POSIX FUSE VFS / Linux 6.14+ FUSE_OVER_IO_URING / CoherenceBus / SCM_RIGHTS 热升级)"]
     L4_BIN["L4: zulufs-cli<br/>(zulufs / zulufs-meta / zulufs-storage / zulufs-mount / zulufs-csi)"]
     L4_FD["Standalone: zulufs-fd-holder<br/>(<300 行纯 libc /dev/fuse FD 托管进程)"]
     L4_PY["Python SDK: bindings/zulufs-py<br/>(PyO3 零拷贝客户端，仅链 zulufs-common + zulufs-usrbio)"]
@@ -87,7 +87,7 @@ flowchart TD
 
 | 层级 | Crate / 路径 | 核心职责 |
 | :--- | :--- | :--- |
-| L0 | `crates/zulufs-common` | 领域 ID、Wire 协议头、Inode/Chunk 结构、错误码与 `CRC32C`（零 `libc`） |
+| L0 | `crates/zulufs-common` | 领域 ID、Wire 协议头、`1-Byte` 版本化紧凑二进制编解码器、Inode/Chunk 结构、错误码与 `CRC32C`（零 `libc`） |
 | L1 | `crates/zulufs-kv` | 多列族 `RocksDB` 引擎、位图 MergeOperator、SST 快照与 `DynamicCompactionGovernor` |
 | L1 | `crates/zulufs-io` | `64 MiB` Super-Region `AlignedBufferPool`、`io_uring` 与便携异步 I/O 驱动 |
 | L2 | `crates/zulufs-transport` | TCP 与 Linux RDMA Verbs (`rdma-mummy-sys`) 双模控制/批量数据通道与 RPC 去重 |
@@ -95,7 +95,7 @@ flowchart TD
 | L2 | `crates/zulufs-storage` | 单盘 `StorageTarget`、三级 `ChunkEngine`、CRAQ 复制、自愈巡检与 `Tier-0 DRAM Ring` |
 | L2 | `crates/zulufs-usrbio` | `/dev/shm` 会话隔离 IPC、`SCM_RIGHTS` 握手、水印式 `QuarantineQueue`（支持无 daemon 轻量客户端模式） |
 | L3 | `crates/zulufs-client` | `ZulufsClient`、`RouterCache`、`SessionAgent`、`HedgedReader`、`CheckpointWriter`、`ChunkKvClient`、本地 NVMe L1 缓存 |
-| L4 | `crates/zulufs-fuse` | `ZulufsVfs`、Linux `fuse-backend-rs` 挂载、`CoherenceBus`、`SIGHUP` 热升级协调器与 `FUSE_URING` 互斥检查 |
+| L4 | `crates/zulufs-fuse` | `ZulufsVfs`、Linux `/dev/fuse` (`fuse-backend-rs`) 与原生 `6.14+` `FUSE_OVER_IO_URING` 每核传输驱动、`CoherenceBus`、`SIGHUP` 热升级协调器 |
 | L4 | `crates/zulufs-cli` | 5 个核心服务端/客户端/管理二进制与 4D 验收压测套件 |
 | 独立 | `crates/zulufs-fd-holder` | 仅依赖 `libc` 的 `< 300` 行 `/dev/fuse` FD 托管伴生进程 |
 | 绑定 | `bindings/zulufs-py` | PyO3 零拷贝 `fork()`-safe Python SDK（`ZulufsClient` / `ZulufsDataset` / `ZulufsStorageWriter` / `ZulufsKvConnector`） |
@@ -115,7 +115,7 @@ flowchart TD
 - 系统架构图集与核心机制：[docs/architecture.md](docs/architecture.md)
 - 总体工程蓝图：[docs/master-plan.md](docs/master-plan.md)
 - 模块开发计划：[docs/module-development-plan.md](docs/module-development-plan.md)
-- 架构决策记录（ADR 0001–0013）：[docs/adr/](docs/adr/)
+- 架构决策记录（ADR 0001–0016）：[docs/adr/](docs/adr/)
 
 ---
 
@@ -129,7 +129,7 @@ flowchart TD
 - **Linux 生产特性依赖（可选）**：
   - `libfuse3-dev`、`fuse3`（POSIX FUSE 挂载）
   - `libibverbs-dev`、`librdmacm-dev`、`rdma-core`、`ibverbs-providers`（RDMA Verbs）
-  - Linux Kernel `>= 5.10`（`io_uring`）；启用 `--fuse-uring` 需 Linux Kernel `>= 6.14`
+  - Linux Kernel `>= 5.10`（`io_uring`）；启用 `--fuse-uring` 需 Linux Kernel `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）
 
 ### 安装系统依赖
 
@@ -154,6 +154,8 @@ brew install cmake llvm pkg-config python@3.13
 
 #### 1. 默认跨平台构建（Linux / macOS，TCP + Portable I/O）
 
+> 注：在 Linux（`*-linux-gnu`）上，`zulufs-cli` 默认已开启 `jemalloc` feature（统一 Rust 与 `RocksDB` C++ FFI Arena）；如需关闭（例如运行 Sanitizer），可传 `--no-default-features`。
+
 ```bash
 # 构建全部 6 个二进制（zulufs, zulufs-meta, zulufs-storage, zulufs-mount, zulufs-fd-holder, zulufs-csi）
 cargo build --release --workspace --bins
@@ -172,7 +174,7 @@ cargo build --release -p zulufs-fd-holder
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | 启用 Linux `io_uring` 异步直写与固定缓冲区 I/O 后端 | Linux |
 | `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | 启用基于 `rdma-mummy-sys` 的 RDMA Verbs 单边 `RDMA_WRITE` 数据通道 | Linux |
-| `zulufs-cli` | `jemalloc` | 启用 `tikv-jemallocator` 全局内存分配器，降低多线程内存碎片 | Linux |
+| `zulufs-cli` | `jemalloc`（Linux 默认开启） | 在全部 5 个 `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）中以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`）：`*-linux-gnu` 去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存分配并降低 glibc 多 Arena 碎片；`*-linux-musl` 保留 `_rjem_` 前缀（仅接管 Rust 分配） | Linux |
 | `zulufs-usrbio` | `daemon`（默认开启） | 开启服务端 `UsrbioDaemon`；关闭 `--no-default-features` 仅保留轻量同步客户端 | Linux / macOS |
 
 ### 编译与安装 Python SDK (`bindings/zulufs-py`)
@@ -285,6 +287,21 @@ zulufs-mount \
 
 > **`< 50 ms` `SIGHUP` 无损热升级**：新版本二进制以 `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` 与相同的 `--fd-holder-sock` / `--handoff-marker` 启动为 Standby 实例，随后向旧进程发送 `kill -HUP <old_pid>`，即可通过 Start-Before-Drain + `SCM_RIGHTS` 无缝交接 `/dev/fuse` 与活跃 `USRBIO Session`。
 
+若宿主机运行 Linux `>= 6.14`（`CONFIG_FUSE_IO_URING=y` 且 `/sys/module/fuse/parameters/enable_uring=Y`）并希望开启原生每核 `FUSE_OVER_IO_URING` 高 IOPS 模式（与 `--fd-holder-sock` / 热升级套接字互斥，`ADR-0007`）：
+
+```bash
+zulufs-mount \
+  --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
+  --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --mountpoint /mnt/zulufs \
+  --fuse-uring \
+  --fuse-uring-queue-depth 8 \
+  --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
+  --l1-cache-mb 4096 \
+  --negative-dentry-ttl-ms 3000 \
+  --ready-file /var/run/zulufs/mount.ready
+```
+
 ### 3. 集群运维与内置压测 (`zulufs` CLI)
 
 ```bash
@@ -309,6 +326,9 @@ zulufs bench import-storm --workers 16 --missing-names 16 --rounds 4 --rand-read
 
 # 4D 全维度验收基准套件（可选 all | usrbio-fio | mdtest | dlio | chunkkv-chaos）
 zulufs bench acceptance-4d --suite all
+
+# 1-Byte 版本化紧凑二进制编解码器 vs JSON（CPU 延迟与 RocksDB SST/BlockCache 空间对比）
+zulufs bench codec --iterations 2000 --rocksdb-records 2000
 ```
 
 ### 4. Python 零拷贝 USRBIO SDK 用法 (`zulufs`)
@@ -404,6 +424,7 @@ RUST_LOG=info,zulufs_meta=debug,zulufs_storage=info zulufs-meta --data-dir /tmp/
    - `zulufs-common` (L0) 禁止引入 `libc`、`tokio`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `zulufs-usrbio --no-default-features` 与 `bindings/zulufs-py` 严禁引入 `tokio`、`zulufs-transport`、`zulufs-io`、`zulufs-client`、`zulufs-storage`、`zulufs-meta`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `crates/zulufs-fd-holder` 必须保持为**仅依赖 `libc`** 的独立 crate，且格式化后 `crates/zulufs-fd-holder/src/main.rs` 严格 **`< 300` 行**。
+   - 全部 10 个核心热路径 crate（`zulufs-common`、`zulufs-kv`、`zulufs-io`、`zulufs-transport`、`zulufs-storage`、`zulufs-meta`、`zulufs-client`、`zulufs-usrbio`、`zulufs-fuse`、`zulufs-fd-holder`）与 `bindings/zulufs-py` 严禁在正常依赖中引入 `serde_json`（仅 `zulufs-cli` 保留用于人类可读 `--json` 输出、诊断报告与 CSI JSON-RPC）。
 2. **`unsafe` 代码规范**：
    - Workspace 强制开启 `unsafe_op_in_unsafe_fn = "deny"` 与 `clippy::undocumented_unsafe_blocks = "deny"`；每个 `unsafe` 块必须附带严谨的 `// SAFETY:` 注释。
 3. **纯 `RocksDB` 与存储不变量**：
@@ -432,10 +453,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 cargo clippy -p zulufs-io --features linux-uring --all-targets -- -D warnings
 cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
+cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
 
 # 4. 全部 Rust 测试与 Python SDK 测试
 cargo build --workspace --bins
 cargo test --workspace
+cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 .venv/bin/pytest -v bindings/zulufs-py/tests
 ```
 
@@ -446,10 +469,10 @@ cargo test --workspace
 - **`rust-linux` (`ubuntu-latest`)**：
   - 安装系统依赖并加载软 RDMA（`rdma_rxe` / `siw`）；
   - 校验 Workspace 与 `bindings/zulufs-py` 代码格式；
-  - 执行架构红线与 L0–L4 Cargo DAG 门禁（`zulufs-fd-holder` `< 300` 行且纯 `libc`、`zulufs-common` 零 FFI/运行时依赖、`zulufs-usrbio --no-default-features` 与 `zulufs-py` 轻量依赖树、禁止标识符扫描）；
+  - 执行架构红线与 L0–L4 Cargo DAG 门禁（`zulufs-fd-holder` `< 300` 行且纯 `libc`、`zulufs-common` 零 FFI/运行时依赖、`zulufs-usrbio --no-default-features` 与 `zulufs-py` 轻量依赖树、核心热路径 crate 与 `bindings/zulufs-py` 零 `serde_json` 依赖校验、禁止标识符扫描）；
   - 运行默认 + `linux-uring` + `rdma` + `jemalloc` + `--no-default-features` + `zulufs-py` 全特性 `clippy -D warnings` 与 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`；
   - 编译全部 6 个二进制并执行 CLI `--help` / `zulufs-csi render-manifests` 冒烟检查；
-  - 运行全量 `cargo test --workspace`、`zulufs-io --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
+  - 运行全量 `cargo test --workspace`、`zulufs-cli --no-default-features --test codec_bench_tests`、`zulufs-io --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
 - **`rust-macos` (`macos-latest`)**：
   - 运行 Workspace、轻量 `zulufs-usrbio` 与 `bindings/zulufs-py` 的 `clippy -D warnings`；
   - 编译全部 6 个二进制并执行 `cargo test --workspace` 及 Python SDK `pytest`。
@@ -463,8 +486,10 @@ cargo test --workspace
 
 ## 注意事项
 
-1. **`--fuse-uring` 与 `--fd-holder-sock` 严格互斥（`ADR-0007`）**
-   - Linux `>= 6.14` 的 `FUSE_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
+1. **`--fuse-uring` 原生每核 `FUSE_OVER_IO_URING` 驱动、快速失败保护与 `--fd-holder-sock` 严格互斥（`ADR-0007`）**
+   - 启用 `zulufs-mount --mountpoint <DIR> --fuse-uring`（可通过 `--fuse-uring-queue-depth <N>` 调整每核队列深度，默认 `8`）时，`zulufs-fuse` 绕过 `fuse-backend-rs` 的 `/dev/fuse` 字节流循环，先在 `FUSE_INIT` 握手阶段协商 `FUSE_INIT_EXT` 与 `init_out.flags2` 中的 `FUSE_OVER_IO_URING`，随后按宿主机 `num_possible_cpus()` 启动每核 `IORING_SETUP_SQE128` 环，在页对齐预注册 `[fuse_uring_req_header, payload]` 缓冲区上通过 `IORING_OP_URING_CMD`（`FUSE_IO_URING_CMD_REGISTER` / `FUSE_IO_URING_CMD_COMMIT_AND_FETCH`）直接将请求分发至 `ZulufsFuseFs`。
+   - 若宿主内核 `< 6.14`、未编译 `CONFIG_FUSE_IO_URING=y`、未开启 `/sys/module/fuse/parameters/enable_uring=Y` 或拒绝 `FUSE_IO_URING_CMD_REGISTER`，`zulufs-mount --fuse-uring` 会在启动期立即报错卸载并退出，**绝不静默退回标准 `/dev/fuse`**。
+   - Linux `>= 6.14` 的 `FUSE_OVER_IO_URING` 会在内核绑定不可经由 `SCM_RIGHTS` 迁移的进程私有 `io_uring` 环上下文，因此 `zulufs-mount` 禁止同时指定 `--fuse-uring` 与 `--fd-holder-sock` / `--standby-upgrade-sock` / `--outgoing-upgrade-sock` / `--handoff-marker`。需要 `< 50 ms` `SIGHUP` 无损热升级的集群请使用 `--fd-holder-sock`；依赖节点维护窗口或 Pod 滚动替换升级的集群可按需启用 `--fuse-uring`。
 2. **`zulufs-storage serve` 必须配置 `--meta-addrs` 与跨主机副本拓扑**
    - 若省略 `--meta-addrs`，存储节点的 `Target Lease` 将始终处于过期状态，所有 `Read-Any` 读请求都会被安全拒绝以防止网络分区下的脑裂脏读。
    - 默认 `PlacementConfig` 副本数为 `3`，生产集群至少需要注册 3 个具备不同 `--host-id` 的活跃 `Storage Target` 才能正常分配新的三副本 `CRAQ Chain`。
@@ -486,7 +511,7 @@ cargo test --workspace
 | `USRBIO` UNIX 域套接字零拷贝 IPC 与 Python SDK (`bindings/zulufs-py`) | 完整支持 | 完整支持 |
 | `zulufs-fd-holder` `SCM_RIGHTS` 描述符托管协议 | 完整支持 | 完整支持 |
 | POSIX `/dev/fuse` 内核挂载（`fuse-backend-rs`）与 `FUSE_URING` (`>= 6.14`) | 完整支持 | 不支持（仅用户态 USRBIO） |
-| `linux-uring` (`io_uring`)、`rdma` (`ibverbs`)、`jemalloc` | 完整支持 | 不支持（自动使用便携异步 I/O 与 TCP） |
+| `linux-uring` (`io_uring`)、`rdma` (`ibverbs`)、`jemalloc` | 完整支持 | 不支持（自动使用便携异步 I/O、TCP 与系统分配器） |
 
 ---
 

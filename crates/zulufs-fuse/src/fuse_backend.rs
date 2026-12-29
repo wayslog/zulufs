@@ -111,10 +111,30 @@ pub struct KernelFuseNotifier {
 
 impl KernelFuseNotifier {
     pub fn start(fuse_fd: OwnedFd) -> (Arc<Self>, JoinHandle<()>) {
+        Self::try_start_with_exit_hook(fuse_fd, || {}).expect("spawn zulufs-fuse-notify thread")
+    }
+
+    pub(crate) fn try_start_with_exit_hook(
+        fuse_fd: OwnedFd,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
+        struct ExitHook<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for ExitHook<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+
         let (tx, rx) = mpsc::channel::<KernelNotifyMsg>();
         let handle = std::thread::Builder::new()
             .name("zulufs-fuse-notify".into())
             .spawn(move || {
+                // Declare `_exit_hook` before `fuse_fd` so even on panic unwind `fuse_fd` closes
+                // strictly before `on_exit` runs.
+                let _exit_hook = ExitHook(Some(on_exit));
+                let fuse_fd = fuse_fd;
                 let raw_fd = fuse_fd.as_raw_fd();
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -140,15 +160,15 @@ impl KernelFuseNotifier {
                         KernelNotifyMsg::Shutdown => break,
                     }
                 }
-            })
-            .expect("spawn zulufs-fuse-notify thread");
-        (
+                drop(fuse_fd);
+            })?;
+        Ok((
             Arc::new(Self {
                 tx,
                 notify_timeout: Duration::from_millis(200),
             }),
             handle,
-        )
+        ))
     }
 
     pub fn shutdown(&self) {
@@ -223,6 +243,22 @@ pub struct ZulufsFuseFs {
 impl ZulufsFuseFs {
     pub fn new(vfs: Arc<ZulufsVfs>, rt: Handle) -> Arc<Self> {
         Arc::new(Self { vfs, rt })
+    }
+
+    /// Writes `data` directly to `handle` at `offset` without allocating an intermediate staging
+    /// `Vec<u8>` when the transport layer already owns a contiguous request buffer (e.g.
+    /// `FUSE_OVER_IO_URING` per-CPU payload arenas).
+    pub(crate) fn write_bytes(
+        &self,
+        _ctx: &Context,
+        _inode: u64,
+        handle: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<usize> {
+        self.rt
+            .block_on(self.vfs.write(handle, offset, data))
+            .map_err(to_io_err)
     }
 
     fn make_entry(&self, attr: &InodeAttr) -> Entry {
@@ -506,8 +542,8 @@ impl FileSystem for ZulufsFuseFs {
 
     fn write(
         &self,
-        _ctx: &Context,
-        _inode: u64,
+        ctx: &Context,
+        inode: u64,
         handle: u64,
         r: &mut dyn ZeroCopyReader,
         size: u32,
@@ -526,9 +562,7 @@ impl FileSystem for ZulufsFuseFs {
             }
             read_n += n;
         }
-        self.rt
-            .block_on(self.vfs.write(handle, offset, &buf[..read_n]))
-            .map_err(to_io_err)
+        self.write_bytes(ctx, inode, handle, offset, &buf[..read_n])
     }
 
     fn flush(&self, _ctx: &Context, _inode: u64, handle: u64, lock_owner: u64) -> io::Result<()> {
@@ -709,21 +743,83 @@ impl StandbyFuseSession {
     }
 }
 
-/// Live handle to a mounted Linux `/dev/fuse` filesystem and its dedicated OS worker threads.
+enum FuseTransportRuntime {
+    FuseDev {
+        session: ManuallyDrop<FuseSession>,
+        detached: bool,
+        worker_threads: Vec<JoinHandle<()>>,
+    },
+    Uring(crate::fuse_uring::FuseUringRuntime),
+}
+
+/// Live handle to a mounted Linux `/dev/fuse` or `6.14+` `FUSE_OVER_IO_URING` filesystem and its
+/// dedicated OS worker threads.
 pub struct FuseMountHandle {
-    session: ManuallyDrop<FuseSession>,
-    detached: bool,
     notifier: Arc<KernelFuseNotifier>,
     notify_thread: Option<JoinHandle<()>>,
-    worker_threads: Vec<JoinHandle<()>>,
+    transport: FuseTransportRuntime,
 }
 
 impl FuseMountHandle {
+    pub(crate) fn from_uring_runtime(
+        notifier: Arc<KernelFuseNotifier>,
+        notify_thread: JoinHandle<()>,
+        runtime: crate::fuse_uring::FuseUringRuntime,
+    ) -> Self {
+        Self {
+            notifier,
+            notify_thread: Some(notify_thread),
+            transport: FuseTransportRuntime::Uring(runtime),
+        }
+    }
+
+    /// Returns `true` when this mount is backed by Linux `6.14+` per-CPU `FUSE_OVER_IO_URING`.
+    pub fn is_uring(&self) -> bool {
+        matches!(self.transport, FuseTransportRuntime::Uring(_))
+    }
+
+    /// Number of active worker threads (`/dev/fuse` channels or per-CPU `io_uring` queues).
+    pub fn worker_count(&self) -> usize {
+        match &self.transport {
+            FuseTransportRuntime::FuseDev { worker_threads, .. } => worker_threads.len(),
+            FuseTransportRuntime::Uring(runtime) => runtime.queue_count(),
+        }
+    }
+
+    /// Returns the first fatal runtime transport error observed on a `FUSE_OVER_IO_URING` mount,
+    /// or `None` if healthy (or when running over standard `/dev/fuse`).
+    pub fn fatal_error(&self) -> Option<Arc<ZulufsError>> {
+        match &self.transport {
+            FuseTransportRuntime::FuseDev { .. } => None,
+            FuseTransportRuntime::Uring(runtime) => runtime.fatal_error(),
+        }
+    }
+
+    /// Waits until a `FUSE_OVER_IO_URING` mount encounters a fatal runtime transport error.
+    /// Cancel-safe for use in `tokio::select!`.
+    pub async fn wait_fatal_error(&self) -> Arc<ZulufsError> {
+        match &self.transport {
+            FuseTransportRuntime::FuseDev { .. } => std::future::pending().await,
+            FuseTransportRuntime::Uring(runtime) => runtime.wait_fatal_error().await,
+        }
+    }
+
     fn stop_threads(&mut self) {
         self.notifier.shutdown();
-        let _ = self.session.wake();
-        for w in self.worker_threads.drain(..) {
-            let _ = w.join();
+        match &mut self.transport {
+            FuseTransportRuntime::FuseDev {
+                session,
+                worker_threads,
+                ..
+            } => {
+                let _ = session.wake();
+                for w in worker_threads.drain(..) {
+                    let _ = w.join();
+                }
+            }
+            FuseTransportRuntime::Uring(runtime) => {
+                runtime.stop_and_join();
+            }
         }
         if let Some(nt) = self.notify_thread.take() {
             let _ = nt.join();
@@ -731,9 +827,18 @@ impl FuseMountHandle {
     }
 
     /// Clones `/dev/fuse` FD for registration with `zulufs-fd-holder` (`ADR-0007`).
+    /// Hard-rejected on `FUSE_OVER_IO_URING` mounts because per-CPU rings cannot transfer across `exec`.
     pub fn try_clone_fuse_fd(&self) -> Result<OwnedFd> {
-        let f = self
-            .session
+        let session = match &self.transport {
+            FuseTransportRuntime::FuseDev { session, .. } => session,
+            FuseTransportRuntime::Uring(_) => {
+                return Err(ZulufsError::InvalidArgument(
+                    "--fuse-uring mounts cannot register /dev/fuse with zulufs-fd-holder (ADR-0007)"
+                        .into(),
+                ));
+            }
+        };
+        let f = session
             .get_fuse_file()
             .ok_or_else(|| ZulufsError::Io(io::Error::other("FuseSession missing /dev/fuse fd")))?
             .try_clone()?;
@@ -744,30 +849,52 @@ impl FuseMountHandle {
     /// Swaps the session's inner file to `/dev/null` so the outgoing daemon releases its `/dev/fuse`
     /// descriptor immediately and `FuseSession::drop` never unmounts the live mountpoint (`R4 P2-2`).
     pub fn detach_for_handoff(mut self) -> Result<OwnedFd> {
+        if self.is_uring() {
+            return Err(ZulufsError::InvalidArgument(
+                "--fuse-uring mounts cannot detach /dev/fuse for live SIGHUP handoff (ADR-0007)"
+                    .into(),
+            ));
+        }
         self.stop_threads();
         let cloned = self.try_clone_fuse_fd()?;
         let devnull = File::open("/dev/null")?;
-        self.session.set_fuse_file(devnull);
-        self.detached = true;
+        if let FuseTransportRuntime::FuseDev {
+            session, detached, ..
+        } = &mut self.transport
+        {
+            session.set_fuse_file(devnull);
+            *detached = true;
+        }
         Ok(cloned)
     }
 
     pub fn unmount(mut self) -> Result<()> {
         self.stop_threads();
-        self.session
-            .umount()
-            .map_err(|e| ZulufsError::Io(io::Error::other(format!("FUSE umount failed: {e}"))))?;
-        Ok(())
+        match &mut self.transport {
+            FuseTransportRuntime::FuseDev { session, .. } => session
+                .umount()
+                .map_err(|e| ZulufsError::Io(io::Error::other(format!("FUSE umount failed: {e}")))),
+            FuseTransportRuntime::Uring(runtime) => runtime.umount(),
+        }
     }
 }
 
 impl Drop for FuseMountHandle {
     fn drop(&mut self) {
         self.stop_threads();
-        if !self.detached {
-            // SAFETY: `self.session` is never accessed again and is dropped at most once when `!detached`.
-            unsafe {
-                ManuallyDrop::drop(&mut self.session);
+        match &mut self.transport {
+            FuseTransportRuntime::FuseDev {
+                session, detached, ..
+            } => {
+                if !*detached {
+                    // SAFETY: `session` is never accessed again and is dropped at most once when `!detached`.
+                    unsafe {
+                        ManuallyDrop::drop(session);
+                    }
+                }
+            }
+            FuseTransportRuntime::Uring(runtime) => {
+                let _ = runtime.umount();
             }
         }
     }
@@ -790,17 +917,25 @@ fn spawn_fuse_workers(
 
     let fs = ZulufsFuseFs::new(vfs, rt);
     let server = Arc::new(Server::new(fs));
+    let mut worker_threads = Vec::with_capacity(threads.max(1));
     let mut handle = FuseMountHandle {
-        session: ManuallyDrop::new(session),
-        detached: false,
         notifier,
         notify_thread: Some(notify_thread),
-        worker_threads: Vec::with_capacity(threads.max(1)),
+        transport: FuseTransportRuntime::FuseDev {
+            session: ManuallyDrop::new(session),
+            detached: false,
+            worker_threads: Vec::new(),
+        },
     };
     for idx in 0..threads.max(1) {
-        let mut chan = handle.session.new_channel().map_err(|e| {
-            ZulufsError::Io(io::Error::other(format!("FuseSession::new_channel: {e}")))
-        })?;
+        let mut chan = match &handle.transport {
+            FuseTransportRuntime::FuseDev { session, .. } => {
+                session.new_channel().map_err(|e| {
+                    ZulufsError::Io(io::Error::other(format!("FuseSession::new_channel: {e}")))
+                })?
+            }
+            FuseTransportRuntime::Uring(_) => unreachable!(),
+        };
         let srv = Arc::clone(&server);
         let h = std::thread::Builder::new()
             .name(format!("zulufs-fuse-worker-{idx}"))
@@ -809,8 +944,24 @@ fn spawn_fuse_workers(
                     let _ = srv.handle_message(reader, writer.into(), None, None);
                 }
             })
-            .map_err(ZulufsError::Io)?;
-        handle.worker_threads.push(h);
+            .map_err(|err| {
+                if let FuseTransportRuntime::FuseDev {
+                    worker_threads: ref mut wt,
+                    ..
+                } = handle.transport
+                {
+                    *wt = std::mem::take(&mut worker_threads);
+                }
+                ZulufsError::Io(err)
+            })?;
+        worker_threads.push(h);
+    }
+    if let FuseTransportRuntime::FuseDev {
+        worker_threads: ref mut wt,
+        ..
+    } = handle.transport
+    {
+        *wt = worker_threads;
     }
 
     // Register notifier ONLY once all worker threads have spawned so partial-startup errors

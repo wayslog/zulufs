@@ -31,13 +31,14 @@ pub struct AppliedSysState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetaRaftRequest {
     pub proposed_ts_ms: u64,
+    #[serde(with = "zulufs_common::codec::bytes_vec")]
     pub payload: Vec<u8>,
 }
 
 /// Application response returned from `RaftStateMachine::apply()`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MetaRaftResponse {
-    Ok(Vec<u8>),
+    Ok(#[serde(with = "zulufs_common::codec::bytes_vec")] Vec<u8>),
     Err(WireRpcError),
 }
 

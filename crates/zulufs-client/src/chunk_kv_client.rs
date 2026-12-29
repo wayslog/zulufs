@@ -248,7 +248,7 @@ impl ChunkKvClient {
                         .collect(),
                 };
                 match self
-                    .call_target_json::<_, ChunkKvBatchGetResp>(
+                    .call_target_rpc::<_, ChunkKvBatchGetResp>(
                         &ep,
                         RpcOpCode::ChunkKvBatchGet,
                         &req,
@@ -298,7 +298,7 @@ impl ChunkKvClient {
         for (tid, ep) in candidates {
             let req = ChunkKvDeleteReq { key };
             match self
-                .call_target_json::<_, ChunkKvDeleteResp>(&ep, RpcOpCode::ChunkKvDelete, &req)
+                .call_target_rpc::<_, ChunkKvDeleteResp>(&ep, RpcOpCode::ChunkKvDelete, &req)
                 .await
             {
                 Ok(resp) => any_existed |= resp.existed,
@@ -330,7 +330,7 @@ impl ChunkKvClient {
                 total_byte_len: None,
                 commit_final: None,
             };
-            return self.call_target_json(ep, RpcOpCode::ChunkKvPut, &req).await;
+            return self.call_target_rpc(ep, RpcOpCode::ChunkKvPut, &req).await;
         }
         if data.len() <= SUBBLOCK_SIZE_BYTES {
             return self.put_rma_window(ep, key, data, 0, None, None).await;
@@ -399,13 +399,11 @@ impl ChunkKvClient {
                         total_byte_len,
                         commit_final,
                     };
-                    serde_json::to_vec(&req)
-                        .map(Bytes::from)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    zulufs_common::encode_compact_bytes(&req)
                 },
             )
             .await?;
-        serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&resp_bytes)
     }
 
     async fn get_from_target(
@@ -425,7 +423,7 @@ impl ChunkKvClient {
                 max_len: Some(max_len as u32),
             };
             let resp: ChunkKvGetResp = self
-                .call_target_json(ep, RpcOpCode::ChunkKvGet, &req)
+                .call_target_rpc(ep, RpcOpCode::ChunkKvGet, &req)
                 .await?;
             if !resp.hit {
                 return Ok(None);
@@ -502,14 +500,11 @@ impl ChunkKvClient {
                         offset,
                         max_len: Some(win_len as u32),
                     };
-                    serde_json::to_vec(&req)
-                        .map(Bytes::from)
-                        .map_err(|e| ZulufsError::Codec(e.to_string()))
+                    zulufs_common::encode_compact_bytes(&req)
                 },
             )
             .await?;
-        let resp: ChunkKvGetResp =
-            serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: ChunkKvGetResp = zulufs_common::decode_compact(&resp_bytes)?;
         if !resp.hit {
             return Ok(None);
         }
@@ -530,14 +525,13 @@ impl ChunkKvClient {
         Ok(Some((total, bytes)))
     }
 
-    async fn call_target_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    async fn call_target_rpc<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         ep: &EndpointAddr,
         op: RpcOpCode,
         req: &Req,
     ) -> Result<Resp> {
-        let payload =
-            Bytes::from(serde_json::to_vec(req).map_err(|e| ZulufsError::Codec(e.to_string()))?);
+        let payload = zulufs_common::encode_compact_bytes(req)?;
         let hdr = WireFrameHeader::new(
             op as u16,
             0,
@@ -548,7 +542,7 @@ impl ChunkKvClient {
             0,
         );
         let resp_bytes = self.transport.call_rpc(ep, hdr, payload).await?;
-        serde_json::from_slice(&resp_bytes).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&resp_bytes)
     }
 }
 

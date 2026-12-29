@@ -1,8 +1,18 @@
 //! Layer 4 `zulufs` daemon, M1 engine micro-benchmark, and storage target CLI library.
 
-#[cfg(all(target_os = "linux", feature = "jemalloc"))]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+/// Returns the active global allocator name configured for the 5 compiled `zulufs-cli`
+/// binaries in this build. External callers and integration test binaries linking `zulufs-cli`
+/// as a library use their own `#[global_allocator]`.
+pub const fn daemon_global_allocator_name() -> &'static str {
+    #[cfg(all(target_os = "linux", feature = "jemalloc"))]
+    {
+        "tikv-jemallocator"
+    }
+    #[cfg(not(all(target_os = "linux", feature = "jemalloc")))]
+    {
+        "system"
+    }
+}
 
 use std::process::ExitCode;
 
@@ -16,11 +26,12 @@ pub mod storage_admin;
 
 pub use bench::{
     Acceptance4dConfig, Acceptance4dReport, Acceptance4dSuite, ChunkBenchReport,
-    ChunkKvChaosReport, DlioProfileResult, DlioReport, EngineBenchConfig, EngineBenchReport,
-    ImportStormBenchConfig, ImportStormBenchReport, InvariantCheckResult, KvBenchReport,
-    LatencyHistogramUs, MdtestReport, UsrbioFioReport, format_acceptance_4d_table,
-    format_engine_bench_table, format_import_storm_table, run_acceptance_4d_bench,
-    run_engine_micro_bench, run_import_storm_bench,
+    ChunkKvChaosReport, CodecBenchConfig, CodecBenchReport, CodecWorkloadResult, DlioProfileResult,
+    DlioReport, EngineBenchConfig, EngineBenchReport, ImportStormBenchConfig,
+    ImportStormBenchReport, InvariantCheckResult, KvBenchReport, LatencyHistogramUs, MdtestReport,
+    RocksDbMetadataFootprintResult, UsrbioFioReport, format_acceptance_4d_table,
+    format_codec_bench_table, format_engine_bench_table, format_import_storm_table,
+    run_acceptance_4d_bench, run_codec_micro_bench, run_engine_micro_bench, run_import_storm_bench,
 };
 pub use fsck::{
     FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,

@@ -181,7 +181,7 @@ impl PlacementService {
     }
 
     async fn propose(&self, cmd: PlacementCmd) -> Result<Vec<u8>> {
-        let payload = serde_json::to_vec(&cmd).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let payload = zulufs_common::encode_compact(&cmd)?;
         let req = MetaRaftRequest {
             proposed_ts_ms: now_wall_ms(),
             payload,
@@ -223,7 +223,7 @@ impl PlacementService {
                 *entry = new_exp;
             }
         }
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     /// Handles `TargetHeartbeat`: verifies linearizable leadership BEFORE inspecting local state,
@@ -294,8 +294,7 @@ impl PlacementService {
                     total_bytes: req.total_bytes,
                 })
                 .await?;
-            let resp: GetChainTableResp =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let resp: GetChainTableResp = zulufs_common::decode_compact(&raw)?;
             (resp.chain_table, resp.active_alloc_view_id)
         } else {
             self.fsm.snapshot_chain_table()
@@ -329,8 +328,7 @@ impl PlacementService {
         let raw = self
             .propose(PlacementCmd::ReportHealthAndWitness(req))
             .await?;
-        let resp: ReportHealthAndWitnessResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: ReportHealthAndWitnessResp = zulufs_common::decode_compact(&raw)?;
         self.prune_fenced_leases(&resp.chain_table);
         Ok(resp)
     }
@@ -339,8 +337,7 @@ impl PlacementService {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::ReportFatalIo(req)).await?;
-        let resp: ReportFatalIoResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: ReportFatalIoResp = zulufs_common::decode_compact(&raw)?;
         self.prune_fenced_leases(&resp.chain_table);
         Ok(resp)
     }
@@ -350,8 +347,7 @@ impl PlacementService {
         let now_ms = self.ensure_linearizable_leader().await?;
         let orig_tid = req.original_target;
         let raw = self.propose(PlacementCmd::TryPivotRebuild(req)).await?;
-        let resp: TryPivotRebuildResp =
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+        let resp: TryPivotRebuildResp = zulufs_common::decode_compact(&raw)?;
         if resp.pivoted {
             // P1-8: Seed lease expiry for pivoted original target so crash before next heartbeat is fenced!
             let grace = self.fsm.config().target_grace_ms;
@@ -370,7 +366,7 @@ impl PlacementService {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::CompleteProbation(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn detach_tail_learner(
@@ -380,7 +376,7 @@ impl PlacementService {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::DetachTailLearner(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     fn prune_fenced_leases(&self, ct: &zulufs_common::ChainTable) {
@@ -421,7 +417,7 @@ impl PlacementService {
         let raw = self
             .propose(PlacementCmd::BeginTailLearnerSync(req))
             .await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn promote_tail_learner(
@@ -431,7 +427,7 @@ impl PlacementService {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::PromoteTailLearner(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     pub async fn decommission_target(
@@ -443,7 +439,7 @@ impl PlacementService {
         let tid = req.target_id;
         let raw = self.propose(PlacementCmd::DecommissionTarget(req)).await?;
         self.leases.lock().expiries_ms.remove(&tid);
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     /// Registers a `NamespaceGroup` shard's Raft endpoints in `PlacementGroup`.
@@ -453,7 +449,7 @@ impl PlacementService {
     ) -> Result<zulufs_common::PlacementGetShardMapResp> {
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::RegisterShard(req)).await?;
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))
+        zulufs_common::decode_compact(&raw)
     }
 
     /// Returns the cluster-wide `NamespaceGroup` shard routing map.

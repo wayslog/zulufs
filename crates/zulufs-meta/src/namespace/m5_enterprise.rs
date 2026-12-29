@@ -71,7 +71,7 @@ pub(crate) fn stage_outbox_item<B: KvWriteBatch>(
         target_shard,
         op,
     };
-    let raw = serde_json::to_vec(&item).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let raw = zulufs_common::encode_compact(&item)?;
     batch.put(cfs.state_cf, &encode_u64_key(b"U/", op_id), &raw);
     Ok(op_id)
 }
@@ -85,9 +85,7 @@ pub(crate) async fn load_dir_quota<K: KvEngine>(
         .get(cfs.state_cf, &encode_ino_key(b"K/", quota_root_ino))
         .await?
     {
-        Some(raw) => Ok(Some(
-            serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?,
-        )),
+        Some(raw) => Ok(Some(zulufs_common::decode_compact(&raw)?)),
         None => Ok(None),
     }
 }
@@ -97,7 +95,7 @@ pub(crate) fn stage_dir_quota<B: KvWriteBatch>(
     batch: &mut B,
     quota: &DirQuota,
 ) -> Result<()> {
-    let raw = serde_json::to_vec(quota).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let raw = zulufs_common::encode_compact(quota)?;
     batch.put(
         cfs.state_cf,
         &encode_ino_key(b"K/", quota.quota_root_ino),
@@ -252,7 +250,7 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
         dm.quota_root_ino = Some(req.dir_ino);
         fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
     }
-    serde_json::to_vec(&quota).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&quota)
 }
 
 /// Executes an idempotent `CrossShardOutboxItem` on this shard (deduped via `b"V/{op_id}"`).
@@ -406,7 +404,7 @@ pub(crate) fn stage_trash_move<B: KvWriteBatch>(
         trash_name,
         expires_at_ms,
     };
-    let raw = serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let raw = zulufs_common::encode_compact(&rec)?;
     batch.put(cfs.state_cf, &encode_u64_key(b"H/", op_id), &raw);
     Ok(rec)
 }
@@ -425,8 +423,7 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
         .get(cfs.state_cf, &key)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("trash item {} not found", req.op_id)))?;
-    let rec: TrashRecord =
-        serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+    let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
 
     let h16 = dir_name_hash16(rec.original_name.as_bytes());
     let mut dm = fsm
@@ -460,7 +457,7 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(1);
     fsm.stage_dir_meta(cfs, batch, rec.original_parent, &dm)?;
     batch.delete(cfs.state_cf, &key);
-    serde_json::to_vec(&rec).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&rec)
 }
 
 /// Purges either a specific `op_id` or all expired trash items (`expires_at_ms <= ts_ms`),
@@ -478,13 +475,12 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
     if let Some(op_id) = req.op_id {
         let key = encode_u64_key(b"H/", op_id);
         if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
-            let rec: TrashRecord =
-                serde_json::from_slice(&raw).map_err(|e| ZulufsError::Codec(e.to_string()))?;
+            let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
             to_purge.push(rec);
         }
     } else {
         for (_k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH).await? {
-            if let Ok(rec) = serde_json::from_slice::<TrashRecord>(&v)
+            if let Ok(rec) = zulufs_common::decode_compact::<TrashRecord>(&v)
                 && ts_ms >= rec.expires_at_ms
             {
                 to_purge.push(rec);
@@ -543,5 +539,5 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
     }
     fsm.stage_counters(cfs, batch, &counters)?;
     let resp = PurgeTrashResp { purged };
-    serde_json::to_vec(&resp).map_err(|e| ZulufsError::Codec(e.to_string()))
+    zulufs_common::encode_compact(&resp)
 }
