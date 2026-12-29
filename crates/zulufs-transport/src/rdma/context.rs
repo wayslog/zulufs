@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::ffi::CStr;
 use std::os::fd::RawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,11 +14,13 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use rdma_mummy_sys::{
     IBV_GID_TYPE_ROCE_V2, ibv_access_flags, ibv_ack_cq_events, ibv_close_device, ibv_comp_channel,
-    ibv_context, ibv_cq, ibv_create_comp_channel, ibv_create_cq, ibv_dealloc_pd, ibv_dereg_mr,
-    ibv_destroy_comp_channel, ibv_destroy_cq, ibv_device_attr, ibv_free_device_list,
-    ibv_get_cq_event, ibv_get_device_list, ibv_gid, ibv_gid_entry, ibv_mr, ibv_mtu,
-    ibv_open_device, ibv_pd, ibv_port_attr, ibv_port_state, ibv_query_device, ibv_query_gid,
-    ibv_query_gid_ex, ibv_query_port, ibv_reg_mr, ibv_req_notify_cq, ibv_transport_type, ibv_wc,
+    ibv_context, ibv_cq, ibv_create_comp_channel, ibv_create_cq, ibv_create_qp, ibv_dealloc_pd,
+    ibv_dereg_mr, ibv_destroy_comp_channel, ibv_destroy_cq, ibv_destroy_qp, ibv_device_attr,
+    ibv_free_device_list, ibv_get_cq_event, ibv_get_device_list, ibv_get_device_name, ibv_gid,
+    ibv_gid_entry, ibv_modify_qp, ibv_mr, ibv_mtu, ibv_open_device, ibv_pd, ibv_port_attr,
+    ibv_port_state, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_init_attr, ibv_qp_state, ibv_qp_type,
+    ibv_query_device, ibv_query_gid, ibv_query_gid_ex, ibv_query_port, ibv_reg_mr,
+    ibv_req_notify_cq, ibv_transport_type, ibv_wc,
 };
 use zulufs_common::{Result, ZulufsError};
 use zulufs_io::{AlignedBufferPool, PollerWaker};
@@ -82,6 +85,7 @@ pub struct RdmaContext {
     wake_eventfd: RawFd,
     mrs: Vec<MrEntry>,
     role: RdmaMrRole,
+    device_name: String,
     port_num: u8,
     sgid_index: u8,
     lid: u16,
@@ -124,16 +128,20 @@ impl RdmaContext {
 
         struct SelectedHcaPort {
             ctx: *mut ibv_context,
+            device_name: String,
             dev_attr: ibv_device_attr,
             port_num: u8,
             port_attr: ibv_port_attr,
             sgid_index: u8,
             gid_raw: [u8; 16],
+            rank: u8,
         }
 
         // Scan all devices and ports for an `IBV_TRANSPORT_IB` device with an `IBV_PORT_ACTIVE`
-        // port, clamping `path_mtu` to `min(IBV_MTU_1024, active_mtu)` and preferring RoCE v2
-        // IPv4-mapped GIDs via `ibv_query_gid_ex` (`P1-5`).
+        // port and a non-zero, RC-RTR-capable GID, clamping `path_mtu` to
+        // `min(IBV_MTU_1024, active_mtu)` and preferring RoCE v2 IPv4-mapped GIDs (`P1-5`).
+        // This skips non-RDMA Accelerated Networking VFs (e.g. Azure ConnectX VFs whose GID
+        // tables are empty or reject `INIT2RTR_QP` with `EPROTO`).
         let mut selected: Option<SelectedHcaPort> = None;
 
         for dev_idx in 0..num_devices as usize {
@@ -146,6 +154,15 @@ impl RdmaContext {
             if unsafe { (*dev).transport_type } != ibv_transport_type::IBV_TRANSPORT_IB {
                 continue;
             }
+            // SAFETY: `dev` is a valid `ibv_device`; `ibv_get_device_name` returns a NUL-terminated string or null.
+            let device_name = unsafe {
+                let raw_name = ibv_get_device_name(dev);
+                if raw_name.is_null() {
+                    "<unknown>".to_owned()
+                } else {
+                    CStr::from_ptr(raw_name).to_string_lossy().into_owned()
+                }
+            };
             // SAFETY: `dev` is a valid `ibv_device`.
             let cand_ctx = unsafe { ibv_open_device(dev) };
             if cand_ctx.is_null() {
@@ -161,7 +178,7 @@ impl RdmaContext {
                 continue;
             }
             let port_cnt = dev_attr.phys_port_cnt.max(1);
-            let mut found_port = None;
+            let mut best_port: Option<(u8, ibv_port_attr, u8, u8, [u8; 16])> = None;
             for p in 1..=port_cnt {
                 let mut port_attr: ibv_port_attr =
                     // SAFETY: Zero-initializing POD C struct `ibv_port_attr`.
@@ -173,25 +190,50 @@ impl RdmaContext {
                 if port_attr.state != ibv_port_state::IBV_PORT_ACTIVE {
                     continue;
                 }
-                if let Some((sgid_idx, gid_raw)) =
-                    select_best_gid_for_port(cand_ctx, p, port_attr.gid_tbl_len)
+                let port_mtu = if port_attr.active_mtu >= ibv_mtu::IBV_MTU_256 {
+                    ibv_mtu::IBV_MTU_1024.min(port_attr.active_mtu)
+                } else {
+                    ibv_mtu::IBV_MTU_1024
+                };
+                let candidates = collect_ranked_gids_for_port(cand_ctx, p, port_attr.gid_tbl_len);
+                if let Some((rank, sgid_idx, gid_raw)) = probe_rc_qp_rtr_capable(
+                    cand_ctx,
+                    &dev_attr,
+                    role,
+                    p,
+                    port_attr.lid,
+                    port_mtu,
+                    &candidates,
+                ) && best_port.is_none_or(|(_, _, prev_rank, _, _)| rank > prev_rank)
                 {
-                    found_port = Some((p, port_attr, sgid_idx, gid_raw));
-                    break;
+                    best_port = Some((p, port_attr, rank, sgid_idx, gid_raw));
+                    if rank == 4 {
+                        break;
+                    }
                 }
             }
-            if let Some((p, port_attr, sgid_idx, gid_raw)) = found_port {
-                selected = Some(SelectedHcaPort {
+            if let Some((p, port_attr, rank, sgid_idx, gid_raw)) = best_port
+                && selected.as_ref().is_none_or(|prev| rank > prev.rank)
+            {
+                if let Some(prev) = selected.replace(SelectedHcaPort {
                     ctx: cand_ctx,
+                    device_name,
                     dev_attr,
                     port_num: p,
                     port_attr,
                     sgid_index: sgid_idx,
                     gid_raw,
-                });
-                break;
+                    rank,
+                }) {
+                    // SAFETY: Closing superseded lower-ranked device context.
+                    unsafe { ibv_close_device(prev.ctx) };
+                }
+                if rank == 4 {
+                    break;
+                }
+                continue;
             }
-            // SAFETY: No active port with valid GID on this device; close before trying next.
+            // SAFETY: No better active RC-RTR-capable port on this device; close before trying next.
             unsafe { ibv_close_device(cand_ctx) };
         }
         // SAFETY: Always free the device list once scanning finishes.
@@ -199,15 +241,17 @@ impl RdmaContext {
 
         let Some(SelectedHcaPort {
             ctx,
+            device_name,
             dev_attr,
             port_num,
             port_attr,
             sgid_index: selected_sgid_index,
             gid_raw: selected_gid,
+            rank: _,
         }) = selected
         else {
             return Err(ZulufsError::RdmaUnavailable(
-                "no active IB/RoCE RDMA device port with valid GID found".into(),
+                "no active IB/RoCE RDMA device port with valid RC-RTR-capable GID found".into(),
             ));
         };
 
@@ -341,6 +385,7 @@ impl RdmaContext {
             wake_eventfd,
             mrs,
             role,
+            device_name,
             port_num,
             sgid_index: selected_sgid_index,
             lid: port_attr.lid,
@@ -352,6 +397,11 @@ impl RdmaContext {
             requeued_wcs: Mutex::new(VecDeque::new()),
             _pool: pool.clone(),
         }))
+    }
+
+    #[inline]
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     #[inline]
@@ -754,13 +804,33 @@ impl Drop for RegisteredExternalMr {
     }
 }
 
-fn select_best_gid_for_port(
+fn rank_gid_entry(raw: [u8; 16], is_roce_v2: bool) -> Option<u8> {
+    if !raw.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let is_ipv4_mapped = raw[..10].iter().all(|&b| b == 0) && raw[10] == 0xFF && raw[11] == 0xFF;
+    let rank = if is_roce_v2 && is_ipv4_mapped {
+        4
+    } else if is_roce_v2 {
+        3
+    } else if is_ipv4_mapped {
+        2
+    } else {
+        1
+    };
+    Some(rank)
+}
+
+fn collect_ranked_gids_for_port(
     ctx: *mut ibv_context,
     port_num: u8,
     gid_tbl_len: libc::c_int,
-) -> Option<(u8, [u8; 16])> {
-    let max_idx = gid_tbl_len.clamp(1, 256) as u32;
-    let mut best: Option<(u8, u8, [u8; 16])> = None; // (rank, sgid_index, raw)
+) -> Vec<(u8, u8, [u8; 16])> {
+    if gid_tbl_len <= 0 {
+        return Vec::new();
+    }
+    let max_idx = gid_tbl_len.min(256) as u32;
+    let mut ranked = Vec::new();
     for idx in 0..max_idx {
         let mut entry: ibv_gid_entry =
             // SAFETY: Zero-initializing POD C struct `ibv_gid_entry`.
@@ -784,28 +854,134 @@ fn select_best_gid_for_port(
             // SAFETY: `cand.raw` is a `[u8; 16]` view of the 128-bit GID union.
             (unsafe { cand.raw }, false)
         };
-        let is_nonzero = raw.iter().any(|&b| b != 0);
-        let is_ipv4_mapped =
-            raw[..10].iter().all(|&b| b == 0) && raw[10] == 0xFF && raw[11] == 0xFF;
-        let rank = if is_roce_v2 && is_ipv4_mapped && is_nonzero {
-            4
-        } else if is_roce_v2 && is_nonzero {
-            3
-        } else if is_ipv4_mapped && is_nonzero {
-            2
-        } else if is_nonzero {
-            1
-        } else {
-            0
-        };
-        if best.is_none_or(|(best_rank, _, _)| rank > best_rank) {
-            best = Some((rank, idx as u8, raw));
-            if rank == 4 {
-                break;
-            }
+        if let Some(rank) = rank_gid_entry(raw, is_roce_v2) {
+            ranked.push((rank, idx as u8, raw));
         }
     }
-    best.map(|(_, sgid, raw)| (sgid, raw))
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+}
+
+fn probe_rc_qp_rtr_capable(
+    ctx: *mut ibv_context,
+    dev_attr: &ibv_device_attr,
+    role: RdmaMrRole,
+    port_num: u8,
+    lid: u16,
+    path_mtu: ibv_mtu::Type,
+    candidates: &[(u8, u8, [u8; 16])],
+) -> Option<(u8, u8, [u8; 16])> {
+    if candidates.is_empty() {
+        return None;
+    }
+    // SAFETY: `ctx` is a valid open `ibv_context`.
+    let probe_pd = unsafe { rdma_mummy_sys::ibv_alloc_pd(ctx) };
+    if probe_pd.is_null() {
+        return None;
+    }
+    let cq_entries = 16.min(dev_attr.max_cqe.max(1));
+    // SAFETY: `ctx` is valid; allocating a minimal temporary CQ for the RTR probe.
+    let probe_cq = unsafe { ibv_create_cq(ctx, cq_entries, ptr::null_mut(), ptr::null_mut(), 0) };
+    if probe_cq.is_null() {
+        // SAFETY: Clean up `probe_pd` on CQ creation failure.
+        unsafe { ibv_dealloc_pd(probe_pd) };
+        return None;
+    }
+    let qp_access_flags = match role {
+        RdmaMrRole::StorageServer => 0,
+        RdmaMrRole::StoragePeer | RdmaMrRole::Client => {
+            ibv_access_flags::IBV_ACCESS_REMOTE_READ.0 | ibv_access_flags::IBV_ACCESS_REMOTE_WRITE.0
+        }
+    };
+    let mut matched = None;
+    for &(rank, sgid_idx, gid_raw) in candidates {
+        let mut init_attr: ibv_qp_init_attr =
+            // SAFETY: Zero-initializing POD C struct `ibv_qp_init_attr`.
+            unsafe { std::mem::zeroed() };
+        init_attr.send_cq = probe_cq;
+        init_attr.recv_cq = probe_cq;
+        init_attr.qp_type = ibv_qp_type::IBV_QPT_RC;
+        init_attr.cap.max_send_wr = 1;
+        init_attr.cap.max_recv_wr = 1;
+        init_attr.cap.max_send_sge = 1;
+        init_attr.cap.max_recv_sge = 1;
+
+        // SAFETY: `probe_pd` and `probe_cq` are valid temporary handles.
+        let qp_a = unsafe { ibv_create_qp(probe_pd, &mut init_attr) };
+        let mut init_attr_b = init_attr;
+        // SAFETY: `probe_pd` and `probe_cq` are valid temporary handles.
+        let qp_b = unsafe { ibv_create_qp(probe_pd, &mut init_attr_b) };
+        if qp_a.is_null() || qp_b.is_null() {
+            if !qp_a.is_null() {
+                // SAFETY: Cleaning up created probe QP.
+                unsafe { ibv_destroy_qp(qp_a) };
+            }
+            if !qp_b.is_null() {
+                // SAFETY: Cleaning up created probe QP.
+                unsafe { ibv_destroy_qp(qp_b) };
+            }
+            break;
+        }
+
+        let mut init: ibv_qp_attr =
+            // SAFETY: Zero-initializing POD C struct `ibv_qp_attr`.
+            unsafe { std::mem::zeroed() };
+        init.qp_state = ibv_qp_state::IBV_QPS_INIT;
+        init.pkey_index = 0;
+        init.port_num = port_num;
+        init.qp_access_flags = qp_access_flags;
+        let init_mask = ibv_qp_attr_mask::IBV_QP_STATE.0
+            | ibv_qp_attr_mask::IBV_QP_PKEY_INDEX.0
+            | ibv_qp_attr_mask::IBV_QP_PORT.0
+            | ibv_qp_attr_mask::IBV_QP_ACCESS_FLAGS.0;
+        // SAFETY: `qp_a` is valid and `init` matches `init_mask`.
+        let init_rc = unsafe { ibv_modify_qp(qp_a, &mut init, init_mask as libc::c_int) };
+        let rtr_rc = if init_rc == 0 {
+            let mut rtr: ibv_qp_attr =
+                // SAFETY: Zero-initializing POD C struct `ibv_qp_attr`.
+                unsafe { std::mem::zeroed() };
+            rtr.qp_state = ibv_qp_state::IBV_QPS_RTR;
+            rtr.path_mtu = path_mtu;
+            // SAFETY: `qp_b` is valid and non-null.
+            rtr.dest_qp_num = unsafe { (*qp_b).qp_num };
+            rtr.rq_psn = 0;
+            rtr.max_dest_rd_atomic = 1;
+            rtr.min_rnr_timer = 12;
+            rtr.ah_attr.dlid = lid;
+            rtr.ah_attr.port_num = port_num;
+            rtr.ah_attr.is_global = 1;
+            rtr.ah_attr.grh.sgid_index = sgid_idx;
+            rtr.ah_attr.grh.hop_limit = 64;
+            rtr.ah_attr.grh.dgid.raw = gid_raw;
+            let rtr_mask = ibv_qp_attr_mask::IBV_QP_STATE.0
+                | ibv_qp_attr_mask::IBV_QP_AV.0
+                | ibv_qp_attr_mask::IBV_QP_PATH_MTU.0
+                | ibv_qp_attr_mask::IBV_QP_DEST_QPN.0
+                | ibv_qp_attr_mask::IBV_QP_RQ_PSN.0
+                | ibv_qp_attr_mask::IBV_QP_MAX_DEST_RD_ATOMIC.0
+                | ibv_qp_attr_mask::IBV_QP_MIN_RNR_TIMER.0;
+            // SAFETY: `qp_a` is in INIT and `rtr` matches `rtr_mask`.
+            unsafe { ibv_modify_qp(qp_a, &mut rtr, rtr_mask as libc::c_int) }
+        } else {
+            init_rc
+        };
+
+        // SAFETY: Always destroy both temporary probe QPs before trying the next candidate or returning.
+        unsafe {
+            ibv_destroy_qp(qp_a);
+            ibv_destroy_qp(qp_b);
+        }
+        if init_rc == 0 && rtr_rc == 0 {
+            matched = Some((rank, sgid_idx, gid_raw));
+            break;
+        }
+    }
+    // SAFETY: Teardown temporary CQ then PD in reverse allocation order.
+    unsafe {
+        ibv_destroy_cq(probe_cq);
+        ibv_dealloc_pd(probe_pd);
+    }
+    matched
 }
 
 unsafe fn ibv_alloc_pd_checked(ctx: *mut ibv_context) -> Result<*mut ibv_pd> {
@@ -815,4 +991,22 @@ unsafe fn ibv_alloc_pd_checked(ctx: *mut ibv_context) -> Result<*mut ibv_pd> {
         return Err(ZulufsError::RdmaUnavailable("ibv_alloc_pd failed".into()));
     }
     Ok(pd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rank_gid_entry;
+
+    #[test]
+    fn rank_gid_entry_rejects_all_zero_and_orders_valid_gids() {
+        assert_eq!(rank_gid_entry([0u8; 16], false), None);
+        assert_eq!(rank_gid_entry([0u8; 16], true), None);
+
+        let ipv4_mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 0, 0, 1];
+        let ipv6_ll = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(rank_gid_entry(ipv4_mapped, true), Some(4));
+        assert_eq!(rank_gid_entry(ipv6_ll, true), Some(3));
+        assert_eq!(rank_gid_entry(ipv4_mapped, false), Some(2));
+        assert_eq!(rank_gid_entry(ipv6_ll, false), Some(1));
+    }
 }

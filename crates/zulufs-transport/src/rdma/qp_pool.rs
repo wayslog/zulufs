@@ -197,7 +197,10 @@ impl RcQueuePair {
         let rc = unsafe { ibv_modify_qp(inner.0, &mut attr, init_mask as libc::c_int) };
         if rc != 0 {
             return Err(ZulufsError::RdmaUnavailable(format!(
-                "ibv_modify_qp(INIT) failed: rc={rc}"
+                "ibv_modify_qp(INIT) failed (dev={}, port={}, sgid_idx={}): rc={rc}",
+                self.ctx.device_name(),
+                self.ctx.port_num(),
+                self.ctx.sgid_index()
             )));
         }
         self.ever_connected.store(true, Ordering::Release);
@@ -229,7 +232,10 @@ impl RcQueuePair {
         let rc = unsafe { ibv_modify_qp(inner.0, &mut rtr, rtr_mask as libc::c_int) };
         if rc != 0 {
             return Err(ZulufsError::RdmaUnavailable(format!(
-                "ibv_modify_qp(RTR) failed: rc={rc}"
+                "ibv_modify_qp(RTR) failed (dev={}, port={}, sgid_idx={}): rc={rc}",
+                self.ctx.device_name(),
+                self.ctx.port_num(),
+                self.ctx.sgid_index()
             )));
         }
 
@@ -253,7 +259,10 @@ impl RcQueuePair {
         let rc = unsafe { ibv_modify_qp(inner.0, &mut rts, rts_mask as libc::c_int) };
         if rc != 0 {
             return Err(ZulufsError::RdmaUnavailable(format!(
-                "ibv_modify_qp(RTS) failed: rc={rc}"
+                "ibv_modify_qp(RTS) failed (dev={}, port={}, sgid_idx={}): rc={rc}",
+                self.ctx.device_name(),
+                self.ctx.port_num(),
+                self.ctx.sgid_index()
             )));
         }
         self.is_rts.store(true, Ordering::Release);
