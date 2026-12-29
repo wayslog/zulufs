@@ -708,47 +708,53 @@ async fn main() -> ExitCode {
             );
             continue;
         }
-        let accept_stream = tokio::select! {
-            res = listener.accept() => match res {
-                Ok((s, _)) => Some(s),
-                Err(err) => {
-                    eprintln!("zulufs-mount upgrade accept failed: {err}");
-                    None
+        // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+        let daemon_euid = unsafe { libc::geteuid() };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut shutdown_requested = false;
+        let accept_stream = loop {
+            let candidate = tokio::select! {
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(err) => {
+                        eprintln!("zulufs-mount upgrade accept failed: {err}");
+                        break None;
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    eprintln!("zulufs-mount timed out waiting for standby upgrade connection");
+                    break None;
                 }
-            },
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                eprintln!("zulufs-mount timed out waiting for standby upgrade connection");
-                None
-            }
-            _ = tokio::signal::ctrl_c() => {
-                let _ = std::fs::remove_file(upg_sock);
-                break;
+                _ = tokio::signal::ctrl_c() => {
+                    shutdown_requested = true;
+                    break None;
+                }
+            };
+            match candidate.peer_cred() {
+                Ok(cred) if cred.uid() == daemon_euid || cred.uid() == 0 => {
+                    break Some(candidate);
+                }
+                Ok(cred) => {
+                    eprintln!(
+                        "zulufs-mount rejected unauthorized upgrade connection from UID {} (expected {} or 0)",
+                        cred.uid(),
+                        daemon_euid
+                    );
+                }
+                Err(err) => {
+                    eprintln!("zulufs-mount failed to verify upgrade peer credentials: {err}");
+                }
             }
         };
         drop(listener);
+        if shutdown_requested {
+            let _ = std::fs::remove_file(upg_sock);
+            break;
+        }
         let Some(tokio_stream) = accept_stream else {
             let _ = std::fs::remove_file(upg_sock);
             continue;
         };
-        // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
-        let daemon_euid = unsafe { libc::geteuid() };
-        match tokio_stream.peer_cred() {
-            Ok(cred) if cred.uid() == daemon_euid || cred.uid() == 0 => {}
-            Ok(cred) => {
-                eprintln!(
-                    "zulufs-mount rejected unauthorized upgrade connection from UID {} (expected {} or 0)",
-                    cred.uid(),
-                    daemon_euid
-                );
-                let _ = std::fs::remove_file(upg_sock);
-                continue;
-            }
-            Err(err) => {
-                eprintln!("zulufs-mount failed to verify upgrade peer credentials: {err}");
-                let _ = std::fs::remove_file(upg_sock);
-                continue;
-            }
-        }
         let std_stream = match tokio_stream.into_std() {
             Ok(s) => {
                 let _ = s.set_nonblocking(false);

@@ -848,6 +848,7 @@ impl ZulufsClient {
                     write: handle.writable,
                     final_size,
                     observed_truncate_seq: obs_seq,
+                    require_writer_handle: false,
                 },
             )
             .await?;

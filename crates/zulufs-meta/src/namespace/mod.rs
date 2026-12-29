@@ -1540,49 +1540,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .inode_id
         };
 
-        // 2. Verify regular file + open writer handle on `tmp_ino.home_shard()` before closing.
-        let tmp_ga: GetattrResp = if tmp_ino.home_shard() == self_shard {
-            self.getattr(GetattrReq { inode_id: tmp_ino }).await?
-        } else {
-            self.call_remote_shard(
-                tmp_ino.home_shard(),
-                RpcOpCode::NsGetattr,
-                false,
-                &GetattrReq { inode_id: tmp_ino },
-            )
-            .await?
-        };
-        if tmp_ga.attr.file_type == FileType::Directory {
-            return Err(ZulufsError::IsADirectory(req.tmp_name));
-        }
-        if tmp_ga.attr.file_type != FileType::Regular {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "'{}' is not a regular file",
-                req.tmp_name
-            )));
-        }
-        if tmp_ga.writer_count == 0 {
-            return Err(ZulufsError::StaleHandle(format!(
-                "writer handle ({}, {}) is not open on {:?}",
-                req.session_id, req.handle_id, tmp_ino
-            )));
-        }
-        if tmp_ino.home_shard() == self_shard {
-            let open_st = self
-                .fsm
-                .load_open_state(self.kv.as_ref(), self.cfs, tmp_ino)
-                .await?;
-            let owns_writer = open_st
-                .writer_handles
-                .get(&req.session_id)
-                .is_some_and(|handles| handles.contains(&req.handle_id));
-            if !owns_writer {
-                return Err(ZulufsError::StaleHandle(format!(
-                    "writer handle ({}, {}) is not open on {:?}",
-                    req.session_id, req.handle_id, tmp_ino
-                )));
-            }
-        }
+        // 2. Atomically verify regular file + open writer handle and close on `tmp_ino.home_shard()`.
         let close_req = CloseFileReq {
             inode_id: tmp_ino,
             session_id: req.session_id,
@@ -1590,18 +1548,28 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             write: true,
             final_size: Some(req.final_size),
             observed_truncate_seq: req.observed_truncate_seq,
+            require_writer_handle: true,
         };
-        if tmp_ino.home_shard() == self_shard {
-            self.close_file(close_req).await?;
+        let close_res: zulufs_common::Result<()> = if tmp_ino.home_shard() == self_shard {
+            self.close_file(close_req).await
         } else {
-            let _: () = self
-                .call_remote_shard(
-                    tmp_ino.home_shard(),
-                    RpcOpCode::NsCloseFile,
-                    true,
-                    &close_req,
-                )
-                .await?;
+            self.call_remote_shard(
+                tmp_ino.home_shard(),
+                RpcOpCode::NsCloseFile,
+                true,
+                &close_req,
+            )
+            .await
+        };
+        if let Err(err) = close_res {
+            return Err(match err {
+                ZulufsError::IsADirectory(_) => ZulufsError::IsADirectory(req.tmp_name),
+                ZulufsError::InvalidArgument(_) => ZulufsError::InvalidArgument(format!(
+                    "'{}' is not a regular file",
+                    req.tmp_name
+                )),
+                other => other,
+            });
         }
 
         // 3. Execute crash-safe cross-shard `RenameIntent` saga.

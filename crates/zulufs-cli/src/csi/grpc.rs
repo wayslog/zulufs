@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use zulufs_common::{HomeShardId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64};
 
@@ -876,6 +875,58 @@ fn bind_unix_listener(endpoint: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+struct PeerVerifiedUnixListenerStream {
+    listener: UnixListener,
+    allowed_uid: u32,
+}
+
+impl PeerVerifiedUnixListenerStream {
+    fn new(listener: UnixListener) -> Self {
+        // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+        let allowed_uid = unsafe { libc::geteuid() };
+        Self {
+            listener,
+            allowed_uid,
+        }
+    }
+}
+
+impl tokio_stream::Stream for PeerVerifiedUnixListenerStream {
+    type Item = std::io::Result<tokio::net::UnixStream>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        loop {
+            match self.listener.poll_accept(cx) {
+                std::task::Poll::Ready(Ok((stream, _))) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.allowed_uid || cred.uid() == 0 => {
+                        return std::task::Poll::Ready(Some(Ok(stream)));
+                    }
+                    Ok(cred) => {
+                        tracing::warn!(
+                            peer_uid = cred.uid(),
+                            allowed_uid = self.allowed_uid,
+                            "rejected unauthorized CSI gRPC UNIX socket connection"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to verify CSI gRPC UNIX socket peer credentials"
+                        );
+                    }
+                },
+                std::task::Poll::Ready(Err(err)) => {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
 /// Serves standard `csi.v1.Identity` and `csi.v1.Controller` Protobuf gRPC services over a UNIX
 /// domain socket until `shutdown` resolves, then unlinks the socket.
 pub async fn serve_controller_unix<F>(
@@ -887,7 +938,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let listener = bind_unix_listener(endpoint)?;
-    let incoming = UnixListenerStream::new(listener);
+    let incoming = PeerVerifiedUnixListenerStream::new(listener);
     let ready = Arc::new(AtomicBool::new(true));
     let res = tonic::transport::Server::builder()
         .add_service(IdentityServer::new(CsiIdentityGrpc::new(Arc::clone(
@@ -912,7 +963,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let listener = bind_unix_listener(endpoint)?;
-    let incoming = UnixListenerStream::new(listener);
+    let incoming = PeerVerifiedUnixListenerStream::new(listener);
     let ready = Arc::new(AtomicBool::new(true));
     let res = tonic::transport::Server::builder()
         .add_service(IdentityServer::new(CsiIdentityGrpc::new(Arc::clone(

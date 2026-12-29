@@ -128,6 +128,7 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
             write: true,
             final_size: Some(64),
             observed_truncate_seq: 0,
+            require_writer_handle: false,
         })
         .await
         .expect("close");
@@ -279,6 +280,55 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         k += 1;
         chosen_left = format!("sealed_l_{k}");
     }
+    // Forged writer handles on a remote `tmp_ino.home_shard()` must fail atomically in Raft even
+    // when a legitimate writer holds the file open (`writer_count == 1`).
+    for (bad_session, bad_handle) in [(101u64, 99_999u64), (202u64, 9003u64)] {
+        let err = s0
+            .seal_and_atomic_rename(SealAndAtomicRenameReq {
+                session_id: bad_session,
+                handle_id: bad_handle,
+                tmp_parent: hot,
+                tmp_name: frozen_right.clone(),
+                dst_parent: hot,
+                dst_name: chosen_left.clone(),
+                final_size: 4096,
+                observed_truncate_seq: 0,
+            })
+            .await
+            .expect_err("forged cross-shard writer handle must be rejected");
+        assert!(
+            matches!(err, ZulufsError::StaleHandle(_)),
+            "expected StaleHandle for ({bad_session}, {bad_handle}), got {err:?}"
+        );
+    }
+    let ga_before_seal = s1
+        .getattr(GetattrReq {
+            inode_id: created_on_s1.attr.inode_id,
+        })
+        .await
+        .expect("getattr after forged cross-shard seal");
+    assert_eq!(ga_before_seal.attr.size, 0);
+    assert_eq!(ga_before_seal.writer_count, 1);
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: frozen_right.clone(),
+        })
+        .await
+        .expect("lookup untouched tmp")
+        .attr
+        .is_some()
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: hot,
+            name: chosen_left.clone(),
+        })
+        .await
+        .expect("lookup absent dst")
+        .attr
+        .is_none()
+    );
     let sealed_attr = s0
         .seal_and_atomic_rename(SealAndAtomicRenameReq {
             session_id: 101,

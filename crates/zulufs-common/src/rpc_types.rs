@@ -852,6 +852,10 @@ pub struct CloseFileReq {
     pub write: bool,
     pub final_size: Option<u64>,
     pub observed_truncate_seq: u32,
+    /// When `true` (used by cross-shard `SealAndAtomicRename`), the Raft FSM atomically verifies
+    /// that `inode_id` is a regular file and `(session_id, handle_id)` is open in
+    /// `open_st.writer_handles` before mutating state.
+    pub require_writer_handle: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

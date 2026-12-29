@@ -816,14 +816,46 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             zulufs_common::encode_compact(&resp)
         }
         NamespaceCmd::CloseFile(req) => {
-            if req.write && req.final_size.is_some() {
+            if req.write && (req.final_size.is_some() || req.require_writer_handle) {
                 ensure_session_not_evicted(kv, cfs, req.session_id).await?;
             }
             let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+            let mut inode_attr_opt = fsm.load_inode(kv, cfs, req.inode_id).await?;
+            if req.require_writer_handle {
+                if !req.write {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "writer handle ({}, {}) requires write close on {:?}",
+                        req.session_id, req.handle_id, req.inode_id
+                    )));
+                }
+                let attr = inode_attr_opt
+                    .as_ref()
+                    .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+                if attr.file_type == FileType::Directory {
+                    return Err(ZulufsError::IsADirectory(format!("{:?}", req.inode_id)));
+                }
+                if attr.file_type != FileType::Regular {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "{:?} is not a regular file",
+                        req.inode_id
+                    )));
+                }
+                let owns_writer = open_st
+                    .writer_handles
+                    .get(&req.session_id)
+                    .is_some_and(|handles| handles.contains(&req.handle_id));
+                if !owns_writer {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "writer handle ({}, {}) is not open on {:?}",
+                        req.session_id, req.handle_id, req.inode_id
+                    )));
+                }
+            }
             let prev_writers = open_st.total_writer_handles();
+            let mut removed_writer_handle = false;
             if req.write {
                 if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
-                    handles.remove(&req.handle_id);
+                    removed_writer_handle = handles.remove(&req.handle_id);
                     if handles.is_empty() {
                         open_st.writer_handles.remove(&req.session_id);
                     }
@@ -858,11 +890,12 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 }
             }
 
-            if let Some(mut attr) = fsm.load_inode(kv, cfs, req.inode_id).await? {
+            if let Some(mut attr) = inode_attr_opt.take() {
                 let mut changed = false;
                 if req.write {
                     let mut counters_opt: Option<NamespaceCounters> = None;
-                    if let Some(fsz) = req.final_size
+                    if removed_writer_handle
+                        && let Some(fsz) = req.final_size
                         && req.observed_truncate_seq == attr.truncate_seq
                         && fsz > attr.size
                     {
@@ -1280,8 +1313,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .load_inode(kv, cfs, src_entry.inode_id)
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
-            if attr.file_type != FileType::Regular {
+            if attr.file_type == FileType::Directory {
                 return Err(ZulufsError::IsADirectory(req.tmp_name));
+            }
+            if attr.file_type != FileType::Regular {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "'{}' is not a regular file",
+                    req.tmp_name
+                )));
             }
             let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
             let owns_writer = open_st

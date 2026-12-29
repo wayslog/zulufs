@@ -521,6 +521,7 @@ impl CheckpointWriter {
                     write: true,
                     final_size: None,
                     observed_truncate_seq: obs_tseq,
+                    require_writer_handle: false,
                 },
             )
             .await;

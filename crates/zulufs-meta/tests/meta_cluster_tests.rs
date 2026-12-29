@@ -414,6 +414,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
             write: true,
             final_size: Some(4096),
             observed_truncate_seq: 0,
+            require_writer_handle: false,
         })
         .await
         .unwrap();
