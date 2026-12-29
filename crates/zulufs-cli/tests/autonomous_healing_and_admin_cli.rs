@@ -1406,6 +1406,64 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         Err(ZulufsError::PermissionDenied(_))
     ));
 
+    // 6b) `OperatorAdmin` MUST also be rejected on `PlacementBeginTailLearnerSync` and
+    //     `PlacementPromoteTailLearner` so it cannot indirectly trigger `StorageFenceChainRead`!
+    let admin_begin_inner = zulufs_common::encode_compact(&BeginTailLearnerSyncReq {
+        chain_id: cid,
+        learner_target: learner_tid,
+    })
+    .unwrap();
+    let admin_begin_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementBeginTailLearnerSync as u16,
+        current_wall_ms(),
+        &admin_begin_inner,
+    ));
+    let admin_begin_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementBeginTailLearnerSync as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        26,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        admin_begin_sealed.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client
+            .call_rpc(&meta_ep, admin_begin_hdr, admin_begin_sealed)
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let admin_prom_inner = zulufs_common::encode_compact(&PromoteTailLearnerReq {
+        chain_id: cid,
+        replace_member: retire_tid,
+        expected_chain_epoch: None,
+    })
+    .unwrap();
+    let admin_prom_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        current_wall_ms(),
+        &admin_prom_inner,
+    ));
+    let admin_prom_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        27,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        admin_prom_sealed.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client
+            .call_rpc(&meta_ep, admin_prom_hdr, admin_prom_sealed)
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
     client.close(&fh).await.unwrap();
     client.shutdown();
     for s in storages {

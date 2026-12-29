@@ -208,6 +208,7 @@ fn target_drain_preflight_zero_weight_steering_undrain_and_nondestructive_3_repl
                     progress_reports: Vec::new(),
                     delta_reports: Vec::new(),
                     purged_chains: Vec::new(),
+                    capacity_failed_chains: Vec::new(),
                 }),
                 6_000 + step * 100,
             )
@@ -365,6 +366,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             2_500,
         )
@@ -397,6 +399,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
             ],
             delta_reports: Vec::new(),
             purged_chains: Vec::new(),
+            capacity_failed_chains: Vec::new(),
         }),
         3_000,
     )
@@ -415,6 +418,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             40_000,
         )
@@ -450,6 +454,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                     })
                     .collect(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             40_500,
         )
@@ -489,6 +494,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                     })
                     .collect(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             80_000,
         )
@@ -569,6 +575,7 @@ fn evicted_rebuild_auto_4_gate_pivot_freezes_standby_and_emits_purge_retired_cha
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             85_000,
         )
@@ -627,6 +634,7 @@ async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinat
                 .collect(),
             delta_reports: Vec::new(),
             purged_chains: Vec::new(),
+            capacity_failed_chains: Vec::new(),
         }),
         2_500,
     )
@@ -648,6 +656,7 @@ async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinat
                     })
                     .collect(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             45_000,
         )
@@ -750,6 +759,7 @@ async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinat
             progress_reports: Vec::new(),
             delta_reports: Vec::new(),
             purged_chains: Vec::new(),
+            capacity_failed_chains: Vec::new(),
         })
         .await
         .unwrap();
@@ -766,6 +776,7 @@ async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinat
                 .collect(),
             delta_reports: Vec::new(),
             purged_chains: Vec::new(),
+            capacity_failed_chains: Vec::new(),
         })
         .await
         .unwrap();
@@ -800,6 +811,7 @@ async fn force_drained_original_never_auto_pivots_and_auto_pivot_seeds_coordinat
                 })
                 .collect(),
             purged_chains: Vec::new(),
+            capacity_failed_chains: Vec::new(),
         })
         .await
         .unwrap();
@@ -1071,6 +1083,7 @@ async fn restarted_draining_member_is_fenced_without_lease_renewal_and_drain_wai
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             })
             .await
             .unwrap();
@@ -1171,6 +1184,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             2_500,
         )
@@ -1263,6 +1277,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             3_300,
         )
@@ -1310,6 +1325,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             4_500,
         )
@@ -1339,6 +1355,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: vec![ChainId(1), ChainId(2), ChainId(3)],
+                capacity_failed_chains: Vec::new(),
             }),
             4_600,
         )
@@ -1373,6 +1390,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             5_300,
         )
@@ -1394,6 +1412,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             5_600,
         )
@@ -1417,6 +1436,7 @@ fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_un
                 progress_reports: Vec::new(),
                 delta_reports: Vec::new(),
                 purged_chains: Vec::new(),
+                capacity_failed_chains: Vec::new(),
             }),
             6_000,
         )
@@ -1682,5 +1702,597 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
         after.chain_table.chains[&test_cid]
             .members
             .contains(&TargetId(4))
+    );
+}
+
+#[test]
+fn rebuild_selection_excludes_capacity_exhausted_targets_and_reschedules_on_nospace() {
+    use zulufs_common::CapacityFailedHealReport;
+    use zulufs_meta::placement::autonomy::select_best_replacement_target;
+
+    let gib = 1024 * 1024 * 1024u64;
+    let make_reg = |tid: u32, host_id: u32, rack_id: u16, free_gib: u64| RegisterTargetReq {
+        target_id: TargetId(tid),
+        host_id: HostId(host_id),
+        rack_id: RackId(rack_id),
+        endpoint: format!("127.0.0.1:{}", 25000 + tid),
+        boot_instance_id: 1,
+        total_bytes: 1_000 * gib,
+        free_bytes: free_gib * gib,
+    };
+
+    // Part A: Preflight and learner selection exclude capacity-exhausted rack-preferred spares.
+    let fsm = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=3u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 700)),
+            1_000,
+        )
+        .unwrap();
+    }
+    assert_eq!(fsm.snapshot_state().chain_table.chains.len(), 3);
+
+    // Distinct-rack spare T4 has only 10 GiB free (< 100 GiB per-chain share of 300 GiB used).
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(4, 4, 4, 10)), 1_100)
+        .unwrap();
+    let drain_err = fsm.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_200,
+    );
+    assert!(
+        matches!(drain_err, Err(ZulufsError::InvalidArgument(ref m)) if m.contains("capacity")),
+        "drain preflight must reject when only spare lacks capacity: {drain_err:?}"
+    );
+
+    // Same-rack spare T5 has 900 GiB free -> preflight passes and all 3 chains pick T5 over T4!
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(5, 5, 1, 900)), 1_300)
+        .unwrap();
+    fsm.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_400,
+    )
+    .unwrap();
+    let poll_t4: PollHealingTasksResp = zulufs_common::decode_compact(
+        &fsm.apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+                delta_reports: Vec::new(),
+                capacity_failed_chains: Vec::new(),
+            }),
+            1_500,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        poll_t4.tasks.is_empty(),
+        "capacity-exhausted rack-preferred T4 must receive zero rebuild tasks: {:?}",
+        poll_t4.tasks
+    );
+    let poll_t5: PollHealingTasksResp = zulufs_common::decode_compact(
+        &fsm.apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(5),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+                delta_reports: Vec::new(),
+                capacity_failed_chains: Vec::new(),
+            }),
+            1_500,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(poll_t5.tasks.len(), 3);
+
+    // Part B: Dynamic NoSpace failure reporting revokes plan, queues purge, reschedules onto T5,
+    // and re-enables T4 once it frees space above both failed_free and required_bytes.
+    let fsm2 = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    // T1..T3 have 450 GiB used (`total = 1_000 GiB`, `free = 550 GiB`, `min_share = 150 GiB`, `upper_bound = 450 GiB`).
+    for i in 1..=3u32 {
+        fsm2.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 550)),
+            1_000,
+        )
+        .unwrap();
+    }
+    // T4 fits upper_bound (460 >= 450 GiB) and is on distinct rack 4 -> selected ahead of T5 (800 GiB, rack 1).
+    fsm2.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(4, 4, 4, 460)), 1_100)
+        .unwrap();
+    fsm2.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(5, 5, 1, 800)), 1_101)
+        .unwrap();
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_200,
+    )
+    .unwrap();
+    let assigned_cid = fsm2
+        .snapshot_state()
+        .ext
+        .healing_plans
+        .values()
+        .find(|p| p.learner_target == TargetId(4))
+        .expect("rack-preferred T4 must be initially assigned at least one chain")
+        .chain_id;
+
+    // T4 drops to 350 GiB free and hits NoSpace requiring 400 GiB (<= max_used = 450 GiB)
+    // -> plan revoked, purge queued on T4, rescheduled to T5!
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::UpdateTargetCapacity {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            free_bytes: 350 * gib,
+            total_bytes: 1_000 * gib,
+        },
+        1_250,
+    )
+    .unwrap();
+    let fail_resp: PollHealingTasksResp = zulufs_common::decode_compact(
+        &fsm2
+            .apply_cmd_for_test(
+                PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                    target_id: TargetId(4),
+                    boot_instance_id: 1,
+                    progress_reports: Vec::new(),
+                    purged_chains: Vec::new(),
+                    delta_reports: Vec::new(),
+                    capacity_failed_chains: vec![CapacityFailedHealReport {
+                        chain_id: assigned_cid,
+                        required_bytes: 400 * gib,
+                    }],
+                }),
+                1_300,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let st_after_fail = fsm2.snapshot_state();
+    assert_eq!(
+        st_after_fail.ext.healing_plans[&assigned_cid.0].learner_target,
+        TargetId(5),
+        "capacity-failed chain must immediately reschedule from T4 to T5"
+    );
+    assert!(
+        st_after_fail
+            .ext
+            .has_pending_purge(TargetId(4), assigned_cid),
+        "revoked capacity-failed learner T4 must receive PurgeRetiredChain"
+    );
+    assert!(
+        fail_resp
+            .tasks
+            .iter()
+            .any(|t| matches!(t, HealingTask::PurgeRetiredChain { chain_id, .. } if *chain_id == assigned_cid)),
+        "poll response for T4 must include PurgeRetiredChain for {assigned_cid:?}: {:?}",
+        fail_resp.tasks
+    );
+
+    // While T4 stays at 350 GiB free, re-evaluating assignment for assigned_cid must pick T5 (never T4).
+    let chain_entry = st_after_fail.chain_table.chains[&assigned_cid].clone();
+    let mut st_reselect_after_fail = st_after_fail.clone();
+    st_reselect_after_fail
+        .ext
+        .healing_plans
+        .remove(&assigned_cid.0);
+    assert_eq!(
+        select_best_replacement_target(&st_reselect_after_fail, &chain_entry, &BTreeMap::new()),
+        Some(TargetId(5))
+    );
+
+    // Once T4 frees space to 500 GiB (> 350 GiB failed_free and >= 400 GiB required_bytes), it is eligible again.
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::UpdateTargetCapacity {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            free_bytes: 500 * gib,
+            total_bytes: 1_000 * gib,
+        },
+        1_400,
+    )
+    .unwrap();
+    let mut st_freed = fsm2.snapshot_state();
+    st_freed.ext.healing_plans.remove(&assigned_cid.0);
+    assert_eq!(
+        select_best_replacement_target(&st_freed, &chain_entry, &BTreeMap::new()),
+        Some(TargetId(4)),
+        "once T4 frees space above failed_free and required_bytes, rack-preferred T4 becomes eligible again"
+    );
+}
+
+#[test]
+fn capacity_rebuild_guards_against_mid_pull_eviction_probation_strand_and_hint_poisoning() {
+    use zulufs_common::CapacityFailedHealReport;
+    use zulufs_meta::placement::autonomy::{
+        estimate_chain_rebuild_bytes, select_best_replacement_target,
+    };
+
+    let gib = 1024 * 1024 * 1024u64;
+    let make_reg =
+        |tid: u32, host_id: u32, rack_id: u16, boot: u64, free_gib: u64| RegisterTargetReq {
+            target_id: TargetId(tid),
+            host_id: HostId(host_id),
+            rack_id: RackId(rack_id),
+            endpoint: format!("127.0.0.1:{}", 26000 + tid),
+            boot_instance_id: boot,
+            total_bytes: 1_000 * gib,
+            free_bytes: free_gib * gib,
+        };
+
+    // Case 1 (P1-1): Healthy learner T4 with 120 GiB free reports (0%, 100 GiB), then heartbeats
+    // 70 GiB free mid-pull while remaining_bytes is still stale 100 GiB -> MUST NOT be evicted!
+    let fsm1 = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=3u32 {
+        fsm1.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 1, 900)),
+            1_000,
+        )
+        .unwrap();
+    }
+    fsm1.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(make_reg(4, 4, 4, 1, 120)),
+        1_100,
+    )
+    .unwrap();
+    fsm1.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_200,
+    )
+    .unwrap();
+    let cid1 = fsm1
+        .snapshot_state()
+        .ext
+        .healing_plans
+        .values()
+        .find(|p| p.learner_target == TargetId(4))
+        .expect("T4 must receive a drain healing plan")
+        .chain_id;
+    fsm1.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: vec![CatchUpProgressReport {
+                chain_id: cid1,
+                progress_pct: 0,
+                remaining_bytes: 100 * gib,
+            }],
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        }),
+        1_250,
+    )
+    .unwrap();
+    // Heartbeat reports free_bytes dropping from 120 GiB -> 70 GiB mid-pull (stale remaining = 100 GiB).
+    fsm1.apply_cmd_for_test(
+        PlacementCmd::UpdateTargetCapacity {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            free_bytes: 70 * gib,
+            total_bytes: 1_000 * gib,
+        },
+        1_300,
+    )
+    .unwrap();
+    fsm1.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        }),
+        1_350,
+    )
+    .unwrap();
+    let st1 = fsm1.snapshot_state();
+    assert_eq!(
+        st1.ext.healing_plans[&cid1.0].learner_target,
+        TargetId(4),
+        "live heartbeat drop below stale remaining_bytes must never falsely evict learner T4"
+    );
+    assert!(
+        !st1.ext.has_pending_purge(TargetId(4), cid1),
+        "healthy learner T4 must not be queued for purge mid-catch-up"
+    );
+    assert!(
+        st1.ext.capacity_rejected_learners.is_empty(),
+        "capacity_rejected_learners must stay empty without an explicit capacity failure report"
+    );
+
+    // Case 2 (P1-2): Returning bounced former member (replace_member == learner_target) in
+    // ProbationCatchUp reporting CapacityFailedHealReport across all its chains transitions back
+    // to HealthyActive instead of stranding in ProbationCatchUp.
+    let fsm2 = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=3u32 {
+        fsm2.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 1, 550)),
+            1_000,
+        )
+        .unwrap();
+    }
+    // Restart T3 (boot=2) without ReportFatalIo -> rejoins as ProbationCatchUp with CatchUp4a.
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(make_reg(3, 3, 3, 2, 550)),
+        2_000,
+    )
+    .unwrap();
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        }),
+        2_050,
+    )
+    .unwrap();
+    let st2_pre = fsm2.snapshot_state();
+    assert_eq!(
+        st2_pre.chain_table.targets[&TargetId(3)].state,
+        TargetState::ProbationCatchUp
+    );
+    let t3_chains: Vec<ChainId> = st2_pre
+        .ext
+        .healing_plans
+        .values()
+        .filter(|p| p.learner_target == TargetId(3) && p.replace_member == TargetId(3))
+        .map(|p| p.chain_id)
+        .collect();
+    assert_eq!(t3_chains.len(), 3);
+    fsm2.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: t3_chains
+                .iter()
+                .map(|&chain_id| CapacityFailedHealReport {
+                    chain_id,
+                    required_bytes: 100 * gib,
+                })
+                .collect(),
+        }),
+        2_100,
+    )
+    .unwrap();
+    let st2_post = fsm2.snapshot_state();
+    assert_eq!(
+        st2_post.chain_table.targets[&TargetId(3)].state,
+        TargetState::HealthyActive,
+        "returning target revoked for capacity failure with no remaining stages must leave ProbationCatchUp"
+    );
+    for cid in t3_chains {
+        assert!(st2_post.ext.has_pending_purge(TargetId(3), cid));
+    }
+
+    // Case 3 (P1-3): Assigned learner attempting to poison chain_rebuild_bytes_hint and
+    // plan.remaining_bytes with u64::MAX - 1 is clamped to active member max_used / max_cap, so a
+    // healthy spare with max_used < free < capacity remains eligible.
+    let fsm3 = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    // T1..T3 have max_used = 200 GiB (capacity = 1_000 GiB, free = 800 GiB).
+    for i in 1..=3u32 {
+        fsm3.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 1, 800)),
+            1_000,
+        )
+        .unwrap();
+    }
+    fsm3.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(make_reg(4, 4, 4, 1, 500)),
+        1_100,
+    )
+    .unwrap();
+    fsm3.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(make_reg(5, 5, 1, 1, 300)),
+        1_101,
+    )
+    .unwrap();
+    fsm3.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_200,
+    )
+    .unwrap();
+    let cid3 = fsm3
+        .snapshot_state()
+        .ext
+        .healing_plans
+        .values()
+        .find(|p| p.learner_target == TargetId(4))
+        .expect("T4 must receive a drain healing plan")
+        .chain_id;
+    fsm3.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(4),
+            boot_instance_id: 1,
+            progress_reports: vec![CatchUpProgressReport {
+                chain_id: cid3,
+                progress_pct: 0,
+                remaining_bytes: u64::MAX - 1,
+            }],
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: vec![CapacityFailedHealReport {
+                chain_id: cid3,
+                required_bytes: u64::MAX - 1,
+            }],
+        }),
+        1_300,
+    )
+    .unwrap();
+    let st3 = fsm3.snapshot_state();
+    assert_eq!(
+        st3.ext.chain_rebuild_bytes_hint.get(&cid3.0).copied(),
+        Some(200 * gib),
+        "poisoned hint must be clamped to active member max_used (200 GiB)"
+    );
+    let chain3 = st3.chain_table.chains[&cid3].clone();
+    assert_eq!(
+        estimate_chain_rebuild_bytes(&st3, &chain3),
+        (200 * gib, 200 * gib)
+    );
+    assert_eq!(
+        st3.ext.healing_plans[&cid3.0].learner_target,
+        TargetId(5),
+        "healthy spare T5 with 300 GiB free (max_used < 300 < 1_000 GiB) must still be selected"
+    );
+    let mut st3_reselect = st3.clone();
+    st3_reselect.ext.healing_plans.remove(&cid3.0);
+    assert_eq!(
+        select_best_replacement_target(&st3_reselect, &chain3, &BTreeMap::new()),
+        Some(TargetId(5))
+    );
+
+    // Case 4 (R2 P1): Returning target T3 attached as 4b TailSyncing on ChainId(1) while still
+    // CatchUp4a on ChainId(2..=3) hits 4b capacity failure racing ahead of DetachTailLearner:
+    // - After ChainId(1) fails -> downgrades TailSyncing -> ProbationCatchUp (tail_learner cleared).
+    // - After ChainId(2..=3) fail -> clears ProbationCatchUp -> HealthyActive.
+    let fsm4 = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=3u32 {
+        fsm4.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 1, 550)),
+            1_000,
+        )
+        .unwrap();
+    }
+    fsm4.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(make_reg(3, 3, 3, 2, 550)),
+        2_000,
+    )
+    .unwrap();
+    fsm4.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        }),
+        2_050,
+    )
+    .unwrap();
+    fsm4.apply_cmd_for_test(
+        PlacementCmd::CompleteProbation(CompleteProbationReq {
+            chain_id: ChainId(1),
+            target_id: TargetId(3),
+            residual_delta_bytes: 0,
+        }),
+        2_100,
+    )
+    .unwrap();
+    assert_eq!(
+        fsm4.snapshot_state().chain_table.targets[&TargetId(3)].state,
+        TargetState::TailSyncing
+    );
+    assert_eq!(
+        fsm4.snapshot_state().chain_table.chains[&ChainId(1)].tail_learner,
+        Some(TargetId(3))
+    );
+    // Simulate 4b ENOSPC arriving via PollHealingTasks without DetachTailLearner succeeding first.
+    fsm4.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: vec![CapacityFailedHealReport {
+                chain_id: ChainId(1),
+                required_bytes: 100 * gib,
+            }],
+        }),
+        2_150,
+    )
+    .unwrap();
+    let st4_mid = fsm4.snapshot_state();
+    assert_eq!(
+        st4_mid.chain_table.chains[&ChainId(1)].tail_learner,
+        None,
+        "4b capacity failure must detach tail_learner"
+    );
+    assert_eq!(
+        st4_mid.chain_table.targets[&TargetId(3)].state,
+        TargetState::ProbationCatchUp,
+        "removing sole 4b stage while 4a stages remain must downgrade TailSyncing -> ProbationCatchUp"
+    );
+    fsm4.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: vec![
+                CapacityFailedHealReport {
+                    chain_id: ChainId(2),
+                    required_bytes: 100 * gib,
+                },
+                CapacityFailedHealReport {
+                    chain_id: ChainId(3),
+                    required_bytes: 100 * gib,
+                },
+            ],
+        }),
+        2_200,
+    )
+    .unwrap();
+    assert_eq!(
+        fsm4.snapshot_state().chain_table.targets[&TargetId(3)].state,
+        TargetState::HealthyActive,
+        "removing final recovery stages must clear state back to HealthyActive"
     );
 }

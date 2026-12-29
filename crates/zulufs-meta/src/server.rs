@@ -592,7 +592,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         let now_ms = current_wall_ms();
 
         // `PlacementDetachTailLearner` may be invoked under `TargetNode` either by `learner_target`
-        // (self-detach on log expiry) or by an active member of `chain_id` (`Tail` detaching a
+        // (self-detach on log expiry / capacity failure) or by the chain's `Tail` (detaching a
         // stalled `4b` learner).
         if op == RpcOpCode::PlacementDetachTailLearner
             && payload.len() >= CONTROL_AUTH_ENVELOPE_LEN
@@ -602,12 +602,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 zulufs_common::decode_compact(&payload[CONTROL_AUTH_ENVELOPE_LEN..])?;
             let st = self.placement.fsm().snapshot_state();
             let mut candidates = vec![req.learner_target];
-            if let Some(chain) = st.chain_table.chains.get(&req.chain_id) {
-                for &m in &chain.members {
-                    if !candidates.contains(&m) {
-                        candidates.push(m);
-                    }
-                }
+            if let Some(tail) = st
+                .chain_table
+                .chains
+                .get(&req.chain_id)
+                .and_then(|c| c.tail())
+                && !candidates.contains(&tail)
+            {
+                candidates.push(tail);
             }
             let mut saw_known_target = false;
             for cand in candidates {
@@ -793,19 +795,29 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             }
                         }
                         ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
-                        ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
                         ControlAuthRole::BreakGlassAdmin => {
                             self.require_break_glass_key("PlacementPromoteTailLearner")
                         }
-                        ControlAuthRole::CoordinatorFence => Err(ZulufsError::PermissionDenied(
-                            "CoordinatorFence credentials cannot authenticate MetaServer RPCs"
-                                .into(),
-                        )),
+                        ControlAuthRole::OperatorAdmin | ControlAuthRole::CoordinatorFence => {
+                            Err(ZulufsError::PermissionDenied(format!(
+                                "PlacementPromoteTailLearner does not accept {role:?} credentials"
+                            )))
+                        }
                     }
                 }
                 RpcOpCode::PlacementDetachTailLearner
-                | RpcOpCode::PlacementBeginTailLearnerSync
-                | RpcOpCode::PlacementRegisterShard => match role {
+                | RpcOpCode::PlacementBeginTailLearnerSync => match role {
+                    ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
+                    ControlAuthRole::BreakGlassAdmin => {
+                        self.require_break_glass_key("Placement chain mutation")
+                    }
+                    ControlAuthRole::TargetNode
+                    | ControlAuthRole::OperatorAdmin
+                    | ControlAuthRole::CoordinatorFence => Err(ZulufsError::PermissionDenied(
+                        format!("{op:?} does not accept {role:?} credentials"),
+                    )),
+                },
+                RpcOpCode::PlacementRegisterShard => match role {
                     ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                     ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
                     ControlAuthRole::BreakGlassAdmin => {

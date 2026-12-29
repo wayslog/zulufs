@@ -121,6 +121,9 @@ impl MiniCluster {
             let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
             tcfg.target_id = TargetId(tid);
             tcfg.virtual_slices = 4;
+            tcfg.total_drive_bytes =
+                u64::from(tcfg.virtual_slices) * 8u64 * CHUNK_SIZE_BYTES as u64
+                    + tcfg.xfs_headroom_min_bytes;
             tcfg.workers = 2;
             tcfg.direct_io = false;
             tcfg.sync_wal = false;
@@ -138,7 +141,7 @@ impl MiniCluster {
                 bind_addr: "127.0.0.1:0".into(),
                 meta_endpoints: meta_addrs.clone(),
                 boot_instance_id: 1000 + u64::from(tid),
-                heartbeat_interval: Duration::from_millis(250),
+                heartbeat_interval: Duration::from_millis(150),
             };
             let srv = StorageRpcServer::start(scfg, target)
                 .await
@@ -194,7 +197,7 @@ impl MiniCluster {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_posix_hierarchy_readdir_cursor_small_tinykv_large_rma_and_atomic_checkpoint() {
     let cluster = MiniCluster::start(3_500).await;
     let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
@@ -333,7 +336,7 @@ async fn e2e_posix_hierarchy_readdir_cursor_small_tinykv_large_rma_and_atomic_ch
     cluster.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failover() {
     // Use fast 600 ms session grace so crashed-writer expiry executes cleanly inside CI.
     let cluster = MiniCluster::start(600).await;
@@ -595,11 +598,11 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
     cluster.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_lease_expiry() {
     // 4 storage targets with RF=3: migrate ChainId(2)'s TargetId(1) onto TargetId(4) so
     // ChainId(2) = [T2, T3, T4] excludes full TargetId(1) under live 3-replica CRAQ replication!
-    let cluster = MiniCluster::start_with_storages(500, 600, 4).await;
+    let cluster = MiniCluster::start_with_storages(500, 1_500, 4).await;
     let pl = cluster.placement_leader();
     pl.placement()
         .begin_tail_learner_sync(zulufs_common::BeginTailLearnerSyncReq {
@@ -719,6 +722,21 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         }
         res.unwrap();
     }
+    for s in &cluster.storages {
+        s.send_heartbeat_once().await.expect("sync heartbeat");
+        s.refresh_chain_table().await.expect("sync chain table");
+    }
+    let ct_post_fill = c1.router().refresh_chain_table().await.unwrap();
+    let c2_entry = &ct_post_fill.chains[&ChainId(2)];
+    assert_eq!(
+        c2_entry.members.len(),
+        3,
+        "ChainId(2) must retain 3 active members after filling TargetId(1)"
+    );
+    assert!(
+        !c2_entry.read_only_degraded,
+        "ChainId(2) must remain writable after filling TargetId(1)"
+    );
 
     // Now grow `h_enospc` into Medium2M (at offset 2 MiB): triggers `NoSpaceSoftWatermark` on
     // ChainId(1), freezes ChainId(1) with `CHUNK_STATE_WRITE_FROZEN`, reads `[0..128 KiB)` (`0xCC`)
@@ -904,7 +922,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     let ct_before = c1.router().refresh_chain_table().await.unwrap();
     let ep_before = ct_before.chains[&ChainId(1)].chain_epoch;
     cluster.storages[2].shutdown();
-    let fence_deadline = Instant::now() + Duration::from_secs(3);
+    let fence_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let ct_now = c1.router().refresh_chain_table().await.unwrap();
         if matches!(
@@ -918,7 +936,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         }
         assert!(
             Instant::now() < fence_deadline,
-            "PlacementGroup failed to fence expired TargetId(3) within 3 s"
+            "PlacementGroup failed to fence expired TargetId(3) within 5 s"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

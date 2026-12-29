@@ -1971,7 +1971,16 @@ pub enum HealingTask {
     EstimateCatchUpDelta { chain_id: ChainId },
 }
 
-/// Polls `PlacementGroup` for healing tasks while reporting `4a` progress, delta estimates, and completed purges (`0x0220`).
+/// Learner-reported capacity exhaustion during `4a` / `4b` rebuild on `chain_id` (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityFailedHealReport {
+    pub chain_id: ChainId,
+    /// Known remaining bytes required on `chain_id` (`0` if unknown).
+    pub required_bytes: u64,
+}
+
+/// Polls `PlacementGroup` for healing tasks while reporting `4a` progress, delta estimates,
+/// completed purges, and capacity-failed rebuild assignments (`0x0220`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollHealingTasksReq {
     pub target_id: TargetId,
@@ -1979,6 +1988,7 @@ pub struct PollHealingTasksReq {
     pub progress_reports: Vec<CatchUpProgressReport>,
     pub purged_chains: Vec<ChainId>,
     pub delta_reports: Vec<CatchUpDeltaReport>,
+    pub capacity_failed_chains: Vec<CapacityFailedHealReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

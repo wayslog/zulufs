@@ -10,11 +10,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AllocView, CancelTargetDrainReq, CatchUpDeltaReport, CatchUpProgressReport, ChainDrainProgress,
-    ChainEntry, ChainEpoch, ChainId, ChainStatusSummary, GetClusterStatusResp, HealingTask,
-    HomeShardId, HostId, PollHealingTasksReq, PollHealingTasksResp, RackId, Result,
-    StartTargetDrainReq, TargetDrainPhase, TargetDrainStatusResp, TargetId, TargetInfo,
-    TargetState, TargetStatusSummary, TryPivotRebuildReq, ZulufsError,
+    AllocView, CancelTargetDrainReq, CapacityFailedHealReport, CatchUpDeltaReport,
+    CatchUpProgressReport, ChainDrainProgress, ChainEntry, ChainEpoch, ChainId, ChainStatusSummary,
+    GetClusterStatusResp, HealingTask, HomeShardId, HostId, PollHealingTasksReq,
+    PollHealingTasksResp, RackId, Result, StartTargetDrainReq, TargetDrainPhase,
+    TargetDrainStatusResp, TargetId, TargetInfo, TargetState, TargetStatusSummary,
+    TryPivotRebuildReq, ZulufsError,
 };
 
 use crate::placement::fault_state::{
@@ -92,6 +93,10 @@ pub struct PlacementExtState {
     pub enrolled_targets: BTreeMap<u32, EnrolledTargetIdentity>,
     /// Per-chain read-retirement barriers (`chain_id.0 -> fence`).
     pub fenced_retiring_members: BTreeMap<u32, ChainRetirementFence>,
+    /// Measured or reported byte requirement hints per chain (`chain_id.0 -> bytes`).
+    pub chain_rebuild_bytes_hint: BTreeMap<u32, u64>,
+    /// Learners that failed catch-up on `chain_id` due to `ENOSPC` (`chain_id.0 -> (target_id.0 -> free_bytes_at_failure)`).
+    pub capacity_rejected_learners: BTreeMap<u32, BTreeMap<u32, u64>>,
 }
 
 impl PlacementExtState {
@@ -530,12 +535,216 @@ fn append_new_chain(st: &mut PlacementState, members: Vec<TargetId>) -> Result<C
     Ok(cid)
 }
 
+/// Clamps learner-reported rebuild/remaining byte hints to the largest `used_bytes`
+/// (`capacity_bytes.saturating_sub(free_bytes)`) among active serving members of `chain`
+/// (falling back to all `chain.members` if no active serving member has `used > 0`) so a
+/// compromised or buggy assigned learner cannot poison capacity scheduling with unbounded values.
+fn cap_chain_rebuild_hint(st: &PlacementState, chain: &ChainEntry, reported: u64) -> u64 {
+    if reported == 0 || reported == u64::MAX {
+        return 0;
+    }
+    let active_max_used = chain
+        .members
+        .iter()
+        .filter_map(|m| st.chain_table.targets.get(m))
+        .filter(|t| is_active_serving_state(t.state))
+        .map(|t| t.capacity_bytes.saturating_sub(t.free_bytes))
+        .max();
+    let max_used = active_max_used
+        .filter(|&u| u > 0)
+        .or_else(|| {
+            chain
+                .members
+                .iter()
+                .filter_map(|m| st.chain_table.targets.get(m))
+                .map(|t| t.capacity_bytes.saturating_sub(t.free_bytes))
+                .max()
+        })
+        .unwrap_or(0);
+    if max_used == 0 {
+        0
+    } else {
+        reported.min(max_used)
+    }
+}
+
+/// Clamps learner-reported `plan.remaining_bytes` (preserving `u64::MAX` sentinel) to the largest
+/// `capacity_bytes` among active serving members of `chain` (falling back to all `chain.members`)
+/// so a rogue learner cannot overflow `compute_reserved_rebuild_bytes`.
+fn cap_chain_member_capacity(st: &PlacementState, chain: &ChainEntry, reported: u64) -> u64 {
+    if reported == u64::MAX {
+        return u64::MAX;
+    }
+    let active_max_cap = chain
+        .members
+        .iter()
+        .filter_map(|m| st.chain_table.targets.get(m))
+        .filter(|t| is_active_serving_state(t.state))
+        .map(|t| t.capacity_bytes)
+        .max();
+    let max_cap = active_max_cap
+        .filter(|&c| c > 0)
+        .or_else(|| {
+            chain
+                .members
+                .iter()
+                .filter_map(|m| st.chain_table.targets.get(m))
+                .map(|t| t.capacity_bytes)
+                .max()
+        })
+        .unwrap_or(0);
+    if max_cap == 0 {
+        0
+    } else {
+        reported.min(max_cap)
+    }
+}
+
+/// Recomputes `target_id`'s global state after a per-chain recovery stage is removed, clearing
+/// `ProbationCatchUp` / `TailSyncing` to `HealthyActive` (or downgrading `TailSyncing` to
+/// `ProbationCatchUp` when only `CatchUp4a` stages remain) and bumping `table_epoch` on change.
+fn clear_probation_if_no_stages(st: &mut PlacementState, target_id: TargetId) {
+    let any_stage = st
+        .fault
+        .chain_stages
+        .values()
+        .any(|m| m.contains_key(&target_id.0));
+    if let Some(tinfo) = st.chain_table.targets.get_mut(&target_id)
+        && matches!(
+            tinfo.state,
+            TargetState::ProbationCatchUp | TargetState::TailSyncing
+        )
+    {
+        let next = if any_stage {
+            st.fault
+                .compute_global_recovery_state(target_id, TargetState::ProbationCatchUp)
+        } else {
+            TargetState::HealthyActive
+        };
+        if tinfo.state != next {
+            tinfo.state = next;
+            st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+        }
+    }
+}
+
+/// Estimates `(min_required_bytes, upper_bound_bytes)` needed on a replacement learner to rebuild
+/// `chain`. Prefers authoritative `chain_rebuild_bytes_hint` when available; otherwise derives
+/// per-chain fair-share lower bound and full-member-used upper bound across active members.
+pub fn estimate_chain_rebuild_bytes(st: &PlacementState, chain: &ChainEntry) -> (u64, u64) {
+    if let Some(&hint) = st.ext.chain_rebuild_bytes_hint.get(&chain.chain_id.0) {
+        let capped = cap_chain_rebuild_hint(st, chain, hint);
+        if capped > 0 {
+            return (capped, capped);
+        }
+    }
+
+    let member_target_info = |t: &TargetInfo| {
+        let used = t.capacity_bytes.saturating_sub(t.free_bytes);
+        let member_chains = st
+            .chain_table
+            .chains
+            .values()
+            .filter(|c| c.members.contains(&t.target_id))
+            .count()
+            .max(1) as u64;
+        let share = if used == 0 {
+            0
+        } else {
+            (used / member_chains).max(1)
+        };
+        (share, used)
+    };
+
+    let mut min_share: Option<u64> = None;
+    let mut min_used: Option<u64> = None;
+    for &m in &chain.members {
+        if let Some(t) = st.chain_table.targets.get(&m)
+            && is_active_serving_state(t.state)
+        {
+            let (share, used) = member_target_info(t);
+            min_share = Some(min_share.map_or(share, |cur| cur.min(share)));
+            min_used = Some(min_used.map_or(used, |cur| cur.min(used)));
+        }
+    }
+    if min_share.is_none() {
+        for &m in &chain.members {
+            if let Some(t) = st.chain_table.targets.get(&m) {
+                let (share, used) = member_target_info(t);
+                min_share = Some(min_share.map_or(share, |cur| cur.min(share)));
+                min_used = Some(min_used.map_or(used, |cur| cur.min(used)));
+            }
+        }
+    }
+
+    let req_min = min_share.unwrap_or(0).max(1);
+    let upper = min_used.unwrap_or(0).max(req_min);
+    (req_min, upper)
+}
+
+/// Computes aggregate rebuild bytes already reserved per learner across active `healing_plans`.
+fn compute_reserved_rebuild_bytes(st: &PlacementState) -> BTreeMap<TargetId, u64> {
+    let mut reserved: BTreeMap<TargetId, u64> = BTreeMap::new();
+    for plan in st.ext.healing_plans.values() {
+        let Some(chain) = st.chain_table.chains.get(&plan.chain_id) else {
+            continue;
+        };
+        if chain.members.contains(&plan.learner_target) {
+            continue;
+        }
+        let rem = if plan.remaining_bytes != u64::MAX {
+            plan.remaining_bytes
+        } else {
+            estimate_chain_rebuild_bytes(st, chain).0
+        };
+        let entry = reserved.entry(plan.learner_target).or_insert(0);
+        *entry = entry.saturating_add(rem);
+    }
+    reserved
+}
+
+/// Checks whether `cand` has sufficient unreserved free bytes to rebuild `chain_id` and is not
+/// suppressed by a prior `ENOSPC` failure at `>= cand.free_bytes`.
+fn is_candidate_capacity_eligible(
+    st: &PlacementState,
+    chain_id: ChainId,
+    cand: &TargetInfo,
+    reserved_bytes: u64,
+    min_required_bytes: u64,
+) -> bool {
+    let avail = cand.free_bytes.saturating_sub(reserved_bytes);
+    if cand.free_bytes == 0 || avail < min_required_bytes.max(1) {
+        return false;
+    }
+    if let Some(&failed_free) = st
+        .ext
+        .capacity_rejected_learners
+        .get(&chain_id.0)
+        .and_then(|m| m.get(&cand.target_id.0))
+        && cand.free_bytes <= failed_free
+    {
+        return false;
+    }
+    true
+}
+
 /// Selects the best `HealthyActive` non-draining replacement target for `chain`, strictly excluding
-/// all physical `HostId`s currently present in `chain.members` (and `chain.tail_learner`).
+/// all physical `HostId`s currently present in `chain.members` (and `chain.tail_learner`) as well
+/// as targets lacking available rebuild capacity.
 pub fn select_best_replacement_target(
     st: &PlacementState,
     chain: &ChainEntry,
     loads: &BTreeMap<TargetId, usize>,
+) -> Option<TargetId> {
+    let reserved = compute_reserved_rebuild_bytes(st);
+    select_best_replacement_target_with_reservations(st, chain, loads, &reserved)
+}
+
+fn select_best_replacement_target_with_reservations(
+    st: &PlacementState,
+    chain: &ChainEntry,
+    loads: &BTreeMap<TargetId, usize>,
+    reserved: &BTreeMap<TargetId, u64>,
 ) -> Option<TargetId> {
     let mut forbidden_hosts: HashSet<HostId> = HashSet::with_capacity(chain.members.len() + 1);
     let mut current_racks: HashSet<RackId> = HashSet::with_capacity(chain.members.len() + 1);
@@ -546,25 +755,38 @@ pub fn select_best_replacement_target(
         }
     }
 
+    let (min_required, upper_bound) = estimate_chain_rebuild_bytes(st, chain);
+
     st.chain_table
         .targets
         .values()
         .filter(|cand| {
+            let cand_res = reserved.get(&cand.target_id).copied().unwrap_or(0);
             cand.state == TargetState::HealthyActive
                 && !st.ext.is_draining_or_drained(cand.target_id)
                 && !chain.members.contains(&cand.target_id)
                 && !forbidden_hosts.contains(&cand.host_id)
                 && st.ext.is_target_identity_enrolled(cand, false)
+                && is_candidate_capacity_eligible(st, chain.chain_id, cand, cand_res, min_required)
         })
         .min_by(|a, b| {
+            let a_avail = a
+                .free_bytes
+                .saturating_sub(reserved.get(&a.target_id).copied().unwrap_or(0));
+            let b_avail = b
+                .free_bytes
+                .saturating_sub(reserved.get(&b.target_id).copied().unwrap_or(0));
+            let a_fits_upper = a_avail >= upper_bound;
+            let b_fits_upper = b_avail >= upper_bound;
             let a_diff_rack = !current_racks.contains(&a.rack_id);
             let b_diff_rack = !current_racks.contains(&b.rack_id);
             let a_load = loads.get(&a.target_id).copied().unwrap_or(0);
             let b_load = loads.get(&b.target_id).copied().unwrap_or(0);
-            b_diff_rack
-                .cmp(&a_diff_rack)
+            b_fits_upper
+                .cmp(&a_fits_upper)
+                .then_with(|| b_diff_rack.cmp(&a_diff_rack))
                 .then_with(|| a_load.cmp(&b_load))
-                .then_with(|| b.free_bytes.cmp(&a.free_bytes))
+                .then_with(|| b_avail.cmp(&a_avail))
                 .then_with(|| a.target_id.cmp(&b.target_id))
         })
         .map(|t| t.target_id)
@@ -725,8 +947,9 @@ pub fn apply_start_target_drain(
         return Ok((build_drain_status_resp(st, rf, req.target_id), minted));
     }
 
-    // Preflight validation: before entering `Draining`, ensure every evacuating chain
-    // has at least 1 other active replica AND an eligible distinct-host replacement target!
+    // Preflight validation: before entering `Draining`, ensure every evacuating chain has at least
+    // 1 other active replica AND an eligible distinct-host replacement target with sufficient
+    // available rebuild capacity!
     let mut simulated_draining = st.ext.drains.clone();
     simulated_draining.insert(
         req.target_id.0,
@@ -737,6 +960,8 @@ pub fn apply_start_target_drain(
             draining_chains: evacuating_chains.clone(),
         },
     );
+    let mut sim_reserved = compute_reserved_rebuild_bytes(st);
+    let mut sim_loads = compute_target_chain_loads(st);
 
     for &cid in &evacuating_chains {
         let chain = &st.chain_table.chains[&cid];
@@ -760,32 +985,73 @@ pub fn apply_start_target_drain(
         }
 
         let mut forbidden_hosts: HashSet<HostId> = HashSet::new();
+        let mut current_racks: HashSet<RackId> = HashSet::new();
+        let active_4a_learner = st
+            .ext
+            .healing_plans
+            .get(&cid.0)
+            .map(|p| p.learner_target)
+            .filter(|&tl| tl != req.target_id);
         for m in chain
             .members
             .iter()
             .copied()
             .chain(chain.tail_learner.filter(|&tl| tl != req.target_id))
+            .chain(active_4a_learner)
         {
             if let Some(t) = st.chain_table.targets.get(&m) {
                 forbidden_hosts.insert(t.host_id);
+                current_racks.insert(t.rack_id);
             }
         }
-        let has_replacement = st.chain_table.targets.values().any(|cand| {
-            let cand_draining_or_drained = simulated_draining
-                .get(&cand.target_id.0)
-                .is_some_and(|r| r.phase != TargetDrainPhase::NotDraining);
-            cand.target_id != req.target_id
-                && cand.state == TargetState::HealthyActive
-                && !cand_draining_or_drained
-                && !chain.members.contains(&cand.target_id)
-                && !forbidden_hosts.contains(&cand.host_id)
-        });
-        if !has_replacement {
+        let (min_required, upper_bound) = estimate_chain_rebuild_bytes(st, chain);
+        let chosen_cand = st
+            .chain_table
+            .targets
+            .values()
+            .filter(|cand| {
+                let cand_draining_or_drained = simulated_draining
+                    .get(&cand.target_id.0)
+                    .is_some_and(|r| r.phase != TargetDrainPhase::NotDraining);
+                let cand_res = sim_reserved.get(&cand.target_id).copied().unwrap_or(0);
+                cand.target_id != req.target_id
+                    && cand.state == TargetState::HealthyActive
+                    && !cand_draining_or_drained
+                    && !chain.members.contains(&cand.target_id)
+                    && !forbidden_hosts.contains(&cand.host_id)
+                    && st.ext.is_target_identity_enrolled(cand, false)
+                    && is_candidate_capacity_eligible(st, cid, cand, cand_res, min_required)
+            })
+            .min_by(|a, b| {
+                let a_avail = a
+                    .free_bytes
+                    .saturating_sub(sim_reserved.get(&a.target_id).copied().unwrap_or(0));
+                let b_avail = b
+                    .free_bytes
+                    .saturating_sub(sim_reserved.get(&b.target_id).copied().unwrap_or(0));
+                let a_fits_upper = a_avail >= upper_bound;
+                let b_fits_upper = b_avail >= upper_bound;
+                let a_diff_rack = !current_racks.contains(&a.rack_id);
+                let b_diff_rack = !current_racks.contains(&b.rack_id);
+                let a_load = sim_loads.get(&a.target_id).copied().unwrap_or(0);
+                let b_load = sim_loads.get(&b.target_id).copied().unwrap_or(0);
+                b_fits_upper
+                    .cmp(&a_fits_upper)
+                    .then_with(|| b_diff_rack.cmp(&a_diff_rack))
+                    .then_with(|| a_load.cmp(&b_load))
+                    .then_with(|| b_avail.cmp(&a_avail))
+                    .then_with(|| a.target_id.cmp(&b.target_id))
+            })
+            .map(|t| t.target_id);
+        let Some(rep_tid) = chosen_cand else {
             return Err(ZulufsError::InvalidArgument(format!(
-                "preflight failed: chain {:?} has no eligible HealthyActive non-draining replacement target on a distinct host; add a replacement host first or pass --force",
-                cid
+                "preflight failed: chain {:?} has no eligible HealthyActive non-draining replacement target on a distinct host with sufficient free capacity (>= {} B); add capacity/hosts first or pass --force",
+                cid, min_required
             )));
-        }
+        };
+        let entry = sim_reserved.entry(rep_tid).or_insert(0);
+        *entry = entry.saturating_add(min_required);
+        *sim_loads.entry(rep_tid).or_insert(0) += 1;
     }
 
     // Retire any 4a/4b learner or standby assignment held by `req.target_id`, clearing recovery
@@ -1093,7 +1359,7 @@ pub fn reconcile_healing_and_drains_in_state(
     let mut mutated = false;
     let mut need_mint_view = false;
 
-    // 1. Prune completed or obsolete healing plans.
+    // 1. Prune completed or obsolete healing plans (including capacity-exhausted learners).
     let plan_cids: Vec<u32> = st.ext.healing_plans.keys().copied().collect();
     for raw_cid in plan_cids {
         let cid = ChainId(raw_cid);
@@ -1102,12 +1368,16 @@ pub fn reconcile_healing_and_drains_in_state(
         };
         let Some(chain) = st.chain_table.chains.get(&cid).cloned() else {
             st.ext.healing_plans.remove(&raw_cid);
+            st.ext.chain_rebuild_bytes_hint.remove(&raw_cid);
+            st.ext.capacity_rejected_learners.remove(&raw_cid);
             mutated = true;
             continue;
         };
         // Completed if learner is now in `chain.members`!
         if chain.members.contains(&plan.learner_target) {
             st.ext.healing_plans.remove(&raw_cid);
+            st.ext.chain_rebuild_bytes_hint.remove(&raw_cid);
+            st.ext.capacity_rejected_learners.remove(&raw_cid);
             if plan.replace_member != plan.learner_target {
                 st.ext
                     .queue_pending_purge(plan.replace_member, cid, st.chain_table.table_epoch);
@@ -1115,12 +1385,10 @@ pub fn reconcile_healing_and_drains_in_state(
             mutated = true;
             continue;
         }
-        // Invalidated if learner became fenced/evicted or draining/drained!
-        let learner_state = st
-            .chain_table
-            .targets
-            .get(&plan.learner_target)
-            .map(|t| t.state);
+        // Invalidated if learner became fenced/evicted, draining/drained, or capacity-exhausted!
+        let learner_info = st.chain_table.targets.get(&plan.learner_target);
+        let learner_state = learner_info.map(|t| t.state);
+        let learner_free = learner_info.map_or(0, |t| t.free_bytes);
         let learner_draining = st.ext.is_draining_or_drained(plan.learner_target);
         let learner_usable = learner_state.is_some_and(|s| {
             !matches!(
@@ -1128,7 +1396,35 @@ pub fn reconcile_healing_and_drains_in_state(
                 TargetState::TransientSuspect | TargetState::EvictedRebuilding
             )
         }) && !learner_draining;
-        if !learner_usable {
+
+        let known_rem = (plan.remaining_bytes != u64::MAX).then_some(plan.remaining_bytes);
+        let learner_capacity_failed = st
+            .ext
+            .capacity_rejected_learners
+            .get(&raw_cid)
+            .and_then(|m| m.get(&plan.learner_target.0))
+            .is_some_and(|&failed_free| learner_free <= failed_free);
+
+        if !learner_usable || learner_capacity_failed {
+            if learner_capacity_failed {
+                st.ext
+                    .capacity_rejected_learners
+                    .entry(raw_cid)
+                    .or_default()
+                    .entry(plan.learner_target.0)
+                    .and_modify(|f| *f = (*f).max(learner_free))
+                    .or_insert(learner_free);
+                if let Some(rem) = known_rem.filter(|&r| r > 0) {
+                    let capped_rem = cap_chain_rebuild_hint(st, &chain, rem);
+                    if capped_rem > 0 {
+                        st.ext
+                            .chain_rebuild_bytes_hint
+                            .entry(raw_cid)
+                            .and_modify(|h| *h = (*h).max(capped_rem))
+                            .or_insert(capped_rem);
+                    }
+                }
+            }
             st.ext.healing_plans.remove(&raw_cid);
             if let Some(cmut) = st.chain_table.chains.get_mut(&cid)
                 && cmut.tail_learner == Some(plan.learner_target)
@@ -1139,10 +1435,15 @@ pub fn reconcile_healing_and_drains_in_state(
             }
             if plan.replace_member != plan.learner_target {
                 st.fault.remove_chain_stage(cid, plan.learner_target);
+                clear_probation_if_no_stages(st, plan.learner_target);
                 st.ext
                     .queue_pending_purge(plan.learner_target, cid, st.chain_table.table_epoch);
-            } else if learner_draining || learner_state == Some(TargetState::EvictedRebuilding) {
+            } else if learner_draining
+                || learner_state == Some(TargetState::EvictedRebuilding)
+                || learner_capacity_failed
+            {
                 st.fault.remove_chain_stage(cid, plan.learner_target);
+                clear_probation_if_no_stages(st, plan.learner_target);
                 if chain.members.len() < rf {
                     st.ext.record_evicted_from_chain(cid, plan.learner_target);
                 }
@@ -1171,18 +1472,7 @@ pub fn reconcile_healing_and_drains_in_state(
             pv.standby_replacement = Some(plan.learner_target);
             pv.pivoted_to_original = Some(orig_tid);
             st.fault.remove_chain_stage(cid, plan.learner_target);
-            if let Some(linfo) = st.chain_table.targets.get_mut(&plan.learner_target)
-                && linfo.state == TargetState::ProbationCatchUp
-                && !st
-                    .fault
-                    .chain_stages
-                    .values()
-                    .any(|m| m.contains_key(&plan.learner_target.0))
-            {
-                linfo.state = st
-                    .fault
-                    .compute_global_recovery_state(plan.learner_target, TargetState::HealthyActive);
-            }
+            clear_probation_if_no_stages(st, plan.learner_target);
             st.fault
                 .set_chain_stage(cid, orig_tid, ChainMemberStage::CatchUp4a);
             if let Some(orig_info) = st.chain_table.targets.get_mut(&orig_tid)
@@ -1222,6 +1512,7 @@ pub fn reconcile_healing_and_drains_in_state(
     //        - Spare `HealthyActive` target when missing member is `EvictedRebuilding`.
     //    (b) Full chains (`members.len() >= rf`, `tail_learner == None`) containing a `Draining` member.
     let mut loads = compute_target_chain_loads(st);
+    let mut reserved = compute_reserved_rebuild_bytes(st);
     let chain_ids: Vec<ChainId> = st.chain_table.chains.keys().copied().collect();
 
     for cid in chain_ids {
@@ -1252,11 +1543,13 @@ pub fn reconcile_healing_and_drains_in_state(
                         return None;
                     }
                     let info = st.chain_table.targets.get(&tid)?;
+                    let cand_res = reserved.get(&tid).copied().unwrap_or(0);
                     if matches!(
                         info.state,
                         TargetState::ProbationCatchUp | TargetState::HealthyActive
                     ) && !st.ext.is_draining_or_drained(tid)
                         && !member_hosts.contains(&info.host_id)
+                        && is_candidate_capacity_eligible(st, cid, info, cand_res, 1)
                     {
                         Some(tid)
                     } else {
@@ -1311,8 +1604,10 @@ pub fn reconcile_healing_and_drains_in_state(
                 });
 
             if let Some(orig_tid) = evicted_orig
-                && let Some(rep_tid) = select_best_replacement_target(st, &chain, &loads)
+                && let Some(rep_tid) =
+                    select_best_replacement_target_with_reservations(st, &chain, &loads, &reserved)
             {
+                let (min_req, _) = estimate_chain_rebuild_bytes(st, &chain);
                 let pivotable_orig = (!st.ext.is_draining_or_drained(orig_tid)).then_some(orig_tid);
                 st.fault
                     .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
@@ -1335,6 +1630,8 @@ pub fn reconcile_healing_and_drains_in_state(
                     },
                 );
                 *loads.entry(rep_tid).or_insert(0) += 1;
+                let res_entry = reserved.entry(rep_tid).or_insert(0);
+                *res_entry = res_entry.saturating_add(min_req);
                 mutated = true;
             }
         } else {
@@ -1345,8 +1642,10 @@ pub fn reconcile_healing_and_drains_in_state(
                 .copied()
                 .find(|&m| st.ext.is_draining(m));
             if let Some(drain_tid) = draining_member
-                && let Some(rep_tid) = select_best_replacement_target(st, &chain, &loads)
+                && let Some(rep_tid) =
+                    select_best_replacement_target_with_reservations(st, &chain, &loads, &reserved)
             {
+                let (min_req, _) = estimate_chain_rebuild_bytes(st, &chain);
                 st.fault
                     .set_chain_stage(cid, rep_tid, ChainMemberStage::CatchUp4a);
                 st.ext.clear_pending_purge(rep_tid, cid);
@@ -1368,6 +1667,8 @@ pub fn reconcile_healing_and_drains_in_state(
                     },
                 );
                 *loads.entry(rep_tid).or_insert(0) += 1;
+                let res_entry = reserved.entry(rep_tid).or_insert(0);
+                *res_entry = res_entry.saturating_add(min_req);
                 mutated = true;
             }
         }
@@ -1404,14 +1705,47 @@ pub fn reconcile_healing_and_drains_in_state(
         }
     }
 
-    // 4. Clean `evicted_missing` entries for chains already restored to `>= rf` active members,
-    //    and prune obsolete `fenced_retiring_members` entries if `tail_learner` detached or `target_id` exited.
+    // 4. Clean `evicted_missing`, capacity hints, and obsolete `fenced_retiring_members`.
     st.ext.evicted_missing.retain(|&raw_cid, _| {
         st.chain_table
             .chains
             .get(&ChainId(raw_cid))
             .is_some_and(|c| c.members.len() < rf)
     });
+    let keep_cap_tracking =
+        |raw_cid: u32,
+         chains: &BTreeMap<ChainId, ChainEntry>,
+         plans: &BTreeMap<u32, ChainHealingPlan>,
+         drains: &BTreeMap<u32, TargetDrainRecord>| {
+            plans.contains_key(&raw_cid)
+                || chains.get(&ChainId(raw_cid)).is_some_and(|c| {
+                    c.members.len() < rf
+                        || c.members.iter().any(|m| {
+                            drains
+                                .get(&m.0)
+                                .is_some_and(|r| r.phase == TargetDrainPhase::Draining)
+                        })
+                })
+        };
+    let before_hints = st.ext.chain_rebuild_bytes_hint.len();
+    let before_rej = st.ext.capacity_rejected_learners.len();
+    {
+        let chains_ref = &st.chain_table.chains;
+        let plans_ref = &st.ext.healing_plans;
+        let drains_ref = &st.ext.drains;
+        st.ext
+            .chain_rebuild_bytes_hint
+            .retain(|&raw_cid, _| keep_cap_tracking(raw_cid, chains_ref, plans_ref, drains_ref));
+        st.ext
+            .capacity_rejected_learners
+            .retain(|&raw_cid, _| keep_cap_tracking(raw_cid, chains_ref, plans_ref, drains_ref));
+    }
+    if st.ext.chain_rebuild_bytes_hint.len() != before_hints
+        || st.ext.capacity_rejected_learners.len() != before_rej
+    {
+        mutated = true;
+    }
+
     let before_fences = st.ext.fenced_retiring_members.len();
     st.ext.fenced_retiring_members.retain(|&raw_cid, f| {
         st.chain_table
@@ -1496,6 +1830,9 @@ fn can_auto_pivot_4_gate(
     let Some(orig_delta_bytes) = plan.original_delta_bytes else {
         return false;
     };
+    if !is_candidate_capacity_eligible(st, chain.chain_id, orig_info, 0, orig_delta_bytes.max(1)) {
+        return false;
+    }
     let (_, suppressed) = eval_target_flap_readonly(st, orig_tid, proposed_ts_ms, fcfg);
     let soak_ms = st
         .fault
@@ -1509,9 +1846,9 @@ fn can_auto_pivot_4_gate(
     plan.remaining_bytes >= orig_delta_bytes.saturating_add(fcfg.pivot_min_savings_bytes)
 }
 
-/// Applies learner-reported `4a` catch-up progress, original catch-up delta estimates, and
-/// completed retired-chain purge ACKs, then computes the current [`HealingTask`] list assigned to
-/// `req.target_id`.
+/// Applies learner-reported `4a` catch-up progress, capacity-exhausted rebuild reports, original
+/// catch-up delta estimates, and completed retired-chain purge ACKs, then computes the current
+/// [`HealingTask`] list assigned to `req.target_id`.
 pub fn apply_poll_healing_tasks(
     st: &mut PlacementState,
     cfg: PlacementConfig,
@@ -1532,12 +1869,78 @@ pub fn apply_poll_healing_tasks(
             remaining_bytes,
         } in &req.progress_reports
         {
-            if let Some(plan) = st.ext.healing_plans.get_mut(&chain_id.0)
-                && plan.learner_target == req.target_id
-                && (plan.progress_pct != *progress_pct || plan.remaining_bytes != *remaining_bytes)
-            {
-                plan.progress_pct = (*progress_pct).min(100);
-                plan.remaining_bytes = *remaining_bytes;
+            let is_assigned_learner = st
+                .ext
+                .healing_plans
+                .get(&chain_id.0)
+                .is_some_and(|p| p.learner_target == req.target_id);
+            if is_assigned_learner {
+                let chain_opt = st.chain_table.chains.get(chain_id).cloned();
+                if *progress_pct == 0 {
+                    let capped_hint = chain_opt
+                        .as_ref()
+                        .map_or(0, |c| cap_chain_rebuild_hint(st, c, *remaining_bytes));
+                    if capped_hint > 0 {
+                        st.ext
+                            .chain_rebuild_bytes_hint
+                            .entry(chain_id.0)
+                            .and_modify(|h| *h = (*h).max(capped_hint))
+                            .or_insert(capped_hint);
+                    }
+                }
+                let stored_rem = chain_opt.as_ref().map_or(*remaining_bytes, |c| {
+                    cap_chain_member_capacity(st, c, *remaining_bytes)
+                });
+                let clamped_pct = (*progress_pct).min(100);
+                if let Some(plan) = st.ext.healing_plans.get_mut(&chain_id.0)
+                    && (plan.progress_pct != clamped_pct || plan.remaining_bytes != stored_rem)
+                {
+                    plan.progress_pct = clamped_pct;
+                    plan.remaining_bytes = stored_rem;
+                    mutated = true;
+                }
+            }
+        }
+
+        let caller_free = st
+            .chain_table
+            .targets
+            .get(&req.target_id)
+            .map_or(0, |t| t.free_bytes);
+        for CapacityFailedHealReport {
+            chain_id,
+            required_bytes,
+        } in &req.capacity_failed_chains
+        {
+            let authorized_for_chain = st
+                .ext
+                .healing_plans
+                .get(&chain_id.0)
+                .is_some_and(|p| p.learner_target == req.target_id)
+                || st
+                    .chain_table
+                    .chains
+                    .get(chain_id)
+                    .is_some_and(|c| c.tail_learner == Some(req.target_id));
+            if authorized_for_chain {
+                st.ext
+                    .capacity_rejected_learners
+                    .entry(chain_id.0)
+                    .or_default()
+                    .entry(req.target_id.0)
+                    .and_modify(|f| *f = (*f).max(caller_free))
+                    .or_insert(caller_free);
+                let chain_opt = st.chain_table.chains.get(chain_id).cloned();
+                let capped_req = chain_opt
+                    .as_ref()
+                    .map_or(0, |c| cap_chain_rebuild_hint(st, c, *required_bytes));
+                if capped_req > 0 {
+                    st.ext
+                        .chain_rebuild_bytes_hint
+                        .entry(chain_id.0)
+                        .and_modify(|h| *h = (*h).max(capped_req))
+                        .or_insert(capped_req);
+                }
                 mutated = true;
             }
         }
@@ -1669,18 +2072,7 @@ pub fn collect_healing_tasks_for_target(
 pub fn on_explicit_pivot_succeeded(st: &mut PlacementState, req: &TryPivotRebuildReq) {
     st.fault
         .remove_chain_stage(req.chain_id, req.replacement_target);
-    if let Some(linfo) = st.chain_table.targets.get_mut(&req.replacement_target)
-        && linfo.state == TargetState::ProbationCatchUp
-        && !st
-            .fault
-            .chain_stages
-            .values()
-            .any(|m| m.contains_key(&req.replacement_target.0))
-    {
-        linfo.state = st
-            .fault
-            .compute_global_recovery_state(req.replacement_target, TargetState::HealthyActive);
-    }
+    clear_probation_if_no_stages(st, req.replacement_target);
     st.ext.queue_pending_purge(
         req.replacement_target,
         req.chain_id,

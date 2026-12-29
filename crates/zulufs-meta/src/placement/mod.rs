@@ -790,25 +790,15 @@ impl PlacementService {
                                 .await?;
                         }
                         self.leases.lock().expiries_ms.remove(&tid);
-                        let initiated_wall_ms = chains
-                            .first()
-                            .and_then(|(cid, _, _)| {
-                                self.fsm
-                                    .snapshot_state()
-                                    .ext
-                                    .fenced_retiring_members
-                                    .get(&cid.0)
-                                    .map(|f| f.initiated_ts_ms)
-                            })
-                            .unwrap_or_else(now_wall_ms);
-                        Some((info_clone, chains, initiated_wall_ms))
+                        let initiated_mono = Instant::now();
+                        Some((info_clone, chains, initiated_mono))
                     }
                 }
                 _ => None,
             }
         };
 
-        let Some((info, chains, initiated_wall_ms)) = plan else {
+        let Some((info, chains, initiated_mono)) = plan else {
             return Ok(());
         };
 
@@ -830,15 +820,13 @@ impl PlacementService {
 
         if !all_acked && chains.iter().any(|(_, _, writable)| *writable) {
             let grace_ms = self.fsm.config().target_grace_ms;
-            let elapsed = now_wall_ms().saturating_sub(initiated_wall_ms);
-            if elapsed < grace_ms.saturating_add(30) {
+            let mono_elapsed = initiated_mono.elapsed().as_millis() as u64;
+            let target_wait = grace_ms.saturating_add(30);
+            if mono_elapsed < target_wait {
                 tokio::time::sleep(Duration::from_millis(
-                    grace_ms.saturating_add(30).saturating_sub(elapsed),
+                    target_wait.saturating_sub(mono_elapsed),
                 ))
                 .await;
-            }
-            while now_wall_ms().saturating_sub(initiated_wall_ms) < grace_ms {
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
         Ok(())
@@ -984,6 +972,7 @@ impl PlacementService {
         let needs_commit = if !req.progress_reports.is_empty()
             || !req.purged_chains.is_empty()
             || !req.delta_reports.is_empty()
+            || !req.capacity_failed_chains.is_empty()
         {
             true
         } else {

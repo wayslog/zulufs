@@ -698,6 +698,19 @@ impl PlacementFsm {
                     .and_then(|r| r.soak_healthy_since_ms)
                     .map_or(0, |s| proposed_ts_ms.saturating_sub(s));
 
+                let orig_host_conflict = st
+                    .chain_table
+                    .targets
+                    .get(&req.original_target)
+                    .is_some_and(|orig| {
+                        chain.members.iter().any(|m| {
+                            st.chain_table
+                                .targets
+                                .get(m)
+                                .is_some_and(|mt| mt.host_id == orig.host_id)
+                        })
+                    });
+
                 let (pivoted, reason) = if pivot.pivot_count > 0 {
                     (false, "gate 1 failed: pivot already executed once".into())
                 } else if st.ext.is_draining_or_drained(req.original_target) {
@@ -705,13 +718,20 @@ impl PlacementFsm {
                         false,
                         "gate 3 failed: original target was administratively drained".into(),
                     )
-                } else if req.replacement_progress_pct >= 70
+                } else if orig_host_conflict {
+                    (
+                        false,
+                        "gate 3 failed: original target shares host with active chain member"
+                            .into(),
+                    )
+                } else if req.replacement_target == req.original_target
+                    || req.replacement_progress_pct >= 70
                     || chain.tail_learner == Some(req.replacement_target)
                     || chain.members.contains(&req.replacement_target)
                 {
                     (
                         false,
-                        "gate 2 failed: replacement progress >= 70% or already attached/serving"
+                        "gate 2 failed: replacement equals original, progress >= 70%, or already attached/serving"
                             .into(),
                     )
                 } else if suppressed || soak_elapsed_ms < fcfg.pivot_original_soak_ms {

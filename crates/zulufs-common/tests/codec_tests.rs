@@ -898,4 +898,31 @@ fn enroll_target_and_storage_fence_chain_read_compact_codec_roundtrips() {
     let ver_resp_dec: zulufs_common::VerifyRetirementFenceResp =
         decode_compact(&encode_compact(&ver_resp).unwrap()).unwrap();
     assert_eq!(ver_resp_dec, ver_resp);
+
+    let cap_fail = zulufs_common::CapacityFailedHealReport {
+        chain_id: ChainId(3),
+        required_bytes: 512 * 1024 * 1024,
+    };
+    let cap_fail_dec: zulufs_common::CapacityFailedHealReport =
+        decode_compact(&encode_compact(&cap_fail).unwrap()).unwrap();
+    assert_eq!(cap_fail_dec, cap_fail);
+
+    let poll_req = zulufs_common::PollHealingTasksReq {
+        target_id: TargetId(4),
+        boot_instance_id: 77,
+        progress_reports: vec![zulufs_common::CatchUpProgressReport {
+            chain_id: ChainId(3),
+            progress_pct: 12,
+            remaining_bytes: 256 * 1024 * 1024,
+        }],
+        purged_chains: vec![ChainId(1)],
+        delta_reports: vec![zulufs_common::CatchUpDeltaReport {
+            chain_id: ChainId(2),
+            delta_bytes: 64 * 1024 * 1024,
+        }],
+        capacity_failed_chains: vec![cap_fail],
+    };
+    let poll_req_dec: zulufs_common::PollHealingTasksReq =
+        decode_compact(&encode_compact(&poll_req).unwrap()).unwrap();
+    assert_eq!(poll_req_dec, poll_req);
 }

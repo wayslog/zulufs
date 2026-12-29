@@ -1020,6 +1020,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
         }
 
+        // Invalidate any cached `4a` mutation-log catch-up cursor strictly BEFORE the first
+        // destructive rollback or chunk deletion so a mid-purge cancellation or error always forces
+        // a full `CraqFetchChunkDigest` diff if this target is later reassigned to `chain_id`!
+        self.set_last_4a_seq(chain_id, 0);
+
         let local_pdirty = self
             .target()
             .meta_store()

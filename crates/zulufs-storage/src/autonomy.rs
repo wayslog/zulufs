@@ -23,9 +23,10 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use zulufs_common::{
-    CatchUpDeltaReport, CatchUpProgressReport, ChainId, ChunkId, ChunkVersion, HealingTask,
-    PeerWitnessReport, PollHealingTasksReq, PollHealingTasksResp, RackId, ReportFatalIoReq,
-    ReportHealthAndWitnessReq, RpcOpCode, SliceId, TargetId, WireFrameHeader, ZulufsError,
+    CapacityFailedHealReport, CatchUpDeltaReport, CatchUpProgressReport, ChainId, ChunkId,
+    ChunkVersion, HealingTask, PeerWitnessReport, PollHealingTasksReq, PollHealingTasksResp,
+    RackId, ReportFatalIoReq, ReportHealthAndWitnessReq, RpcOpCode, SliceId, TargetId,
+    WireFrameHeader, ZulufsError,
 };
 use zulufs_io::HopChannel;
 use zulufs_kv::KvEngine;
@@ -35,6 +36,14 @@ use crate::craq::pipeline::fetch_chunk_raw_from_peer;
 use crate::rpc_server::StorageRpcServer;
 
 const LATENCY_RING_LEN: usize = 256;
+
+fn capacity_failure_required_bytes(err: &ZulufsError) -> Option<u64> {
+    match err {
+        ZulufsError::NoSpaceHard { .. } => Some(0),
+        ZulufsError::NoSpaceSoftWatermark { required_bytes, .. } => Some(*required_bytes),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct LatencySample {
@@ -183,6 +192,7 @@ pub struct StorageAutonomyState {
     live_4a_progress: Mutex<HashMap<ChainId, (u8, u64)>>,
     completed_delta_estimates: Mutex<HashMap<ChainId, u64>>,
     completed_purges: Mutex<HashSet<ChainId>>,
+    capacity_failed_heals: Mutex<HashMap<ChainId, u64>>,
     active_heals: Mutex<HashMap<ChainId, ActiveHealHandle>>,
 }
 
@@ -207,6 +217,7 @@ impl StorageAutonomyState {
                 live_4a_progress: Mutex::new(HashMap::new()),
                 completed_delta_estimates: Mutex::new(HashMap::new()),
                 completed_purges: Mutex::new(HashSet::new()),
+                capacity_failed_heals: Mutex::new(HashMap::new()),
                 active_heals: Mutex::new(HashMap::new()),
             }),
             rx,
@@ -762,6 +773,16 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         .iter()
         .copied()
         .collect();
+    let capacity_failed_chains: Vec<CapacityFailedHealReport> = server
+        .autonomy()
+        .capacity_failed_heals
+        .lock()
+        .iter()
+        .map(|(&chain_id, &required_bytes)| CapacityFailedHealReport {
+            chain_id,
+            required_bytes,
+        })
+        .collect();
 
     let req = PollHealingTasksReq {
         target_id: server.target_id(),
@@ -769,6 +790,7 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         progress_reports,
         purged_chains: purged_chains.clone(),
         delta_reports: delta_reports.clone(),
+        capacity_failed_chains: capacity_failed_chains.clone(),
     };
 
     let resp: PollHealingTasksResp = server
@@ -785,6 +807,14 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         let mut g = server.autonomy().completed_delta_estimates.lock();
         for rep in &delta_reports {
             if g.get(&rep.chain_id) == Some(&rep.delta_bytes) {
+                g.remove(&rep.chain_id);
+            }
+        }
+    }
+    if !capacity_failed_chains.is_empty() {
+        let mut g = server.autonomy().capacity_failed_heals.lock();
+        for rep in &capacity_failed_chains {
+            if g.get(&rep.chain_id) == Some(&rep.required_bytes) {
                 g.remove(&rep.chain_id);
             }
         }
@@ -845,6 +875,7 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         let srv = Arc::clone(server);
         tokio::spawn(async move {
             let _permit = permit;
+            let mut notify_reschedule = false;
             match task {
                 HealingTask::RunCatchUp4a {
                     chain_id,
@@ -852,11 +883,14 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                 } => {
                     let srv_prog = Arc::clone(&srv);
                     let cancel_prog = Arc::clone(&cancel);
+                    let last_rem = Arc::new(AtomicU64::new(0));
+                    let last_rem_cb = Arc::clone(&last_rem);
                     let res = srv
                         .run_probation_catchup_4a_cancellable(
                             chain_id,
                             Some(&cancel),
                             move |pct, rem| {
+                                last_rem_cb.store(rem, Ordering::Release);
                                 if !cancel_prog.load(Ordering::Acquire) {
                                     srv_prog
                                         .autonomy()
@@ -868,17 +902,49 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                         )
                         .await;
                     srv.autonomy().live_4a_progress.lock().remove(&chain_id);
-                    if let Ok(cp) = res
-                        && !cancel.load(Ordering::Acquire)
-                    {
-                        if cp.attached {
-                            let _ = srv
-                                .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                    match res {
+                        Ok(cp) if !cancel.load(Ordering::Acquire) => {
+                            if cp.attached {
+                                if let Err(ref prom_err) = srv
+                                    .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                                    .await
+                                    && let Some(req_hint) =
+                                        capacity_failure_required_bytes(prom_err)
+                                {
+                                    srv.detach_slow_4b_learner(
+                                        chain_id,
+                                        srv.target_id(),
+                                        "4b catch-up capacity exhausted; rescheduling",
+                                    )
+                                    .await;
+                                    let _ = srv.send_heartbeat_once().await;
+                                    srv.autonomy()
+                                        .capacity_failed_heals
+                                        .lock()
+                                        .insert(chain_id, req_hint);
+                                    notify_reschedule = true;
+                                }
+                            } else if cp.retry_after_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    cp.retry_after_ms.min(1_000),
+                                ))
                                 .await;
-                        } else if cp.retry_after_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(cp.retry_after_ms.min(1_000)))
-                                .await;
+                            }
                         }
+                        Err(ref err)
+                            if !cancel.load(Ordering::Acquire)
+                                && capacity_failure_required_bytes(err).is_some() =>
+                        {
+                            let req_hint = capacity_failure_required_bytes(err).unwrap_or(0);
+                            let needed = last_rem.load(Ordering::Acquire).max(req_hint);
+                            let _ = srv.send_heartbeat_once().await;
+                            srv.autonomy()
+                                .capacity_failed_heals
+                                .lock()
+                                .insert(chain_id, needed);
+                            notify_reschedule = true;
+                        }
+                        _ => {}
                     }
                 }
                 HealingTask::RunPromote4b {
@@ -887,10 +953,24 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     ..
                 } => {
                     srv.autonomy().live_4a_progress.lock().remove(&chain_id);
-                    if !cancel.load(Ordering::Acquire) {
-                        let _ = srv
+                    if !cancel.load(Ordering::Acquire)
+                        && let Err(ref prom_err) = srv
                             .run_tail_sync_4b_and_promote(chain_id, replace_member)
-                            .await;
+                            .await
+                        && let Some(req_hint) = capacity_failure_required_bytes(prom_err)
+                    {
+                        srv.detach_slow_4b_learner(
+                            chain_id,
+                            srv.target_id(),
+                            "4b catch-up capacity exhausted; rescheduling",
+                        )
+                        .await;
+                        let _ = srv.send_heartbeat_once().await;
+                        srv.autonomy()
+                            .capacity_failed_heals
+                            .lock()
+                            .insert(chain_id, req_hint);
+                        notify_reschedule = true;
                     }
                 }
                 HealingTask::PurgeRetiredChain {
@@ -934,7 +1014,7 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     active.remove(&chain_id);
                 }
             }
-            if was_cancelled {
+            if was_cancelled || notify_reschedule {
                 srv.autonomy().notify_topology_changed();
             }
         });

@@ -863,9 +863,7 @@ impl<K: KvEngine> StorageTarget<K> {
             avail_2m = avail_2m
                 .saturating_add(u64::from(slice.cached_avail_new_2m.load(Ordering::Relaxed)));
         }
-        avail_2m
-            .saturating_mul(zulufs_common::SUBBLOCK_SIZE_BYTES as u64)
-            .max(1)
+        avail_2m.saturating_mul(zulufs_common::SUBBLOCK_SIZE_BYTES as u64)
     }
 
     /// Probes worker liveness CONCURRENTLY across all `W` pinned workers and all `V` slices

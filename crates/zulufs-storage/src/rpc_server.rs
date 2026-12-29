@@ -236,7 +236,8 @@ pub struct StorageRpcServer<K: KvEngine> {
     node_auth_cred: Arc<RwLock<NodeAuthCredential>>,
     /// Operator-admin secret required for on-demand `StorageTriggerScrub` RPCs.
     admin_auth_secret: RwLock<[u8; 32]>,
-    /// Optional break-glass secret also accepted for operator scrub/fence RPCs.
+    /// Optional break-glass secret also accepted for operator scrub RPCs (rejected by
+    /// `StorageFenceChainRead`).
     break_glass_auth_secret: RwLock<Option<[u8; 32]>>,
 }
 
@@ -1026,8 +1027,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     /// Registers this target with `PlacementGroup` and completes an initial quorum-verified heartbeat.
     pub async fn register_and_heartbeat_once(&self) -> Result<()> {
-        let total = self.target.config().total_drive_bytes;
         let free = self.compute_free_bytes();
+        let total = self
+            .target
+            .config()
+            .user_allocatable_capacity_bytes()
+            .max(free);
         let reg_req = RegisterTargetReq {
             target_id: self.config.target_id,
             host_id: self.config.host_id,
@@ -1052,8 +1057,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             self.state.write().lease = None;
             return Ok(());
         }
-        let total = self.target.config().total_drive_bytes;
         let free = self.compute_free_bytes();
+        let total = self
+            .target
+            .config()
+            .user_allocatable_capacity_bytes()
+            .max(free);
         let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
         // P1-1: Probe worker liveness BEFORE capturing `t_send` so a slow/stalled worker probe
         // never inflates the local lease anchor beyond the coordinator's grace window!
@@ -3914,13 +3923,16 @@ mod tests {
         srv.set_test_lease_and_table(ct.clone());
 
         // When local `table_epoch` (5) trails `min_safe_table_epoch` (10), purge MUST return
-        // `Ok(None)` so `completed_purges` never falsely ACKs an unexecuted purge!
+        // `Ok(None)` and leave `last_4a_seq` intact so `completed_purges` never falsely ACKs an
+        // unexecuted purge.
+        srv.set_last_4a_seq(ChainId(1), 42);
         assert_eq!(
             srv.purge_retired_chain_chunks_cancellable(ChainId(1), 10, None)
                 .await
                 .unwrap(),
             None
         );
+        assert_eq!(srv.get_last_4a_seq(ChainId(1)), 42);
         assert_eq!(
             srv.target()
                 .meta_store()
@@ -3931,7 +3943,8 @@ mod tests {
             1
         );
 
-        // Once `table_epoch` reaches `10`, the sweep executes and returns `Ok(Some(1))`!
+        // Once `table_epoch` reaches `10`, the sweep executes, resets `last_4a_seq` to 0, and
+        // returns `Ok(Some(1))`!
         ct.table_epoch = 10;
         srv.set_test_lease_and_table(ct);
         assert_eq!(
@@ -3940,6 +3953,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+        assert_eq!(srv.get_last_4a_seq(ChainId(1)), 0);
         assert!(
             srv.target()
                 .meta_store()
@@ -3947,6 +3961,113 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_retired_chain_purge_invalidates_last_4a_seq_cursor() {
+        use std::sync::atomic::AtomicBool;
+
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(3);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 1;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(3),
+                host_id: HostId(3),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 304,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target,
+        )
+        .await
+        .unwrap();
+
+        for seq in [71u64, 72u64] {
+            let chunk = ChunkId::new(InodeId::new(zulufs_common::HomeShardId(0), seq).unwrap(), 0);
+            let _ = srv
+                .target()
+                .install_full_chunk_snapshot_scoped(
+                    ChainId(1),
+                    chunk,
+                    ChunkVersion::new(ChainEpoch(1), zulufs_common::SliceSeq(seq)),
+                    0,
+                    b"retired-partial",
+                    HopChannel::AdminBg,
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut ct = ChainTable {
+            table_epoch: 10,
+            ..ChainTable::default()
+        };
+        ct.chains.insert(
+            ChainId(1),
+            ChainEntry {
+                chain_id: ChainId(1),
+                chain_epoch: ChainEpoch(2),
+                members: vec![TargetId(1), TargetId(2), TargetId(4)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: vec![TargetId(1), TargetId(2), TargetId(4)],
+            },
+        );
+        srv.set_test_lease_and_table(ct);
+        srv.set_last_4a_seq(ChainId(1), 99);
+
+        // First test cancellation before any destructive op: returns Ok(None) and preserves cursor.
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            srv.purge_retired_chain_chunks_cancellable(ChainId(1), 10, Some(&pre_cancel))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(srv.get_last_4a_seq(ChainId(1)), 99);
+
+        // Now run purge with cancellation flipped immediately once destructive phase begins
+        // (guaranteed to reset `last_4a_seq` strictly before the first chunk delete or rollback).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let srv_bg = Arc::clone(&srv);
+        let poller = tokio::spawn(async move {
+            for _ in 0..1000 {
+                if srv_bg.get_last_4a_seq(ChainId(1)) == 0 {
+                    cancel_bg.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let _res = srv
+            .purge_retired_chain_chunks_cancellable(ChainId(1), 10, Some(&cancel))
+            .await
+            .unwrap();
+        let _ = poller.await;
+        assert_eq!(
+            srv.get_last_4a_seq(ChainId(1)),
+            0,
+            "last_4a_seq must be reset to 0 before destructive retired-chain deletions so future 4a catch-up forces a full digest"
         );
 
         srv.shutdown();
