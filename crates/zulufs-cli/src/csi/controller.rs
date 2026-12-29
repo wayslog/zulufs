@@ -209,8 +209,9 @@ impl CsiControllerService {
         Ok(())
     }
 
-    /// Idempotently creates `<volumes_root>/<volume_id>`, applies `DirQuota` (when `capacity_bytes > 0`
-    /// or `max_inodes > 0`), and optionally pre-shards across `dir_shards`.
+    /// Idempotently creates `<volumes_root>/<volume_id>`, optionally pre-shards across
+    /// `dir_shards`, and unconditionally persists `DirQuota` (with `0` meaning unlimited) as the
+    /// durable provisioning-completion marker so retries safely recover interrupted `mkdir` calls.
     pub async fn create_volume(&self, req: CreateVolumeReq) -> Result<CsiVolumeInfo> {
         let required_bytes = req.capacity_bytes;
         self.create_volume_with_range(req, required_bytes, 0).await
@@ -298,38 +299,95 @@ impl CsiControllerService {
             Err(e) => return Err(e),
         };
 
-        let (effective_capacity, effective_max_inodes) = if newly_created {
-            if (req.capacity_bytes > 0 || req.max_inodes > 0)
-                && let Err(err) = self
-                    .client
-                    .set_dir_quota(dir_ino, req.capacity_bytes, req.max_inodes)
-                    .await
-            {
-                let _ = self.client.rmdir(root_ino, &req.volume_id).await;
-                return Err(err);
-            }
-            if req.dir_shards.len() >= 2
-                && let Err(err) = self
-                    .client
-                    .pre_shard_dir(dir_ino, req.dir_shards.clone())
-                    .await
-            {
-                let _ = self.client.rmdir(root_ino, &req.volume_id).await;
-                return Err(err);
-            }
-            (req.capacity_bytes, req.max_inodes)
+        let existing_quota = if newly_created {
+            None
         } else {
-            let quota = self.client.get_dir_quota(dir_ino).await?;
-            let existing_cap = quota.as_ref().map_or(0, |q| q.max_bytes);
-            let existing_inodes = quota.as_ref().map_or(0, |q| q.max_inodes);
+            self.client.get_dir_quota(dir_ino).await?
+        };
+
+        let (effective_capacity, effective_max_inodes) = if let Some(quota) = existing_quota {
             Self::check_existing_capacity_compat(
                 &req.volume_id,
-                existing_cap,
+                quota.max_bytes,
                 required_bytes,
                 limit_bytes,
             )?;
-            Self::check_existing_inodes_compat(&req.volume_id, existing_inodes, req.max_inodes)?;
-            (existing_cap, existing_inodes)
+            Self::check_existing_inodes_compat(&req.volume_id, quota.max_inodes, req.max_inodes)?;
+            (quota.max_bytes, quota.max_inodes)
+        } else {
+            let needs_init = if newly_created {
+                true
+            } else {
+                let listing = self.client.readdir(dir_ino, None, 4).await?;
+                let has_entries = listing
+                    .entries
+                    .iter()
+                    .any(|e| e.name.as_ref() != b"." && e.name.as_ref() != b"..");
+                if has_entries {
+                    Self::check_existing_capacity_compat(
+                        &req.volume_id,
+                        0,
+                        required_bytes,
+                        limit_bytes,
+                    )?;
+                    Self::check_existing_inodes_compat(&req.volume_id, 0, req.max_inodes)?;
+                    false
+                } else {
+                    true
+                }
+            };
+
+            if needs_init {
+                if req.dir_shards.len() >= 2 {
+                    let should_pre_shard = if newly_created {
+                        true
+                    } else {
+                        let dm = self.client.get_dir_meta(dir_ino).await?;
+                        if dm.partitions.len() <= 1 {
+                            true
+                        } else if dm
+                            .partitions
+                            .iter()
+                            .map(|p| p.owner_shard)
+                            .eq(req.dir_shards.iter().copied())
+                        {
+                            false
+                        } else {
+                            return Err(ZulufsError::AlreadyExists(format!(
+                                "CSI volume '{}' already exists with conflicting dir_shards",
+                                req.volume_id
+                            )));
+                        }
+                    };
+                    if should_pre_shard
+                        && let Err(err) = self
+                            .client
+                            .pre_shard_dir(dir_ino, req.dir_shards.clone())
+                            .await
+                    {
+                        if newly_created {
+                            let _ = self.client.rmdir(root_ino, &req.volume_id).await;
+                        }
+                        return Err(err);
+                    }
+                }
+                // Persist `DirQuota` unconditionally as the final provisioning-completion commit
+                // (`0` means unlimited); `set_dir_quota` also propagates `quota_root_ino` to any
+                // remote partitions installed by `pre_shard_dir`.
+                if let Err(err) = self
+                    .client
+                    .set_dir_quota(dir_ino, req.capacity_bytes, req.max_inodes)
+                    .await
+                {
+                    if newly_created {
+                        let _ = self.client.rmdir(root_ino, &req.volume_id).await;
+                    }
+                    return Err(err);
+                }
+                (req.capacity_bytes, req.max_inodes)
+            } else {
+                (0, 0)
+            }
         };
 
         let info = CsiVolumeInfo {

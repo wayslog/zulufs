@@ -3949,7 +3949,8 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
     .expect("recursive DeleteVolume must paginate across > 256 entries");
     assert!(!ctrl.volume_exists("pvc-many-files").await.unwrap());
 
-    // --- Fix #11: USRBIO `Fsync` is mutating & `ZulufsClient::fsync` short-circuits RO handles ---
+    // --- Fix #11 (Codex P1): USRBIO `Fsync` is mutating at the session boundary, while
+    //     `ZulufsClient::fsync` on a read-only handle still flushes inode-wide `buffered_small` ---
     assert!(UsrbioRequest::Fsync { handle_id: 1 }.is_mutating());
     let (w_fh, _) = cluster
         .client
@@ -3957,21 +3958,256 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
         .await
         .unwrap();
     cluster.client.pwrite(&w_fh, 0, b"hello").await.unwrap();
-    cluster.client.close(&w_fh).await.unwrap();
-    let (ro_fh, open_resp) = cluster
+    assert_eq!(
+        cluster
+            .client
+            .getattr(w_fh.inode_id)
+            .await
+            .unwrap()
+            .attr
+            .size,
+        0,
+        "small write should remain buffered before fsync"
+    );
+    let (ro_fh, _open_resp) = cluster
         .client
         .open(w_fh.inode_id, false, false, None)
         .await
         .unwrap();
     assert!(!ro_fh.writable);
+    assert_eq!(
+        cluster
+            .client
+            .getattr(w_fh.inode_id)
+            .await
+            .unwrap()
+            .attr
+            .size,
+        0,
+        "same-session read-only open does not flush buffered_small"
+    );
     let synced_attr = cluster
         .client
         .fsync(&ro_fh)
         .await
-        .expect("RO fsync short-circuits");
-    assert_eq!(synced_attr.inode_id, open_resp.attr.inode_id);
-    assert_eq!(synced_attr.size, open_resp.attr.size);
+        .expect("RO handle fsync must flush buffered writes");
+    assert_eq!(synced_attr.inode_id, w_fh.inode_id);
+    assert_eq!(synced_attr.size, 5);
+    assert_eq!(
+        cluster
+            .client
+            .getattr(w_fh.inode_id)
+            .await
+            .unwrap()
+            .attr
+            .size,
+        5
+    );
+    let second_client = ZulufsClient::connect(ZulufsClientConfig::new(vec![
+        cluster.meta.endpoint().clone(),
+    ]))
+    .await
+    .expect("connect second client");
+    assert_eq!(
+        second_client.pread(w_fh.inode_id, 0, 16).await.unwrap(),
+        b"hello"
+    );
+    second_client.shutdown();
     cluster.client.close(&ro_fh).await.unwrap();
+    cluster.client.close(&w_fh).await.unwrap();
+
+    // --- Codex P2: Recover partially provisioned volumes on CreateVolume retries ---
+    // 1. Simulate crash after `mkdir` succeeded and before `set_dir_quota` committed.
+    let partial_attr = cluster
+        .client
+        .mkdir(reg_root.inode_id, "pvc-partial-crash", 0o777)
+        .await
+        .expect("mkdir partial volume");
+    let recovered = ctrl
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-partial-crash".into(),
+            capacity_bytes: 4 * 1024 * 1024,
+            max_inodes: 250,
+            dir_shards: vec![],
+            tenant_namespace: None,
+        })
+        .await
+        .expect("CreateVolume retry must finish partial provisioning");
+    assert_eq!(recovered.dir_ino, partial_attr.inode_id);
+    assert_eq!(recovered.capacity_bytes, 4 * 1024 * 1024);
+    assert_eq!(recovered.max_inodes, 250);
+    let persisted_q = cluster
+        .client
+        .get_dir_quota(recovered.dir_ino)
+        .await
+        .unwrap()
+        .expect("recovered volume must persist DirQuota");
+    assert_eq!(persisted_q.max_bytes, 4 * 1024 * 1024);
+    assert_eq!(persisted_q.max_inodes, 250);
+
+    let ctrl_restarted_p2 = CsiControllerService::new(Arc::clone(&cluster.client), "csi_reg_vols");
+    let retry_ok = ctrl_restarted_p2
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-partial-crash".into(),
+            capacity_bytes: 4 * 1024 * 1024,
+            max_inodes: 250,
+            dir_shards: vec![],
+            tenant_namespace: None,
+        })
+        .await
+        .expect("idempotent retry on restarted controller must succeed");
+    assert_eq!(retry_ok.dir_ino, recovered.dir_ino);
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-partial-crash".into(),
+                capacity_bytes: 8 * 1024 * 1024,
+                max_inodes: 250,
+                dir_shards: vec![],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-partial-crash".into(),
+                capacity_bytes: 4 * 1024 * 1024,
+                max_inodes: 300,
+                dir_shards: vec![],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+
+    // 2. Simulate crash after `mkdir` + `pre_shard_dir` and before `set_dir_quota`.
+    let partial_sharded = cluster
+        .client
+        .mkdir(reg_root.inode_id, "pvc-partial-sharded", 0o777)
+        .await
+        .expect("mkdir partial sharded volume");
+    cluster
+        .client
+        .pre_shard_dir(
+            partial_sharded.inode_id,
+            vec![HomeShardId(0), HomeShardId(1)],
+        )
+        .await
+        .expect("pre-shard partial volume");
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-partial-sharded".into(),
+                capacity_bytes: 2 * 1024 * 1024,
+                max_inodes: 100,
+                dir_shards: vec![HomeShardId(1), HomeShardId(0)],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+    let recovered_sharded = ctrl_restarted_p2
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-partial-sharded".into(),
+            capacity_bytes: 2 * 1024 * 1024,
+            max_inodes: 100,
+            dir_shards: vec![HomeShardId(0), HomeShardId(1)],
+            tenant_namespace: None,
+        })
+        .await
+        .expect("matching pre-sharded retry must persist DirQuota and succeed");
+    assert_eq!(
+        cluster
+            .client
+            .get_dir_quota(recovered_sharded.dir_ino)
+            .await
+            .unwrap()
+            .expect("DirQuota persisted after sharded recovery")
+            .max_bytes,
+        2 * 1024 * 1024
+    );
+
+    // 3. Completed unlimited volume (0, 0) persists DirQuota(0, 0) and rejects positive bounds after restart.
+    let unlimited_vol = ctrl
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-unlimited-marker".into(),
+            capacity_bytes: 0,
+            max_inodes: 0,
+            dir_shards: vec![],
+            tenant_namespace: None,
+        })
+        .await
+        .expect("create unlimited volume");
+    let unlimited_q = cluster
+        .client
+        .get_dir_quota(unlimited_vol.dir_ino)
+        .await
+        .unwrap()
+        .expect("unlimited volume must persist DirQuota(0, 0) completion marker");
+    assert_eq!(unlimited_q.max_bytes, 0);
+    assert_eq!(unlimited_q.max_inodes, 0);
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-unlimited-marker".into(),
+                capacity_bytes: 1024,
+                max_inodes: 0,
+                dir_shards: vec![],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume_with_limit(
+                CreateVolumeReq {
+                    volume_id: "pvc-unlimited-marker".into(),
+                    capacity_bytes: 0,
+                    max_inodes: 0,
+                    dir_shards: vec![],
+                    tenant_namespace: None,
+                },
+                1024,
+            )
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+
+    // 4. Pre-existing non-empty directory without DirQuota is treated as existing unlimited (not incomplete).
+    let populated_dir = cluster
+        .client
+        .mkdir(reg_root.inode_id, "pvc-populated-no-quota", 0o777)
+        .await
+        .expect("mkdir populated dir");
+    let (pfh, _) = cluster
+        .client
+        .create(populated_dir.inode_id, "existing.dat", 0o644, None)
+        .await
+        .expect("create file in populated dir");
+    cluster.client.close(&pfh).await.unwrap();
+    assert!(matches!(
+        ctrl_restarted_p2
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-populated-no-quota".into(),
+                capacity_bytes: 1024,
+                max_inodes: 0,
+                dir_shards: vec![],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::AlreadyExists(_))
+    ));
+    assert!(
+        cluster
+            .client
+            .get_dir_quota(populated_dir.inode_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     cluster.shutdown().await;
 }
