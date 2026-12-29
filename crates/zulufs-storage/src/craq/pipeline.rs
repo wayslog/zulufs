@@ -439,17 +439,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
         //    `(assigned_version, prev_chunk_version)` strictly AFTER slot allocation and NVMe I/O
         //    succeed so local `ENOSPC`/`EIO` leaves `0` version holes (`P0-2`)!
         let head_coord = Arc::clone(self.head_coord());
-        let stamper = move |eff_committed: ChunkVersion, alloc_seq: u64| {
-            head_coord.stamp_next_version(
-                chain_id,
-                chunk_id,
-                chain_epoch,
-                eff_committed,
-                alloc_seq,
-                truncate_seq,
-                min_valid_truncate_seq,
-            )
-        };
+        let stamper: Arc<crate::worker::slice_write::HeadVersionStamper> =
+            Arc::new(move |eff_committed: ChunkVersion, alloc_seq: u64| {
+                head_coord.stamp_next_version(
+                    chain_id,
+                    chunk_id,
+                    chain_epoch,
+                    eff_committed,
+                    alloc_seq,
+                    truncate_seq,
+                    min_valid_truncate_seq,
+                )
+            });
         let wreq = DurableWriteReq {
             chain_id,
             chunk_id,
@@ -465,7 +466,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         };
         let (local_dirty, prev_chunk_version) = self
             .target()
-            .write_durable_with_head_stamper(wreq, &stamper)
+            .write_durable_with_head_stamper(wreq, stamper)
             .await?;
         let assigned_version = local_dirty.version;
 

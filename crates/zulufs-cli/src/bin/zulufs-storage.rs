@@ -11,12 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
-    emit_cli_report, format_storage_inspect_table, init_cli_tracing, init_storage_target,
-    inspect_storage_target,
+    emit_cli_report, format_storage_inspect_table, init_cli_tracing,
+    init_storage_target_with_io_mode, inspect_storage_target_with_io_mode,
 };
 use zulufs_common::{HostId, TargetId};
 use zulufs_storage::{
-    StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+    IoDriverMode, StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -48,6 +48,10 @@ struct InitArgs {
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Explicitly fall back to portable bounded-thread-pool pread/pwrite I/O instead of Linux
+    /// io_uring FixedBuffers.
+    #[arg(long, default_value_t = false)]
+    portable_io: bool,
 }
 
 #[derive(Debug, Args)]
@@ -58,6 +62,10 @@ struct InspectArgs {
     /// Emit structured JSON instead of a human-readable table.
     #[arg(long)]
     json: bool,
+    /// Explicitly fall back to portable bounded-thread-pool pread/pwrite I/O instead of Linux
+    /// io_uring FixedBuffers.
+    #[arg(long, default_value_t = false)]
+    portable_io: bool,
 }
 
 #[derive(Debug, Args)]
@@ -80,6 +88,10 @@ struct ServeArgs {
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Explicitly opt into portable bounded-thread-pool pread/pwrite fallback instead of Linux
+    /// per-worker io_uring FixedBuffers reactors.
+    #[arg(long, default_value_t = false)]
+    portable_io: bool,
 }
 
 #[tokio::main]
@@ -88,15 +100,49 @@ async fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let (res, as_json) = match cli.command {
-        StorageCommand::Init(args) => (
-            init_storage_target(&args.data_dir, args.workers).await,
-            false,
-        ),
-        StorageCommand::Inspect(args) => (inspect_storage_target(&args.data_dir).await, args.json),
+        StorageCommand::Init(args) => {
+            let io_mode = if args.portable_io {
+                IoDriverMode::Portable
+            } else {
+                IoDriverMode::Auto
+            };
+            (
+                init_storage_target_with_io_mode(&args.data_dir, args.workers, io_mode).await,
+                false,
+            )
+        }
+        StorageCommand::Inspect(args) => {
+            let io_mode = if args.portable_io {
+                IoDriverMode::Portable
+            } else {
+                IoDriverMode::Auto
+            };
+            (
+                inspect_storage_target_with_io_mode(&args.data_dir, io_mode).await,
+                args.json,
+            )
+        }
         StorageCommand::Serve(args) => {
             let mut cfg = StorageTargetConfig::production(&args.data_dir);
             cfg.target_id = TargetId(args.target_id);
-            cfg.workers = args.workers.max(1);
+            cfg.workers = args.workers;
+            if let Err(e) = cfg.validate() {
+                eprintln!("zulufs-storage serve invalid configuration: {e}");
+                return ExitCode::FAILURE;
+            }
+            cfg.io_driver_mode = if args.portable_io {
+                tracing::warn!(
+                    "zulufs-storage serve starting with explicit --portable-io fallback"
+                );
+                IoDriverMode::Portable
+            } else if cfg!(target_os = "linux") {
+                // On Linux production runs, strictly require per-worker io_uring FixedBuffers
+                // (failing fast with RLIMIT_MEMLOCK / CAP_IPC_LOCK diagnostics rather than
+                // silently degrading to PortableIoDriver).
+                IoDriverMode::LinuxUring
+            } else {
+                IoDriverMode::Auto
+            };
             let target = match StorageTarget::open_rocksdb(cfg).await {
                 Ok(t) => Arc::new(t),
                 Err(e) => {
@@ -120,11 +166,14 @@ async fn main() -> ExitCode {
                 boot_instance_id: boot_id,
                 heartbeat_interval: Duration::from_millis(500),
             };
-            match StorageRpcServer::start(srv_cfg, target).await {
+            match StorageRpcServer::start(srv_cfg, Arc::clone(&target)).await {
                 Ok(srv) => {
                     tracing::info!(
                         target_id = args.target_id,
                         endpoint = %srv.endpoint(),
+                        workers = target.config().workers,
+                        io_backend = target.io_backend().as_str(),
+                        registered_memlock_bytes = target.total_registered_memlock_bytes(),
                         "zulufs-storage daemon listening"
                     );
                     let _ = tokio::signal::ctrl_c().await;

@@ -17,8 +17,8 @@ pub use engine::meta_store::{
 pub use engine::segment::{
     DEFAULT_COW_RESERVE_PCT, DEFAULT_DRIVE_BYTES, DEFAULT_MIN_COW_RESERVE_SLABS_PER_SLICE,
     DEFAULT_SEGMENT_CRC_HEADER_BYTES, DEFAULT_SEGMENT_DATA_BYTES, DEFAULT_SLABS_PER_SEGMENT,
-    DEFAULT_XFS_HEADROOM_MIN_BYTES, DEFAULT_XFS_HEADROOM_PCT, SegmentFile, SegmentIoCounters,
-    SegmentLayout, StorageTargetConfig,
+    DEFAULT_XFS_HEADROOM_MIN_BYTES, DEFAULT_XFS_HEADROOM_PCT, IoDriverMode, SegmentFile,
+    SegmentIoCounters, SegmentLayout, StorageTargetConfig,
 };
 pub use engine::slot_allocator::{
     AllocIntent, EphemeralFifoRing, EphemeralLargeSlotAllocator, Large64MAlloc, SliceAllocator,
@@ -36,8 +36,9 @@ pub use ephemeral::{
 pub use rpc_server::{StorageRpcServer, StorageRpcServerConfig};
 pub use scrubber::{BackgroundScrubber, ScrubReport};
 pub use worker::{
-    BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp, EphemeralCaller,
-    EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,
-    EvacuationReport, ReadRangeReq, ReadRangeResp, RecoveryStats, SliceStats, StorageTarget,
-    TargetMetrics, TruncateChunkReq, TruncateChunkResp, WriteChecksums,
+    ActiveIoBackend, BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp,
+    EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,
+    EvacuationReport, ReadRangeReq, ReadRangeResp, RecoveryStats, SliceStats, SliceWorkerOwnership,
+    StorageTarget, TargetMetrics, TruncateChunkReq, TruncateChunkResp, WorkerRuntimeInfo,
+    WriteChecksums,
 };
