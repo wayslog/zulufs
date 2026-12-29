@@ -15,7 +15,73 @@ use crate::buffer_pool::{AlignedBufferPool, FixedBufMut, FixedBufSlice};
 use crate::sys_portable::{PortableDriverConfig, PortableIoDriver};
 
 #[cfg(all(target_os = "linux", feature = "linux-uring"))]
-use crate::sys_linux_uring::{UringDriverConfig, UringIoDriver};
+use crate::sys_linux_uring::{LocalUringDriver, UringDriverConfig, UringIoDriver};
+
+/// Stage of Linux `io_uring` `FixedBuffers` initialization used for actionable diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UringSetupStage {
+    /// `io_uring_setup(2)` ring creation.
+    RingCreate,
+    /// `io_uring_register(IORING_REGISTER_BUFFERS)` fixed-buffer memory pinning.
+    RegisterBuffers,
+    /// Crate was compiled without the `linux-uring` Cargo feature.
+    FeatureDisabled,
+    /// Current host OS is not Linux.
+    UnsupportedPlatform,
+}
+
+/// Formats an actionable [`ZulufsError::UringUnavailable`] diagnostic for a failed `io_uring`
+/// `FixedBuffers` setup without silently degrading to `PortableIoDriver`.
+pub fn diagnose_uring_error(
+    stage: UringSetupStage,
+    raw_os_error: Option<i32>,
+    detail: &str,
+    total_memlock_bytes: usize,
+    workers: usize,
+) -> ZulufsError {
+    let memlock_mib = total_memlock_bytes.div_ceil(1024 * 1024);
+    let msg = match stage {
+        UringSetupStage::FeatureDisabled => format!(
+            "Linux io_uring FixedBuffers support is not compiled into this binary ({detail}); \
+             rebuild with `--features linux-uring` or pass `--portable-io` to explicitly opt into \
+             portable pread/pwrite fallback"
+        ),
+        UringSetupStage::UnsupportedPlatform => format!(
+            "Linux io_uring FixedBuffers is unavailable on this platform ({detail}); \
+             use default auto selection or pass `--portable-io` for portable pread/pwrite I/O"
+        ),
+        UringSetupStage::RingCreate | UringSetupStage::RegisterBuffers => {
+            let stage_name = match stage {
+                UringSetupStage::RingCreate => "io_uring_setup",
+                UringSetupStage::RegisterBuffers => "IORING_REGISTER_BUFFERS",
+                _ => unreachable!(),
+            };
+            match raw_os_error {
+                Some(libc::ENOMEM) => format!(
+                    "{stage_name} failed with ENOMEM ({detail}): insufficient RLIMIT_MEMLOCK to pin \
+                     {memlock_mib} MiB (1x partitioned AlignedBufferPool across {workers} workers) \
+                     for io_uring FixedBuffers. Raise RLIMIT_MEMLOCK (`ulimit -l unlimited`, \
+                     systemd `LimitMEMLOCK=infinity`) or grant `CAP_IPC_LOCK`, or pass \
+                     `--portable-io` to explicitly fall back to PortableIoDriver"
+                ),
+                Some(libc::EPERM) | Some(libc::ENOSYS) => format!(
+                    "{stage_name} was blocked by the kernel/container ({detail}; errno={:?}): \
+                     verify Linux >= 5.10, `kernel.io_uring_disabled=0`, container seccomp profile \
+                     allows io_uring syscalls, and `CAP_IPC_LOCK` / `RLIMIT_MEMLOCK` >= {memlock_mib} MiB, \
+                     or pass `--portable-io` to explicitly fall back to PortableIoDriver",
+                    raw_os_error
+                ),
+                other => format!(
+                    "{stage_name} failed ({detail}; errno={other:?}) while provisioning {workers} \
+                     per-worker io_uring FixedBuffers rings ({memlock_mib} MiB 1x RLIMIT_MEMLOCK); \
+                     check RLIMIT_MEMLOCK / CAP_IPC_LOCK / kernel io_uring policy, or pass \
+                     `--portable-io` for explicit portable fallback"
+                ),
+            }
+        }
+    };
+    ZulufsError::UringUnavailable(msg)
+}
 
 struct CompletionState<T> {
     value: Option<T>,
@@ -168,6 +234,8 @@ pub enum IoDriver {
     Portable(PortableIoDriver),
     #[cfg(all(target_os = "linux", feature = "linux-uring"))]
     LinuxUring(UringIoDriver),
+    #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+    LocalLinuxUring(LocalUringDriver),
 }
 
 impl IoDriver {
@@ -181,10 +249,20 @@ impl IoDriver {
         Self::new_portable(PortableDriverConfig::default())
     }
 
-    /// Creates a Linux `io_uring` driver registering all `SuperRegion` `iovec`s of `pool`.
+    /// Creates a Linux `io_uring` driver registering `pool.registered_iovecs()`.
     #[cfg(all(target_os = "linux", feature = "linux-uring"))]
     pub fn new_uring(pool: &AlignedBufferPool, config: UringDriverConfig) -> Result<Self> {
         Ok(Self::LinuxUring(UringIoDriver::new(pool, config)?))
+    }
+
+    /// Returns `true` if this driver submits I/O via Linux `io_uring` `FixedBuffers`.
+    #[inline]
+    pub fn is_uring(&self) -> bool {
+        match self {
+            Self::Portable(_) => false,
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            Self::LinuxUring(_) | Self::LocalLinuxUring(_) => true,
+        }
     }
 
     /// Returns the [`AlignedBufferPool`] pre-registered with this driver, if any (`LinuxUring`).
@@ -194,6 +272,8 @@ impl IoDriver {
             Self::Portable(_) => None,
             #[cfg(all(target_os = "linux", feature = "linux-uring"))]
             Self::LinuxUring(drv) => Some(drv.pool()),
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            Self::LocalLinuxUring(drv) => Some(drv.pool()),
         }
     }
 
@@ -214,6 +294,8 @@ impl std::fmt::Debug for IoDriver {
             Self::Portable(_) => f.write_str("IoDriver::Portable"),
             #[cfg(all(target_os = "linux", feature = "linux-uring"))]
             Self::LinuxUring(_) => f.write_str("IoDriver::LinuxUring"),
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            Self::LocalLinuxUring(_) => f.write_str("IoDriver::LocalLinuxUring"),
         }
     }
 }
@@ -340,6 +422,10 @@ impl DirectFile {
             IoDriver::LinuxUring(drv) => {
                 drv.submit_read(Arc::clone(&self.file), file_offset, buf, len)
             }
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            IoDriver::LocalLinuxUring(drv) => {
+                drv.submit_read(Arc::clone(&self.file), file_offset, buf, len)
+            }
         }
     }
 
@@ -376,6 +462,10 @@ impl DirectFile {
             IoDriver::LinuxUring(drv) => {
                 drv.submit_write(Arc::clone(&self.file), file_offset, buf.clone(), len)
             }
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            IoDriver::LocalLinuxUring(drv) => {
+                drv.submit_write(Arc::clone(&self.file), file_offset, buf.clone(), len)
+            }
         }
     }
 
@@ -385,6 +475,8 @@ impl DirectFile {
             IoDriver::Portable(drv) => drv.submit_sync(Arc::clone(&self.file)),
             #[cfg(all(target_os = "linux", feature = "linux-uring"))]
             IoDriver::LinuxUring(drv) => drv.submit_sync(Arc::clone(&self.file)),
+            #[cfg(all(target_os = "linux", feature = "linux-uring"))]
+            IoDriver::LocalLinuxUring(drv) => drv.submit_sync(Arc::clone(&self.file)),
         }
     }
 
@@ -560,5 +652,50 @@ mod tests {
             let expected = (idx as u8).wrapping_add(0x21);
             assert!(rbuf.iter().all(|&b| b == expected));
         }
+    }
+
+    #[test]
+    fn diagnose_uring_error_provides_actionable_memlock_and_policy_messages() {
+        let err_enomem = diagnose_uring_error(
+            UringSetupStage::RegisterBuffers,
+            Some(libc::ENOMEM),
+            "cannot allocate memory",
+            64 * 1024 * 1024,
+            4,
+        );
+        let msg = err_enomem.to_string();
+        assert!(matches!(err_enomem, ZulufsError::UringUnavailable(_)));
+        assert!(
+            msg.contains("RLIMIT_MEMLOCK"),
+            "missing RLIMIT_MEMLOCK: {msg}"
+        );
+        assert!(msg.contains("CAP_IPC_LOCK"), "missing CAP_IPC_LOCK: {msg}");
+        assert!(msg.contains("64 MiB"), "missing 1x memlock size: {msg}");
+        assert!(
+            msg.contains("--portable-io"),
+            "missing fallback flag: {msg}"
+        );
+
+        let err_eperm = diagnose_uring_error(
+            UringSetupStage::RingCreate,
+            Some(libc::EPERM),
+            "operation not permitted",
+            64 * 1024 * 1024,
+            4,
+        );
+        let msg_eperm = err_eperm.to_string();
+        assert!(msg_eperm.contains("io_uring_setup"));
+        assert!(msg_eperm.contains("seccomp"));
+        assert!(msg_eperm.contains("--portable-io"));
+
+        let err_feat = diagnose_uring_error(
+            UringSetupStage::FeatureDisabled,
+            None,
+            "linux-uring feature disabled",
+            64 * 1024 * 1024,
+            4,
+        );
+        assert!(err_feat.to_string().contains("--features linux-uring"));
+        assert!(err_feat.to_string().contains("--portable-io"));
     }
 }

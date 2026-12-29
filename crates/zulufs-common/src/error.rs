@@ -156,6 +156,11 @@ pub enum ZulufsError {
     #[error("RDMA unavailable: {0}")]
     RdmaUnavailable(String),
 
+    /// Linux `io_uring` `FixedBuffers` backend is unavailable or misconfigured
+    /// (e.g., `RLIMIT_MEMLOCK`, `CAP_IPC_LOCK`, seccomp, or feature disabled).
+    #[error("io_uring unavailable: {0}")]
+    UringUnavailable(String),
+
     /// Underlying network transport connection or peer is closed / unreachable.
     #[error("transport closed: {0}")]
     TransportClosed(String),

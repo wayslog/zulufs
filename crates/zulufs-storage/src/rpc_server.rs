@@ -1733,22 +1733,19 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// that trips client `350 ms` RDMA failover (`P1-3`).
     async fn alloc_client_hop1_with_stream_pressure(
         &self,
+        pool: &zulufs_io::AlignedBufferPool,
         class: BufClass,
     ) -> Result<zulufs_io::FixedBufMut> {
-        match self.target.pool().alloc(HopChannel::ClientHop1, class) {
+        match pool.alloc(HopChannel::ClientHop1, class) {
             Ok(buf) => Ok(buf),
             Err(ZulufsError::BufferPoolExhausted { .. }) => {
                 if self.detach_pinned_stream_staging() > 0
-                    && let Ok(buf) = self.target.pool().alloc(HopChannel::ClientHop1, class)
+                    && let Ok(buf) = pool.alloc(HopChannel::ClientHop1, class)
                 {
                     return Ok(buf);
                 }
-                crate::engine::segment::alloc_with_backpressure(
-                    self.target.pool(),
-                    HopChannel::ClientHop1,
-                    class,
-                )
-                .await
+                crate::engine::segment::alloc_with_backpressure(pool, HopChannel::ClientHop1, class)
+                    .await
             }
             Err(other) => Err(other),
         }
@@ -1951,9 +1948,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 "StorageWriteChunkReq requires inline_data or rma_window".into(),
             )
         })?;
+        let slice_pool = self
+            .target
+            .pool_for_slice(self.target.slice_for_chunk(req.chunk_id))?;
         if len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
             let dst = self
-                .alloc_client_hop1_with_stream_pressure(BufClass::for_len(len)?)
+                .alloc_client_hop1_with_stream_pressure(&slice_pool, BufClass::for_len(len)?)
                 .await?;
             let filled = ctx
                 .rma
@@ -1966,7 +1966,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
         while off < req.len {
             let step = (req.len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
             let dst = self
-                .alloc_client_hop1_with_stream_pressure(BufClass::for_len(step as usize)?)
+                .alloc_client_hop1_with_stream_pressure(
+                    &slice_pool,
+                    BufClass::for_len(step as usize)?,
+                )
                 .await?;
             let filled = ctx
                 .rma
@@ -2021,7 +2024,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             if slice_len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
                 let dst = self
-                    .alloc_client_hop1_with_stream_pressure(BufClass::for_len(slice_len)?)
+                    .alloc_client_hop1_with_stream_pressure(
+                        self.target.pool(),
+                        BufClass::for_len(slice_len)?,
+                    )
                     .await?;
                 let filled = ctx
                     .rma
@@ -2034,7 +2040,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 while off < req.byte_len {
                     let step = (req.byte_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
                     let dst = self
-                        .alloc_client_hop1_with_stream_pressure(BufClass::for_len(step as usize)?)
+                        .alloc_client_hop1_with_stream_pressure(
+                            self.target.pool(),
+                            BufClass::for_len(step as usize)?,
+                        )
                         .await?;
                     let filled = ctx
                         .rma
@@ -3568,15 +3577,16 @@ mod tests {
         );
 
         // Case A: 2 MiB pinned write on single-page `AdminBg` (moved by value -> 0 extra clones).
+        let cid_a = ChunkId::new(InodeId::new(HomeShardId(0), 501).unwrap(), 0);
         let mut buf_a = target
-            .pool()
+            .pool_for_slice(target.slice_for_chunk(cid_a))
+            .unwrap()
             .alloc(HopChannel::AdminBg, BufClass::Size2M)
             .unwrap();
         buf_a[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x3A);
         let frozen_a = buf_a
             .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
             .unwrap();
-        let cid_a = ChunkId::new(InodeId::new(HomeShardId(0), 501).unwrap(), 0);
         let wreq_a =
             DurableWriteReq::new(cid_a, ChainEpoch(1), 0, Bytes::from_owner(frozen_a.clone()))
                 .with_hop_channel(HopChannel::AdminBg);
@@ -3601,8 +3611,11 @@ mod tests {
 
         // Case B: 2 concurrent 2 MiB pinned writes saturating ALL 2 pages of `ChainHop2` while
         // BOTH callers keep their `FixedBufSlice` clones alive (simulating `Mid` forwarding!).
+        let cid_b1 = ChunkId::new(InodeId::new(HomeShardId(0), 502).unwrap(), 0);
+        let cid_b2 = ChunkId::new(InodeId::new(HomeShardId(0), 503).unwrap(), 0);
         let mut buf_b1 = target
-            .pool()
+            .pool_for_slice(target.slice_for_chunk(cid_b1))
+            .unwrap()
             .alloc(HopChannel::ChainHop2, BufClass::Size2M)
             .unwrap();
         buf_b1[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x5B);
@@ -3610,16 +3623,14 @@ mod tests {
             .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
             .unwrap();
         let mut buf_b2 = target
-            .pool()
+            .pool_for_slice(target.slice_for_chunk(cid_b2))
+            .unwrap()
             .alloc(HopChannel::ChainHop2, BufClass::Size2M)
             .unwrap();
         buf_b2[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x7C);
         let frozen_b2 = buf_b2
             .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
             .unwrap();
-
-        let cid_b1 = ChunkId::new(InodeId::new(HomeShardId(0), 502).unwrap(), 0);
-        let cid_b2 = ChunkId::new(InodeId::new(HomeShardId(0), 503).unwrap(), 0);
         let wreq_b1 = DurableWriteReq::new(
             cid_b1,
             ChainEpoch(1),
@@ -4137,6 +4148,135 @@ mod tests {
         }
         for s in &servers {
             s.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn write_durable_pinned_cross_partition_slice_falls_back_safely_and_same_partition_reuses()
+     {
+        use crate::{DurableWriteReq, IoDriverMode};
+        use zulufs_common::{HomeShardId, InodeId};
+        use zulufs_io::BufferPoolConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_cfg = |mode: IoDriverMode| {
+            let mut cfg = StorageTargetConfig::miniaturized_for_test(dir.path());
+            cfg.virtual_slices = 4;
+            cfg.workers = 2;
+            cfg.io_driver_mode = mode;
+            cfg.sync_wal = false;
+            cfg.sync_data_on_write = false;
+            cfg.buffer_pool_config = BufferPoolConfig {
+                super_region_bytes: 2 * 1024 * 1024,
+                super_region_count: 12,
+                num_cores: 2,
+                quotas: None,
+            };
+            cfg
+        };
+
+        let target = match StorageTarget::open_with_kv_configured(
+            make_cfg(IoDriverMode::Auto),
+            Arc::new(MemoryEngine::new()),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(ZulufsError::UringUnavailable(_)) => StorageTarget::open_with_kv_configured(
+                make_cfg(IoDriverMode::Portable),
+                Arc::new(MemoryEngine::new()),
+            )
+            .await
+            .expect("open portable fallback target"),
+            Err(err) => panic!("open partitioned target failed: {err:?}"),
+        };
+
+        let mut slice_chunks = Vec::new();
+        let base_cid = ChunkId::new(InodeId::new(HomeShardId(0), 2001).unwrap(), 0);
+        let slice_id = target.slice_for_chunk(base_cid);
+        slice_chunks.push(base_cid);
+        for ino in 2002u64..2100 {
+            let cid = ChunkId::new(InodeId::new(HomeShardId(0), ino).unwrap(), 0);
+            if target.slice_for_chunk(cid) == slice_id {
+                slice_chunks.push(cid);
+                if slice_chunks.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(slice_chunks.len(), 4);
+
+        let owner_pool = target.pool_for_slice(slice_id).expect("pool_for_slice");
+        let w = owner_pool
+            .bound_partition()
+            .expect("partitioned target must bind slice pool");
+        let other_w = 1 - w;
+        let other_pool = target
+            .pool()
+            .partition_handle(other_w)
+            .expect("other partition handle");
+        assert_eq!(other_pool.bound_partition(), Some(other_w));
+
+        let cases = [
+            (
+                slice_chunks[0],
+                &owner_pool,
+                BufClass::Size256K,
+                256 * 1024usize,
+                0x31u8,
+                "same-partition SubSlot256K",
+            ),
+            (
+                slice_chunks[1],
+                &owner_pool,
+                BufClass::Size2M,
+                zulufs_common::SUBBLOCK_SIZE_BYTES,
+                0x32u8,
+                "same-partition Medium2M",
+            ),
+            (
+                slice_chunks[2],
+                &other_pool,
+                BufClass::Size256K,
+                256 * 1024usize,
+                0x41u8,
+                "cross-partition SubSlot256K",
+            ),
+            (
+                slice_chunks[3],
+                &other_pool,
+                BufClass::Size2M,
+                zulufs_common::SUBBLOCK_SIZE_BYTES,
+                0x42u8,
+                "cross-partition Medium2M",
+            ),
+        ];
+
+        for (cid, pool, class, len, fill, label) in cases {
+            let mut buf = pool.alloc(HopChannel::ClientHop1, class).unwrap();
+            buf[..len].fill(fill);
+            let frozen = buf.freeze_len(len).unwrap();
+            let req =
+                DurableWriteReq::new(cid, ChainEpoch(1), 0, Bytes::from_owner(frozen.clone()))
+                    .with_hop_channel(HopChannel::ClientHop1);
+            target
+                .write_durable_pinned(req, Some(frozen))
+                .await
+                .unwrap_or_else(|e| panic!("{label} write_durable_pinned failed: {e:?}"));
+
+            let rd = target
+                .read_range(ReadRangeReq {
+                    chunk_id: cid,
+                    offset: 0,
+                    len: len as u32,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{label} read_range failed: {e:?}"));
+            assert_eq!(rd.data.len(), len, "{label} read length mismatch");
+            assert!(
+                rd.data.iter().all(|&b| b == fill),
+                "{label} read payload mismatch"
+            );
         }
     }
 }

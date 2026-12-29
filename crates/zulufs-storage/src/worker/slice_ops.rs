@@ -17,7 +17,7 @@ use crate::engine::slot_allocator::{
     AllocIntent, NewlyCreatedSegment, UNITS_2M_PER_SLAB, coalesce_extent_runs, expand_extent_runs,
 };
 use crate::worker::slice_state::{
-    PendingReclaim, ScopedChunkId, SliceRuntime, SliceState, TargetShared, align_up_4k,
+    LocalSlice, PendingReclaim, ScopedChunkId, SliceState, WorkerIoEnv, align_up_4k,
     collect_meta_reclaims, collect_slot_reclaims, register_meta_owners,
     replace_unit_in_extent_runs, resolve_subblock_unit, subblock_valid_len,
     subslot_256k_data_offset, unit_2m_data_offset,
@@ -29,8 +29,8 @@ use crate::worker::types::{EvacuationReport, TruncateChunkReq, TruncateChunkResp
 /// `active_dma_pins == 0`. When `cutoff_truncate_seq` is `Some(cutoff)`, deletion executes
 /// atomically inside `slice.state.lock()` ONLY if `meta.truncate_seq < cutoff`.
 pub(crate) async fn delete_chunk_if_seq_lt<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     cutoff_truncate_seq: Option<u32>,
@@ -190,8 +190,8 @@ pub(crate) async fn delete_chunk_if_seq_lt<K: KvEngine>(
 
 /// Marks `(chain_id, chunk_id)` with `CHUNK_STATE_REDIRECTED_TOMBSTONE` pointing to `new_chain_id`.
 pub(crate) async fn tombstone_redirected_chunk<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     new_chain_id: ChainId,
@@ -364,7 +364,7 @@ pub(crate) async fn tombstone_redirected_chunk<K: KvEngine>(
 /// and `commit_clean_up_to` for `DirtyOpKind::Truncate`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
-    shared: &TargetShared<K>,
+    shared: &WorkerIoEnv<K>,
     state: &mut SliceState,
     batch: &mut K::Batch,
     chain_id: ChainId,
@@ -442,6 +442,9 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
             alloc_deltas.extend(alloc.deltas);
             new_segments.extend(alloc.new_segments);
 
+            let seg = shared
+                .get_or_open_segment(state, alloc.addr.segment_id, hop)
+                .await?;
             let aligned = align_up_4k(new_len as usize);
             let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
             buf[..aligned].fill(0);
@@ -449,9 +452,6 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
             buf[..copy_n].copy_from_slice(&bytes[..copy_n]);
             let crcs = compute_subblock_crc_vec(&buf[..aligned]);
             let slice_buf = buf.freeze_len(aligned)?;
-            let seg = shared
-                .get_or_open_segment(state, alloc.addr.segment_id)
-                .await?;
             seg.write_blocks_with_crcs(
                 &shared.pool,
                 hop,
@@ -487,7 +487,10 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
                 new_segments.extend(alloc.new_segments);
                 let aligned = align_up_4k(new_len as usize);
                 let old_seg = shared
-                    .get_or_open_segment(state, old_addr.segment_id)
+                    .get_or_open_segment(state, old_addr.segment_id, hop)
+                    .await?;
+                let new_seg = shared
+                    .get_or_open_segment(state, alloc.addr.segment_id, hop)
                     .await?;
                 let rbuf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
                 let mut rbuf = old_seg
@@ -496,9 +499,6 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
                 rbuf[new_len as usize..aligned].fill(0);
                 let crcs = compute_subblock_crc_vec(&rbuf[..aligned]);
                 let wslice = rbuf.freeze_len(aligned)?;
-                let new_seg = shared
-                    .get_or_open_segment(state, alloc.addr.segment_id)
-                    .await?;
                 new_seg
                     .write_blocks_with_crcs(
                         &shared.pool,
@@ -537,7 +537,8 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
                 new_segments.extend(alloc.new_segments);
                 let (new_seg_id, new_unit_2m) = alloc.units[0];
                 let aligned = align_up_4k(off_in_sb);
-                let old_seg = shared.get_or_open_segment(state, old_seg_id).await?;
+                let old_seg = shared.get_or_open_segment(state, old_seg_id, hop).await?;
+                let new_seg = shared.get_or_open_segment(state, new_seg_id, hop).await?;
                 let rbuf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
                 let mut rbuf = old_seg
                     .read_blocks_verified(unit_2m_data_offset(old_unit_2m), rbuf, aligned)
@@ -545,7 +546,6 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
                 rbuf[off_in_sb..aligned].fill(0);
                 let crcs = compute_subblock_crc_vec(&rbuf[..aligned]);
                 let wslice = rbuf.freeze_len(aligned)?;
-                let new_seg = shared.get_or_open_segment(state, new_seg_id).await?;
                 new_seg
                     .write_blocks_with_crcs(
                         &shared.pool,
@@ -652,8 +652,8 @@ pub(crate) async fn apply_truncate_in_batch<K: KvEngine>(
 
 /// Shrinks `(chain_id, req.chunk_id)` to `req.new_len` without ever invoking hole-punching (`ADR-0009`).
 pub(crate) async fn truncate_chunk<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     req: TruncateChunkReq,
 ) -> Result<TruncateChunkResp> {
@@ -820,8 +820,8 @@ pub(crate) async fn truncate_chunk<K: KvEngine>(
 /// `AllocIntent::CowTurnover`), atomically updates `LocalChunkMeta` + `SliceSegMeta`, and reclaims
 /// contiguous `64 MiB` slabs!
 pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     max_slabs: usize,
 ) -> Result<EvacuationReport> {
     if max_slabs == 0 {
@@ -1048,8 +1048,8 @@ pub(crate) async fn evacuate_sparse_slabs_in_slice<K: KvEngine>(
 
 #[allow(clippy::too_many_arguments)]
 async fn relocate_slot_and_commit<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     state: &mut SliceState,
     scoped: ScopedChunkId,
     meta: &LocalChunkMeta,
@@ -1061,8 +1061,12 @@ async fn relocate_slot_and_commit<K: KvEngine>(
 ) -> Result<()> {
     let (chain_id, cid) = scoped;
     let commit_res: Result<()> = async {
-        let src_seg = shared.get_or_open_segment(state, src_seg_id).await?;
-        let dst_seg = shared.get_or_open_segment(state, dst_seg_id).await?;
+        let src_seg = shared
+            .get_or_open_segment(state, src_seg_id, HopChannel::AdminBg)
+            .await?;
+        let dst_seg = shared
+            .get_or_open_segment(state, dst_seg_id, HopChannel::AdminBg)
+            .await?;
         let buf = shared.pool.alloc_for_len(HopChannel::AdminBg, copy_len)?;
         let buf = src_seg.read_blocks_verified(src_off, buf, copy_len).await?;
         let crcs = compute_subblock_crc_vec(&buf[..copy_len]);
@@ -1113,8 +1117,8 @@ async fn relocate_slot_and_commit<K: KvEngine>(
 /// retaining stale tail bytes or failing on equal `truncate_seq`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn install_full_chunk_snapshot<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     committed_version: ChunkVersion,
@@ -1227,15 +1231,15 @@ pub(crate) async fn install_full_chunk_snapshot<K: KvEngine>(
         // R5 P1-1: Guard ALL fallible steps (`pool.alloc`, `get_or_open_segment`, NVMe write)
         // so any error rolls back `seg_deltas`, `new_segments`, and `state.segments` cleanly!
         let write_256k_res: Result<()> = async {
+            let seg = shared
+                .get_or_open_segment(&mut state, alloc.addr.segment_id, hop)
+                .await?;
             let aligned = align_up_4k(bytes.len()).max(CRC_BLOCK_SIZE_BYTES);
             let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
             buf[..aligned].fill(0);
             buf[..bytes.len()].copy_from_slice(bytes);
             let crcs = compute_subblock_crc_vec(&buf[..aligned]);
             let wslice = buf.freeze_len(aligned)?;
-            let seg = shared
-                .get_or_open_segment(&mut state, alloc.addr.segment_id)
-                .await?;
             seg.write_blocks_with_crcs(
                 &shared.pool,
                 hop,
@@ -1292,13 +1296,13 @@ pub(crate) async fn install_full_chunk_snapshot<K: KvEngine>(
                 seg_deltas.extend(alloc.deltas);
                 new_segments.extend(alloc.new_segments);
                 let (seg_id, unit_2m) = alloc.units[0];
+                let seg = shared.get_or_open_segment(&mut state, seg_id, hop).await?;
                 let aligned = align_up_4k(sb_bytes.len()).max(CRC_BLOCK_SIZE_BYTES);
                 let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
                 buf[..aligned].fill(0);
                 buf[..sb_bytes.len()].copy_from_slice(sb_bytes);
                 let crcs = compute_subblock_crc_vec(&buf[..aligned]);
                 let wslice = buf.freeze_len(aligned)?;
-                let seg = shared.get_or_open_segment(&mut state, seg_id).await?;
                 seg.write_blocks_with_crcs(
                     &shared.pool,
                     hop,

@@ -16,7 +16,7 @@ use zulufs_kv::KvEngine;
 
 use crate::engine::meta_store::{EphemeralEntryMeta, EphemeralKey};
 use crate::worker::slice_state::{
-    SliceRuntime, TargetShared, align_up_4k, resolve_subblock_unit, subslot_256k_data_offset,
+    LocalSlice, WorkerIoEnv, align_up_4k, resolve_subblock_unit, subslot_256k_data_offset,
     unit_2m_data_offset, validate_chunk_range,
 };
 use crate::worker::types::{
@@ -32,8 +32,8 @@ const MAX_EPOCH_READ_RETRIES: usize = 3;
 /// `SubSlot256K`, `Medium2M`, and `Large64M`), strictly masked against `(logical_byte_len,
 /// subblock_valid_bitmap)` and verified against in-RAM `4 KiB` `CRC32C`s.
 pub(crate) async fn read_range_pinned<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     req: ReadRangeReq,
     min_valid_truncate_seq: u32,
@@ -52,8 +52,8 @@ pub(crate) async fn read_range_pinned<K: KvEngine>(
 }
 
 async fn read_range_pinned_impl<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     req: ReadRangeReq,
     min_valid_truncate_seq: u32,
@@ -156,7 +156,9 @@ async fn read_range_pinned_impl<K: KvEngine>(
 
             let seg = {
                 let mut st = slice.state.lock().await;
-                shared.get_or_open_segment(&mut st, addr.segment_id).await?
+                shared
+                    .get_or_open_segment(&mut st, addr.segment_id, hop)
+                    .await?
             };
             let rbuf = crate::engine::segment::alloc_with_backpressure(
                 &shared.pool,
@@ -213,7 +215,7 @@ async fn read_range_pinned_impl<K: KvEngine>(
 
                 let seg = {
                     let mut st = slice.state.lock().await;
-                    shared.get_or_open_segment(&mut st, seg_id).await?
+                    shared.get_or_open_segment(&mut st, seg_id, hop).await?
                 };
                 let rbuf = match crate::engine::segment::alloc_with_backpressure(
                     &shared.pool,
@@ -292,8 +294,8 @@ async fn read_range_pinned_impl<K: KvEngine>(
 /// strictly masked against `(logical_byte_len, subblock_valid_bitmap)` and verified against
 /// in-RAM `4 KiB` `CRC32C`s (`1.0x` single-I/O disk reads) or `TinyKvHeader` CRCs.
 pub(crate) async fn read_range<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     req: ReadRangeReq,
     min_valid_truncate_seq: u32,
@@ -315,8 +317,8 @@ pub(crate) async fn read_range<K: KvEngine>(
 /// Snapshots `chunk_mutation_epoch`, reads `LocalChunkMeta` (sync `Poll::Ready` on `BlockCache` hit,
 /// async on cold SST miss), and re-verifies `epoch == epoch_before` before incrementing `active_dma_pins`.
 pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: zulufs_common::ChunkId,
 ) -> Result<(zulufs_common::LocalChunkMeta, ChunkDmaReadLease)> {
@@ -380,8 +382,8 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
 ///
 /// Both paths incur `0` `RocksDB` WAL writes and store a whole-block `xxh3_64` anti-`NaN` digest.
 pub(crate) async fn write_ephemeral<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     req: EphemeralWriteReq,
 ) -> Result<EphemeralWriteResp> {
     if req.data.is_empty() {
@@ -535,8 +537,8 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
 /// Reads an `Ephemeral1NoFsync` block (`Fifo4K` or `Slot2M64M`) and verifies its whole-block
 /// `xxh3_64` anti-`NaN` digest (`CacheMiss` on `ChunkKv`, `EIO` error on `PosixScratch`).
 pub(crate) async fn read_ephemeral<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     req: EphemeralReadReq,
 ) -> Result<EphemeralReadOutcome> {
     match read_ephemeral_pinned(shared, slice, req).await? {
@@ -549,8 +551,8 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
 }
 
 pub(crate) async fn read_ephemeral_pinned<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     req: EphemeralReadReq,
 ) -> Result<PinnedEphemeralReadOutcome> {
     let (file, entry) = {
@@ -676,8 +678,8 @@ pub(crate) async fn read_ephemeral_pinned<K: KvEngine>(
 
 /// Deletes an ephemeral block (`Fifo4K` or `Slot2M64M`) from RAM allocators and `ephemeral_meta` CF.
 pub(crate) async fn delete_ephemeral<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     key: EphemeralKey,
 ) -> Result<bool> {
     let existed = {

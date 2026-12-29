@@ -641,6 +641,48 @@ impl BitmapVerifyReport {
     }
 }
 
+/// Active I/O backend reported by an opened [`crate::StorageTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActiveIoBackend {
+    /// Per-worker pinned Linux `io_uring` `FixedBuffers` reactors (`1x` `RLIMIT_MEMLOCK`).
+    LinuxUringFixedBuffers,
+    /// Portable bounded-thread-pool `pread`/`pwrite` backend.
+    Portable,
+}
+
+impl ActiveIoBackend {
+    /// Human-readable short identifier for CLI/telemetry output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxUringFixedBuffers => "linux-io-uring-fixed-buffers",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+/// Runtime telemetry for one core-pinned single-threaded slice worker (`0..W`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRuntimeInfo {
+    pub worker_id: usize,
+    pub pinned_core_id: Option<usize>,
+    pub owned_slices: Vec<SliceId>,
+    pub registered_memlock_bytes: usize,
+    pub registered_iovec_count: usize,
+    pub io_backend: ActiveIoBackend,
+}
+
+/// Diagnostic probe proving which dedicated OS thread executes a virtual slice (`M:1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceWorkerOwnership {
+    pub slice_id: SliceId,
+    pub worker_id: usize,
+    pub thread_worker_id: usize,
+    pub pinned_core_id: Option<usize>,
+    pub thread_id_hash: u64,
+    pub io_backend: ActiveIoBackend,
+}
+
 /// Startup recovery timings and counts recorded when opening a [`crate::StorageTarget`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryStats {

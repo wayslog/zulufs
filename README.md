@@ -251,6 +251,9 @@ zulufs-storage init --data-dir /mnt/nvme0/zulufs --workers 4
 zulufs-storage inspect --data-dir /mnt/nvme0/zulufs --json
 
 # 3. 启动 Storage Target RPC 服务并向 PlacementGroup 发送心跳续租
+#    - Linux 生产环境默认以每 worker 绑核单线程 `io_uring` `FixedBuffers` 反应器启动（1x 分片 RLIMIT_MEMLOCK），
+#      若宿主机 RLIMIT_MEMLOCK / CAP_IPC_LOCK / seccomp 未正确配置则立即失败并输出诊断，不静默降级；
+#    - 如需在受限容器/非 io_uring 环境下显式降级为 portable pread/pwrite 线程池，请追加 `--portable-io`。
 zulufs-storage serve \
   --data-dir /mnt/nvme0/zulufs \
   --target-id 1 \
@@ -449,6 +452,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 
 # 3. Linux 额外特性 Clippy（在 Linux 环境运行）
 cargo clippy -p zulufs-io --features linux-uring --all-targets -- -D warnings
+cargo clippy -p zulufs-storage --features linux-uring --all-targets -- -D warnings
 cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
@@ -470,7 +474,7 @@ cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
   - 执行架构红线与 L0–L4 Cargo DAG 门禁（`zulufs-fd-holder` `< 300` 行且纯 `libc`、`zulufs-common` 零 FFI/运行时依赖、`zulufs-usrbio --no-default-features` 与 `zulufs-py` 轻量依赖树、核心热路径 crate 与 `bindings/zulufs-py` 零 `serde_json` 依赖校验、禁止标识符扫描）；
   - 运行默认 + `linux-uring` + `rdma` + `jemalloc` + `--no-default-features` + `zulufs-py` 全特性 `clippy -D warnings` 与 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`；
   - 编译全部 6 个二进制并执行 CLI `--help` / `zulufs-csi render-manifests` 冒烟检查；
-  - 运行全量 `cargo test --workspace`、`zulufs-cli --no-default-features --test codec_bench_tests`、`zulufs-io --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
+  - 运行全量 `cargo test --workspace`、`zulufs-cli --no-default-features --test codec_bench_tests`、`zulufs-io --features linux-uring`、`zulufs-storage --features linux-uring`、`zulufs-cli --features linux-uring`、`zulufs-transport --features rdma` 以及 Python SDK `maturin develop` + `pytest`。
 - **`rust-macos` (`macos-latest`)**：
   - 运行 Workspace、轻量 `zulufs-usrbio` 与 `bindings/zulufs-py` 的 `clippy -D warnings`；
   - 编译全部 6 个二进制并执行 `cargo test --workspace` 及 Python SDK `pytest`。
@@ -491,8 +495,9 @@ cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 2. **`zulufs-storage serve` 必须配置 `--meta-addrs` 与跨主机副本拓扑**
    - 若省略 `--meta-addrs`，存储节点的 `Target Lease` 将始终处于过期状态，所有 `Read-Any` 读请求都会被安全拒绝以防止网络分区下的脑裂脏读。
    - 默认 `PlacementConfig` 副本数为 `3`，生产集群至少需要注册 3 个具备不同 `--host-id` 的活跃 `Storage Target` 才能正常分配新的三副本 `CRAQ Chain`。
-3. **RDMA 锁页内存限制（`RLIMIT_MEMLOCK`）与软 RDMA 验证**
-   - 启用 `--features rdma` 时，`AlignedBufferPool`（`64 MiB` Super-Region）与 `Tier-0 DRAM Ring` 需要注册 RDMA Memory Region（`ibv_reg_mr`）。请在宿主机/systemd/容器中配置 `ulimit -l unlimited`（或 systemd `LimitMEMLOCK=infinity`、K8s `CAP_IPC_LOCK`），否则可能因锁页配额不足导致 MR 注册失败。
+3. **`io_uring` `FixedBuffers` 与 RDMA 锁页内存限制（`RLIMIT_MEMLOCK`）**
+   - Linux 下 `zulufs-storage serve`（需 `--features linux-uring`）默认启动 `W` 个绑核单线程切片 worker，每个 worker 独占其 `M:1` 虚拟切片及独立 `io_uring` `FixedBuffers` 环；`AlignedBufferPool` Super-Region 按 worker 互斥分片注册，总 `RLIMIT_MEMLOCK` 保持 `1x` 缓冲池容量（而非 `W × pool_size`）。
+   - 启用 `--features linux-uring` 或 `--features rdma` 时，请在宿主机/systemd/容器中配置 `ulimit -l unlimited`（或 systemd `LimitMEMLOCK=infinity`、K8s `CAP_IPC_LOCK`），否则 `io_uring_setup` / `IORING_REGISTER_BUFFERS` 会因 `ENOMEM` / `EPERM` 立即失败（可按需传入 `--portable-io` 显式降级为 portable I/O）。
    - 无物理 RoCEv2 / InfiniBand 网卡时，可在 Linux 测试机上通过 `modprobe rdma_rxe`（或 `siw`）与 `rdma link add` 启用软 RDMA 运行 `cargo test -p zulufs-transport --features rdma`。
 4. **`/dev/shm` 容量规划与容器 IPC 隔离**
    - 每个 `USRBIO Session` 会在 `/dev/shm` 分配独立共享内存环与读写 Slab，并在 `SCM_RIGHTS` 传递 FD 后立即 `unlink`。Kubernetes 容器内运行 `zulufs-mount` 或业务 Pod 时，请确保 `/dev/shm`（`emptyDir.medium: Memory`）容量充足；**无需**开启不安全的宿主机 `hostIPC: true`，仅通过挂载 `usrbio.sock` UNIX 域套接字即可安全传递描述符。
