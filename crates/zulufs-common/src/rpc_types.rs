@@ -1718,6 +1718,7 @@ pub struct GetDirMetaReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetDirMetaResp {
     pub dir_meta: DirMeta,
+    pub parent_gen: u64,
 }
 
 /// Explicitly pre-shards an empty directory across `shard_ids` (`K = 2^k`) (`0x0321`).
@@ -1793,6 +1794,8 @@ pub enum CrossShardOutboxOp {
         dir_ino: InodeId,
         new_parent: InodeId,
         expected_old_parent: Option<InodeId>,
+        src_parent: Option<InodeId>,
+        observed_parent_gen: Option<u64>,
     },
     UpdateDirPartitionTable {
         dir_ino: InodeId,
@@ -1954,6 +1957,16 @@ pub struct ListInodesResp {
     pub graveyard_inodes: Vec<InodeId>,
 }
 
+/// Verified `FreezeEmptyPartition` lease metadata passed into `CrossShardRenameAction::InstallDst`
+/// when overwriting an existing empty directory across shards/partitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwrittenDirFreeze {
+    pub ov_ino: InodeId,
+    pub partition_shards: Vec<HomeShardId>,
+    pub expected_partitions: Vec<DirectoryPartitionRange>,
+    pub freeze_expires_at_ms: u64,
+}
+
 /// Cross-shard rename helper RPC (`0x032F`): installs/removes a single dentry idempotently by `intent_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CrossShardRenameAction {
@@ -1962,6 +1975,7 @@ pub enum CrossShardRenameAction {
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+        overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
     },
     RemoveSrc {
         intent_id: u64,

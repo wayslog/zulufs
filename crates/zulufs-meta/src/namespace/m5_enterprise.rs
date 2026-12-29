@@ -649,6 +649,35 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     stage_dir_quota(cfs, batch, quota)
 }
 
+/// Loads the monotonic `parent_ino` generation counter (`b"PG/{dir_ino}"`) on `dir_ino.home_shard()`.
+pub(crate) async fn load_dir_parent_gen<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    dir_ino: InodeId,
+) -> Result<u64> {
+    let key = encode_ino_key3(b"PG/", dir_ino);
+    match kv.get(cfs.state_cf, &key).await? {
+        Some(raw) if raw.len() == 8 => Ok(u64::from_be_bytes(raw[0..8].try_into().expect("8"))),
+        Some(raw) => zulufs_common::decode_compact(&raw),
+        None => Ok(0),
+    }
+}
+
+/// Stages an updated monotonic `parent_ino` generation counter (`b"PG/{dir_ino}"`).
+#[inline]
+pub(crate) fn stage_dir_parent_gen<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    dir_ino: InodeId,
+    parent_gen: u64,
+) {
+    batch.put(
+        cfs.state_cf,
+        &encode_ino_key3(b"PG/", dir_ino),
+        &parent_gen.to_be_bytes(),
+    );
+}
+
 /// Retires a deleted empty directory on `dir_ino.home_shard()` (or drops a remote empty split
 /// partition on non-home shards), cleaning up any attached `DirQuota`/`QuotaRootLedger` records and
 /// crediting `(0, -1)` strictly against `dir_attr.quota_root_ino` on `dir_ino.home_shard()`.
@@ -676,6 +705,7 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DA/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DP/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DH/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"PG/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
     if dir_ino.home_shard() == self_shard {
@@ -1566,12 +1596,31 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             dir_ino,
             new_parent,
             expected_old_parent,
+            src_parent,
+            observed_parent_gen,
         } => {
-            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
-                && expected_old_parent.is_none_or(|exp| dm.parent_ino == exp)
-            {
-                dm.parent_ino = new_parent;
-                fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+                let cur_gen = load_dir_parent_gen(kv, cfs, dir_ino).await?;
+                let can_apply = match observed_parent_gen {
+                    Some(obs_gen) => {
+                        let obs_parent = expected_old_parent.or(src_parent);
+                        let direct_match =
+                            cur_gen == obs_gen && obs_parent.is_none_or(|op| dm.parent_ino == op);
+                        let crash_recovery_match = match (obs_parent, src_parent) {
+                            (Some(op), Some(sp)) if op != sp => {
+                                cur_gen == obs_gen.saturating_add(1) && dm.parent_ino == sp
+                            }
+                            _ => false,
+                        };
+                        direct_match || crash_recovery_match
+                    }
+                    None => expected_old_parent.is_none_or(|exp| dm.parent_ino == exp),
+                };
+                if can_apply {
+                    dm.parent_ino = new_parent;
+                    fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                    stage_dir_parent_gen(cfs, batch, dir_ino, cur_gen.saturating_add(1));
+                }
             }
         }
         CrossShardOutboxOp::UpdateDirPartitionTable {
@@ -2189,6 +2238,7 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
     batch: &mut K::Batch,
     req: RestoreTrashReq,
     ts_ms: u64,
+    now_ns: i64,
 ) -> Result<Vec<u8>> {
     let key = encode_u64_key(b"H/", req.op_id);
     let raw = kv
@@ -2222,6 +2272,13 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
     fsm.stage_dentry(cfs, batch, rec.original_parent, &rec.original_name, &dentry);
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(1);
     fsm.stage_dir_meta(cfs, batch, rec.original_parent, &dm)?;
+    if rec.original_parent.home_shard() == fsm.config().home_shard
+        && let Some(mut pattr) = fsm.load_inode(kv, cfs, rec.original_parent).await?
+    {
+        pattr.mtime_ns = now_ns;
+        pattr.ctime_ns = now_ns;
+        fsm.stage_inode(cfs, batch, &pattr)?;
+    }
     batch.delete(cfs.state_cf, &key);
     batch.delete(
         cfs.state_cf,

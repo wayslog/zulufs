@@ -51,6 +51,8 @@ pub const PREFIX_ABORTED_SPLIT_EPOCHS: &[u8] = b"DA/";
 pub const PREFIX_HOME_DISPLACED_PARTITIONS: &[u8] = b"DP/";
 /// Pending out-of-order cascading split abort epoch watermarks on `dir_ino.home_shard()` (`b"DH/{dir_ino_be8}"`).
 pub const PREFIX_HOME_PENDING_SPLIT_ABORTS: &[u8] = b"DH/";
+/// Monotonic directory `parent_ino` generation counter on `dir_ino.home_shard()` (`b"PG/{dir_ino_be8}"`).
+pub const PREFIX_DIR_PARENT_GEN: &[u8] = b"PG/";
 /// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
 pub const PREFIX_QUOTA_LEDGER: &[u8] = b"KL/";
 /// Persisted remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).
@@ -220,6 +222,8 @@ pub struct RenameIntentRecord {
     pub moved_inode: InodeId,
     pub moved_file_type: zulufs_common::FileType,
     pub expires_at_ms: u64,
+    pub observed_parent: Option<InodeId>,
+    pub observed_parent_gen: Option<u64>,
 }
 
 /// Persisted short-lease cross-shard `LinkIntent` (`b"ML/{intent_id}"`, `ADR-0013`).
@@ -445,6 +449,7 @@ pub enum NamespaceCmd {
     Unlink {
         req: UnlinkReq,
         trash_retention_ms: u64,
+        resolved_for_inode: Option<InodeId>,
         resolved_quota_root_ino: Option<InodeId>,
         resolved_quota_bytes: Option<u64>,
     },
@@ -502,6 +507,7 @@ pub enum NamespaceCmd {
     RecordRenameIntent(RenameIntentRecord),
     ClearRenameIntent {
         intent_id: u64,
+        stage_parent_update_outbox: bool,
     },
     /// Unlinks an already-verified-empty split directory from its parent and enqueues
     /// `CrossShardOutboxOp::DropEmptyPartition` for all `K` partition shards.

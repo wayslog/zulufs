@@ -16,8 +16,9 @@ use zulufs_kv::{
 use crate::namespace::dir_partition::validate_partition_writable;
 use crate::namespace::fsm::{NamespaceFsm, aligned_chunks_ceil, validate_name};
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached,
-    retire_deleted_directory, retired_quota_bytes, stage_outbox_item, stage_trash_move,
+    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached, load_dir_parent_gen,
+    retire_deleted_directory, retired_quota_bytes, stage_dir_parent_gen, stage_outbox_item,
+    stage_trash_move,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -233,6 +234,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     batch: &mut K::Batch,
     req: UnlinkReq,
     trash_retention_ms: u64,
+    resolved_for_inode: Option<InodeId>,
     resolved_quota_root_ino: Option<InodeId>,
     resolved_quota_bytes: Option<u64>,
     ts_ms: u64,
@@ -268,23 +270,21 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         } else {
             None
         };
-        let qroot = if let Some(ref a) = local_attr {
-            a.quota_root_ino
-        } else if resolved_quota_bytes.is_some() {
-            resolved_quota_root_ino
-        } else {
-            parent_dm.quota_root_ino
-        };
-        let qbytes = local_attr.as_ref().map_or_else(
-            || resolved_quota_bytes.unwrap_or(0),
-            |a| {
+        let resolved_matches = resolved_for_inode == Some(entry.inode_id);
+        let (qroot, qbytes) = if let Some(ref a) = local_attr {
+            (
+                a.quota_root_ino,
                 if a.file_type == FileType::Regular {
                     a.size
                 } else {
                     0
-                }
-            },
-        );
+                },
+            )
+        } else if resolved_matches && let Some(bytes) = resolved_quota_bytes {
+            (resolved_quota_root_ino, bytes)
+        } else {
+            (parent_dm.quota_root_ino, 0)
+        };
         let mut counters = fsm.load_counters(kv, cfs).await?;
         let expires_at_ms = ts_ms.saturating_add(trash_retention_ms);
         let _ = stage_trash_move(
@@ -481,7 +481,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         ));
     }
 
-    // O(depth) ancestor cycle check for directory rename via `DirMeta.parent_ino`.
+    // O(depth) ancestor cycle check for directory rename via authoritative home-shard `DirMeta.parent_ino`.
     if src_attr.file_type == FileType::Directory {
         let mut cursor = req.dst_parent;
         let mut reached_root = false;
@@ -495,10 +495,17 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 reached_root = true;
                 break;
             }
-            let Some(dm) = fsm.load_dir_meta(kv, cfs, cursor).await? else {
-                reached_root = true;
-                break;
-            };
+            if cursor.home_shard() != self_shard {
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: dp_dm.max_partition_epoch().saturating_add(1),
+                    actual: dp_dm.max_partition_epoch(),
+                });
+            }
+            let dm = fsm.load_dir_meta(kv, cfs, cursor).await?.ok_or_else(|| {
+                ZulufsError::EntryNotFound(format!(
+                    "ancestor dir {cursor:?} missing during rename cycle check"
+                ))
+            })?;
             if dm.parent_ino == cursor {
                 reached_root = true;
                 break;
@@ -527,11 +534,38 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         match (src_attr.file_type, dst_attr.file_type) {
             (FileType::Directory, FileType::Directory) => {
                 let dst_dm = fsm.load_dir_meta(kv, cfs, de.inode_id).await?;
-                if dst_dm
-                    .as_ref()
-                    .is_some_and(|d| d.local_dentry_count > 0 || d.partitions.len() > 1)
+                if let Some(ref d) = dst_dm
+                    && d.local_dentry_count > 0
                 {
                     return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
+                }
+                if kv
+                    .get(cfs.state_cf, &encode_ino_key(b"W/", de.inode_id))
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::Busy(
+                        "target directory has an unretired split intent".into(),
+                    ));
+                }
+                if let Some(ref d) = dst_dm {
+                    if (d.deleting && ts_ms < d.freeze_lease_expires_ms)
+                        || (d.frozen_subrange.is_some() && ts_ms < d.freeze_lease_expires_ms)
+                        || ((d.installing_subrange.is_some() || d.staging_partition.is_some())
+                            && ts_ms < d.installing_expires_ms)
+                    {
+                        return Err(ZulufsError::Busy(
+                            "target directory is frozen, splitting, or deleting".into(),
+                        ));
+                    }
+                    if d.partitions.len() > 1
+                        || d.partitions.iter().any(|p| p.owner_shard != self_shard)
+                    {
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: dp_dm.max_partition_epoch().saturating_add(1),
+                            actual: dp_dm.max_partition_epoch(),
+                        });
+                    }
                 }
                 let _ = dst_attr;
                 retire_deleted_directory(fsm, kv, cfs, batch, counters, quota_cache, de.inode_id)
@@ -615,7 +649,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         if dst_existed {
             sp_dm.local_dentry_count = sp_dm.local_dentry_count.saturating_sub(1);
             if replaced_dir && let Some(ref mut p_attr) = sp_attr {
-                p_attr.nlink = p_attr.nlink.saturating_sub(1);
+                p_attr.nlink = p_attr.nlink.saturating_sub(1).max(2);
             }
         }
         if let Some(ref mut p_attr) = sp_attr {
@@ -630,6 +664,10 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         {
             moved_dm.parent_ino = req.dst_parent;
             fsm.stage_dir_meta(cfs, batch, src_entry.inode_id, &moved_dm)?;
+            let next_gen = load_dir_parent_gen(kv, cfs, src_entry.inode_id)
+                .await?
+                .saturating_add(1);
+            stage_dir_parent_gen(cfs, batch, src_entry.inode_id, next_gen);
         }
         fsm.stage_dir_meta(cfs, batch, req.src_parent, &sp_dm)?;
     } else {
@@ -639,14 +677,20 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         }
         if src_attr.file_type == FileType::Directory {
             if let Some(ref mut sa) = sp_attr {
-                sa.nlink = sa.nlink.saturating_sub(1);
+                sa.nlink = sa.nlink.saturating_sub(1).max(2);
             }
             if !replaced_dir && let Some(ref mut da) = dp_attr {
                 da.nlink = da.nlink.saturating_add(1);
             }
-            if let Some(mut moved_dm) = fsm.load_dir_meta(kv, cfs, src_entry.inode_id).await? {
+            if src_entry.inode_id.home_shard() == self_shard
+                && let Some(mut moved_dm) = fsm.load_dir_meta(kv, cfs, src_entry.inode_id).await?
+            {
                 moved_dm.parent_ino = req.dst_parent;
                 fsm.stage_dir_meta(cfs, batch, src_entry.inode_id, &moved_dm)?;
+                let next_gen = load_dir_parent_gen(kv, cfs, src_entry.inode_id)
+                    .await?
+                    .saturating_add(1);
+                stage_dir_parent_gen(cfs, batch, src_entry.inode_id, next_gen);
             }
         }
         if let Some(ref mut sa) = sp_attr {
@@ -1366,6 +1410,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let tmp_dm = fsm
                 .load_existing_parent_dir_meta(kv, cfs, req.tmp_parent)
                 .await?;
+            let tmp_max_epoch = tmp_dm.max_partition_epoch();
             validate_partition_writable(fsm.config().home_shard, &tmp_dm, src_h16, ts_ms)?;
             let dst_dm = if req.dst_parent == req.tmp_parent {
                 tmp_dm
@@ -1378,6 +1423,12 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .get_dentry(cfs.dir_cf, req.tmp_parent, src_h16, req.tmp_name.as_bytes())
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
+            if src_entry.inode_id.home_shard() != fsm.config().home_shard {
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: tmp_max_epoch.saturating_add(1),
+                    actual: tmp_max_epoch,
+                });
+            }
             let mut attr = fsm
                 .load_inode(kv, cfs, src_entry.inode_id)
                 .await?

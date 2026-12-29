@@ -22,6 +22,8 @@ use crate::namespace::m5_enterprise::{
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
 
+pub(crate) const RENAME_OV_TARGET_MISMATCH_PREFIX: &str = "RENAME_OV_TARGET_MISMATCH:";
+
 /// Validates that `self_shard` owns `hash16` inside `dm`, and that neither a `FreezeSubrange`
 /// nor a `FreezeEmptyPartition` (`deleting`) lease currently blocks writes to `hash16`.
 pub(crate) fn validate_partition_writable(
@@ -75,6 +77,7 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: PreShardDirReq,
+    ts_ms: u64,
 ) -> Result<Vec<u8>> {
     let k = req.shard_ids.len();
     if k == 0 || !k.is_power_of_two() || k > 256 {
@@ -82,13 +85,50 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
             "pre-shard count {k} must be a power of two in 1..=256"
         )));
     }
+    let self_shard = fsm.config().home_shard;
+    if req.dir_ino.home_shard() != self_shard {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "pre-shard for {:?} must execute on home shard {:?}, not {:?}",
+            req.dir_ino,
+            req.dir_ino.home_shard(),
+            self_shard
+        )));
+    }
+    let dir_attr = fsm
+        .load_inode(kv, cfs, req.dir_ino)
+        .await?
+        .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino)))?;
+    if dir_attr.file_type != FileType::Directory {
+        return Err(ZulufsError::NotADirectory(format!("{:?}", req.dir_ino)));
+    }
     let mut dm = fsm
         .load_dir_meta(kv, cfs, req.dir_ino)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino)))?;
-    if dm.local_dentry_count > 0 || dm.partitions.len() > 1 {
+    if kv
+        .get(cfs.state_cf, &encode_ino_key(b"W/", req.dir_ino))
+        .await?
+        .is_some()
+    {
+        return Err(ZulufsError::Busy(
+            "directory has an unretired split intent".into(),
+        ));
+    }
+    if (dm.deleting && ts_ms < dm.freeze_lease_expires_ms)
+        || (dm.frozen_subrange.is_some() && ts_ms < dm.freeze_lease_expires_ms)
+        || ((dm.installing_subrange.is_some() || dm.staging_partition.is_some())
+            && ts_ms < dm.installing_expires_ms)
+    {
+        return Err(ZulufsError::Busy(
+            "cannot pre-shard directory while frozen, splitting, or deleting".into(),
+        ));
+    }
+    if dm.local_dentry_count > 0
+        || dm.partitions.len() > 1
+        || dm.partitions.iter().any(|p| p.owner_shard != self_shard)
+    {
         return Err(ZulufsError::InvalidArgument(
-            "pre-shard requires an empty unsplit directory".into(),
+            "pre-shard requires an empty unsplit directory owned by its home shard".into(),
         ));
     }
     let next_epoch = dm.max_partition_epoch().saturating_add(1);
@@ -1127,6 +1167,11 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
         .load_dir_meta(kv, cfs, req.dir_ino)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino)))?;
+    if dm.deleting && ts_ms < dm.freeze_lease_expires_ms {
+        return Err(ZulufsError::Busy(
+            "directory is already frozen for empty-partition deletion".into(),
+        ));
+    }
     if dm.frozen_subrange.is_some() && ts_ms < dm.freeze_lease_expires_ms {
         return Err(ZulufsError::Busy(
             "directory is undergoing dynamic split".into(),
@@ -1164,7 +1209,11 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
             .filter(|p| p.owner_shard == self_shard)
             .collect();
         actual_self.sort_by_key(|p| p.start_hash);
-        if expected_self.is_empty() || actual_self != expected_self {
+        let home_full_match = self_shard == req.dir_ino.home_shard()
+            && actual_self.is_empty()
+            && expected_self.is_empty()
+            && dm.partitions == req.expected_partitions;
+        if (!home_full_match && expected_self.is_empty()) || actual_self != expected_self {
             let req_max = req
                 .expected_partitions
                 .iter()
@@ -1287,8 +1336,10 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
 
     parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
     fsm.stage_dir_meta(cfs, batch, parent, &parent_dm)?;
-    if let Some(mut parent_attr) = fsm.load_inode(kv, cfs, parent).await? {
-        parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
+    if parent.home_shard() == self_shard
+        && let Some(mut parent_attr) = fsm.load_inode(kv, cfs, parent).await?
+    {
+        parent_attr.nlink = parent_attr.nlink.saturating_sub(1).max(2);
         parent_attr.mtime_ns = now_ns;
         parent_attr.ctime_ns = now_ns;
         fsm.stage_inode(cfs, batch, &parent_attr)?;
@@ -1350,6 +1401,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             dst_parent,
             dst_name,
             entry,
+            overwritten_dir_freeze,
         } => {
             validate_name(&dst_name)?;
             let dkey = rename_dedup_key(false, intent_id);
@@ -1364,15 +1416,26 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                     ));
                 }
             }
+            let self_shard = fsm.config().home_shard;
             let mut dst_dm = fsm
                 .load_existing_parent_dir_meta(kv, cfs, dst_parent)
                 .await?;
             let h16 = dir_name_hash16(dst_name.as_bytes());
-            validate_partition_writable(fsm.config().home_shard, &dst_dm, h16, ts_ms)?;
+            validate_partition_writable(self_shard, &dst_dm, h16, ts_ms)?;
 
             let existing = kv
                 .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())
                 .await?;
+            if let Some(ref freeze) = overwritten_dir_freeze {
+                match existing.as_ref() {
+                    Some(ov) if ov.inode_id == freeze.ov_ino => {}
+                    _ => {
+                        return Err(ZulufsError::StaleHandle(format!(
+                            "{RENAME_OV_TARGET_MISMATCH_PREFIX} overwritten target changed concurrently"
+                        )));
+                    }
+                }
+            }
             let overwritten = if let Some(ov) = existing {
                 if ov.inode_id == entry.inode_id {
                     mark_rename_dedup_done(cfs, batch, false, intent_id);
@@ -1385,43 +1448,150 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                     (_, FileType::Directory) => return Err(ZulufsError::IsADirectory(dst_name)),
                     _ => {}
                 }
-                let self_shard = fsm.config().home_shard;
                 if ov.file_type == FileType::Directory {
+                    let Some(freeze) = overwritten_dir_freeze else {
+                        return Err(ZulufsError::StaleHandle(format!(
+                            "{RENAME_OV_TARGET_MISMATCH_PREFIX} target directory appeared concurrently without freeze"
+                        )));
+                    };
+                    if ov.inode_id != freeze.ov_ino {
+                        return Err(ZulufsError::StaleHandle(format!(
+                            "{RENAME_OV_TARGET_MISMATCH_PREFIX} overwritten directory inode changed concurrently"
+                        )));
+                    }
+                    if ts_ms >= freeze.freeze_expires_at_ms {
+                        return Err(ZulufsError::Busy(
+                            "cross-shard rename target directory freeze lease expired before Raft commit"
+                                .into(),
+                        ));
+                    }
                     if ov.inode_id.home_shard() == self_shard {
-                        let ov_dm = fsm.load_dir_meta(kv, cfs, ov.inode_id).await?;
-                        if ov_dm
-                            .as_ref()
-                            .is_some_and(|d| d.local_dentry_count > 0 || d.partitions.len() > 1)
+                        if kv
+                            .get(cfs.state_cf, &encode_ino_key(b"W/", ov.inode_id))
+                            .await?
+                            .is_some()
                         {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory has an unretired split intent".into(),
+                            ));
+                        }
+                        let ov_dm =
+                            fsm.load_dir_meta(kv, cfs, ov.inode_id)
+                                .await?
+                                .ok_or_else(|| {
+                                    ZulufsError::StaleHandle(format!(
+                                        "{RENAME_OV_TARGET_MISMATCH_PREFIX} overwritten directory metadata missing"
+                                    ))
+                                })?;
+                        if (ov_dm.frozen_subrange.is_some()
+                            && ts_ms < ov_dm.freeze_lease_expires_ms)
+                            || ((ov_dm.installing_subrange.is_some()
+                                || ov_dm.staging_partition.is_some())
+                                && ts_ms < ov_dm.installing_expires_ms)
+                        {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory has an active partition split or installation"
+                                    .into(),
+                            ));
+                        }
+                        if !ov_dm.deleting || ts_ms >= ov_dm.freeze_lease_expires_ms {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory is not actively frozen for deletion".into(),
+                            ));
+                        }
+                        if ov_dm.partitions != freeze.expected_partitions {
+                            let exp_max = freeze
+                                .expected_partitions
+                                .iter()
+                                .map(|p| p.partition_epoch)
+                                .max()
+                                .unwrap_or(0);
+                            return Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: ov_dm
+                                    .max_partition_epoch()
+                                    .max(exp_max)
+                                    .saturating_add(1),
+                                actual: exp_max,
+                            });
+                        }
+                        if ov_dm.local_dentry_count > 0 {
                             return Err(ZulufsError::DirectoryNotEmpty(dst_name));
                         }
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        let mut quota_cache = QuotaBatchCache::default();
-                        retire_deleted_directory(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            &mut quota_cache,
-                            ov.inode_id,
-                        )
-                        .await?;
-                        fsm.stage_counters(cfs, batch, &counters)?;
-                    } else {
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        stage_outbox_item(
-                            self_shard,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            ov.inode_id.home_shard(),
-                            CrossShardOutboxOp::DropEmptyPartition {
-                                dir_ino: ov.inode_id,
-                            },
-                        )?;
-                        fsm.stage_counters(cfs, batch, &counters)?;
+                    } else if freeze.partition_shards.contains(&self_shard) {
+                        if kv
+                            .get(cfs.state_cf, &encode_ino_key(b"W/", ov.inode_id))
+                            .await?
+                            .is_some()
+                        {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory partition has an unretired split intent"
+                                    .into(),
+                            ));
+                        }
+                        let local_ov_dm = fsm
+                            .load_dir_meta(kv, cfs, ov.inode_id)
+                            .await?
+                            .ok_or_else(|| {
+                                ZulufsError::Busy(
+                                    "overwritten directory partition metadata missing".into(),
+                                )
+                            })?;
+                        if (local_ov_dm.frozen_subrange.is_some()
+                            && ts_ms < local_ov_dm.freeze_lease_expires_ms)
+                            || ((local_ov_dm.installing_subrange.is_some()
+                                || local_ov_dm.staging_partition.is_some())
+                                && ts_ms < local_ov_dm.installing_expires_ms)
+                        {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory partition has an active split or installation"
+                                    .into(),
+                            ));
+                        }
+                        if local_ov_dm.local_dentry_count > 0 {
+                            return Err(ZulufsError::DirectoryNotEmpty(dst_name));
+                        }
+                        if !local_ov_dm.deleting || ts_ms >= local_ov_dm.freeze_lease_expires_ms {
+                            return Err(ZulufsError::Busy(
+                                "overwritten directory partition is not actively frozen".into(),
+                            ));
+                        }
                     }
+
+                    let mut counters = fsm.load_counters(kv, cfs).await?;
+                    let mut quota_cache = QuotaBatchCache::default();
+                    let mut drop_targets = freeze.partition_shards;
+                    let ov_home = ov.inode_id.home_shard();
+                    if !drop_targets.contains(&ov_home) {
+                        drop_targets.push(ov_home);
+                    }
+                    drop_targets.sort_by_key(|s| s.0);
+                    drop_targets.dedup();
+                    for shard in drop_targets {
+                        if shard == self_shard {
+                            retire_deleted_directory(
+                                fsm,
+                                kv,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                &mut quota_cache,
+                                ov.inode_id,
+                            )
+                            .await?;
+                        } else {
+                            stage_outbox_item(
+                                self_shard,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                shard,
+                                CrossShardOutboxOp::DropEmptyPartition {
+                                    dir_ino: ov.inode_id,
+                                },
+                            )?;
+                        }
+                    }
+                    fsm.stage_counters(cfs, batch, &counters)?;
                 } else if ov.inode_id.home_shard() != self_shard {
                     let mut counters = fsm.load_counters(kv, cfs).await?;
                     stage_outbox_item(
@@ -1473,7 +1643,12 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             };
             fsm.stage_dentry(cfs, batch, dst_parent, &dst_name, &new_entry);
             fsm.stage_dir_meta(cfs, batch, dst_parent, &dst_dm)?;
-            if let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await? {
+            if dst_parent.home_shard() == self_shard
+                && let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await?
+            {
+                if entry.file_type == FileType::Directory && overwritten.is_none() {
+                    pattr.nlink = pattr.nlink.saturating_add(1);
+                }
                 pattr.mtime_ns = now_ns;
                 pattr.ctime_ns = now_ns;
                 fsm.stage_inode(cfs, batch, &pattr)?;
@@ -1511,7 +1686,12 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 fsm.stage_delete_dentry(cfs, batch, src_parent, &src_name);
                 sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
                 fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
-                if let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await? {
+                if src_parent.home_shard() == fsm.config().home_shard
+                    && let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await?
+                {
+                    if cur.file_type == FileType::Directory {
+                        sattr.nlink = sattr.nlink.saturating_sub(1).max(2);
+                    }
                     sattr.mtime_ns = now_ns;
                     sattr.ctime_ns = now_ns;
                     fsm.stage_inode(cfs, batch, &sattr)?;

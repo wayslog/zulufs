@@ -3268,7 +3268,10 @@ mod split_retry_tests {
                             InodeId::ROOT,
                             DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),
                         );
-                        zulufs_common::encode_compact_bytes(&GetDirMetaResp { dir_meta: dm })
+                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
+                            dir_meta: dm,
+                            parent_gen: 0,
+                        })
                     }
                     Some(RpcOpCode::NsCreate) => {
                         let attr = InodeAttr {

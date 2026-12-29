@@ -867,6 +867,11 @@ impl NamespaceFsm {
                     ));
                 }
                 if let Some(ref d) = target_dm {
+                    if d.deleting && ts_ms < d.freeze_lease_expires_ms {
+                        return Err(ZulufsError::Busy(
+                            "directory is frozen for empty-partition deletion".into(),
+                        ));
+                    }
                     if d.frozen_subrange.is_some() && ts_ms < d.freeze_lease_expires_ms {
                         return Err(ZulufsError::Busy(
                             "directory is undergoing dynamic split".into(),
@@ -891,8 +896,10 @@ impl NamespaceFsm {
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
 
                 self.stage_delete_dentry(cfs, batch, req.parent, &req.name);
-                if let Some(mut parent_attr) = self.load_inode(kv, cfs, req.parent).await? {
-                    parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
+                if req.parent.home_shard() == self.config.home_shard
+                    && let Some(mut parent_attr) = self.load_inode(kv, cfs, req.parent).await?
+                {
+                    parent_attr.nlink = parent_attr.nlink.saturating_sub(1).max(2);
                     parent_attr.mtime_ns = now_ns;
                     parent_attr.ctime_ns = now_ns;
                     self.stage_inode(cfs, batch, &parent_attr)?;
@@ -916,6 +923,7 @@ impl NamespaceFsm {
             NamespaceCmd::Unlink {
                 req,
                 trash_retention_ms,
+                resolved_for_inode,
                 resolved_quota_root_ino,
                 resolved_quota_bytes,
             } => {
@@ -926,6 +934,7 @@ impl NamespaceFsm {
                     batch,
                     req,
                     trash_retention_ms,
+                    resolved_for_inode,
                     resolved_quota_root_ino,
                     resolved_quota_bytes,
                     ts_ms,
@@ -936,7 +945,9 @@ impl NamespaceFsm {
             NamespaceCmd::Rename(req) => {
                 fsm_leases::apply_rename(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
-            NamespaceCmd::PreShardDir(req) => apply_pre_shard_dir(self, kv, cfs, batch, req).await,
+            NamespaceCmd::PreShardDir(req) => {
+                apply_pre_shard_dir(self, kv, cfs, batch, req, ts_ms).await
+            }
             NamespaceCmd::FreezeSubrange(req) => {
                 apply_freeze_subrange(self, kv, cfs, batch, req, ts_ms).await
             }
@@ -964,7 +975,7 @@ impl NamespaceFsm {
             }
             NamespaceCmd::SetDirQuota(req) => apply_set_dir_quota(self, kv, cfs, batch, req).await,
             NamespaceCmd::RestoreTrash(req) => {
-                apply_restore_trash(self, kv, cfs, batch, req, ts_ms).await
+                apply_restore_trash(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
             NamespaceCmd::PurgeTrash(req) => {
                 apply_purge_trash(self, kv, cfs, batch, req, ts_ms, now_ns).await
@@ -977,8 +988,34 @@ impl NamespaceFsm {
                 batch.put(cfs.state_cf, &encode_u64_key(b"M/", rec.intent_id), &raw);
                 Ok(Vec::new())
             }
-            NamespaceCmd::ClearRenameIntent { intent_id } => {
-                batch.delete(cfs.state_cf, &encode_u64_key(b"M/", intent_id));
+            NamespaceCmd::ClearRenameIntent {
+                intent_id,
+                stage_parent_update_outbox,
+            } => {
+                let key = encode_u64_key(b"M/", intent_id);
+                if stage_parent_update_outbox
+                    && let Some(raw) = kv.get(cfs.state_cf, &key).await?
+                    && let Ok(rec) = zulufs_common::decode_compact::<RenameIntentRecord>(&raw)
+                    && rec.moved_file_type == FileType::Directory
+                {
+                    let mut counters = self.load_counters(kv, cfs).await?;
+                    stage_outbox_item(
+                        self.config.home_shard,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        rec.moved_inode.home_shard(),
+                        zulufs_common::CrossShardOutboxOp::UpdateDirParent {
+                            dir_ino: rec.moved_inode,
+                            new_parent: rec.dst_parent,
+                            expected_old_parent: rec.observed_parent.or(Some(rec.src_parent)),
+                            src_parent: Some(rec.src_parent),
+                            observed_parent_gen: rec.observed_parent_gen,
+                        },
+                    )?;
+                    self.stage_counters(cfs, batch, &counters)?;
+                }
+                batch.delete(cfs.state_cf, &key);
                 Ok(Vec::new())
             }
             NamespaceCmd::RmdirSplitDir {
