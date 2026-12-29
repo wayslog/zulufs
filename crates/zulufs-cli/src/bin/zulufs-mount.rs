@@ -589,6 +589,23 @@ async fn main() -> ExitCode {
         None
     };
 
+    #[cfg(target_os = "linux")]
+    if let Some(err) = fuse_handle.as_ref().and_then(|h| h.fatal_error()) {
+        eprintln!("zulufs-mount fatal FUSE transport error before ready, aborting mount: {err}");
+        if let Some(ctl) = ctl_server.take() {
+            ctl.shutdown().await;
+        }
+        if let Some(h) = fuse_handle {
+            let _ = h.unmount();
+        }
+        daemon.shutdown().await;
+        client.shutdown();
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref rf) = args.ready_file
         && let Err(e) = write_ready_file_atomic(rf)
     {
@@ -711,8 +728,10 @@ async fn main() -> ExitCode {
             || {
                 #[cfg(target_os = "linux")]
                 if let Some(h) = fuse_handle.take() {
-                    h.detach_for_handoff()?;
+                    // Once `fuse_handle` is taken, even a failed `detach_for_handoff()` drops and
+                    // unmounts the FUSE session; never continue running without a live FUSE mount.
                     fuse_detached = true;
+                    h.detach_for_handoff()?;
                 }
                 let marker = GracefulHandoffMarker::new(client.session_id());
                 let (_, crc) = marker.write_atomic(&marker_path)?;
@@ -729,6 +748,10 @@ async fn main() -> ExitCode {
             Err(err) => {
                 eprintln!("zulufs-mount outgoing handoff failed: {err}");
                 if fuse_detached {
+                    #[cfg(target_os = "linux")]
+                    {
+                        exit_code = ExitCode::FAILURE;
+                    }
                     break;
                 }
                 if let Some(ref ctl_sock) = args.csi_ctl_sock {

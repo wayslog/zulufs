@@ -113,6 +113,7 @@ flowchart TD
 
 - Canonical domain glossary: [CONTEXT.md](CONTEXT.md)
 - System architecture and core mechanisms: [docs/architecture.md](docs/architecture.md)
+- Kubernetes CSI v1 driver and shared FUSE subpath bind-mounting: [docs/csi-kubernetes.md](docs/csi-kubernetes.md)
 - Master engineering blueprint: [docs/master-plan.md](docs/master-plan.md)
 - Module development plan: [docs/module-development-plan.md](docs/module-development-plan.md)
 - Architecture Decision Records (ADR 0001–0016): [docs/adr/](docs/adr/)
@@ -275,11 +276,13 @@ zulufs-fd-holder \
   --sock /var/run/zulufs/fd-holder.sock \
   --ready-file /var/run/zulufs/fd-holder.ready
 
-# 2. Start the co-located POSIX FUSE + USRBIO Mount Daemon
+# 2. Start the co-located POSIX FUSE + USRBIO Mount Daemon (append --csi-ctl-sock and --allow-other on CSI nodes)
 zulufs-mount \
   --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
   --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --csi-ctl-sock /var/run/zulufs/mount-ctl.sock \
   --mountpoint /mnt/zulufs \
+  --allow-other \
   --fd-holder-sock /var/run/zulufs/fd-holder.sock \
   --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
   --l1-cache-mb 4096 \
@@ -382,25 +385,29 @@ with zulufs.ZulufsKvConnector(SOCK, model_id="deepseek-v3", dtype="bf16", tp_siz
 
 ### 5. Kubernetes CSI Deployment (`zulufs-csi`)
 
+`zulufs-csi` exposes standard Kubernetes CSI v1 Protobuf gRPC services (`csi.v1.Identity`, `csi.v1.Controller`, `csi.v1.Node`) for native integration with `kubelet`, `external-provisioner`, `external-resizer`, `csi-node-driver-registrar`, and `livenessprobe`; see [docs/csi-kubernetes.md](docs/csi-kubernetes.md) for details.
+
 ```bash
-# Render CSIDriver / StorageClass / Controller StatefulSet / Node DaemonSet manifests
+# Render CSIDriver / StorageClass / RBAC / Controller StatefulSet / Node DaemonSet manifests
+# (including the unified zulufs-mount control socket, HostToContainer/Bidirectional mount propagation, --allow-other, /dev/shm, and official sidecars)
 zulufs-csi render-manifests \
   --namespace zulufs-system \
   --image ghcr.io/wayslog/zulufs:latest \
   --meta-endpoints zulufs-meta-0.zulufs-meta:7001 \
   | kubectl apply -f -
 
-# Or run the Controller / Node JSON-RPC services directly
+# Or run the standard CSI v1 Protobuf gRPC Controller / Node services directly
 zulufs-csi controller \
   --meta-endpoints 10.0.0.1:9001 \
-  --endpoint /var/run/zulufs/csi-controller.sock \
+  --endpoint unix:///var/run/zulufs/csi-controller.sock \
   --volumes-root csi_volumes
 
 zulufs-csi node \
   --node-id worker-node-01 \
-  --meta-endpoints 10.0.0.1:9001 \
-  --endpoint /var/run/zulufs/csi-node.sock \
-  --usrbio-sock /var/run/zulufs/csi-usrbio.sock
+  --endpoint unix:///var/run/zulufs/csi-node.sock \
+  --mount-ctl-sock /var/run/zulufs/mount-ctl.sock \
+  --fuse-mountpoint /var/lib/zulufs/mnt \
+  --pod-socket-dir /var/run/zulufs/pods
 ```
 
 ### 6. Logging Configuration
@@ -429,7 +436,7 @@ Issues and Pull Requests are welcome! Before modifying code, please review the d
    - `zulufs-common` (L0) must not depend on `libc`, `tokio`, `rocksdb`, `openraft`, `io-uring`, or `rdma-mummy-sys`.
    - `zulufs-usrbio --no-default-features` and `bindings/zulufs-py` must not depend on `tokio`, `zulufs-transport`, `zulufs-io`, `zulufs-client`, `zulufs-storage`, `zulufs-meta`, `rocksdb`, `openraft`, `io-uring`, or `rdma-mummy-sys`.
    - `crates/zulufs-fd-holder` must remain a standalone crate depending **solely on `libc`**, with formatted `crates/zulufs-fd-holder/src/main.rs` strictly **`< 300` lines**.
-   - All 10 core hot-path crates (`zulufs-common`, `zulufs-kv`, `zulufs-io`, `zulufs-transport`, `zulufs-storage`, `zulufs-meta`, `zulufs-client`, `zulufs-usrbio`, `zulufs-fuse`, `zulufs-fd-holder`) and `bindings/zulufs-py` must not pull `serde_json` into normal dependencies (retained strictly in `zulufs-cli` for human-readable `--json` output, diagnostic reports, and CSI JSON-RPC).
+   - All 10 core hot-path crates (`zulufs-common`, `zulufs-kv`, `zulufs-io`, `zulufs-transport`, `zulufs-storage`, `zulufs-meta`, `zulufs-client`, `zulufs-usrbio`, `zulufs-fuse`, `zulufs-fd-holder`) and `bindings/zulufs-py` must not pull `serde_json` into normal dependencies (retained strictly in `zulufs-cli` for human-readable `--json` output, diagnostic/benchmark reports, and the local `--csi-ctl-sock` control channel).
 2. **`unsafe` Code Policy**:
    - The workspace enforces `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`; every `unsafe` block must include a rigorous `// SAFETY:` comment.
 3. **Pure `RocksDB` and Storage Invariants**:

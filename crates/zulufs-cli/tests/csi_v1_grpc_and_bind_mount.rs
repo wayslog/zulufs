@@ -3211,10 +3211,25 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     }
 
     // 2b. Simulate TWO consecutive `< 50 ms` `SIGHUP` hot-upgrade handoffs of `zulufs-mount` +
-    //     `MountControlServer`: Stop outgoing control server WITHOUT unlinking, hand off live
-    //     `UsrbioDaemon` + bound listener FDs to standby1, verify identical inodes + RW/RO I/O,
-    //     then hand off standby1 -> standby2 and verify identical inodes + RW/RO I/O AGAIN!
+    //     `MountControlServer`: Stop outgoing control server WITHOUT unlinking, hold a live
+    //     connected read-only `UsrbioClient` open ACROSS `SIGHUP` #1 (verifying compact-binary
+    //     `PrewarmSessionMeta` + `HandoffSessionCursor` preserve `readonly = true` on adopted
+    //     live sessions), hand off live `UsrbioDaemon` + bound listener FDs to standby1, verify
+    //     identical inodes + RW/RO I/O, then hand off standby1 -> standby2 and verify identical
+    //     inodes + RW/RO I/O AGAIN!
     ctl_srv_outgoing.stop_without_unlink().await;
+
+    let live_ro_sock_hup1 = ro_host_sock.clone();
+    let live_ro_client = tokio::task::spawn_blocking(move || {
+        let ro = UsrbioClient::connect(UsrbioClientConfig::new(live_ro_sock_hup1))
+            .expect("connect live RO client before SIGHUP #1");
+        let mut buf = vec![0u8; 15];
+        let n = ro.pread_into("/before-hup.txt", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"survives-sighup");
+        ro
+    })
+    .await
+    .unwrap();
 
     let vfs_out = ZulufsVfs::new(Arc::clone(&cluster.client), ZulufsVfsConfig::default());
     let bridge_out =
@@ -3241,8 +3256,29 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
         ),
     );
     out_res.expect("outgoing handoff #1");
-    let (standby1_client, standby1_vfs, standby1_bridge, standby1_daemon, _adopted) =
+    let (standby1_client, standby1_vfs, standby1_bridge, standby1_daemon, adopted1) =
         in_res.expect("standby adopt #1");
+    assert_eq!(
+        adopted1, 1,
+        "live RO USRBIO session must be adopted across SIGHUP #1"
+    );
+
+    // Adopted live RO session MUST continue serving reads AND still enforce `readonly = true`!
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 15];
+        let n = live_ro_client
+            .pread_into("/before-hup.txt", 0, &mut buf)
+            .expect("adopted live RO client read after SIGHUP #1");
+        assert_eq!(&buf[..n], b"survives-sighup");
+        assert!(
+            live_ro_client
+                .create("/ro-live-blocked.txt", 0o644, None)
+                .is_err(),
+            "adopted live RO session must still reject writes after compact-codec handoff"
+        );
+    })
+    .await
+    .unwrap();
 
     assert_eq!(
         std::fs::metadata(&rw_host_sock).unwrap().ino(),

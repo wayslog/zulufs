@@ -113,6 +113,7 @@ flowchart TD
 
 - 统一领域词汇表：[CONTEXT.md](CONTEXT.md)
 - 系统架构图集与核心机制：[docs/architecture.md](docs/architecture.md)
+- Kubernetes CSI v1 驱动与共享 FUSE 子路径绑定挂载：[docs/csi-kubernetes.md](docs/csi-kubernetes.md)
 - 总体工程蓝图：[docs/master-plan.md](docs/master-plan.md)
 - 模块开发计划：[docs/module-development-plan.md](docs/module-development-plan.md)
 - 架构决策记录（ADR 0001–0016）：[docs/adr/](docs/adr/)
@@ -273,11 +274,13 @@ zulufs-fd-holder \
   --sock /var/run/zulufs/fd-holder.sock \
   --ready-file /var/run/zulufs/fd-holder.ready
 
-# 2. 启动共置 POSIX FUSE + USRBIO 挂载守护进程
+# 2. 启动共置 POSIX FUSE + USRBIO 挂载守护进程（CSI 节点可追加 --csi-ctl-sock 与 --allow-other）
 zulufs-mount \
   --meta-endpoints 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
   --usrbio-sock /var/run/zulufs/usrbio.sock \
+  --csi-ctl-sock /var/run/zulufs/mount-ctl.sock \
   --mountpoint /mnt/zulufs \
+  --allow-other \
   --fd-holder-sock /var/run/zulufs/fd-holder.sock \
   --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
   --l1-cache-mb 4096 \
@@ -380,25 +383,29 @@ with zulufs.ZulufsKvConnector(SOCK, model_id="deepseek-v3", dtype="bf16", tp_siz
 
 ### 5. Kubernetes CSI 部署 (`zulufs-csi`)
 
+`zulufs-csi` 提供标准 Kubernetes CSI v1 Protobuf gRPC 服务（`csi.v1.Identity`、`csi.v1.Controller`、`csi.v1.Node`），与 `kubelet`、`external-provisioner`、`external-resizer`、`csi-node-driver-registrar` 及 `livenessprobe` 原生对接，详见 [docs/csi-kubernetes.md](docs/csi-kubernetes.md)。
+
 ```bash
-# 生成 CSIDriver / StorageClass / Controller StatefulSet / Node DaemonSet 清单
+# 生成 CSIDriver / StorageClass / RBAC / Controller StatefulSet / Node DaemonSet 清单
+# （含 zulufs-mount 统一控制 Socket、HostToContainer/Bidirectional 挂载传播、--allow-other、/dev/shm 及官方 Sidecar）
 zulufs-csi render-manifests \
   --namespace zulufs-system \
   --image ghcr.io/wayslog/zulufs:latest \
   --meta-endpoints zulufs-meta-0.zulufs-meta:7001 \
   | kubectl apply -f -
 
-# 或单独运行 Controller / Node JSON-RPC 服务
+# 或单独运行标准 CSI v1 Protobuf gRPC Controller / Node 服务
 zulufs-csi controller \
   --meta-endpoints 10.0.0.1:9001 \
-  --endpoint /var/run/zulufs/csi-controller.sock \
+  --endpoint unix:///var/run/zulufs/csi-controller.sock \
   --volumes-root csi_volumes
 
 zulufs-csi node \
   --node-id worker-node-01 \
-  --meta-endpoints 10.0.0.1:9001 \
-  --endpoint /var/run/zulufs/csi-node.sock \
-  --usrbio-sock /var/run/zulufs/csi-usrbio.sock
+  --endpoint unix:///var/run/zulufs/csi-node.sock \
+  --mount-ctl-sock /var/run/zulufs/mount-ctl.sock \
+  --fuse-mountpoint /var/lib/zulufs/mnt \
+  --pod-socket-dir /var/run/zulufs/pods
 ```
 
 ### 6. 日志配置
@@ -427,7 +434,7 @@ RUST_LOG=info,zulufs_meta=debug,zulufs_storage=info zulufs-meta --data-dir /tmp/
    - `zulufs-common` (L0) 禁止引入 `libc`、`tokio`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `zulufs-usrbio --no-default-features` 与 `bindings/zulufs-py` 严禁引入 `tokio`、`zulufs-transport`、`zulufs-io`、`zulufs-client`、`zulufs-storage`、`zulufs-meta`、`rocksdb`、`openraft`、`io-uring` 或 `rdma-mummy-sys`。
    - `crates/zulufs-fd-holder` 必须保持为**仅依赖 `libc`** 的独立 crate，且格式化后 `crates/zulufs-fd-holder/src/main.rs` 严格 **`< 300` 行**。
-   - 全部 10 个核心热路径 crate（`zulufs-common`、`zulufs-kv`、`zulufs-io`、`zulufs-transport`、`zulufs-storage`、`zulufs-meta`、`zulufs-client`、`zulufs-usrbio`、`zulufs-fuse`、`zulufs-fd-holder`）与 `bindings/zulufs-py` 严禁在正常依赖中引入 `serde_json`（仅 `zulufs-cli` 保留用于人类可读 `--json` 输出、诊断报告与 CSI JSON-RPC）。
+   - 全部 10 个核心热路径 crate（`zulufs-common`、`zulufs-kv`、`zulufs-io`、`zulufs-transport`、`zulufs-storage`、`zulufs-meta`、`zulufs-client`、`zulufs-usrbio`、`zulufs-fuse`、`zulufs-fd-holder`）与 `bindings/zulufs-py` 严禁在正常依赖中引入 `serde_json`（仅 `zulufs-cli` 保留用于人类可读 `--json` 输出、诊断/基准报告与本地 `--csi-ctl-sock` 控制通道）。
 2. **`unsafe` 代码规范**：
    - Workspace 强制开启 `unsafe_op_in_unsafe_fn = "deny"` 与 `clippy::undocumented_unsafe_blocks = "deny"`；每个 `unsafe` 块必须附带严谨的 `// SAFETY:` 注释。
 3. **纯 `RocksDB` 与存储不变量**：

@@ -126,6 +126,25 @@ fn zulufs_mount_cli_rejects_invalid_fuse_uring_flag_combinations() {
         stderr.contains("queue_depth"),
         "expected queue_depth validation error, got: {stderr}"
     );
+    // 7. `--fuse-uring --allow-other` + `--fd-holder-sock` MUST STILL fail fast (ADR-0007).
+    let out_allow_other_fd_holder = Command::new(bin)
+        .arg("--embedded-test-cluster")
+        .arg("--usrbio-sock")
+        .arg(&usrbio_sock)
+        .arg("--mountpoint")
+        .arg(&mp)
+        .arg("--fuse-uring")
+        .arg("--allow-other")
+        .arg("--fd-holder-sock")
+        .arg(tmp.path().join("fd-holder.sock"))
+        .output()
+        .expect("run zulufs-mount with --fuse-uring --allow-other --fd-holder-sock");
+    assert!(!out_allow_other_fd_holder.status.success());
+    let stderr = String::from_utf8_lossy(&out_allow_other_fd_holder.stderr);
+    assert!(
+        stderr.contains("mutually exclusive"),
+        "expected mutual-exclusion error with --allow-other, got: {stderr}"
+    );
 }
 
 #[test]
@@ -173,6 +192,39 @@ fn zulufs_mount_cli_fuse_uring_never_silently_falls_back_to_dev_fuse() {
         assert!(
             stderr.contains("fuse-uring") || stderr.contains("FUSE_OVER_IO_URING"),
             "expected explicit --fuse-uring error message, got: {stderr}"
+        );
+        // Also verify `--fuse-uring --allow-other --csi-ctl-sock` is accepted by CLI option
+        // parsing/validation (not rejected as mutually exclusive) and still fails fast on hosts
+        // without FUSE_OVER_IO_URING without writing `ready_file`.
+        let out_allow_other = Command::new(bin)
+            .arg("--embedded-test-cluster")
+            .arg("--usrbio-sock")
+            .arg(&usrbio_sock)
+            .arg("--csi-ctl-sock")
+            .arg(tmp.path().join("mount-ctl.sock"))
+            .arg("--mountpoint")
+            .arg(&mp)
+            .arg("--allow-other")
+            .arg("--ready-file")
+            .arg(&ready_file)
+            .arg("--fuse-uring")
+            .arg("--fuse-uring-queue-depth")
+            .arg("2")
+            .output()
+            .expect("run zulufs-mount --fuse-uring --allow-other on unsupported host");
+        assert!(
+            !out_allow_other.status.success(),
+            "zulufs-mount --fuse-uring --allow-other unexpectedly succeeded without FUSE_OVER_IO_URING"
+        );
+        assert!(
+            !ready_file.exists(),
+            "ready_file must never be created when --fuse-uring --allow-other is unsupported"
+        );
+        let stderr_ao = String::from_utf8_lossy(&out_allow_other.stderr);
+        assert!(
+            !stderr_ao.contains("mutually exclusive")
+                && (stderr_ao.contains("fuse-uring") || stderr_ao.contains("FUSE_OVER_IO_URING")),
+            "expected explicit kernel/mount --fuse-uring error (not mutual exclusion), got: {stderr_ao}"
         );
         return;
     }
