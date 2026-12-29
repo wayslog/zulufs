@@ -45,8 +45,9 @@ pub use fsck::{
 };
 pub use storage_admin::{
     StorageInitOptions, StorageInspectReport, build_storage_serve_config,
-    format_storage_inspect_table, init_storage_target, init_storage_target_with_options,
-    inspect_storage_target,
+    format_storage_inspect_table, init_storage_target, init_storage_target_with_io_mode,
+    init_storage_target_with_options, init_storage_target_with_options_and_io_mode,
+    inspect_storage_target, inspect_storage_target_with_io_mode,
 };
 
 /// Initializes `tracing_subscriber` writing filtered warnings/errors to stderr.

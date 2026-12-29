@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{CHUNK_SIZE_BYTES, RackId, Result, SliceId, TargetId, ZulufsError};
-use zulufs_storage::{SliceStats, StorageTarget, StorageTargetConfig};
+use zulufs_storage::{IoDriverMode, SliceStats, StorageTarget, StorageTargetConfig};
 
 use crate::cluster_admin::{apply_drive_capacity_to_config, probe_filesystem_total_bytes};
 
@@ -52,32 +52,59 @@ pub struct StorageInspectReport {
     pub bitmap_chunks_checked: usize,
     pub bitmap_segments_checked: usize,
     pub bitmap_mismatches: Vec<String>,
+    #[serde(default)]
+    pub io_backend: String,
+    #[serde(default)]
+    pub total_registered_memlock_bytes: usize,
     pub slices: Vec<SliceStats>,
 }
 
 /// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` using `libc::statvfs`
-/// physical filesystem capacity probing, verifies bitmaps, and returns its telemetry report.
+/// physical filesystem capacity probing and platform default [`IoDriverMode::Auto`].
 pub async fn init_storage_target(data_dir: &Path, workers: usize) -> Result<StorageInspectReport> {
-    init_storage_target_with_options(
+    init_storage_target_with_io_mode(data_dir, workers, IoDriverMode::Auto).await
+}
+
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with an explicit
+/// [`IoDriverMode`] (`Auto`, `LinuxUring`, or `Portable`).
+pub async fn init_storage_target_with_io_mode(
+    data_dir: &Path,
+    workers: usize,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
+    init_storage_target_with_options_and_io_mode(
         data_dir,
         StorageInitOptions {
             workers,
             capacity_bytes: None,
             rack_id: None,
         },
+        io_driver_mode,
     )
     .await
 }
 
 /// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with explicit
-/// [`StorageInitOptions`] (`--capacity-bytes` override or `statvfs` auto-detection + `--rack-id`).
+/// [`StorageInitOptions`] (`--capacity-bytes` override or `statvfs` auto-detection + `--rack-id`)
+/// using [`IoDriverMode::Auto`].
 pub async fn init_storage_target_with_options(
     data_dir: &Path,
     opts: StorageInitOptions,
 ) -> Result<StorageInspectReport> {
+    init_storage_target_with_options_and_io_mode(data_dir, opts, IoDriverMode::Auto).await
+}
+
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` combining explicit
+/// [`StorageInitOptions`] and [`IoDriverMode`].
+pub async fn init_storage_target_with_options_and_io_mode(
+    data_dir: &Path,
+    opts: StorageInitOptions,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
     std::fs::create_dir_all(data_dir)?;
     let mut cfg = StorageTargetConfig {
         workers: opts.workers,
+        io_driver_mode,
         ..StorageTargetConfig::production(data_dir)
     };
     let drive_bytes = match opts.capacity_bytes {
@@ -103,8 +130,8 @@ pub async fn init_storage_target_with_options(
 }
 
 /// Builds a [`StorageTargetConfig`] and resolved optional [`RackId`] for `zulufs-storage serve`,
-/// honoring CLI `--capacity-bytes` / `--rack-id` overrides, persisted `TargetManifest` values, or
-/// live `libc::statvfs` filesystem probing.
+/// honoring CLI `--capacity-bytes` / `--rack-id` / `--workers` overrides, persisted `TargetManifest`
+/// values, or live `libc::statvfs` filesystem probing.
 pub fn build_storage_serve_config(
     data_dir: &Path,
     target_id: TargetId,
@@ -130,7 +157,7 @@ pub fn build_storage_serve_config(
         manifest_bytes = manifest.total_drive_bytes;
         manifest_rack = manifest.rack_id;
     }
-    cfg.workers = workers_override.or(manifest_workers).unwrap_or(4).max(1);
+    cfg.workers = workers_override.or(manifest_workers).unwrap_or(4);
 
     let drive_bytes = match capacity_override.or(manifest_bytes) {
         Some(b) => b,
@@ -144,8 +171,17 @@ pub fn build_storage_serve_config(
 }
 
 /// Opens an existing per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, runs online bitmap
-/// verification, and returns full slice/recovery/capacity telemetry.
+/// verification, and returns full slice/recovery/capacity telemetry using [`IoDriverMode::Auto`].
 pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectReport> {
+    inspect_storage_target_with_io_mode(data_dir, IoDriverMode::Auto).await
+}
+
+/// Opens an existing per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with an explicit
+/// [`IoDriverMode`], runs online bitmap verification, and returns full telemetry.
+pub async fn inspect_storage_target_with_io_mode(
+    data_dir: &Path,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
     if !data_dir.exists() {
         return Err(ZulufsError::InvalidArgument(format!(
             "storage data_dir does not exist: {}",
@@ -153,6 +189,7 @@ pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectRep
         )));
     }
     let mut cfg = StorageTargetConfig::production(data_dir);
+    cfg.io_driver_mode = io_driver_mode;
     let mut manifest_bytes = None;
     let manifest_path = data_dir.join(TARGET_MANIFEST_FILE);
     if manifest_path.exists() {
@@ -202,6 +239,8 @@ async fn collect_inspect_report(target: &StorageTarget) -> Result<StorageInspect
         bitmap_chunks_checked: verify.chunks_checked,
         bitmap_segments_checked: verify.segments_checked,
         bitmap_mismatches: verify.mismatches,
+        io_backend: target.io_backend().as_str().to_owned(),
+        total_registered_memlock_bytes: target.total_registered_memlock_bytes(),
         slices,
     })
 }
@@ -216,6 +255,12 @@ pub fn format_storage_inspect_table(r: &StorageInspectReport) -> String {
         out,
         "Topology             : V={} virtual slices -> W={} workers (slabs/seg={})",
         r.virtual_slices, r.workers, r.slabs_per_segment
+    );
+    let _ = writeln!(
+        out,
+        "I/O Backend          : {} (registered_memlock={:.1} MiB)",
+        r.io_backend,
+        r.total_registered_memlock_bytes as f64 / (1024.0 * 1024.0)
     );
     let _ = writeln!(
         out,

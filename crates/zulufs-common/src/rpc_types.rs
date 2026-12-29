@@ -297,6 +297,8 @@ pub enum WireRpcError {
     Io(String),
     Kv(String),
     Codec(String),
+    /// Appended at the end because `zulufs_common::codec` encodes enum variants by declaration-order index.
+    UringUnavailable(String),
 }
 
 impl From<&ZulufsError> for WireRpcError {
@@ -407,6 +409,7 @@ impl From<&ZulufsError> for WireRpcError {
             ZulufsError::Io(e) => Self::Io(e.to_string()),
             ZulufsError::Kv(s) => Self::Kv(s.clone()),
             ZulufsError::Codec(s) => Self::Codec(s.clone()),
+            ZulufsError::UringUnavailable(s) => Self::UringUnavailable(s.clone()),
         }
     }
 }
@@ -518,6 +521,7 @@ impl From<WireRpcError> for ZulufsError {
             WireRpcError::Io(s) => Self::Io(std::io::Error::other(s)),
             WireRpcError::Kv(s) => Self::Kv(s),
             WireRpcError::Codec(s) => Self::Codec(s),
+            WireRpcError::UringUnavailable(s) => Self::UringUnavailable(s),
         }
     }
 }
