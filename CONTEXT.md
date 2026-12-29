@@ -38,6 +38,18 @@ _Avoid_: Silly-Renamed File, Stray Inode, Zombie File, Sustained Inode
 A deleted file with zero remaining links and zero open leases, persisted in a deferred reclamation queue until all of its Physical Slots on storage nodes are confirmed freed.
 _Avoid_: Stray Inode, Tombstone File, Orphan Inode, Unlinked Blob
 
+**Trash Entry**:
+A soft-deleted file or directory retained within a time-bounded recovery window while still counting against its directory quota, automatically purging oldest-first into a Graveyard Inode either when its retention window expires or when new writes would otherwise exceed that quota.
+_Avoid_: Graveyard Inode, Orphan Inode, Recycle Bin File, Soft Tombstone
+
+**Cross-Shard Outbox**:
+A consensus-persisted delivery queue on a Namespace Group that reliably forwards asynchronous cross-shard metadata mutations with deduplicated at-least-once semantics so foreground directory operations commit without two-phase blocking.
+_Avoid_: Distributed 2PC Log, Best-Effort Async Queue, Ephemeral Event Bus
+
+**Quota Grant**:
+A bounded allowance of byte and inode capacity pre-allocated from a quota root's home Namespace Group to another Namespace Group hosting split Directory Partitions or child directories, enabling local hard-quota enforcement and shrinking or recalling unused allowance near exhaustion.
+_Avoid_: Async Soft Quota, Global Quota Lock, Unbounded Overdraft
+
 **Negative Dentry**:
 A client-cached record proving that a specific filename did not exist under a parent directory at a given directory generation.
 _Avoid_: Missing File Cache, Bloom Miss, Tombstone Entry
