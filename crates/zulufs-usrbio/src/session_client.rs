@@ -1364,7 +1364,8 @@ impl UsrbioClient {
                     }
                     break;
                 }
-                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS || slab_cursor + len > slab_size)
+                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
+                    || slab_cursor.saturating_add(len) > slab_size)
                     && !batch.is_empty()
                 {
                     break;
@@ -1437,24 +1438,36 @@ impl UsrbioClient {
             return Ok(0);
         }
         let slab_size = self.slab_size() as usize;
-        if specs.len() > MAX_USRBIO_READ_RANGES_ITEMS {
-            for sp in specs {
-                let end = (sp.dst_offset as usize)
-                    .checked_add(sp.len as usize)
-                    .ok_or_else(|| ZulufsError::InvalidArgument("ReadRangeSpec overflow".into()))?;
-                if end > dst.len() {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "ReadRangeSpec end {end} exceeds dst ({})",
-                        dst.len()
-                    )));
-                }
-                if sp.len as usize > slab_size {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "ReadRangeSpec len {} exceeds slab ({slab_size})",
-                        sp.len
-                    )));
-                }
+        // Each wire-encoded `ReadRangeSpec` takes 24 bytes after the 4-byte count header.
+        let max_specs = MAX_USRBIO_READ_RANGES_ITEMS
+            .min(slab_size.saturating_sub(4) / 24)
+            .max(1);
+        let mut max_end = 0usize;
+        let mut aggregate_bytes = Some(0usize);
+        for sp in specs {
+            let len = sp.len as usize;
+            let end = (sp.dst_offset as usize)
+                .checked_add(len)
+                .ok_or_else(|| ZulufsError::InvalidArgument("ReadRangeSpec overflow".into()))?;
+            if end > dst.len() {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ReadRangeSpec end {end} exceeds dst ({})",
+                    dst.len()
+                )));
             }
+            if len > slab_size {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ReadRangeSpec len {len} exceeds slab ({slab_size})"
+                )));
+            }
+            max_end = max_end.max(end);
+            aggregate_bytes = aggregate_bytes.and_then(|acc| acc.checked_add(len));
+        }
+
+        if specs.len() > max_specs
+            || max_end > slab_size
+            || aggregate_bytes.is_none_or(|total| total > slab_size)
+        {
             let mut total_bytes = 0usize;
             let mut idx = 0usize;
             while idx < specs.len() {
@@ -1464,8 +1477,7 @@ impl UsrbioClient {
                 while idx < specs.len() {
                     let sp = specs[idx];
                     let len = sp.len as usize;
-                    if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
-                        || slab_cursor.saturating_add(len) > slab_size)
+                    if (batch.len() >= max_specs || slab_cursor.saturating_add(len) > slab_size)
                         && !batch.is_empty()
                     {
                         break;
@@ -1526,18 +1538,7 @@ impl UsrbioClient {
 
         let mut req_bytes = Vec::with_capacity(4 + std::mem::size_of_val(specs));
         req_bytes.extend_from_slice(&(specs.len() as u32).to_le_bytes());
-        let mut max_end = 0usize;
         for sp in specs {
-            let end = (sp.dst_offset as usize)
-                .checked_add(sp.len as usize)
-                .ok_or_else(|| ZulufsError::InvalidArgument("ReadRangeSpec overflow".into()))?;
-            if end > dst.len() || end > slab_size {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "ReadRangeSpec end {end} exceeds dst ({}) or slab ({slab_size})",
-                    dst.len()
-                )));
-            }
-            max_end = max_end.max(end);
             req_bytes.extend_from_slice(&sp.inode_id.to_le_bytes());
             req_bytes.extend_from_slice(&sp.offset.to_le_bytes());
             req_bytes.extend_from_slice(&sp.len.to_le_bytes());
@@ -1840,7 +1841,8 @@ impl UsrbioClient {
                     }
                     break;
                 }
-                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS || slab_cursor + len > slab_size)
+                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
+                    || slab_cursor.saturating_add(len) > slab_size)
                     && !batch.is_empty()
                 {
                     break;

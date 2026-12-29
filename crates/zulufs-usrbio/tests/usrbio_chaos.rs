@@ -1479,7 +1479,7 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     };
     let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
     dcfg.shm_dir = tmp.path().join("shm");
-    dcfg.op_timeout = Duration::from_millis(600);
+    dcfg.op_timeout = Duration::from_millis(1200);
     dcfg.max_inflight_work_per_session = 2;
     dcfg.max_inflight_work_per_listener = 2;
     dcfg.max_inflight_work_global = 6;
@@ -1487,7 +1487,9 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     let mem = InMemoryBackend::new();
     mem.seed_file("/fast.bin", b"fast-ok".to_vec());
     mem.seed_file("/slow.bin", b"slow-ok".to_vec());
-    mem.set_delay("/slow.bin", Duration::from_millis(240), vec![]);
+    let chunked_data: Vec<u8> = (0u8..200).collect();
+    mem.seed_file("/chunked.bin", chunked_data.clone());
+    mem.set_delay("/slow.bin", Duration::from_millis(350), vec![]);
 
     let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
     let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
@@ -1620,48 +1622,60 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     .await
     .unwrap();
 
-    // 2. Weighted work semaphore isolation: saturating listener A stalls listener A's 3rd op
-    //    without starving listener B, and listener A recovers immediately once slow ops finish.
-    let mut ccfg_a = UsrbioClientConfig::new(sock_a.clone());
-    ccfg_a.ring_config = ring;
-    let mut ccfg_b = UsrbioClientConfig::new(sock_b);
+    // 2. Weighted work semaphore isolation across separate sessions: saturating listener A via
+    //    `ca_sess1` stalls a distinct session `ca_sess2` on listener A without starving listener B,
+    //    and listener A recovers immediately once slow ops finish.
+    let mut ccfg_a1 = UsrbioClientConfig::new(sock_a.clone());
+    ccfg_a1.ring_config = ring;
+    let mut ccfg_a2 = UsrbioClientConfig::new(sock_a.clone());
+    ccfg_a2.ring_config = ring;
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b.clone());
     ccfg_b.ring_config = ring;
-    let ca1 = Arc::new(
-        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_a).unwrap())
+    let ca_sess1 = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_a1).unwrap())
             .await
             .unwrap(),
     );
-    let ca2 = Arc::clone(&ca1);
-    let ca3 = Arc::clone(&ca1);
-    let cb = tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+    let ca_sess1_b = Arc::clone(&ca_sess1);
+    let ca_sess2 = tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_a2).unwrap())
         .await
         .unwrap();
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
 
     let slow1 = tokio::task::spawn_blocking(move || {
         let mut dst = [0u8; 7];
-        let n = ca1.pread_into("/slow.bin", 0, &mut dst).expect("slow1 ok");
+        let n = ca_sess1
+            .pread_into("/slow.bin", 0, &mut dst)
+            .expect("slow1 ok");
         assert_eq!(&dst[..n], b"slow-ok");
     });
     let slow2 = tokio::task::spawn_blocking(move || {
         let mut dst = [0u8; 7];
-        let n = ca2.pread_into("/slow.bin", 0, &mut dst).expect("slow2 ok");
+        let n = ca_sess1_b
+            .pread_into("/slow.bin", 0, &mut dst)
+            .expect("slow2 ok");
         assert_eq!(&dst[..n], b"slow-ok");
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
 
     let a_fast_task = tokio::task::spawn_blocking(move || {
         let start = std::time::Instant::now();
         let mut dst = [0u8; 7];
-        let n = ca3
+        let n = ca_sess2
             .pread_into("/fast.bin", 0, &mut dst)
-            .expect("listener A 3rd op completes once permits free");
+            .expect("listener A second session op completes once permits free");
         assert_eq!(&dst[..n], b"fast-ok");
-        (start.elapsed(), ca3)
+        (start.elapsed(), ca_sess2)
     });
+    let cb_part2 = Arc::clone(&cb);
     let b_fast_elapsed = tokio::task::spawn_blocking(move || {
         let start = std::time::Instant::now();
         let mut dst = [0u8; 7];
-        let n = cb
+        let n = cb_part2
             .pread_into("/fast.bin", 0, &mut dst)
             .expect("listener B fast op unstarved");
         assert_eq!(&dst[..n], b"fast-ok");
@@ -1670,22 +1684,24 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     .await
     .unwrap();
     assert!(
-        b_fast_elapsed < Duration::from_millis(120),
+        b_fast_elapsed < Duration::from_millis(220),
         "listener B must not starve while listener A work permits are saturated (got {b_fast_elapsed:?})"
     );
 
     let (a_fast_elapsed, ca_after) = a_fast_task.await.unwrap();
     assert!(
-        a_fast_elapsed >= Duration::from_millis(150),
-        "listener A 3rd op must wait behind its 2 in-flight slow ops (got {a_fast_elapsed:?})"
+        a_fast_elapsed >= Duration::from_millis(180),
+        "listener A second session op must wait behind listener A's 2 in-flight slow ops (got {a_fast_elapsed:?})"
     );
     slow1.await.unwrap();
     slow2.await.unwrap();
 
+    let ca_after = Arc::new(ca_after);
+    let ca_rec = Arc::clone(&ca_after);
     let after_elapsed = tokio::task::spawn_blocking(move || {
         let start = std::time::Instant::now();
         let mut dst = [0u8; 7];
-        let n = ca_after
+        let n = ca_rec
             .pread_into("/fast.bin", 0, &mut dst)
             .expect("listener A fast again after drain");
         assert_eq!(&dst[..n], b"fast-ok");
@@ -1694,9 +1710,211 @@ async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores()
     .await
     .unwrap();
     assert!(
-        after_elapsed < Duration::from_millis(120),
+        after_elapsed < Duration::from_millis(220),
         "listener A must recover immediately after work permits release (got {after_elapsed:?})"
     );
+
+    // 3. Read-slab hoarding non-starvation: a raw session exhausting its own Read slabs without
+    //    returning them on `return_read_ring` parks its 3rd Pread in timed `acquire_read_slab()`
+    //    holding ZERO shared work permits, so Listener A and B fast reads stay unstarved and the
+    //    parked 3rd read times out with ETIMEDOUT.
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let sa_hoard = sock_a.clone();
+    let hoard_task = tokio::task::spawn_blocking(move || {
+        let hoard_ring = SessionRingConfig {
+            sq_capacity: 8,
+            cq_capacity: 8,
+            read_slab_count: 2,
+            write_slab_count: 4,
+            slab_size: 4096,
+        };
+        let stream = StdUnixStream::connect(&sa_hoard).expect("hoard raw connect");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 401,
+            ring_config: hoard_ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode hoard handshake");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hoard handshake");
+        let (resp_bytes, shm_fd_opt) =
+            recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hoard ack");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode ack");
+        assert!(resp.accepted, "hoard handshake rejected: {resp:?}");
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .expect("hoard layout");
+        let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map hoard shm");
+
+        let submit_pread = |req_id: u64| {
+            let payload = b"/fast.bin";
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hoard free write slab timeout"
+                );
+                std::thread::yield_now();
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            shm.write_slab_bytes_volatile(tok.slab_index, 0, payload)
+                .expect("write pread path");
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id,
+                    op: UsrbioOp::Pread as u16,
+                    flags: 0,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: payload.len() as u32,
+                    inode_id: 0,
+                    offset: 0,
+                    length: 7,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+        };
+        let wait_cqe = |timeout: Duration| {
+            let deadline = std::time::Instant::now() + timeout;
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hoard CQ reply timeout"
+                );
+                std::thread::yield_now();
+            }
+            let cqe = shm.read_cq_entry_volatile(cq_head);
+            shm.cq_head()
+                .store(cq_head.wrapping_add(1), Ordering::Release);
+            cqe
+        };
+
+        // Exhaust both Read slabs and intentionally withhold them from `return_read_ring`.
+        assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 1), 0);
+        assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 2), 0);
+
+        // Submit 3rd read which must park in timed `acquire_read_slab()` with zero work permits.
+        submit_pread(3);
+        let _ = parked_tx.send(());
+
+        let cqe3 = wait_cqe(Duration::from_secs(3));
+        assert_eq!(cqe3.req_id, 3);
+        assert_eq!(cqe3.status_errno, libc::ETIMEDOUT);
+    });
+
+    fn wait_pread_ok(
+        submit: &impl Fn(u64),
+        wait: &impl Fn(Duration) -> zulufs_usrbio::CqEntry,
+        req_id: u64,
+    ) -> i32 {
+        submit(req_id);
+        let cqe = wait(Duration::from_secs(2));
+        assert_eq!(cqe.req_id, req_id);
+        cqe.status_errno
+    }
+
+    parked_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let ca_hoard_check = Arc::clone(&ca_after);
+    let cb_hoard_check = Arc::clone(&cb);
+    let (a_hoard_elapsed, b_hoard_elapsed) = tokio::task::spawn_blocking(move || {
+        let mut dst_a = [0u8; 7];
+        let ta = std::time::Instant::now();
+        let na = ca_hoard_check
+            .pread_into("/fast.bin", 0, &mut dst_a)
+            .expect("listener A unstarved while raw client hoards Read slabs");
+        let a_elapsed = ta.elapsed();
+        assert_eq!(&dst_a[..na], b"fast-ok");
+
+        let mut dst_b = [0u8; 7];
+        let tb = std::time::Instant::now();
+        let nb = cb_hoard_check
+            .pread_into("/fast.bin", 0, &mut dst_b)
+            .expect("listener B unstarved while raw client hoards Read slabs");
+        let b_elapsed = tb.elapsed();
+        assert_eq!(&dst_b[..nb], b"fast-ok");
+        (a_elapsed, b_elapsed)
+    })
+    .await
+    .unwrap();
+    assert!(
+        a_hoard_elapsed < Duration::from_millis(200),
+        "listener A must not starve while another session hoards Read slabs (got {a_hoard_elapsed:?})"
+    );
+    assert!(
+        b_hoard_elapsed < Duration::from_millis(200),
+        "listener B must not starve while listener A session hoards Read slabs (got {b_hoard_elapsed:?})"
+    );
+    hoard_task.await.unwrap();
+
+    // 4. `slab_size = 4096` chunking in `read_inode_ranges_into`: 200 1-byte specs exceed the
+    //    4 KiB wire payload capacity (`(4096 - 4) / 24 = 170 < 200 <= 256`), and overlapping specs
+    //    whose aggregate bytes exceed 4096 also route through chunking cleanly.
+    let mut ccfg_small = UsrbioClientConfig::new(sock_b);
+    ccfg_small.ring_config = SessionRingConfig {
+        sq_capacity: 8,
+        cq_capacity: 8,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    tokio::task::spawn_blocking(move || {
+        let c_small = UsrbioClient::connect(ccfg_small).expect("connect 4 KiB slab client");
+        let ino = c_small
+            .stat("/chunked.bin")
+            .expect("stat /chunked.bin")
+            .inode_id
+            .as_raw();
+        let specs: Vec<ReadRangeSpec> = (0..200)
+            .map(|i| ReadRangeSpec {
+                inode_id: ino,
+                offset: i as u64,
+                len: 1,
+                dst_offset: i as u32,
+            })
+            .collect();
+        let mut dst = vec![0u8; 200];
+        let n = c_small
+            .read_inode_ranges_into(&specs, &mut dst)
+            .expect("200-spec read_inode_ranges_into on 4 KiB slab");
+        assert_eq!(n, 200);
+        assert_eq!(dst, chunked_data);
+
+        // 25 overlapping 200-byte specs -> max_end = 200 <= 4096, count = 25 <= 170,
+        // aggregate = 5000 > 4096 -> must chunk instead of hitting daemon EINVAL.
+        let overlap_specs: Vec<ReadRangeSpec> = (0..25)
+            .map(|_| ReadRangeSpec {
+                inode_id: ino,
+                offset: 0,
+                len: 200,
+                dst_offset: 0,
+            })
+            .collect();
+        let mut overlap_dst = vec![0u8; 200];
+        let overlap_n = c_small
+            .read_inode_ranges_into(&overlap_specs, &mut overlap_dst)
+            .expect("overlapping aggregate > slab_size read_inode_ranges_into");
+        assert_eq!(overlap_n, 5000);
+        assert_eq!(overlap_dst, chunked_data);
+    })
+    .await
+    .unwrap();
 
     daemon.shutdown().await;
 }

@@ -2953,9 +2953,71 @@ impl UsrbioDaemon {
                     "USRBIO session is bound to a read-only volume".into(),
                 )))
             } else {
+                struct PendingReadLeaseGuard {
+                    allocator: Arc<SlabAllocator>,
+                    lease: Option<SlabLease>,
+                }
+                impl Drop for PendingReadLeaseGuard {
+                    fn drop(&mut self) {
+                        if let Some(l) = self.lease.take() {
+                            self.allocator.abort_read_slab_to_free(&l);
+                        }
+                    }
+                }
+
                 let deadline = tokio::time::Instant::now() + daemon.config.op_timeout;
                 let weight = request_work_weight(&decoded)
                     .clamp(1, daemon.quotas.max_acquirable_work_weight());
+
+                // 1. Acquire any required `/dev/shm` Read slab FIRST (bounded by `deadline`) while
+                // holding ZERO shared listener/global work permits so a client hoarding its own
+                // Read slabs can never stall other tenants or exhaust daemon work capacity.
+                let mut pending_read_lease = if let Some(read_len) =
+                    requested_dma_read_len(&decoded)
+                    && read_len > 0
+                    && read_len <= sess.shm.layout().slab_size as usize
+                {
+                    let r_lease =
+                        match tokio::time::timeout_at(deadline, sess.allocator.acquire_read_slab())
+                            .await
+                        {
+                            Ok(lease) => lease,
+                            Err(_elapsed) => {
+                                drop(decoded);
+                                let claimed_w =
+                                    map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                                if let Some(ref wl) = claimed_w
+                                    && let Some(tok) =
+                                        sess.allocator.release_write_slab_for_reuse(wl)
+                                    && sess.alive.load(Ordering::Acquire)
+                                {
+                                    sess.push_free_write_token(tok);
+                                }
+                                if sess.alive.load(Ordering::Acquire) {
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: libc::ETIMEDOUT,
+                                        slab_index: NO_SLAB_INDEX,
+                                        ..CqEntry::default()
+                                    });
+                                }
+                                return;
+                            }
+                        };
+                    let guard = PendingReadLeaseGuard {
+                        allocator: Arc::clone(&sess.allocator),
+                        lease: Some(r_lease),
+                    };
+                    if !sess.alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    Some((guard, read_len))
+                } else {
+                    None
+                };
+
+                // 2. Acquire weighted `session -> listener -> global` work permits bounded by the
+                // same `deadline`. Dropping `pending_read_lease` auto-aborts `r_lease` to Free.
                 let _work_permits = match tokio::time::timeout_at(
                     deadline,
                     acquire_work_permits(&sess, daemon.quotas.global_work_semaphore(), weight),
@@ -3002,18 +3064,15 @@ impl UsrbioDaemon {
                         return;
                     }
                 };
-                // Pre-acquire a `/dev/shm` Read slab for zero-copy read operations (`Pread*`,
-                // `ReadRanges*`, `ChunkKvGet`) and register it in `in_flight_tasks` BEFORE invoking
-                // `backend.handle_op` so timeout/crash cleanup quarantines it until `QpDrainFenceToken`!
-                if let Some(read_len) = requested_dma_read_len(&decoded)
-                    && read_len > 0
-                    && read_len <= sess.shm.layout().slab_size as usize
-                {
-                    let r_lease = sess.allocator.acquire_read_slab().await;
+
+                // 3. Register the pre-acquired Read slab in `in_flight_tasks` strictly BEFORE
+                // invoking `backend.handle_op` so timeout/crash cleanup quarantines it until
+                // `QpDrainFenceToken`!
+                if let Some((ref mut guard, read_len)) = pending_read_lease {
                     if !sess.alive.load(Ordering::Acquire) {
-                        sess.allocator.abort_read_slab_to_free(&r_lease);
                         return;
                     }
+                    let r_lease = guard.lease.take().expect("lease present");
                     match sess.slab_dma_slice(&r_lease, 0, read_len) {
                         Ok(dma_slice) => {
                             peers_for_task.attach_read_unfenced(dma_slice.unfenced_handle());
