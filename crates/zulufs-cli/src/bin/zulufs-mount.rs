@@ -22,7 +22,7 @@ use clap::Parser;
 use tempfile::TempDir;
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
-use zulufs_common::{HostId, TargetId};
+use zulufs_common::{DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, TargetId};
 use zulufs_fuse::{
     DEFAULT_FUSE_URING_QUEUE_DEPTH, FdHolderClient, GracefulHandoffMarker, MountUpgradeCoordinator,
     UsrbioBridgeConfig, UsrbioClientBridge, ZulufsVfs, ZulufsVfsConfig,
@@ -61,6 +61,9 @@ struct MountCli {
     /// Negative Dentry TTL in milliseconds (`ADR-0006` `import torch` storm protection).
     #[arg(long, default_value_t = 3_000)]
     negative_dentry_ttl_ms: u64,
+    /// Daemon-configured maximum `ttl_ms` ceiling for USRBIO `Chunk KV` puts (default 24h).
+    #[arg(long, default_value_t = DEFAULT_CHUNK_KV_MAX_TTL_MS)]
+    chunk_kv_max_ttl_ms: u64,
     /// Number of dedicated OS FUSE worker threads on Linux.
     #[arg(long, default_value_t = 4)]
     fuse_threads: usize,
@@ -97,7 +100,7 @@ struct EmbeddedCluster {
 }
 
 impl EmbeddedCluster {
-    async fn start() -> zulufs_common::Result<Self> {
+    async fn start(chunk_kv_max_ttl_ms: u64) -> zulufs_common::Result<Self> {
         let tmp = TempDir::new()?;
         let kv = Arc::new(MemoryEngine::new());
         let mcfg = MetaServerConfig {
@@ -143,7 +146,10 @@ impl EmbeddedCluster {
             boot_instance_id: 1,
             heartbeat_interval: Duration::from_millis(250),
         };
-        let storage_srv = StorageRpcServer::start(scfg, target).await?;
+        let mut dram_cfg =
+            zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(32 * 1024 * 1024);
+        dram_cfg.max_ttl_ms = chunk_kv_max_ttl_ms;
+        let storage_srv = StorageRpcServer::start_with_dram_ring(scfg, target, dram_cfg).await?;
         storage_srv.refresh_chain_table().await?;
         Ok(Self {
             _tmp: tmp,
@@ -238,11 +244,15 @@ async fn main() -> ExitCode {
         eprintln!("zulufs-mount option error: {err}");
         return ExitCode::FAILURE;
     }
+    if args.chunk_kv_max_ttl_ms == 0 {
+        eprintln!("zulufs-mount failed: --chunk-kv-max-ttl-ms must be > 0");
+        return ExitCode::FAILURE;
+    }
 
     let (embedded, meta_endpoints): (Option<EmbeddedCluster>, Vec<EndpointAddr>) = if args
         .embedded_test_cluster
     {
-        match EmbeddedCluster::start().await {
+        match EmbeddedCluster::start(args.chunk_kv_max_ttl_ms).await {
             Ok(cluster) => {
                 let ep = cluster.meta.endpoint().clone();
                 (Some(cluster), vec![ep])
@@ -285,6 +295,7 @@ async fn main() -> ExitCode {
     };
     let bridge_cfg = UsrbioBridgeConfig {
         mountpoint: canonical_mp.clone(),
+        chunk_kv_max_ttl_ms: args.chunk_kv_max_ttl_ms,
         ..UsrbioBridgeConfig::default()
     };
     let dcfg = UsrbioDaemonConfig::new(args.usrbio_sock.clone());

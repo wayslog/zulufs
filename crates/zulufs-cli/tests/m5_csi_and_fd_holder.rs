@@ -219,7 +219,7 @@ async fn m5_csi_controller_node_bound_listener_isolation_and_manifests() {
         .await
         .expect("open storage"),
     );
-    let st_srv = StorageRpcServer::start(
+    let st_srv = StorageRpcServer::start_with_dram_ring(
         StorageRpcServerConfig {
             target_id: TargetId(1),
             host_id: HostId(1),
@@ -229,6 +229,7 @@ async fn m5_csi_controller_node_bound_listener_isolation_and_manifests() {
             heartbeat_interval: Duration::from_millis(200),
         },
         target,
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
     )
     .await
     .expect("start storage");

@@ -122,7 +122,12 @@ pub async fn run_import_storm_bench(
         boot_instance_id: 1,
         heartbeat_interval: Duration::from_millis(250),
     };
-    let storage_srv = StorageRpcServer::start(scfg, target).await?;
+    let storage_srv = StorageRpcServer::start_with_dram_ring(
+        scfg,
+        target,
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+    )
+    .await?;
     storage_srv.refresh_chain_table().await?;
 
     let mut ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
