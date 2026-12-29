@@ -577,6 +577,11 @@ impl UsrbioClientBridge {
             if meta.attr.file_type == FileType::Directory {
                 return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
             }
+            if meta.attr.file_type != FileType::Regular {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "inode {ino:?} is not a regular file"
+                )));
+            }
             check_inode_access(ctx, &meta.attr, POSIX_R)?;
             if len == 0 {
                 return Ok(Vec::new());
@@ -598,6 +603,11 @@ impl UsrbioClientBridge {
         let ga = self.client.getattr(ino).await?;
         if ga.attr.file_type == FileType::Directory {
             return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+        }
+        if ga.attr.file_type != FileType::Regular {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "inode {ino:?} is not a regular file"
+            )));
         }
         check_inode_access(ctx, &ga.attr, POSIX_R)?;
         if len == 0 {
@@ -659,6 +669,11 @@ impl UsrbioClientBridge {
             if meta.attr.file_type == FileType::Directory {
                 return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
             }
+            if meta.attr.file_type != FileType::Regular {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "inode {ino:?} is not a regular file"
+                )));
+            }
             check_inode_access(ctx, &meta.attr, POSIX_R)?;
             if dst.is_empty() {
                 return Ok(DmaReadOutcome::DirectInPlace(0));
@@ -680,6 +695,11 @@ impl UsrbioClientBridge {
         let ga = self.client.getattr(ino).await?;
         if ga.attr.file_type == FileType::Directory {
             return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+        }
+        if ga.attr.file_type != FileType::Regular {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "inode {ino:?} is not a regular file"
+            )));
         }
         check_inode_access(ctx, &ga.attr, POSIX_R)?;
         if dst.is_empty() {
@@ -1575,6 +1595,14 @@ impl UsrbioClientBridge {
                 check_inode_access(ctx, &tmp_parent_attr, POSIX_W | POSIX_X)?;
                 check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
                 let tmp_attr = self.client.lookup(tmp_parent, &tmp_name).await?;
+                if tmp_attr.file_type == FileType::Directory {
+                    return Err(ZulufsError::IsADirectory(tmp_path));
+                }
+                if tmp_attr.file_type != FileType::Regular {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "'{tmp_path}' is not a regular file"
+                    )));
+                }
                 check_sticky_delete(ctx, &tmp_parent_attr, &tmp_attr)?;
                 if (dst_parent_attr.mode & S_ISVTX) != 0
                     && ctx.peer_uid != 0
@@ -1589,23 +1617,37 @@ impl UsrbioClientBridge {
                 let sid = ctx.session_id;
                 let (fh, was_unreadable) = {
                     let mut t = self.tables.lock();
+                    match t.handles.get(&sid).and_then(|m| m.get(&handle_id)) {
+                        None => {
+                            return Err(ZulufsError::StaleHandle(format!(
+                                "unknown USRBIO handle {handle_id}"
+                            )));
+                        }
+                        Some(fh) if !fh.writable => {
+                            return Err(ZulufsError::PermissionDenied(format!(
+                                "USRBIO handle {handle_id} is not open for writing"
+                            )));
+                        }
+                        Some(fh) if fh.inode_id != tmp_attr.inode_id => {
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "USRBIO handle {handle_id} inode {:?} does not match tmp_path '{tmp_path}' inode {:?}",
+                                fh.inode_id, tmp_attr.inode_id
+                            )));
+                        }
+                        Some(_) => {}
+                    }
                     if !t.begin_in_flight(sid) {
                         return Err(ZulufsError::TransportClosed(format!(
                             "USRBIO session {sid} already closed"
                         )));
                     }
-                    match t.handles.get_mut(&sid).and_then(|m| m.remove(&handle_id)) {
-                        Some(fh) => {
-                            let unreadable = t.clear_handle_unreadable(sid, handle_id);
-                            (fh, unreadable)
-                        }
-                        None => {
-                            t.finish_in_flight(sid);
-                            return Err(ZulufsError::StaleHandle(format!(
-                                "unknown USRBIO handle {handle_id}"
-                            )));
-                        }
-                    }
+                    let fh = t
+                        .handles
+                        .get_mut(&sid)
+                        .and_then(|m| m.remove(&handle_id))
+                        .expect("handle validated under tables lock");
+                    let unreadable = t.clear_handle_unreadable(sid, handle_id);
+                    (fh, unreadable)
                 };
 
                 // Un-aborted spawn with `InFlightGuard` so `EPOLLHUP` mid-seal never races with

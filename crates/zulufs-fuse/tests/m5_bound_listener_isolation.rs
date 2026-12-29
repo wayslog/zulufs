@@ -1163,6 +1163,251 @@ async fn usrbio_enforces_posix_credentials_across_uids_groups_modes_and_sticky_r
         }
     }
 
+    // 11. B1: SealAndAtomicRename enforces handle->tmp_path inode binding, writable handle,
+    //     regular-file target, and Meta-side writer-handle membership (even in non-sticky 0o777 dir).
+    let non_sticky_dir = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Mkdir {
+                path: "/non_sticky".into(),
+                mode: 0o777,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("mkdir non_sticky")
+    {
+        UsrbioResponse::Attr(a) => a,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let (h_vic, vic_attr) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/non_sticky/victim.bin".into(),
+                mode: 0o600,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create victim")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: h_vic,
+                offset: 0,
+                data: make_dma_payload(b"alive"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write victim");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: h_vic },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close victim");
+
+    let (h_att, _) = match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Create {
+                path: "/non_sticky/attacker.tmp".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create attacker")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: h_att,
+                offset: 0,
+                data: make_dma_payload(b"01234567890123456789"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write attacker");
+
+    // Cross-inode SealAndAtomicRename MUST fail with InvalidArgument and leave victim untouched.
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::SealAndAtomicRename {
+                    handle_id: h_att,
+                    tmp_path: "/non_sticky/victim.bin".into(),
+                    dst_path: "/non_sticky/stolen.bin".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    let vic_after = client
+        .getattr(vic_attr.inode_id)
+        .await
+        .expect("vic getattr");
+    assert_eq!(vic_after.attr.size, 5, "victim size must remain unchanged");
+    assert!(
+        client
+            .lookup(non_sticky_dir.inode_id, "victim.bin")
+            .await
+            .is_ok(),
+        "victim dentry must remain untouched"
+    );
+    // Attacker's handle must remain open and usable for its own file after rejection.
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::SealAndAtomicRename {
+                handle_id: h_att,
+                tmp_path: "/non_sticky/attacker.tmp".into(),
+                dst_path: "/non_sticky/attacker.final".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("own seal succeeds");
+
+    // Read-only handle passed to SealAndAtomicRename MUST fail with PermissionDenied.
+    let (h_vic_ro, _) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Open {
+                path: "/non_sticky/victim.bin".into(),
+                write: false,
+                trunc: false,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("open victim ro")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid1000,
+                UsrbioRequest::SealAndAtomicRename {
+                    handle_id: h_vic_ro,
+                    tmp_path: "/non_sticky/victim.bin".into(),
+                    dst_path: "/non_sticky/victim_moved.bin".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close {
+                handle_id: h_vic_ro,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("ro handle remains open after rejected seal");
+
+    // Non-regular targets (symlink, directory) rejected by SealAndAtomicRename.
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::SealAndAtomicRename {
+                    handle_id: 999,
+                    tmp_path: "/sym.txt".into(),
+                    dst_path: "/sym_dst.txt".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::SealAndAtomicRename {
+                    handle_id: 999,
+                    tmp_path: "/shared_ro".into(),
+                    dst_path: "/shared_moved".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::IsADirectory(_))
+    ));
+
+    // Direct Meta SealAndAtomicRename with unopened/forged handle_id MUST fail with StaleHandle.
+    let meta_seal_res = meta
+        .namespace()
+        .seal_and_atomic_rename(zulufs_common::SealAndAtomicRenameReq {
+            session_id: client.session_id(),
+            handle_id: 999_999,
+            tmp_parent: non_sticky_dir.inode_id,
+            tmp_name: "victim.bin".into(),
+            dst_parent: non_sticky_dir.inode_id,
+            dst_name: "forged.bin".into(),
+            final_size: 4096,
+            observed_truncate_seq: vic_after.attr.truncate_seq,
+        })
+        .await;
+    assert!(
+        matches!(meta_seal_res, Err(ZulufsError::StaleHandle(_))),
+        "forged handle_id on Meta SealAndAtomicRename must fail with StaleHandle, got {meta_seal_res:?}"
+    );
+    assert_eq!(
+        client
+            .getattr(vic_attr.inode_id)
+            .await
+            .expect("vic getattr 2")
+            .attr
+            .size,
+        5
+    );
+
+    // N11: ReadRangesInode on a symlink inode returns InvalidArgument.
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid1000,
+                UsrbioRequest::ReadRangesInode {
+                    specs: vec![ReadRangeSpec {
+                        inode_id: sym_attr.inode_id.as_raw(),
+                        offset: 0,
+                        len: 4,
+                        dst_offset: 0,
+                    }],
+                    total_slab_bytes: 4,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+
     client.shutdown();
     srv.shutdown();
     meta.shutdown().await;

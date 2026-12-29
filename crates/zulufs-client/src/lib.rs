@@ -1613,6 +1613,11 @@ impl ZulufsClient {
         dst_name: &str,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
+        if !handle.writable {
+            return Err(ZulufsError::PermissionDenied(
+                "file handle not opened for writing".into(),
+            ));
+        }
         let (final_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,

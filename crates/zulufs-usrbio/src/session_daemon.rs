@@ -735,6 +735,8 @@ pub struct UsrbioDaemon {
     upgrading: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    /// `(st_dev, st_ino)` of the bound primary socket so rollback can detect external unlink/replace.
+    primary_sock_inode: Mutex<Option<(u64, u64)>>,
     /// Per-Pod tenant-bound listeners whose sockets enforce daemon-side `mount_subpath` +
     /// `kv_namespace_id` regardless of untrusted client `HandshakeReq` values (`ADR-0005`).
     bound_listeners: Mutex<HashMap<PathBuf, BoundListenerEntry>>,
@@ -760,6 +762,7 @@ impl UsrbioDaemon {
             upgrading: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             accept_task: Mutex::new(None),
+            primary_sock_inode: Mutex::new(None),
             bound_listeners: Mutex::new(HashMap::new()),
         })
     }
@@ -767,6 +770,8 @@ impl UsrbioDaemon {
     /// Activates the primary UNIX domain socket listener on a standby daemon AFTER outgoing
     /// has stopped accepting new handshakes (`ADR-0007`).
     pub fn activate_listeners_after_cutover(self: &Arc<Self>) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         if self.accept_task.lock().is_some() {
             return Ok(());
         }
@@ -777,7 +782,19 @@ impl UsrbioDaemon {
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
         let listener = UnixListener::bind(&self.config.socket_path)?;
-        set_cloexec(listener.as_raw_fd())?;
+        if let Err(err) = set_cloexec(listener.as_raw_fd()).and_then(|()| {
+            std::fs::set_permissions(
+                &self.config.socket_path,
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .map_err(ZulufsError::Io)
+        }) {
+            let _ = std::fs::remove_file(&self.config.socket_path);
+            return Err(err);
+        }
+        let sock_id = std::fs::symlink_metadata(&self.config.socket_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
 
         let d = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -806,6 +823,7 @@ impl UsrbioDaemon {
             }
         });
         *self.accept_task.lock() = Some(handle);
+        *self.primary_sock_inode.lock() = sock_id;
         Ok(())
     }
 
@@ -1069,11 +1087,9 @@ impl UsrbioDaemon {
         Ok(count)
     }
 
-    /// Spawns accept loops for all paused bound UNIX listeners previously staged via
-    /// [`Self::adopt_bound_listeners_paused`], preserving each original `S_IFSOCK` inode.
-    pub fn activate_bound_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
-        let mut map = self.bound_listeners.lock();
-        let mut prepared: Vec<(PathBuf, UnixListener, BoundListenerScope)> = Vec::new();
+    fn prepare_bound_listeners(&self) -> Result<Vec<(PathBuf, UnixListener, BoundListenerScope)>> {
+        let map = self.bound_listeners.lock();
+        let mut prepared = Vec::new();
         for (sock_path, entry) in map.iter() {
             if entry.accept_task.is_some() {
                 continue;
@@ -1084,6 +1100,14 @@ impl UsrbioDaemon {
             let tokio_listener = UnixListener::from_std(cloned)?;
             prepared.push((sock_path.clone(), tokio_listener, entry.scope.clone()));
         }
+        Ok(prepared)
+    }
+
+    fn attach_prepared_bound_listeners(
+        self: &Arc<Self>,
+        prepared: Vec<(PathBuf, UnixListener, BoundListenerScope)>,
+    ) -> usize {
+        let mut map = self.bound_listeners.lock();
         let started = prepared.len();
         for (sock_path, tokio_listener, scope) in prepared {
             if let Some(entry) = map.get_mut(&sock_path) {
@@ -1091,7 +1115,23 @@ impl UsrbioDaemon {
                     Some(self.spawn_bound_listener_accept_task(tokio_listener, scope));
             }
         }
-        Ok(started)
+        started
+    }
+
+    /// Spawns accept loops for all paused bound UNIX listeners previously staged via
+    /// [`Self::adopt_bound_listeners_paused`], preserving each original `S_IFSOCK` inode.
+    pub fn activate_bound_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
+        let prepared = self.prepare_bound_listeners()?;
+        Ok(self.attach_prepared_bound_listeners(prepared))
+    }
+
+    /// Prepares all paused bound UNIX listeners BEFORE unlinking/binding the primary socket,
+    /// then activates the primary listener and attaches all bound-listener accept tasks so a
+    /// bound-listener clone error never replaces the outgoing daemon's live primary inode.
+    pub fn activate_all_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
+        let prepared = self.prepare_bound_listeners()?;
+        self.activate_listeners_after_cutover()?;
+        Ok(self.attach_prepared_bound_listeners(prepared))
     }
 
     /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
@@ -1258,7 +1298,27 @@ impl UsrbioDaemon {
     /// listener accept tasks from their retained `std::os::unix::net::UnixListener`s if a handoff
     /// aborts before `CUTOVER_OK`.
     pub fn resume_after_aborted_handoff(self: &Arc<Self>) {
+        use std::os::unix::fs::MetadataExt;
+
         self.resume_sessions_after_aborted_handoff();
+        let expected_primary = *self.primary_sock_inode.lock();
+        if let Some(expected_id) = expected_primary {
+            let current_id = std::fs::symlink_metadata(&self.config.socket_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            if current_id != Some(expected_id) {
+                if let Some(stale) = self.accept_task.lock().take() {
+                    stale.abort();
+                }
+                if let Err(err) = self.activate_listeners_after_cutover() {
+                    tracing::warn!(
+                        sock = %self.config.socket_path.display(),
+                        error = %err,
+                        "failed to restore primary USRBIO listener after aborted handoff"
+                    );
+                }
+            }
+        }
         let mut map = self.bound_listeners.lock();
         for (sock_path, entry) in map.iter_mut() {
             if entry.accept_task.is_some() {
@@ -1733,6 +1793,15 @@ impl UsrbioDaemon {
         configure_socket_nosigpipe(stream.as_raw_fd());
         let peer_cred = stream.peer_cred()?;
         let peer_uid = peer_cred.uid();
+        if enforced_scope.is_none() {
+            // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+            let daemon_euid = unsafe { libc::geteuid() };
+            if peer_uid != daemon_euid && peer_uid != 0 {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "UID {peer_uid} denied unbound primary USRBIO socket (daemon euid {daemon_euid})"
+                )));
+            }
+        }
         let peer_gid = peer_cred.gid();
         let peer_pid_from_kernel = peer_cred
             .pid()

@@ -1283,6 +1283,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if attr.file_type != FileType::Regular {
                 return Err(ZulufsError::IsADirectory(req.tmp_name));
             }
+            let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
+            let owns_writer = open_st
+                .writer_handles
+                .get(&req.session_id)
+                .is_some_and(|handles| handles.contains(&req.handle_id));
+            if !owns_writer {
+                return Err(ZulufsError::StaleHandle(format!(
+                    "writer handle ({}, {}) is not open on {:?}",
+                    req.session_id, req.handle_id, attr.inode_id
+                )));
+            }
             let mut counters = fsm.load_counters(kv, cfs).await?;
             let mut quota_cache = std::collections::HashMap::new();
             if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
@@ -1304,7 +1315,6 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
             // Close the writer handle first so `alloc_map` trimming and `data_generation` bump
             // happen ONLY when the final writer handle closes (`prev_writers > 0 && cur == 0`).
-            let mut open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
             let prev_writers = open_st.total_writer_handles();
             if let Some(handles) = open_st.writer_handles.get_mut(&req.session_id) {
                 handles.remove(&req.handle_id);

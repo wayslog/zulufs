@@ -3151,8 +3151,19 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
         .expect("host_usrbio_sock recorded");
     let rw_host_ino_orig = std::fs::metadata(&rw_host_sock).unwrap().ino();
     let ro_host_ino_orig = std::fs::metadata(&ro_host_sock).unwrap().ino();
+    let primary_sock_path = cluster.daemon.socket_path().clone();
+    let primary_ino_orig = std::fs::metadata(&primary_sock_path).unwrap().ino();
+    assert_eq!(
+        std::fs::metadata(&primary_sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "primary USRBIO socket must be 0o600"
+    );
 
-    // 2a. Aborted handoff BEFORE `CUTOVER_OK` MUST preserve outgoing's bound-listener inodes,
+    // 2a. Aborted handoff BEFORE `CUTOVER_OK` MUST preserve outgoing's primary + bound-listener inodes,
     //     MUST NOT steal a client connection already queued in the kernel listen backlog while
     //     bound listeners are paused, and MUST resume outgoing accept tasks so the queued client
     //     and subsequent `UsrbioClient::connect` calls succeed with zero dropped connections!
@@ -3212,8 +3223,17 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
             ro_host_ino_orig,
             "aborted handoff must not unlink or replace RO bound socket inode"
         );
+        assert_eq!(
+            std::fs::metadata(&primary_sock_path).unwrap().ino(),
+            primary_ino_orig,
+            "aborted handoff must preserve outgoing primary socket inode"
+        );
+        let primary_sock_rollback = primary_sock_path.clone();
         let rw_sock_rollback = pub_rw.pod_usrbio_sock.clone();
         tokio::task::spawn_blocking(move || {
+            let pri = UsrbioClient::connect(UsrbioClientConfig::new(primary_sock_rollback))
+                .expect("outgoing primary USRBIO socket must remain connectable after rollback");
+            pri.close_session();
             let rw = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock_rollback))
                 .expect("outgoing must keep accepting bound-listener connections after rollback");
             let mut buf = vec![0u8; 15];

@@ -236,6 +236,17 @@ async fn handle_control_conn(
     stream: tokio::net::UnixStream,
     daemon: Arc<UsrbioDaemon>,
 ) -> std::io::Result<()> {
+    // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+    let daemon_euid = unsafe { libc::geteuid() };
+    let cred = stream.peer_cred()?;
+    if cred.uid() != daemon_euid && cred.uid() != 0 {
+        tracing::warn!(
+            peer_uid = cred.uid(),
+            daemon_euid,
+            "rejected unauthorized CSI control socket connection"
+        );
+        return Ok(());
+    }
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half.take((MAX_CONTROL_LINE_BYTES + 1) as u64));
     let mut line = String::new();

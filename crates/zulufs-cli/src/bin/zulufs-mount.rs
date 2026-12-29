@@ -676,6 +676,16 @@ async fn main() -> ExitCode {
             .handoff_marker
             .clone()
             .unwrap_or_else(|| upg_sock.with_extension("handoff.marker"));
+        if let Some(parent) = upg_sock.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "zulufs-mount failed to create parent directory for upgrade socket {}: {err}",
+                upg_sock.display()
+            );
+            continue;
+        }
         let _ = std::fs::remove_file(upg_sock);
         let listener = match tokio::net::UnixListener::bind(upg_sock) {
             Ok(l) => l,
@@ -687,6 +697,17 @@ async fn main() -> ExitCode {
                 continue;
             }
         };
+        if let Err(err) = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(upg_sock, std::fs::Permissions::from_mode(0o600))
+        } {
+            let _ = std::fs::remove_file(upg_sock);
+            eprintln!(
+                "zulufs-mount failed to chmod 0o600 on outgoing upgrade socket {}: {err}",
+                upg_sock.display()
+            );
+            continue;
+        }
         let accept_stream = tokio::select! {
             res = listener.accept() => match res {
                 Ok((s, _)) => Some(s),
@@ -709,6 +730,25 @@ async fn main() -> ExitCode {
             let _ = std::fs::remove_file(upg_sock);
             continue;
         };
+        // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+        let daemon_euid = unsafe { libc::geteuid() };
+        match tokio_stream.peer_cred() {
+            Ok(cred) if cred.uid() == daemon_euid || cred.uid() == 0 => {}
+            Ok(cred) => {
+                eprintln!(
+                    "zulufs-mount rejected unauthorized upgrade connection from UID {} (expected {} or 0)",
+                    cred.uid(),
+                    daemon_euid
+                );
+                let _ = std::fs::remove_file(upg_sock);
+                continue;
+            }
+            Err(err) => {
+                eprintln!("zulufs-mount failed to verify upgrade peer credentials: {err}");
+                let _ = std::fs::remove_file(upg_sock);
+                continue;
+            }
+        }
         let std_stream = match tokio_stream.into_std() {
             Ok(s) => {
                 let _ = s.set_nonblocking(false);

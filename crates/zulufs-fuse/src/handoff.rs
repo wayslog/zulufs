@@ -535,13 +535,9 @@ impl MountUpgradeCoordinator {
                 return Err(err);
             }
         };
-        // Activate the primary UNIX socket listener and then spawn paused bound-listener accept
-        // tasks BEFORE sending `CUTOVER_OK` so any standby bind failure cleanly tears down standby
-        // without unlinking handed-over bound sockets or stealing queued connections (`R2 P2-2`).
-        if let Err(err) = daemon
-            .activate_listeners_after_cutover()
-            .and_then(|()| daemon.activate_bound_listeners_after_cutover().map(|_| ()))
-        {
+        // Pre-clone paused bound listeners BEFORE unlinking/rebinding the primary socket so any
+        // bound-listener failure aborts standby without replacing outgoing's live primary inode.
+        if let Err(err) = daemon.activate_all_listeners_after_cutover().map(|_| ()) {
             daemon.shutdown_for_handoff().await;
             client.shutdown_for_handoff();
             let _ = send_framed_async(standby_sock, b"CUTOVER_ERR".to_vec(), None).await;

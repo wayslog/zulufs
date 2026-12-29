@@ -507,6 +507,15 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
     let daemon = UsrbioDaemon::start(dcfg, backend_dyn, transport)
         .await
         .expect("start daemon");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(daemon.socket_path())
+            .expect("primary socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "primary USRBIO socket must be 0o600");
+    }
 
     let mut ccfg = UsrbioClientConfig::new(sock_path.clone());
     ccfg.upgrade_reconnect_timeout = Duration::from_secs(3);
