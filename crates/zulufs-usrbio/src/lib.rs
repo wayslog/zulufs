@@ -35,7 +35,7 @@ pub use quarantine::UsrbioQuarantineQueue;
 #[cfg(feature = "daemon")]
 pub use session_daemon::{
     ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioDaemon, UsrbioDaemonConfig,
-    UsrbioRequest, UsrbioResponse,
+    UsrbioReadTarget, UsrbioRequest, UsrbioResponse, UsrbioWritePayload,
 };
 #[cfg(feature = "daemon")]
 pub use slab_lease::{SlabAllocator, SlabLease};

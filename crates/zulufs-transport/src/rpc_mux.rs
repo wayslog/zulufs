@@ -23,17 +23,35 @@ pub const MAX_BULK_FRAME_BYTES: usize = 68 * 1024 * 1024;
 /// Encodes and writes a single `WireFrameHeader` (`64 B`) + `payload` to `writer` and flushes.
 pub async fn write_wire_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    mut header: WireFrameHeader,
+    header: WireFrameHeader,
     payload: &[u8],
 ) -> Result<()> {
-    let payload_len = u32::try_from(payload.len()).map_err(|_| {
-        ZulufsError::InvalidArgument(format!("wire payload exceeds u32: {}", payload.len()))
+    write_wire_frame_two_parts(writer, header, payload, &[]).await
+}
+
+/// Zero-copy two-part frame writer (`64 B` header + `prefix` + `payload`) avoiding intermediate
+/// `Vec<u8>` concatenation copies on the TCP `BulkData` fallback lane.
+pub async fn write_wire_frame_two_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut header: WireFrameHeader,
+    prefix: &[u8],
+    payload: &[u8],
+) -> Result<()> {
+    let total_len = prefix
+        .len()
+        .checked_add(payload.len())
+        .ok_or_else(|| ZulufsError::InvalidArgument("wire frame payload length overflow".into()))?;
+    let payload_len = u32::try_from(total_len).map_err(|_| {
+        ZulufsError::InvalidArgument(format!("wire payload exceeds u32: {total_len}"))
     })?;
     header.payload_len = payload_len;
     header.trailer_len = 0;
     let mut raw = [0u8; WireFrameHeader::ENCODED_LEN];
     header.encode_into(&mut raw);
     writer.write_all(&raw).await?;
+    if !prefix.is_empty() {
+        writer.write_all(prefix).await?;
+    }
     if !payload.is_empty() {
         writer.write_all(payload).await?;
     }

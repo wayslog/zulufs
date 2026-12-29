@@ -37,8 +37,52 @@ pub unsafe fn post_rdma_write(
     qp: &RcQueuePair,
     params: RdmaTransferParams,
 ) -> Result<()> {
+    let lkey =
+        ctx.validated_lkey_for_range(params.super_region_id, params.local_addr, params.len)?;
     // SAFETY: Forwarding caller's buffer-pin lifetime invariant to shared helper.
-    unsafe { post_rdma_one_sided(ctx, qp, ibv_wr_opcode::IBV_WR_RDMA_WRITE, params) }
+    unsafe {
+        post_rdma_one_sided_with_lkey(
+            qp,
+            ibv_wr_opcode::IBV_WR_RDMA_WRITE,
+            params.wr_id,
+            params.local_addr,
+            lkey,
+            params.len,
+            params.remote,
+            params.remote_offset,
+        )
+    }
+}
+
+/// Posts a one-sided `IBV_WR_RDMA_WRITE` using a pre-validated hardware `lkey` (supporting both
+/// `AlignedBufferPool` Super-Region MRs and externally registered `/dev/shm` or DRAM MRs).
+///
+/// # Safety
+/// Caller MUST guarantee `[local_addr .. +len)` is covered by `lkey` on `qp`'s Protection Domain
+/// and remains pinned and immutable until CQE completion or QP drain.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn post_rdma_write_with_lkey(
+    qp: &RcQueuePair,
+    wr_id: u64,
+    local_addr: u64,
+    lkey: u32,
+    len: u32,
+    remote: RmaWindowDesc,
+    remote_offset: u32,
+) -> Result<()> {
+    // SAFETY: Forwarding caller's buffer-pin and MR-lkey invariants.
+    unsafe {
+        post_rdma_one_sided_with_lkey(
+            qp,
+            ibv_wr_opcode::IBV_WR_RDMA_WRITE,
+            wr_id,
+            local_addr,
+            lkey,
+            len,
+            remote,
+            remote_offset,
+        )
+    }
 }
 
 /// Posts a server-initiated one-sided `IBV_WR_RDMA_READ` pulling bytes from the client's
@@ -53,48 +97,92 @@ pub unsafe fn post_rdma_read(
     qp: &RcQueuePair,
     params: RdmaTransferParams,
 ) -> Result<()> {
+    let lkey =
+        ctx.validated_lkey_for_range(params.super_region_id, params.local_addr, params.len)?;
     // SAFETY: Forwarding caller's buffer-pin lifetime invariant to shared helper.
-    unsafe { post_rdma_one_sided(ctx, qp, ibv_wr_opcode::IBV_WR_RDMA_READ, params) }
+    unsafe {
+        post_rdma_one_sided_with_lkey(
+            qp,
+            ibv_wr_opcode::IBV_WR_RDMA_READ,
+            params.wr_id,
+            params.local_addr,
+            lkey,
+            params.len,
+            params.remote,
+            params.remote_offset,
+        )
+    }
 }
 
-unsafe fn post_rdma_one_sided(
-    ctx: &RdmaContext,
+/// Posts a one-sided `IBV_WR_RDMA_READ` using a pre-validated hardware `lkey`.
+///
+/// # Safety
+/// Caller MUST guarantee `[local_addr .. +len)` is covered by `lkey` on `qp`'s Protection Domain
+/// and remains pinned and exclusively writable until CQE completion or QP drain.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn post_rdma_read_with_lkey(
+    qp: &RcQueuePair,
+    wr_id: u64,
+    local_addr: u64,
+    lkey: u32,
+    len: u32,
+    remote: RmaWindowDesc,
+    remote_offset: u32,
+) -> Result<()> {
+    // SAFETY: Forwarding caller's buffer-pin and MR-lkey invariants.
+    unsafe {
+        post_rdma_one_sided_with_lkey(
+            qp,
+            ibv_wr_opcode::IBV_WR_RDMA_READ,
+            wr_id,
+            local_addr,
+            lkey,
+            len,
+            remote,
+            remote_offset,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn post_rdma_one_sided_with_lkey(
     qp: &RcQueuePair,
     opcode: ibv_wr_opcode::Type,
-    params: RdmaTransferParams,
+    wr_id: u64,
+    local_addr: u64,
+    lkey: u32,
+    len: u32,
+    remote: RmaWindowDesc,
+    remote_offset: u32,
 ) -> Result<()> {
     // Per IBTA Vol. 1 §10.6.1.3, SGE `length == 0` encodes 2 GiB (`1 << 31` B) on IB/RoCE HCAs!
-    if params.len == 0 {
+    if len == 0 {
         return Err(ZulufsError::InvalidArgument(
             "RDMA transfer length must be > 0 (SGE length 0 encodes 2 GiB in IBTA)".into(),
         ));
     }
-    let end = params
-        .remote_offset
-        .checked_add(params.len)
+    let end = remote_offset
+        .checked_add(len)
         .ok_or_else(|| ZulufsError::InvalidArgument("RDMA remote offset overflow".into()))?;
-    if end > params.remote.len {
+    if end > remote.len {
         return Err(ZulufsError::InvalidArgument(format!(
             "RDMA transfer out of bounds: {end} > {}",
-            params.remote.len
+            remote.len
         )));
     }
-    let remote_addr = params
-        .remote
+    let remote_addr = remote
         .iova
-        .checked_add(u64::from(params.remote_offset))
+        .checked_add(u64::from(remote_offset))
         .ok_or_else(|| ZulufsError::InvalidArgument("RDMA remote iova overflow".into()))?;
-    let lkey =
-        ctx.validated_lkey_for_range(params.super_region_id, params.local_addr, params.len)?;
     let mut sge = ibv_sge {
-        addr: params.local_addr,
-        length: params.len,
+        addr: local_addr,
+        length: len,
         lkey,
     };
     let mut wr: ibv_send_wr =
         // SAFETY: Zero-initializing POD C struct `ibv_send_wr`.
         unsafe { std::mem::zeroed() };
-    wr.wr_id = params.wr_id;
+    wr.wr_id = wr_id;
     wr.sg_list = &mut sge;
     wr.num_sge = 1;
     wr.opcode = opcode;
@@ -102,7 +190,7 @@ unsafe fn post_rdma_one_sided(
     wr.wr = rdma_mummy_sys::wr_t {
         rdma: rdma_mummy_sys::rdma_t {
             remote_addr,
-            rkey: params.remote.rkey,
+            rkey: remote.rkey,
         },
     };
 
@@ -202,6 +290,16 @@ pub fn poll_cq_with_hybrid_poller(
 fn wc_to_result(wc: ibv_wc) -> (u64, u32, Result<()>) {
     let res = if wc.status == ibv_wc_status::IBV_WC_SUCCESS {
         Ok(())
+    } else if wc.status == ibv_wc_status::IBV_WC_REM_ACCESS_ERR {
+        Err(ZulufsError::PermissionDenied(format!(
+            "RDMA WC error IBV_WC_REM_ACCESS_ERR (status={:?}) wr_id={}",
+            wc.status, wc.wr_id
+        )))
+    } else if wc.status == ibv_wc_status::IBV_WC_REM_INV_REQ_ERR {
+        Err(ZulufsError::PermissionDenied(format!(
+            "RDMA WC error IBV_WC_REM_INV_REQ_ERR (status={:?}) wr_id={}",
+            wc.status, wc.wr_id
+        )))
     } else {
         Err(ZulufsError::TransportClosed(format!(
             "RDMA WC error status={:?} wr_id={}",

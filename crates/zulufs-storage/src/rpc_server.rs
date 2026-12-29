@@ -26,29 +26,34 @@ use zulufs_common::{
     ChunkKvDeleteResp, ChunkKvGetReq, ChunkKvGetResp, ChunkKvPutReq, ChunkKvPutResp, ChunkVersion,
     CraqCommittedVersionItem, CraqQueryCommittedVersionReq, CraqQueryCommittedVersionResp,
     DetachTailLearnerReq, DetachTailLearnerResp, GetChainTableReq, GetChainTableResp, HostId,
+    RdmaExchangeQpReq, RdmaProtectionDomain, RdmaVerifyPeerReq, RdmaVerifyPeerResp,
     RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp,
-    ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RpcOpCode, StorageChunkRecord,
-    StorageDeleteChunkReq, StorageListChunksResp, StorageReadChunkReq, StorageReadChunkResp,
-    StorageTombstoneRedirectedReq, StorageTruncateChunkReq, StorageWriteChunkReq,
-    TINY_KV_MAX_BYTES, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetLeaseAnchor,
-    WireFrameHeader, ZulufsError,
+    ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RmaWindowDesc, RpcOpCode,
+    StorageChunkRecord, StorageDeleteChunkReq, StorageListChunksResp, StorageReadChunkReq,
+    StorageReadChunkResp, StorageTombstoneRedirectedReq, StorageTruncateChunkReq,
+    StorageWriteChunkReq, TINY_KV_MAX_BYTES, TargetHeartbeatReq, TargetHeartbeatResp, TargetId,
+    TargetLeaseAnchor, WireFrameHeader, ZulufsError,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
 use zulufs_transport::{
     DedupDecision, DualModeConfig, DualModeTransport, EndpointAddr, PrePayloadEpochChecker,
-    PrePayloadEpochResult, RpcContext, RpcDedupCache, RpcHandler, TcpTransport,
+    PrePayloadEpochResult, RdmaDualPdServer, RmaWriteSource, RpcContext, RpcDedupCache, RpcHandler,
+    ServerRmaResponder, TcpTransport,
 };
 
 use crate::craq::chain_healing::ensure_chain_spliced;
 use crate::craq::pipeline::{
-    fetch_chunk_raw_from_peer, local_to_wire_checksums, wire_to_local_checksums,
+    PinnedWriteBuf, fetch_chunk_raw_from_peer, fetch_chunk_raw_pinned_from_peer,
+    local_to_wire_checksums, wire_to_local_checksums,
 };
 use crate::craq::{ChunkHeadCoordinator, SpliceGate, TailCommitQueue, VersionArbiterBatcher};
-use crate::ephemeral::{Tier0DramRing, Tier0DramRingConfig, Tier0GetOutcome};
+use crate::ephemeral::{Tier0DramRing, Tier0DramRingConfig, Tier0RmaGetOutcome};
 use crate::scrubber::{BackgroundScrubber, ScrubReport};
 use crate::worker::slice_state::touched_subblock_mask;
-use crate::worker::{ReadRangeReq, StorageTarget, WriteChecksums};
+use crate::worker::{
+    PinnedReadResp, PinnedReadSegment, ReadRangeReq, StorageTarget, WriteChecksums,
+};
 
 const STREAM_STAGING_TTL: Duration = Duration::from_secs(30);
 const MAX_STAGED_STREAMS: usize = 32;
@@ -139,8 +144,24 @@ impl LeaseAndTopology {
 
 struct StagedStream {
     base_offset: u32,
-    buf: Vec<u8>,
+    total_len: usize,
+    /// Ordered `(rel_offset, pinned_buf, verified_checksums)` segments preserving `FixedBufSlice`
+    /// without copying into a contiguous `<= 64 MiB` `Vec<u8>` (`P1-3`).
+    parts: Vec<(usize, PinnedWriteBuf, WriteChecksums)>,
     last_touch: Instant,
+}
+
+impl StagedStream {
+    fn detach_pinned_to_bytes(&mut self) -> usize {
+        let mut detached = 0usize;
+        for (_, buf, _) in &mut self.parts {
+            if let PinnedWriteBuf::Pinned(slice) = buf {
+                *buf = PinnedWriteBuf::Bytes(Bytes::copy_from_slice(slice));
+                detached += 1;
+            }
+        }
+        detached
+    }
 }
 
 const MAX_STAGED_CHUNK_KV_BYTES: usize = 128 * 1024 * 1024;
@@ -159,6 +180,7 @@ pub struct StorageRpcServer<K: KvEngine> {
     config: StorageRpcServerConfig,
     endpoint: OnceLock<EndpointAddr>,
     tcp: Arc<TcpTransport>,
+    rdma_dual_pd: Option<Arc<RdmaDualPdServer>>,
     meta_client: Arc<DualModeTransport>,
     peer_client: Arc<DualModeTransport>,
     state: Arc<RwLock<LeaseAndTopology>>,
@@ -183,6 +205,8 @@ pub struct StorageRpcServer<K: KvEngine> {
     chunk_kv_staging: Mutex<HashMap<(u128, zulufs_common::ChunkKvKey), StagedChunkKv>>,
     /// Tier-0 DRAM Ring serving `256-bit` `Chunk KV` reads/writes with CQE-bounded DMA leases.
     dram_ring: Arc<Tier0DramRing>,
+    /// Optional pre-shared cluster authentication token for `Peer-Cluster PD` admission (`ADR-0015`).
+    rdma_cluster_token: RwLock<Option<String>>,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
@@ -207,11 +231,60 @@ impl<K: KvEngine> StorageRpcServer<K> {
             ..DualModeConfig::default()
         };
         let meta_client = DualModeTransport::tcp_only(TcpTransport::new(), meta_cfg);
+        // P1-6: Give nested `Head -> Mid -> Tail` peer hops `200 ms` RDMA timeout (< client
+        // `350 ms`, both strictly inside the `< 500 ms` failover budget).
         let peer_cfg = DualModeConfig {
+            rdma_rpc_timeout: Duration::from_millis(200),
             tcp_rpc_timeout: Duration::from_secs(5),
             ..DualModeConfig::default()
         };
-        let peer_client = DualModeTransport::tcp_only(TcpTransport::new(), peer_cfg);
+        let peer_tcp = TcpTransport::new();
+        let (rdma_dual_pd, peer_client) = match RdmaDualPdServer::try_open(
+            target.pool(),
+            tcp.instance_id(),
+            4096,
+        ) {
+            Ok(rdma) => {
+                tcp.set_rdma_responder(Arc::clone(&rdma) as Arc<dyn ServerRmaResponder>);
+                let peer_rdma = rdma.peer_cluster_transport(
+                    Arc::clone(&peer_tcp),
+                    config.target_id,
+                    peer_cfg.rdma_rpc_timeout,
+                );
+                tracing::info!(
+                    target_id = config.target_id.0,
+                    "StorageRpcServer initialized Dual-PD RDMA (Client-Facing PD + Peer-Cluster PD)"
+                );
+                (
+                    Some(rdma),
+                    DualModeTransport::with_rma(peer_tcp, peer_rdma, peer_cfg),
+                )
+            }
+            Err(ZulufsError::RdmaUnavailable(reason)) => {
+                tracing::debug!(
+                    target_id = config.target_id.0,
+                    %reason,
+                    "StorageRpcServer falling back to TcpTransport"
+                );
+                (None, DualModeTransport::tcp_only(peer_tcp, peer_cfg))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target_id = config.target_id.0,
+                    error = %err,
+                    "StorageRpcServer RDMA init error; falling back to TcpTransport"
+                );
+                (None, DualModeTransport::tcp_only(peer_tcp, peer_cfg))
+            }
+        };
+        let default_cluster_token = std::env::var("ZULUFS_RDMA_CLUSTER_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
+        peer_client.set_rdma_cluster_token(default_cluster_token.clone());
+        let dram_ring = Arc::new(Tier0DramRing::new_with_rdma(
+            dram_ring_config,
+            rdma_dual_pd.as_deref(),
+        ));
         let state = Arc::new(RwLock::new(LeaseAndTopology::new()));
         let dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -221,6 +294,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             config: config.clone(),
             endpoint: OnceLock::new(),
             tcp: Arc::clone(&tcp),
+            rdma_dual_pd,
             meta_client,
             peer_client,
             state,
@@ -238,7 +312,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             refresh_lock: tokio::sync::Mutex::new(()),
             stream_staging: Mutex::new(HashMap::new()),
             chunk_kv_staging: Mutex::new(HashMap::new()),
-            dram_ring: Arc::new(Tier0DramRing::new(dram_ring_config)),
+            dram_ring,
+            rdma_cluster_token: RwLock::new(default_cluster_token),
         });
 
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
@@ -292,6 +367,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
     #[inline]
     pub fn dram_ring(&self) -> &Arc<Tier0DramRing> {
         &self.dram_ring
+    }
+
+    /// Returns `true` when hardware Dual-PD RDMA (`Client-Facing PD` + `Peer-Cluster PD`) is active.
+    #[inline]
+    pub fn is_rdma_enabled(&self) -> bool {
+        self.rdma_dual_pd.is_some()
     }
 
     #[inline]
@@ -1013,9 +1094,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
         Ok(())
     }
 
+    /// Configures an optional pre-shared cluster authentication token enforced on inbound
+    /// `Peer-Cluster PD` handshakes and attached to outbound peer handshakes (`ADR-0015`).
+    pub fn set_rdma_cluster_token(&self, token: Option<String>) {
+        *self.rdma_cluster_token.write() = token.clone();
+        self.peer_client.set_rdma_cluster_token(token);
+    }
+
     async fn handle_rpc_inner(&self, ctx: RpcContext, payload: Bytes) -> Result<Bytes> {
         if ctx.via_tcp_fallback {
-            ctx.rma.fence_peer_rdma(ctx.peer_instance_id);
+            ctx.rma.fence_peer_rdma_ordered(
+                ctx.peer_instance_id,
+                ctx.control_stream_id,
+                ctx.frame_seq,
+            );
         }
         let op = RpcOpCode::from_u16(ctx.header.op_code).ok_or_else(|| {
             ZulufsError::InvalidArgument(format!("unknown storage op_code {}", ctx.header.op_code))
@@ -1146,10 +1238,172 @@ impl<K: KvEngine> StorageRpcServer<K> {
             RpcOpCode::ChunkKvDelete => self.handle_chunk_kv_delete(payload).await,
             RpcOpCode::ChunkKvBatchGet => self.handle_chunk_kv_batch_get(&ctx, payload).await,
             RpcOpCode::StorageListChunks => self.handle_storage_list_chunks().await,
+            RpcOpCode::RdmaExchangeQp => self.handle_rdma_exchange_qp(&ctx, payload).await,
+            RpcOpCode::RdmaVerifyPeer => self.handle_rdma_verify_peer(payload).await,
             other => Err(ZulufsError::InvalidArgument(format!(
                 "unsupported StorageRpcServer op_code {other:?}"
             ))),
         }
+    }
+
+    async fn handle_rdma_verify_peer(&self, payload: Bytes) -> Result<Bytes> {
+        let req: RdmaVerifyPeerReq = zulufs_common::decode_compact(&payload)?;
+        let owns_peer_instance = req.expected_target_id == self.config.target_id
+            && self.peer_client.tcp().instance_id() == req.peer_instance_id;
+        let resp = RdmaVerifyPeerResp {
+            target_id: self.config.target_id,
+            owns_peer_instance,
+        };
+        zulufs_common::encode_compact_bytes(&resp)
+    }
+
+    async fn handle_rdma_exchange_qp(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
+        let req: RdmaExchangeQpReq = zulufs_common::decode_compact(&payload)?;
+        if req.peer_instance_id != ctx.peer_instance_id {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "RdmaExchangeQp peer_instance_id mismatch: payload {} != authenticated stream {}",
+                req.peer_instance_id, ctx.peer_instance_id
+            )));
+        }
+        // ADR-0015 Dual-PD enforcement: untrusted clients may NEVER bind a `Peer-Cluster PD` QP!
+        if req.domain == RdmaProtectionDomain::PeerCluster {
+            let Some(sender_tid) = req.sender_target_id else {
+                return Err(ZulufsError::PermissionDenied(
+                    "ADR-0015: Peer-Cluster PD QP exchange requires a verified peer TargetId"
+                        .into(),
+                ));
+            };
+            if sender_tid == self.config.target_id {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "ADR-0015: self TargetId {} is not permitted to bind Peer-Cluster PD",
+                    sender_tid.0
+                )));
+            }
+            if let Some(expected_tok) = self.rdma_cluster_token.read().clone()
+                && req.cluster_token.as_deref() != Some(expected_tok.as_str())
+            {
+                return Err(ZulufsError::PermissionDenied(
+                    "ADR-0015: Peer-Cluster PD cluster_token mismatch".into(),
+                ));
+            }
+            let mut target_info = self
+                .state
+                .read()
+                .chain_table
+                .targets
+                .get(&sender_tid)
+                .cloned();
+            if (target_info.is_none()
+                || target_info
+                    .as_ref()
+                    .is_some_and(|t| t.state == zulufs_common::TargetState::EvictedRebuilding))
+                && !self.config.meta_endpoints.is_empty()
+            {
+                // Refresh ChainTable once in case a newly-joined or recovered peer connected
+                // before our periodic heartbeat observed it (still fails closed if absent or
+                // EvictedRebuilding!).
+                let _ = self.refresh_chain_table().await;
+                target_info = self
+                    .state
+                    .read()
+                    .chain_table
+                    .targets
+                    .get(&sender_tid)
+                    .cloned();
+            }
+            let Some(target_info) = target_info else {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "ADR-0015: TargetId {} is not a registered cluster peer for Peer-Cluster PD",
+                    sender_tid.0
+                )));
+            };
+            if target_info.state == zulufs_common::TargetState::EvictedRebuilding {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "ADR-0015: TargetId {} is EvictedRebuilding and cannot bind Peer-Cluster PD",
+                    sender_tid.0
+                )));
+            }
+
+            // P0-4: Verify source socket IP matches `target_info.endpoint`'s registered IP.
+            let Some(peer_sock) = ctx.peer_addr else {
+                return Err(ZulufsError::PermissionDenied(
+                    "ADR-0015: Peer-Cluster PD requires an authenticated peer socket address"
+                        .into(),
+                ));
+            };
+            let peer_ip = canonical_ip(peer_sock.ip());
+            let mut ip_matched = false;
+            if let Ok(sock) = target_info.endpoint.parse::<std::net::SocketAddr>() {
+                ip_matched = canonical_ip(sock.ip()) == peer_ip;
+            } else if let Ok(addrs) = tokio::net::lookup_host(target_info.endpoint.as_str()).await {
+                for a in addrs {
+                    if canonical_ip(a.ip()) == peer_ip {
+                        ip_matched = true;
+                        break;
+                    }
+                }
+            }
+            if !ip_matched {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "ADR-0015: Peer-Cluster PD source IP {peer_ip} does not match TargetId {} endpoint {}",
+                    sender_tid.0, target_info.endpoint
+                )));
+            }
+
+            // P0-4: Confirm with the live `StorageRpcServer` at `target_info.endpoint` that it
+            // actually owns `req.peer_instance_id` (defeating same-host `sender_target_id` spoofing!).
+            let verify_req = RdmaVerifyPeerReq {
+                expected_target_id: sender_tid,
+                peer_instance_id: req.peer_instance_id,
+            };
+            let verify_payload = zulufs_common::encode_compact_bytes(&verify_req)?;
+            let verify_hdr = WireFrameHeader::new(
+                RpcOpCode::RdmaVerifyPeer as u16,
+                0,
+                0,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            let peer_ep = EndpointAddr::from(target_info.endpoint.as_str());
+            let verify_raw = self
+                .peer_client
+                .tcp()
+                .call_rpc_frame(
+                    &peer_ep,
+                    verify_hdr,
+                    verify_payload,
+                    Duration::from_millis(500),
+                )
+                .await
+                .map_err(|e| {
+                    ZulufsError::PermissionDenied(format!(
+                        "ADR-0015: failed verifying Peer-Cluster PD owner at {}: {e}",
+                        target_info.endpoint
+                    ))
+                })?;
+            let verify_resp: RdmaVerifyPeerResp = zulufs_common::decode_compact(&verify_raw)
+                .map_err(|e| {
+                    ZulufsError::PermissionDenied(format!(
+                        "ADR-0015: malformed RdmaVerifyPeer response from {}: {e}",
+                        target_info.endpoint
+                    ))
+                })?;
+            if verify_resp.target_id != sender_tid || !verify_resp.owns_peer_instance {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "ADR-0015: TargetId {} at {} rejected ownership of peer_instance_id {}",
+                    sender_tid.0, target_info.endpoint, req.peer_instance_id
+                )));
+            }
+        }
+        let Some(ref rdma) = self.rdma_dual_pd else {
+            return Err(ZulufsError::RdmaUnavailable(
+                "StorageRpcServer is running in TcpTransport fallback mode (no RDMA HCA)".into(),
+            ));
+        };
+        let resp = rdma.accept_qp_exchange(&req, ctx.control_stream_id, ctx.frame_seq)?;
+        zulufs_common::encode_compact_bytes(&resp)
     }
 
     async fn handle_craq_query_committed_version(&self, payload: Bytes) -> Result<Bytes> {
@@ -1264,22 +1518,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
             None => false,
         };
 
-        let (committed_version, tier, logical_byte_len, data) = if dirty_overlap {
+        let pinned_rd = if dirty_overlap {
             if tail_tid_opt == Some(self.config.target_id) {
                 // P1-4: Tail self-short-circuit (wait for `spliced_epoch`, ZERO self-RPC deadlock!).
                 ensure_chain_spliced(self, req.chain_id, active_ep).await?;
-                let rd = self
-                    .read_local_with_bitrot_failover(
-                        req.chain_id,
-                        active_ep,
-                        req.chunk_id,
-                        req.offset,
-                        req.len,
-                        req.min_valid_truncate_seq,
-                        &peers_for_failover,
-                    )
-                    .await?;
-                (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+                self.read_local_pinned_with_bitrot_failover(
+                    req.chain_id,
+                    active_ep,
+                    req.chunk_id,
+                    req.offset,
+                    req.len,
+                    req.min_valid_truncate_seq,
+                    &peers_for_failover,
+                )
+                .await?
             } else if let Some(tail_tid) = tail_tid_opt {
                 let tail_ep = self.target_endpoint(tail_tid)?;
                 let arb = self
@@ -1305,20 +1557,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .as_ref()
                     .map_or(ChunkVersion::ZERO, |m| m.committed_version);
                 if local_ver >= arb.committed_version {
-                    let rd = self
-                        .read_local_with_bitrot_failover(
-                            req.chain_id,
-                            active_ep,
-                            req.chunk_id,
-                            req.offset,
-                            req.len,
-                            req.min_valid_truncate_seq,
-                            &peers_for_failover,
-                        )
-                        .await?;
-                    (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+                    self.read_local_pinned_with_bitrot_failover(
+                        req.chain_id,
+                        active_ep,
+                        req.chunk_id,
+                        req.offset,
+                        req.len,
+                        req.min_valid_truncate_seq,
+                        &peers_for_failover,
+                    )
+                    .await?
                 } else {
-                    let (raw_meta, bytes) = fetch_chunk_raw_from_peer(
+                    let (_raw_meta, pinned_resp) = fetch_chunk_raw_pinned_from_peer(
                         &self.peer_client,
                         self.target.pool(),
                         HopChannel::ReadStaging,
@@ -1331,30 +1581,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         req.min_valid_truncate_seq,
                     )
                     .await?;
-                    (
-                        raw_meta.committed_version,
-                        raw_meta.tier,
-                        raw_meta.logical_byte_len,
-                        bytes,
-                    )
+                    pinned_resp
                 }
             } else {
-                let rd = self
-                    .read_local_with_bitrot_failover(
-                        req.chain_id,
-                        active_ep,
-                        req.chunk_id,
-                        req.offset,
-                        req.len,
-                        req.min_valid_truncate_seq,
-                        &peers_for_failover,
-                    )
-                    .await?;
-                (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
-            }
-        } else {
-            let rd = self
-                .read_local_with_bitrot_failover(
+                self.read_local_pinned_with_bitrot_failover(
                     req.chain_id,
                     active_ep,
                     req.chunk_id,
@@ -1363,54 +1593,52 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     req.min_valid_truncate_seq,
                     &peers_for_failover,
                 )
-                .await?;
-            (rd.committed_version, rd.tier, rd.logical_byte_len, rd.data)
+                .await?
+            }
+        } else {
+            self.read_local_pinned_with_bitrot_failover(
+                req.chain_id,
+                active_ep,
+                req.chunk_id,
+                req.offset,
+                req.len,
+                req.min_valid_truncate_seq,
+                &peers_for_failover,
+            )
+            .await?
         };
 
         // Check #2 (`ADR-0012`): re-verify local TargetLeaseAnchor & chain membership
         // AFTER async disk/TinyKV read completes and BEFORE every `rma_write_to_remote`!
         self.validate_read_any(req.chain_id, req.chain_epoch)?;
 
-        let checksums = Some(local_to_wire_checksums(&WriteChecksums::compute(
-            req.offset, &data,
-        )));
-        let bytes_read = data.len() as u32;
+        let checksums = Some(local_to_wire_checksums(
+            &pinned_rd.compute_checksums(req.offset),
+        ));
+        let bytes_read = pinned_rd.len() as u32;
         let inline_data = if let Some(win) = req.rma_window {
-            if !data.is_empty() {
-                let mut off = 0usize;
-                while off < data.len() {
-                    self.validate_read_any(req.chain_id, req.chain_epoch)?;
-                    let step = (data.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
-                    let mut pinned = self
-                        .target
-                        .pool()
-                        .alloc(HopChannel::ReadStaging, BufClass::for_len(step)?)?;
-                    pinned[..step].copy_from_slice(&data[off..off + step]);
-                    let frozen = pinned.freeze_len(step)?;
-                    let slice_bytes = Bytes::copy_from_slice(&frozen[..]);
-                    ctx.rma
-                        .rma_write_to_remote(ctx.peer_instance_id, win, off as u32, slice_bytes)
-                        .await?;
-                    drop(frozen);
-                    off += step;
-                }
+            if !pinned_rd.is_empty() {
+                push_pinned_read_to_rma(ctx, win, &pinned_rd, || {
+                    self.validate_read_any(req.chain_id, req.chain_epoch)
+                })
+                .await?;
             }
             None
         } else {
-            if data.len() > TINY_KV_MAX_BYTES {
+            if pinned_rd.len() > TINY_KV_MAX_BYTES {
                 return Err(ZulufsError::InvalidArgument(format!(
                     "StorageReadChunk inline response {} B exceeds 64 KiB TINY_KV_MAX_BYTES; rma_window required",
-                    data.len()
+                    pinned_rd.len()
                 )));
             }
-            Some(data.to_vec())
+            Some(pinned_rd.to_bytes().to_vec())
         };
 
         let resp = StorageReadChunkResp {
             chunk_id: req.chunk_id,
-            committed_version,
-            tier,
-            logical_byte_len,
+            committed_version: pinned_rd.committed_version,
+            tier: pinned_rd.tier,
+            logical_byte_len: pinned_rd.logical_byte_len,
             bytes_read,
             inline_data,
             checksums,
@@ -1419,7 +1647,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn read_local_with_bitrot_failover(
+    async fn read_local_pinned_with_bitrot_failover(
         &self,
         chain_id: ChainId,
         active_ep: ChainEpoch,
@@ -1428,10 +1656,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
         len: u32,
         min_valid_truncate_seq: u32,
         peers: &[EndpointAddr],
-    ) -> Result<crate::worker::ReadRangeResp> {
+    ) -> Result<PinnedReadResp> {
         match self
             .target
-            .read_range_scoped(
+            .read_range_pinned_scoped(
                 chain_id,
                 ReadRangeReq {
                     chunk_id,
@@ -1474,14 +1702,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         let end = (offset as usize)
                             .saturating_add(len as usize)
                             .min(full_bytes.len());
-                        return Ok(crate::worker::ReadRangeResp {
+                        return Ok(PinnedReadResp::from_bytes(
                             chunk_id,
-                            committed_version: raw_meta.committed_version,
-                            tier: raw_meta.tier,
-                            logical_byte_len: raw_meta.logical_byte_len,
-                            truncate_seq: raw_meta.truncate_seq,
-                            data: full_bytes.slice(start..end),
-                        });
+                            raw_meta.committed_version,
+                            raw_meta.tier,
+                            raw_meta.logical_byte_len,
+                            raw_meta.truncate_seq,
+                            full_bytes.slice(start..end),
+                        ));
                     }
                 }
                 Err(err)
@@ -1490,12 +1718,48 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
+    fn detach_pinned_stream_staging(&self) -> usize {
+        let mut map = self.stream_staging.lock();
+        let mut released = 0usize;
+        for entry in map.values_mut() {
+            released += entry.detach_pinned_to_bytes();
+        }
+        released
+    }
+
+    /// Allocates from `HopChannel::ClientHop1`, immediately detaching any idle pinned buffers
+    /// held in `self.stream_staging` on `BufferPoolExhausted` BEFORE waiting in
+    /// `alloc_with_backpressure` so large multi-subblock streams never suffer a 500 ms self-stall
+    /// that trips client `350 ms` RDMA failover (`P1-3`).
+    async fn alloc_client_hop1_with_stream_pressure(
+        &self,
+        class: BufClass,
+    ) -> Result<zulufs_io::FixedBufMut> {
+        match self.target.pool().alloc(HopChannel::ClientHop1, class) {
+            Ok(buf) => Ok(buf),
+            Err(ZulufsError::BufferPoolExhausted { .. }) => {
+                if self.detach_pinned_stream_staging() > 0
+                    && let Ok(buf) = self.target.pool().alloc(HopChannel::ClientHop1, class)
+                {
+                    return Ok(buf);
+                }
+                crate::engine::segment::alloc_with_backpressure(
+                    self.target.pool(),
+                    HopChannel::ClientHop1,
+                    class,
+                )
+                .await
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     async fn exec_stream_subblock(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
-        let data = self.fetch_write_bytes(ctx, &req).await?;
-        let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
-        checksums.verify(req.offset, &data)?;
+        let data = self.fetch_write_pinned(ctx, &req).await?;
+        let checksums = wire_to_local_checksums(&req.checksums, req.offset, data.as_slice())?;
+        checksums.verify(req.offset, data.as_slice())?;
 
         let key = (
             ctx.peer_instance_id,
@@ -1504,13 +1768,26 @@ impl<K: KvEngine> StorageRpcServer<K> {
             req.stream_id,
         );
         let now = Instant::now();
-        let commit_snapshot: Option<(u32, Vec<u8>)> = {
+        type StreamCommitSnapshot = (u32, usize, Vec<(usize, PinnedWriteBuf, WriteChecksums)>);
+        let commit_snapshot: Option<StreamCommitSnapshot> = {
             let mut map = self.stream_staging.lock();
             map.retain(|_, v| now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL);
 
-            let total_staged_bytes: usize = map.values().map(|s| s.buf.len()).sum();
+            // Detach any older abandoned stream from the same `(peer, chain, chunk)` so retries
+            // with a new `stream_id` never hoard `ClientHop1` pool pages.
+            for (other_key, other_entry) in map.iter_mut() {
+                if other_key.0 == key.0
+                    && other_key.1 == key.1
+                    && other_key.2 == key.2
+                    && other_key.3 != key.3
+                {
+                    let _ = other_entry.detach_pinned_to_bytes();
+                }
+            }
+
+            let total_staged_bytes: usize = map.values().map(|s| s.total_len).sum();
             let (base_offset, cur_len, is_new) = match map.get(&key) {
-                Some(existing) => (existing.base_offset, existing.buf.len(), false),
+                Some(existing) => (existing.base_offset, existing.total_len, false),
                 None => {
                     let init_base = req.stream_base_offset.unwrap_or(req.offset);
                     if req.offset != init_base {
@@ -1567,50 +1844,89 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     key,
                     StagedStream {
                         base_offset,
-                        buf: Vec::new(),
+                        total_len: 0,
+                        parts: Vec::new(),
                         last_touch: now,
                     },
                 );
             }
             let entry = map.get_mut(&key).expect("inserted or existing above");
-            if rel_end > cur_len {
-                entry.buf.resize(rel_end, 0);
+            if rel_off == entry.total_len {
+                // Zero-copy append preserving `FixedBufSlice` directly (`P1-3`)!
+                entry.parts.push((rel_off, data, checksums));
+                entry.total_len = rel_end;
+            } else if let Some(slot) = entry
+                .parts
+                .iter_mut()
+                .find(|(off, buf, _)| *off == rel_off && buf.len() == data.len())
+            {
+                // Exact idempotent frame replay: replace segment in place without flattening.
+                slot.1 = data;
+                slot.2 = checksums;
+            } else {
+                // Overlapping partial retry: materialize once into a clean flat segment.
+                let new_len = entry.total_len.max(rel_end);
+                let mut flat = vec![0u8; new_len];
+                for (off, buf, _) in &entry.parts {
+                    flat[*off..*off + buf.len()].copy_from_slice(buf.as_slice());
+                }
+                flat[rel_off..rel_end].copy_from_slice(data.as_slice());
+                let flat_bytes = Bytes::from(flat);
+                let flat_cs = WriteChecksums::compute(base_offset, &flat_bytes);
+                entry.parts.clear();
+                entry
+                    .parts
+                    .push((0, PinnedWriteBuf::Bytes(flat_bytes), flat_cs));
+                entry.total_len = new_len;
             }
-            entry.buf[rel_off..rel_end].copy_from_slice(&data);
             entry.last_touch = now;
             if req.commit_immediately {
-                Some((base_offset, entry.buf.clone()))
+                Some((base_offset, entry.total_len, entry.parts.clone()))
             } else {
                 None
             }
         };
 
-        if let Some((base_offset, full_buf)) = commit_snapshot {
+        if let Some((base_offset, total_len, parts)) = commit_snapshot {
             // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before
             // replicating across the chain so a deposed/lease-expired Head never commits stale data.
-            self.validate_head_write(req.chain_id, req.chain_epoch)?;
-            let full_bytes = Bytes::from(full_buf);
-            let full_cs = WriteChecksums::compute(base_offset, &full_bytes);
+            if let Err(err) = self.validate_head_write(req.chain_id, req.chain_epoch) {
+                if let Some(entry) = self.stream_staging.lock().get_mut(&key) {
+                    let _ = entry.detach_pinned_to_bytes();
+                }
+                return Err(err);
+            }
             let mut synth_req = req.clone();
             synth_req.offset = base_offset;
-            synth_req.len = full_bytes.len() as u32;
+            synth_req.len = total_len as u32;
             synth_req.commit_immediately = true;
             // Retain staged stream until replication succeeds so retrying the final subblock
-            // after a transient error commits the complete chunk rather than only the tail!
-            let wresp = self
-                .replicate_write_as_head(&synth_req, full_bytes, full_cs)
-                .await?;
+            // after a transient error commits the complete chunk rather than only the tail, but
+            // immediately detach its pinned `ClientHop1` pages on error so retries never exhaust
+            // the DMA pool!
+            let wresp = match self
+                .replicate_stream_parts_as_head(&synth_req, base_offset, &parts)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if let Some(entry) = self.stream_staging.lock().get_mut(&key) {
+                        let _ = entry.detach_pinned_to_bytes();
+                    }
+                    return Err(err);
+                }
+            };
             self.stream_staging.lock().remove(&key);
             return Ok(Bytes::from(zulufs_common::encode_compact(&wresp)?));
         }
         Ok(Bytes::new())
     }
 
-    async fn fetch_write_bytes(
+    async fn fetch_write_pinned(
         &self,
         ctx: &RpcContext,
         req: &StorageWriteChunkReq,
-    ) -> Result<Bytes> {
+    ) -> Result<PinnedWriteBuf> {
         let len = req.len as usize;
         let end = (req.offset as usize).checked_add(len).ok_or_else(|| {
             ZulufsError::InvalidArgument("StorageWriteChunkReq offset + len overflow".into())
@@ -1629,38 +1945,53 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     len
                 )));
             }
-            return Ok(Bytes::copy_from_slice(inline));
+            return Ok(PinnedWriteBuf::Bytes(Bytes::copy_from_slice(inline)));
         }
         if len == 0 {
-            return Ok(Bytes::new());
+            return Ok(PinnedWriteBuf::Bytes(Bytes::new()));
         }
         let win = req.rma_window.ok_or_else(|| {
             ZulufsError::InvalidArgument(
                 "StorageWriteChunkReq requires inline_data or rma_window".into(),
             )
         })?;
+        if len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
+            let dst = self
+                .alloc_client_hop1_with_stream_pressure(BufClass::for_len(len)?)
+                .await?;
+            let filled = ctx
+                .rma
+                .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.len)
+                .await?;
+            return Ok(PinnedWriteBuf::Pinned(filled.freeze_len(len)?));
+        }
         let mut out = Vec::with_capacity(len);
         let mut off = 0u32;
         while off < req.len {
             let step = (req.len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
-            let slice = ctx
-                .rma
-                .rma_read_from_remote(ctx.peer_instance_id, win, off, step)
+            let dst = self
+                .alloc_client_hop1_with_stream_pressure(BufClass::for_len(step as usize)?)
                 .await?;
-            out.extend_from_slice(&slice);
+            let filled = ctx
+                .rma
+                .rma_read_into_pinned(ctx.peer_instance_id, win, off, dst, step)
+                .await?;
+            out.extend_from_slice(&filled[..step as usize]);
             off = off.saturating_add(step);
         }
-        Ok(Bytes::from(out))
+        Ok(PinnedWriteBuf::Bytes(Bytes::from(out)))
     }
 
     async fn exec_write_chunk(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
-        let data = self.fetch_write_bytes(ctx, &req).await?;
+        let data = self.fetch_write_pinned(ctx, &req).await?;
         // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before write!
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
-        let checksums = wire_to_local_checksums(&req.checksums, req.offset, &data)?;
-        let wresp = self.replicate_write_as_head(&req, data, checksums).await?;
+        let checksums = wire_to_local_checksums(&req.checksums, req.offset, data.as_slice())?;
+        let wresp = self
+            .replicate_write_as_head_pinned(&req, data, checksums)
+            .await?;
         Ok(Bytes::from(zulufs_common::encode_compact(&wresp)?))
     }
 
@@ -1692,18 +2023,32 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     win.len
                 )));
             }
-            let mut out = Vec::with_capacity(slice_len);
-            let mut off = 0u32;
-            while off < req.byte_len {
-                let step = (req.byte_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
-                let slice = ctx
-                    .rma
-                    .rma_read_from_remote(ctx.peer_instance_id, win, off, step)
+            if slice_len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
+                let dst = self
+                    .alloc_client_hop1_with_stream_pressure(BufClass::for_len(slice_len)?)
                     .await?;
-                out.extend_from_slice(&slice);
-                off = off.saturating_add(step);
+                let filled = ctx
+                    .rma
+                    .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
+                    .await?;
+                Bytes::from_owner(filled.freeze_len(slice_len)?)
+            } else {
+                let mut out = Vec::with_capacity(slice_len);
+                let mut off = 0u32;
+                while off < req.byte_len {
+                    let step = (req.byte_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
+                    let dst = self
+                        .alloc_client_hop1_with_stream_pressure(BufClass::for_len(step as usize)?)
+                        .await?;
+                    let filled = ctx
+                        .rma
+                        .rma_read_into_pinned(ctx.peer_instance_id, win, off, dst, step)
+                        .await?;
+                    out.extend_from_slice(&filled[..step as usize]);
+                    off = off.saturating_add(step);
+                }
+                Bytes::from(out)
             }
-            Bytes::from(out)
         };
 
         let final_data: Bytes = if let Some(total_len_u32) = req.total_byte_len {
@@ -1822,10 +2167,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
     ) -> Result<(bool, bool, u32, Option<Vec<u8>>)> {
         match self
             .dram_ring
-            .get_pinned_or_spill(&self.target, key)
+            .get_pinned_or_spill_rma(&self.target, key)
             .await?
         {
-            Tier0GetOutcome::DramHit(pinned) => {
+            Tier0RmaGetOutcome::DramHit(pinned) => {
                 // Keep `pinned` (`DramDmaReadLease`) alive across the entire RMA/inline transfer!
                 let full = pinned.as_slice();
                 let total_len = full.len();
@@ -1839,33 +2184,74 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     Some(m) => start.saturating_add(m as usize).min(total_len),
                     None => total_len,
                 };
-                let slice = &full[start..end];
+                let slice_len = end - start;
                 let inline_data = if let Some(win) = rma_window {
-                    if slice.len() > win.len as usize {
+                    if slice_len > win.len as usize {
                         return Err(ZulufsError::InvalidArgument(format!(
-                            "ChunkKvGet payload {} B exceeds rma_window len {} B",
-                            slice.len(),
+                            "ChunkKvGet payload {slice_len} B exceeds rma_window len {} B",
                             win.len
                         )));
                     }
+                    // Pass `pinned` (`DramDmaReadLease`) + hardware `lkey` directly inside
+                    // `ExternalRmaSlice` so zero copy occurs and the slot stays pinned until CQE!
+                    let ext = pinned.into_external_rma_slice(start, slice_len)?;
                     let mut off = 0usize;
-                    while off < slice.len() {
-                        let step = (slice.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
-                        let chunk = Bytes::copy_from_slice(&slice[off..off + step]);
+                    while off < slice_len {
+                        let step = (slice_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
+                        let sub = ext.subslice(off, step)?;
                         ctx.rma
-                            .rma_write_to_remote(ctx.peer_instance_id, win, off as u32, chunk)
+                            .rma_write_to_remote(
+                                ctx.peer_instance_id,
+                                win,
+                                off as u32,
+                                RmaWriteSource::External(sub),
+                            )
                             .await?;
                         off += step;
                     }
+                    drop(ext);
                     None
                 } else {
-                    Some(slice.to_vec())
+                    let bytes = pinned.as_slice()[start..end].to_vec();
+                    drop(pinned);
+                    Some(bytes)
                 };
-                // Explicitly drop `pinned` (`DramDmaReadLease`) ONLY after RMA write completes!
-                drop(pinned);
                 Ok((true, true, total_len as u32, inline_data))
             }
-            Tier0GetOutcome::SpillHit(data) => {
+            Tier0RmaGetOutcome::SpillHitPinned(buf) => {
+                // P1-2: `< 2 MiB` `Fifo4K` NVMe spill hit pushes directly via `PinnedPool` (0 copies)!
+                let total_len = buf.len();
+                let start = offset as usize;
+                if start > total_len {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ChunkKvGet spill offset {start} exceeds item len {total_len}"
+                    )));
+                }
+                let end = match max_len {
+                    Some(m) => start.saturating_add(m as usize).min(total_len),
+                    None => total_len,
+                };
+                let slice_len = end - start;
+                let inline_data = if let Some(win) = rma_window {
+                    if slice_len > win.len as usize {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvGet spill payload {slice_len} B exceeds rma_window len {} B",
+                            win.len
+                        )));
+                    }
+                    if slice_len > 0 {
+                        let src = RmaWriteSource::pinned_pool(buf, start, slice_len)?;
+                        ctx.rma
+                            .rma_write_to_remote(ctx.peer_instance_id, win, 0, src)
+                            .await?;
+                    }
+                    None
+                } else {
+                    Some(buf[start..end].to_vec())
+                };
+                Ok((true, false, total_len as u32, inline_data))
+            }
+            Tier0RmaGetOutcome::SpillHitBytes(data) => {
                 let total_len = data.len();
                 let start = offset as usize;
                 if start > total_len {
@@ -1891,7 +2277,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         let step = (slice.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
                         let chunk = slice.slice(off..off + step);
                         ctx.rma
-                            .rma_write_to_remote(ctx.peer_instance_id, win, off as u32, chunk)
+                            .rma_write_to_remote(
+                                ctx.peer_instance_id,
+                                win,
+                                off as u32,
+                                RmaWriteSource::Inline(chunk),
+                            )
                             .await?;
                         off += step;
                     }
@@ -1901,7 +2292,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 };
                 Ok((true, false, total_len as u32, inline_data))
             }
-            Tier0GetOutcome::Miss => Ok((false, false, 0, None)),
+            Tier0RmaGetOutcome::Miss => Ok((false, false, 0, None)),
         }
     }
 
@@ -1970,6 +2361,71 @@ impl<K: KvEngine> StorageRpcServer<K> {
             chunks,
         };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+    }
+}
+
+/// Streams all segments of a [`PinnedReadResp`] directly into `win` via server-initiated RMA
+/// (`RmaWriteSource::PinnedPool` -> 0 heap copies!), re-validating the caller's lease before every
+/// segment push (`ADR-0012`, `ADR-0015`).
+pub(crate) async fn push_pinned_read_to_rma<F>(
+    ctx: &RpcContext,
+    win: RmaWindowDesc,
+    pinned: &PinnedReadResp,
+    mut check_lease: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    let mut off = 0u32;
+    for seg in &pinned.segments {
+        check_lease()?;
+        match seg {
+            PinnedReadSegment::PoolSlice { buf, offset, len } => {
+                if *len > 0 {
+                    let src = RmaWriteSource::pinned_pool(buf.clone(), *offset, *len)?;
+                    ctx.rma
+                        .rma_write_to_remote(ctx.peer_instance_id, win, off, src)
+                        .await?;
+                    off = off.saturating_add(*len as u32);
+                }
+            }
+            PinnedReadSegment::Inline(b) => {
+                if !b.is_empty() {
+                    ctx.rma
+                        .rma_write_to_remote(
+                            ctx.peer_instance_id,
+                            win,
+                            off,
+                            RmaWriteSource::Inline(b.clone()),
+                        )
+                        .await?;
+                    off = off.saturating_add(b.len() as u32);
+                }
+            }
+            PinnedReadSegment::ZeroFill { len } => {
+                let mut rem = *len;
+                while rem > 0 {
+                    check_lease()?;
+                    let step = rem.min(zulufs_common::SUBBLOCK_SIZE_BYTES);
+                    ctx.rma
+                        .rma_write_zeros_to_remote(ctx.peer_instance_id, win, off, step as u32)
+                        .await?;
+                    off = off.saturating_add(step as u32);
+                    rem -= step;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
     }
 }
 
@@ -2393,6 +2849,970 @@ mod tests {
             .expect_err("ReadOnlyDegraded Head write must return NoSpaceSoftWatermark");
         assert!(matches!(deg_err, ZulufsError::NoSpaceSoftWatermark { .. }));
 
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn read_range_pinned_zero_copy_across_tiers_and_sparse_holes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-pin"));
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = StorageTarget::open_with_kv(
+            tcfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let ino = InodeId::new(zulufs_common::HomeShardId(0), 77).unwrap();
+
+        // 1. TinyKV (`<= 64 KiB`) -> `PinnedReadSegment::Inline`.
+        let c_tiny = ChunkId::new(ino, 0);
+        let tiny_bytes = vec![0x33u8; 8192];
+        target
+            .write_durable(crate::worker::DurableWriteReq::new(
+                c_tiny,
+                ChainEpoch(1),
+                0,
+                tiny_bytes.clone(),
+            ))
+            .await
+            .unwrap();
+        let rd_tiny = target
+            .read_range_pinned_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: c_tiny,
+                    offset: 100,
+                    len: 4000,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd_tiny.segments.len(), 1);
+        assert!(matches!(rd_tiny.segments[0], PinnedReadSegment::Inline(_)));
+        assert_eq!(&rd_tiny.to_bytes()[..], &tiny_bytes[100..4100]);
+        assert_eq!(
+            rd_tiny.compute_checksums(100),
+            WriteChecksums::compute(100, &tiny_bytes[100..4100])
+        );
+
+        // 2. SubSlot256K (`128 KiB`) -> direct zero-copy `PinnedReadSegment::PoolSlice`.
+        let c_sub = ChunkId::new(ino, 1);
+        let sub_bytes: Vec<u8> = (0..128 * 1024)
+            .map(|i| ((i * 7 + 3) & 0xFF) as u8)
+            .collect();
+        target
+            .write_durable(crate::worker::DurableWriteReq::new(
+                c_sub,
+                ChainEpoch(1),
+                0,
+                sub_bytes.clone(),
+            ))
+            .await
+            .unwrap();
+        let rd_sub = target
+            .read_range_pinned_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: c_sub,
+                    offset: 500,
+                    len: 70_000,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd_sub.segments.len(), 1);
+        assert!(matches!(
+            rd_sub.segments[0],
+            PinnedReadSegment::PoolSlice { .. }
+        ));
+        assert_eq!(&rd_sub.to_bytes()[..], &sub_bytes[500..70_500]);
+        assert_eq!(
+            rd_sub.compute_checksums(500),
+            WriteChecksums::compute(500, &sub_bytes[500..70_500])
+        );
+
+        // 3. Medium2M with sparse unwritten middle sub-block -> `[PoolSlice, ZeroFill, PoolSlice]`.
+        let c_med = ChunkId::new(ino, 2);
+        let sb0: Vec<u8> = (0..512 * 1024)
+            .map(|i| ((i * 13 + 1) & 0xFF) as u8)
+            .collect();
+        let sb2: Vec<u8> = (0..256 * 1024)
+            .map(|i| ((i * 29 + 9) & 0xFF) as u8)
+            .collect();
+        target
+            .write_durable(crate::worker::DurableWriteReq::new(
+                c_med,
+                ChainEpoch(1),
+                0,
+                sb0.clone(),
+            ))
+            .await
+            .unwrap();
+        target
+            .write_durable(crate::worker::DurableWriteReq::new(
+                c_med,
+                ChainEpoch(1),
+                (2 * zulufs_common::SUBBLOCK_SIZE_BYTES) as u32,
+                sb2.clone(),
+            ))
+            .await
+            .unwrap();
+        let rd_med = target
+            .read_range_pinned_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: c_med,
+                    offset: (zulufs_common::SUBBLOCK_SIZE_BYTES - 4096) as u32,
+                    len: (zulufs_common::SUBBLOCK_SIZE_BYTES + 8192) as u32,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd_med.segments.len(), 3);
+        assert!(matches!(
+            rd_med.segments[0],
+            PinnedReadSegment::PoolSlice { .. }
+        ));
+        assert!(matches!(
+            rd_med.segments[1],
+            PinnedReadSegment::ZeroFill { len } if len == zulufs_common::SUBBLOCK_SIZE_BYTES
+        ));
+        assert!(matches!(
+            rd_med.segments[2],
+            PinnedReadSegment::PoolSlice { .. }
+        ));
+        let flat = rd_med.to_bytes();
+        assert_eq!(
+            rd_med.compute_checksums((zulufs_common::SUBBLOCK_SIZE_BYTES - 4096) as u32),
+            WriteChecksums::compute((zulufs_common::SUBBLOCK_SIZE_BYTES - 4096) as u32, &flat)
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_rpc_server_rdma_exchange_qp_enforces_dual_pd_peer_auth_and_tcp_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-rdma"));
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(10),
+            },
+            target,
+        )
+        .await
+        .unwrap();
+
+        let client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let client_id = client.tcp().instance_id();
+        let dummy_ci = zulufs_common::RdmaQpConnectInfo {
+            qpn: 1,
+            psn: 1,
+            lid: 0,
+            gid: [0; 16],
+            port_num: 1,
+        };
+
+        // 0. Before ChainTable is populated (cold boot), PeerCluster MUST be denied!
+        let req_cold = RdmaExchangeQpReq {
+            peer_instance_id: client_id,
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(1)),
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_cold = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_cold).unwrap(),
+            )
+            .await
+            .expect_err("cold-boot empty ChainTable must deny PeerCluster QP exchange");
+        assert!(matches!(err_cold, ZulufsError::PermissionDenied(_)));
+
+        // Boot a second real storage peer (TargetId(2)) to verify P0-4 anti-spoofing!
+        let mut tcfg2 = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-rdma-2"));
+        tcfg2.target_id = TargetId(2);
+        tcfg2.virtual_slices = 2;
+        tcfg2.workers = 2;
+        tcfg2.direct_io = false;
+        tcfg2.sync_wal = false;
+        tcfg2.sync_data_on_write = false;
+        let target2 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg2,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv2 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(2),
+                host_id: HostId(2),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 2,
+                heartbeat_interval: Duration::from_secs(10),
+            },
+            target2,
+        )
+        .await
+        .unwrap();
+
+        // Install a populated ChainTable with TargetId(1) and TargetId(2).
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        ct.targets.insert(
+            TargetId(1),
+            TargetInfo {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                rack_id: zulufs_common::RackId(0),
+                endpoint: srv.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                free_bytes: 1024 * 1024 * 1024,
+                capacity_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 1,
+            },
+        );
+        ct.targets.insert(
+            TargetId(2),
+            TargetInfo {
+                target_id: TargetId(2),
+                host_id: HostId(2),
+                rack_id: zulufs_common::RackId(0),
+                endpoint: srv2.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                free_bytes: 1024 * 1024 * 1024,
+                capacity_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 2,
+            },
+        );
+        srv.set_test_lease_and_table(ct.clone());
+        srv2.set_test_lease_and_table(ct);
+
+        // 1. Spoofed peer_instance_id MUST be rejected with PermissionDenied!
+        let req_spoof = RdmaExchangeQpReq {
+            peer_instance_id: client_id.wrapping_add(1),
+            domain: RdmaProtectionDomain::ClientFacing,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: None,
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_spoof = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_spoof).unwrap(),
+            )
+            .await
+            .expect_err("spoofed peer_instance_id must be denied");
+        assert!(matches!(err_spoof, ZulufsError::PermissionDenied(_)));
+
+        // 2. PeerCluster without sender_target_id MUST be rejected with PermissionDenied!
+        let req_anon = RdmaExchangeQpReq {
+            peer_instance_id: client_id,
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: None,
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_anon = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_anon).unwrap(),
+            )
+            .await
+            .expect_err("anonymous PeerCluster QP exchange must be denied");
+        assert!(matches!(err_anon, ZulufsError::PermissionDenied(_)));
+
+        // 3. PeerCluster with unregistered TargetId(999) MUST be rejected with PermissionDenied!
+        let req_rogue = RdmaExchangeQpReq {
+            peer_instance_id: client_id,
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(999)),
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_rogue = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_rogue).unwrap(),
+            )
+            .await
+            .expect_err("unregistered TargetId PeerCluster QP exchange must be denied");
+        assert!(matches!(err_rogue, ZulufsError::PermissionDenied(_)));
+
+        // 3b (P0-4): Self TargetId(1) MUST be rejected with PermissionDenied!
+        let req_self = RdmaExchangeQpReq {
+            peer_instance_id: client_id,
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(1)),
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_self = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_self).unwrap(),
+            )
+            .await
+            .expect_err("self TargetId PeerCluster QP exchange must be denied");
+        assert!(matches!(err_self, ZulufsError::PermissionDenied(_)));
+
+        // 3c (P0-4): Untrusted client spoofing a REAL peer's TargetId(2) on the same host MUST be
+        // rejected with PermissionDenied because `srv2` denies owning `client_id`!
+        let req_spoof_tid = RdmaExchangeQpReq {
+            peer_instance_id: client_id,
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(2)),
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err_spoof_tid = client
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_spoof_tid).unwrap(),
+            )
+            .await
+            .expect_err("spoofed real TargetId(2) from untrusted client must be denied");
+        assert!(matches!(err_spoof_tid, ZulufsError::PermissionDenied(_)));
+
+        // 3d (P0-4): Real peer `srv2.peer_client` passes Peer-Cluster PD authentication (only
+        // returning RdmaUnavailable on TCP-only hosts, NEVER PermissionDenied), and fails closed
+        // when `cluster_token` mismatches!
+        srv.set_rdma_cluster_token(Some("secret-cluster-token".into()));
+        let req_bad_tok = RdmaExchangeQpReq {
+            peer_instance_id: srv2.peer_client().tcp().instance_id(),
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(2)),
+            qp_generation: 1,
+            cluster_token: Some("wrong-token".into()),
+        };
+        let err_bad_tok = srv2
+            .peer_client()
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_bad_tok).unwrap(),
+            )
+            .await
+            .expect_err("wrong cluster_token must be denied");
+        assert!(matches!(err_bad_tok, ZulufsError::PermissionDenied(_)));
+
+        let req_valid_peer = RdmaExchangeQpReq {
+            peer_instance_id: srv2.peer_client().tcp().instance_id(),
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: dummy_ci.clone(),
+            sender_target_id: Some(TargetId(2)),
+            qp_generation: 1,
+            cluster_token: Some("secret-cluster-token".into()),
+        };
+        let peer_auth_res = srv2
+            .peer_client()
+            .call_rpc(
+                srv.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req_valid_peer).unwrap(),
+            )
+            .await;
+        assert!(
+            !matches!(peer_auth_res, Err(ZulufsError::PermissionDenied(_))),
+            "authenticated real peer must NEVER be rejected with PermissionDenied, got {peer_auth_res:?}"
+        );
+        if !srv.is_rdma_enabled() {
+            assert!(
+                matches!(peer_auth_res, Err(ZulufsError::RdmaUnavailable(_))),
+                "authenticated real peer should pass ADR-0015 auth and hit RdmaUnavailable on TCP-only host, got {peer_auth_res:?}"
+            );
+        }
+        srv.set_rdma_cluster_token(None);
+
+        // 4. ClientFacing on TCP-only host returns RdmaUnavailable cleanly (no crash/panic).
+        if !srv.is_rdma_enabled() {
+            let req_client = RdmaExchangeQpReq {
+                peer_instance_id: client_id,
+                domain: RdmaProtectionDomain::ClientFacing,
+                connect_info: dummy_ci,
+                sender_target_id: None,
+                qp_generation: 1,
+                cluster_token: None,
+            };
+            let err_unavail = client
+                .call_rpc(
+                    srv.endpoint(),
+                    WireFrameHeader::new(
+                        RpcOpCode::RdmaExchangeQp as u16,
+                        0,
+                        0,
+                        ChainEpoch(0),
+                        ChunkVersion::ZERO,
+                        0,
+                        0,
+                    ),
+                    zulufs_common::encode_compact_bytes(&req_client).unwrap(),
+                )
+                .await
+                .expect_err("TCP-only server must report RdmaUnavailable");
+            assert!(matches!(err_unavail, ZulufsError::RdmaUnavailable(_)));
+        }
+
+        srv2.shutdown();
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn peer_cluster_rdma_exchange_rejects_evicted_rebuilding_target() {
+        use tempfile::TempDir;
+        use zulufs_common::{ChainTable, RdmaExchangeQpReq, RdmaProtectionDomain, TargetInfo};
+
+        let tmp = TempDir::new().unwrap();
+        let mut tcfg1 = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-evict-1"));
+        tcfg1.target_id = TargetId(1);
+        tcfg1.virtual_slices = 2;
+        tcfg1.workers = 2;
+        tcfg1.direct_io = false;
+        tcfg1.sync_wal = false;
+        tcfg1.sync_data_on_write = false;
+        let target1 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg1,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv1 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(10),
+            },
+            target1,
+        )
+        .await
+        .unwrap();
+
+        let mut tcfg2 = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-evict-2"));
+        tcfg2.target_id = TargetId(2);
+        tcfg2.virtual_slices = 2;
+        tcfg2.workers = 2;
+        tcfg2.direct_io = false;
+        tcfg2.sync_wal = false;
+        tcfg2.sync_data_on_write = false;
+        let target2 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg2,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv2 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(2),
+                host_id: HostId(2),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 2,
+                heartbeat_interval: Duration::from_secs(10),
+            },
+            target2,
+        )
+        .await
+        .unwrap();
+
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        ct.targets.insert(
+            TargetId(1),
+            TargetInfo {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                rack_id: zulufs_common::RackId(0),
+                endpoint: srv1.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                free_bytes: 1024 * 1024 * 1024,
+                capacity_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 1,
+            },
+        );
+        ct.targets.insert(
+            TargetId(2),
+            TargetInfo {
+                target_id: TargetId(2),
+                host_id: HostId(2),
+                rack_id: zulufs_common::RackId(0),
+                endpoint: srv2.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::EvictedRebuilding,
+                free_bytes: 1024 * 1024 * 1024,
+                capacity_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 2,
+            },
+        );
+        srv1.set_test_lease_and_table(ct.clone());
+        srv2.set_test_lease_and_table(ct.clone());
+
+        let req = RdmaExchangeQpReq {
+            peer_instance_id: srv2.peer_client().tcp().instance_id(),
+            domain: RdmaProtectionDomain::PeerCluster,
+            connect_info: zulufs_common::RdmaQpConnectInfo {
+                qpn: 7,
+                psn: 7,
+                lid: 0,
+                gid: [0; 16],
+                port_num: 1,
+            },
+            sender_target_id: Some(TargetId(2)),
+            qp_generation: 1,
+            cluster_token: None,
+        };
+        let err = srv2
+            .peer_client()
+            .call_rpc(
+                srv1.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req).unwrap(),
+            )
+            .await
+            .expect_err("EvictedRebuilding target must be rejected from Peer-Cluster PD");
+        assert!(
+            matches!(err, ZulufsError::PermissionDenied(ref msg) if msg.contains("EvictedRebuilding")),
+            "expected PermissionDenied mentioning EvictedRebuilding, got {err:?}"
+        );
+
+        // Once TargetId(2) recovers to HealthyActive, Peer-Cluster PD auth passes.
+        ct.targets.get_mut(&TargetId(2)).unwrap().state = zulufs_common::TargetState::HealthyActive;
+        srv1.set_test_lease_and_table(ct);
+        let ok_or_unavail = srv2
+            .peer_client()
+            .call_rpc(
+                srv1.endpoint(),
+                WireFrameHeader::new(
+                    RpcOpCode::RdmaExchangeQp as u16,
+                    0,
+                    0,
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                ),
+                zulufs_common::encode_compact_bytes(&req).unwrap(),
+            )
+            .await;
+        assert!(
+            !matches!(ok_or_unavail, Err(ZulufsError::PermissionDenied(_))),
+            "recovered HealthyActive target must pass Peer-Cluster PD auth, got {ok_or_unavail:?}"
+        );
+
+        srv2.shutdown();
+        srv1.shutdown();
+    }
+
+    #[tokio::test]
+    async fn write_durable_pinned_single_page_admin_bg_and_saturated_hop_never_deadlocks_on_crc_header()
+     {
+        use crate::DurableWriteReq;
+        use zulufs_common::{HomeShardId, InodeId};
+        use zulufs_io::{BufferPoolConfig, ChannelQuotas};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-crc"));
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        // Minimal tight quotas: 1 page for AdminBg (exact miniaturized_for_test 4b learner quota),
+        // 2 pages for ChainHop2, 1 page for ReadStaging.
+        tcfg.buffer_pool_config = BufferPoolConfig {
+            super_region_bytes: 16 * 1024 * 1024,
+            super_region_count: 1,
+            num_cores: 2,
+            quotas: Some(ChannelQuotas {
+                client_hop1_pages: 2,
+                chain_hop2_pages: 2,
+                tail_hop3_pages: 2,
+                read_staging_pages: 1,
+                admin_bg_pages: 1,
+            }),
+        };
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Case A: 2 MiB pinned write on single-page `AdminBg` (moved by value -> 0 extra clones).
+        let mut buf_a = target
+            .pool()
+            .alloc(HopChannel::AdminBg, BufClass::Size2M)
+            .unwrap();
+        buf_a[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x3A);
+        let frozen_a = buf_a
+            .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
+            .unwrap();
+        let cid_a = ChunkId::new(InodeId::new(HomeShardId(0), 501).unwrap(), 0);
+        let wreq_a =
+            DurableWriteReq::new(cid_a, ChainEpoch(1), 0, Bytes::from_owner(frozen_a.clone()))
+                .with_hop_channel(HopChannel::AdminBg);
+        target
+            .write_durable_pinned(wreq_a, Some(frozen_a))
+            .await
+            .expect("single-page AdminBg 2 MiB pinned write must not self-deadlock on CRC header");
+        let rd_a = target
+            .read_range_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: cid_a,
+                    offset: 0,
+                    len: zulufs_common::SUBBLOCK_SIZE_BYTES as u32,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd_a.data.len(), zulufs_common::SUBBLOCK_SIZE_BYTES);
+        assert!(rd_a.data.iter().all(|&b| b == 0x3A));
+
+        // Case B: 2 concurrent 2 MiB pinned writes saturating ALL 2 pages of `ChainHop2` while
+        // BOTH callers keep their `FixedBufSlice` clones alive (simulating `Mid` forwarding!).
+        let mut buf_b1 = target
+            .pool()
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .unwrap();
+        buf_b1[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x5B);
+        let frozen_b1 = buf_b1
+            .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
+            .unwrap();
+        let mut buf_b2 = target
+            .pool()
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .unwrap();
+        buf_b2[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(0x7C);
+        let frozen_b2 = buf_b2
+            .freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES)
+            .unwrap();
+
+        let cid_b1 = ChunkId::new(InodeId::new(HomeShardId(0), 502).unwrap(), 0);
+        let cid_b2 = ChunkId::new(InodeId::new(HomeShardId(0), 503).unwrap(), 0);
+        let wreq_b1 = DurableWriteReq::new(
+            cid_b1,
+            ChainEpoch(1),
+            0,
+            Bytes::from_owner(frozen_b1.clone()),
+        )
+        .with_hop_channel(HopChannel::ChainHop2);
+        let wreq_b2 = DurableWriteReq::new(
+            cid_b2,
+            ChainEpoch(1),
+            0,
+            Bytes::from_owner(frozen_b2.clone()),
+        )
+        .with_hop_channel(HopChannel::ChainHop2);
+
+        let (r1, r2) = tokio::join!(
+            target.write_durable_pinned(wreq_b1, Some(frozen_b1.clone())),
+            target.write_durable_pinned(wreq_b2, Some(frozen_b2.clone())),
+        );
+        r1.expect("saturated ChainHop2 write 1 must succeed without CRC header deadlock");
+        r2.expect("saturated ChainHop2 write 2 must succeed without CRC header deadlock");
+        drop(frozen_b1);
+        drop(frozen_b2);
+
+        let rd_b1 = target
+            .read_range_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: cid_b1,
+                    offset: 0,
+                    len: 4096,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        let rd_b2 = target
+            .read_range_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: cid_b2,
+                    offset: 0,
+                    len: 4096,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(rd_b1.data.iter().all(|&b| b == 0x5B));
+        assert!(rd_b2.data.iter().all(|&b| b == 0x7C));
+    }
+
+    #[tokio::test]
+    async fn stream_subblock_detaches_staged_pinned_pages_immediately_without_500ms_stall() {
+        use zulufs_common::{HomeShardId, InodeId, StorageWriteChunkReq, WIRE_FLAG_MUTATING};
+        use zulufs_io::{AlignedBufferPool, BufferPoolConfig, ChannelQuotas};
+        use zulufs_transport::{DualModeConfig, DualModeTransport, RmaBufferOwner, TcpTransport};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t-stream"));
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        // Only 2 ClientHop1 pages (4 MiB) so a 3-subblock (6 MiB) stream MUST detach staged
+        // pinned pages immediately without stalling 500 ms inside `alloc_with_backpressure`!
+        tcfg.buffer_pool_config = BufferPoolConfig {
+            super_region_bytes: 16 * 1024 * 1024,
+            super_region_count: 1,
+            num_cores: 2,
+            quotas: Some(ChannelQuotas {
+                client_hop1_pages: 2,
+                chain_hop2_pages: 2,
+                tail_hop3_pages: 2,
+                read_staging_pages: 1,
+                admin_bg_pages: 1,
+            }),
+        };
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 77,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target,
+        )
+        .await
+        .unwrap();
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        ct.targets.insert(
+            TargetId(1),
+            zulufs_common::TargetInfo {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                rack_id: zulufs_common::RackId(0),
+                endpoint: srv.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                free_bytes: 1 << 30,
+                capacity_bytes: 2 << 30,
+                boot_instance_id: 77,
+            },
+        );
+        ct.chains.insert(
+            ChainId(1),
+            zulufs_common::ChainEntry {
+                chain_id: ChainId(1),
+                chain_epoch: ChainEpoch(1),
+                members: vec![TargetId(1)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: Vec::new(),
+            },
+        );
+        srv.set_test_lease_and_table(ct);
+
+        let cli_pool = AlignedBufferPool::new(BufferPoolConfig::default()).unwrap();
+        let client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let cid = ChunkId::new(InodeId::new(HomeShardId(0), 901).unwrap(), 0);
+        let start = Instant::now();
+        for sb in 0..3u32 {
+            let mut buf = cli_pool
+                .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                .unwrap();
+            let fill_byte = 0x10u8 + sb as u8;
+            buf[..zulufs_common::SUBBLOCK_SIZE_BYTES].fill(fill_byte);
+            let frozen = buf.freeze_len(zulufs_common::SUBBLOCK_SIZE_BYTES).unwrap();
+            let off = sb * (zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
+            let cs =
+                crate::rpc_server::local_to_wire_checksums(&WriteChecksums::compute(off, &frozen));
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::StorageStreamSubblock as u16,
+                WIRE_FLAG_MUTATING,
+                0,
+                ChainEpoch(1),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_chain_scope(ChainId(1), ChainEpoch(1), false);
+            let _ = client
+                .call_rpc_with_rma(
+                    srv.endpoint(),
+                    hdr,
+                    RmaBufferOwner::ReadOnly(frozen),
+                    zulufs_common::SUBBLOCK_SIZE_BYTES as u32,
+                    |win| {
+                        let req = StorageWriteChunkReq {
+                            chain_id: ChainId(1),
+                            chain_epoch: ChainEpoch(1),
+                            chunk_id: cid,
+                            offset: off,
+                            len: zulufs_common::SUBBLOCK_SIZE_BYTES as u32,
+                            truncate_seq: 0,
+                            min_valid_truncate_seq: 0,
+                            commit_immediately: sb == 2,
+                            stream_id: 42,
+                            stream_base_offset: Some(0),
+                            checksums: cs.clone(),
+                            inline_data: None,
+                            rma_window: Some(win),
+                        };
+                        zulufs_common::encode_compact_bytes(&req)
+                    },
+                )
+                .await
+                .expect("stream subblock should succeed without ClientHop1 stall");
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "3-subblock stream over 2-page ClientHop1 pool must detach immediately without 500 ms stall, took {:?}",
+            start.elapsed()
+        );
         srv.shutdown();
     }
 }

@@ -209,9 +209,20 @@ impl<K: KvEngine> StorageTarget<K> {
     /// Performs a durable write (supporting write-once `v==1` `TinyKV`, `v>=2` promotion to
     /// `256 KiB` / `2 MiB` / `64 MiB`, `O(1)` `64M -> 32x2M` demotion, and `Shadow Slot` CoW).
     pub async fn write_durable(&self, req: DurableWriteReq) -> Result<DurableWriteResp> {
+        self.write_durable_pinned(req, None).await
+    }
+
+    /// Zero-copy variant reusing an already-pinned [`zulufs_io::FixedBufSlice`] directly for
+    /// `O_DIRECT` / `io_uring` NVMe writes when aligned, eliminating redundant `2 MiB` copies and
+    /// halving per-`HopChannel` page pressure (`ADR-0015`).
+    pub(crate) async fn write_durable_pinned(
+        &self,
+        req: DurableWriteReq,
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
+    ) -> Result<DurableWriteResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
         let (resp, _prev) =
-            slice_write::write_durable_inner(&self.shared, slice, req, None).await?;
+            slice_write::write_durable_inner(&self.shared, slice, req, None, pinned_data).await?;
         Ok(resp)
     }
 
@@ -221,9 +232,10 @@ impl<K: KvEngine> StorageTarget<K> {
         &self,
         req: DurableWriteReq,
         stamper: &slice_write::HeadVersionStamper,
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
     ) -> Result<(DurableWriteResp, ChunkVersion)> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper)).await
+        slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper), pinned_data).await
     }
 
     /// Unconditionally replaces `(chain_id, chunk_id)` with an authoritative full-chunk snapshot
@@ -499,6 +511,43 @@ impl<K: KvEngine> StorageTarget<K> {
             .await
     }
 
+    /// Chain-scoped verified read returning pinned [`zulufs_io::FixedBufSlice`] segments with
+    /// zero intermediate heap copies (`ADR-0015`).
+    pub async fn read_range_pinned_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+    ) -> Result<PinnedReadResp> {
+        self.read_range_pinned_with_hop_scoped(
+            chain_id,
+            req,
+            min_valid_truncate_seq,
+            HopChannel::ReadStaging,
+        )
+        .await
+    }
+
+    /// Chain-scoped zero-copy read using an explicit [`HopChannel`] (`ReadStaging` or `AdminBg`).
+    pub async fn read_range_pinned_with_hop_scoped(
+        &self,
+        chain_id: ChainId,
+        req: ReadRangeReq,
+        min_valid_truncate_seq: u32,
+        hop: HopChannel,
+    ) -> Result<PinnedReadResp> {
+        let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
+        slice_read::read_range_pinned(
+            &self.shared,
+            slice,
+            chain_id,
+            req,
+            min_valid_truncate_seq,
+            hop,
+        )
+        .await
+    }
+
     /// Chain-scoped verified read of `[req.offset, req.offset + req.len)` on `(chain_id, req.chunk_id)`.
     pub async fn read_range_scoped(
         &self,
@@ -625,6 +674,16 @@ impl<K: KvEngine> StorageTarget<K> {
     pub async fn read_ephemeral(&self, req: EphemeralReadReq) -> Result<EphemeralReadOutcome> {
         let slice = self.slice_runtime(self.slice_for_ephemeral(&req.key))?;
         slice_read::read_ephemeral(&self.shared, slice, req).await
+    }
+
+    /// Zero-copy pinned variant of [`Self::read_ephemeral`] keeping `< 2 MiB` `Fifo4K` hits
+    /// directly in `AlignedBufferPool` (`FixedBufSlice`) for zero-copy RDMA (`P1-2`).
+    pub async fn read_ephemeral_pinned(
+        &self,
+        req: EphemeralReadReq,
+    ) -> Result<PinnedEphemeralReadOutcome> {
+        let slice = self.slice_runtime(self.slice_for_ephemeral(&req.key))?;
+        slice_read::read_ephemeral_pinned(&self.shared, slice, req).await
     }
 
     /// Deletes an `Ephemeral1NoFsync` block (`Fifo4K` or `Slot2M64M`), freeing RAM bitmaps.

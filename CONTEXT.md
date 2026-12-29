@@ -120,6 +120,14 @@ _Avoid_: Global SHM Ring, LD_PRELOAD Hook, Bypass Socket
 A holding list in the Mount Daemon where timed-out shared-memory slabs wait until the associated remote RDMA queue pair is hardware-fenced, preventing late remote DMA writes from corrupting reused memory.
 _Avoid_: Free List, Trash Pool, Dead Letter Queue
 
+**Client-Facing PD**:
+The hardware-isolated RDMA Protection Domain (`ibv_pd`) on a Storage Target bound exclusively to compute-node Mount Daemon Queue Pairs with `IBV_ACCESS_LOCAL_WRITE` only, never exporting remote memory keys (`rkey`) so untrusted clients cannot initiate remote reads or writes against storage memory.
+_Avoid_: Shared Server PD, Client Remote PD, Unisolated RDMA PD
+
+**Peer-Cluster PD**:
+The hardware-isolated RDMA Protection Domain (`ibv_pd`) on a Storage Target bound exclusively to authenticated storage-to-storage Queue Pairs with `IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE`, enabling zero-copy CRAQ Chain forwarding and peer chunk hydration without exposing storage memory to client Queue Pairs.
+_Avoid_: Global Cluster PD, Unauthenticated Peer PD, Open Rkey Pool
+
 **FD Holder**:
 A minimal, non-upgrading companion process that holds the `/dev/fuse` file descriptor across planned graceful Mount Daemon restarts and closes it immediately on unexpected daemon crashes to prevent uninterruptible kernel hangs.
 _Avoid_: Watchdog, Supervisor, Hot-Swap Proxy

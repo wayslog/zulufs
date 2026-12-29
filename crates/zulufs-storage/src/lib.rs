@@ -38,6 +38,7 @@ pub use scrubber::{BackgroundScrubber, ScrubReport};
 pub use worker::{
     BitmapVerifyReport, ChunkDmaReadLease, DurableWriteReq, DurableWriteResp, EphemeralCaller,
     EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, EphemeralWriteResp,
-    EvacuationReport, ReadRangeReq, ReadRangeResp, RecoveryStats, SliceStats, StorageTarget,
-    TargetMetrics, TruncateChunkReq, TruncateChunkResp, WriteChecksums,
+    EvacuationReport, PinnedReadResp, PinnedReadSegment, ReadRangeReq, ReadRangeResp,
+    RecoveryStats, SliceStats, StorageTarget, TargetMetrics, TruncateChunkReq, TruncateChunkResp,
+    WriteChecksums,
 };

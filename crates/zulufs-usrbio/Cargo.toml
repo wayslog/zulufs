@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = ["daemon"]
 daemon = ["dep:zulufs-io", "dep:zulufs-transport", "dep:tokio", "dep:tracing"]
+rdma = ["daemon", "zulufs-transport?/rdma"]
 
 [dependencies]
 zulufs-common.workspace = true

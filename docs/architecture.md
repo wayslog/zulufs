@@ -224,8 +224,9 @@ flowchart LR
 
 ### `/dev/shm` USRBIO 关键工程细节
 1. **每会话/每容器独立环 + UNIX Socket 崩溃自动回收**：每个业务容器或训练会话通过 UNIX Domain Socket 向 Mount Daemon 握手建立独立的共享内存环与带 `SessionId` 世代标记的 Slab 租约（严防多租户越权嗅探）；一旦某个 `DataLoader` 子进程遭遇 `SIGKILL`/OOMKill，内核在对应 Socket 上立即触发 `EPOLLHUP`，守护进程精准回收该死亡会话持有的全部 Slab 位，根除共享无锁环卡死与位图永久泄漏。
-2. **一次性内存注册与超时 DMA 冷却隔离队列（Quarantine Queue）**：Mount Daemon 一次性 `ibv_reg_mr` 预注册载荷池；若某次远端 RDMA 请求超时切流，对应 Slab 绝不立即重分配给新请求，而是移入冷却隔离队列直至旧 QP 完成硬件错误重置排空，彻底杜绝远端滞留单边 `RDMA_WRITE` 静默写坏新张量。
+2. **每会话 `/dev/shm` `ibv_reg_mr` 预注册、Standby 预热与超时 DMA 冷却隔离队列（Quarantine Queue）**：Mount Daemon 在会话握手时将每个独立 `/dev/shm` 共享内存区通过 `ibv_reg_mr` 注册到客户端 Protection Domain（`UsrbioBackend`、`ZulufsClient` 与 `ServerRmaResponder` 全链路直接透传 `ExternalRmaSlice` / `FixedBufSlice` / `FixedBufMut`，热路径零 `Vec<u8>` / `Bytes` 堆拷贝）；`Start-Before-Drain` 滚动升级期间，Standby 进程在 Phase 1（`0 ms` 停顿）通过 `SCM_RIGHTS` 接收活跃 `shm_fd` 并提前完成全部 `ibv_reg_mr` 锁页后再进入 `< 50 ms` 切换窗口（[`ADR-0007`](./adr/0007-graceful-only-scm-rights-handoff-and-crash-fast-abort.md)）。若某次远端 RDMA 请求超时切流或客户端异常断开，对应读/写 Slab 绝不立即重分配给新请求，而是移入冷却隔离队列直至旧 QP 完成 `IBV_QPS_ERR -> drain WCs -> IBV_QPS_RESET` 硬件排空并签发 `QpDrainFenceToken`，彻底杜绝远端滞留单边 `RDMA_WRITE` 静默写坏新张量。
 3. **双平面缓存协同**：未改造工具走标准 FUSE 路径，高吞吐读写走 `zulufs-py` USRBIO 通道；本机 USRBIO 发生文件覆写/重命名/删除时主动同步失效本地缓存并按需通知内核 VFS，避免同机跨平面陈旧读。
+4. **无 HCA 自动降级**：所有生产节点在启动时自动探测本机 RDMA HCA；在无 RDMA 网卡或非 Linux 主机上自动透明降级至双通道 `TcpTransport`（`Control` + `BulkData`），无需修改业务配置。
 
 ---
 
@@ -334,7 +335,7 @@ flowchart LR
         Poller["AdaptiveHybridPoller\n活跃期: 无 syscall 忙轮询 ibv_poll_cq + io_uring CQE\n空闲 >50us: ibv_req_notify_cq 挂入 io_uring 休眠"]
 
         subgraph ZeroCopyMem["AlignedBufferPool (按 Hop-1/2/3 隔离虚拟通道防死锁)"]
-            Buf["Shared DMA Buffer Slot\n同时持有: io_uring buf_index + RDMA ibv_mr (lkey/rkey)"]
+            Buf["Shared DMA Buffer Slot\n同时持有: io_uring buf_index + 双 RDMA PD ibv_mr\n(Client-Facing PD: 仅 LOCAL_WRITE | Peer-Cluster PD: REMOTE_READ/WRITE)"]
         end
 
         StateMachine["CRAQ 复制状态机 (校验 ChainEpoch + 1.5s 本地因果 Target Lease)"]
@@ -378,6 +379,7 @@ stateDiagram-v2
     Reclaiming --> FreeSlot: "清理 ChunkMetaStore 键并归还空闲位图"
 ```
 
+* **双 RDMA Protection Domain 硬件隔离（[`ADR-0015`](./adr/0015-dual-rdma-protection-domains-for-client-isolation-and-peer-craq.md)）**：每台 `zulufs-storage` 节点将 `AlignedBufferPool` Super-Regions 分别注册在两个硬件隔离的 `ibv_pd` 下——面向计算节点客户端的 **`Client-Facing PD`** 仅授予 `IBV_ACCESS_LOCAL_WRITE`（绝不签发或暴露远端 `rkey`，且通过带外 `RdmaExchangeQp` 校验域归属）；面向集群内存储对等节点的 **`Peer-Cluster PD`** 授予 `IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE` 专供 `Head -> Mid -> Tail` CRAQ 链式复制与副本补齐拉取。即使内部 `Peer-Cluster PD` 的 `rkey` 意外泄漏给不可信客户端，网卡硬件也会以 `IBV_WC_REM_ACCESS_ERR`（`QP.pd != MR.pd`）或 `IBV_WC_REM_INV_REQ_ERR`（当网卡先校验 `qp_access_flags = 0` 时）直接拦截。
 * **五态故障隔离与防震荡护栏（[`ADR-0012`](./adr/0012-five-state-target-fault-isolation-and-flap-dampening.md)）**：采用发送端锚定 **`1.5 s` 本地硬自锁 < 控制面 `2.5 s` 切链宽限窗** 的非重叠 `Target Lease`（在 `RDMA_WRITE` 前二次校验）根除孤岛旧盘 `Read-Any` 陈旧读；切链开写前执行 `< 1 ms` `PendingDirty` 缝合对账；慢盘用 `Perseus` 队列归一化同行耗时比值 + `Panorama` 跨机架见证防万卡突发误踢雪崩；归队盘先在链外 `4a. ProbationCatchUp` 跑 `RFC 7196` 半衰期冷却（同机架群体闪断 `+0` 豁免，`< 2` 副本残链保命抢占）并重放 `16,384` 条持久化 `ChainMutationLog`，残差 `< 64 MiB` 才挂入链尾 `4b. TailSyncing`（`Tail Learner`，`< 1 s` 收口）转正；3 坏 2 时孤苗链转 `ReadOnlyDegraded` 保老数据可读，新写由目标新链 `Head` RDMA 直拉补齐并在旧盘落 `RedirectedTombstone` + `DeferredChunkReclaimQueue`。
 
 ---

@@ -39,7 +39,7 @@
    - 针对 `Ephemeral1NoFsync` 策略，热 KVCache 块直接落盘于预注册 `Tier-0 DRAM Ring`（零 SSD 擦写损耗），受硬件完成信号驱动的 `DMA Read Lease` 保护；温块异步溢写至隔离的 `Fifo4K`（`< 2 MiB`）或两阶段 `Slot2M64M`（`2–64 MiB`）NVMe 槽位，并以 `xxh3_64` 校验拦截静默位翻转（防推理 `NaN` 投毒）。
    - 客户端提供 `< 10 us` 加权 HRW 故障节点旁路与 `K = 1..=3` 副本故障转移。
 4. **双平面客户端（POSIX `FUSE` + `/dev/shm` 零拷贝 `USRBIO`）**
-   - 单节点 `Mount Daemon` (`zulufs-mount`) 共置 POSIX FUSE 前端与 `/dev/shm` 会话隔离 `USRBIO` 引擎，共享 `RouterCache`、`SessionAgent` 节点级聚合租约与双模传输层（TCP + Linux RDMA Verbs 单边 `RDMA_WRITE`）。
+   - 单节点 `Mount Daemon` (`zulufs-mount`) 共置 POSIX FUSE 前端与 `/dev/shm` 会话隔离 `USRBIO` 引擎，共享 `RouterCache`、`SessionAgent` 节点级聚合租约与双模传输层（TCP + Linux RDMA Verbs 单边 `RDMA_WRITE` / `RDMA_READ` 与存储节点双 Protection Domain 硬件隔离）。
    - 超时共享内存 Slab 进入 `Quarantine Queue`，等待远端 RDMA QP 硬件围栏完成后方可回收复用；Python SDK (`bindings/zulufs-py`) 仅依赖轻量客户端栈并内置 `os.register_at_fork` 实现 `100% fork()-safe` 零拷贝访问。
 5. **云原生运维与 `< 50 ms` 无损热升级**
    - 独立 `< 300` 行纯 `libc` 伴生进程 `FD Holder` (`zulufs-fd-holder`) 配合 `SCM_RIGHTS` Start-Before-Drain 机制，在规划内 `SIGHUP` 升级时实现 `< 50 ms` 接管 `/dev/fuse` 与活跃 `USRBIO Session`，在进程异常崩溃（`POLLHUP`）时瞬间关闭 `/dev/fuse` 彻底消除内核 `TASK_UNINTERRUPTIBLE` 挂死。
@@ -113,7 +113,7 @@ flowchart TD
 - 系统架构图集与核心机制：[docs/architecture.md](docs/architecture.md)
 - 总体工程蓝图：[docs/master-plan.md](docs/master-plan.md)
 - 模块开发计划：[docs/module-development-plan.md](docs/module-development-plan.md)
-- 架构决策记录（ADR 0001–0014）：[docs/adr/](docs/adr/)
+- 架构决策记录（ADR 0001–0015）：[docs/adr/](docs/adr/)
 
 ---
 
@@ -171,7 +171,7 @@ cargo build --release -p zulufs-fd-holder
 | Crate | Feature | 说明 | 适用平台 |
 | :--- | :--- | :--- | :--- |
 | `zulufs-io` / `zulufs-storage` / `zulufs-cli` | `linux-uring` | 启用 Linux `io_uring` 异步直写与固定缓冲区 I/O 后端 | Linux |
-| `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-cli` | `rdma` | 启用基于 `rdma-mummy-sys` 的 RDMA Verbs 单边 `RDMA_WRITE` 数据通道 | Linux |
+| `zulufs-transport` / `zulufs-storage` / `zulufs-meta` / `zulufs-client` / `zulufs-usrbio` / `zulufs-fuse` / `zulufs-cli` | `rdma` | 启用基于 `rdma-mummy-sys` 的 RDMA Verbs 单边 `RDMA_WRITE` / `RDMA_READ` 零拷贝数据通道与双 Protection Domain（`Client-Facing PD` / `Peer-Cluster PD`）隔离 | Linux |
 | `zulufs-cli` | `jemalloc`（Linux 默认开启） | 在全部 5 个 `zulufs-cli` 二进制（4 个守护进程 `zulufs-meta`/`zulufs-storage`/`zulufs-mount`/`zulufs-csi` 与 `zulufs` CLI/压测工具）中以 `#[global_allocator]` 启用 `tikv-jemallocator`（`unprefixed_malloc_on_supported_platforms`）：`*-linux-gnu` 去除 `_rjem_` 前缀以统一 Rust 与 `RocksDB` C++ FFI 内存分配并降低 glibc 多 Arena 碎片；`*-linux-musl` 保留 `_rjem_` 前缀（仅接管 Rust 分配） | Linux |
 | `zulufs-usrbio` | `daemon`（默认开启） | 开启服务端 `UsrbioDaemon`；关闭 `--no-default-features` 仅保留轻量同步客户端 | Linux / macOS |
 

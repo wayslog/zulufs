@@ -204,3 +204,248 @@ async fn chunk_kv_e2e_inline_rma_batch_replica_failover_and_sub_10us_hrw_bypass(
     }
     meta.shutdown().await;
 }
+
+async fn boot_cluster(
+    root: &std::path::Path,
+) -> (
+    Arc<MetaServer<MemoryEngine>>,
+    Vec<Arc<StorageRpcServer<MemoryEngine>>>,
+) {
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("bootstrap");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+
+    let mut servers = Vec::new();
+    for tid in 1..=3u32 {
+        let sdir = root.join(format!("t{tid}"));
+        std::fs::create_dir_all(&sdir).expect("mkdir");
+        let mut scfg = StorageTargetConfig::miniaturized_for_test(&sdir);
+        scfg.target_id = TargetId(tid);
+        scfg.direct_io = false;
+        let skv = Arc::new(MemoryEngine::new());
+        let driver = IoDriver::with_default_portable().expect("driver");
+        let target = Arc::new(
+            StorageTarget::open_with_kv(scfg, skv, driver)
+                .await
+                .expect("open target"),
+        );
+        let rcfg = StorageRpcServerConfig {
+            target_id: TargetId(tid),
+            host_id: HostId(tid),
+            bind_addr: "127.0.0.1:0".to_owned(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: u64::from(tid),
+            heartbeat_interval: Duration::from_millis(200),
+        };
+        let srv = StorageRpcServer::start_with_dram_ring(
+            rcfg,
+            target,
+            Tier0DramRingConfig {
+                slot_count: 8,
+                slot_bytes: 512 * 1024,
+            },
+        )
+        .await
+        .expect("start storage server");
+        servers.push(srv);
+    }
+    for srv in &servers {
+        srv.refresh_chain_table().await.expect("refresh srv");
+    }
+    (meta, servers)
+}
+
+#[tokio::test]
+async fn m5_zero_copy_dma_file_and_chunk_kv_end_to_end() {
+    use zulufs_client::DmaReadOutcome;
+    use zulufs_transport::UnregisteredExternalRegion;
+
+    let tmp = TempDir::new().unwrap();
+    let (meta, servers) = boot_cluster(tmp.path()).await;
+
+    // `ZulufsClient::connect` automatically uses `DualModeTransport::auto_with_pool` (RDMA if HCA
+    // present, clean fallback to `TcpTransport` otherwise).
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect auto_with_pool");
+
+    // 1. Zero-copy DMA file write + read (`256 KiB` > 64 KiB RMA path), registering buffers via
+    //    `register_external_dma_region` so Linux RDMA hosts exercise true hardware `ibv_reg_mr`
+    //    (`P0-3`).
+    let (fh, _attr) = client
+        .create(zulufs_common::InodeId::ROOT, "dma-file.bin", 0o644, None)
+        .await
+        .expect("create");
+    let src_backing = Arc::new(parking_lot::Mutex::new(
+        (0..256 * 1024)
+            .map(|i| ((i * 41 + 13) & 0xFF) as u8)
+            .collect::<Vec<u8>>(),
+    ));
+    let src_ptr = src_backing.lock().as_mut_ptr();
+    // SAFETY: `src_backing` stays allocated inside `RegisteredDmaRegion` for the test.
+    let src_reg = unsafe {
+        client
+            .router()
+            .transport()
+            .register_external_dma_region(src_ptr, 256 * 1024, Arc::clone(&src_backing))
+            .expect("register src DMA region")
+    };
+    let src_slice = src_reg.slice(0, 256 * 1024, None).unwrap();
+
+    let n_written = client
+        .pwrite_dma_with_origin(&fh, 0, src_slice, zulufs_client::MutationOrigin::Usrbio)
+        .await
+        .expect("zero-copy pwrite_dma_with_origin");
+    assert_eq!(n_written, 256 * 1024);
+    client.close(&fh).await.expect("close");
+
+    let (rfh, _) = client
+        .open(fh.inode_id, false, false, None)
+        .await
+        .expect("open read");
+    let dst_backing = Arc::new(parking_lot::Mutex::new(vec![0u8; 256 * 1024]));
+    let dst_ptr = dst_backing.lock().as_mut_ptr();
+    // SAFETY: `dst_backing` stays allocated inside `RegisteredDmaRegion` for the test.
+    let dst_reg = unsafe {
+        client
+            .router()
+            .transport()
+            .register_external_dma_region(dst_ptr, 256 * 1024, Arc::clone(&dst_backing))
+            .expect("register dst DMA region")
+    };
+    let dst_slice = dst_reg.slice(0, 256 * 1024, None).unwrap();
+
+    let outcome = client
+        .pread_handle_into_dma(&rfh, 0, dst_slice.clone())
+        .await
+        .expect("zero-copy pread_handle_into_dma");
+    assert_eq!(outcome, DmaReadOutcome::DirectInPlace(256 * 1024));
+    assert_eq!(dst_slice.to_vec_volatile(), *src_backing.lock());
+
+    // 1b (P0-3): Unregistered `ExternalRmaSlice` must also succeed cleanly via per-call TCP
+    // `BulkData` WITHOUT fencing healthy peer RDMA QPs!
+    let unreg_backing = Arc::new(parking_lot::Mutex::new(vec![0u8; 256 * 1024]));
+    let unreg_ptr = unreg_backing.lock().as_mut_ptr();
+    // SAFETY: `unreg_backing` stays allocated inside `UnregisteredExternalRegion`.
+    let unreg_region = unsafe {
+        UnregisteredExternalRegion::new(
+            unreg_ptr,
+            256 * 1024,
+            Arc::clone(&unreg_backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let unreg_slice =
+        zulufs_transport::ExternalRmaSlice::new(unreg_region, 0, 256 * 1024, None).unwrap();
+    let unreg_outcome = client
+        .pread_handle_into_dma(&rfh, 0, unreg_slice.clone())
+        .await
+        .expect("unregistered external slice per-call TCP fallback must succeed");
+    assert_eq!(unreg_outcome, DmaReadOutcome::DirectInPlace(256 * 1024));
+    assert_eq!(unreg_slice.to_vec_volatile(), *src_backing.lock());
+    client.close(&rfh).await.expect("close read");
+
+    // 2. Zero-copy DMA `ChunkKvClient::put_chunk_dma` + `get_chunk_into_dma` (`256 KiB` RMA path).
+    let kv_client = client.chunk_kv();
+    let kv_key = ChunkKvKey::new(KvNamespaceId(99), ModelLayoutSalt(0x7777), 0xDEAD_C0DE);
+    let kv_src = src_reg.slice(0, 256 * 1024, None).unwrap();
+    let replicas_written = kv_client
+        .put_chunk_dma(kv_key, kv_src, 2)
+        .await
+        .expect("put_chunk_dma");
+    assert_eq!(replicas_written, 2);
+
+    let kv_dst_backing = Arc::new(parking_lot::Mutex::new(vec![0u8; 256 * 1024]));
+    let kv_dst_ptr = kv_dst_backing.lock().as_mut_ptr();
+    // SAFETY: `kv_dst_backing` stays allocated inside `RegisteredDmaRegion`.
+    let kv_dst_reg = unsafe {
+        client
+            .router()
+            .transport()
+            .register_external_dma_region(kv_dst_ptr, 256 * 1024, Arc::clone(&kv_dst_backing))
+            .expect("register kv_dst DMA region")
+    };
+    let kv_dst = kv_dst_reg.slice(0, 256 * 1024, None).unwrap();
+    let got_kv = kv_client
+        .get_chunk_into_dma(kv_key, kv_dst.clone(), 2)
+        .await
+        .expect("get_chunk_into_dma")
+        .expect("expected ChunkKv hit");
+    assert_eq!(got_kv, 256 * 1024);
+    assert_eq!(kv_dst.to_vec_volatile(), *src_backing.lock());
+
+    // 3 (P1-1): Verify `pread_handle_into_dma` runs zero-copy DMA on L1 miss AND populates L1
+    // when `L1DiskCache` is enabled!
+    let mut l1_cfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    l1_cfg.l1_cache = Some(zulufs_client::L1CacheConfig {
+        cache_dir: tmp.path().join("l1-dma-cache"),
+        max_bytes: 16 * 1024 * 1024,
+        verify_crc32c: true,
+    });
+    let l1_client = ZulufsClient::connect(l1_cfg)
+        .await
+        .expect("connect l1 client");
+    let (l1_rfh, _) = l1_client
+        .open(fh.inode_id, false, false, None)
+        .await
+        .expect("open l1 read");
+    let l1_dst_backing = Arc::new(parking_lot::Mutex::new(vec![0u8; 256 * 1024]));
+    let l1_dst_ptr = l1_dst_backing.lock().as_mut_ptr();
+    // SAFETY: `l1_dst_backing` stays allocated inside `RegisteredDmaRegion`.
+    let l1_dst_reg = unsafe {
+        l1_client
+            .router()
+            .transport()
+            .register_external_dma_region(l1_dst_ptr, 256 * 1024, Arc::clone(&l1_dst_backing))
+            .expect("register l1 dst DMA region")
+    };
+    let l1_dst = l1_dst_reg.slice(0, 256 * 1024, None).unwrap();
+    let l1_miss_res = l1_client
+        .pread_handle_into_dma(&l1_rfh, 0, l1_dst.clone())
+        .await
+        .expect("L1 miss zero-copy DMA read");
+    assert_eq!(l1_miss_res, DmaReadOutcome::DirectInPlace(256 * 1024));
+    assert_eq!(l1_dst.to_vec_volatile(), *src_backing.lock());
+    assert_eq!(
+        l1_client.l1_cache().unwrap().stats().misses,
+        1,
+        "first L1-enabled DMA read must observe 1 L1 miss and populate L1"
+    );
+    // Second read hits L1 directly into `l1_dst`!
+    l1_dst.zero_volatile(0, 256 * 1024).unwrap();
+    let l1_hit_res = l1_client
+        .pread_handle_into_dma(&l1_rfh, 0, l1_dst.clone())
+        .await
+        .expect("L1 hit DMA read");
+    assert_eq!(l1_hit_res, DmaReadOutcome::DirectInPlace(256 * 1024));
+    assert_eq!(l1_dst.to_vec_volatile(), *src_backing.lock());
+    assert_eq!(
+        l1_client.l1_cache().unwrap().stats().hits,
+        1,
+        "second L1-enabled DMA read must serve from L1 cache"
+    );
+    l1_client.close(&l1_rfh).await.expect("close l1 read");
+    l1_client.shutdown();
+
+    client.shutdown();
+    for srv in servers {
+        srv.shutdown();
+    }
+    meta.shutdown().await;
+}

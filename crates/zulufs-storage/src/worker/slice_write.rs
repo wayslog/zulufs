@@ -16,11 +16,11 @@ use zulufs_common::{
     SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, SliceSeq, SlotTier,
     TINY_KV_MAX_BYTES, ZulufsError, compute_subblock_crc_vec,
 };
-use zulufs_io::{BufClass, HopChannel};
+use zulufs_io::{BufClass, FixedBufSlice, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{DirtyShadowRecord, PendingDirtyEntry};
-use crate::engine::segment::SegmentFile;
+use crate::engine::segment::{SegmentFile, alloc_with_backpressure};
 use crate::engine::slot_allocator::{
     AllocIntent, Large64MAlloc, NewlyCreatedSegment, UNITS_2M_PER_SLAB, coalesce_extent_runs,
     expand_extent_runs,
@@ -89,6 +89,7 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     slice: &Arc<SliceRuntime>,
     req: DurableWriteReq,
     head_stamper: Option<&HeadVersionStamper>,
+    pinned_data: Option<FixedBufSlice>,
 ) -> Result<(DurableWriteResp, ChunkVersion)> {
     let raw_write_end = validate_chunk_range(req.offset, req.data.len())?;
     let write_end = if req.data.is_empty() {
@@ -661,7 +662,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
         &hydration_segs,
         alloc_plan,
         req.offset,
-        &req.data,
+        req.data,
+        pinned_data,
         new_logical_len,
         new_truncate_seq,
         req.min_valid_truncate_seq,
@@ -967,7 +969,8 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
     hydration_segs: &HashMap<u16, Arc<SegmentFile>>,
     plan: ShadowAllocPlan,
     offset: u32,
-    data: &[u8],
+    data: bytes::Bytes,
+    mut pinned_data: Option<FixedBufSlice>,
     new_logical_len: u32,
     new_truncate_seq: u32,
     min_valid_truncate_seq: u32,
@@ -980,25 +983,40 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
     match plan {
         ShadowAllocPlan::SubSlot256K { addr, dest_seg } => {
             let aligned_len = align_up_4k(new_logical_len as usize).max(CRC_BLOCK_SIZE_BYTES);
-            let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned_len)?)?;
-            buf[..aligned_len].fill(0);
-            if let Some(prev) = prior_meta {
-                hydrate_small_prefix_lockfree(
-                    shared,
-                    chain_id,
-                    chunk_id,
-                    prev,
-                    hydration_segs,
-                    &mut buf[..aligned_len],
-                    hop,
-                )
-                .await?;
-            }
-            if !data.is_empty() {
-                buf[offset as usize..write_end].copy_from_slice(data);
-            }
-            let crcs = compute_subblock_crc_vec(&buf[..aligned_len]);
-            let slice_buf = buf.freeze_len(aligned_len)?;
+            let can_reuse_pinned = pinned_data
+                .as_ref()
+                .is_some_and(|p| prior_meta.is_none() && offset == 0 && p.len() == aligned_len);
+            let slice_buf = if can_reuse_pinned {
+                // Drop `data` (`Bytes::from_owner(pinned.clone())`) BEFORE moving `pinned` into
+                // `write_blocks_with_crcs` so `drop(data_slice)` releases the pool page immediately
+                // when the caller does not retain an extra clone!
+                drop(data);
+                pinned_data.take().expect("checked is_some")
+            } else {
+                drop(pinned_data);
+                let mut buf =
+                    alloc_with_backpressure(&shared.pool, hop, BufClass::for_len(aligned_len)?)
+                        .await?;
+                buf[..aligned_len].fill(0);
+                if let Some(prev) = prior_meta {
+                    hydrate_small_prefix_lockfree(
+                        shared,
+                        chain_id,
+                        chunk_id,
+                        prev,
+                        hydration_segs,
+                        &mut buf[..aligned_len],
+                        hop,
+                    )
+                    .await?;
+                }
+                if !data.is_empty() {
+                    buf[offset as usize..write_end].copy_from_slice(&data);
+                }
+                drop(data);
+                buf.freeze_len(aligned_len)?
+            };
+            let crcs = compute_subblock_crc_vec(&slice_buf[..aligned_len]);
             dest_seg
                 .write_blocks_with_crcs(
                     &shared.pool,
@@ -1062,6 +1080,8 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
             dest_slots,
         } => {
             let mut shadow_map = [None; SUBBLOCKS_PER_CHUNK];
+            let single_slot = dest_slots.len() == 1;
+            let mut data_opt = Some(data);
             for (sb, dest_seg_id, dest_unit_2m, dest_seg) in dest_slots {
                 shadow_map[sb] = Some((dest_seg_id, dest_unit_2m));
                 let sb_start = sb * SUBBLOCK_SIZE_BYTES;
@@ -1071,8 +1091,6 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
 
                 let new_sb_valid = subblock_valid_len(new_logical_len, sb);
                 let write_aligned = align_up_4k(new_sb_valid).max(CRC_BLOCK_SIZE_BYTES);
-                let mut buf = shared.pool.alloc(hop, BufClass::for_len(write_aligned)?)?;
-                buf[..write_aligned].fill(0);
 
                 let existed_before = prior_meta.is_some_and(|m| {
                     (m.subblock_valid_bitmap & (1u32 << sb)) != 0
@@ -1081,33 +1099,62 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 let full_overwrite = overlap_start == sb_start
                     && overlap_end >= sb_start + new_sb_valid
                     && overlap_end > overlap_start;
-                if existed_before
-                    && !full_overwrite
-                    && let Some(prev) = prior_meta
-                {
-                    hydrate_subblock_lockfree(
-                        shared,
-                        chain_id,
-                        chunk_id,
-                        prev,
-                        hydration_segs,
-                        sb,
-                        &mut buf[..write_aligned],
+
+                let can_reuse_pinned = pinned_data.as_ref().is_some_and(|pinned| {
+                    (!existed_before || full_overwrite)
+                        && overlap_start == sb_start
+                        && offset as usize == sb_start
+                        && overlap_end - overlap_start == write_aligned
+                        && pinned.len() == write_aligned
+                });
+                let slice_buf = if can_reuse_pinned {
+                    // True zero-copy NVMe write directly from the RDMA-pinned `FixedBufSlice`!
+                    // On single-slot writes, drop `data_opt` and move `pinned_data` by value so
+                    // `drop(data_slice)` inside `write_blocks_with_crcs` frees the pool page
+                    // immediately when no external clone exists.
+                    if single_slot {
+                        drop(data_opt.take());
+                        pinned_data.take().expect("checked is_some")
+                    } else {
+                        pinned_data.as_ref().expect("checked is_some").clone()
+                    }
+                } else {
+                    let mut buf = alloc_with_backpressure(
+                        &shared.pool,
                         hop,
+                        BufClass::for_len(write_aligned)?,
                     )
                     .await?;
-                }
+                    buf[..write_aligned].fill(0);
+                    if existed_before
+                        && !full_overwrite
+                        && let Some(prev) = prior_meta
+                    {
+                        hydrate_subblock_lockfree(
+                            shared,
+                            chain_id,
+                            chunk_id,
+                            prev,
+                            hydration_segs,
+                            sb,
+                            &mut buf[..write_aligned],
+                            hop,
+                        )
+                        .await?;
+                    }
 
-                if overlap_end > overlap_start {
-                    let src_start = overlap_start - offset as usize;
-                    let src_end = overlap_end - offset as usize;
-                    let dst_start = overlap_start - sb_start;
-                    let dst_end = overlap_end - sb_start;
-                    buf[dst_start..dst_end].copy_from_slice(&data[src_start..src_end]);
-                }
+                    if overlap_end > overlap_start {
+                        let src_start = overlap_start - offset as usize;
+                        let src_end = overlap_end - offset as usize;
+                        let dst_start = overlap_start - sb_start;
+                        let dst_end = overlap_end - sb_start;
+                        let data_ref = data_opt.as_ref().expect("data present for copy path");
+                        buf[dst_start..dst_end].copy_from_slice(&data_ref[src_start..src_end]);
+                    }
+                    buf.freeze_len(write_aligned)?
+                };
 
-                let crcs = compute_subblock_crc_vec(&buf[..write_aligned]);
-                let slice_buf = buf.freeze_len(write_aligned)?;
+                let crcs = compute_subblock_crc_vec(&slice_buf[..write_aligned]);
                 dest_seg
                     .write_blocks_with_crcs(
                         &shared.pool,
@@ -1191,7 +1238,8 @@ async fn hydrate_small_prefix_lockfree<K: KvEngine>(
                 && let Some(seg) = hydration_segs.get(&addr.segment_id)
             {
                 let read_len = align_up_4k(old_len);
-                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
+                let rbuf = alloc_with_backpressure(&shared.pool, hop, BufClass::for_len(read_len)?)
+                    .await?;
                 let rbuf = seg
                     .read_blocks_verified(subslot_256k_data_offset(addr), rbuf, read_len)
                     .await?;
@@ -1204,7 +1252,8 @@ async fn hydrate_small_prefix_lockfree<K: KvEngine>(
                 && let Some(seg) = hydration_segs.get(&seg_id)
             {
                 let read_len = align_up_4k(old_len);
-                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
+                let rbuf = alloc_with_backpressure(&shared.pool, hop, BufClass::for_len(read_len)?)
+                    .await?;
                 let rbuf = seg
                     .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
                     .await?;
@@ -1250,7 +1299,7 @@ async fn hydrate_subblock_lockfree<K: KvEngine>(
         return Ok(());
     };
     let read_len = align_up_4k(old_sb_len);
-    let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
+    let rbuf = alloc_with_backpressure(&shared.pool, hop, BufClass::for_len(read_len)?).await?;
     let rbuf = seg
         .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
         .await?;
