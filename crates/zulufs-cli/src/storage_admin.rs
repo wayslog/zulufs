@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{CHUNK_SIZE_BYTES, Result, SliceId, ZulufsError};
-use zulufs_storage::{SliceStats, StorageTarget, StorageTargetConfig};
+use zulufs_storage::{IoDriverMode, SliceStats, StorageTarget, StorageTargetConfig};
 
 const TARGET_MANIFEST_FILE: &str = "zulufs_target_manifest.json";
 
@@ -38,14 +38,29 @@ pub struct StorageInspectReport {
     pub bitmap_chunks_checked: usize,
     pub bitmap_segments_checked: usize,
     pub bitmap_mismatches: Vec<String>,
+    #[serde(default)]
+    pub io_backend: String,
+    #[serde(default)]
+    pub total_registered_memlock_bytes: usize,
     pub slices: Vec<SliceStats>,
 }
 
 /// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, verifies bitmaps, and
-/// returns its structured telemetry report.
+/// returns its structured telemetry report using the platform default [`IoDriverMode::Auto`].
 pub async fn init_storage_target(data_dir: &Path, workers: usize) -> Result<StorageInspectReport> {
+    init_storage_target_with_io_mode(data_dir, workers, IoDriverMode::Auto).await
+}
+
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with an explicit
+/// [`IoDriverMode`] (`Auto`, `LinuxUring`, or `Portable`).
+pub async fn init_storage_target_with_io_mode(
+    data_dir: &Path,
+    workers: usize,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
     let cfg = StorageTargetConfig {
         workers,
+        io_driver_mode,
         ..StorageTargetConfig::production(data_dir)
     };
     cfg.validate()?;
@@ -64,8 +79,17 @@ pub async fn init_storage_target(data_dir: &Path, workers: usize) -> Result<Stor
 }
 
 /// Opens an existing per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, runs online bitmap
-/// verification, and returns full slice/recovery/capacity telemetry.
+/// verification, and returns full slice/recovery/capacity telemetry using [`IoDriverMode::Auto`].
 pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectReport> {
+    inspect_storage_target_with_io_mode(data_dir, IoDriverMode::Auto).await
+}
+
+/// Opens an existing per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with an explicit
+/// [`IoDriverMode`], runs online bitmap verification, and returns full telemetry.
+pub async fn inspect_storage_target_with_io_mode(
+    data_dir: &Path,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
     if !data_dir.exists() {
         return Err(ZulufsError::InvalidArgument(format!(
             "storage data_dir does not exist: {}",
@@ -73,6 +97,7 @@ pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectRep
         )));
     }
     let mut cfg = StorageTargetConfig::production(data_dir);
+    cfg.io_driver_mode = io_driver_mode;
     let manifest_path = data_dir.join(TARGET_MANIFEST_FILE);
     if manifest_path.exists() {
         let raw = std::fs::read(&manifest_path)?;
@@ -82,7 +107,6 @@ pub async fn inspect_storage_target(data_dir: &Path) -> Result<StorageInspectRep
         cfg.workers = manifest.workers;
         cfg.slabs_per_segment = manifest.slabs_per_segment;
     }
-
     let target = StorageTarget::open_rocksdb(cfg).await?;
     collect_inspect_report(&target).await
 }
@@ -115,6 +139,8 @@ async fn collect_inspect_report(target: &StorageTarget) -> Result<StorageInspect
         bitmap_chunks_checked: verify.chunks_checked,
         bitmap_segments_checked: verify.segments_checked,
         bitmap_mismatches: verify.mismatches,
+        io_backend: target.io_backend().as_str().to_owned(),
+        total_registered_memlock_bytes: target.total_registered_memlock_bytes(),
         slices,
     })
 }
@@ -129,6 +155,12 @@ pub fn format_storage_inspect_table(r: &StorageInspectReport) -> String {
         out,
         "Topology             : V={} virtual slices -> W={} workers (slabs/seg={})",
         r.virtual_slices, r.workers, r.slabs_per_segment
+    );
+    let _ = writeln!(
+        out,
+        "I/O Backend          : {} (registered_memlock={:.1} MiB)",
+        r.io_backend,
+        r.total_registered_memlock_bytes as f64 / (1024.0 * 1024.0)
     );
     let _ = writeln!(
         out,

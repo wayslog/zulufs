@@ -253,6 +253,11 @@ zulufs-storage init --data-dir /mnt/nvme0/zulufs --workers 4
 zulufs-storage inspect --data-dir /mnt/nvme0/zulufs --json
 
 # 3. Start the Storage Target RPC server and renew Target Leases with the Placement Group
+#    - On Linux production hosts, starts per-worker core-pinned single-threaded `io_uring` `FixedBuffers`
+#      reactors by default (1x partitioned RLIMIT_MEMLOCK), failing fast with diagnostics rather than
+#      silently falling back if RLIMIT_MEMLOCK / CAP_IPC_LOCK / seccomp is misconfigured;
+#    - Pass `--portable-io` to explicitly fall back to the portable pread/pwrite thread pool in restricted
+#      containers or non-io_uring environments.
 zulufs-storage serve \
   --data-dir /mnt/nvme0/zulufs \
   --target-id 1 \
@@ -451,6 +456,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 
 # 3. Additional Linux feature Clippy checks (run on Linux)
 cargo clippy -p zulufs-io --features linux-uring --all-targets -- -D warnings
+cargo clippy -p zulufs-storage --features linux-uring --all-targets -- -D warnings
 cargo clippy -p zulufs-transport --features rdma --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --features "linux-uring rdma jemalloc" --all-targets -- -D warnings
 cargo clippy -p zulufs-cli --no-default-features --all-targets -- -D warnings
@@ -472,7 +478,7 @@ cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
   - Enforces architectural guardrails and the L0–L4 Cargo DAG (`zulufs-fd-holder` `< 300` lines and `libc`-only, pure `zulufs-common`, lean `zulufs-usrbio --no-default-features` and `zulufs-py`, zero-`serde_json` dependency check for core hot-path crates and `bindings/zulufs-py`, banned-identifier scan);
   - Runs `clippy -D warnings` across default, `linux-uring`, `rdma`, `jemalloc`, `--no-default-features`, and `zulufs-py`, plus `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`;
   - Builds all 6 binaries and runs CLI `--help` / `zulufs-csi render-manifests` smoke checks;
-  - Runs `cargo test --workspace`, `zulufs-cli --no-default-features --test codec_bench_tests`, `zulufs-io --features linux-uring`, `zulufs-transport --features rdma`, and Python SDK `maturin develop` + `pytest`.
+  - Runs `cargo test --workspace`, `zulufs-cli --no-default-features --test codec_bench_tests`, `zulufs-io --features linux-uring`, `zulufs-storage --features linux-uring`, `zulufs-cli --features linux-uring`, `zulufs-transport --features rdma`, and Python SDK `maturin develop` + `pytest`.
 - **`rust-macos` (`macos-latest`)**:
   - Runs `clippy -D warnings` for the workspace, lean `zulufs-usrbio`, and `bindings/zulufs-py`;
   - Builds all 6 binaries and executes `cargo test --workspace` and Python SDK `pytest`.
@@ -493,8 +499,9 @@ cargo test -p zulufs-cli --no-default-features --test codec_bench_tests
 2. **`zulufs-storage serve` Requires `--meta-addrs` and Cross-Host Replica Topology**
    - Omitting `--meta-addrs` leaves the `Storage Target` with an expired `Target Lease`, causing all `Read-Any` reads to be safely rejected to prevent split-brain stale reads during network partitions.
    - The default `PlacementConfig` replication factor is `3`; production clusters require at least 3 active `Storage Target` instances with distinct `--host-id` values to allocate new 3-replica `CRAQ Chain` triplets.
-3. **RDMA Locked Memory Limits (`RLIMIT_MEMLOCK`) and Software RDMA Validation**
-   - With `--features rdma`, both `AlignedBufferPool` (`64 MiB` Super-Region) and `Tier-0 DRAM Ring` register RDMA Memory Regions (`ibv_reg_mr`). Configure `ulimit -l unlimited` (or systemd `LimitMEMLOCK=infinity` / Kubernetes `CAP_IPC_LOCK`) on hosts and containers to avoid MR registration failures.
+3. **`io_uring` `FixedBuffers` and RDMA Locked Memory Limits (`RLIMIT_MEMLOCK`)**
+   - On Linux, `zulufs-storage serve` (with `--features linux-uring`) launches `W` core-pinned single-threaded slice workers by default, each exclusively owning its `M:1` virtual slices and a dedicated `io_uring` `FixedBuffers` ring; `AlignedBufferPool` Super-Regions are registered in disjoint per-worker partitions so total `RLIMIT_MEMLOCK` stays at `1x` pool capacity (rather than `W × pool_size`).
+   - When enabling `--features linux-uring` or `--features rdma`, configure `ulimit -l unlimited` (or systemd `LimitMEMLOCK=infinity` / Kubernetes `CAP_IPC_LOCK`) on hosts and containers; otherwise `io_uring_setup` / `IORING_REGISTER_BUFFERS` fails fast with `ENOMEM` / `EPERM` (pass `--portable-io` to explicitly fall back to portable I/O when needed).
    - Without physical RoCEv2 / InfiniBand NICs, enable software RDMA on Linux via `modprobe rdma_rxe` (or `siw`) and `rdma link add` to run `cargo test -p zulufs-transport --features rdma`.
 4. **`/dev/shm` Capacity Planning and Container IPC Isolation**
    - Each `USRBIO Session` allocates dedicated `/dev/shm` rings and read/write slabs and unlinks them immediately after passing the FD over `SCM_RIGHTS`. In Kubernetes, size `/dev/shm` (`emptyDir.medium: Memory`) appropriately for `zulufs-mount` and workload Pods; **do not** enable unsafe `hostIPC: true`—mounting the `usrbio.sock` UNIX domain socket is sufficient for secure descriptor passing.
