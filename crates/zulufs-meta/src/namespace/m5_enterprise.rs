@@ -137,7 +137,7 @@ pub(crate) fn stage_dedup_watermark<B: KvWriteBatch>(
 }
 
 /// Monotonically advances `b"VW/{sender_shard}"` and prunes all acknowledged `b"V/{op_id}"` keys
-/// whose sequence `<= watermark` (`ADR-0015`).
+/// whose sequence `<= watermark` (`ADR-0016`).
 pub(crate) async fn prune_dedup_up_to_watermark<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
@@ -324,7 +324,7 @@ pub(crate) fn retired_quota_bytes(attr: &InodeAttr) -> i64 {
 }
 
 /// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` locally (home `DirQuota`
-/// or pre-allocated remote `Quota Grant`, `ADR-0015`).
+/// or pre-allocated remote `Quota Grant`, `ADR-0016`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_and_charge_quota<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -352,7 +352,7 @@ pub(crate) async fn check_and_charge_quota<K: KvEngine>(
 }
 
 /// Cached variant of [`check_and_charge_quota`] enforcing strict local `EDQUOT` against home
-/// `DirQuota` or remote `Quota Grant`s (`ADR-0015`).
+/// `DirQuota` or remote `Quota Grant`s (`ADR-0016`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -600,6 +600,8 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
             )
             .await?;
         }
+    } else {
+        batch.delete(cfs.state_cf, &encode_ino_key3(b"KQ/", dir_ino));
     }
     Ok(())
 }
@@ -725,7 +727,7 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
 }
 
 /// Pre-allocates an adaptive `Quota Grant` batch on `quota_root_ino.home_shard()`, stepping down
-/// to exact `min_bytes` / `min_inodes` once remaining root headroom drops below `10%` (`ADR-0015`).
+/// to exact `min_bytes` / `min_inodes` once remaining root headroom drops below `10%` (`ADR-0016`).
 pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
@@ -893,7 +895,7 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     zulufs_common::encode_compact(&resp)
 }
 
-/// Idempotently installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0015`).
+/// Idempotently installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0016`).
 pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     _fsm: &NamespaceFsm,
     kv: &K,
@@ -927,7 +929,7 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     Ok(Vec::new())
 }
 
-/// Atomically recalls idle `Quota Grant` allowance on a remote shard (`ADR-0015`), reconciling
+/// Atomically recalls idle `Quota Grant` allowance on a remote shard (`ADR-0016`), reconciling
 /// any unconfirmed grants so mid-RPC crashes never strand root quota capacity.
 pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     _fsm: &NamespaceFsm,
@@ -1095,7 +1097,7 @@ fn encode_recall_release_dedup_key(recall_id: u64) -> [u8; 12] {
     rkey
 }
 
-/// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()` (`ADR-0015`).
+/// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()` (`ADR-0016`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
     kv: &K,
@@ -1208,7 +1210,7 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
 }
 
 /// Executes an idempotent `CrossShardOutboxItem` on this shard (deduped via `b"V/{op_id}"` AND
-/// monotonic sender-ACK watermark `b"VW/{sender_shard}"`, `ADR-0015`).
+/// monotonic sender-ACK watermark `b"VW/{sender_shard}"`, `ADR-0016`).
 pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -1217,22 +1219,25 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     req: ApplyOutboxOpReq,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
-    let mut updated_wm_for_sender: Option<(HomeShardId, OutboxDedupWatermarkRecord)> = None;
-    if let Some(incoming_wm) = req.sender_acked_watermark {
-        let (wm, _pruned) = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
-        updated_wm_for_sender = Some((incoming_wm.sender_shard, wm));
-    }
-
     let op_id = req.item.op_id;
     let (op_sender, is_saga, seq) = decode_scoped_op_id(op_id);
-    let sender_wm = match updated_wm_for_sender {
-        Some((sh, wm)) if sh == op_sender => wm,
-        _ => load_dedup_watermark(kv, cfs, op_sender).await?,
+    let persisted_wm = load_dedup_watermark(kv, cfs, op_sender).await?;
+    let eff_acked_outbox = match req.sender_acked_watermark {
+        Some(in_wm) if in_wm.sender_shard == op_sender => {
+            persisted_wm.acked_outbox_seq.max(in_wm.acked_outbox_seq)
+        }
+        _ => persisted_wm.acked_outbox_seq,
+    };
+    let eff_acked_saga = match req.sender_acked_watermark {
+        Some(in_wm) if in_wm.sender_shard == op_sender => {
+            persisted_wm.acked_saga_seq.max(in_wm.acked_saga_seq)
+        }
+        _ => persisted_wm.acked_saga_seq,
     };
     let already_pruned_by_wm = if is_saga {
-        seq > 0 && seq <= sender_wm.acked_saga_seq
+        seq > 0 && seq <= eff_acked_saga
     } else {
-        seq > 0 && seq <= sender_wm.acked_outbox_seq
+        seq > 0 && seq <= eff_acked_outbox
     };
     let existing_dedup = kv.get(cfs.state_cf, &encode_u64_key(b"V/", op_id)).await?;
     if existing_dedup.as_ref().is_some_and(|v| v.as_ref() == [2u8])
@@ -1243,8 +1248,13 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         ));
     }
     if already_pruned_by_wm || existing_dedup.is_some() {
+        if let Some(incoming_wm) = req.sender_acked_watermark {
+            let _ = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
+        }
         return Ok(Vec::new());
     }
+
+    let mut touched_dedup_op_ids = vec![op_id];
 
     match req.item.op {
         CrossShardOutboxOp::DecrementNlink {
@@ -1295,6 +1305,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             inc_op_id,
             quota_root_ino: _hint_qroot,
         } => {
+            touched_dedup_op_ids.push(inc_op_id);
             let inc_key = encode_u64_key(b"V/", inc_op_id);
             match kv.get(cfs.state_cf, &inc_key).await? {
                 Some(v) if v.as_ref() == [1u8] => {
@@ -1572,12 +1583,37 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     }
 
     mark_dedup_done(cfs, batch, op_id);
+
+    // Prune acknowledged `b"V/"` dedup keys AFTER executing `req.item.op` so `RollbackIncrementNlink`
+    // always inspects unpruned `b"V/{inc_op_id}" = [1u8]` first, and any staged `[3u8]`/`[2u8]`/`[1u8]`
+    // key whose sequence is already `<= final_wm` is deleted cleanly without leaving sub-watermark residue!
+    let mut updated_wm_for_sender: Option<(HomeShardId, OutboxDedupWatermarkRecord)> = None;
+    if let Some(incoming_wm) = req.sender_acked_watermark {
+        let (wm, _pruned) = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
+        updated_wm_for_sender = Some((incoming_wm.sender_shard, wm));
+    }
+    for tid in touched_dedup_op_ids {
+        let (t_sender, t_is_saga, t_seq) = decode_scoped_op_id(tid);
+        let final_wm = match updated_wm_for_sender {
+            Some((sh, wm)) if sh == t_sender => wm,
+            _ if t_sender == op_sender => persisted_wm,
+            _ => load_dedup_watermark(kv, cfs, t_sender).await?,
+        };
+        let covered = if t_is_saga {
+            t_seq > 0 && t_seq <= final_wm.acked_saga_seq
+        } else {
+            t_seq > 0 && t_seq <= final_wm.acked_outbox_seq
+        };
+        if covered {
+            batch.delete(cfs.state_cf, &encode_u64_key(b"V/", tid));
+        }
+    }
     Ok(Vec::new())
 }
 
 /// Stages a delayed-trash move (`--trash-hours > 0`) at `b"H/{op_id}"` + expiration-timestamp index
 /// `b"HE/{expires_at_ms_be8}{op_id_be8}"`, preserving `nlink` and directory quota usage until
-/// restored, expired, or quota-pressure evicted (`ADR-0015`).
+/// restored, expired, or quota-pressure evicted (`ADR-0016`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_trash_move<B: KvWriteBatch>(
     fsm: &NamespaceFsm,
@@ -1709,7 +1745,7 @@ pub(crate) async fn apply_complete_cross_shard_trash_restore<K: KvEngine>(
 
 /// Purges either a specific `op_id` or all expired trash items (`expires_at_ms <= ts_ms`) via the
 /// expiration-timestamp index (`O(k_expired)` point lookups, **zero** full-table scans of unexpired
-/// items, `ADR-0009`, `ADR-0015`), decrementing `nlink` and retiring unlinked inodes cleanly!
+/// items, `ADR-0009`, `ADR-0016`), decrementing `nlink` and retiring unlinked inodes cleanly!
 pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,

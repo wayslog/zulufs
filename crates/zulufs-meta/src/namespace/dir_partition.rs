@@ -127,7 +127,8 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
             "freeze_start must be <= freeze_end".into(),
         ));
     }
-    if req.dest_shard == fsm.config().home_shard {
+    let self_shard = fsm.config().home_shard;
+    if req.dest_shard == self_shard {
         return Err(ZulufsError::InvalidArgument(
             "split dest_shard must differ from source shard".into(),
         ));
@@ -139,19 +140,83 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
     if dm.deleting && ts_ms < dm.freeze_lease_expires_ms {
         return Err(ZulufsError::Busy("directory is frozen for rmdir".into()));
     }
+    if dm.frozen_subrange.is_some() && ts_ms < dm.freeze_lease_expires_ms {
+        return Err(ZulufsError::Busy(
+            "directory already has an active split freeze".into(),
+        ));
+    }
+    if dm.installing_subrange.is_some() && ts_ms < dm.installing_expires_ms {
+        return Err(ZulufsError::Busy(
+            "directory has an active partition installation in progress".into(),
+        ));
+    }
+    let intent_key = encode_ino_key(b"W/", req.dir_ino);
+    let mut expired_prev_intent: Option<SplitIntentRecord> = None;
+    if let Some(raw_existing) = kv.get(cfs.state_cf, &intent_key).await?
+        && let Ok(existing) = zulufs_common::decode_compact::<SplitIntentRecord>(&raw_existing)
+    {
+        if ts_ms < existing.expires_at_ms {
+            return Err(ZulufsError::Busy(
+                "directory already has an active split intent".into(),
+            ));
+        }
+        expired_prev_intent = Some(existing);
+    }
+
+    let owns_subrange = dm.partitions.iter().any(|p| {
+        p.owner_shard == self_shard
+            && p.start_hash <= req.freeze_start
+            && p.end_hash >= req.freeze_end
+    });
+    if !owns_subrange {
+        return Err(ZulufsError::StaleDirPartitionEpoch {
+            expected: dm.max_partition_epoch().saturating_add(1),
+            actual: dm.max_partition_epoch(),
+        });
+    }
+
+    // If an expired `b"W/{dir_ino}"` had not yet been swept by `ExpireSplitFreeze`, stage its
+    // `AbortPartitionSplit` in the SAME `KvWriteBatch` before overwriting `b"W/{dir_ino}"`!
+    let mut prev_shipped_epoch = 0u64;
+    if let Some(prev) = expired_prev_intent {
+        let abort_epoch = if prev.shipped_epoch > 0 {
+            prev.shipped_epoch
+        } else {
+            dm.max_partition_epoch().saturating_add(1)
+        };
+        prev_shipped_epoch = abort_epoch;
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        stage_outbox_item(
+            self_shard,
+            cfs,
+            batch,
+            &mut counters,
+            prev.dest_shard,
+            CrossShardOutboxOp::AbortPartitionSplit {
+                dir_ino: req.dir_ino,
+                start_hash: prev.freeze_start,
+                end_hash: prev.freeze_end,
+                shipped_epoch: abort_epoch,
+                restore_owner_shard: self_shard,
+            },
+        )?;
+        fsm.stage_counters(cfs, batch, &counters)?;
+    }
+
     let lease_ms = req.lease_ms.clamp(500, 30_000);
     let expires_at_ms = ts_ms.saturating_add(lease_ms);
     dm.frozen_subrange = Some((req.freeze_start, req.freeze_end));
     dm.freeze_lease_expires_ms = expires_at_ms;
-    // Bump epoch on the frozen local partition so retries after an aborted split never collide
-    // with an earlier aborted `InstallPartitionEntries` epoch (`R2 P1-11`).
-    let self_shard = fsm.config().home_shard;
+    // Bump epoch on the frozen local partition strictly above `dm.max_partition_epoch()` AND any
+    // previously issued `prev_shipped_epoch` so retries never collide with an earlier aborted
+    // `InstallPartitionEntries` epoch (`R2 P1-11`).
+    let base_max_epoch = dm.max_partition_epoch().max(prev_shipped_epoch);
     for p in &mut dm.partitions {
         if p.owner_shard == self_shard
             && p.start_hash <= req.freeze_start
             && p.end_hash >= req.freeze_end
         {
-            p.partition_epoch = p.partition_epoch.saturating_add(1);
+            p.partition_epoch = base_max_epoch.saturating_add(1);
         }
     }
 
@@ -165,11 +230,7 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
         shipped_epoch,
     };
     let intent_raw = zulufs_common::encode_compact(&intent)?;
-    batch.put(
-        cfs.state_cf,
-        &encode_ino_key(b"W/", req.dir_ino),
-        &intent_raw,
-    );
+    batch.put(cfs.state_cf, &intent_key, &intent_raw);
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
     zulufs_common::encode_compact(&dm)
 }
@@ -373,16 +434,42 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
     req: CommitPartitionSplitReq,
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
+    let self_shard = fsm.config().home_shard;
     let mut dm = fsm
         .load_dir_meta(kv, cfs, req.dir_ino)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino)))?;
 
+    let intent_key = encode_ino_key(b"W/", req.dir_ino);
+    let Some(raw_intent) = kv.get(cfs.state_cf, &intent_key).await? else {
+        return Err(ZulufsError::Busy(format!(
+            "missing split intent for dir {:?} before commit",
+            req.dir_ino
+        )));
+    };
+    let intent: SplitIntentRecord = zulufs_common::decode_compact(&raw_intent)?;
+
     let expected_freeze = (
         req.shipped_partition.start_hash,
         req.shipped_partition.end_hash,
     );
-    if dm.frozen_subrange != Some(expected_freeze) || ts_ms >= dm.freeze_lease_expires_ms {
+    let geometry_valid = req.new_local_partition.owner_shard == self_shard
+        && req.new_local_partition.start_hash <= req.new_local_partition.end_hash
+        && req.shipped_partition.start_hash <= req.shipped_partition.end_hash
+        && req.new_local_partition.end_hash.checked_add(1)
+            == Some(req.shipped_partition.start_hash);
+    let intent_matches = intent.dir_ino == req.dir_ino
+        && ts_ms < intent.expires_at_ms
+        && (intent.freeze_start, intent.freeze_end) == expected_freeze
+        && intent.dest_shard == req.shipped_partition.owner_shard
+        && intent.shipped_epoch > 0
+        && req.shipped_partition.partition_epoch == intent.shipped_epoch
+        && req.new_local_partition.partition_epoch == intent.shipped_epoch;
+    if !geometry_valid
+        || !intent_matches
+        || dm.frozen_subrange != Some(expected_freeze)
+        || ts_ms >= dm.freeze_lease_expires_ms
+    {
         return Err(ZulufsError::Busy(format!(
             "split freeze lease expired or mismatched for dir {:?} before commit",
             req.dir_ino
@@ -391,6 +478,16 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
 
     let old_start = req.new_local_partition.start_hash;
     let old_end = req.shipped_partition.end_hash;
+    let has_old_partition = dm
+        .partitions
+        .iter()
+        .any(|p| p.owner_shard == self_shard && p.start_hash == old_start && p.end_hash == old_end);
+    if !has_old_partition {
+        return Err(ZulufsError::StaleDirPartitionEpoch {
+            expected: dm.max_partition_epoch().saturating_add(1),
+            actual: req.shipped_partition.partition_epoch,
+        });
+    }
 
     // Delete migrated local dentries atomically in the SAME KvWriteBatch.
     let mut removed = 0u64;
@@ -436,7 +533,6 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
 
     // Replace old range with [new_local_partition, shipped_partition] on home shard,
     // or shrink local range and enqueue `UpdateDirPartitionTable` outbox if remote!
-    let self_shard = fsm.config().home_shard;
     let mut counters_opt: Option<NamespaceCounters> = None;
     if self_shard == req.dir_ino.home_shard() {
         dm.partitions
@@ -520,40 +616,64 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
     dir_ino: InodeId,
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
-    if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
-        && dm.freeze_lease_expires_ms > 0
-        && ts_ms >= dm.freeze_lease_expires_ms
-    {
-        let intent_key = encode_ino_key(b"W/", dir_ino);
-        if let Some(raw_intent) = kv.get(cfs.state_cf, &intent_key).await?
-            && let Ok(intent) = zulufs_common::decode_compact::<SplitIntentRecord>(&raw_intent)
-        {
-            let shipped_epoch = if intent.shipped_epoch > 0 {
-                intent.shipped_epoch
-            } else {
-                dm.max_partition_epoch().saturating_add(1)
-            };
-            let mut counters = fsm.load_counters(kv, cfs).await?;
-            stage_outbox_item(
-                fsm.config().home_shard,
-                cfs,
-                batch,
-                &mut counters,
-                intent.dest_shard,
-                CrossShardOutboxOp::AbortPartitionSplit {
-                    dir_ino,
-                    start_hash: intent.freeze_start,
-                    end_hash: intent.freeze_end,
-                    shipped_epoch,
-                    restore_owner_shard: fsm.config().home_shard,
-                },
-            )?;
-            fsm.stage_counters(cfs, batch, &counters)?;
+    let self_shard = fsm.config().home_shard;
+    let intent_key = encode_ino_key(b"W/", dir_ino);
+    let raw_intent_opt = kv.get(cfs.state_cf, &intent_key).await?;
+    let decoded_intent = raw_intent_opt
+        .as_deref()
+        .and_then(|raw| zulufs_common::decode_compact::<SplitIntentRecord>(raw).ok());
+    let intent_expired = decoded_intent
+        .as_ref()
+        .is_some_and(|intent| ts_ms >= intent.expires_at_ms);
+
+    if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+        let dm_freeze_expired =
+            dm.freeze_lease_expires_ms > 0 && ts_ms >= dm.freeze_lease_expires_ms;
+        if dm_freeze_expired || intent_expired {
+            if let Some(intent) = decoded_intent {
+                let shipped_epoch = if intent.shipped_epoch > 0 {
+                    intent.shipped_epoch
+                } else {
+                    dm.max_partition_epoch().saturating_add(1)
+                };
+                for p in &mut dm.partitions {
+                    if p.owner_shard == self_shard
+                        && p.start_hash <= intent.freeze_start
+                        && p.end_hash >= intent.freeze_end
+                    {
+                        p.partition_epoch = p.partition_epoch.max(shipped_epoch);
+                    }
+                }
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                stage_outbox_item(
+                    self_shard,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    intent.dest_shard,
+                    CrossShardOutboxOp::AbortPartitionSplit {
+                        dir_ino,
+                        start_hash: intent.freeze_start,
+                        end_hash: intent.freeze_end,
+                        shipped_epoch,
+                        restore_owner_shard: self_shard,
+                    },
+                )?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+                batch.delete(cfs.state_cf, &intent_key);
+            } else if raw_intent_opt.is_some() {
+                batch.delete(cfs.state_cf, &intent_key);
+            }
+            dm.frozen_subrange = None;
+            if dm_freeze_expired {
+                dm.deleting = false;
+                dm.freeze_lease_expires_ms = 0;
+            } else if !dm.deleting {
+                dm.freeze_lease_expires_ms = 0;
+            }
+            fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
         }
-        dm.frozen_subrange = None;
-        dm.deleting = false;
-        dm.freeze_lease_expires_ms = 0;
-        fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+    } else if intent_expired {
         batch.delete(cfs.state_cf, &intent_key);
     }
     Ok(Vec::new())
@@ -600,9 +720,13 @@ pub(crate) async fn apply_unfreeze_partition<K: KvEngine + DirIndexStore>(
     batch: &mut K::Batch,
     req: UnfreezePartitionReq,
 ) -> Result<Vec<u8>> {
-    if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, req.dir_ino).await? {
+    if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, req.dir_ino).await?
+        && dm.deleting
+    {
         dm.deleting = false;
-        dm.freeze_lease_expires_ms = 0;
+        if dm.frozen_subrange.is_none() {
+            dm.freeze_lease_expires_ms = 0;
+        }
         fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
     }
     Ok(Vec::new())
