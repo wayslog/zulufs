@@ -983,7 +983,7 @@ fn track_grant_dedup_id(grant: &mut QuotaGrantRecord, gid: u64) -> bool {
     }
 }
 
-/// Bounds `pending_confirm_grant_ids` (`<= 128`) and `tracked_grant_dedup_ids` (`<= 256`) in FIFO
+/// Bounds `pending_confirm_grant_ids` (`<= 1024`) and `tracked_grant_dedup_ids` (`<= 256`) in FIFO
 /// order, deleting evicted `b"KG/{grant_id}"` keys from `state_cf` while NEVER evicting any ID
 /// still referenced by `pending_confirm_grant_ids` or `pending_ack_recalls`.
 fn prune_tracked_grant_dedup_ids<B: KvWriteBatch>(
@@ -1638,11 +1638,12 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 return Ok(Vec::new());
             }
             let self_shard = fsm.config().home_shard;
+            let is_home = self_shard == dir_ino.home_shard();
             let dm_opt = fsm.load_dir_meta(kv, cfs, dir_ino).await?;
             let mut newer_covered: Vec<(u16, u16)> = Vec::new();
             if let Some(ref dm) = dm_opt {
                 for p in &dm.partitions {
-                    if p.owner_shard == self_shard
+                    if (is_home || p.owner_shard == self_shard)
                         && p.partition_epoch > shipped_epoch
                         && p.start_hash <= end_hash
                         && p.end_hash >= start_hash
@@ -1748,10 +1749,9 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                     }
                 }
 
-                let is_home = self_shard == dir_ino.home_shard();
                 let mut rebuilt: Vec<zulufs_common::DirectoryPartitionRange> =
                     Vec::with_capacity(dm.partitions.len() + 2);
-                for p in dm.partitions.drain(..) {
+                for mut p in dm.partitions.drain(..) {
                     if p.owner_shard == self_shard
                         && p.partition_epoch <= shipped_epoch
                         && p.start_hash <= end_hash
@@ -1768,7 +1768,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                                 start_hash: p.start_hash.max(start_hash),
                                 end_hash: p.end_hash.min(end_hash),
                                 owner_shard: restore_owner_shard,
-                                partition_epoch: p.partition_epoch,
+                                partition_epoch: p.partition_epoch.max(shipped_epoch),
                             });
                         }
                         if p.end_hash > end_hash {
@@ -1776,6 +1776,16 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                             right.start_hash = end_hash + 1;
                             rebuilt.push(right);
                         }
+                    } else if is_home
+                        && restore_owner_shard != self_shard
+                        && p.owner_shard == restore_owner_shard
+                        && p.start_hash <= end_hash
+                        && p.end_hash >= start_hash
+                        && p.partition_epoch < shipped_epoch
+                    {
+                        p.partition_epoch = shipped_epoch;
+                        dm_changed = true;
+                        rebuilt.push(p);
                     } else {
                         rebuilt.push(p);
                     }

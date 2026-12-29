@@ -186,6 +186,13 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
             dm.max_partition_epoch().saturating_add(1)
         };
         prev_shipped_epoch = abort_epoch;
+        let abort_op = CrossShardOutboxOp::AbortPartitionSplit {
+            dir_ino: req.dir_ino,
+            start_hash: prev.freeze_start,
+            end_hash: prev.freeze_end,
+            shipped_epoch: abort_epoch,
+            restore_owner_shard: self_shard,
+        };
         let mut counters = fsm.load_counters(kv, cfs).await?;
         stage_outbox_item(
             self_shard,
@@ -193,14 +200,12 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
             batch,
             &mut counters,
             prev.dest_shard,
-            CrossShardOutboxOp::AbortPartitionSplit {
-                dir_ino: req.dir_ino,
-                start_hash: prev.freeze_start,
-                end_hash: prev.freeze_end,
-                shipped_epoch: abort_epoch,
-                restore_owner_shard: self_shard,
-            },
+            abort_op.clone(),
         )?;
+        let dir_home = req.dir_ino.home_shard();
+        if self_shard != dir_home && prev.dest_shard != dir_home {
+            stage_outbox_item(self_shard, cfs, batch, &mut counters, dir_home, abort_op)?;
+        }
         fsm.stage_counters(cfs, batch, &counters)?;
     }
 
@@ -421,6 +426,17 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             dm.quota_root_ino = effective_qroot;
         }
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
+        let next_fence = if is_dir_home
+            && ts_ms < dm.installing_expires_ms
+            && let Some((cur_s, cur_e)) = dm.installing_subrange
+        {
+            (
+                cur_s.min(req.partition.start_hash),
+                cur_e.max(req.partition.end_hash),
+            )
+        } else {
+            (req.partition.start_hash, req.partition.end_hash)
+        };
         if req.final_batch {
             activate_installed_partition(&mut dm, req.partition);
             if !aborted_ranges.is_empty() {
@@ -435,9 +451,10 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 }
             }
             if is_dir_home {
-                // Keep `[start_hash..=end_hash]` fenced on `dir_ino.home_shard()` until
-                // `source_shard` commits `CommitPartitionSplit` and delivers `UpdateDirPartitionTable`.
-                dm.installing_subrange = Some((req.partition.start_hash, req.partition.end_hash));
+                // Keep `[start_hash..=end_hash]` (unioned with any active `installing_subrange`
+                // fence bounds) fenced on `dir_ino.home_shard()` until `source_shard` commits
+                // `CommitPartitionSplit` and delivers `UpdateDirPartitionTable`.
+                dm.installing_subrange = Some(next_fence);
                 dm.installing_expires_ms = ts_ms.saturating_add(30_000);
             } else if dm.installing_subrange
                 == Some((req.partition.start_hash, req.partition.end_hash))
@@ -446,7 +463,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 dm.installing_expires_ms = 0;
             }
         } else {
-            dm.installing_subrange = Some((req.partition.start_hash, req.partition.end_hash));
+            dm.installing_subrange = Some(next_fence);
             dm.installing_expires_ms = ts_ms.saturating_add(30_000);
         }
         fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
@@ -916,6 +933,13 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
                         p.partition_epoch = p.partition_epoch.max(shipped_epoch);
                     }
                 }
+                let abort_op = CrossShardOutboxOp::AbortPartitionSplit {
+                    dir_ino,
+                    start_hash: intent.freeze_start,
+                    end_hash: intent.freeze_end,
+                    shipped_epoch,
+                    restore_owner_shard: self_shard,
+                };
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 stage_outbox_item(
                     self_shard,
@@ -923,14 +947,12 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
                     batch,
                     &mut counters,
                     intent.dest_shard,
-                    CrossShardOutboxOp::AbortPartitionSplit {
-                        dir_ino,
-                        start_hash: intent.freeze_start,
-                        end_hash: intent.freeze_end,
-                        shipped_epoch,
-                        restore_owner_shard: self_shard,
-                    },
+                    abort_op.clone(),
                 )?;
+                let dir_home = dir_ino.home_shard();
+                if self_shard != dir_home && intent.dest_shard != dir_home {
+                    stage_outbox_item(self_shard, cfs, batch, &mut counters, dir_home, abort_op)?;
+                }
                 fsm.stage_counters(cfs, batch, &counters)?;
                 batch.delete(cfs.state_cf, &intent_key);
             } else if raw_intent_opt.is_some() {
@@ -948,6 +970,13 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
     } else if intent_expired {
         if let Some(intent) = decoded_intent {
             let shipped_epoch = intent.shipped_epoch.max(1);
+            let abort_op = CrossShardOutboxOp::AbortPartitionSplit {
+                dir_ino,
+                start_hash: intent.freeze_start,
+                end_hash: intent.freeze_end,
+                shipped_epoch,
+                restore_owner_shard: self_shard,
+            };
             let mut counters = fsm.load_counters(kv, cfs).await?;
             stage_outbox_item(
                 self_shard,
@@ -955,14 +984,12 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
                 batch,
                 &mut counters,
                 intent.dest_shard,
-                CrossShardOutboxOp::AbortPartitionSplit {
-                    dir_ino,
-                    start_hash: intent.freeze_start,
-                    end_hash: intent.freeze_end,
-                    shipped_epoch,
-                    restore_owner_shard: self_shard,
-                },
+                abort_op.clone(),
             )?;
+            let dir_home = dir_ino.home_shard();
+            if self_shard != dir_home && intent.dest_shard != dir_home {
+                stage_outbox_item(self_shard, cfs, batch, &mut counters, dir_home, abort_op)?;
+            }
             fsm.stage_counters(cfs, batch, &counters)?;
         }
         batch.delete(cfs.state_cf, &intent_key);

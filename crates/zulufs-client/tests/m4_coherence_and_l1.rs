@@ -712,3 +712,262 @@ async fn negative_dentry_tracks_per_shard_epochs_across_unbalanced_3_way_split()
     client.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nonhome_cascading_split_abort_syncs_home_epoch_for_client_readdir_lookup_cache_and_rmdir()
+{
+    use zulufs_common::{
+        DirectoryPartitionRange, FreezeSubrangeReq, GetDirMetaReq, HomeShardId,
+        InstallPartitionEntriesReq, SplitDirSubrangeReq, dir_name_hash16,
+    };
+    use zulufs_meta::NamespaceConfig;
+
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            shards: vec![HomeShardId(0), HomeShardId(1), HomeShardId(2)],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            ..Default::default()
+        },
+        meta_kv,
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.unwrap();
+    for _ in 0..80 {
+        if meta.placement().is_leader()
+            && [HomeShardId(0), HomeShardId(1), HomeShardId(2)]
+                .iter()
+                .all(|&sh| meta.namespace_shard(sh).unwrap().is_leader())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.unwrap();
+    for sh in [HomeShardId(0), HomeShardId(1), HomeShardId(2)] {
+        meta.namespace_shard(sh)
+            .unwrap()
+            .ensure_shard_registered_once()
+            .await
+            .unwrap();
+    }
+    let s0 = meta.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = meta.namespace_shard(HomeShardId(1)).unwrap();
+    let s2 = meta.namespace_shard(HomeShardId(2)).unwrap();
+
+    let mut ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    ccfg.negative_dentry_ttl = Duration::from_secs(30);
+    let client = ZulufsClient::connect(ccfg).await.unwrap();
+
+    let dir_name = "cascading_abort_epoch_sync";
+    let dir = client
+        .mkdir(InodeId::ROOT, dir_name, 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    assert_eq!(dir.home_shard(), HomeShardId(0));
+
+    // Split `[0x8000..=0xFFFF]` -> `Shard 1` (`epoch = 2`).
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+
+    let file_s0 = (0u32..)
+        .map(|i| format!("live_s0_{i}.txt"))
+        .find(|n| dir_name_hash16(n.as_bytes()) < 0x8000)
+        .unwrap();
+    let file_s1 = (0u32..)
+        .map(|i| format!("live_s1_{i}.txt"))
+        .find(|n| dir_name_hash16(n.as_bytes()) >= 0xC000)
+        .unwrap();
+    let miss_s0 = (0u32..)
+        .map(|i| format!("neg_s0_{i}.so"))
+        .find(|n| dir_name_hash16(n.as_bytes()) < 0x8000)
+        .unwrap();
+    let miss_s1 = (0u32..)
+        .map(|i| format!("neg_s1_{i}.so"))
+        .find(|n| {
+            let h = dir_name_hash16(n.as_bytes());
+            (0x8000..0xC000).contains(&h)
+        })
+        .unwrap();
+
+    let (h0, _a0) = client.create(dir, &file_s0, 0o644, None).await.unwrap();
+    client.close(&h0).await.unwrap();
+    let (h1, _a1) = client.create(dir, &file_s1, 0o644, None).await.unwrap();
+    client.close(&h1).await.unwrap();
+
+    // Case A: Non-home `Shard 1` freezes `[0xC000..=0xFFFF]` -> `Shard 2` (`dest != home_shard`),
+    // installs entries onto `Shard 2`, then aborts via `ExpireSplitFreeze`.
+    let fdm1 = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(2),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    let shipped_ep1 = fdm1.max_partition_epoch() + 1;
+    s2.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: dir,
+        parent_ino: InodeId::ROOT,
+        partition: DirectoryPartitionRange::new(0xC000, 0xFFFF, HomeShardId(2), shipped_ep1)
+            .unwrap(),
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let _ = s1.sweep_expired_freezes_and_trash().await.unwrap();
+
+    assert!(
+        s2.get_dir_meta(GetDirMetaReq { dir_ino: dir })
+            .await
+            .is_err(),
+        "aborted destination Shard 2 DirMeta must be removed"
+    );
+    let dm_home_a = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let dm_s1_a = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let home_s1_part_a = dm_home_a
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(1))
+        .copied()
+        .unwrap();
+    let s1_local_part_a = dm_s1_a
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(1))
+        .copied()
+        .unwrap();
+    assert_eq!(
+        home_s1_part_a, s1_local_part_a,
+        "home_shard and non-home Shard 1 must converge on identical partition_epoch after cascading abort"
+    );
+    assert_eq!(home_s1_part_a.partition_epoch, shipped_ep1);
+
+    // `ZulufsClient::readdir` must immediately succeed without epoch-mismatch retry exhaustion!
+    client.router().invalidate_dir_meta(dir);
+    let rd_a = client.readdir(dir, None, 64).await.unwrap();
+    assert_eq!(rd_a.entries.len(), 2);
+
+    // Negative dentry lookups on both `Shard 0` and `Shard 1` must remain cached across `getattr` + `readdir`!
+    assert!(matches!(
+        client.lookup(dir, &miss_s0).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    assert!(matches!(
+        client.lookup(dir, &miss_s1).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    let _ = client.getattr(dir).await.unwrap();
+    let _ = client.readdir(dir, None, 64).await.unwrap();
+    let rpcs_before_neg = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    for _ in 0..3 {
+        assert!(matches!(
+            client.lookup(dir, &miss_s0).await,
+            Err(ZulufsError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            client.lookup(dir, &miss_s1).await,
+            Err(ZulufsError::EntryNotFound(_))
+        ));
+    }
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_before_neg,
+        "synchronized partition_epoch on home_shard must preserve client negative-dentry cache"
+    );
+
+    // Case B: Unswept `expired_prev_intent` (`Shard 1 -> Shard 2`) overwritten by a second
+    // `FreezeSubrange` (`Shard 1 -> Shard 0` without `final_batch = true`), which also expires!
+    let _ = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(2),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    // Overwrite expired `b"W/"` directly via a new `FreezeSubrange` targeting `HomeShardId(0)`
+    // without installing `final_batch` on `Shard 0`, then expire & sweep `Shard 1`!
+    let fdm2 = s1
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: dir,
+            freeze_start: 0xC000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(0),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    let shipped_ep2 = fdm2.max_partition_epoch() + 1;
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let _ = s1.sweep_expired_freezes_and_trash().await.unwrap();
+
+    let dm_home_b = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let dm_s1_b = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    let home_s1_part_b = dm_home_b
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(1))
+        .copied()
+        .unwrap();
+    let s1_local_part_b = dm_s1_b
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(1))
+        .copied()
+        .unwrap();
+    assert_eq!(home_s1_part_b, s1_local_part_b);
+    assert_eq!(home_s1_part_b.partition_epoch, shipped_ep2);
+
+    let rd_b = client.readdir(dir, None, 64).await.unwrap();
+    assert_eq!(rd_b.entries.len(), 2);
+
+    // Unlink both entries and verify split-directory `rmdir` (`FreezeEmptyPartition`) succeeds cleanly!
+    client.unlink(dir, &file_s0).await.unwrap();
+    client.unlink(dir, &file_s1).await.unwrap();
+    client
+        .rmdir(InodeId::ROOT, dir_name)
+        .await
+        .expect("split-directory rmdir must succeed after non-home cascading split aborts");
+
+    client.shutdown();
+    meta.shutdown().await;
+}
