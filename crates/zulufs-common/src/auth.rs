@@ -429,6 +429,26 @@ pub fn derive_target_node_key(
     mac.finalize()
 }
 
+/// Derives the domain-separated coordinator-to-target retirement-fence `HMAC-SHA256` key from a
+/// target's per-target admission key (ensuring `Target -> Meta` admission frames and `Meta -> Target`
+/// `StorageFenceChainRead` frames use strictly distinct keys and roles).
+pub fn derive_target_fence_key_from_admission_key(admission_key: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(admission_key, b"zulufs-coordinator-fence-key-v1")
+}
+
+/// Derives the coordinator-to-target retirement-fence `HMAC-SHA256` key binding
+/// `(target_id, host_id, rack_id, endpoint)` to the cluster's `node_secret`.
+pub fn derive_target_fence_key(
+    node_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> [u8; 32] {
+    let admission_key = derive_target_node_key(node_secret, target_id, host_id, rack_id, endpoint);
+    derive_target_fence_key_from_admission_key(&admission_key)
+}
+
 /// Formats an operator-issued per-target admission token (`zulufs-target-v1:<64-hex>`).
 pub fn format_target_node_token(
     node_secret: &[u8; 32],
@@ -467,6 +487,9 @@ pub enum ControlAuthRole {
     OperatorAdmin = 3,
     /// Protected break-glass operator credential required for destructive overrides (`drain --force`, `decommission`).
     BreakGlassAdmin = 4,
+    /// Cluster coordinator authenticating a per-chain retirement fence (`StorageFenceChainRead`)
+    /// using the target's domain-separated [`derive_target_fence_key`].
+    CoordinatorFence = 5,
 }
 
 impl ControlAuthRole {
@@ -476,6 +499,7 @@ impl ControlAuthRole {
             2 => Some(Self::ClusterNode),
             3 => Some(Self::OperatorAdmin),
             4 => Some(Self::BreakGlassAdmin),
+            5 => Some(Self::CoordinatorFence),
             _ => None,
         }
     }

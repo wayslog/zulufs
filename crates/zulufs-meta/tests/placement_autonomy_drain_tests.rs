@@ -1541,11 +1541,64 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     );
     assert!(without_init.is_err());
 
+    // Stage 1 (`withhold_lease: false`): pending fence is verifiable for `StorageFenceChainRead`,
+    // while target-wide lease renewal is NOT withheld yet and `via_lease_expiry` confirmation is barred!
     fsm.apply_cmd_for_test(
         PlacementCmd::InitiateChainMemberRetirement {
             chain_id: test_cid,
             target_id: test_retiring,
             expected_chain_epoch: ep_4b,
+            revoke_target_lease: false,
+            withhold_lease: false,
+        },
+        4_800,
+    )
+    .unwrap();
+    assert_eq!(
+        fsm.snapshot_state()
+            .ext
+            .verify_pending_retirement_fence(test_cid, test_retiring, 1, ep_4b),
+        None,
+        "mismatched boot_instance_id must never authorize a pending retirement fence"
+    );
+    assert_eq!(
+        fsm.snapshot_state().ext.verify_pending_retirement_fence(
+            test_cid,
+            test_retiring,
+            10,
+            ep_4b
+        ),
+        Some((ep_4b, false))
+    );
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .has_unconfirmed_retirement(test_retiring),
+        "fast-path pending retirement must not withhold target-wide lease for sibling chains"
+    );
+    assert!(
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ConfirmChainMemberRetirement {
+                chain_id: test_cid,
+                target_id: test_retiring,
+                boot_instance_id: 1,
+                fenced_up_to_epoch: ep_4b,
+                via_lease_expiry: true,
+            },
+            8_000,
+        )
+        .is_err(),
+        "via_lease_expiry confirmation must fail unless withhold_lease was committed"
+    );
+
+    // Stage 2 (`withhold_lease: true` at t=5_000): stamps `initiated_ts_ms = 5_000` and withholds lease!
+    fsm.apply_cmd_for_test(
+        PlacementCmd::InitiateChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            expected_chain_epoch: ep_4b,
+            revoke_target_lease: false,
+            withhold_lease: true,
         },
         5_000,
     )
@@ -1556,7 +1609,7 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
             .has_unconfirmed_retirement(test_retiring)
     );
 
-    // Premature confirmation (`elapsed = 2_499 ms < 2_500 ms target_grace_ms`) MUST be rejected!
+    // Premature confirmation (`elapsed = 2_499 ms < 2_500 ms target_grace_ms` from t=5_000, NOT t=4_800!) MUST be rejected!
     let too_early = fsm.apply_cmd_for_test(
         PlacementCmd::ConfirmChainMemberRetirement {
             chain_id: test_cid,
@@ -1569,8 +1622,24 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     );
     assert!(
         matches!(too_early, Err(ZulufsError::LockConflict(_))),
-        "lease-expiry barrier must block until full target_grace_ms elapses: {too_early:?}"
+        "lease-expiry barrier must block until full target_grace_ms elapses after withhold_lease=true: {too_early:?}"
     );
+
+    // Bounded epoch check: forged `u64::MAX` confirmation MUST be rejected!
+    let unbounded_confirm = fsm.apply_cmd_for_test(
+        PlacementCmd::ConfirmChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: test_retiring,
+            boot_instance_id: 1,
+            fenced_up_to_epoch: zulufs_common::ChainEpoch(u64::MAX),
+            via_lease_expiry: false,
+        },
+        7_500,
+    );
+    assert!(matches!(
+        unbounded_confirm,
+        Err(ZulufsError::StaleChainEpoch { .. })
+    ));
 
     // At `elapsed = 2_500 ms`, confirmation succeeds and `PromoteTailLearner` opens `ep_4b + 1`!
     fsm.apply_cmd_for_test(

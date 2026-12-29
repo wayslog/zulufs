@@ -754,4 +754,32 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         ),
         Err(ZulufsError::PermissionDenied(_))
     ));
+
+    // 5. Domain separation between TargetNode admission keys and CoordinatorFence keys (`PRRT_kwDOWc4Yj87J-oes`).
+    assert_eq!(
+        ControlAuthRole::from_u8(5),
+        Some(ControlAuthRole::CoordinatorFence)
+    );
+    let admission_key = zulufs_common::derive_target_node_key(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let fence_key = zulufs_common::derive_target_fence_key(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_ne!(
+        admission_key, fence_key,
+        "CoordinatorFence key must be cryptographically domain-separated from TargetNode admission key"
+    );
+    assert_eq!(
+        fence_key,
+        zulufs_common::derive_target_fence_key_from_admission_key(&admission_key)
+    );
 }

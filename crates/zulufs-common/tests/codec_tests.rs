@@ -876,4 +876,26 @@ fn enroll_target_and_storage_fence_chain_read_compact_codec_roundtrips() {
     let fence_resp_dec: StorageFenceChainReadResp =
         decode_compact(&encode_compact(&fence_resp).unwrap()).unwrap();
     assert_eq!(fence_resp_dec, fence_resp);
+
+    assert_eq!(
+        RpcOpCode::from_u16(0x0226),
+        Some(RpcOpCode::PlacementVerifyRetirementFence)
+    );
+    let ver_req = zulufs_common::VerifyRetirementFenceReq {
+        chain_id: ChainId(2),
+        target_id: TargetId(3),
+        boot_instance_id: 103,
+    };
+    let ver_req_dec: zulufs_common::VerifyRetirementFenceReq =
+        decode_compact(&encode_compact(&ver_req).unwrap()).unwrap();
+    assert_eq!(ver_req_dec, ver_req);
+
+    let ver_resp = zulufs_common::VerifyRetirementFenceResp {
+        authorized: true,
+        fenced_up_to_epoch: ChainEpoch(9),
+        revoke_target_lease: false,
+    };
+    let ver_resp_dec: zulufs_common::VerifyRetirementFenceResp =
+        decode_compact(&encode_compact(&ver_resp).unwrap()).unwrap();
+    assert_eq!(ver_resp_dec, ver_resp);
 }

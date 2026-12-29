@@ -84,6 +84,8 @@ pub enum PlacementCmd {
         chain_id: ChainId,
         target_id: TargetId,
         expected_chain_epoch: ChainEpoch,
+        revoke_target_lease: bool,
+        withhold_lease: bool,
     },
     ConfirmChainMemberRetirement {
         chain_id: ChainId,

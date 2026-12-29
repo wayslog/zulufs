@@ -42,6 +42,7 @@ pub enum RpcOpCode {
     PlacementGetDrainStatus = 0x0223,
     PlacementGetClusterStatus = 0x0224,
     PlacementEnrollTarget = 0x0225,
+    PlacementVerifyRetirementFence = 0x0226,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -149,6 +150,7 @@ impl RpcOpCode {
             0x0223 => Some(Self::PlacementGetDrainStatus),
             0x0224 => Some(Self::PlacementGetClusterStatus),
             0x0225 => Some(Self::PlacementEnrollTarget),
+            0x0226 => Some(Self::PlacementVerifyRetirementFence),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -2125,4 +2127,21 @@ pub struct StorageFenceChainReadResp {
     pub target_id: TargetId,
     pub boot_instance_id: u64,
     pub fenced_up_to_epoch: ChainEpoch,
+}
+
+/// Queries linearizable `PlacementGroup` Leader confirmation that `(chain_id, target_id, boot_instance_id)`
+/// currently has a quorum-committed pending retirement fence (`0x0226`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRetirementFenceReq {
+    pub chain_id: ChainId,
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+}
+
+/// Authoritative pending-retirement verification response returned by `PlacementVerifyRetirementFence` (`0x0226`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRetirementFenceResp {
+    pub authorized: bool,
+    pub fenced_up_to_epoch: ChainEpoch,
+    pub revoke_target_lease: bool,
 }

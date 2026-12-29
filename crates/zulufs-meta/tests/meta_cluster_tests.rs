@@ -20,7 +20,7 @@ use zulufs_common::{
     InodeId, LookupReq, MkdirReq, PromoteTailLearnerReq, RackId, RecordChunkStripeOverrideReq,
     RegisterTargetReq, RpcOpCode, StorageFenceChainReadReq, StorageFenceChainReadResp,
     TargetHeartbeatReq, TargetId, UnlinkReq, UnsupportedOpKind, WIRE_FLAG_HAS_AUTH_ENVELOPE,
-    ZulufsError, current_wall_ms, default_node_auth_secret, derive_target_node_key,
+    ZulufsError, current_wall_ms, default_node_auth_secret, derive_target_fence_key,
     open_authenticated_payload,
 };
 use zulufs_kv::{KvEngine, MemoryEngine, RocksDbConfig, RocksDbEngine};
@@ -45,7 +45,7 @@ impl RpcHandler for MockFenceHandler {
             assert_eq!(ctx.header.op_code, RpcOpCode::StorageFenceChainRead as u16);
             assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
             let ep = self.endpoint_cell.read().clone();
-            let key = derive_target_node_key(
+            let key = derive_target_fence_key(
                 &default_node_auth_secret(),
                 self.target_id,
                 self.host_id,
@@ -58,11 +58,11 @@ impl RpcHandler for MockFenceHandler {
                 current_wall_ms(),
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |r, _| {
-                    assert_eq!(r, ControlAuthRole::TargetNode);
+                    assert_eq!(r, ControlAuthRole::CoordinatorFence);
                     Ok(key)
                 },
             )?;
-            assert_eq!(role, ControlAuthRole::TargetNode);
+            assert_eq!(role, ControlAuthRole::CoordinatorFence);
             let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
             assert_eq!(req.target_id, self.target_id);
             let resp = StorageFenceChainReadResp {

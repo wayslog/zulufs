@@ -1021,11 +1021,9 @@ impl PlacementFsm {
                     ))
                 })?;
                 if st.ext.is_draining_or_drained(learner)
-                    || st
-                        .ext
-                        .healing_plans
-                        .get(&req.chain_id.0)
-                        .is_some_and(|p| p.learner_target != learner)
+                    || st.ext.healing_plans.get(&req.chain_id.0).is_some_and(|p| {
+                        p.learner_target != learner || p.replace_member != req.replace_member
+                    })
                     || st
                         .fault
                         .chain_pivots
@@ -1033,8 +1031,8 @@ impl PlacementFsm {
                         .is_some_and(|pv| pv.standby_replacement == Some(learner))
                 {
                     return Err(ZulufsError::InvalidArgument(format!(
-                        "tail learner {:?} authority on {:?} was revoked",
-                        learner, req.chain_id
+                        "tail learner {:?} / replace_member {:?} authority on {:?} was revoked or mismatched",
+                        learner, req.replace_member, req.chain_id
                     )));
                 }
                 // A-P0-1: Refuse promoting a `TailLearner` into a `0`-active-member chain so a
@@ -1400,6 +1398,8 @@ impl PlacementFsm {
                 chain_id,
                 target_id,
                 expected_chain_epoch,
+                revoke_target_lease,
+                withhold_lease,
             } => {
                 let chain = st.chain_table.chains.get(&chain_id).ok_or_else(|| {
                     ZulufsError::EntryNotFound(format!("chain {chain_id:?} not found"))
@@ -1410,30 +1410,65 @@ impl PlacementFsm {
                         actual: expected_chain_epoch,
                     });
                 }
+                if !chain.members.contains(&target_id) {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "target {target_id:?} is not an active member of {chain_id:?}"
+                    )));
+                }
+                if !revoke_target_lease {
+                    let learner = chain.tail_learner.ok_or_else(|| {
+                        ZulufsError::InvalidArgument(format!(
+                            "per-chain retirement on {chain_id:?} requires an active tail_learner"
+                        ))
+                    })?;
+                    if let Some(plan) = st.ext.healing_plans.get(&chain_id.0)
+                        && (plan.learner_target != learner || plan.replace_member != target_id)
+                    {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "per-chain retirement target {target_id:?} mismatches healing plan on {chain_id:?}"
+                        )));
+                    }
+                }
                 let info = st.chain_table.targets.get(&target_id).ok_or_else(|| {
                     ZulufsError::EntryNotFound(format!("target {target_id:?} not found"))
                 })?;
-                let needs_insert = match st.ext.fenced_retiring_members.get(&chain_id.0) {
-                    Some(existing) => {
-                        existing.target_id != target_id
-                            || existing.boot_instance_id != info.boot_instance_id
-                            || existing.fenced_up_to_epoch < expected_chain_epoch
-                    }
-                    None => true,
-                };
-                if needs_insert {
-                    st.ext.fenced_retiring_members.insert(
-                        chain_id.0,
+                let next_fence = match st.ext.fenced_retiring_members.get(&chain_id.0).copied() {
+                    Some(existing)
+                        if existing.target_id == target_id
+                            && existing.boot_instance_id == info.boot_instance_id
+                            && existing.fenced_up_to_epoch == expected_chain_epoch =>
+                    {
+                        let newly_withheld = withhold_lease && !existing.withhold_lease;
                         ChainRetirementFence {
                             chain_id,
                             target_id,
                             boot_instance_id: info.boot_instance_id,
                             fenced_up_to_epoch: expected_chain_epoch,
-                            confirmed: false,
-                            initiated_ts_ms: proposed_ts_ms,
-                        },
-                    );
-                }
+                            revoke_target_lease: existing.revoke_target_lease
+                                || revoke_target_lease,
+                            withhold_lease: existing.withhold_lease || withhold_lease,
+                            confirmed: existing.confirmed,
+                            initiated_ts_ms: if newly_withheld {
+                                proposed_ts_ms
+                            } else {
+                                existing.initiated_ts_ms
+                            },
+                        }
+                    }
+                    _ => ChainRetirementFence {
+                        chain_id,
+                        target_id,
+                        boot_instance_id: info.boot_instance_id,
+                        fenced_up_to_epoch: expected_chain_epoch,
+                        revoke_target_lease,
+                        withhold_lease,
+                        confirmed: false,
+                        initiated_ts_ms: proposed_ts_ms,
+                    },
+                };
+                st.ext
+                    .fenced_retiring_members
+                    .insert(chain_id.0, next_fence);
                 Ok((Vec::new(), None))
             }
             PlacementCmd::ConfirmChainMemberRetirement {
@@ -1446,7 +1481,7 @@ impl PlacementFsm {
                 let chain = st.chain_table.chains.get(&chain_id).ok_or_else(|| {
                     ZulufsError::EntryNotFound(format!("chain {chain_id:?} not found"))
                 })?;
-                if fenced_up_to_epoch < chain.chain_epoch {
+                if fenced_up_to_epoch != chain.chain_epoch {
                     return Err(ZulufsError::StaleChainEpoch {
                         expected: chain.chain_epoch,
                         actual: fenced_up_to_epoch,
@@ -1467,10 +1502,11 @@ impl PlacementFsm {
                             ))
                         })?;
                     if existing.target_id != target_id
-                        || existing.fenced_up_to_epoch < chain.chain_epoch
+                        || existing.fenced_up_to_epoch != chain.chain_epoch
+                        || !existing.withhold_lease
                     {
                         return Err(ZulufsError::InvalidArgument(format!(
-                            "retirement barrier target/epoch mismatch on {chain_id:?}"
+                            "retirement barrier target/epoch/withhold mismatch on {chain_id:?}"
                         )));
                     }
                     let elapsed_ms = proposed_ts_ms.saturating_sub(existing.initiated_ts_ms);
@@ -1486,7 +1522,9 @@ impl PlacementFsm {
                             chain_id,
                             target_id,
                             boot_instance_id: info.boot_instance_id,
-                            fenced_up_to_epoch: existing.fenced_up_to_epoch.max(fenced_up_to_epoch),
+                            fenced_up_to_epoch: chain.chain_epoch,
+                            revoke_target_lease: existing.revoke_target_lease,
+                            withhold_lease: existing.withhold_lease,
                             confirmed: true,
                             initiated_ts_ms: existing.initiated_ts_ms,
                         },
@@ -1498,6 +1536,21 @@ impl PlacementFsm {
                             actual: ChainEpoch(boot_instance_id),
                         });
                     }
+                    let prev = st.ext.fenced_retiring_members.get(&chain_id.0).copied();
+                    let (revoke_lease, withhold, init_ts) = match prev {
+                        Some(ex)
+                            if ex.target_id == target_id
+                                && ex.boot_instance_id == boot_instance_id
+                                && ex.fenced_up_to_epoch == fenced_up_to_epoch =>
+                        {
+                            (
+                                ex.revoke_target_lease,
+                                ex.withhold_lease,
+                                ex.initiated_ts_ms,
+                            )
+                        }
+                        _ => (false, false, proposed_ts_ms),
+                    };
                     st.ext.fenced_retiring_members.insert(
                         chain_id.0,
                         ChainRetirementFence {
@@ -1505,8 +1558,10 @@ impl PlacementFsm {
                             target_id,
                             boot_instance_id,
                             fenced_up_to_epoch,
+                            revoke_target_lease: revoke_lease,
+                            withhold_lease: withhold,
                             confirmed: true,
-                            initiated_ts_ms: proposed_ts_ms,
+                            initiated_ts_ms: init_ts,
                         },
                     );
                 }

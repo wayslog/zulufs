@@ -71,6 +71,8 @@ pub struct ChainRetirementFence {
     pub target_id: TargetId,
     pub boot_instance_id: u64,
     pub fenced_up_to_epoch: ChainEpoch,
+    pub revoke_target_lease: bool,
+    pub withhold_lease: bool,
     pub confirmed: bool,
     pub initiated_ts_ms: u64,
 }
@@ -137,12 +139,32 @@ impl PlacementExtState {
         }
     }
 
-    /// Returns `true` if `target_id` currently has an unconfirmed per-chain retirement barrier
-    /// (requiring the coordinator to withhold lease renewal until retirement is confirmed).
+    /// Returns `true` if `target_id` currently has an unconfirmed retirement barrier requiring
+    /// target-wide lease renewal withholding (`withhold_lease && !confirmed`).
     pub fn has_unconfirmed_retirement(&self, target_id: TargetId) -> bool {
         self.fenced_retiring_members
             .values()
-            .any(|f| f.target_id == target_id && !f.confirmed)
+            .any(|f| f.target_id == target_id && f.withhold_lease && !f.confirmed)
+    }
+
+    /// Verifies whether `target_id` at `boot_instance_id` has an active quorum-committed retirement
+    /// fence on `chain_id` at exact `chain_epoch`, returning `Some((fenced_up_to_epoch, revoke_target_lease))`.
+    pub fn verify_pending_retirement_fence(
+        &self,
+        chain_id: ChainId,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        chain_epoch: ChainEpoch,
+    ) -> Option<(ChainEpoch, bool)> {
+        let f = self.fenced_retiring_members.get(&chain_id.0)?;
+        if f.target_id == target_id
+            && f.boot_instance_id == boot_instance_id
+            && f.fenced_up_to_epoch == chain_epoch
+        {
+            Some((f.fenced_up_to_epoch, f.revoke_target_lease))
+        } else {
+            None
+        }
     }
 
     /// Returns `true` when `target_id` at `boot_instance_id` has a confirmed read-retirement fence
@@ -1395,7 +1417,14 @@ pub fn reconcile_healing_and_drains_in_state(
         st.chain_table
             .chains
             .get(&ChainId(raw_cid))
-            .is_some_and(|c| c.members.contains(&f.target_id) && c.tail_learner.is_some())
+            .is_some_and(|c| {
+                c.members.contains(&f.target_id)
+                    && c.chain_epoch == f.fenced_up_to_epoch
+                    && (c.tail_learner.is_some()
+                        || (f.revoke_target_lease
+                            && proposed_ts_ms.saturating_sub(f.initiated_ts_ms)
+                                <= cfg.target_grace_ms.saturating_mul(4).max(10_000)))
+            })
     });
     if st.ext.fenced_retiring_members.len() != before_fences {
         mutated = true;

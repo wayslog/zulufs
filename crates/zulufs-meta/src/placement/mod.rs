@@ -24,8 +24,9 @@ use zulufs_common::{
     ReportHealthAndWitnessResp, Result, RpcOpCode, StartTargetDrainReq, StorageFenceChainReadReq,
     StorageFenceChainReadResp, TargetDrainStatusResp, TargetHeartbeatReq, TargetHeartbeatResp,
     TargetId, TargetInfo, TargetState, TryPivotRebuildReq, TryPivotRebuildResp,
-    WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms,
-    default_node_auth_secret, derive_target_node_key, seal_authenticated_payload,
+    VerifyRetirementFenceReq, VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms, default_node_auth_secret,
+    derive_target_fence_key, seal_authenticated_payload,
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
@@ -254,7 +255,7 @@ impl PlacementService {
             revoke_target_lease,
         };
         let inner = zulufs_common::encode_compact(&req)?;
-        let target_key = derive_target_node_key(
+        let fence_key = derive_target_fence_key(
             &self.node_secret,
             info.target_id,
             info.host_id,
@@ -262,8 +263,8 @@ impl PlacementService {
             &info.endpoint,
         );
         let sealed = seal_authenticated_payload(
-            ControlAuthRole::TargetNode,
-            &target_key,
+            ControlAuthRole::CoordinatorFence,
+            &fence_key,
             RpcOpCode::StorageFenceChainRead as u16,
             current_wall_ms(),
             &inner,
@@ -279,7 +280,7 @@ impl PlacementService {
         );
         let ep = EndpointAddr::from(info.endpoint.as_str());
         let resp_bytes = tokio::time::timeout(
-            Duration::from_millis(250),
+            Duration::from_millis(400),
             self.transport.call_rpc(&ep, hdr, Bytes::from(sealed)),
         )
         .await
@@ -290,6 +291,39 @@ impl PlacementService {
             ))
         })??;
         zulufs_common::decode_compact(&resp_bytes)
+    }
+
+    /// Verifies linearizably on `PlacementGroup` Leader whether `(chain_id, target_id, boot_instance_id)`
+    /// has a quorum-committed pending retirement fence at the chain's current `chain_epoch`.
+    pub async fn verify_retirement_fence(
+        &self,
+        req: VerifyRetirementFenceReq,
+    ) -> Result<VerifyRetirementFenceResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let st = self.fsm.snapshot_state();
+        let auth_info = st.chain_table.chains.get(&req.chain_id).and_then(|chain| {
+            if !chain.members.contains(&req.target_id) {
+                return None;
+            }
+            st.ext.verify_pending_retirement_fence(
+                req.chain_id,
+                req.target_id,
+                req.boot_instance_id,
+                chain.chain_epoch,
+            )
+        });
+        match auth_info {
+            Some((fenced_up_to_epoch, revoke_target_lease)) => Ok(VerifyRetirementFenceResp {
+                authorized: true,
+                fenced_up_to_epoch,
+                revoke_target_lease,
+            }),
+            None => Ok(VerifyRetirementFenceResp {
+                authorized: false,
+                fenced_up_to_epoch: ChainEpoch(0),
+                revoke_target_lease: false,
+            }),
+        }
     }
 
     pub async fn register_target(&self, req: RegisterTargetReq) -> Result<RegisterTargetResp> {
@@ -550,9 +584,10 @@ impl PlacementService {
         zulufs_common::decode_compact(&raw)
     }
 
-    /// Promotes an in-sync `TailLearner` to full chain member ONLY after fencing `req.replace_member`
-    /// out of `Read-Any` at the pre-promotion `ChainEpoch` via `StorageFenceChainRead` (`< 1 ms` fast
-    /// path) or a full `target_grace_ms` lease-expiry barrier with Raft-persisted lease withholding.
+    /// Promotes an in-sync `TailLearner` to full chain member ONLY after recording an authoritative
+    /// pending retirement fence in Raft and fencing `req.replace_member` out of `Read-Any` at the
+    /// pre-promotion `ChainEpoch` via `StorageFenceChainRead` (`< 1 ms` fast path) or a full
+    /// `target_grace_ms` lease-expiry barrier with Raft-persisted lease withholding.
     pub async fn promote_tail_learner(
         &self,
         req: PromoteTailLearnerReq,
@@ -578,6 +613,14 @@ impl PlacementService {
                     req.chain_id
                 ))
             })?;
+            if let Some(plan) = st.ext.healing_plans.get(&req.chain_id.0)
+                && (plan.learner_target != learner || plan.replace_member != req.replace_member)
+            {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "tail learner {:?} / replace_member {:?} mismatch active healing plan on {:?}",
+                    learner, req.replace_member, req.chain_id
+                )));
+            }
             if chain.members.contains(&req.replace_member)
                 && req.replace_member != learner
                 && let Some(rep_info) = st.chain_table.targets.get(&req.replace_member)
@@ -589,7 +632,21 @@ impl PlacementService {
                     chain.chain_epoch,
                 )
             {
-                Some((rep_info.clone(), chain.chain_epoch))
+                let fence_epoch = chain.chain_epoch;
+                let rep_clone = rep_info.clone();
+                // Commit authoritative pending per-chain retirement fence in Raft BEFORE sending
+                // `StorageFenceChainRead` (`withhold_lease: false` so non-retired sibling chains on
+                // `replace_member` keep their local lease during the `< 1 ms` RPC fast path).
+                let _ = self
+                    .propose(PlacementCmd::InitiateChainMemberRetirement {
+                        chain_id: req.chain_id,
+                        target_id: req.replace_member,
+                        expected_chain_epoch: fence_epoch,
+                        revoke_target_lease: false,
+                        withhold_lease: false,
+                    })
+                    .await?;
+                Some((rep_clone, fence_epoch))
             } else {
                 let raw = self.propose(PlacementCmd::PromoteTailLearner(req)).await?;
                 return zulufs_common::decode_compact(&raw);
@@ -603,7 +660,7 @@ impl PlacementService {
 
         if let Ok(ack) = fence_rpc_res
             && ack.boot_instance_id == rep_info.boot_instance_id
-            && ack.fenced_up_to_epoch >= fence_epoch
+            && ack.fenced_up_to_epoch == fence_epoch
         {
             let _op_guard = self.lease_op_lock.lock().await;
             let now_ms = self.ensure_linearizable_leader().await?;
@@ -623,9 +680,9 @@ impl PlacementService {
             return Ok(resp);
         }
 
-        // Fallback path (`replace_member` unreachable/partitioned): persist unconfirmed retirement
-        // in Raft so ALL Leaders withhold lease renewal for `replace_member`, then wait out the
-        // full `target_grace_ms` coordinator grace window (`> 1.5 s` target local read lease).
+        // Fallback path (`replace_member` unreachable/partitioned): escalate pending retirement to
+        // `withhold_lease: true` in Raft so ALL Leaders withhold lease renewal for `replace_member`,
+        // then wait out the full `target_grace_ms` coordinator grace window (`> 1.5 s` local lease).
         let grace_ms = self.fsm.config().target_grace_ms;
         let initiated_wall_ms = {
             let _op_guard = self.lease_op_lock.lock().await;
@@ -635,6 +692,8 @@ impl PlacementService {
                     chain_id: req.chain_id,
                     target_id: req.replace_member,
                     expected_chain_epoch: fence_epoch,
+                    revoke_target_lease: false,
+                    withhold_lease: true,
                 })
                 .await?;
             self.leases.lock().expiries_ms.remove(&req.replace_member);
@@ -718,14 +777,38 @@ impl PlacementService {
                     if chains.is_empty() {
                         None
                     } else {
-                        Some((info.clone(), chains))
+                        let info_clone = info.clone();
+                        for &(cid, ep, _) in &chains {
+                            let _ = self
+                                .propose(PlacementCmd::InitiateChainMemberRetirement {
+                                    chain_id: cid,
+                                    target_id: tid,
+                                    expected_chain_epoch: ep,
+                                    revoke_target_lease: true,
+                                    withhold_lease: true,
+                                })
+                                .await?;
+                        }
+                        self.leases.lock().expiries_ms.remove(&tid);
+                        let initiated_wall_ms = chains
+                            .first()
+                            .and_then(|(cid, _, _)| {
+                                self.fsm
+                                    .snapshot_state()
+                                    .ext
+                                    .fenced_retiring_members
+                                    .get(&cid.0)
+                                    .map(|f| f.initiated_ts_ms)
+                            })
+                            .unwrap_or_else(now_wall_ms);
+                        Some((info_clone, chains, initiated_wall_ms))
                     }
                 }
                 _ => None,
             }
         };
 
-        let Some((info, chains)) = plan else {
+        let Some((info, chains, initiated_wall_ms)) = plan else {
             return Ok(());
         };
 
@@ -737,7 +820,7 @@ impl PlacementService {
             {
                 Ok(ack)
                     if ack.boot_instance_id == info.boot_instance_id
-                        && ack.fenced_up_to_epoch >= ep => {}
+                        && ack.fenced_up_to_epoch == ep => {}
                 _ => {
                     all_acked = false;
                     break;
@@ -745,33 +828,15 @@ impl PlacementService {
             }
         }
 
-        if !all_acked
-            && let Some(&(barrier_cid, _, _)) = chains.iter().find(|(_, _, writable)| *writable)
-        {
+        if !all_acked && chains.iter().any(|(_, _, writable)| *writable) {
             let grace_ms = self.fsm.config().target_grace_ms;
-            let initiated_wall_ms = {
-                let _op_guard = self.lease_op_lock.lock().await;
-                let _ = self.ensure_linearizable_leader().await?;
-                let cur_ep = self
-                    .fsm
-                    .snapshot_state()
-                    .chain_table
-                    .chains
-                    .get(&barrier_cid)
-                    .map(|c| c.chain_epoch);
-                if let Some(ep) = cur_ep {
-                    let _ = self
-                        .propose(PlacementCmd::InitiateChainMemberRetirement {
-                            chain_id: barrier_cid,
-                            target_id: tid,
-                            expected_chain_epoch: ep,
-                        })
-                        .await;
-                }
-                self.leases.lock().expiries_ms.remove(&tid);
-                now_wall_ms()
-            };
-            tokio::time::sleep(Duration::from_millis(grace_ms.saturating_add(30))).await;
+            let elapsed = now_wall_ms().saturating_sub(initiated_wall_ms);
+            if elapsed < grace_ms.saturating_add(30) {
+                tokio::time::sleep(Duration::from_millis(
+                    grace_ms.saturating_add(30).saturating_sub(elapsed),
+                ))
+                .await;
+            }
             while now_wall_ms().saturating_sub(initiated_wall_ms) < grace_ms {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

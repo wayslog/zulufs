@@ -500,9 +500,10 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     use zulufs_common::{
         BeginTailLearnerSyncReq, ChainEpoch, ChunkVersion, ControlAuthRole, DecommissionTargetReq,
         EnrollTargetReq, NodeAuthCredential, PromoteTailLearnerReq, RegisterTargetReq, RpcOpCode,
-        StartTargetDrainReq, StorageReadChunkReq, StorageTriggerScrubReq, TargetHeartbeatReq,
-        WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
-        current_wall_ms, hex_encode_32, seal_authenticated_payload, secret_from_token_str,
+        StartTargetDrainReq, StorageFenceChainReadReq, StorageReadChunkReq, StorageTriggerScrubReq,
+        TargetHeartbeatReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader,
+        ZulufsError, current_wall_ms, derive_target_fence_key, derive_target_node_key,
+        hex_encode_32, seal_authenticated_payload, secret_from_token_str,
     };
     use zulufs_meta::MetaAuthConfig;
     use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
@@ -892,6 +893,152 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             .await
             .is_ok(),
         "Read-Any at ep_4b on retire_srv must succeed prior to promotion"
+    );
+
+    // =========================================================================
+    // P1 Security Review (`PRRT_kwDOWc4Yj87J-oes`):
+    // 1) `StorageFenceChainRead` MUST reject `OperatorAdmin`, `BreakGlassAdmin`, `ClusterNode`,
+    //    and `TargetNode` credentials (`fence_up_to_epoch = u64::MAX` / `ep_4b`).
+    // 2) Even `CoordinatorFence` signed with `retire_srv`'s real `derive_target_fence_key` MUST
+    //    reject `u64::MAX` AND reject requests when no pending retirement is committed in Raft!
+    // 3) `TargetNode` `learner_tid` cannot forge `PlacementPromoteTailLearner` to evict a live
+    //    member not authorized by an active `ChainHealingPlan`!
+    // =========================================================================
+    let retire_boot_id = 100 + u64::from(retire_tid.0);
+    let retire_admission_key = derive_target_node_key(
+        &node_secret,
+        retire_tid,
+        HostId(retire_tid.0),
+        RackId(retire_tid.0 as u16),
+        retire_srv.endpoint().as_str(),
+    );
+    let retire_fence_key = derive_target_fence_key(
+        &node_secret,
+        retire_tid,
+        HostId(retire_tid.0),
+        RackId(retire_tid.0 as u16),
+        retire_srv.endpoint().as_str(),
+    );
+    for (bad_role, bad_key, bad_epoch) in [
+        (
+            ControlAuthRole::OperatorAdmin,
+            admin_secret,
+            ChainEpoch(u64::MAX),
+        ),
+        (ControlAuthRole::OperatorAdmin, admin_secret, ep_4b),
+        (ControlAuthRole::BreakGlassAdmin, break_glass_secret, ep_4b),
+        (ControlAuthRole::ClusterNode, node_secret, ep_4b),
+        (ControlAuthRole::TargetNode, retire_admission_key, ep_4b),
+        // Real `CoordinatorFence` key, but `u64::MAX` epoch poisoning attempt:
+        (
+            ControlAuthRole::CoordinatorFence,
+            retire_fence_key,
+            ChainEpoch(u64::MAX),
+        ),
+        // Real `CoordinatorFence` key at `ep_4b`, but NO pending retirement committed in Raft yet:
+        (ControlAuthRole::CoordinatorFence, retire_fence_key, ep_4b),
+    ] {
+        let poison_req = StorageFenceChainReadReq {
+            chain_id: cid,
+            target_id: retire_tid,
+            expected_boot_instance_id: retire_boot_id,
+            fence_up_to_epoch: bad_epoch,
+            revoke_target_lease: true,
+        };
+        let poison_inner = zulufs_common::encode_compact(&poison_req).unwrap();
+        let poison_sealed = seal_authenticated_payload(
+            bad_role,
+            &bad_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            current_wall_ms(),
+            &poison_inner,
+        );
+        let poison_hdr = WireFrameHeader::new(
+            RpcOpCode::StorageFenceChainRead as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            900,
+            bad_epoch,
+            ChunkVersion::ZERO,
+            poison_sealed.len() as u32,
+            0,
+        );
+        let res = raw_client
+            .call_rpc(
+                retire_srv.endpoint(),
+                poison_hdr,
+                Bytes::from(poison_sealed),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(ZulufsError::PermissionDenied(_))),
+            "forged StorageFenceChainRead ({bad_role:?}, {bad_epoch:?}) MUST fail with PermissionDenied: {res:?}"
+        );
+    }
+    assert!(
+        retire_srv.is_locally_readable(),
+        "rejected StorageFenceChainRead attempts must not revoke local TargetLeaseAnchor"
+    );
+    let verify_still_readable_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        901,
+        ep_4b,
+        ChunkVersion::ZERO,
+        read_payload.len() as u32,
+        0,
+    )
+    .with_chain_scope(cid, ep_4b, false);
+    assert!(
+        raw_client
+            .call_rpc(
+                retire_srv.endpoint(),
+                verify_still_readable_hdr,
+                read_payload.clone()
+            )
+            .await
+            .is_ok(),
+        "rejected StorageFenceChainRead attempts must leave Read-Any completely unpoisoned"
+    );
+
+    // Also verify `TargetNode` `learner_tid` cannot self-promote to evict an arbitrary live member
+    // (`chain_before.members[0]`) when no `ChainHealingPlan` authorizes evicting that member!
+    let learner_admission_key = derive_target_node_key(
+        &node_secret,
+        learner_tid,
+        HostId(learner_tid.0),
+        RackId(learner_tid.0 as u16),
+        learner_srv.endpoint().as_str(),
+    );
+    let rogue_prom_inner = zulufs_common::encode_compact(&PromoteTailLearnerReq {
+        chain_id: cid,
+        replace_member: chain_before.members[0],
+        expected_chain_epoch: Some(ep_4b),
+    })
+    .unwrap();
+    let rogue_prom_sealed = seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &learner_admission_key,
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        current_wall_ms(),
+        &rogue_prom_inner,
+    );
+    let rogue_prom_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        902,
+        ep_4b,
+        ChunkVersion::ZERO,
+        rogue_prom_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_ep, rogue_prom_hdr, Bytes::from(rogue_prom_sealed))
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "TargetNode learner must be blocked from evicting an unplanned live chain member"
     );
 
     // 2) Now execute `PromoteTailLearner` replacing `retire_tid` with `learner_tid`, WITHOUT calling
@@ -1359,6 +1506,47 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         .output()
         .unwrap();
     assert!(!force_with_admin.status.success());
+    // Even when `break_glass_secret` IS configured on `srv_bg`, direct `OperatorAdmin` and
+    // `BreakGlassAdmin` `StorageFenceChainRead` frames MUST be rejected with `PermissionDenied`!
+    for (direct_role, direct_key) in [
+        (ControlAuthRole::OperatorAdmin, admin_secret),
+        (ControlAuthRole::BreakGlassAdmin, break_glass_secret),
+    ] {
+        let direct_fence_inner = zulufs_common::encode_compact(&StorageFenceChainReadReq {
+            chain_id: ChainId(1),
+            target_id: TargetId(1),
+            expected_boot_instance_id: 701,
+            fence_up_to_epoch: ChainEpoch(u64::MAX),
+            revoke_target_lease: true,
+        })
+        .unwrap();
+        let direct_fence_sealed = seal_authenticated_payload(
+            direct_role,
+            &direct_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            current_wall_ms(),
+            &direct_fence_inner,
+        );
+        let direct_fence_hdr = WireFrameHeader::new(
+            RpcOpCode::StorageFenceChainRead as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            950,
+            ChainEpoch(u64::MAX),
+            ChunkVersion::ZERO,
+            direct_fence_sealed.len() as u32,
+            0,
+        );
+        assert!(matches!(
+            raw_client
+                .call_rpc(
+                    srv_bg.endpoint(),
+                    direct_fence_hdr,
+                    Bytes::from(direct_fence_sealed)
+                )
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
     assert!(srv_bg.is_locally_readable());
 
     // Break-glass token succeeds AND immediately fences `srv_bg` (`revoke_target_lease: true`)!

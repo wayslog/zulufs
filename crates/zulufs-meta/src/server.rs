@@ -19,10 +19,11 @@ use zulufs_common::{
     CONTROL_AUTH_ENVELOPE_LEN, CompleteProbationReq, ControlAuthRole, DEFAULT_AUTH_MAX_SKEW_MS,
     DetachTailLearnerReq, HomeShardId, HostId, PollHealingTasksReq, PromoteTailLearnerReq, RackId,
     RegisterTargetReq, ReportFatalIoReq, ReportHealthAndWitnessReq, Result, RpcOpCode,
-    StartTargetDrainReq, TargetHeartbeatReq, TargetId, WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError,
-    ct_eq_32, current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
-    default_node_auth_secret, derive_target_node_key, endpoint_host_part, format_target_node_token,
-    open_authenticated_payload, seal_authenticated_payload,
+    StartTargetDrainReq, TargetHeartbeatReq, TargetId, VerifyRetirementFenceReq,
+    WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError, ct_eq_32, current_wall_ms, default_admin_auth_secret,
+    default_break_glass_auth_secret, default_node_auth_secret, derive_target_node_key,
+    endpoint_host_part, format_target_node_token, open_authenticated_payload,
+    seal_authenticated_payload,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, PurgedInodeCompactionFilter};
 use zulufs_transport::{
@@ -576,6 +577,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 | RpcOpCode::PlacementGetDrainStatus
                 | RpcOpCode::PlacementGetClusterStatus
                 | RpcOpCode::PlacementEnrollTarget
+                | RpcOpCode::PlacementVerifyRetirementFence
         );
 
         if !requires_auth && !has_env {
@@ -737,6 +739,20 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         )),
                     }
                 }
+                RpcOpCode::PlacementVerifyRetirementFence => {
+                    let req: VerifyRetirementFenceReq = zulufs_common::decode_compact(inner_bytes)?;
+                    match role {
+                        ControlAuthRole::TargetNode => {
+                            let st = self.placement.fsm().snapshot_state();
+                            self.resolve_registered_target_key(&st, req.target_id)
+                        }
+                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
+                        _ => Err(ZulufsError::PermissionDenied(
+                            "PlacementVerifyRetirementFence requires TargetNode or ClusterNode credentials"
+                                .into(),
+                        )),
+                    }
+                }
                 RpcOpCode::PlacementPromoteTailLearner => {
                     let req: PromoteTailLearnerReq = zulufs_common::decode_compact(inner_bytes)?;
                     match role {
@@ -745,6 +761,27 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             if let Some(chain) = st.chain_table.chains.get(&req.chain_id)
                                 && let Some(learner_tid) = chain.tail_learner
                             {
+                                let evicting_live_member =
+                                    chain.members.contains(&req.replace_member);
+                                let plan_matches =
+                                    st.ext.healing_plans.get(&req.chain_id.0).is_some_and(|p| {
+                                        p.learner_target == learner_tid
+                                            && p.replace_member == req.replace_member
+                                    });
+                                let plan_mismatches =
+                                    st.ext.healing_plans.get(&req.chain_id.0).is_some_and(|p| {
+                                        p.learner_target != learner_tid
+                                            || p.replace_member != req.replace_member
+                                    });
+                                if plan_mismatches || (evicting_live_member && !plan_matches) {
+                                    if !self.placement.is_leader() {
+                                        return Err(self.placement.not_leader_err());
+                                    }
+                                    return Err(ZulufsError::PermissionDenied(format!(
+                                        "TargetNode tail_learner {:?} is not authorized to evict {:?} on {:?}",
+                                        learner_tid, req.replace_member, req.chain_id
+                                    )));
+                                }
                                 self.resolve_registered_target_key(&st, learner_tid)
                             } else if !self.placement.is_leader() {
                                 Err(self.placement.not_leader_err())
@@ -760,6 +797,10 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         ControlAuthRole::BreakGlassAdmin => {
                             self.require_break_glass_key("PlacementPromoteTailLearner")
                         }
+                        ControlAuthRole::CoordinatorFence => Err(ZulufsError::PermissionDenied(
+                            "CoordinatorFence credentials cannot authenticate MetaServer RPCs"
+                                .into(),
+                        )),
                     }
                 }
                 RpcOpCode::PlacementDetachTailLearner
@@ -770,9 +811,11 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     ControlAuthRole::BreakGlassAdmin => {
                         self.require_break_glass_key("Placement admin mutation")
                     }
-                    ControlAuthRole::TargetNode => Err(ZulufsError::PermissionDenied(format!(
-                        "{op:?} does not accept TargetNode credentials"
-                    ))),
+                    ControlAuthRole::TargetNode | ControlAuthRole::CoordinatorFence => {
+                        Err(ZulufsError::PermissionDenied(format!(
+                            "{op:?} does not accept {role:?} credentials"
+                        )))
+                    }
                 },
                 RpcOpCode::PlacementStartTargetDrain => {
                     let req: StartTargetDrainReq = zulufs_common::decode_compact(inner_bytes)?;
@@ -826,9 +869,11 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     ControlAuthRole::BreakGlassAdmin => {
                         self.require_break_glass_key("BreakGlassAdmin RPC")
                     }
-                    ControlAuthRole::TargetNode => Err(ZulufsError::PermissionDenied(format!(
-                        "{op:?} does not accept TargetNode auth envelopes"
-                    ))),
+                    ControlAuthRole::TargetNode | ControlAuthRole::CoordinatorFence => {
+                        Err(ZulufsError::PermissionDenied(format!(
+                            "{op:?} does not accept {role:?} auth envelopes"
+                        )))
+                    }
                 },
             },
         )?;
@@ -971,6 +1016,10 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::PlacementEnrollTarget => {
                 let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.placement.enroll_target(req).await?)
+            }
+            RpcOpCode::PlacementVerifyRetirementFence => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.placement.verify_retirement_fence(req).await?)
             }
 
             // --- NamespaceGroup RPCs ---

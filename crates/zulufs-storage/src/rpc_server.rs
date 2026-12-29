@@ -34,10 +34,11 @@ use zulufs_common::{
     StorageListChunksResp, StorageReadChunkReq, StorageReadChunkResp,
     StorageTombstoneRedirectedReq, StorageTriggerScrubReq, StorageTriggerScrubResp,
     StorageTruncateChunkReq, StorageWriteChunkReq, TINY_KV_MAX_BYTES, TargetHeartbeatReq,
-    TargetHeartbeatResp, TargetId, TargetLeaseAnchor, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader,
-    ZulufsError, current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
-    default_node_auth_secret, derive_target_node_key, open_authenticated_payload,
-    seal_authenticated_payload,
+    TargetHeartbeatResp, TargetId, TargetLeaseAnchor, VerifyRetirementFenceReq,
+    VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError,
+    current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
+    default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
+    open_authenticated_payload, seal_authenticated_payload,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -599,6 +600,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             ),
             NodeAuthCredential::TargetScoped(key) => key,
         }
+    }
+
+    fn target_fence_auth_key(&self) -> [u8; 32] {
+        derive_target_fence_key_from_admission_key(&self.target_node_auth_key())
     }
 
     pub(crate) fn is_4b_epoch_sealed(&self, chain_id: ChainId, chain_epoch: ChainEpoch) -> bool {
@@ -1584,31 +1589,21 @@ impl<K: KvEngine> StorageRpcServer<K> {
     ) -> Result<Bytes> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) == 0 {
             return Err(ZulufsError::PermissionDenied(
-                "StorageFenceChainRead requires authenticated cluster coordinator authorization"
+                "StorageFenceChainRead requires authenticated coordinator fence authorization"
                     .into(),
             ));
         }
-        let target_key = self.target_node_auth_key();
-        let cred = *self.node_auth_cred.read();
-        let admin_key = *self.admin_auth_secret.read();
-        let break_glass_key = *self.break_glass_auth_secret.read();
+        let fence_key = self.target_fence_auth_key();
         let (_role, inner) = open_authenticated_payload(
             &payload,
             ctx.header.op_code,
             current_wall_ms(),
             DEFAULT_AUTH_MAX_SKEW_MS,
             |role, _| match role {
-                ControlAuthRole::TargetNode => Ok(target_key),
-                ControlAuthRole::ClusterNode => match cred {
-                    NodeAuthCredential::ClusterSecret(k) => Ok(k),
-                    NodeAuthCredential::TargetScoped(_) => Err(ZulufsError::PermissionDenied(
-                        "target-scoped storage server requires TargetNode-bound fence MAC".into(),
-                    )),
-                },
-                ControlAuthRole::OperatorAdmin => Ok(admin_key),
-                ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
-                    ZulufsError::PermissionDenied("break-glass credential not configured".into())
-                }),
+                ControlAuthRole::CoordinatorFence => Ok(fence_key),
+                _ => Err(ZulufsError::PermissionDenied(format!(
+                    "StorageFenceChainRead requires CoordinatorFence authorization (rejected {role:?})"
+                ))),
             },
         )?;
         let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
@@ -1624,6 +1619,59 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 actual: ChainEpoch(req.expected_boot_instance_id),
             });
         }
+        if req.fence_up_to_epoch.0 == u64::MAX {
+            return Err(ZulufsError::PermissionDenied(
+                "StorageFenceChainRead rejects unbounded u64::MAX fence_up_to_epoch".into(),
+            ));
+        }
+
+        // Validate pending retirement fence & exact epoch bound before mutating `retired_chain_epochs`:
+        if !self.config.meta_endpoints.is_empty() {
+            let ver: VerifyRetirementFenceResp = tokio::time::timeout(
+                Duration::from_millis(300),
+                self.call_meta_leader(
+                    RpcOpCode::PlacementVerifyRetirementFence,
+                    &VerifyRetirementFenceReq {
+                        chain_id: req.chain_id,
+                        target_id: self.config.target_id,
+                        boot_instance_id: self.config.boot_instance_id,
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ZulufsError::TransportClosed(
+                    "PlacementVerifyRetirementFence timed out during StorageFenceChainRead".into(),
+                )
+            })??;
+            if !ver.authorized
+                || req.fence_up_to_epoch != ver.fenced_up_to_epoch
+                || (req.revoke_target_lease && !ver.revoke_target_lease)
+            {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "StorageFenceChainRead rejected: no matching quorum-committed retirement fence on {:?} (req_ep={:?}, req_revoke={}, ver={ver:?})",
+                    req.chain_id, req.fence_up_to_epoch, req.revoke_target_lease
+                )));
+            }
+        } else {
+            let st = self.state.read();
+            let chain = st.chain_table.chains.get(&req.chain_id).ok_or_else(|| {
+                ZulufsError::PermissionDenied(format!(
+                    "StorageFenceChainRead rejected: unknown chain {:?}",
+                    req.chain_id
+                ))
+            })?;
+            if !chain.members.contains(&self.config.target_id)
+                || req.fence_up_to_epoch != chain.chain_epoch
+                || (!req.revoke_target_lease && chain.tail_learner.is_none())
+            {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "StorageFenceChainRead rejected: no pending retirement at {:?} on {:?}",
+                    req.fence_up_to_epoch, req.chain_id
+                )));
+            }
+        }
+
         let fenced_up_to = {
             let mut st = self.state.write();
             let entry = st
