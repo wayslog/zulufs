@@ -2715,6 +2715,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     && !(cur_dm.installing_subrange.is_some()
                         && now_ms < cur_dm.installing_expires_ms)
                     && cur_dm.frozen_subrange == Some((freeze_start, freeze_end))
+                    && cur_dm.partitions.iter().any(|p| {
+                        p.owner_shard == self_shard
+                            && p.start_hash == owned.start_hash
+                            && p.end_hash == owned.end_hash
+                    })
                     && intent.dir_ino == dir_ino
                     && intent.freeze_start == freeze_start
                     && intent.freeze_end == freeze_end
@@ -3477,18 +3482,38 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     0
                 };
                 if def_b > 0 || def_i > 0 {
-                    // Flush `req.requester_shard`'s pending outboxes / unconfirmed grants WITHOUT
-                    // stripping its already-installed `avail_bytes` / `avail_inodes` (since
-                    // `req.min_*` only requests the incremental shortfall `need - cur.avail_*`!),
-                    // then recall idle grants + flush outboxes across all other peer shards!
+                    // Snapshot `req.requester_shard`'s pre-existing `(avail_bytes, avail_inodes)`
+                    // floor, flush its pending outboxes / unconfirmed grants WITHOUT stripping its
+                    // already-installed allowance (since `req.min_*` only requests the incremental
+                    // shortfall `need - cur.avail_*`!), then recall idle grants + flush outboxes
+                    // across all other peer shards!
                     let self_shard = self.fsm.config().home_shard;
+                    let requester_floor: (u64, u64) = if req.requester_shard != self_shard {
+                        match self
+                            .call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
+                                req.requester_shard,
+                                RpcOpCode::NsGetQuotaGrantStatus,
+                                false,
+                                &zulufs_common::GetQuotaGrantStatusReq {
+                                    quota_root_ino: req.quota_root_ino,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(st) if st.initialized => (st.avail_bytes, st.avail_inodes),
+                            Ok(_) => (0, 0),
+                            Err(_) => (u64::MAX, u64::MAX),
+                        }
+                    } else {
+                        (u64::MAX, u64::MAX)
+                    };
                     if req.requester_shard != self_shard {
                         let _ = self
                             .recall_remote_grants_targets_locked(
                                 req.quota_root_ino,
                                 &[req.requester_shard],
-                                u64::MAX,
-                                u64::MAX,
+                                requester_floor.0,
+                                requester_floor.1,
                                 false,
                             )
                             .await;
@@ -3503,31 +3528,68 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             0,
                         )
                         .await;
-                    let q3 = m5_enterprise::load_dir_quota(
+                    let mut q3 = m5_enterprise::load_dir_quota(
                         self.kv.as_ref(),
                         self.cfs,
                         req.quota_root_ino,
                     )
                     .await?
                     .unwrap_or(q2);
-                    let need_trash_b = if q3.max_bytes > 0 {
+                    let mut need_trash_b = if q3.max_bytes > 0 {
                         req.min_bytes
                             .saturating_sub(q3.max_bytes.saturating_sub(q3.used_bytes))
                     } else {
                         0
                     };
-                    let need_trash_i = if q3.max_inodes > 0 {
+                    let mut need_trash_i = if q3.max_inodes > 0 {
                         req.min_inodes
                             .saturating_sub(q3.max_inodes.saturating_sub(q3.used_inodes))
                     } else {
                         0
                     };
+                    // If peer outbox flushing delivered a `DecrementNlink` credit directly into
+                    // `req.requester_shard`'s `avail_*` above `requester_floor`, reclaim only that
+                    // surplus back to `qroot.home_shard()` before evicting any `Trash Entry`!
+                    if (need_trash_b > 0 || need_trash_i > 0)
+                        && req.requester_shard != self_shard
+                        && requester_floor != (u64::MAX, u64::MAX)
+                    {
+                        let _ = self
+                            .recall_remote_grants_targets_locked(
+                                req.quota_root_ino,
+                                &[req.requester_shard],
+                                requester_floor.0,
+                                requester_floor.1,
+                                false,
+                            )
+                            .await;
+                        q3 = m5_enterprise::load_dir_quota(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            req.quota_root_ino,
+                        )
+                        .await?
+                        .unwrap_or(q3);
+                        need_trash_b = if q3.max_bytes > 0 {
+                            req.min_bytes
+                                .saturating_sub(q3.max_bytes.saturating_sub(q3.used_bytes))
+                        } else {
+                            0
+                        };
+                        need_trash_i = if q3.max_inodes > 0 {
+                            req.min_inodes
+                                .saturating_sub(q3.max_inodes.saturating_sub(q3.used_inodes))
+                        } else {
+                            0
+                        };
+                    }
                     if need_trash_b > 0 || need_trash_i > 0 {
                         let _ = self
                             .reclaim_quota_pressure_trash_locked(
                                 req.quota_root_ino,
                                 need_trash_b,
                                 need_trash_i,
+                                Some((req.requester_shard, requester_floor.0, requester_floor.1)),
                             )
                             .await?;
                     }
@@ -3581,7 +3643,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             return Ok(true);
         }
         let evicted = self
-            .reclaim_quota_pressure_trash_locked(qroot, still_def_b, still_def_i)
+            .reclaim_quota_pressure_trash_locked(qroot, still_def_b, still_def_i, None)
             .await?;
         if evicted {
             return Ok(true);
@@ -3968,6 +4030,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         qroot: InodeId,
         mut def_bytes: u64,
         mut def_inodes: u64,
+        preserve_requester: Option<(zulufs_common::HomeShardId, u64, u64)>,
     ) -> zulufs_common::Result<bool> {
         if def_bytes == 0 && def_inodes == 0 {
             return Ok(true);
@@ -4122,14 +4185,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 freed_any = true;
                 let ino_home = it.inode_id.home_shard();
                 if ino_home != self_shard {
+                    let (keep_b, keep_i) = match preserve_requester {
+                        Some((req_sh, kb, ki)) if req_sh == ino_home => (kb, ki),
+                        _ => (0, 0),
+                    };
                     let _ = self
-                        .recall_remote_grants_with_extra_locked(
+                        .recall_remote_grants_targets_locked(
                             qroot,
-                            None,
-                            Some(ino_home),
+                            &[ino_home],
+                            keep_b,
+                            keep_i,
                             false,
-                            0,
-                            0,
                         )
                         .await;
                 }
@@ -4478,47 +4544,96 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             {
                 let dst_h16 = dir_name_hash16(intent.dst_name.as_bytes());
                 let src_h16 = dir_name_hash16(intent.src_name.as_bytes());
-                let eff_dst_shard = match self.fetch_dir_meta_any_shard(intent.dst_parent).await {
-                    Ok(dm) => dm
-                        .shard_for_hash16(dst_h16)
-                        .unwrap_or(intent.dst_partition_shard),
+                let probe_dst_dedup_and_fence = || async {
+                    let abort_req = zulufs_common::CrossShardRenameCommitReq {
+                        action: zulufs_common::CrossShardRenameAction::AbortRenameInstall {
+                            intent_id: intent.intent_id,
+                            dst_parent: intent.dst_parent,
+                            dst_name: intent.dst_name.clone(),
+                            expected_inode: intent.moved_inode,
+                        },
+                    };
+                    let res = if intent.dst_partition_shard == self_shard {
+                        self.cross_shard_rename_commit(abort_req).await
+                    } else {
+                        self.call_remote_shard::<_, zulufs_common::CrossShardRenameCommitResp>(
+                            intent.dst_partition_shard,
+                            RpcOpCode::NsCrossShardRenameCommit,
+                            true,
+                            &abort_req,
+                        )
+                        .await
+                    };
+                    match res {
+                        Ok(resp) => Some(resp.overwritten.is_some()),
+                        Err(ZulufsError::EntryNotFound(ref msg))
+                            if !Self::is_shard_routing_not_found(msg) =>
+                        {
+                            Some(false)
+                        }
+                        Err(_) => None,
+                    }
+                };
+                let dst_installed = match self.fetch_dir_meta_any_shard(intent.dst_parent).await {
+                    Ok(dm) => {
+                        let eff_dst_shard = dm
+                            .shard_for_hash16(dst_h16)
+                            .unwrap_or(intent.dst_partition_shard);
+                        let lookup_req = LookupReq {
+                            parent: intent.dst_parent,
+                            name: intent.dst_name.clone(),
+                        };
+                        let dst_lookup = if eff_dst_shard == self_shard {
+                            self.lookup_dentry(lookup_req).await
+                        } else {
+                            self.call_remote_shard::<_, LookupDentryResp>(
+                                eff_dst_shard,
+                                RpcOpCode::NsLookupDentry,
+                                false,
+                                &lookup_req,
+                            )
+                            .await
+                        };
+                        match dst_lookup {
+                            Ok(resp)
+                                if resp
+                                    .attr
+                                    .as_ref()
+                                    .is_some_and(|a| a.inode_id == intent.moved_inode) =>
+                            {
+                                true
+                            }
+                            Ok(_) => {
+                                // `dst_name` is absent or holds a different inode: probe & fence
+                                // `b"NI/{intent_id}"` on `intent.dst_partition_shard` so post-commit
+                                // `unlink(dst_name)` / overwrite STILL rolls forward `RemoveSrc` and
+                                // pre-commit delayed `InstallDst` packets are fenced (`[2u8]`)!
+                                match probe_dst_dedup_and_fence().await {
+                                    Some(committed) => committed,
+                                    None => continue,
+                                }
+                            }
+                            Err(ZulufsError::EntryNotFound(ref msg))
+                                if !Self::is_shard_routing_not_found(msg) =>
+                            {
+                                match probe_dst_dedup_and_fence().await {
+                                    Some(committed) => committed,
+                                    None => continue,
+                                }
+                            }
+                            // Retain `b"M/{intent_id}"` on ANY ambiguous error (`StaleDirPartitionEpoch`,
+                            // `TransportClosed`, `NotLeader`, `Io`, etc.) and retry on the next sweep tick!
+                            Err(_) => continue,
+                        }
+                    }
                     Err(ZulufsError::EntryNotFound(ref msg))
                         if !Self::is_shard_routing_not_found(msg) =>
                     {
-                        let _ = self
-                            .propose_internal(NamespaceCmd::ClearRenameIntent {
-                                intent_id: intent.intent_id,
-                            })
-                            .await;
-                        swept += 1;
-                        continue;
+                        match probe_dst_dedup_and_fence().await {
+                            Some(committed) => committed,
+                            None => continue,
+                        }
                     }
-                    Err(_) => continue,
-                };
-                let lookup_req = LookupReq {
-                    parent: intent.dst_parent,
-                    name: intent.dst_name.clone(),
-                };
-                let dst_lookup = if eff_dst_shard == self_shard {
-                    self.lookup_dentry(lookup_req).await
-                } else {
-                    self.call_remote_shard::<_, LookupDentryResp>(
-                        eff_dst_shard,
-                        RpcOpCode::NsLookupDentry,
-                        false,
-                        &lookup_req,
-                    )
-                    .await
-                };
-                let dst_installed = match dst_lookup {
-                    Ok(resp) => resp.attr.is_some_and(|a| a.inode_id == intent.moved_inode),
-                    Err(ZulufsError::EntryNotFound(ref msg))
-                        if !Self::is_shard_routing_not_found(msg) =>
-                    {
-                        false
-                    }
-                    // Retain `b"M/{intent_id}"` on ANY ambiguous error (`StaleDirPartitionEpoch`,
-                    // `TransportClosed`, `NotLeader`, `Io`, etc.) and retry on the next sweep tick!
                     Err(_) => continue,
                 };
 
@@ -4649,6 +4764,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             })
                             .await;
                         swept += 1;
+                    }
+                    Err(ZulufsError::Busy(_)) => {
+                        // Temporary split/rmdir freeze on `target_partition_shard`: retain `b"HI/"`
+                        // until the bounded freeze finishes rather than clearing while a delayed
+                        // `RestoreTrashDentry` packet could still be queued.
                     }
                     Err(ref err) if Self::is_authoritative_uncommitted_dentry_err(err) => {
                         // Authoritative proof `b"HR/"` was never committed on `target_partition_shard`.

@@ -271,6 +271,36 @@ pub(crate) fn stage_quota_grant<B: KvWriteBatch>(
     Ok(())
 }
 
+pub(crate) async fn load_aborted_split_epochs<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    dir_ino: InodeId,
+) -> Result<Vec<(u16, u16, u64)>> {
+    match kv
+        .get(cfs.state_cf, &encode_ino_key3(b"DA/", dir_ino))
+        .await?
+    {
+        Some(raw) => Ok(zulufs_common::decode_compact(&raw).unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn stage_aborted_split_epochs<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    dir_ino: InodeId,
+    ranges: &Vec<(u16, u16, u64)>,
+) -> Result<()> {
+    let key = encode_ino_key3(b"DA/", dir_ino);
+    if ranges.is_empty() {
+        batch.delete(cfs.state_cf, &key);
+    } else {
+        let raw = zulufs_common::encode_compact(ranges)?;
+        batch.put(cfs.state_cf, &key, &raw);
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn encode_quota_grant_needed(qroot: InodeId, def_bytes: u64, def_inodes: u64) -> String {
     format!(
@@ -581,9 +611,33 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     batch.delete(cfs.state_cf, &encode_ino_key(b"I/", dir_ino));
     fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DQ/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"DA/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
     if dir_ino.home_shard() == self_shard {
+        if let Some(raw_ledger) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"KL/", dir_ino))
+            .await?
+            && let Ok(ledger) = zulufs_common::decode_compact::<QuotaRootLedger>(&raw_ledger)
+        {
+            for acked_ids in ledger.acked_recalls_by_shard.values() {
+                for &rid in acked_ids {
+                    batch.delete(cfs.state_cf, &encode_recall_release_dedup_key(rid));
+                }
+            }
+            for &sh in ledger.grants_by_shard.keys() {
+                if sh != self_shard {
+                    stage_outbox_item(
+                        self_shard,
+                        cfs,
+                        batch,
+                        counters,
+                        sh,
+                        CrossShardOutboxOp::DropEmptyPartition { dir_ino },
+                    )?;
+                }
+            }
+        }
         batch.delete(cfs.state_cf, &encode_ino_key(b"K/", dir_ino));
         batch.delete(cfs.state_cf, &encode_ino_key3(b"KL/", dir_ino));
         if birth_qroot.is_some() {
@@ -601,6 +655,18 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
             .await?;
         }
     } else {
+        if let Some(raw_grant) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"KQ/", dir_ino))
+            .await?
+            && let Ok(grant) = zulufs_common::decode_compact::<QuotaGrantRecord>(&raw_grant)
+        {
+            for &rid in grant.pending_ack_recalls.keys() {
+                batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", rid));
+            }
+            for &gid in &grant.pending_confirm_grant_ids {
+                batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
+            }
+        }
         batch.delete(cfs.state_cf, &encode_ino_key3(b"KQ/", dir_ino));
     }
     Ok(())
@@ -1439,20 +1505,42 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             shipped_epoch,
             restore_owner_shard,
         } => {
-            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
-                let self_shard = fsm.config().home_shard;
-                let newer_active = dm.partitions.iter().any(|p| {
+            let self_shard = fsm.config().home_shard;
+            let dm_opt = fsm.load_dir_meta(kv, cfs, dir_ino).await?;
+            let newer_active = dm_opt.as_ref().is_some_and(|dm| {
+                dm.partitions.iter().any(|p| {
                     p.owner_shard == self_shard
                         && p.start_hash <= end_hash
                         && p.end_hash >= start_hash
                         && p.partition_epoch > shipped_epoch
-                });
-                let newer_staging = dm.staging_partition.is_some_and(|sp| {
+                })
+            });
+            let newer_staging = dm_opt.as_ref().is_some_and(|dm| {
+                dm.staging_partition.is_some_and(|sp| {
                     sp.start_hash <= end_hash
                         && sp.end_hash >= start_hash
                         && sp.partition_epoch > shipped_epoch
-                });
-                if !newer_active && !newer_staging {
+                })
+            });
+            if !newer_active && !newer_staging {
+                // Persist per-subrange aborted epoch fence (`b"DA/{dir_ino}"`) even when `DirMeta`
+                // does not exist yet or is deleted below, so any delayed pre-abort
+                // `InstallPartitionEntries(epoch <= shipped_epoch)` is strictly rejected!
+                let mut aborted_ranges = load_aborted_split_epochs(kv, cfs, dir_ino).await?;
+                if let Some(existing) = aborted_ranges
+                    .iter_mut()
+                    .find(|(s, e, _)| *s == start_hash && *e == end_hash)
+                {
+                    existing.2 = existing.2.max(shipped_epoch);
+                } else {
+                    if aborted_ranges.len() >= 64 {
+                        aborted_ranges.remove(0);
+                    }
+                    aborted_ranges.push((start_hash, end_hash, shipped_epoch));
+                }
+                stage_aborted_split_epochs(cfs, batch, dir_ino, &aborted_ranges)?;
+
+                if let Some(mut dm) = dm_opt {
                     let mut removed = 0u64;
                     let mut cursor = 0u64;
                     loop {

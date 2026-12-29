@@ -1980,6 +1980,15 @@ pub enum CrossShardRenameAction {
         dst_name: String,
         expected_inode: InodeId,
     },
+    /// Fences an expired/aborted cross-shard `InstallDst(intent_id)`: returns `overwritten: Some(_)`
+    /// if `b"NI/{intent_id}" == [1u8]` (already committed — even if `dst_name` was subsequently
+    /// unlinked, overwritten, or migrated), otherwise writes `b"NI/{intent_id}" = [2u8]`.
+    AbortRenameInstall {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        expected_inode: InodeId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

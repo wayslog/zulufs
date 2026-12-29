@@ -14,9 +14,10 @@ use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 use crate::namespace::fsm::{NamespaceFsm, validate_name};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_dir_quota, load_quota_ledger,
-    mark_rename_dedup_done, rename_dedup_key, retire_deleted_directory, retired_quota_bytes,
-    stage_outbox_item, stage_quota_ledger,
+    QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_aborted_split_epochs,
+    load_dir_quota, load_quota_ledger, mark_rename_dedup_done, rename_dedup_key,
+    retire_deleted_directory, retired_quota_bytes, stage_aborted_split_epochs, stage_outbox_item,
+    stage_quota_ledger,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -270,6 +271,23 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     req: InstallPartitionEntriesReq,
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
+    let mut aborted_ranges = load_aborted_split_epochs(kv, cfs, req.dir_ino).await?;
+    if let Some(max_aborted_ep) = aborted_ranges
+        .iter()
+        .filter(|&&(ab_s, ab_e, ab_ep)| {
+            ab_s <= req.partition.end_hash
+                && ab_e >= req.partition.start_hash
+                && req.partition.partition_epoch <= ab_ep
+        })
+        .map(|&(_, _, ab_ep)| ab_ep)
+        .max()
+    {
+        return Err(ZulufsError::StaleDirPartitionEpoch {
+            expected: max_aborted_ep.saturating_add(1),
+            actual: req.partition.partition_epoch,
+        });
+    }
+
     let self_shard = fsm.config().home_shard;
     let is_dir_home = self_shard == req.dir_ino.home_shard();
     let pending_qroot_key = encode_ino_key3(b"DQ/", req.dir_ino);
@@ -311,6 +329,17 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 actual: dm.max_partition_epoch(),
             });
         }
+        // Once `final_batch` has already activated `req.partition` into `dm.partitions`
+        // (`!matches_staging && matches_active`), treat any duplicate retry or delayed page from a
+        // stepped-down leader as a pure read-only idempotent no-op so live dentries,
+        // `local_dentry_count`, and `installing_subrange` can NEVER be clobbered or resurrected!
+        if !matches_staging && matches_active {
+            if effective_qroot.is_some() && dm.quota_root_ino != effective_qroot {
+                dm.quota_root_ino = effective_qroot;
+                fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
+            }
+            return zulufs_common::encode_compact(&dm);
+        }
         let mut newly_added = 0u64;
         for entry in &req.entries {
             let name = std::str::from_utf8(&entry.name)
@@ -331,6 +360,17 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
         if req.final_batch {
             activate_installed_partition(&mut dm, req.partition);
+            if !aborted_ranges.is_empty() {
+                let prev_len = aborted_ranges.len();
+                aborted_ranges.retain(|&(ab_s, ab_e, ab_ep)| {
+                    !(ab_s >= req.partition.start_hash
+                        && ab_e <= req.partition.end_hash
+                        && ab_ep < req.partition.partition_epoch)
+                });
+                if aborted_ranges.len() != prev_len {
+                    stage_aborted_split_epochs(cfs, batch, req.dir_ino, &aborted_ranges)?;
+                }
+            }
             if is_dir_home {
                 // Keep `[start_hash..=end_hash]` fenced on `dir_ino.home_shard()` until
                 // `source_shard` commits `CommitPartitionSplit` and delivers `UpdateDirPartitionTable`.
@@ -398,6 +438,17 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     }
     if req.final_batch {
         activate_installed_partition(&mut dm, req.partition);
+        if !aborted_ranges.is_empty() {
+            let prev_len = aborted_ranges.len();
+            aborted_ranges.retain(|&(ab_s, ab_e, ab_ep)| {
+                !(ab_s >= req.partition.start_hash
+                    && ab_e <= req.partition.end_hash
+                    && ab_ep < req.partition.partition_epoch)
+            });
+            if aborted_ranges.len() != prev_len {
+                stage_aborted_split_epochs(cfs, batch, req.dir_ino, &aborted_ranges)?;
+            }
+        }
         if is_dir_home {
             dm.installing_subrange = Some((req.partition.start_hash, req.partition.end_hash));
             dm.installing_expires_ms = ts_ms.saturating_add(30_000);
@@ -840,13 +891,17 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             entry,
         } => {
             validate_name(&dst_name)?;
-            if kv
-                .get(cfs.state_cf, &rename_dedup_key(false, intent_id))
-                .await?
-                .is_some()
-            {
-                let resp = CrossShardRenameCommitResp { overwritten: None };
-                return zulufs_common::encode_compact(&resp);
+            let dkey = rename_dedup_key(false, intent_id);
+            if let Some(existing_state) = kv.get(cfs.state_cf, &dkey).await? {
+                if existing_state.as_ref() == [1u8] {
+                    let resp = CrossShardRenameCommitResp { overwritten: None };
+                    return zulufs_common::encode_compact(&resp);
+                }
+                if existing_state.as_ref() == [2u8] {
+                    return Err(ZulufsError::StaleHandle(
+                        "cross-shard rename intent expired and aborted".into(),
+                    ));
+                }
             }
             let mut dst_dm = fsm
                 .load_existing_parent_dir_meta(kv, cfs, dst_parent)
@@ -1075,6 +1130,31 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 return zulufs_common::encode_compact(&resp);
             }
             batch.put(cfs.state_cf, &lkey, &[2u8]);
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
+        CrossShardRenameAction::AbortRenameInstall {
+            intent_id,
+            dst_parent: _,
+            dst_name,
+            expected_inode,
+        } => {
+            let dkey = rename_dedup_key(false, intent_id);
+            if kv
+                .get(cfs.state_cf, &dkey)
+                .await?
+                .is_some_and(|v| v.as_ref() == [1u8])
+            {
+                let resp = CrossShardRenameCommitResp {
+                    overwritten: Some(zulufs_common::DirEntry {
+                        inode_id: expected_inode,
+                        file_type: FileType::Regular,
+                        name: bytes::Bytes::from(dst_name),
+                    }),
+                };
+                return zulufs_common::encode_compact(&resp);
+            }
+            batch.put(cfs.state_cf, &dkey, &[2u8]);
             let resp = CrossShardRenameCommitResp { overwritten: None };
             zulufs_common::encode_compact(&resp)
         }
