@@ -609,6 +609,93 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         "victim must be gone after owner unlink_checked"
     );
 
+    // Remote parent (shard 0) + remote target inode (shard 0) linked into shard 1 partition:
+    // exercises BOTH `PREFIX_DIR_OWNER_MODE` and `remote_target_uid` in `check_fsm_sticky_checked`.
+    let mut xs_rt_left = "xs_rt_l_0".to_owned();
+    let mut rl = 0u32;
+    while dir_name_hash16(xs_rt_left.as_bytes()) > 0x7FFF {
+        rl += 1;
+        xs_rt_left = format!("xs_rt_l_{rl}");
+    }
+    let mut xs_rt_right = "xs_rt_r_0".to_owned();
+    let mut rr = 0u32;
+    while dir_name_hash16(xs_rt_right.as_bytes()) < 0x8000 {
+        rr += 1;
+        xs_rt_right = format!("xs_rt_r_{rr}");
+    }
+    let victim_s0 = s0
+        .create(CreateReq {
+            parent: hot,
+            name: xs_rt_left,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            session_id: 101,
+            handle_id: 9103,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create victim_s0 on shard 0")
+        .attr;
+    let _ = s0
+        .link(LinkReq {
+            inode_id: victim_s0.inode_id,
+            new_parent: hot,
+            new_name: xs_rt_right.clone(),
+        })
+        .await
+        .expect("hardlink victim_s0 into shard 1 partition");
+    let rt_deny_err = s1
+        .unlink_checked(zulufs_common::CheckedUnlinkReq {
+            req: zulufs_common::UnlinkReq {
+                parent: hot,
+                name: xs_rt_right.clone(),
+            },
+            caller_uid: 2000,
+            expected_inode: victim_s0.inode_id,
+        })
+        .await
+        .expect_err("shard 1 unlink_checked must deny uid 2000 removing remote-home victim");
+    assert!(
+        matches!(&rt_deny_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for remote-target unlink_checked (uid 2000), got {rt_deny_err:?}"
+    );
+    assert_eq!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_rt_right.clone(),
+        })
+        .await
+        .expect("lookup untouched remote-home victim link")
+        .attr
+        .expect("remote-home victim link still present")
+        .inode_id,
+        victim_s0.inode_id
+    );
+    s1.unlink_checked(zulufs_common::CheckedUnlinkReq {
+        req: zulufs_common::UnlinkReq {
+            parent: hot,
+            name: xs_rt_right.clone(),
+        },
+        caller_uid: 1000,
+        expected_inode: victim_s0.inode_id,
+    })
+    .await
+    .expect("shard 1 unlink_checked must allow owner uid 1000 on remote-home victim");
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_rt_right,
+        })
+        .await
+        .expect("lookup deleted remote-home victim link")
+        .attr
+        .is_none(),
+        "remote-home victim link must be removed after owner unlink_checked"
+    );
+
     // 7. Cross-shard `link` of Shard 1 inode into Shard 0 partition!
     let mut link_left = "hl_left_0".to_owned();
     let mut j = 0u32;
