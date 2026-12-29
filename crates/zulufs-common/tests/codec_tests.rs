@@ -758,6 +758,104 @@ fn compact_codec_encoder_rejects_oversized_collections() {
     }
 }
 
+#[test]
+fn compact_codec_chunk_kv_wire_types_roundtrip() {
+    use zulufs_common::{
+        ChunkKvBatchGetItemReq, ChunkKvBatchGetItemResp, ChunkKvBatchGetReq, ChunkKvBatchGetResp,
+        ChunkKvGetReq, ChunkKvGetResp, ChunkKvKey, ChunkKvPutReq, ChunkKvPutResp, KvNamespaceId,
+        ModelLayoutSalt, RmaWindowDesc,
+    };
+
+    let key = ChunkKvKey::new(KvNamespaceId(42), ModelLayoutSalt(0xDEAD_BEEF), 0x1234_5678);
+    let payload = vec![0x5Au8; 4096];
+    let put_req = ChunkKvPutReq {
+        key,
+        byte_len: payload.len() as u32,
+        inline_data: Some(payload.clone()),
+        rma_window: Some(RmaWindowDesc {
+            iova: 0x1000,
+            rkey: 7,
+            len: 4096,
+        }),
+        stream_offset: 0,
+        total_byte_len: Some(8192),
+        commit_final: Some(true),
+        stream_id: Some(99),
+        expected_xxh3_64: Some(0xABCD_1234),
+        ttl_ms: Some(30_000),
+    };
+    let enc = encode_compact(&put_req).unwrap();
+    assert_eq!(enc[0], COMPACT_CODEC_VERSION_V1);
+    // Bulk `opt_bytes` encoding keeps raw 4 KiB payload near 1x wire size (not JSON 4x).
+    assert!(enc.len() < payload.len() + 128);
+    let dec_put: ChunkKvPutReq = decode_compact(&enc).unwrap();
+    assert_eq!(dec_put.key, key);
+    assert_eq!(dec_put.inline_data.as_deref(), Some(payload.as_slice()));
+    assert_eq!(dec_put.stream_id, Some(99));
+    assert_eq!(dec_put.expected_xxh3_64, Some(0xABCD_1234));
+    assert_eq!(dec_put.ttl_ms, Some(30_000));
+
+    let put_resp = ChunkKvPutResp {
+        stored_in_dram: true,
+        byte_len: 4096,
+        xxh3_64_digest: 0x5555,
+        effective_ttl_ms: Some(30_000),
+    };
+    let dec_put_resp: ChunkKvPutResp = decode_compact(&encode_compact(&put_resp).unwrap()).unwrap();
+    assert_eq!(dec_put_resp.effective_ttl_ms, Some(30_000));
+
+    let get_req = ChunkKvGetReq {
+        key,
+        rma_window: None,
+        offset: 0,
+        max_len: Some(4096),
+    };
+    let dec_get_req: ChunkKvGetReq = decode_compact(&encode_compact(&get_req).unwrap()).unwrap();
+    assert_eq!(dec_get_req.max_len, Some(4096));
+
+    let get_resp = ChunkKvGetResp {
+        hit: true,
+        from_dram: true,
+        byte_len: 4096,
+        inline_data: Some(payload.clone()),
+        xxh3_64_digest: Some(0x9999),
+    };
+    let dec_get_resp: ChunkKvGetResp = decode_compact(&encode_compact(&get_resp).unwrap()).unwrap();
+    assert_eq!(dec_get_resp.xxh3_64_digest, Some(0x9999));
+    assert_eq!(
+        dec_get_resp.inline_data.as_deref(),
+        Some(payload.as_slice())
+    );
+
+    let batch_req = ChunkKvBatchGetReq {
+        items: vec![ChunkKvBatchGetItemReq {
+            key,
+            rma_window: None,
+        }],
+        max_item_len: Some(64 * 1024),
+    };
+    let dec_batch_req: ChunkKvBatchGetReq =
+        decode_compact(&encode_compact(&batch_req).unwrap()).unwrap();
+    assert_eq!(dec_batch_req.max_item_len, Some(64 * 1024));
+    assert_eq!(dec_batch_req.items.len(), 1);
+
+    let batch_resp = ChunkKvBatchGetResp {
+        items: vec![ChunkKvBatchGetItemResp {
+            hit: true,
+            from_dram: false,
+            byte_len: 4096,
+            inline_data: Some(payload.clone()),
+        }],
+    };
+    let dec_batch_resp: ChunkKvBatchGetResp =
+        decode_compact(&encode_compact(&batch_resp).unwrap()).unwrap();
+    assert_eq!(dec_batch_resp.items.len(), 1);
+    assert_eq!(
+        dec_batch_resp.items[0].inline_data.as_deref(),
+        Some(payload.as_slice())
+    );
+}
+
 proptest! {
     #[test]
     fn prop_compact_crc_vec_and_opt_bytes_roundtrip(

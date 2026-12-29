@@ -47,6 +47,7 @@ class ZulufsKvConnector:
         layer_group: int = 0,
         kv_namespace_id: int = 0,
         default_replicas: int = 1,
+        default_ttl_ms: int | None = None,
         slab_size: int = 262_144,
         op_timeout_ms: int = 10_000,
     ) -> None:
@@ -54,6 +55,7 @@ class ZulufsKvConnector:
             model_id, dtype=dtype, tp_size=tp_size, layer_group=layer_group
         )
         self.default_replicas = max(1, min(3, default_replicas))
+        self.default_ttl_ms = default_ttl_ms
         self._kv = ZulufsChunkKv(
             socket_path,
             kv_namespace_id=kv_namespace_id,
@@ -73,9 +75,17 @@ class ZulufsKvConnector:
         buf: Any,
         *,
         replicas: int | None = None,
+        ttl_ms: int | None = None,
     ) -> int:
         rep = self.default_replicas if replicas is None else replicas
-        return self._kv.put(self.model_layout_salt, prefix_hash, self._unwrap(buf), replicas=rep)
+        eff_ttl = self.default_ttl_ms if ttl_ms is None else ttl_ms
+        return self._kv.put(
+            self.model_layout_salt,
+            prefix_hash,
+            self._unwrap(buf),
+            replicas=rep,
+            ttl_ms=eff_ttl,
+        )
 
     def load_kv_block(
         self,

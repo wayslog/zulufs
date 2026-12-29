@@ -1,7 +1,9 @@
 //! Zero-copy network frame header (`64 B`), RMA descriptors (`16 B`), physical slot tiers,
 //! compact `LocalChunkMeta` (`64 B` fast-path + optional inline trailers), and DMA pin guards.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -730,4 +732,26 @@ impl ChunkDmaPinCounter {
     pub const fn as_atomic(&self) -> &AtomicU32 {
         &self.active_dma_pins
     }
+}
+
+/// Default daemon-configured maximum `ttl_ms` ceiling for ephemeral `Chunk KV` entries (`24 h`).
+pub const DEFAULT_CHUNK_KV_MAX_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+static MONOTONIC_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Returns a strictly positive (`>= 1`) monotonic timestamp in milliseconds since first call.
+///
+/// Immune to NTP / wall-clock jumps and shared across `Tier0DramRing` and NVMe ephemeral spill
+/// metadata (`EphemeralEntryMeta`), which are always wiped in `O(1)` on daemon restart.
+#[inline]
+pub fn monotonic_now_ms() -> u64 {
+    let origin = MONOTONIC_CLOCK_ORIGIN.get_or_init(Instant::now);
+    (origin.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Returns `true` iff an ephemeral entry with `expires_at_ms` (`0` = no expiry) has expired at
+/// `now_ms` (`now > expires_at`).
+#[inline]
+pub const fn is_ephemeral_expired(expires_at_ms: u64, now_ms: u64) -> bool {
+    expires_at_ms != 0 && now_ms > expires_at_ms
 }

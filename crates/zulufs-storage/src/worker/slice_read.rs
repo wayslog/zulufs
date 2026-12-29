@@ -4,14 +4,16 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CHUNK_STATE_REDIRECTED_TOMBSTONE, CRC_BLOCK_SIZE_BYTES, ChainId,
     ChunkVersion, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SlotTier, ZulufsError,
-    ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64,
+    ephemeral_block_xxh3_64, is_ephemeral_expired, monotonic_now_ms,
+    verify_ephemeral_block_xxh3_64,
 };
-use zulufs_io::{BufClass, HopChannel};
+use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, HopChannel, WriteFixedFuture};
 use zulufs_kv::KvEngine;
 
 use crate::engine::meta_store::{EphemeralEntryMeta, EphemeralKey};
@@ -273,6 +275,113 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
     Err(ZulufsError::ChunkNotFound(chunk_id))
 }
 
+/// Maximum bounded wait for a transiently busy ephemeral spill staging buffer (`AdminBg` /
+/// `ClientHop1`), e.g. when cancelled or concurrent `write_fixed` I/Os are still completing.
+const EPHEMERAL_BUF_ALLOC_WAIT: Duration = Duration::from_secs(2);
+
+/// Allocates a DMA-aligned staging buffer for ephemeral NVMe spill writes without touching
+/// CRAQ forwarding/commit reserves (`ChainHop2` / `TailHop3`) or `ReadStaging`.
+///
+/// Prefers `HopChannel::AdminBg` (preventing self-deadlock when `Tier0DramRing::with_pool`
+/// shares `StorageTarget`'s pool on `ClientHop1`), falls back to `HopChannel::ClientHop1` when
+/// `AdminBg` is transiently saturated (e.g. concurrent spills or a just-cancelled `write_fixed`
+/// still draining on the I/O worker), and retries with capped async backoff if both channels are
+/// transiently full. Fails immediately if neither channel has any configured page quota.
+async fn alloc_ephemeral_write_buf(
+    pool: &AlignedBufferPool,
+    class: BufClass,
+) -> Result<FixedBufMut> {
+    let has_admin = pool.quotas().quota_for(HopChannel::AdminBg) > 0;
+    let has_client = pool.quotas().quota_for(HopChannel::ClientHop1) > 0;
+    if !has_admin && !has_client {
+        return Err(ZulufsError::BufferPoolExhausted {
+            channel: HopChannel::AdminBg.as_str(),
+        });
+    }
+    let primary_channel = if has_admin {
+        HopChannel::AdminBg
+    } else {
+        HopChannel::ClientHop1
+    };
+    let try_once = || {
+        if has_admin {
+            match pool.alloc(HopChannel::AdminBg, class) {
+                Ok(buf) => return Ok(buf),
+                Err(ZulufsError::BufferPoolExhausted { .. }) if has_client => {}
+                Err(err) => return Err(err),
+            }
+        }
+        pool.alloc(HopChannel::ClientHop1, class)
+    };
+
+    let deadline = tokio::time::Instant::now() + EPHEMERAL_BUF_ALLOC_WAIT;
+    let mut yields = 0u8;
+    let mut sleep_ms = 1u64;
+    loop {
+        match try_once() {
+            Ok(buf) => return Ok(buf),
+            Err(ZulufsError::BufferPoolExhausted { .. }) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(ZulufsError::BufferPoolExhausted {
+                        channel: primary_channel.as_str(),
+                    });
+                }
+                if yields < 8 {
+                    yields += 1;
+                    tokio::task::yield_now().await;
+                } else {
+                    let wait = Duration::from_millis(sleep_ms).min(deadline - now);
+                    tokio::time::sleep(wait).await;
+                    sleep_ms = (sleep_ms * 2).min(4);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Cancel-safe RAII rollback guard for reserved `Slot2M64M` ephemeral units while `slice.state`
+/// is released across lock-free NVMe I/O (`R2 P1-1`).
+///
+/// If dropped while an OS `write_fixed` is still in-flight, the cleanup task awaits the in-flight
+/// I/O completion before returning the reserved `2 MiB` units to `ephemeral_large_alloc` so a
+/// subsequent spill can never race on the same physical disk offset.
+struct EphemeralLargeReserveGuard {
+    slice: Arc<SliceRuntime>,
+    extents: Vec<zulufs_common::ExtentRun>,
+    inflight_write: Option<WriteFixedFuture>,
+}
+
+impl Drop for EphemeralLargeReserveGuard {
+    fn drop(&mut self) {
+        let inflight = self.inflight_write.take();
+        if self.extents.is_empty() {
+            return;
+        }
+        let extents = std::mem::take(&mut self.extents);
+        let slice = Arc::clone(&self.slice);
+        if let Some(write_fut) = inflight
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = write_fut.await;
+                let mut st = slice.state.lock().await;
+                st.ephemeral_large_alloc.abort_reserved_units(&extents);
+            });
+            return;
+        }
+        if let Ok(mut st) = slice.state.try_lock() {
+            st.ephemeral_large_alloc.abort_reserved_units(&extents);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut st = slice.state.lock().await;
+                st.ephemeral_large_alloc.abort_reserved_units(&extents);
+            });
+        }
+    }
+}
+
 /// Writes an `Ephemeral1NoFsync` block into either:
 /// - `< 2 MiB`: the slice's `4 KiB`-aligned `Fifo4K` ring (`ephemeral_segment_path(slice_id, 0)`), OR
 /// - `>= 2 MiB`: the slice's segregated `Slot2M64M` ephemeral file (`ephemeral_segment_path(slice_id, 1+)`)
@@ -281,7 +390,7 @@ pub(crate) async fn acquire_epoch_verified_meta_and_pin<K: KvEngine>(
 /// Both paths incur `0` `RocksDB` WAL writes and store a whole-block `xxh3_64` anti-`NaN` digest.
 pub(crate) async fn write_ephemeral<K: KvEngine>(
     shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    slice: &Arc<SliceRuntime>,
     req: EphemeralWriteReq,
 ) -> Result<EphemeralWriteResp> {
     if req.data.is_empty() {
@@ -297,21 +406,41 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
     }
 
     let digest = ephemeral_block_xxh3_64(&req.data);
+    // Drop already-expired ephemeral blocks without incurring SSD flash writes.
+    if is_ephemeral_expired(req.expires_at_ms, monotonic_now_ms()) {
+        {
+            let mut st = slice.state.lock().await;
+            st.ephemeral_ring.remove_entry(&req.key);
+            st.ephemeral_large_alloc.remove(&req.key);
+        }
+        let _ = shared
+            .meta_store
+            .delete_ephemeral_meta(&*shared.kv, &req.key)
+            .await;
+        return Ok(EphemeralWriteResp {
+            slice_id: slice.slice_id,
+            physical_offset: 0,
+            byte_len: req.data.len() as u32,
+            xxh3_64_digest: digest,
+            nvme_token: None,
+            evicted_keys: Vec::new(),
+        });
+    }
+
     if req.data.len() < SUBBLOCK_SIZE_BYTES {
         let aligned_len = align_up_4k(req.data.len());
-        let mut wbuf = shared
-            .pool
-            .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
+        let mut wbuf =
+            alloc_ephemeral_write_buf(&shared.pool, BufClass::for_len(aligned_len)?).await?;
         wbuf[..aligned_len].fill(0);
         wbuf[..req.data.len()].copy_from_slice(&req.data);
         let wslice = wbuf.freeze_len(aligned_len)?;
 
-        let (file, slot) = {
+        let (file, slot, evicted) = {
             let mut st = slice.state.lock().await;
             let _ = st.ephemeral_large_alloc.remove(&req.key);
-            let slot = st.ephemeral_ring.allocate_contiguous(req.data.len())?;
+            let (slot, evicted) = st.ephemeral_ring.allocate_contiguous(req.data.len())?;
             let file = shared.get_or_open_ephemeral_file(&mut st)?;
-            (file, slot)
+            (file, slot, evicted)
         };
 
         // NoFsync direct write to segregated Ephemeral FIFO ring segment (seg 0).
@@ -325,6 +454,7 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             byte_len: req.data.len() as u32,
             block_count_4k: slot.block_count_4k,
             xxh3_64_digest: digest,
+            expires_at_ms: req.expires_at_ms,
         };
 
         let installed = {
@@ -344,6 +474,14 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
                 .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
                 .await?;
         }
+        for &(ev_key, _) in &evicted {
+            if ev_key != req.key {
+                let _ = shared
+                    .meta_store
+                    .delete_ephemeral_meta(&*shared.kv, &ev_key)
+                    .await;
+            }
+        }
         shared
             .counters
             .ephemeral_writes
@@ -354,34 +492,47 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             physical_offset: slot.physical_offset,
             byte_len: entry.byte_len(),
             xxh3_64_digest: digest,
+            nvme_token: installed.then_some(
+                crate::engine::slot_allocator::EphemeralFifoRing::token_for_gen(
+                    slot.ring_generation_block,
+                ),
+            ),
+            evicted_keys: evicted,
         });
     }
 
     // Large ephemeral path (`>= 2 MiB`, up to `64 MiB`): two-phase reserve -> write -> commit
     // on segregated `Slot2M64M` file (seg 1+) so readers never see unwritten disk units (`R1 P0-2`).
-    let (file, seg_id, extents, evicted) = {
+    // Arm a cancel-safe RAII rollback guard BEFORE releasing `slice.state.lock()` so dropping the
+    // future mid-I/O or while re-acquiring `slice.state` can never leak `2 MiB` units (`R2 P1-1`).
+    let (file, seg_id, evicted, mut reserve_guard) = {
         let mut st = slice.state.lock().await;
         let (seg_id, extents, evicted) = st.ephemeral_large_alloc.reserve_units(req.data.len())?;
+        let mut guard = EphemeralLargeReserveGuard {
+            slice: Arc::clone(slice),
+            extents,
+            inflight_write: None,
+        };
         let file = match shared.get_or_open_ephemeral_large_file(&mut st, seg_id) {
             Ok(f) => f,
             Err(e) => {
+                let extents = std::mem::take(&mut guard.extents);
                 st.ephemeral_large_alloc.abort_reserved_units(&extents);
                 return Err(e);
             }
         };
-        (file, seg_id, extents, evicted)
+        (file, seg_id, evicted, guard)
     };
 
-    let units = crate::engine::slot_allocator::expand_extent_runs(&extents);
+    let units = crate::engine::slot_allocator::expand_extent_runs(&reserve_guard.extents);
     let mut first_off = 0u64;
     let mut data_pos = 0usize;
     let write_res: Result<()> = async {
         for (idx, (_, unit_2m)) in units.into_iter().flatten().enumerate() {
             let chunk_len = (req.data.len() - data_pos).min(SUBBLOCK_SIZE_BYTES);
             let aligned_len = align_up_4k(chunk_len);
-            let mut wbuf = shared
-                .pool
-                .alloc(HopChannel::ClientHop1, BufClass::for_len(aligned_len)?)?;
+            let mut wbuf =
+                alloc_ephemeral_write_buf(&shared.pool, BufClass::for_len(aligned_len)?).await?;
             wbuf[..aligned_len].fill(0);
             wbuf[..chunk_len].copy_from_slice(&req.data[data_pos..data_pos + chunk_len]);
             let wslice = wbuf.freeze_len(aligned_len)?;
@@ -389,7 +540,14 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             if idx == 0 {
                 first_off = phys_off;
             }
-            file.write_fixed(phys_off, &wslice, aligned_len).await?;
+            reserve_guard.inflight_write = Some(file.write_fixed(phys_off, &wslice, aligned_len));
+            let res = reserve_guard
+                .inflight_write
+                .as_mut()
+                .expect("inflight_write set")
+                .await;
+            reserve_guard.inflight_write = None;
+            res?;
             data_pos += chunk_len;
         }
         Ok(())
@@ -398,26 +556,36 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
 
     if let Err(err) = write_res {
         let mut st = slice.state.lock().await;
+        let extents = std::mem::take(&mut reserve_guard.extents);
         st.ephemeral_large_alloc.abort_reserved_units(&extents);
         return Err(err);
     }
 
-    let entry = {
+    let (entry, nvme_token) = {
         let mut st = slice.state.lock().await;
+        let extents = std::mem::take(&mut reserve_guard.extents);
         let _ = st.ephemeral_ring.remove_entry(&req.key);
-        st.ephemeral_large_alloc
-            .commit_entry(req.key, seg_id, extents, req.data.len(), digest)
+        st.ephemeral_large_alloc.commit_entry(
+            req.key,
+            seg_id,
+            extents,
+            req.data.len(),
+            digest,
+            req.expires_at_ms,
+        )
     };
 
     shared
         .meta_store
         .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
         .await?;
-    for ev_key in evicted {
-        let _ = shared
-            .meta_store
-            .delete_ephemeral_meta(&*shared.kv, &ev_key)
-            .await;
+    for &(ev_key, _) in &evicted {
+        if ev_key != req.key {
+            let _ = shared
+                .meta_store
+                .delete_ephemeral_meta(&*shared.kv, &ev_key)
+                .await;
+        }
     }
     shared
         .counters
@@ -429,6 +597,8 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
         physical_offset: first_off,
         byte_len: entry.byte_len(),
         xxh3_64_digest: digest,
+        nvme_token: Some(nvme_token),
+        evicted_keys: evicted,
     })
 }
 
@@ -439,26 +609,50 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
     slice: &SliceRuntime,
     req: EphemeralReadReq,
 ) -> Result<EphemeralReadOutcome> {
-    let (file, entry) = {
+    let now_ms = monotonic_now_ms();
+    let mut expired_to_delete = false;
+    let found = {
         let mut st = slice.state.lock().await;
         if let Some(entry) = st.ephemeral_ring.get_live(&req.key) {
-            let file = shared.get_or_open_ephemeral_file(&mut st)?;
-            (file, entry)
+            if entry.is_expired_at(now_ms) {
+                st.ephemeral_ring.remove_entry(&req.key);
+                expired_to_delete = true;
+                None
+            } else {
+                let file = shared.get_or_open_ephemeral_file(&mut st)?;
+                Some((file, entry))
+            }
         } else if let Some(entry) = st.ephemeral_large_alloc.get(&req.key) {
-            let seg_id = match &entry {
-                EphemeralEntryMeta::Slot2M64M { segment_id, .. } => *segment_id,
-                EphemeralEntryMeta::Fifo4K { .. } => unreachable!(),
-            };
-            let file = shared.get_or_open_ephemeral_large_file(&mut st, seg_id)?;
-            (file, entry)
+            if entry.is_expired_at(now_ms) {
+                st.ephemeral_large_alloc.remove(&req.key);
+                expired_to_delete = true;
+                None
+            } else {
+                let seg_id = match &entry {
+                    EphemeralEntryMeta::Slot2M64M { segment_id, .. } => *segment_id,
+                    EphemeralEntryMeta::Fifo4K { .. } => unreachable!(),
+                };
+                let file = shared.get_or_open_ephemeral_large_file(&mut st, seg_id)?;
+                Some((file, entry))
+            }
         } else {
-            return Ok(EphemeralReadOutcome::CacheMiss);
+            None
         }
+    };
+    if expired_to_delete {
+        let _ = shared
+            .meta_store
+            .delete_ephemeral_meta(&*shared.kv, &req.key)
+            .await;
+    }
+    let Some((file, entry)) = found else {
+        return Ok(EphemeralReadOutcome::CacheMiss);
     };
 
     let expected_digest = entry.xxh3_64_digest();
-    let payload: Bytes = match entry {
-        EphemeralEntryMeta::Fifo4K {
+    let expires_at_ms = entry.expires_at_ms();
+    let payload: Bytes = match &entry {
+        &EphemeralEntryMeta::Fifo4K {
             physical_offset,
             byte_len,
             block_count_4k,
@@ -488,9 +682,9 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
         EphemeralEntryMeta::Slot2M64M {
             extents, byte_len, ..
         } => {
-            let total_len = byte_len as usize;
+            let total_len = *byte_len as usize;
             let mut out = Vec::with_capacity(total_len);
-            for (_, unit_2m) in crate::engine::slot_allocator::expand_extent_runs(&extents)
+            for (_, unit_2m) in crate::engine::slot_allocator::expand_extent_runs(extents)
                 .into_iter()
                 .flatten()
             {
@@ -527,7 +721,11 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
     };
 
     match verify_ephemeral_block_xxh3_64(&payload, expected_digest) {
-        Ok(()) => Ok(EphemeralReadOutcome::Hit(payload)),
+        Ok(()) => Ok(EphemeralReadOutcome::Hit {
+            data: payload,
+            xxh3_64_digest: expected_digest,
+            expires_at_ms,
+        }),
         Err(err) => {
             shared
                 .counters
@@ -535,15 +733,28 @@ pub(crate) async fn read_ephemeral<K: KvEngine>(
                 .fetch_add(1, Ordering::Relaxed);
             match req.caller {
                 EphemeralCaller::ChunkKv => {
-                    {
+                    // Only evict if the currently stored metadata still matches the exact entry
+                    // that failed verification, preventing a stale torn read from clobbering a
+                    // concurrently overwritten valid entry for `req.key`.
+                    let removed = {
                         let mut st = slice.state.lock().await;
-                        st.ephemeral_ring.remove_entry(&req.key);
-                        st.ephemeral_large_alloc.remove(&req.key);
+                        let mut did_remove = false;
+                        if st.ephemeral_ring.get_live(&req.key).as_ref() == Some(&entry) {
+                            st.ephemeral_ring.remove_entry(&req.key);
+                            did_remove = true;
+                        }
+                        if st.ephemeral_large_alloc.get(&req.key).as_ref() == Some(&entry) {
+                            st.ephemeral_large_alloc.remove(&req.key);
+                            did_remove = true;
+                        }
+                        did_remove
+                    };
+                    if removed {
+                        let _ = shared
+                            .meta_store
+                            .delete_ephemeral_meta(&*shared.kv, &req.key)
+                            .await;
                     }
-                    let _ = shared
-                        .meta_store
-                        .delete_ephemeral_meta(&*shared.kv, &req.key)
-                        .await;
                     Ok(EphemeralReadOutcome::CacheMiss)
                 }
                 EphemeralCaller::PosixScratch => Err(err),
@@ -569,4 +780,43 @@ pub(crate) async fn delete_ephemeral<K: KvEngine>(
         .delete_ephemeral_meta(&*shared.kv, &key)
         .await;
     Ok(existed)
+}
+
+/// Deletes an ephemeral block (`Fifo4K` or `Slot2M64M`) only if its stored `expires_at_ms` is
+/// already expired at `now_ms`, preventing lazy read-time expiry cleanup from clobbering a
+/// concurrently written fresh live entry.
+pub(crate) async fn delete_ephemeral_if_expired<K: KvEngine>(
+    shared: &TargetShared<K>,
+    slice: &SliceRuntime,
+    key: EphemeralKey,
+    now_ms: u64,
+) -> Result<bool> {
+    let removed = {
+        let mut st = slice.state.lock().await;
+        let mut did_remove = false;
+        if st
+            .ephemeral_ring
+            .get_live(&key)
+            .is_some_and(|e| e.is_expired_at(now_ms))
+        {
+            st.ephemeral_ring.remove_entry(&key);
+            did_remove = true;
+        }
+        if st
+            .ephemeral_large_alloc
+            .get(&key)
+            .is_some_and(|e| e.is_expired_at(now_ms))
+        {
+            st.ephemeral_large_alloc.remove(&key);
+            did_remove = true;
+        }
+        did_remove
+    };
+    if removed {
+        let _ = shared
+            .meta_store
+            .delete_ephemeral_meta(&*shared.kv, &key)
+            .await;
+    }
+    Ok(removed)
 }

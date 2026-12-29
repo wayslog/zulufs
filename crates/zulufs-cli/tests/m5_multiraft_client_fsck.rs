@@ -79,7 +79,7 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
             .await
             .expect("open storage"),
     );
-    let st_srv = StorageRpcServer::start(
+    let st_srv = StorageRpcServer::start_with_dram_ring(
         StorageRpcServerConfig {
             target_id: TargetId(1),
             host_id: HostId(1),
@@ -89,6 +89,7 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
             heartbeat_interval: Duration::from_millis(200),
         },
         Arc::clone(&target),
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
     )
     .await
     .expect("start storage rpc");

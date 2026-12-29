@@ -24,7 +24,8 @@ use zulufs_transport::{DualModeTransport, EndpointAddr};
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
     CqEntry, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
-    ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
+    SQE_FLAG_CHUNK_KV_HAS_TTL, SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken,
+    SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
@@ -184,6 +185,7 @@ pub enum UsrbioRequest {
         model_layout_salt: u64,
         prefix_hash_128: u128,
         replicas: u8,
+        ttl_ms: Option<u64>,
         data: Vec<u8>,
     },
     /// `256-bit` `Chunk KV` get (`0` Write slab consumed — 24 B inline in `SqEntry`).
@@ -2008,11 +2010,22 @@ fn decode_sqe_request(
         UsrbioOp::ChunkKvPut => {
             let p = require_payload()?;
             let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
-            let replicas = (sqe.flags as u8).clamp(1, 3);
+            let replicas = ((sqe.flags & SQE_FLAG_CHUNK_KV_REPLICAS_MASK) as u8).clamp(1, 3);
+            let ttl_ms = if (sqe.flags & SQE_FLAG_CHUNK_KV_HAS_TTL) != 0 {
+                if sqe.offset == 0 {
+                    return Err(ZulufsError::InvalidArgument(
+                        "ChunkKvPut ttl_ms must be > 0".into(),
+                    ));
+                }
+                Some(sqe.offset)
+            } else {
+                None
+            };
             Ok(UsrbioRequest::ChunkKvPut {
                 model_layout_salt: sqe.inode_id,
                 prefix_hash_128,
                 replicas,
+                ttl_ms,
                 data: p.to_vec(),
             })
         }

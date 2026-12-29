@@ -233,17 +233,11 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
             .expect("open rocksdb");
 
         let w_kv = target
-            .write_ephemeral(EphemeralWriteReq {
-                key: kv_key,
-                data: mla_40k.clone(),
-            })
+            .write_ephemeral(EphemeralWriteReq::new(kv_key, mla_40k.clone()))
             .await
             .expect("write kv ephemeral");
         let w_posix = target
-            .write_ephemeral(EphemeralWriteReq {
-                key: posix_key,
-                data: scratch_12k.clone(),
-            })
+            .write_ephemeral(EphemeralWriteReq::new(posix_key, scratch_12k.clone()))
             .await
             .expect("write posix ephemeral");
 
@@ -255,7 +249,10 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
             })
             .await
             .expect("read kv hit");
-        assert_eq!(hit_kv, EphemeralReadOutcome::Hit(mla_40k.clone()));
+        assert!(matches!(
+            hit_kv,
+            EphemeralReadOutcome::Hit { ref data, .. } if data == &mla_40k
+        ));
 
         let hit_posix = target
             .read_ephemeral(EphemeralReadReq {
@@ -264,7 +261,10 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
             })
             .await
             .expect("read posix hit");
-        assert_eq!(hit_posix, EphemeralReadOutcome::Hit(scratch_12k.clone()));
+        assert!(matches!(
+            hit_posix,
+            EphemeralReadOutcome::Hit { ref data, .. } if data == &scratch_12k
+        ));
 
         // Flip 1 byte directly in the ephemeral FIFO ring file for `kv_key` -> ChunkKv gets clean CacheMiss!
         let kv_ephem_path = cfg.ephemeral_segment_path(w_kv.slice_id, 0);
@@ -296,10 +296,7 @@ async fn ephemeral_fifo_ring_startup_o1_reset_and_xxh3_anti_nan_corruption() {
 
         // Write a fresh valid ephemeral entry before simulated restart.
         target
-            .write_ephemeral(EphemeralWriteReq {
-                key: kv_key,
-                data: mla_40k.clone(),
-            })
+            .write_ephemeral(EphemeralWriteReq::new(kv_key, mla_40k.clone()))
             .await
             .expect("re-write kv ephemeral");
     }
@@ -578,10 +575,7 @@ async fn ephemeral_ring_exact_full_capacity_write_stays_live_until_overwritten()
     let full_ring_payload = Bytes::from(vec![0x7Du8; 64 * 1024]);
 
     target
-        .write_ephemeral(EphemeralWriteReq {
-            key: k1,
-            data: full_ring_payload.clone(),
-        })
+        .write_ephemeral(EphemeralWriteReq::new(k1, full_ring_payload.clone()))
         .await
         .expect("write exact full-ring payload");
 
@@ -592,15 +586,15 @@ async fn ephemeral_ring_exact_full_capacity_write_stays_live_until_overwritten()
         })
         .await
         .expect("read exact full-ring payload");
-    assert_eq!(rd1, EphemeralReadOutcome::Hit(full_ring_payload));
+    assert!(matches!(
+        rd1,
+        EphemeralReadOutcome::Hit { ref data, .. } if data == &full_ring_payload
+    ));
 
     // Writing another 4 KiB entry wraps around and evicts k1 cleanly.
     let small = Bytes::from(vec![0x12u8; 4096]);
     target
-        .write_ephemeral(EphemeralWriteReq {
-            key: k2,
-            data: small.clone(),
-        })
+        .write_ephemeral(EphemeralWriteReq::new(k2, small.clone()))
         .await
         .expect("write second entry");
     assert_eq!(
@@ -613,7 +607,7 @@ async fn ephemeral_ring_exact_full_capacity_write_stays_live_until_overwritten()
             .unwrap(),
         EphemeralReadOutcome::CacheMiss
     );
-    assert_eq!(
+    assert!(matches!(
         target
             .read_ephemeral(EphemeralReadReq {
                 key: k2,
@@ -621,8 +615,8 @@ async fn ephemeral_ring_exact_full_capacity_write_stays_live_until_overwritten()
             })
             .await
             .unwrap(),
-        EphemeralReadOutcome::Hit(small)
-    );
+        EphemeralReadOutcome::Hit { ref data, .. } if data == &small
+    ));
 }
 
 fn corrupt_single_byte(path: &std::path::Path, offset: u64) {

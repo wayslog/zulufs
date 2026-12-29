@@ -401,7 +401,19 @@ def test_chunk_kv_and_vllm_kv_connector_zero_copy(mount_daemon_sock: str) -> Non
         assert conn.evict_kv_block(p1) is True
         assert conn.load_kv_block(p1, dst1) is None
 
-    # Direct `ZulufsChunkKv` check with 128-bit integer prefix hash.
+        # Per-entry `ttl_ms` expiration returns clean `None` (`CacheMiss`) once expired.
+        p_ttl = compute_prefix_hash_128([9001, 9002, 9003])
+        assert conn.store_kv_block(p_ttl, block1, ttl_ms=600) == 1
+        assert conn.load_kv_block(p_ttl, dst1) == 40_960
+        assert dst1 == block1
+        time.sleep(0.75)
+        assert conn.load_kv_block(p_ttl, dst1) is None
+
+        # `ttl_ms == 0` is rejected cleanly with `ValueError`.
+        with pytest.raises(ValueError):
+            conn.store_kv_block(p_ttl, block1, ttl_ms=0)
+
+    # Direct `ZulufsChunkKv` check with 128-bit integer prefix hash and `ttl_ms`.
     with ZulufsChunkKv(mount_daemon_sock, kv_namespace_id=88) as kv:
         raw = bytes([0x3C] * 8192)
         assert kv.put(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210, raw) == 1
@@ -409,4 +421,9 @@ def test_chunk_kv_and_vllm_kv_connector_zero_copy(mount_daemon_sock: str) -> Non
         assert kv.get_into(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210, out) == 8192
         assert out == raw
         assert kv.delete(0x5A5A, 0x123456789ABCDEF0_FEDCBA9876543210) is True
+
+        assert kv.put(0x5A5A, 0xCAFEBABE, raw, ttl_ms=600) == 1
+        assert kv.get_into(0x5A5A, 0xCAFEBABE, out) == 8192
+        time.sleep(0.75)
+        assert kv.get_into(0x5A5A, 0xCAFEBABE, out) is None
 

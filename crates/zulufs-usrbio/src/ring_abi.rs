@@ -168,6 +168,11 @@ pub struct CqEntry {
 /// Sentinel `slab_index` indicating no slab is attached to an `SqEntry` or `CqEntry`.
 pub const NO_SLAB_INDEX: u32 = u32::MAX;
 
+/// Mask extracting `replicas` (`1..=3`) from `SqEntry::flags` for `ChunkKv*` ops.
+pub const SQE_FLAG_CHUNK_KV_REPLICAS_MASK: u16 = 0x00FF;
+/// Flag bit in `SqEntry::flags` indicating `SqEntry::offset` carries a `ttl_ms: u64` for `ChunkKvPut`.
+pub const SQE_FLAG_CHUNK_KV_HAS_TTL: u16 = 1 << 8;
+
 /// `8 B` generation-tagged slab token transferred across `free_write_ring` and `return_read_ring`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

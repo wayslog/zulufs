@@ -149,3 +149,81 @@ async fn zulufs_storage_init_and_inspect_library_and_cli_flow() {
     let table = format_storage_inspect_table(&insp_rep);
     assert!(table.contains("Online Bitmap Verify : [PASS]"));
 }
+
+#[test]
+fn cli_validation_fails_fast_before_opening_rocksdb_or_embedded_cluster() {
+    let storage_bin = env!("CARGO_BIN_EXE_zulufs-storage");
+    let mount_bin = env!("CARGO_BIN_EXE_zulufs-mount");
+
+    // 1. `zulufs-storage serve` rejects invalid `--dram-ring-mb`, `--dram-high-watermark-pct`, and
+    //    `--chunk-kv-max-ttl-ms` BEFORE creating/opening RocksDB in `--data-dir`.
+    for (label, extra_args, expected_err) in [
+        (
+            "dram_ring_mb < 2",
+            vec!["--dram-ring-mb", "1"],
+            "--dram-ring-mb must be >= 2",
+        ),
+        (
+            "chunk_kv_max_ttl_ms == 0",
+            vec!["--chunk-kv-max-ttl-ms", "0"],
+            "--chunk-kv-max-ttl-ms must be > 0",
+        ),
+        (
+            "dram_high_watermark_pct == 0",
+            vec!["--dram-high-watermark-pct", "0"],
+            "high_watermark_pct",
+        ),
+        (
+            "dram_high_watermark_pct == 100",
+            vec!["--dram-high-watermark-pct", "100"],
+            "high_watermark_pct",
+        ),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let mut cmd = Command::new(storage_bin);
+        cmd.args(["serve", "--data-dir"])
+            .arg(dir.path())
+            .args(&extra_args);
+        let out = cmd.output().expect("spawn zulufs-storage serve");
+        assert!(
+            !out.status.success(),
+            "expected failure for {label}, got success"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected stderr for {label} to contain `{expected_err}`, got: {stderr}"
+        );
+        assert!(
+            std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .next()
+                .is_none(),
+            "zulufs-storage serve ({label}) must fail before opening/creating RocksDB files"
+        );
+    }
+
+    // 2. `zulufs-mount --embedded-test-cluster --chunk-kv-max-ttl-ms 0` fails fast before booting
+    //    the embedded cluster or creating the USRBIO socket.
+    let mount_dir = tempdir().expect("mount tempdir");
+    let sock = mount_dir.path().join("should_not_exist.sock");
+    let out = Command::new(mount_bin)
+        .args(["--embedded-test-cluster", "--chunk-kv-max-ttl-ms", "0"])
+        .args(["--usrbio-sock"])
+        .arg(&sock)
+        .output()
+        .expect("spawn zulufs-mount");
+    assert!(
+        !out.status.success(),
+        "expected zulufs-mount to reject --chunk-kv-max-ttl-ms 0"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--chunk-kv-max-ttl-ms must be > 0"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !sock.exists(),
+        "zulufs-mount must fail before starting embedded cluster or creating USRBIO socket"
+    );
+}

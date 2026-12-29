@@ -14,9 +14,10 @@ use zulufs_cli::{
     emit_cli_report, format_storage_inspect_table, init_cli_tracing, init_storage_target,
     inspect_storage_target,
 };
-use zulufs_common::{HostId, TargetId};
+use zulufs_common::{DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, TargetId};
 use zulufs_storage::{
-    StorageRpcServer, StorageRpcServerConfig, StorageTarget, StorageTargetConfig,
+    DEFAULT_TIER0_HIGH_WATERMARK_PCT, StorageRpcServer, StorageRpcServerConfig, StorageTarget,
+    StorageTargetConfig, Tier0DramRingConfig,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -80,6 +81,15 @@ struct ServeArgs {
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Pre-registered Tier-0 DRAM Ring capacity in MiB (multiple of 2 MiB; default 1024 MiB = 1 GiB).
+    #[arg(long, default_value_t = 1024)]
+    dram_ring_mb: usize,
+    /// High watermark percentage (`1..=99`, default `80`) triggering async background NVMe spilling.
+    #[arg(long, default_value_t = DEFAULT_TIER0_HIGH_WATERMARK_PCT)]
+    dram_high_watermark_pct: u8,
+    /// Daemon-configured maximum `ttl_ms` ceiling for ephemeral `Chunk KV` entries (default 24h).
+    #[arg(long, default_value_t = DEFAULT_CHUNK_KV_MAX_TTL_MS)]
+    chunk_kv_max_ttl_ms: u64,
 }
 
 #[tokio::main]
@@ -94,6 +104,38 @@ async fn main() -> ExitCode {
         ),
         StorageCommand::Inspect(args) => (inspect_storage_target(&args.data_dir).await, args.json),
         StorageCommand::Serve(args) => {
+            if args.dram_ring_mb < 2 {
+                eprintln!("zulufs-storage serve failed: --dram-ring-mb must be >= 2");
+                return ExitCode::FAILURE;
+            }
+            if args.chunk_kv_max_ttl_ms == 0 {
+                eprintln!("zulufs-storage serve failed: --chunk-kv-max-ttl-ms must be > 0");
+                return ExitCode::FAILURE;
+            }
+            let Some(cap_bytes) = args
+                .dram_ring_mb
+                .checked_mul(1024 * 1024)
+                .and_then(|b| b.checked_next_multiple_of(2 * 1024 * 1024))
+            else {
+                eprintln!(
+                    "zulufs-storage serve failed: --dram-ring-mb {} overflows addressable bytes",
+                    args.dram_ring_mb
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut dram_cfg = Tier0DramRingConfig {
+                capacity_bytes: cap_bytes,
+                high_watermark_pct: args.dram_high_watermark_pct,
+                max_ttl_ms: args.chunk_kv_max_ttl_ms,
+                ..Tier0DramRingConfig::default()
+            };
+            if dram_cfg.low_watermark_pct >= dram_cfg.high_watermark_pct {
+                dram_cfg.low_watermark_pct = dram_cfg.high_watermark_pct.saturating_sub(20);
+            }
+            if let Err(e) = dram_cfg.validate() {
+                eprintln!("zulufs-storage serve invalid DRAM ring config: {e}");
+                return ExitCode::FAILURE;
+            }
             let mut cfg = StorageTargetConfig::production(&args.data_dir);
             cfg.target_id = TargetId(args.target_id);
             cfg.workers = args.workers.max(1);
@@ -120,7 +162,7 @@ async fn main() -> ExitCode {
                 boot_instance_id: boot_id,
                 heartbeat_interval: Duration::from_millis(500),
             };
-            match StorageRpcServer::start(srv_cfg, target).await {
+            match StorageRpcServer::start_with_dram_ring(srv_cfg, target, dram_cfg).await {
                 Ok(srv) => {
                     tracing::info!(
                         target_id = args.target_id,
