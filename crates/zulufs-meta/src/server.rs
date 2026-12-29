@@ -180,6 +180,9 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
         // `local_dentry_count >= split_threshold` triggers `Freeze-Ship-Switch` asynchronously
         // without blocking foreground `create` or delaying session/outbox sweeps!
         for ns_ref in shards.values() {
+            if ns_ref.fsm().config().split_threshold == 0 {
+                continue;
+            }
             let ns_split = Arc::clone(ns_ref);
             let mut split_shutdown = shutdown_rx.clone();
             let split_tick = config.background_sweep_interval;
@@ -223,6 +226,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
                             let _ = ns.sweep_expired_sessions_once().await;
                             let _ = ns.run_graveyard_pass().await;
                             let _ = ns.run_outbox_delivery_pass().await;
+                            let _ = ns.run_quota_epoch_sync_pass().await;
                             let _ = ns.sweep_expired_freezes_and_trash().await;
                         }
                     }

@@ -216,6 +216,35 @@ impl NamespaceFsm {
         }
     }
 
+    /// Loads an existing parent directory's `DirMeta` on `self_shard`, returning
+    /// `StaleDirPartitionEpoch` when `parent` belongs to another home shard and no partition of
+    /// `parent` is currently installed locally (`ADR-0008`).
+    pub(crate) async fn load_existing_parent_dir_meta<K: KvEngine>(
+        &self,
+        kv: &K,
+        cfs: GroupCfHandles,
+        parent: InodeId,
+    ) -> Result<DirMeta> {
+        match self.load_dir_meta(kv, cfs, parent).await? {
+            Some(dm) => Ok(dm),
+            None if parent.home_shard() != self.config.home_shard => {
+                Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: 2,
+                    actual: 1,
+                })
+            }
+            None => {
+                let pa = self.load_inode(kv, cfs, parent).await?.ok_or_else(|| {
+                    ZulufsError::EntryNotFound(format!("parent {:?} not found", parent))
+                })?;
+                if pa.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(format!("{:?}", parent)));
+                }
+                Ok(DirMeta::single_partition(parent, self.default_partition()))
+            }
+        }
+    }
+
     pub(crate) fn stage_dir_meta<B: KvWriteBatch>(
         &self,
         cfs: GroupCfHandles,
@@ -424,13 +453,6 @@ impl NamespaceFsm {
                     }
                     Some(pa)
                 };
-                if kv
-                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
-                    .await?
-                    .is_some()
-                {
-                    return Err(ZulufsError::AlreadyExists(req.name));
-                }
                 let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
                     Some(dm) => dm,
                     None if is_remote_parent => {
@@ -442,6 +464,13 @@ impl NamespaceFsm {
                     None => DirMeta::single_partition(req.parent, self.default_partition()),
                 };
                 validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+                if kv
+                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::AlreadyExists(req.name));
+                }
 
                 let mut counters = self.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
@@ -531,13 +560,6 @@ impl NamespaceFsm {
                     }
                     Some(pa)
                 };
-                if kv
-                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
-                    .await?
-                    .is_some()
-                {
-                    return Err(ZulufsError::AlreadyExists(req.name));
-                }
                 let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
                     Some(dm) => dm,
                     None if is_remote_parent => {
@@ -549,6 +571,13 @@ impl NamespaceFsm {
                     None => DirMeta::single_partition(req.parent, self.default_partition()),
                 };
                 validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+                if kv
+                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::AlreadyExists(req.name));
+                }
 
                 let mut counters = self.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
@@ -658,13 +687,6 @@ impl NamespaceFsm {
                     }
                     Some(pa)
                 };
-                if kv
-                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
-                    .await?
-                    .is_some()
-                {
-                    return Err(ZulufsError::AlreadyExists(req.name));
-                }
                 let mut parent_dm = match self.load_dir_meta(kv, cfs, req.parent).await? {
                     Some(dm) => dm,
                     None if is_remote_parent => {
@@ -676,6 +698,13 @@ impl NamespaceFsm {
                     None => DirMeta::single_partition(req.parent, self.default_partition()),
                 };
                 validate_partition_writable(self.config.home_shard, &parent_dm, h16, ts_ms)?;
+                if kv
+                    .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::AlreadyExists(req.name));
+                }
 
                 let mut counters = self.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
@@ -763,13 +792,6 @@ impl NamespaceFsm {
                     return Err(ZulufsError::NotADirectory(format!("{:?}", req.new_parent)));
                 }
                 let h16 = dir_name_hash16(req.new_name.as_bytes());
-                if kv
-                    .get_dentry(cfs.dir_cf, req.new_parent, h16, req.new_name.as_bytes())
-                    .await?
-                    .is_some()
-                {
-                    return Err(ZulufsError::AlreadyExists(req.new_name));
-                }
                 let mut parent_dm = self
                     .load_dir_meta(kv, cfs, req.new_parent)
                     .await?
@@ -777,6 +799,13 @@ impl NamespaceFsm {
                         DirMeta::single_partition(req.new_parent, self.default_partition())
                     });
                 validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
+                if kv
+                    .get_dentry(cfs.dir_cf, req.new_parent, h16, req.new_name.as_bytes())
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::AlreadyExists(req.new_name));
+                }
                 if target_attr.quota_root_ino != parent_dm.quota_root_ino {
                     return Err(ZulufsError::UnsupportedOperation(
                         "cannot hard-link inode across distinct directory quota domains".into(),
@@ -803,6 +832,10 @@ impl NamespaceFsm {
             NamespaceCmd::Rmdir(req) => {
                 validate_name(&req.name)?;
                 let h16 = dir_name_hash16(req.name.as_bytes());
+                let mut parent_dm = self
+                    .load_existing_parent_dir_meta(kv, cfs, req.parent)
+                    .await?;
+                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
                 let entry = kv
                     .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
                     .await?
@@ -830,11 +863,6 @@ impl NamespaceFsm {
                         return Err(ZulufsError::DirectoryNotEmpty(req.name));
                     }
                 }
-                let mut parent_dm = self
-                    .load_dir_meta(kv, cfs, req.parent)
-                    .await?
-                    .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
-                validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
 
                 self.stage_delete_dentry(cfs, batch, req.parent, &req.name);
@@ -862,6 +890,7 @@ impl NamespaceFsm {
             }
             NamespaceCmd::Unlink {
                 req,
+                trash_retention_ms,
                 resolved_quota_root_ino,
                 resolved_quota_bytes,
             } => {
@@ -871,6 +900,7 @@ impl NamespaceFsm {
                     cfs,
                     batch,
                     req,
+                    trash_retention_ms,
                     resolved_quota_root_ino,
                     resolved_quota_bytes,
                     ts_ms,

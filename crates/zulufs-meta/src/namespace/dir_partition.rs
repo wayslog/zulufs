@@ -14,8 +14,9 @@ use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 use crate::namespace::fsm::{NamespaceFsm, validate_name};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, mark_rename_dedup_done, rename_dedup_key,
-    retire_deleted_directory, retired_quota_bytes, stage_outbox_item,
+    QuotaBatchCache, check_and_charge_quota, load_dir_quota, load_quota_ledger,
+    mark_rename_dedup_done, rename_dedup_key, retire_deleted_directory, retired_quota_bytes,
+    stage_outbox_item, stage_quota_ledger,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -252,6 +253,9 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             }
             fsm.stage_dentry(cfs, batch, req.dir_ino, name, entry);
         }
+        if req.quota_root_ino.is_some() {
+            dm.quota_root_ino = req.quota_root_ino;
+        }
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
         if req.final_batch {
             activate_installed_partition(&mut dm, req.partition);
@@ -285,6 +289,10 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                     || p.owner_shard == self_shard)
         });
     if stale_or_installed {
+        if req.quota_root_ino.is_some() && dm.quota_root_ino != req.quota_root_ino {
+            dm.quota_root_ino = req.quota_root_ino;
+            fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
+        }
         return zulufs_common::encode_compact(&dm);
     }
 
@@ -313,7 +321,9 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         }
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_sub(stale_removed);
-    dm.quota_root_ino = req.quota_root_ino;
+    if req.quota_root_ino.is_some() {
+        dm.quota_root_ino = req.quota_root_ino;
+    }
     if req.final_batch {
         activate_installed_partition(&mut dm, req.partition);
         if is_dir_home {
@@ -415,7 +425,9 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
 
     // Replace old range with [new_local_partition, shipped_partition] on home shard,
     // or shrink local range and enqueue `UpdateDirPartitionTable` outbox if remote!
-    if fsm.config().home_shard == req.dir_ino.home_shard() {
+    let self_shard = fsm.config().home_shard;
+    let mut counters_opt: Option<NamespaceCounters> = None;
+    if self_shard == req.dir_ino.home_shard() {
         dm.partitions
             .retain(|p| !(p.start_hash == old_start && p.end_hash == old_end));
         dm.partitions.push(req.new_local_partition);
@@ -429,7 +441,7 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
 
         let mut counters = fsm.load_counters(kv, cfs).await?;
         stage_outbox_item(
-            fsm.config().home_shard,
+            self_shard,
             cfs,
             batch,
             &mut counters,
@@ -442,6 +454,43 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
                 new_right: req.shipped_partition,
             },
         )?;
+        counters_opt = Some(counters);
+    }
+
+    // If a concurrent `SetDirQuota` attached `quota_root_ino` while `InstallPartitionEntries` was
+    // in flight, durably propagate `SetPartitionQuotaRoot` to `dest_shard` in the SAME batch!
+    if dm.quota_root_ino.is_some() && req.shipped_partition.owner_shard != self_shard {
+        let mut counters = match counters_opt.take() {
+            Some(c) => c,
+            None => fsm.load_counters(kv, cfs).await?,
+        };
+        stage_outbox_item(
+            self_shard,
+            cfs,
+            batch,
+            &mut counters,
+            req.shipped_partition.owner_shard,
+            CrossShardOutboxOp::SetPartitionQuotaRoot {
+                dir_ino: req.dir_ino,
+                quota_root_ino: dm.quota_root_ino,
+            },
+        )?;
+        counters_opt = Some(counters);
+        if self_shard == req.dir_ino.home_shard()
+            && dm.quota_root_ino == Some(req.dir_ino)
+            && load_dir_quota(kv, cfs, req.dir_ino).await?.is_some()
+        {
+            let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;
+            if let std::collections::btree_map::Entry::Vacant(e) = ledger
+                .grants_by_shard
+                .entry(req.shipped_partition.owner_shard)
+            {
+                e.insert((0, 0));
+                stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
+            }
+        }
+    }
+    if let Some(counters) = counters_opt {
         fsm.stage_counters(cfs, batch, &counters)?;
     }
 
@@ -566,10 +615,7 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
 ) -> Result<Vec<u8>> {
     validate_name(name)?;
     let h16 = dir_name_hash16(name.as_bytes());
-    let mut parent_dm = fsm
-        .load_dir_meta(kv, cfs, parent)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{parent:?}")))?;
+    let mut parent_dm = fsm.load_existing_parent_dir_meta(kv, cfs, parent).await?;
     validate_partition_writable(fsm.config().home_shard, &parent_dm, h16, ts_ms)?;
     let entry = kv
         .get_dentry(cfs.dir_cf, parent, h16, name.as_bytes())
@@ -668,11 +714,8 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 return zulufs_common::encode_compact(&resp);
             }
             let mut dst_dm = fsm
-                .load_dir_meta(kv, cfs, dst_parent)
-                .await?
-                .ok_or_else(|| {
-                    ZulufsError::EntryNotFound(format!("dst parent {:?} not found", dst_parent))
-                })?;
+                .load_existing_parent_dir_meta(kv, cfs, dst_parent)
+                .await?;
             let h16 = dir_name_hash16(dst_name.as_bytes());
             validate_partition_writable(fsm.config().home_shard, &dst_dm, h16, ts_ms)?;
 
@@ -804,17 +847,19 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 let resp = CrossShardRenameCommitResp { overwritten: None };
                 return zulufs_common::encode_compact(&resp);
             }
+            let mut sdm = fsm
+                .load_existing_parent_dir_meta(kv, cfs, src_parent)
+                .await?;
             let h16 = dir_name_hash16(src_name.as_bytes());
+            validate_partition_writable(fsm.config().home_shard, &sdm, h16, ts_ms)?;
             if let Some(cur) = kv
                 .get_dentry(cfs.dir_cf, src_parent, h16, src_name.as_bytes())
                 .await?
                 && cur.inode_id == expected_inode
             {
                 fsm.stage_delete_dentry(cfs, batch, src_parent, &src_name);
-                if let Some(mut sdm) = fsm.load_dir_meta(kv, cfs, src_parent).await? {
-                    sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
-                    fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
-                }
+                sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
+                fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
                 if let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await? {
                     sattr.mtime_ns = now_ns;
                     sattr.ctime_ns = now_ns;
@@ -832,11 +877,8 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
         } => {
             validate_name(&dst_name)?;
             let mut dst_dm = fsm
-                .load_dir_meta(kv, cfs, dst_parent)
-                .await?
-                .ok_or_else(|| {
-                    ZulufsError::EntryNotFound(format!("dst parent {:?} not found", dst_parent))
-                })?;
+                .load_existing_parent_dir_meta(kv, cfs, dst_parent)
+                .await?;
             let h16 = dir_name_hash16(dst_name.as_bytes());
             validate_partition_writable(fsm.config().home_shard, &dst_dm, h16, ts_ms)?;
             if kv
@@ -875,9 +917,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 let resp = CrossShardRenameCommitResp { overwritten: None };
                 return zulufs_common::encode_compact(&resp);
             }
-            let mut dm = fsm.load_dir_meta(kv, cfs, parent).await?.ok_or_else(|| {
-                ZulufsError::EntryNotFound(format!("parent {:?} not found", parent))
-            })?;
+            let mut dm = fsm.load_existing_parent_dir_meta(kv, cfs, parent).await?;
             let h16 = dir_name_hash16(name.as_bytes());
             validate_partition_writable(fsm.config().home_shard, &dm, h16, ts_ms)?;
             if kv

@@ -598,9 +598,50 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     Ok(())
 }
 
+/// Inserts `(grant_id, resp)` into `QuotaRootLedger.issued_grants` using true FIFO commit order
+/// (`issued_grant_order`) and evicting already-confirmed grants first so lower-numbered
+/// `HomeShardId` grants are NEVER prematurely evicted by higher-numbered peer shards!
+fn record_issued_grant(ledger: &mut QuotaRootLedger, grant_id: u64, resp: AcquireQuotaGrantResp) {
+    if let std::collections::btree_map::Entry::Occupied(mut e) =
+        ledger.issued_grants.entry(grant_id)
+    {
+        e.insert(resp);
+        return;
+    }
+    while ledger.issued_grants.len() >= 256 {
+        if let Some(pos) = ledger
+            .issued_grant_order
+            .iter()
+            .position(|gid| !ledger.unconfirmed_grants.contains_key(gid))
+        {
+            let evicted = ledger.issued_grant_order.remove(pos);
+            ledger.issued_grants.remove(&evicted);
+        } else if ledger.issued_grants.len() >= 1024 && !ledger.issued_grant_order.is_empty() {
+            let evicted = ledger.issued_grant_order.remove(0);
+            ledger.issued_grants.remove(&evicted);
+        } else if ledger.issued_grant_order.is_empty() {
+            // Reconstruct order once if `issued_grant_order` was initially empty.
+            if let Some(&confirmed_gid) = ledger
+                .issued_grants
+                .keys()
+                .find(|gid| !ledger.unconfirmed_grants.contains_key(gid))
+            {
+                ledger.issued_grants.remove(&confirmed_gid);
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    ledger.issued_grant_order.push(grant_id);
+    ledger.issued_grants.insert(grant_id, resp);
+}
+
 /// Applies `SetDirQuota` on `req.dir_ino.home_shard()`, attaching `quota_root_ino` to `DirMeta`
-/// (preserving `req.dir_ino`'s own birth `InodeAttr.quota_root_ino` for outer quota roots) and
-/// bumping `QuotaRootLedger.quota_epoch`.
+/// (preserving `req.dir_ino`'s own birth `InodeAttr.quota_root_ino` for outer quota roots),
+/// bumping `QuotaRootLedger.quota_epoch`, and atomically staging durable `SetPartitionQuotaRoot`
+/// items into `Cross-Shard Outbox` (`b"U/"`) for all remote partitions & active split destinations.
 pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -628,13 +669,51 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     quota.max_inodes = req.max_inodes;
     stage_dir_quota(cfs, batch, &quota)?;
 
-    let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;
-    ledger.quota_epoch = ledger.quota_epoch.max(1).saturating_add(1);
-    stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
-
+    let self_shard = fsm.config().home_shard;
+    let mut remote_shards: Vec<HomeShardId> = Vec::new();
     if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, req.dir_ino).await? {
         dm.quota_root_ino = Some(req.dir_ino);
+        for p in &dm.partitions {
+            if p.owner_shard != self_shard && !remote_shards.contains(&p.owner_shard) {
+                remote_shards.push(p.owner_shard);
+            }
+        }
         fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
+    }
+    if let Some(raw_intent) = kv
+        .get(cfs.state_cf, &encode_ino_key(b"W/", req.dir_ino))
+        .await?
+        && let Ok(intent) = zulufs_common::decode_compact::<SplitIntentRecord>(&raw_intent)
+        && intent.dest_shard != self_shard
+        && !remote_shards.contains(&intent.dest_shard)
+    {
+        remote_shards.push(intent.dest_shard);
+    }
+    remote_shards.sort_by_key(|s| s.0);
+
+    let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;
+    ledger.quota_epoch = ledger.quota_epoch.max(1).saturating_add(1);
+    for &sh in &remote_shards {
+        ledger.grants_by_shard.entry(sh).or_insert((0, 0));
+    }
+    stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
+
+    if !remote_shards.is_empty() {
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        for sh in remote_shards {
+            stage_outbox_item(
+                self_shard,
+                cfs,
+                batch,
+                &mut counters,
+                sh,
+                CrossShardOutboxOp::SetPartitionQuotaRoot {
+                    dir_ino: req.dir_ino,
+                    quota_root_ino: Some(req.dir_ino),
+                },
+            )?;
+        }
+        fsm.stage_counters(cfs, batch, &counters)?;
     }
     zulufs_common::encode_compact(&quota)
 }
@@ -677,13 +756,15 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
             .grants_by_shard
             .entry(req.requester_shard)
             .or_insert((0, 0));
+        let ep = ledger
+            .synced_epoch_by_shard
+            .entry(req.requester_shard)
+            .or_insert(0);
+        *ep = (*ep).max(ledger.quota_epoch);
         ledger
             .unconfirmed_grants
             .insert(req.grant_id, (req.requester_shard, 0, 0));
-        while ledger.issued_grants.len() >= 256 {
-            let _ = ledger.issued_grants.pop_first();
-        }
-        ledger.issued_grants.insert(req.grant_id, resp);
+        record_issued_grant(&mut ledger, req.grant_id, resp);
         stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
         return zulufs_common::encode_compact(&resp);
     };
@@ -796,10 +877,12 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
         granted_bytes,
         granted_inodes,
     };
-    while ledger.issued_grants.len() >= 256 {
-        let _ = ledger.issued_grants.pop_first();
-    }
-    ledger.issued_grants.insert(req.grant_id, resp);
+    let ep = ledger
+        .synced_epoch_by_shard
+        .entry(req.requester_shard)
+        .or_insert(0);
+    *ep = (*ep).max(ledger.quota_epoch);
+    record_issued_grant(&mut ledger, req.grant_id, resp);
     stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
     zulufs_common::encode_compact(&resp)
 }
@@ -980,7 +1063,7 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
     recall_id: u64,
     shard_id: HomeShardId,
     quota_root_ino: InodeId,
-    _quota_epoch: u64,
+    quota_epoch: u64,
     recalled_bytes: u64,
     recalled_inodes: u64,
     flushed_unlimited_bytes: i64,
@@ -1078,6 +1161,8 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
         ledger.unconfirmed_grants.remove(gid);
     }
     ledger.grants_by_shard.entry(shard_id).or_insert((0, 0));
+    let ep = ledger.synced_epoch_by_shard.entry(shard_id).or_insert(0);
+    *ep = (*ep).max(quota_epoch);
     stage_quota_ledger(cfs, batch, quota_root_ino, &ledger)?;
     Ok(Vec::new())
 }
@@ -1192,7 +1277,56 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                     dm.installing_subrange = None;
                     dm.installing_expires_ms = 0;
                 }
+                let qroot = dm.quota_root_ino;
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+
+                // If `SetDirQuota` committed on `dir_ino.home_shard()` before a cascading remote split's
+                // `UpdateDirPartitionTable` arrived, durably propagate `SetPartitionQuotaRoot` to the
+                // newly-added partition shard(s) in the SAME atomic batch!
+                if qroot.is_some() {
+                    let self_shard = fsm.config().home_shard;
+                    let mut targets: Vec<HomeShardId> = Vec::new();
+                    for sh in [new_left.owner_shard, new_right.owner_shard] {
+                        if sh != self_shard && !targets.contains(&sh) {
+                            targets.push(sh);
+                        }
+                    }
+                    if !targets.is_empty() {
+                        let mut counters = fsm.load_counters(kv, cfs).await?;
+                        for &sh in &targets {
+                            stage_outbox_item(
+                                self_shard,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                sh,
+                                CrossShardOutboxOp::SetPartitionQuotaRoot {
+                                    dir_ino,
+                                    quota_root_ino: qroot,
+                                },
+                            )?;
+                        }
+                        fsm.stage_counters(cfs, batch, &counters)?;
+                        if self_shard == dir_ino.home_shard()
+                            && qroot == Some(dir_ino)
+                            && load_dir_quota(kv, cfs, dir_ino).await?.is_some()
+                        {
+                            let mut ledger = load_quota_ledger(kv, cfs, dir_ino).await?;
+                            let mut dirty = false;
+                            for sh in targets {
+                                if let std::collections::btree_map::Entry::Vacant(e) =
+                                    ledger.grants_by_shard.entry(sh)
+                                {
+                                    e.insert((0, 0));
+                                    dirty = true;
+                                }
+                            }
+                            if dirty {
+                                stage_quota_ledger(cfs, batch, dir_ino, &ledger)?;
+                            }
+                        }
+                    }
+                }
             }
         }
         CrossShardOutboxOp::AbortPartitionSplit {
@@ -1409,14 +1543,8 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
 
     let h16 = dir_name_hash16(rec.original_name.as_bytes());
     let mut dm = fsm
-        .load_dir_meta(kv, cfs, rec.original_parent)
-        .await?
-        .ok_or_else(|| {
-            ZulufsError::EntryNotFound(format!(
-                "original parent dir {:?} no longer exists on this shard",
-                rec.original_parent
-            ))
-        })?;
+        .load_existing_parent_dir_meta(kv, cfs, rec.original_parent)
+        .await?;
     validate_partition_writable(fsm.config().home_shard, &dm, h16, ts_ms)?;
     if kv
         .get_dentry(

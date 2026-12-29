@@ -1047,12 +1047,33 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.unlink_with_retry_budget(
+            parent,
+            name,
+            removed_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn unlink_with_retry_budget(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = UnlinkReq {
             parent,
             name: name.to_owned(),
         };
-        let split_deadline = Instant::now() + Duration::from_secs(20);
-        for attempt in 0..512u16 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
             if attempt > 0 {
                 let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1067,7 +1088,10 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(shard, RpcOpCode::NsUnlink, true, &req)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
                     if attempt < 63 || Instant::now() < split_deadline =>
                 {
@@ -1076,6 +1100,11 @@ impl ZulufsClient {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "unlink exceeded dir partition epoch retries".into(),
+            ));
         }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, false)
@@ -1095,12 +1124,33 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.rmdir_with_retry_budget(
+            parent,
+            name,
+            removed_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn rmdir_with_retry_budget(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = RmdirReq {
             parent,
             name: name.to_owned(),
         };
-        let split_deadline = Instant::now() + Duration::from_secs(20);
-        for attempt in 0..512u16 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
             if attempt > 0 {
                 let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1115,7 +1165,10 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(shard, RpcOpCode::NsRmdir, true, &req)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
                     if attempt < 63 || Instant::now() < split_deadline =>
                 {
@@ -1124,6 +1177,11 @@ impl ZulufsClient {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "rmdir exceeded dir partition epoch retries".into(),
+            ));
         }
         if let Some(ino) = removed_inode {
             self.router.invalidate_dir_meta(ino);
@@ -1368,14 +1426,40 @@ impl ZulufsClient {
         moved_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.rename_with_retry_budget(
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+            moved_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rename_with_retry_budget(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        moved_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = RenameReq {
             src_parent,
             src_name: src_name.to_owned(),
             dst_parent,
             dst_name: dst_name.to_owned(),
         };
-        let split_deadline = Instant::now() + Duration::from_secs(20);
-        for attempt in 0..512u16 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
             if attempt > 0 {
                 let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -1390,7 +1474,10 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(dst_shard, RpcOpCode::NsRename, true, &req)
                 .await
             {
-                Ok(()) => break,
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
                     if attempt < 63 || Instant::now() < split_deadline =>
                 {
@@ -1400,6 +1487,11 @@ impl ZulufsClient {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "rename exceeded dir partition epoch retries".into(),
+            ));
         }
         self.coherence
             .on_entry_renamed(
@@ -3101,5 +3193,142 @@ impl ZulufsClient {
         self.router
             .call_meta_shard(shard, RpcOpCode::NsListInodes, false, &ListInodesReq {})
             .await
+    }
+}
+
+#[cfg(test)]
+mod split_retry_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::{
+        ChainTable, DirMeta, DirectoryPartitionRange, GetChainTableResp, GetDirMetaResp,
+        PlacementGetShardMapResp, SessionHeartbeatResp,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct AlwaysStaleSplitMockMeta {
+        ep_str: parking_lot::RwLock<String>,
+    }
+
+    impl RpcHandler for AlwaysStaleSplitMockMeta {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            _payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            let ep = self.ep_str.read().clone();
+            Box::pin(async move {
+                match RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(RpcOpCode::PlacementGetChainTable) => {
+                        zulufs_common::encode_compact_bytes(&GetChainTableResp {
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        })
+                    }
+                    Some(RpcOpCode::PlacementGetShardMap) => {
+                        let mut shard_routes = BTreeMap::new();
+                        shard_routes.insert(HomeShardId(0), vec![ep]);
+                        zulufs_common::encode_compact_bytes(&PlacementGetShardMapResp {
+                            shard_routes,
+                        })
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeat) => {
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
+                            heartbeat_seq: 1,
+                        })
+                    }
+                    Some(RpcOpCode::NsGetDirMeta) => {
+                        let dm = DirMeta::single_partition(
+                            InodeId::ROOT,
+                            DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&GetDirMetaResp { dir_meta: dm })
+                    }
+                    Some(RpcOpCode::NsUnlink | RpcOpCode::NsRmdir | RpcOpCode::NsRename) => {
+                        Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 2,
+                            actual: 1,
+                        })
+                    }
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected mock op: {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_rmdir_and_rename_return_busy_instead_of_false_ok_on_exhausted_split_retries() {
+        let tcp = TcpTransport::new();
+        let handler = Arc::new(AlwaysStaleSplitMockMeta {
+            ep_str: parking_lot::RwLock::new(String::new()),
+        });
+        let ep = tcp
+            .bind_and_serve("127.0.0.1:0", Arc::clone(&handler) as _, None)
+            .await
+            .expect("bind mock meta");
+        *handler.ep_str.write() = ep.as_str().to_owned();
+
+        let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![ep]))
+            .await
+            .expect("connect client");
+
+        // Exhaust `max_attempts = 4` well before `split_timeout = 20s`:
+        // MUST return `Err(ZulufsError::Busy(_))` instead of silently succeeding with `Ok(())`!
+        let unlink_err = client
+            .unlink_with_retry_budget(
+                InodeId::ROOT,
+                "ghost.bin",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted unlink split retries must not return Ok(())");
+        assert!(
+            matches!(unlink_err, ZulufsError::Busy(_)),
+            "expected Busy, got {unlink_err:?}"
+        );
+
+        let rmdir_err = client
+            .rmdir_with_retry_budget(
+                InodeId::ROOT,
+                "ghost_dir",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted rmdir split retries must not return Ok(())");
+        assert!(
+            matches!(rmdir_err, ZulufsError::Busy(_)),
+            "expected Busy, got {rmdir_err:?}"
+        );
+
+        let rename_err = client
+            .rename_with_retry_budget(
+                InodeId::ROOT,
+                "src.bin",
+                InodeId::ROOT,
+                "dst.bin",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted rename split retries must not return Ok(())");
+        assert!(
+            matches!(rename_err, ZulufsError::Busy(_)),
+            "expected Busy, got {rename_err:?}"
+        );
+
+        client.shutdown();
+        tcp.shutdown();
     }
 }

@@ -1,7 +1,7 @@
 # `zulufs` 架构全景图集与模块级开发计划（Architecture & Module Development Blueprint）
 
 > [!IMPORTANT]
-> **基线对齐声明**：本文档严格对齐领域词汇表 [`CONTEXT.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/CONTEXT.md)、总体计划书 [`master-plan.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、系统机制说明 [`architecture.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md)、[`three-tier-storage-evaluation.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/three-tier-storage-evaluation.md)、[`craq-fault-state-machine-audit.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/craq-fault-state-machine-audit.md)、全部 14 份架构决策记录（[`ADR-0001`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)–[`ADR-0014`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0014-versioned-compact-binary-codec-and-linux-jemallocator.md)）以及 GitHub 里程碑任务链（Issues `#1`–`#6`）。
+> **基线对齐声明**：本文档严格对齐领域词汇表 [`CONTEXT.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/CONTEXT.md)、总体计划书 [`master-plan.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/master-plan.md)、系统机制说明 [`architecture.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/architecture.md)、[`three-tier-storage-evaluation.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/three-tier-storage-evaluation.md)、[`craq-fault-state-machine-audit.md`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/craq-fault-state-machine-audit.md)、全部 16 份架构决策记录（[`ADR-0001`](./adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)–[`ADR-0016`](./adr/0016-adaptive-cross-shard-quota-grants-and-quota-pressure-trash-eviction.md)）以及 GitHub 里程碑任务链（Issues `#1`–`#6`）。
 
 ---
 
@@ -583,7 +583,7 @@ flowchart LR
   * `M2`（Issue `#3`）：`Placement Group`（单盘 `Storage Target` `2.5 s` 非重叠 `Target Lease`、`boot_instance_id` 闪崩检测、终身虚拟 `ChainId` `Chain Table` 与门控签发按需永久缓存的余量加权 `AllocView`、扩容与退役机器“换盘不删虚拟链”的 `Tail Learner` 副本置换底座）+ 单分片 `Namespace Group`（每组 `g{gid}_{raft,state,dir}` 动态列族、**`0 Bytes` 文件数据内联**、`InodeAttr` 内嵌 `16 B` `Stripe Seed`、`ChunkStripe` 仅存改道例外、指数写预留水位与死机 `Graveyard` `FreeChunkIfExists` 清残块、`fsync` `CommitWriteBarrier(min_size)`、写打开/封口双推 `data_generation` 且写期禁 `L1` 缓存、**节点级非重叠 `ClientSessionLease`（`1 s` 心跳顺风车报 `reported_size`，`2.5 s < 3.5 s` 统管打开写句柄/跨机只读 `< 2 ms` `FlushWriteBuffer`/多写者缓冲降级/`Inode Lock`/`Orphan Inode`）**、`Directory Partition` `xxh3` 哈希区间底座、`symlink`/`link`、**全场景 `O(1)` `truncate_seq + pending_zero_offset` 免打洞单 `4K` 扇区覆零异步清尾**、两阶段 `Graveyard Inode` 与 `DeferredChunkReclaimQueue` 回收器）；
   * `M3`（Issue `#4`）：`Placement Group` 完整五态故障隔离与防震荡状态机（`Perseus` 队列归一化慢盘检测、`Panorama` 跨机架见证责任反转、`RFC 7196` 半衰期惩罚与同机架抖动豁免、`< 2` 副本残链抢占、`4a` 链外追赶 $\to$ `4b` `Tail Learner` 转正、单次 `< 70%` 成本门控重建回切）；
   * `M5`（Issue `#6`）：多 `Namespace Group` 水平扩展、单大目录窄区间冻结对半分裂（递增 `DirPartitionEpoch`、`local_dentry_count` 求和保 `ls` 精确）、**跨分片 `unlink` 持久化 `CrossShardOutbox` 发件箱异步幂等扣 `nlink`**、有序双阶段 `RenameIntent` 跨分片 `rename/link`（含祖先防环）、**已分裂目录（`K > 1`）`rmdir` `FreezeEmptyPartition` 全分区冻空保护**、目录硬配额、延迟回收站（`--trash-hours`）与分布式孤儿块对账 GC。
-  * 受 [`ADR-0001`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)、[`ADR-0002`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0002-unified-power-of-two-chunk-engine-and-inline-small-files.md)、[`ADR-0006`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0006-raft-persisted-advisory-locks-and-orphan-inodes-without-byte-range-write-locks.md)、[`ADR-0008`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0008-home-shard-inode-ids-and-hash-range-directory-partitions.md)–[`ADR-0013`](file:///Users/xuesong.zhao/repo/rust/zulufs/docs/adr/0013-cross-shard-metadata-outbox-sagas-and-partition-handoffs.md) 约束。
+  * 受 [`ADR-0001`](./adr/0001-embedded-multi-raft-over-dual-layer-kv-socket.md)、[`ADR-0002`](./adr/0002-unified-power-of-two-chunk-engine-and-inline-small-files.md)、[`ADR-0006`](./adr/0006-raft-persisted-advisory-locks-and-orphan-inodes-without-byte-range-write-locks.md)、[`ADR-0008`](./adr/0008-home-shard-inode-ids-and-hash-range-directory-partitions.md)–[`ADR-0013`](./adr/0013-cross-shard-metadata-outbox-sagas-and-partition-handoffs.md)、[`ADR-0016`](./adr/0016-adaptive-cross-shard-quota-grants-and-quota-pressure-trash-eviction.md) 约束。
 * **模块职责**：基于 `openraft` 与 `zulufs-kv` 提供零外部数据库依赖、零用户文件数据膨胀的强一致拓扑故障治理与 POSIX 文件系统命名空间服务。
 * **内部子模块规划（`crates/zulufs-meta/src/`）**：
   ```text
@@ -601,7 +601,7 @@ flowchart LR
       ├── stripe_alloc.rs     # 16B StripeSeed 签发、指数窗口写预留水位、ENOSPC/ReadOnlyDegraded 稀疏改道与单写者缓冲降级
       ├── lock_and_orphan.rs  # g{gid}_state (LockAndOrphan)：ClientSessionLease、持久化 Inode Lock 与 Orphan Inode 表
       ├── graveyard_gc.rs     # [ADR-0009/0011/0012] 两阶段 Graveyard + DeferredChunkReclaimQueue 盘位释放 -> PurgedInodeBitmap
-      └── m5_enterprise.rs    # [M5/ADR-0013] CrossShardOutbox 幂等发件箱 unlink、有序 RenameIntent 跨分片 rename、配额与 Trash
+      └── m5_enterprise.rs    # [M5/ADR-0013/0016] CrossShardOutbox 幂等发件箱与水位裁剪、RenameIntent 跨分片 rename、自适应 Quota Grant 与 FIFO Trash 淘汰
   ```
 * **关键设计红线（Red-Team Guardrails）**：
   1. **`zulufs-meta` 零文件数据且不签发块写版本号（`ADR-0002`, `ADR-0003`）**：所有大小文件数据 100% 落 `zulufs-storage`，写块版本号由存储链 `Head` 自治签发，`Placement Group` 绝不介入逐文件块分配热路径。

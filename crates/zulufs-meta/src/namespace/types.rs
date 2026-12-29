@@ -243,8 +243,12 @@ pub struct QuotaRootLedger {
     pub unconfirmed_grants: BTreeMap<u64, (HomeShardId, u64, u64)>,
     /// Cached previous allocations by `grant_id` for idempotent `AllocateQuotaGrant` retries.
     pub issued_grants: BTreeMap<u64, AcquireQuotaGrantResp>,
+    /// True FIFO insertion order of `issued_grants` so shard-prefixed `grant_id`s never evict low-shard grants early.
+    pub issued_grant_order: Vec<u64>,
     /// Confirmed `recall_id`s per remote shard piggybacked on the next `RecallQuotaGrantReq` to prune remote `pending_ack_recalls`.
     pub acked_recalls_by_shard: BTreeMap<HomeShardId, Vec<u64>>,
+    /// Highest `quota_epoch` durably reconciled via `RecallQuotaGrant` + `ReleaseRecalledQuota` per remote shard.
+    pub synced_epoch_by_shard: BTreeMap<HomeShardId, u64>,
 }
 
 /// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0015`).
@@ -408,6 +412,7 @@ pub enum NamespaceCmd {
     },
     Unlink {
         req: UnlinkReq,
+        trash_retention_ms: u64,
         resolved_quota_root_ino: Option<InodeId>,
         resolved_quota_bytes: Option<u64>,
     },

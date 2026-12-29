@@ -515,13 +515,26 @@ impl RouterCache {
                     }) => {
                         saw_retriable_host_candidate = true;
                         let lep = EndpointAddr::from(addr.as_str());
-                        let already_tried = tried_in_round.contains(&lep);
+                        let is_self_redirect = lep == ep;
+                        let already_tried = is_self_redirect || tried_in_round.contains(&lep);
                         {
                             let mut st = self.state.write();
-                            if let Some(sh) = target_shard {
-                                st.namespace_leaders.insert(sh, lep);
-                            } else {
-                                st.placement_leader = Some(lep);
+                            if !already_tried {
+                                if let Some(sh) = target_shard {
+                                    st.namespace_leaders.insert(sh, lep);
+                                } else {
+                                    st.placement_leader = Some(lep);
+                                }
+                            } else if let Some(sh) = target_shard {
+                                if st.namespace_leaders.get(&sh) == Some(&ep)
+                                    || st.namespace_leaders.get(&sh) == Some(&lep)
+                                {
+                                    st.namespace_leaders.remove(&sh);
+                                }
+                            } else if st.placement_leader.as_ref() == Some(&ep)
+                                || st.placement_leader.as_ref() == Some(&lep)
+                            {
+                                st.placement_leader = None;
                             }
                         }
                         let nl = ZulufsError::NotLeader {
@@ -531,7 +544,7 @@ impl RouterCache {
                                 target_shard.map_or(1, |s| u32::from(s.0) + 1)
                             },
                             leader_id: None,
-                            leader_addr: Some(addr),
+                            leader_addr: (!is_self_redirect).then_some(addr),
                         };
                         if !already_tried {
                             if attempt < 2 {
@@ -545,6 +558,16 @@ impl RouterCache {
                     }
                     Err(e @ ZulufsError::NotLeader { .. })
                     | Err(e @ ZulufsError::TransportClosed(_)) => {
+                        {
+                            let mut st = self.state.write();
+                            if let Some(sh) = target_shard {
+                                if st.namespace_leaders.get(&sh) == Some(&ep) {
+                                    st.namespace_leaders.remove(&sh);
+                                }
+                            } else if st.placement_leader.as_ref() == Some(&ep) {
+                                st.placement_leader = None;
+                            }
+                        }
                         saw_retriable_host_candidate = true;
                         last_err = Some(e);
                     }

@@ -321,12 +321,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     pub fn is_leader(&self) -> bool {
         let metrics = self.raft.metrics();
         let m = metrics.borrow();
-        m.current_leader == Some(m.id)
+        m.running_state.is_ok() && m.current_leader == Some(m.id)
     }
 
     fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
-        let leader_id = m.current_leader;
+        let leader_id = m
+            .running_state
+            .is_ok()
+            .then_some(m.current_leader)
+            .flatten()
+            .filter(|&lid| lid != m.id);
         let leader_addr = leader_id.and_then(|lid| {
             m.membership_config
                 .membership()
@@ -955,9 +960,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn unlink(&self, req: UnlinkReq) -> zulufs_common::Result<()> {
+        let trash_retention_ms = self.fsm.config().trash_retention_ms;
         let mut resolved_quota_root_ino = None;
         let mut resolved_quota_bytes = None;
-        if self.fsm.config().trash_retention_ms > 0 {
+        if trash_retention_ms > 0 {
             let _ = self.ensure_linearizable_leader().await?;
             let self_shard = self.fsm.config().home_shard;
             let h16 = dir_name_hash16(req.name.as_bytes());
@@ -989,6 +995,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let _ = self
             .propose_internal(NamespaceCmd::Unlink {
                 req,
+                trash_retention_ms,
                 resolved_quota_root_ino,
                 resolved_quota_bytes,
             })
@@ -997,9 +1004,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn rmdir(&self, req: RmdirReq) -> zulufs_common::Result<()> {
+        fsm::validate_name(&req.name)?;
         let _ = self.ensure_linearizable_leader().await?;
         let self_shard = self.fsm.config().home_shard;
         let h16 = dir_name_hash16(req.name.as_bytes());
+        let parent_dm = self
+            .fsm
+            .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+            .await?;
+        dir_partition::validate_partition_writable(self_shard, &parent_dm, h16, now_wall_ms())?;
         let entry = self
             .kv
             .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
@@ -1352,6 +1365,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
 
         let src_entry = if src_part_shard == self_shard {
+            let local_sdm = self
+                .fsm
+                .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, req.src_parent)
+                .await?;
+            dir_partition::validate_partition_writable(
+                self_shard,
+                &local_sdm,
+                src_h16,
+                now_wall_ms(),
+            )?;
             self.kv
                 .get_dentry(
                     self.cfs.dir_cf,
@@ -1496,25 +1519,51 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             return Err(err);
         }
 
-        let remove_req = zulufs_common::CrossShardRenameCommitReq {
-            action: zulufs_common::CrossShardRenameAction::RemoveSrc {
-                intent_id,
-                src_parent: req.src_parent,
-                src_name: req.src_name.clone(),
-                expected_inode: src_entry.inode_id,
-            },
-        };
-        let _: zulufs_common::CrossShardRenameCommitResp = if src_part_shard == self_shard {
-            self.cross_shard_rename_commit(remove_req).await?
-        } else {
-            self.call_remote_shard(
-                src_part_shard,
-                RpcOpCode::NsCrossShardRenameCommit,
-                true,
-                &remove_req,
-            )
-            .await?
-        };
+        let mut cur_src_shard = src_part_shard;
+        let mut removed_src = false;
+        for rm_attempt in 0..32u8 {
+            if rm_attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if let Ok(refreshed_sdm) = self.fetch_dir_meta_any_shard(req.src_parent).await {
+                    cur_src_shard = refreshed_sdm
+                        .shard_for_hash16(src_h16)
+                        .unwrap_or(req.src_parent.home_shard());
+                }
+            }
+            let remove_req = zulufs_common::CrossShardRenameCommitReq {
+                action: zulufs_common::CrossShardRenameAction::RemoveSrc {
+                    intent_id,
+                    src_parent: req.src_parent,
+                    src_name: req.src_name.clone(),
+                    expected_inode: src_entry.inode_id,
+                },
+            };
+            let rm_res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
+                if cur_src_shard == self_shard {
+                    self.cross_shard_rename_commit(remove_req).await
+                } else {
+                    self.call_remote_shard(
+                        cur_src_shard,
+                        RpcOpCode::NsCrossShardRenameCommit,
+                        true,
+                        &remove_req,
+                    )
+                    .await
+                };
+            match rm_res {
+                Ok(_) => {
+                    removed_src = true;
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if rm_attempt < 31 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if !removed_src {
+            return Err(ZulufsError::Busy(
+                "cross-shard rename RemoveSrc exceeded partition split retries".into(),
+            ));
+        }
 
         if src_entry.file_type == FileType::Directory {
             let target_sh = src_entry.inode_id.home_shard();
@@ -1615,6 +1664,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
         let target_sh = req.inode_id.home_shard();
         let (op_id, _inc_guard) = self.begin_outbox_saga(target_sh).await?;
+        // Pre-reserve the compensating `DecrementNlink` saga sequence BEFORE executing
+        // `IncrementNlink` so a subsequent leader loss (`NotLeader`) during `InsertLink` can still
+        // reliably deliver the rollback `DecrementNlink` to `target_sh`'s active leader!
+        let (dec_op_id, _dec_guard) = self.begin_outbox_saga(target_sh).await?;
         let wm = self.current_sender_ack_watermark().await.ok();
         let inc_req = zulufs_common::ApplyOutboxOpReq {
             item: zulufs_common::CrossShardOutboxItem {
@@ -1664,25 +1717,52 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             };
 
         if let Err(err) = ins_res {
-            if let Ok((dec_op_id, _dec_guard)) = self.begin_outbox_saga(target_sh).await {
-                let dec_wm = self.current_sender_ack_watermark().await.ok();
-                let dec_req = zulufs_common::ApplyOutboxOpReq {
-                    item: zulufs_common::CrossShardOutboxItem {
-                        op_id: dec_op_id,
-                        target_shard: target_sh,
-                        op: zulufs_common::CrossShardOutboxOp::DecrementNlink {
-                            inode_id: req.inode_id,
-                            quota_root_ino: ga.attr.quota_root_ino,
-                        },
+            let dec_wm = if self.is_leader() {
+                self.current_sender_ack_watermark().await.ok()
+            } else {
+                None
+            };
+            let dec_req = zulufs_common::ApplyOutboxOpReq {
+                item: zulufs_common::CrossShardOutboxItem {
+                    op_id: dec_op_id,
+                    target_shard: target_sh,
+                    op: zulufs_common::CrossShardOutboxOp::DecrementNlink {
+                        inode_id: req.inode_id,
+                        quota_root_ino: ga.attr.quota_root_ino,
                     },
-                    sender_acked_watermark: dec_wm,
-                };
-                if target_sh == self_shard {
-                    let _ = self.apply_outbox_op(dec_req).await;
+                },
+                sender_acked_watermark: dec_wm,
+            };
+            for rb_attempt in 0..4u8 {
+                let rb_ok = if target_sh == self_shard && self.is_leader() {
+                    match self.apply_outbox_op(dec_req.clone()).await {
+                        Ok(()) => true,
+                        Err(ZulufsError::NotLeader { .. }) => self
+                            .call_remote_shard::<_, ()>(
+                                target_sh,
+                                RpcOpCode::NsApplyOutboxOp,
+                                true,
+                                &dec_req,
+                            )
+                            .await
+                            .is_ok(),
+                        Err(_) => false,
+                    }
                 } else {
-                    let _: zulufs_common::Result<()> = self
-                        .call_remote_shard(target_sh, RpcOpCode::NsApplyOutboxOp, true, &dec_req)
-                        .await;
+                    self.call_remote_shard::<_, ()>(
+                        target_sh,
+                        RpcOpCode::NsApplyOutboxOp,
+                        true,
+                        &dec_req,
+                    )
+                    .await
+                    .is_ok()
+                };
+                if rb_ok {
+                    break;
+                }
+                if rb_attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
             return Err(err);
@@ -1789,6 +1869,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         // Cross-shard / split-directory `SealAndAtomicRename` (`R2 P1-4`):
         // 1. Resolve `.tmp` inode on `src_part_shard`.
         let tmp_ino = if src_part_shard == self_shard {
+            let local_sdm = self
+                .fsm
+                .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, req.tmp_parent)
+                .await?;
+            dir_partition::validate_partition_writable(
+                self_shard,
+                &local_sdm,
+                src_h16,
+                now_wall_ms(),
+            )?;
             self.kv
                 .get_dentry(
                     self.cfs.dir_cf,
@@ -2050,15 +2140,23 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         leader_addr: Some(addr),
                         ..
                     }) => {
-                        leader_hint = Some(EndpointAddr::from(addr.as_str()));
+                        let hinted = EndpointAddr::from(addr.as_str());
+                        if hinted != ep {
+                            leader_hint = Some(hinted);
+                        } else if leader_hint.as_ref() == Some(&ep) {
+                            leader_hint = None;
+                        }
                         last_err = ZulufsError::NotLeader {
                             group_id: u32::from(target_shard.0) + 1,
                             leader_id: None,
-                            leader_addr: Some(addr),
+                            leader_addr: (addr != ep.as_str()).then_some(addr),
                         };
                     }
                     Err(e @ ZulufsError::NotLeader { .. })
                     | Err(e @ ZulufsError::TransportClosed(_)) => {
+                        if leader_hint.as_ref() == Some(&ep) {
+                            leader_hint = None;
+                        }
                         last_err = e;
                     }
                     // Authoritative domain errors (`DirectoryNotEmpty`, `AlreadyExists`, `QuotaExceeded`, etc.)
@@ -2252,11 +2350,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let is_final = page.next_cursor.is_none();
             migrated_count = migrated_count.saturating_add(page.entries.len() as u64);
             if first_page || !page.entries.is_empty() || is_final {
+                let latest_qroot = self
+                    .fsm
+                    .load_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
+                    .await?
+                    .and_then(|d| d.quota_root_ino)
+                    .or(frozen_dm.quota_root_ino)
+                    .or(dm.quota_root_ino);
                 let install_req = zulufs_common::InstallPartitionEntriesReq {
                     dir_ino,
                     parent_ino: dm.parent_ino,
                     partition: new_right,
-                    quota_root_ino: dm.quota_root_ino,
+                    quota_root_ino: latest_qroot,
                     entries: page.entries,
                     append_batch: !first_page,
                     final_batch: is_final,
@@ -2287,7 +2392,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             })
             .await?;
 
-        if self_shard != dir_ino.home_shard() {
+        if self_shard != dir_ino.home_shard() || updated_dm.quota_root_ino.is_some() {
             let _ = self.run_outbox_delivery_pass().await;
         }
 
@@ -2638,47 +2743,63 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .propose_internal(NamespaceCmd::SetDirQuota(req))
             .await?;
         let quota: zulufs_common::DirQuota = zulufs_common::decode_compact(&raw)?;
-        // Propagate `quota_root_ino` to all remote partitions of an already-split directory (`R1 P1-2`).
-        let self_shard = self.fsm.config().home_shard;
-        if let Ok(Some(dm)) = self
-            .fsm
-            .load_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
-            .await
-        {
-            let mut remote_shards: Vec<zulufs_common::HomeShardId> = dm
-                .partitions
-                .iter()
-                .map(|p| p.owner_shard)
-                .filter(|&sh| sh != self_shard)
-                .collect();
-            remote_shards.sort_by_key(|s| s.0);
-            remote_shards.dedup();
-            for sh in remote_shards {
-                let (op_id, _guard) = self.begin_outbox_saga(sh).await?;
-                let wm = self.current_sender_ack_watermark().await.ok();
-                let prop_req = zulufs_common::ApplyOutboxOpReq {
-                    item: zulufs_common::CrossShardOutboxItem {
-                        op_id,
-                        target_shard: sh,
-                        op: zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot {
-                            dir_ino,
-                            quota_root_ino: Some(dir_ino),
-                        },
-                    },
-                    sender_acked_watermark: wm,
-                };
-                let _: zulufs_common::Result<()> = self
-                    .call_remote_shard(sh, RpcOpCode::NsApplyOutboxOp, true, &prop_req)
-                    .await;
+
+        // `apply_set_dir_quota` atomically staged `SetPartitionQuotaRoot` items in `b"U/"` and
+        // bumped `QuotaRootLedger.quota_epoch`. Converge outbox propagation AND remote grant
+        // recalls with bounded retries; return `Err` if any remote shard remains unreachable
+        // (while background `run_outbox_delivery_pass` + `run_quota_epoch_sync_pass` continue
+        // durable compensation automatically).
+        let mut last_sync_err: Option<ZulufsError> = None;
+        for attempt in 0..8u8 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = self.run_outbox_delivery_pass().await;
+            let has_pending_qroot_outbox = self.has_pending_quota_root_outbox(dir_ino).await?;
+            match self.sync_quota_epoch_for_root_locked(dir_ino).await {
+                Ok(()) if !has_pending_qroot_outbox => {
+                    last_sync_err = None;
+                    break;
+                }
+                Ok(()) => {
+                    last_sync_err = Some(ZulufsError::TransportClosed(format!(
+                        "SetPartitionQuotaRoot outbox delivery still pending for {dir_ino:?}"
+                    )));
+                }
+                Err(e) => {
+                    last_sync_err = Some(e);
+                }
             }
         }
-        // Recall any pre-existing remote grants at the new `quota_epoch` so tightened limits or
-        // unlimited->bounded transitions take effect immediately across all shards!
-        let _ = self.recall_remote_grants_locked(dir_ino, None, 0, 0).await;
+        if let Some(err) = last_sync_err {
+            return Err(err);
+        }
         let refreshed = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, dir_ino)
             .await?
             .unwrap_or(quota);
         Ok(refreshed)
+    }
+
+    async fn has_pending_quota_root_outbox(&self, dir_ino: InodeId) -> zulufs_common::Result<bool> {
+        for (_k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
+            .await?
+        {
+            if let Ok(item) =
+                zulufs_common::decode_compact::<zulufs_common::CrossShardOutboxItem>(&v)
+                && matches!(
+                    item.op,
+                    zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot {
+                        dir_ino: target_dir,
+                        ..
+                    } if target_dir == dir_ino
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub async fn get_dir_quota(
@@ -2728,16 +2849,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let eff_avail_i = st.avail_inodes.saturating_add(unapplied_rec_i);
                     let eff_ub = st.net_used_bytes.saturating_add(unapplied_ub);
                     let eff_ui = st.net_used_inodes.saturating_add(unapplied_ui);
-                    if quota.max_bytes > 0 {
-                        quota.used_bytes = quota.used_bytes.saturating_sub(eff_avail_b);
-                    } else if eff_ub >= 0 {
+                    // Unconditionally reconcile BOTH pre-allocated bounded `avail_*` AND
+                    // accumulated `net_used_*` so `bounded <-> unlimited` transitions remain
+                    // strictly conserved even before compensatory epoch recall completes!
+                    quota.used_bytes = quota.used_bytes.saturating_sub(eff_avail_b);
+                    if eff_ub >= 0 {
                         quota.used_bytes = quota.used_bytes.saturating_add(eff_ub as u64);
                     } else {
                         quota.used_bytes = quota.used_bytes.saturating_sub(eff_ub.unsigned_abs());
                     }
-                    if quota.max_inodes > 0 {
-                        quota.used_inodes = quota.used_inodes.saturating_sub(eff_avail_i);
-                    } else if eff_ui >= 0 {
+                    quota.used_inodes = quota.used_inodes.saturating_sub(eff_avail_i);
+                    if eff_ui >= 0 {
                         quota.used_inodes = quota.used_inodes.saturating_add(eff_ui as u64);
                     } else {
                         quota.used_inodes = quota.used_inodes.saturating_sub(eff_ui.unsigned_abs());
@@ -2773,8 +2895,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_internal(NamespaceCmd::RecallQuotaGrant(req))
             .await?;
-        let mut resp: zulufs_common::RecallQuotaGrantResp =
-            zulufs_common::decode_compact(&raw)?;
+        let mut resp: zulufs_common::RecallQuotaGrantResp = zulufs_common::decode_compact(&raw)?;
         if !self
             .kv
             .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
@@ -2847,6 +2968,38 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> zulufs_common::Result<zulufs_common::AcquireQuotaGrantResp> {
         let _coord_guard = self.quota_coord_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
+
+        // Reconcile any shards (including `req.requester_shard`!) that have not yet synced to
+        // `ledger.quota_epoch` after a prior `SetDirQuota` (`bounded <-> unlimited` or tightened
+        // limit), ensuring `req.requester_shard` NEVER installs a new-epoch grant on top of
+        // un-flushed old-epoch `avail_*` / `net_used_*` deltas!
+        {
+            let ledger =
+                m5_enterprise::load_quota_ledger(self.kv.as_ref(), self.cfs, req.quota_root_ino)
+                    .await?;
+            let self_shard = self.fsm.config().home_shard;
+            let requester_needs_sync = ledger.grants_by_shard.contains_key(&req.requester_shard)
+                && ledger
+                    .synced_epoch_by_shard
+                    .get(&req.requester_shard)
+                    .copied()
+                    .unwrap_or(0)
+                    < ledger.quota_epoch;
+            let any_needs_sync = ledger.grants_by_shard.keys().any(|&sh| {
+                sh != self_shard
+                    && ledger.synced_epoch_by_shard.get(&sh).copied().unwrap_or(0)
+                        < ledger.quota_epoch
+            });
+            if any_needs_sync {
+                let sync_res = self
+                    .sync_quota_epoch_for_root_locked(req.quota_root_ino)
+                    .await;
+                if requester_needs_sync {
+                    sync_res?;
+                }
+            }
+        }
+
         let active_shards = self
             .placement
             .resolve_shard_routes(None, false)
@@ -3060,6 +3213,89 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok((total_b, total_i))
     }
 
+    /// Strictly recalls and syncs all remote shards participating in `qroot` whose
+    /// `synced_epoch_by_shard < ledger.quota_epoch`, returning `Err` if any remote shard cannot
+    /// be reconciled yet.
+    async fn sync_quota_epoch_for_root_locked(&self, qroot: InodeId) -> zulufs_common::Result<()> {
+        let ledger = m5_enterprise::load_quota_ledger(self.kv.as_ref(), self.cfs, qroot).await?;
+        let self_shard = self.fsm.config().home_shard;
+        let mut unsynced: Vec<zulufs_common::HomeShardId> = ledger
+            .grants_by_shard
+            .keys()
+            .copied()
+            .filter(|&sh| {
+                sh != self_shard
+                    && ledger.synced_epoch_by_shard.get(&sh).copied().unwrap_or(0)
+                        < ledger.quota_epoch
+            })
+            .collect();
+        if let Ok(Some(dm)) = self
+            .fsm
+            .load_dir_meta(self.kv.as_ref(), self.cfs, qroot)
+            .await
+        {
+            for p in &dm.partitions {
+                if p.owner_shard != self_shard
+                    && ledger
+                        .synced_epoch_by_shard
+                        .get(&p.owner_shard)
+                        .copied()
+                        .unwrap_or(0)
+                        < ledger.quota_epoch
+                    && !unsynced.contains(&p.owner_shard)
+                {
+                    unsynced.push(p.owner_shard);
+                }
+            }
+        }
+        if unsynced.is_empty() {
+            return Ok(());
+        }
+        self.recall_remote_grants_targets_locked(qroot, &unsynced, 0, 0, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Background leader compensatory sweep reconciling any `QuotaRootLedger` (`b"KL/"`) that still
+    /// has remote shards at `< ledger.quota_epoch` after an interrupted `SetDirQuota` (`ADR-0015`).
+    pub async fn run_quota_epoch_sync_pass(&self) -> zulufs_common::Result<usize> {
+        if !self.is_leader() {
+            return Ok(0);
+        }
+        let self_shard = self.fsm.config().home_shard;
+        let rows = self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_QUOTA_LEDGER)
+            .await?;
+        let mut candidates: Vec<InodeId> = Vec::new();
+        for (k, v) in rows {
+            if k.len() == 11
+                && let Ok(ledger) = zulufs_common::decode_compact::<QuotaRootLedger>(&v)
+            {
+                let qroot = InodeId::from_raw(u64::from_be_bytes(k[3..11].try_into().expect("8")));
+                let needs_sync = ledger.grants_by_shard.keys().any(|&sh| {
+                    sh != self_shard
+                        && ledger.synced_epoch_by_shard.get(&sh).copied().unwrap_or(0)
+                            < ledger.quota_epoch
+                });
+                if needs_sync {
+                    candidates.push(qroot);
+                }
+            }
+        }
+        let mut synced_roots = 0usize;
+        for qroot in candidates {
+            let _coord_guard = self.quota_coord_lock.lock().await;
+            if self.ensure_linearizable_leader().await.is_err() {
+                break;
+            }
+            if self.sync_quota_epoch_for_root_locked(qroot).await.is_ok() {
+                synced_roots += 1;
+            }
+        }
+        Ok(synced_roots)
+    }
+
     async fn recall_remote_grants_single_pass_locked(
         &self,
         qroot: InodeId,
@@ -3069,15 +3305,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         keep_max_bytes: u64,
         keep_max_inodes: u64,
     ) -> zulufs_common::Result<(u64, u64, u64)> {
-        let cur_quota = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await?;
-        let has_quota = cur_quota.is_some();
-        let max_bytes_unlimited = cur_quota.is_none_or(|q| q.max_bytes == 0);
-        let max_inodes_unlimited = cur_quota.is_none_or(|q| q.max_inodes == 0);
         let ledger = m5_enterprise::load_quota_ledger(self.kv.as_ref(), self.cfs, qroot).await?;
         let self_shard = self.fsm.config().home_shard;
-        let mut total_b = 0u64;
-        let mut total_i = 0u64;
-        let mut total_flushed_outbox = 0u64;
         let mut targets: Vec<zulufs_common::HomeShardId> = ledger
             .grants_by_shard
             .keys()
@@ -3099,7 +3328,34 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
         }
-        for sh in targets {
+        self.recall_remote_grants_targets_locked(
+            qroot,
+            &targets,
+            keep_max_bytes,
+            keep_max_inodes,
+            false,
+        )
+        .await
+    }
+
+    async fn recall_remote_grants_targets_locked(
+        &self,
+        qroot: InodeId,
+        targets: &[zulufs_common::HomeShardId],
+        keep_max_bytes: u64,
+        keep_max_inodes: u64,
+        strict: bool,
+    ) -> zulufs_common::Result<(u64, u64, u64)> {
+        let cur_quota = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await?;
+        let has_quota = cur_quota.is_some();
+        let max_bytes_unlimited = cur_quota.is_none_or(|q| q.max_bytes == 0);
+        let max_inodes_unlimited = cur_quota.is_none_or(|q| q.max_inodes == 0);
+        let ledger = m5_enterprise::load_quota_ledger(self.kv.as_ref(), self.cfs, qroot).await?;
+        let mut total_b = 0u64;
+        let mut total_i = 0u64;
+        let mut total_flushed_outbox = 0u64;
+        let mut first_err: Option<ZulufsError> = None;
+        for &sh in targets {
             let unconfirmed: Vec<zulufs_common::UnconfirmedGrantSpec> = ledger
                 .unconfirmed_grants
                 .iter()
@@ -3117,6 +3373,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .get(&sh)
                 .cloned()
                 .unwrap_or_default();
+            let epoch_unsynced =
+                ledger.synced_epoch_by_shard.get(&sh).copied().unwrap_or(0) < ledger.quota_epoch;
             let recall_id = self.alloc_saga_id().await?;
             let rreq = zulufs_common::RecallQuotaGrantReq {
                 recall_id,
@@ -3130,7 +3388,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 unconfirmed_grants: unconfirmed,
                 acked_recall_ids: acked_recall_ids.clone(),
             };
-            if let Ok(rresp) = self
+            match self
                 .call_remote_shard::<_, zulufs_common::RecallQuotaGrantResp>(
                     sh,
                     RpcOpCode::NsRecallQuotaGrant,
@@ -3139,57 +3397,69 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 )
                 .await
             {
-                total_flushed_outbox =
-                    total_flushed_outbox.saturating_add(rresp.flushed_outbox_items);
-                let has_unapplied_pending = rresp
-                    .pending_recalls
-                    .iter()
-                    .any(|d| !acked_recall_ids.contains(&d.recall_id));
-                if has_unapplied_pending
-                    || rresp.recalled_bytes > 0
-                    || rresp.recalled_inodes > 0
-                    || rresp.net_unlimited_bytes != 0
-                    || rresp.net_unlimited_inodes != 0
-                    || !uninstalled_ids.is_empty()
-                    || !acked_recall_ids.is_empty()
-                    || (has_quota && !ledger.grants_by_shard.contains_key(&sh))
-                {
-                    let newly_recalled_b: u64 = if !rresp.pending_recalls.is_empty() {
-                        rresp
-                            .pending_recalls
-                            .iter()
-                            .filter(|d| !acked_recall_ids.contains(&d.recall_id))
-                            .fold(0u64, |acc, d| acc.saturating_add(d.recalled_bytes))
-                    } else {
-                        rresp.recalled_bytes
-                    };
-                    let newly_recalled_i: u64 = if !rresp.pending_recalls.is_empty() {
-                        rresp
-                            .pending_recalls
-                            .iter()
-                            .filter(|d| !acked_recall_ids.contains(&d.recall_id))
-                            .fold(0u64, |acc, d| acc.saturating_add(d.recalled_inodes))
-                    } else {
-                        rresp.recalled_inodes
-                    };
-                    let _ = self
-                        .propose_internal(NamespaceCmd::ReleaseRecalledQuota {
-                            recall_id,
-                            shard_id: sh,
-                            quota_root_ino: qroot,
-                            quota_epoch: ledger.quota_epoch,
-                            recalled_bytes: rresp.recalled_bytes,
-                            recalled_inodes: rresp.recalled_inodes,
-                            flushed_unlimited_bytes: rresp.net_unlimited_bytes,
-                            flushed_unlimited_inodes: rresp.net_unlimited_inodes,
-                            uninstalled_grant_ids: uninstalled_ids,
-                            pending_recalls: rresp.pending_recalls,
-                        })
-                        .await?;
-                    total_b = total_b.saturating_add(newly_recalled_b);
-                    total_i = total_i.saturating_add(newly_recalled_i);
+                Ok(rresp) => {
+                    total_flushed_outbox =
+                        total_flushed_outbox.saturating_add(rresp.flushed_outbox_items);
+                    let has_unapplied_pending = rresp
+                        .pending_recalls
+                        .iter()
+                        .any(|d| !acked_recall_ids.contains(&d.recall_id));
+                    if epoch_unsynced
+                        || has_unapplied_pending
+                        || rresp.recalled_bytes > 0
+                        || rresp.recalled_inodes > 0
+                        || rresp.net_unlimited_bytes != 0
+                        || rresp.net_unlimited_inodes != 0
+                        || !uninstalled_ids.is_empty()
+                        || !acked_recall_ids.is_empty()
+                        || (has_quota && !ledger.grants_by_shard.contains_key(&sh))
+                    {
+                        let newly_recalled_b: u64 = if !rresp.pending_recalls.is_empty() {
+                            rresp
+                                .pending_recalls
+                                .iter()
+                                .filter(|d| !acked_recall_ids.contains(&d.recall_id))
+                                .fold(0u64, |acc, d| acc.saturating_add(d.recalled_bytes))
+                        } else {
+                            rresp.recalled_bytes
+                        };
+                        let newly_recalled_i: u64 = if !rresp.pending_recalls.is_empty() {
+                            rresp
+                                .pending_recalls
+                                .iter()
+                                .filter(|d| !acked_recall_ids.contains(&d.recall_id))
+                                .fold(0u64, |acc, d| acc.saturating_add(d.recalled_inodes))
+                        } else {
+                            rresp.recalled_inodes
+                        };
+                        let _ = self
+                            .propose_internal(NamespaceCmd::ReleaseRecalledQuota {
+                                recall_id,
+                                shard_id: sh,
+                                quota_root_ino: qroot,
+                                quota_epoch: ledger.quota_epoch,
+                                recalled_bytes: rresp.recalled_bytes,
+                                recalled_inodes: rresp.recalled_inodes,
+                                flushed_unlimited_bytes: rresp.net_unlimited_bytes,
+                                flushed_unlimited_inodes: rresp.net_unlimited_inodes,
+                                uninstalled_grant_ids: uninstalled_ids,
+                                pending_recalls: rresp.pending_recalls,
+                            })
+                            .await?;
+                        total_b = total_b.saturating_add(newly_recalled_b);
+                        total_i = total_i.saturating_add(newly_recalled_i);
+                    }
                 }
+                Err(e) if strict => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {}
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok((total_b, total_i, total_flushed_outbox))
     }
@@ -3626,36 +3896,44 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .kv
             .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
             .await?;
-        let pre_wm = self.current_sender_ack_watermark().await.ok();
         let mut delivered = 0usize;
-        for (_k, v) in rows {
-            let Ok(item) = zulufs_common::decode_compact::<zulufs_common::CrossShardOutboxItem>(&v)
-            else {
-                continue;
-            };
-            let op_id = item.op_id;
-            let target = item.target_shard;
-            self.saga_tracker.lock().known_outbox_targets.insert(target);
-            let req = zulufs_common::ApplyOutboxOpReq {
-                item,
-                sender_acked_watermark: pre_wm,
-            };
-            let res: zulufs_common::Result<()> = if target == self.fsm.config().home_shard {
-                self.apply_outbox_op(req).await
-            } else {
-                self.call_remote_shard(target, RpcOpCode::NsApplyOutboxOp, true, &req)
-                    .await
-            };
-            if res.is_ok() {
-                let _ = self
-                    .propose_internal(NamespaceCmd::CompleteOutboxItem { op_id })
-                    .await;
-                delivered += 1;
+        if !rows.is_empty() {
+            let pre_wm = self.current_sender_ack_watermark().await.ok();
+            for (_k, v) in rows {
+                let Ok(item) =
+                    zulufs_common::decode_compact::<zulufs_common::CrossShardOutboxItem>(&v)
+                else {
+                    continue;
+                };
+                let op_id = item.op_id;
+                let target = item.target_shard;
+                self.saga_tracker.lock().known_outbox_targets.insert(target);
+                let req = zulufs_common::ApplyOutboxOpReq {
+                    item,
+                    sender_acked_watermark: pre_wm,
+                };
+                let res: zulufs_common::Result<()> = if target == self.fsm.config().home_shard {
+                    self.apply_outbox_op(req).await
+                } else {
+                    self.call_remote_shard(target, RpcOpCode::NsApplyOutboxOp, true, &req)
+                        .await
+                };
+                if res.is_ok() {
+                    let _ = self
+                        .propose_internal(NamespaceCmd::CompleteOutboxItem { op_id })
+                        .await;
+                    delivered += 1;
+                }
             }
         }
 
         // Monotonically push updated sender-ACK watermarks to prune acknowledged `b"V/"` dedup keys (`ADR-0015`)!
-        if let Ok(post_wm) = self.current_sender_ack_watermark().await
+        let has_peer_targets = {
+            let st = self.saga_tracker.lock();
+            !st.known_outbox_targets.is_empty() || st.ever_allocated_outbox_saga
+        } || self.placement.snapshot_shard_routes().len() > 1;
+        if has_peer_targets
+            && let Ok(post_wm) = self.current_sender_ack_watermark().await
             && (post_wm.acked_outbox_seq > 0 || post_wm.acked_saga_seq > 0)
         {
             let self_shard = self.fsm.config().home_shard;
@@ -3744,7 +4022,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 && now_ms >= intent.expires_at_ms
             {
                 let dst_h16 = dir_name_hash16(intent.dst_name.as_bytes());
-                let dst_installed = if intent.dst_partition_shard == self_shard {
+                let src_h16 = dir_name_hash16(intent.src_name.as_bytes());
+                let eff_dst_shard = self
+                    .fetch_dir_meta_any_shard(intent.dst_parent)
+                    .await
+                    .ok()
+                    .and_then(|dm| dm.shard_for_hash16(dst_h16))
+                    .unwrap_or(intent.dst_partition_shard);
+                let eff_src_shard = self
+                    .fetch_dir_meta_any_shard(intent.src_parent)
+                    .await
+                    .ok()
+                    .and_then(|dm| dm.shard_for_hash16(src_h16))
+                    .unwrap_or(intent.src_partition_shard);
+                let dst_installed = if eff_dst_shard == self_shard {
                     self.kv
                         .get_dentry(
                             self.cfs.dir_cf,
@@ -3758,7 +4049,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .is_some_and(|e| e.inode_id == intent.moved_inode)
                 } else {
                     self.call_remote_shard::<_, LookupDentryResp>(
-                        intent.dst_partition_shard,
+                        eff_dst_shard,
                         RpcOpCode::NsLookupDentry,
                         false,
                         &LookupReq {
@@ -3782,11 +4073,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             expected_inode: intent.moved_inode,
                         },
                     };
-                    let rm_ok = if intent.src_partition_shard == self_shard {
+                    let rm_ok = if eff_src_shard == self_shard {
                         self.cross_shard_rename_commit(rm_req).await.is_ok()
                     } else {
                         self.call_remote_shard::<_, zulufs_common::CrossShardRenameCommitResp>(
-                            intent.src_partition_shard,
+                            eff_src_shard,
                             RpcOpCode::NsCrossShardRenameCommit,
                             true,
                             &rm_req,

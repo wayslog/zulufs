@@ -8,6 +8,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -115,6 +116,7 @@ pub struct PlacementService {
     host_placement: bool,
     transport: Option<Arc<DualModeTransport>>,
     remote_seeds: RwLock<Vec<EndpointAddr>>,
+    remote_seed_cursor: AtomicUsize,
     remote_leader_hint: RwLock<Option<EndpointAddr>>,
     cached_remote_shard_routes: RwLock<CachedShardRoutes>,
 }
@@ -139,6 +141,7 @@ impl PlacementService {
             host_placement,
             transport,
             remote_seeds: RwLock::new(remote_seeds),
+            remote_seed_cursor: AtomicUsize::new(0),
             remote_leader_hint: RwLock::new(None),
             cached_remote_shard_routes: RwLock::new((None, BTreeMap::new())),
         })
@@ -152,6 +155,13 @@ impl PlacementService {
         *self.remote_leader_hint.write() = Some(EndpointAddr::from(addr));
     }
 
+    pub fn invalidate_remote_leader(&self, failed_ep: &EndpointAddr) {
+        let mut hint = self.remote_leader_hint.write();
+        if hint.as_ref() == Some(failed_ep) {
+            *hint = None;
+        }
+    }
+
     pub fn placement_rpc_candidates(&self) -> Vec<EndpointAddr> {
         let mut out = Vec::new();
         if let Some(ep) = self.leader_endpoint() {
@@ -162,9 +172,16 @@ impl PlacementService {
         {
             out.push(ep);
         }
-        for ep in self.remote_seeds.read().iter() {
-            if !out.contains(ep) {
-                out.push(ep.clone());
+        {
+            let seeds = self.remote_seeds.read();
+            if !seeds.is_empty() {
+                let start = self.remote_seed_cursor.fetch_add(1, Ordering::Relaxed) % seeds.len();
+                for offset in 0..seeds.len() {
+                    let ep = &seeds[(start + offset) % seeds.len()];
+                    if !out.contains(ep) {
+                        out.push(ep.clone());
+                    }
+                }
             }
         }
         if self.host_placement {
@@ -194,11 +211,17 @@ impl PlacementService {
         }
         let metrics = self.raft.metrics();
         let m = metrics.borrow();
-        m.current_leader == Some(m.id)
+        m.running_state.is_ok() && m.current_leader == Some(m.id)
     }
 
     pub fn leader_endpoint(&self) -> Option<zulufs_transport::EndpointAddr> {
+        if !self.host_placement {
+            return None;
+        }
         let m = self.raft.metrics().borrow().clone();
+        if m.running_state.is_err() {
+            return None;
+        }
         let lid = m.current_leader?;
         m.membership_config
             .membership()
@@ -206,9 +229,23 @@ impl PlacementService {
             .map(|n: &BasicNode| zulufs_transport::EndpointAddr::from(n.addr.as_str()))
     }
 
+    fn next_rotated_remote_seed(&self) -> Option<EndpointAddr> {
+        let seeds = self.remote_seeds.read();
+        if seeds.is_empty() {
+            None
+        } else {
+            let idx = self.remote_seed_cursor.fetch_add(1, Ordering::Relaxed) % seeds.len();
+            Some(seeds[idx].clone())
+        }
+    }
+
     fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
-        let leader_id = m.current_leader;
+        let leader_id = if self.host_placement && m.running_state.is_ok() {
+            m.current_leader.filter(|&lid| lid != m.id)
+        } else {
+            None
+        };
         let leader_addr = leader_id
             .and_then(|lid| {
                 m.membership_config
@@ -217,11 +254,15 @@ impl PlacementService {
                     .map(|n: &BasicNode| n.addr.clone())
             })
             .or_else(|| {
-                self.remote_leader_hint
-                    .read()
-                    .clone()
-                    .or_else(|| self.remote_seeds.read().first().cloned())
-                    .map(|ep| ep.as_str().to_owned())
+                if !self.host_placement {
+                    self.remote_leader_hint
+                        .read()
+                        .clone()
+                        .or_else(|| self.next_rotated_remote_seed())
+                        .map(|ep| ep.as_str().to_owned())
+                } else {
+                    None
+                }
             });
         ZulufsError::NotLeader {
             group_id: PLACEMENT_GROUP_ID,
@@ -230,11 +271,79 @@ impl PlacementService {
         }
     }
 
+    /// Probes `placement_rpc_candidates()` on dedicated shard-only nodes (`host_placement == false`)
+    /// so BOTH follower and leader shard nodes immediately evict dead `remote_leader_hint`s and
+    /// redirect callers to a verified live `PlacementGroup` leader without getting stuck on `remote_seeds[0]`.
+    async fn discover_remote_placement_leader_err(&self) -> ZulufsError {
+        if let Some(ref transport) = self.transport {
+            let mut queue = self.placement_rpc_candidates();
+            let mut tried: Vec<EndpointAddr> = Vec::with_capacity(queue.len() + 2);
+            let mut idx = 0usize;
+            while idx < queue.len() {
+                let ep = queue[idx].clone();
+                idx += 1;
+                if tried.contains(&ep) {
+                    continue;
+                }
+                tried.push(ep.clone());
+                let hdr = WireFrameHeader::new(
+                    RpcOpCode::PlacementGetShardMap as u16,
+                    0,
+                    transport.tcp().next_request_id(),
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                );
+                match transport.call_rpc(&ep, hdr, Bytes::new()).await {
+                    Ok(bytes) => {
+                        self.observe_remote_leader(ep.as_str());
+                        if let Ok(resp) =
+                            zulufs_common::decode_compact::<PlacementGetShardMapResp>(&bytes)
+                        {
+                            *self.cached_remote_shard_routes.write() =
+                                (Some(Instant::now()), resp.shard_routes);
+                        }
+                        return ZulufsError::NotLeader {
+                            group_id: PLACEMENT_GROUP_ID,
+                            leader_id: None,
+                            leader_addr: Some(ep.as_str().to_owned()),
+                        };
+                    }
+                    Err(ZulufsError::NotLeader {
+                        leader_addr: Some(addr),
+                        ..
+                    }) => {
+                        let hinted = EndpointAddr::from(addr.as_str());
+                        if hinted != ep && !tried.contains(&hinted) {
+                            // Probe the hinted leader directly before returning it so a follower's
+                            // stale pre-heartbeat guess of a crashed leader never poisons callers!
+                            if !queue[idx..].contains(&hinted) {
+                                queue.insert(idx, hinted);
+                            }
+                        } else {
+                            self.invalidate_remote_leader(&ep);
+                            self.invalidate_remote_leader(&hinted);
+                        }
+                    }
+                    Err(ZulufsError::TransportClosed(_))
+                    | Err(ZulufsError::NotLeader {
+                        leader_addr: None, ..
+                    }) => {
+                        self.invalidate_remote_leader(&ep);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        self.not_leader_err()
+    }
+
     /// Verifies quorum linearizability (`openraft 0.9.26` `ensure_linearizable()`) and seeds
     /// a full `target_grace_ms` (`2.5 s`) window for all persisted active targets upon Leader term change.
     async fn ensure_linearizable_leader(&self) -> Result<u64> {
         if !self.host_placement {
-            return Err(self.not_leader_err());
+            return Err(self.discover_remote_placement_leader_err().await);
         }
         self.raft
             .ensure_linearizable()
@@ -619,6 +728,12 @@ impl PlacementService {
                         }) => {
                             self.observe_remote_leader(&addr);
                         }
+                        Err(ZulufsError::TransportClosed(_))
+                        | Err(ZulufsError::NotLeader {
+                            leader_addr: None, ..
+                        }) => {
+                            self.invalidate_remote_leader(&ep);
+                        }
                         Err(_) => {}
                     }
                 }
@@ -685,6 +800,16 @@ impl PlacementService {
                             };
                         }
                         Err(e) => {
+                            if matches!(
+                                e,
+                                ZulufsError::TransportClosed(_)
+                                    | ZulufsError::NotLeader {
+                                        leader_addr: None,
+                                        ..
+                                    }
+                            ) {
+                                self.invalidate_remote_leader(&ep);
+                            }
                             last_err = e;
                         }
                     }
@@ -701,6 +826,9 @@ impl PlacementService {
     /// and escalates `TransientSuspect` targets offline `>= evict_after_offline_ms` (`10 min`) to
     /// `EvictedRebuilding`.
     pub async fn sweep_expired_targets_once(&self) -> Result<usize> {
+        if !self.host_placement {
+            return Ok(0);
+        }
         let _op_guard = self.lease_op_lock.lock().await;
         let Ok(now_ms) = self.ensure_linearizable_leader().await else {
             return Ok(0);

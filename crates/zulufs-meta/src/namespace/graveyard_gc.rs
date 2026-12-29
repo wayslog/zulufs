@@ -68,6 +68,12 @@ pub(crate) async fn fetch_chain_table(
                     placement.observe_remote_leader(&addr);
                     saw_hint = true;
                 }
+                Err(ZulufsError::TransportClosed(_))
+                | Err(ZulufsError::NotLeader {
+                    leader_addr: None, ..
+                }) => {
+                    placement.invalidate_remote_leader(&ep);
+                }
                 Err(_) => {}
             }
         }
@@ -122,6 +128,12 @@ pub(crate) async fn fetch_alloc_view(
                 }) => {
                     placement.observe_remote_leader(&addr);
                     saw_hint = true;
+                }
+                Err(ZulufsError::TransportClosed(_))
+                | Err(ZulufsError::NotLeader {
+                    leader_addr: None, ..
+                }) => {
+                    placement.invalidate_remote_leader(&ep);
                 }
                 Err(_) => {}
             }

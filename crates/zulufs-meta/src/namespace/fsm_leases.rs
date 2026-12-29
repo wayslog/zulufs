@@ -232,6 +232,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: UnlinkReq,
+    trash_retention_ms: u64,
     resolved_quota_root_ino: Option<InodeId>,
     resolved_quota_bytes: Option<u64>,
     ts_ms: u64,
@@ -240,9 +241,8 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     validate_name(&req.name)?;
     let h16 = dir_name_hash16(req.name.as_bytes());
     let mut parent_dm = fsm
-        .load_dir_meta(kv, cfs, req.parent)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.parent)))?;
+        .load_existing_parent_dir_meta(kv, cfs, req.parent)
+        .await?;
     validate_partition_writable(fsm.config().home_shard, &parent_dm, h16, ts_ms)?;
 
     let entry = kv
@@ -262,7 +262,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         fsm.stage_inode(cfs, batch, &parent_attr)?;
     }
 
-    if fsm.config().trash_retention_ms > 0 {
+    if trash_retention_ms > 0 {
         let local_attr = if entry.inode_id.home_shard() == fsm.config().home_shard {
             fsm.load_inode(kv, cfs, entry.inode_id).await?
         } else {
@@ -286,7 +286,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
             },
         );
         let mut counters = fsm.load_counters(kv, cfs).await?;
-        let expires_at_ms = ts_ms.saturating_add(fsm.config().trash_retention_ms);
+        let expires_at_ms = ts_ms.saturating_add(trash_retention_ms);
         let _ = stage_trash_move(
             fsm,
             cfs,

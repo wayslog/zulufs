@@ -536,23 +536,36 @@ impl CheckpointWriter {
                 },
             )
             .await;
-        let unlink_shard = self
-            .router
-            .resolve_dir_partition_shard(self.tmp_parent, &self.tmp_name, false)
-            .await
-            .unwrap_or_else(|_| self.tmp_parent.home_shard());
-        let _ = self
-            .router
-            .call_meta_shard::<_, ()>(
-                unlink_shard,
-                RpcOpCode::NsUnlink,
-                true,
-                &UnlinkReq {
-                    parent: self.tmp_parent,
-                    name: self.tmp_name.clone(),
-                },
-            )
-            .await;
+        let unlink_req = UnlinkReq {
+            parent: self.tmp_parent,
+            name: self.tmp_name.clone(),
+        };
+        let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+            let unlink_shard = self
+                .router
+                .resolve_dir_partition_shard(self.tmp_parent, &self.tmp_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| self.tmp_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(unlink_shard, RpcOpCode::NsUnlink, true, &unlink_req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || std::time::Instant::now() < split_deadline =>
+                {
+                    self.router.invalidate_dir_meta(self.tmp_parent);
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
         self.coherence
             .on_entry_removed(
                 self.origin,
