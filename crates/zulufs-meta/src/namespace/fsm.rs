@@ -746,16 +746,17 @@ impl NamespaceFsm {
             }
             NamespaceCmd::SyncDirOwnerMode(req) => {
                 if req.dir_ino.home_shard() != self.config().home_shard {
+                    if let Some(cur) = self.load_dir_owner_mode(kv, cfs, req.dir_ino).await?
+                        && req.version <= cur.version
+                    {
+                        return Ok(Vec::new());
+                    }
                     let rec = DirOwnerMode {
                         uid: req.uid,
                         mode: req.mode,
+                        version: req.version,
                     };
-                    let raw = zulufs_common::encode_compact(&rec)?;
-                    batch.put(
-                        cfs.state_cf,
-                        &encode_ino_key(PREFIX_DIR_OWNER_MODE, req.dir_ino),
-                        &raw,
-                    );
+                    self.stage_dir_owner_mode(cfs, batch, req.dir_ino, &rec)?;
                 }
                 Ok(Vec::new())
             }
@@ -766,6 +767,17 @@ impl NamespaceFsm {
             }
             NamespaceCmd::ClearRenameIntent { intent_id } => {
                 batch.delete(cfs.state_cf, &encode_u64_key(b"M/", intent_id));
+                batch.delete(
+                    cfs.state_cf,
+                    &super::m5_enterprise::rename_src_auth_key(intent_id),
+                );
+                Ok(Vec::new())
+            }
+            NamespaceCmd::ClearRenameSrcAuth { intent_id } => {
+                batch.delete(
+                    cfs.state_cf,
+                    &super::m5_enterprise::rename_src_auth_key(intent_id),
+                );
                 Ok(Vec::new())
             }
             NamespaceCmd::RmdirSplitDir {
@@ -877,6 +889,35 @@ impl NamespaceFsm {
         }
     }
 
+    pub(crate) async fn load_dir_owner_mode<K: KvEngine>(
+        &self,
+        kv: &K,
+        cfs: GroupCfHandles,
+        dir_ino: InodeId,
+    ) -> Result<Option<DirOwnerMode>> {
+        let key = encode_ino_key(PREFIX_DIR_OWNER_MODE, dir_ino);
+        match kv.get(cfs.state_cf, &key).await? {
+            Some(raw) => Ok(Some(zulufs_common::decode_compact::<DirOwnerMode>(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn stage_dir_owner_mode<B: KvWriteBatch>(
+        &self,
+        cfs: GroupCfHandles,
+        batch: &mut B,
+        dir_ino: InodeId,
+        rec: &DirOwnerMode,
+    ) -> Result<()> {
+        let raw = zulufs_common::encode_compact(rec)?;
+        batch.put(
+            cfs.state_cf,
+            &encode_ino_key(PREFIX_DIR_OWNER_MODE, dir_ino),
+            &raw,
+        );
+        Ok(())
+    }
+
     pub(crate) async fn load_parent_owner_mode_checked<K: KvEngine>(
         &self,
         kv: &K,
@@ -895,11 +936,11 @@ impl NamespaceFsm {
             return Ok(DirOwnerMode {
                 uid: attr.uid,
                 mode: attr.mode,
+                version: 0,
             });
         }
-        let key = encode_ino_key(PREFIX_DIR_OWNER_MODE, parent_ino);
-        match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => zulufs_common::decode_compact::<DirOwnerMode>(&raw),
+        match self.load_dir_owner_mode(kv, cfs, parent_ino).await? {
+            Some(rec) => Ok(rec),
             None => Err(ZulufsError::PermissionDenied(format!(
                 "sticky-bit guard failed closed: replicated owner/mode for remote parent {parent_ino:?} missing on shard {:?}",
                 self.config().home_shard

@@ -1140,6 +1140,18 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             } else {
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
+            if attr.file_type == FileType::Directory && (req.mode.is_some() || req.uid.is_some()) {
+                let prev_ver = fsm
+                    .load_dir_owner_mode(kv, cfs, attr.inode_id)
+                    .await?
+                    .map_or(0, |m| m.version);
+                let rec = DirOwnerMode {
+                    uid: attr.uid,
+                    mode: attr.mode,
+                    version: prev_ver.saturating_add(1),
+                };
+                fsm.stage_dir_owner_mode(cfs, batch, attr.inode_id, &rec)?;
+            }
             zulufs_common::encode_compact(&attr)
         }
         NamespaceCmd::Truncate {

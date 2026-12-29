@@ -86,6 +86,7 @@ pub enum RpcOpCode {
     NsRenameChecked = 0x0333,
     NsSealAndAtomicRenameChecked = 0x0334,
     NsSyncDirOwnerMode = 0x0335,
+    NsGetDirOwnerMode = 0x0336,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -189,6 +190,7 @@ impl RpcOpCode {
             0x0333 => Some(Self::NsRenameChecked),
             0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
             0x0335 => Some(Self::NsSyncDirOwnerMode),
+            0x0336 => Some(Self::NsGetDirOwnerMode),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1093,6 +1095,19 @@ pub struct SyncDirOwnerModeReq {
     pub dir_ino: InodeId,
     pub uid: u32,
     pub mode: u32,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeReq {
+    pub dir_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeResp {
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1980,6 +1995,13 @@ pub enum CrossShardRenameAction {
         expected_dst: ExpectedDentry,
     },
     RemoveSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
+    AuthorizeSrcChecked {
         intent_id: u64,
         src_parent: InodeId,
         src_name: String,

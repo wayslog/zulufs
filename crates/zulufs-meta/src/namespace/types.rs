@@ -38,6 +38,8 @@ pub const PREFIX_OUTBOX: &[u8] = b"U/";
 pub const PREFIX_OUTBOX_DEDUP: &[u8] = b"V/";
 /// Persisted short-lease cross-shard `RenameIntent` records (`b"M/{intent_id_be8}"`).
 pub const PREFIX_RENAME_INTENT: &[u8] = b"M/";
+/// Persisted source-side authorization tokens for cross-shard checked renames (`b"NA/{intent_id_be8}"`).
+pub const PREFIX_RENAME_SRC_AUTH: &[u8] = b"NA/";
 /// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` records (`b"W/{dir_ino_be8}"`).
 pub const PREFIX_SPLIT_INTENT: &[u8] = b"W/";
 /// Persisted directory quota records (`b"K/{quota_root_ino_be8}"`).
@@ -51,6 +53,19 @@ pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
 pub struct DirOwnerMode {
     pub uid: u32,
     pub mode: u32,
+    pub version: u64,
+}
+
+/// Source-side pre-authorization token recorded by `AuthorizeSrcChecked` before `InstallDstChecked`
+/// so cross-shard rename failures never roll back overwritten destinations or bypass sticky checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameSrcAuthRecord {
+    pub intent_id: u64,
+    pub src_parent: InodeId,
+    pub src_name: String,
+    pub expected_inode: InodeId,
+    pub caller_uid: u32,
+    pub expires_at_ms: u64,
 }
 
 #[inline]
@@ -381,5 +396,8 @@ pub enum NamespaceCmd {
     CrossShardRenameCommitChecked {
         req: CrossShardRenameCommitReq,
         remote_target_uid: Option<(InodeId, u32)>,
+    },
+    ClearRenameSrcAuth {
+        intent_id: u64,
     },
 }

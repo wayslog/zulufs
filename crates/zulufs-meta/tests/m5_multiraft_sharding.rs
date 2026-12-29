@@ -502,6 +502,16 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         matches!(xs_err, ZulufsError::PermissionDenied(_)),
         "expected PermissionDenied for cross-shard sticky rename, got {xs_err:?}"
     );
+    // Inject a stale non-sticky `SyncDirOwnerMode` (version 0 < committed version 1);
+    // FSM must ignore it monotonically so all subsequent checked ops still fail closed.
+    s1.sync_dir_owner_mode(zulufs_common::SyncDirOwnerModeReq {
+        dir_ino: hot,
+        uid: 0,
+        mode: 0o777,
+        version: 0,
+    })
+    .await
+    .expect("stale SyncDirOwnerMode is accepted as monotonic no-op");
     let direct_err = s1
         .cross_shard_rename_commit(CrossShardRenameCommitReq {
             action: CrossShardRenameAction::InstallDstChecked {
@@ -694,6 +704,227 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .attr
         .is_none(),
         "remote-home victim link must be removed after owner unlink_checked"
+    );
+
+    // AuthorizeSrcChecked + non-destructive cross-shard denial + authorized end-to-end rename.
+    let mut xs_auth_src_r = "xs_auth_src_r_0".to_owned();
+    let mut asr = 0u32;
+    while dir_name_hash16(xs_auth_src_r.as_bytes()) < 0x8000 {
+        asr += 1;
+        xs_auth_src_r = format!("xs_auth_src_r_{asr}");
+    }
+    let mut xs_auth_dst_l = "xs_auth_dst_l_0".to_owned();
+    let mut adl = 0u32;
+    while dir_name_hash16(xs_auth_dst_l.as_bytes()) > 0x7FFF {
+        adl += 1;
+        xs_auth_dst_l = format!("xs_auth_dst_l_{adl}");
+    }
+    let mut xs_moved_r = "xs_moved_r_0".to_owned();
+    let mut mr = 0u32;
+    while dir_name_hash16(xs_moved_r.as_bytes()) < 0x8000 {
+        mr += 1;
+        xs_moved_r = format!("xs_moved_r_{mr}");
+    }
+    let auth_victim_s1 = s1
+        .create(CreateReq {
+            parent: hot,
+            name: xs_auth_src_r.clone(),
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            session_id: 101,
+            handle_id: 9104,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create auth_victim_s1 on shard 1")
+        .attr;
+    let auth_dst_s0 = s0
+        .create(CreateReq {
+            parent: hot,
+            name: xs_auth_dst_l.clone(),
+            mode: 0o644,
+            uid: 2000,
+            gid: 2000,
+            session_id: 101,
+            handle_id: 9105,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create auth_dst_s0 on shard 0")
+        .attr;
+    let auth_direct_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::AuthorizeSrcChecked {
+                intent_id: 999_004,
+                src_parent: hot,
+                src_name: xs_auth_src_r.clone(),
+                expected_inode: auth_victim_s1.inode_id,
+                caller_uid: 2000,
+            },
+        })
+        .await
+        .expect_err("direct AuthorizeSrcChecked must deny uid 2000 on victim_s1");
+    assert!(
+        matches!(&auth_direct_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for direct AuthorizeSrcChecked, got {auth_direct_err:?}"
+    );
+    let nondestructive_err = s0
+        .rename_checked(CheckedRenameReq {
+            req: RenameReq {
+                src_parent: hot,
+                src_name: xs_auth_src_r.clone(),
+                dst_parent: hot,
+                dst_name: xs_auth_dst_l.clone(),
+            },
+            caller_uid: 2000,
+            expected_src_inode: auth_victim_s1.inode_id,
+            expected_dst: ExpectedDentry::Inode(auth_dst_s0.inode_id),
+        })
+        .await
+        .expect_err("cross-shard rename_checked must deny unauthorized src without mutating dst");
+    assert!(
+        matches!(&nondestructive_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for unauthorized src rename_checked, got {nondestructive_err:?}"
+    );
+    assert_eq!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_auth_src_r.clone(),
+        })
+        .await
+        .expect("lookup untouched auth_victim_s1")
+        .attr
+        .expect("auth_victim_s1 still present")
+        .inode_id,
+        auth_victim_s1.inode_id
+    );
+    assert_eq!(
+        s0.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_auth_dst_l,
+        })
+        .await
+        .expect("lookup untouched auth_dst_s0")
+        .attr
+        .expect("auth_dst_s0 still present")
+        .inode_id,
+        auth_dst_s0.inode_id
+    );
+    // Legitimate cross-shard rename by owner uid 2000 succeeds through AuthorizeSrcChecked ->
+    // InstallDstChecked -> RemoveSrcChecked.
+    s0.rename_checked(CheckedRenameReq {
+        req: RenameReq {
+            src_parent: hot,
+            src_name: xs_src_left.clone(),
+            dst_parent: hot,
+            dst_name: xs_moved_r.clone(),
+        },
+        caller_uid: 2000,
+        expected_src_inode: attacker_s0.inode_id,
+        expected_dst: ExpectedDentry::Absent,
+    })
+    .await
+    .expect("authorized cross-shard rename_checked must succeed");
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_src_left,
+        })
+        .await
+        .expect("lookup moved src")
+        .attr
+        .is_none()
+    );
+    assert_eq!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_moved_r,
+        })
+        .await
+        .expect("lookup moved dst")
+        .attr
+        .expect("moved dst present")
+        .inode_id,
+        attacker_s0.inode_id
+    );
+
+    // Sticky-dir `chown`: changing owner to uid 2000 allows uid 2000 to unlink uid 1000's file;
+    // changing owner back to uid 0 immediately restores PermissionDenied.
+    let mut xs_chown_v2_r = "xs_chown_v2_r_0".to_owned();
+    let mut cv2 = 0u32;
+    while dir_name_hash16(xs_chown_v2_r.as_bytes()) < 0x8000 {
+        cv2 += 1;
+        xs_chown_v2_r = format!("xs_chown_v2_r_{cv2}");
+    }
+    let chown_v2 = s1
+        .create(CreateReq {
+            parent: hot,
+            name: xs_chown_v2_r.clone(),
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            session_id: 101,
+            handle_id: 9106,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("create chown_v2 on shard 1")
+        .attr;
+    let _ = s0
+        .setattr(SetattrReq {
+            inode_id: hot,
+            mode: Some(0o1777),
+            uid: Some(2000),
+            gid: Some(0),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chown hot uid 2000");
+    s1.unlink_checked(zulufs_common::CheckedUnlinkReq {
+        req: zulufs_common::UnlinkReq {
+            parent: hot,
+            name: xs_auth_src_r,
+        },
+        caller_uid: 2000,
+        expected_inode: auth_victim_s1.inode_id,
+    })
+    .await
+    .expect("new sticky dir owner uid 2000 must be allowed to unlink uid 1000 file");
+    let _ = s0
+        .setattr(SetattrReq {
+            inode_id: hot,
+            mode: Some(0o1777),
+            uid: Some(0),
+            gid: Some(0),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chown hot back to uid 0");
+    let chown_back_err = s1
+        .unlink_checked(zulufs_common::CheckedUnlinkReq {
+            req: zulufs_common::UnlinkReq {
+                parent: hot,
+                name: xs_chown_v2_r,
+            },
+            caller_uid: 2000,
+            expected_inode: chown_v2.inode_id,
+        })
+        .await
+        .expect_err("former sticky dir owner uid 2000 must be denied after chown back to uid 0");
+    assert!(
+        matches!(&chown_back_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied after sticky dir chown back to uid 0, got {chown_back_err:?}"
     );
 
     // 7. Cross-shard `link` of Shard 1 inode into Shard 0 partition!

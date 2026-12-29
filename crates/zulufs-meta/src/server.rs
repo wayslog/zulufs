@@ -739,6 +739,13 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 self.ns_for_shard(sh)?.sync_dir_owner_mode(req).await?;
                 Ok(Bytes::new())
             }
+            RpcOpCode::NsGetDirOwnerMode => {
+                let req: zulufs_common::GetDirOwnerModeReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                let resp = self.ns_for_shard(sh)?.get_dir_owner_mode(req).await?;
+                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+            }
             RpcOpCode::RdmaExchangeQp => Err(ZulufsError::RdmaUnavailable(
                 "MetaServer serves control-plane RPCs over the TCP Control lane (ADR-0004)".into(),
             )),

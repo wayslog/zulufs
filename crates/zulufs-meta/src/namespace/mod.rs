@@ -695,27 +695,6 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn setattr(&self, req: SetattrReq) -> zulufs_common::Result<InodeAttr> {
-        let mut tightened_sticky = false;
-        let self_shard = self.fsm.config().home_shard;
-        if (req.mode.is_some() || req.uid.is_some()) && req.inode_id.home_shard() == self_shard {
-            let _ = self.ensure_linearizable_leader().await?;
-            if let Some(cur) = self
-                .fsm
-                .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
-                .await?
-                && cur.file_type == FileType::Directory
-            {
-                let new_uid = req.uid.unwrap_or(cur.uid);
-                let new_mode = req.mode.unwrap_or(cur.mode);
-                // Replicate sticky-bit tightening BEFORE committing `Setattr` on the home shard
-                // so remote partition shards fail closed instead of allowing a stale non-sticky check.
-                if (new_mode & 0o1000) != 0 && (cur.mode & 0o1000) == 0 {
-                    self.sync_dir_owner_mode_to_remote_partitions(req.inode_id, new_uid, new_mode)
-                        .await?;
-                    tightened_sticky = true;
-                }
-            }
-        }
         let (mut revoked_flushed, mut revoked_holder) = if req.size.is_some() {
             self.revoke_active_buffer_holder(req.inode_id).await?
         } else {
@@ -735,11 +714,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if (req.mode.is_some() || req.uid.is_some())
                         && attr.file_type == FileType::Directory
                     {
+                        let (uid, mode, version) = self
+                            .fsm
+                            .load_dir_owner_mode(self.kv.as_ref(), self.cfs, attr.inode_id)
+                            .await?
+                            .map_or((attr.uid, attr.mode, 0), |d| (d.uid, d.mode, d.version));
                         let _ = self
                             .sync_dir_owner_mode_to_remote_partitions(
                                 attr.inode_id,
-                                attr.uid,
-                                attr.mode,
+                                uid,
+                                mode,
+                                version,
                             )
                             .await;
                     }
@@ -761,39 +746,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         revoked_holder = Some(holder_session);
                         continue;
                     }
-                    if tightened_sticky
-                        && let Ok(Some(cur)) = self
-                            .fsm
-                            .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
-                            .await
-                    {
-                        let _ = self
-                            .sync_dir_owner_mode_to_remote_partitions(
-                                cur.inode_id,
-                                cur.uid,
-                                cur.mode,
-                            )
-                            .await;
-                    }
                     return Err(ZulufsError::LockConflict(msg));
                 }
-                Err(e) => {
-                    if tightened_sticky
-                        && let Ok(Some(cur)) = self
-                            .fsm
-                            .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
-                            .await
-                    {
-                        let _ = self
-                            .sync_dir_owner_mode_to_remote_partitions(
-                                cur.inode_id,
-                                cur.uid,
-                                cur.mode,
-                            )
-                            .await;
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
         Err(ZulufsError::LockConflict(
@@ -823,6 +778,48 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
+    pub async fn get_dir_owner_mode(
+        &self,
+        req: zulufs_common::GetDirOwnerModeReq,
+    ) -> zulufs_common::Result<zulufs_common::GetDirOwnerModeResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, req.dir_ino)
+            .await?
+            .ok_or_else(|| {
+                ZulufsError::EntryNotFound(format!("dir inode {:?} not found", req.dir_ino))
+            })?;
+        let version = self
+            .fsm
+            .load_dir_owner_mode(self.kv.as_ref(), self.cfs, req.dir_ino)
+            .await?
+            .map_or(0, |d| d.version);
+        Ok(zulufs_common::GetDirOwnerModeResp {
+            uid: attr.uid,
+            mode: attr.mode,
+            version,
+        })
+    }
+
+    async fn fetch_dir_owner_mode_any_shard(
+        &self,
+        dir_ino: InodeId,
+    ) -> zulufs_common::Result<zulufs_common::GetDirOwnerModeResp> {
+        let req = zulufs_common::GetDirOwnerModeReq { dir_ino };
+        if dir_ino.home_shard() == self.fsm.config().home_shard {
+            self.get_dir_owner_mode(req).await
+        } else {
+            self.call_remote_shard(
+                dir_ino.home_shard(),
+                RpcOpCode::NsGetDirOwnerMode,
+                false,
+                &req,
+            )
+            .await
+        }
+    }
+
     pub async fn sync_dir_owner_mode(
         &self,
         req: zulufs_common::SyncDirOwnerModeReq,
@@ -840,11 +837,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if parent_ino.home_shard() == self.fsm.config().home_shard {
             return Ok(());
         }
-        let parent_attr = self.fetch_inode_attr_any_shard(parent_ino).await?;
+        let dom = self.fetch_dir_owner_mode_any_shard(parent_ino).await?;
+        if self
+            .fsm
+            .load_dir_owner_mode(self.kv.as_ref(), self.cfs, parent_ino)
+            .await?
+            .is_some_and(|cur| cur.version >= dom.version)
+        {
+            return Ok(());
+        }
         self.sync_dir_owner_mode(zulufs_common::SyncDirOwnerModeReq {
             dir_ino: parent_ino,
-            uid: parent_attr.uid,
-            mode: parent_attr.mode,
+            uid: dom.uid,
+            mode: dom.mode,
+            version: dom.version,
         })
         .await
     }
@@ -865,6 +871,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         dir_ino: InodeId,
         uid: u32,
         mode: u32,
+        version: u64,
     ) -> zulufs_common::Result<()> {
         let self_shard = self.fsm.config().home_shard;
         let Some(dm) = self
@@ -882,7 +889,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .collect();
         remote_shards.sort_by_key(|s| s.0);
         remote_shards.dedup();
-        let req = zulufs_common::SyncDirOwnerModeReq { dir_ino, uid, mode };
+        let req = zulufs_common::SyncDirOwnerModeReq {
+            dir_ino,
+            uid,
+            mode,
+            version,
+        };
         for sh in remote_shards {
             let _: () = self
                 .call_remote_shard(sh, RpcOpCode::NsSyncDirOwnerMode, true, &req)
@@ -1560,6 +1572,28 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
 
         let intent_id = self.alloc_saga_id();
+        if let Some(g) = checked.as_ref() {
+            let auth_req = zulufs_common::CrossShardRenameCommitReq {
+                action: zulufs_common::CrossShardRenameAction::AuthorizeSrcChecked {
+                    intent_id,
+                    src_parent: req.src_parent,
+                    src_name: req.src_name.clone(),
+                    expected_inode: src_entry.inode_id,
+                    caller_uid: g.caller_uid,
+                },
+            };
+            let _: zulufs_common::CrossShardRenameCommitResp = if src_part_shard == self_shard {
+                self.cross_shard_rename_commit(auth_req).await?
+            } else {
+                self.call_remote_shard(
+                    src_part_shard,
+                    RpcOpCode::NsCrossShardRenameCommit,
+                    true,
+                    &auth_req,
+                )
+                .await?
+            };
+        }
         let intent = RenameIntentRecord {
             intent_id,
             src_parent: req.src_parent,
@@ -1630,46 +1664,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 },
             },
         };
-        let remove_res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
-            if src_part_shard == self_shard {
-                self.cross_shard_rename_commit(remove_req).await
-            } else {
-                self.call_remote_shard(
-                    src_part_shard,
-                    RpcOpCode::NsCrossShardRenameCommit,
-                    true,
-                    &remove_req,
-                )
-                .await
-            };
-        if let Err(err) = remove_res {
-            if checked.is_some() && matches!(err, ZulufsError::PermissionDenied(_)) {
-                let rollback_req = zulufs_common::CrossShardRenameCommitReq {
-                    action: zulufs_common::CrossShardRenameAction::RemoveSrc {
-                        intent_id: self.alloc_saga_id(),
-                        src_parent: req.dst_parent,
-                        src_name: req.dst_name.clone(),
-                        expected_inode: src_entry.inode_id,
-                    },
-                };
-                let _: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
-                    if dst_part_shard == self_shard {
-                        self.cross_shard_rename_commit(rollback_req).await
-                    } else {
-                        self.call_remote_shard(
-                            dst_part_shard,
-                            RpcOpCode::NsCrossShardRenameCommit,
-                            true,
-                            &rollback_req,
-                        )
-                        .await
-                    };
-                let _ = self
-                    .propose_internal(NamespaceCmd::ClearRenameIntent { intent_id })
-                    .await;
-            }
-            return Err(err);
-        }
+        let _: zulufs_common::CrossShardRenameCommitResp = if src_part_shard == self_shard {
+            self.cross_shard_rename_commit(remove_req).await?
+        } else {
+            self.call_remote_shard(
+                src_part_shard,
+                RpcOpCode::NsCrossShardRenameCommit,
+                true,
+                &remove_req,
+            )
+            .await?
+        };
 
         if src_entry.file_type == FileType::Directory {
             let upd_op_id = self.alloc_saga_id();
@@ -2407,11 +2412,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?;
         let dir_meta: DirMeta = zulufs_common::decode_compact(&raw)?;
         let self_shard = self.fsm.config().home_shard;
-        let dir_attr = self.fetch_inode_attr_any_shard(req.dir_ino).await?;
+        let dom = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await?;
         let sync_req = zulufs_common::SyncDirOwnerModeReq {
             dir_ino: req.dir_ino,
-            uid: dir_attr.uid,
-            mode: dir_attr.mode,
+            uid: dom.uid,
+            mode: dom.mode,
+            version: dom.version,
         };
         let mut synced_shards = std::collections::BTreeSet::new();
         for part in &dir_meta.partitions {
@@ -2544,13 +2550,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             )
             .await?;
 
-        // Sync directory `(uid, mode)` to `dest_shard` BEFORE committing the split so sticky-bit
-        // guards never fail open or observe a missing owner/mode row once clients route there.
-        let dir_attr = self.fetch_inode_attr_any_shard(req.dir_ino).await?;
+        // Sync versioned directory `(uid, mode, version)` to `dest_shard` BEFORE committing the
+        // split so sticky-bit guards never observe a missing owner/mode row once clients route there.
+        let dom = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await?;
         let sync_req = zulufs_common::SyncDirOwnerModeReq {
             dir_ino: req.dir_ino,
-            uid: dir_attr.uid,
-            mode: dir_attr.mode,
+            uid: dom.uid,
+            mode: dom.mode,
+            version: dom.version,
         };
         let _: () = self
             .call_remote_shard(
@@ -2569,6 +2576,27 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 migrated_names,
             })
             .await?;
+
+        // Re-check after `dest_shard` enters `dm.partitions` so concurrent `chmod`/`chown`
+        // that raced before the split committed is propagated monotonically.
+        if let Ok(dom_after) = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await
+            && dom_after.version > dom.version
+        {
+            let sync_after = zulufs_common::SyncDirOwnerModeReq {
+                dir_ino: req.dir_ino,
+                uid: dom_after.uid,
+                mode: dom_after.mode,
+                version: dom_after.version,
+            };
+            let _: zulufs_common::Result<()> = self
+                .call_remote_shard(
+                    req.dest_shard,
+                    RpcOpCode::NsSyncDirOwnerMode,
+                    true,
+                    &sync_after,
+                )
+                .await;
+        }
 
         Ok(zulufs_common::SplitDirSubrangeResp {
             dir_meta: updated_dm,
@@ -2792,6 +2820,64 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 src_parent,
                 src_name,
                 expected_inode,
+                caller_uid,
+            } => {
+                let _ = self.ensure_linearizable_leader().await?;
+                if self
+                    .kv
+                    .get(
+                        self.cfs.state_cf,
+                        &m5_enterprise::rename_dedup_key(true, *intent_id),
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(zulufs_common::CrossShardRenameCommitResp { overwritten: None });
+                }
+                let pre_authorized = match self
+                    .kv
+                    .get(
+                        self.cfs.state_cf,
+                        &m5_enterprise::rename_src_auth_key(*intent_id),
+                    )
+                    .await?
+                {
+                    Some(raw) => zulufs_common::decode_compact::<RenameSrcAuthRecord>(&raw)
+                        .is_ok_and(|rec| {
+                            rec.intent_id == *intent_id
+                                && rec.src_parent == *src_parent
+                                && rec.src_name == *src_name
+                                && rec.expected_inode == *expected_inode
+                                && rec.caller_uid == *caller_uid
+                        }),
+                    None => false,
+                };
+                let remote_target_uid = if pre_authorized {
+                    None
+                } else {
+                    self.ensure_remote_dir_owner_mode_synced(*src_parent)
+                        .await?;
+                    let h16 = dir_name_hash16(src_name.as_bytes());
+                    if let Some(cur) = self
+                        .kv
+                        .get_dentry(self.cfs.dir_cf, *src_parent, h16, src_name.as_bytes())
+                        .await?
+                        && cur.inode_id == *expected_inode
+                    {
+                        self.resolve_remote_target_uid(cur.inode_id).await?
+                    } else {
+                        None
+                    }
+                };
+                NamespaceCmd::CrossShardRenameCommitChecked {
+                    req,
+                    remote_target_uid,
+                }
+            }
+            zulufs_common::CrossShardRenameAction::AuthorizeSrcChecked {
+                intent_id,
+                src_parent,
+                src_name,
                 ..
             } => {
                 let _ = self.ensure_linearizable_leader().await?;
@@ -2813,7 +2899,6 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .kv
                     .get_dentry(self.cfs.dir_cf, *src_parent, h16, src_name.as_bytes())
                     .await?
-                    && cur.inode_id == *expected_inode
                 {
                     self.resolve_remote_target_uid(cur.inode_id).await?
                 } else {
@@ -2987,6 +3072,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .await;
                     swept += 1;
                 }
+            }
+        }
+        for (_k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_RENAME_SRC_AUTH)
+            .await?
+        {
+            if let Ok(rec) = zulufs_common::decode_compact::<RenameSrcAuthRecord>(&v)
+                && now_ms >= rec.expires_at_ms
+            {
+                let _ = self
+                    .propose_internal(NamespaceCmd::ClearRenameSrcAuth {
+                        intent_id: rec.intent_id,
+                    })
+                    .await;
+                swept += 1;
             }
         }
         let has_expired_trash = self
