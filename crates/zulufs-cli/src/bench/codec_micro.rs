@@ -231,6 +231,9 @@ fn sample_dir_meta(seq: u64) -> DirMeta {
         frozen_subrange: None,
         deleting: false,
         freeze_lease_expires_ms: 0,
+        installing_subrange: None,
+        installing_expires_ms: 0,
+        staging_partition: None,
     }
 }
 

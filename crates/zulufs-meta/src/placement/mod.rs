@@ -6,20 +6,23 @@ pub mod fault_state;
 pub mod fsm;
 pub mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use openraft::{BasicNode, Raft};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
-    BeginTailLearnerSyncReq, CompleteProbationReq, CompleteProbationResp, DecommissionTargetReq,
-    DetachTailLearnerReq, DetachTailLearnerResp, GetAllocViewReq, GetAllocViewResp,
-    GetChainTableResp, PromoteTailLearnerReq, RegisterTargetReq, RegisterTargetResp,
+    BeginTailLearnerSyncReq, ChainEpoch, ChunkVersion, CompleteProbationReq, CompleteProbationResp,
+    DecommissionTargetReq, DetachTailLearnerReq, DetachTailLearnerResp, GetAllocViewReq,
+    GetAllocViewResp, GetChainTableResp, HomeShardId, PlacementGetShardMapResp,
+    PlacementRegisterShardReq, PromoteTailLearnerReq, RegisterTargetReq, RegisterTargetResp,
     ReportFatalIoReq, ReportFatalIoResp, ReportHealthAndWitnessReq, ReportHealthAndWitnessResp,
-    Result, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetState, TryPivotRebuildReq,
-    TryPivotRebuildResp, ZulufsError,
+    Result, RpcOpCode, TargetHeartbeatReq, TargetHeartbeatResp, TargetId, TargetState,
+    TryPivotRebuildReq, TryPivotRebuildResp, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
 };
+use zulufs_transport::{DualModeTransport, EndpointAddr};
 
 pub use fault_state::{
     ChainMemberStage, FaultConfig, FaultTrackerState, decay_penalty, deterministic_stagger_ms,
@@ -99,6 +102,8 @@ impl LeaderTargetLeases {
     }
 }
 
+type CachedShardRoutes = (Option<Instant>, BTreeMap<HomeShardId, Vec<String>>);
+
 /// High-level `PlacementGroup` (`gid = 0`) Raft service.
 pub struct PlacementService {
     raft: Raft<MetaTypeConfig>,
@@ -107,16 +112,71 @@ pub struct PlacementService {
     /// Serializes `target_heartbeat` lease renewals against `sweep_expired_targets_once` fencing
     /// so an ACK can never race an in-flight `FenceExpiredTargets` Raft entry (`ADR-0012`).
     lease_op_lock: tokio::sync::Mutex<()>,
+    host_placement: bool,
+    transport: Option<Arc<DualModeTransport>>,
+    remote_seeds: RwLock<Vec<EndpointAddr>>,
+    remote_leader_hint: RwLock<Option<EndpointAddr>>,
+    cached_remote_shard_routes: RwLock<CachedShardRoutes>,
 }
 
 impl PlacementService {
     pub fn new(raft: Raft<MetaTypeConfig>, fsm: Arc<PlacementFsm>) -> Arc<Self> {
+        Self::with_cluster_routing(raft, fsm, None, true, Vec::new())
+    }
+
+    pub fn with_cluster_routing(
+        raft: Raft<MetaTypeConfig>,
+        fsm: Arc<PlacementFsm>,
+        transport: Option<Arc<DualModeTransport>>,
+        host_placement: bool,
+        remote_seeds: Vec<EndpointAddr>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             raft,
             fsm,
             leases: Mutex::new(LeaderTargetLeases::new()),
             lease_op_lock: tokio::sync::Mutex::new(()),
+            host_placement,
+            transport,
+            remote_seeds: RwLock::new(remote_seeds),
+            remote_leader_hint: RwLock::new(None),
+            cached_remote_shard_routes: RwLock::new((None, BTreeMap::new())),
         })
+    }
+
+    pub fn hosts_placement(&self) -> bool {
+        self.host_placement
+    }
+
+    pub fn observe_remote_leader(&self, addr: &str) {
+        *self.remote_leader_hint.write() = Some(EndpointAddr::from(addr));
+    }
+
+    pub fn placement_rpc_candidates(&self) -> Vec<EndpointAddr> {
+        let mut out = Vec::new();
+        if let Some(ep) = self.leader_endpoint() {
+            out.push(ep);
+        }
+        if let Some(ep) = self.remote_leader_hint.read().clone()
+            && !out.contains(&ep)
+        {
+            out.push(ep);
+        }
+        for ep in self.remote_seeds.read().iter() {
+            if !out.contains(ep) {
+                out.push(ep.clone());
+            }
+        }
+        if self.host_placement {
+            let m = self.raft.metrics().borrow().clone();
+            for (_nid, node) in m.membership_config.membership().nodes() {
+                let ep = EndpointAddr::from(node.addr.as_str());
+                if !out.contains(&ep) {
+                    out.push(ep);
+                }
+            }
+        }
+        out
     }
 
     pub fn raft(&self) -> &Raft<MetaTypeConfig> {
@@ -129,6 +189,9 @@ impl PlacementService {
 
     /// Returns the currently known PlacementGroup Leader network endpoint, if elected.
     pub fn is_leader(&self) -> bool {
+        if !self.host_placement {
+            return false;
+        }
         let metrics = self.raft.metrics();
         let m = metrics.borrow();
         m.current_leader == Some(m.id)
@@ -146,12 +209,20 @@ impl PlacementService {
     fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
         let leader_id = m.current_leader;
-        let leader_addr = leader_id.and_then(|lid| {
-            m.membership_config
-                .membership()
-                .get_node(&lid)
-                .map(|n: &BasicNode| n.addr.clone())
-        });
+        let leader_addr = leader_id
+            .and_then(|lid| {
+                m.membership_config
+                    .membership()
+                    .get_node(&lid)
+                    .map(|n: &BasicNode| n.addr.clone())
+            })
+            .or_else(|| {
+                self.remote_leader_hint
+                    .read()
+                    .clone()
+                    .or_else(|| self.remote_seeds.read().first().cloned())
+                    .map(|ep| ep.as_str().to_owned())
+            });
         ZulufsError::NotLeader {
             group_id: PLACEMENT_GROUP_ID,
             leader_id,
@@ -162,6 +233,9 @@ impl PlacementService {
     /// Verifies quorum linearizability (`openraft 0.9.26` `ensure_linearizable()`) and seeds
     /// a full `target_grace_ms` (`2.5 s`) window for all persisted active targets upon Leader term change.
     async fn ensure_linearizable_leader(&self) -> Result<u64> {
+        if !self.host_placement {
+            return Err(self.not_leader_err());
+        }
         self.raft
             .ensure_linearizable()
             .await
@@ -462,10 +536,165 @@ impl PlacementService {
     }
 
     /// Returns a lock-free snapshot of `shard_routes` for intra-cluster Meta routing.
-    pub fn snapshot_shard_routes(
+    pub fn snapshot_shard_routes(&self) -> BTreeMap<HomeShardId, Vec<String>> {
+        let local = self.fsm.snapshot_state().shard_routes;
+        let cached = self.cached_remote_shard_routes.read().1.clone();
+        if cached.len() > local.len() {
+            cached
+        } else if !local.is_empty() {
+            local
+        } else {
+            cached
+        }
+    }
+
+    /// Resolves `shard_routes` locally when co-located with `PlacementGroup` or over RPC via
+    /// `placement_rpc_candidates()` when hosted on a dedicated `Namespace Group` node set.
+    ///
+    /// When `need_shard.is_none()` (cluster-wide shard enumeration for auto-split, quota grants,
+    /// peer outbox flush, or global FIFO trash eviction), non-leader / dedicated shard node sets
+    /// refresh cached routes on a short `250 ms` TTL so newly joined shard node sets are always
+    /// discovered dynamically.
+    pub async fn resolve_shard_routes(
         &self,
-    ) -> std::collections::BTreeMap<zulufs_common::HomeShardId, Vec<String>> {
-        self.fsm.snapshot_state().shard_routes
+        need_shard: Option<HomeShardId>,
+        force_refresh: bool,
+    ) -> BTreeMap<HomeShardId, Vec<String>> {
+        if self.is_leader() {
+            return self.fsm.snapshot_state().shard_routes;
+        }
+        let local = self.fsm.snapshot_state().shard_routes;
+        if !force_refresh {
+            if let Some(sh) = need_shard {
+                if local.contains_key(&sh) {
+                    return local;
+                }
+                let cached = self.cached_remote_shard_routes.read().1.clone();
+                if cached.contains_key(&sh) {
+                    return cached;
+                }
+            } else {
+                let (cached_at, cached) = self.cached_remote_shard_routes.read().clone();
+                let fresh_cache =
+                    cached_at.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                if fresh_cache && !cached.is_empty() {
+                    return cached;
+                }
+                if self.host_placement && self.transport.is_none() && !local.is_empty() {
+                    return local;
+                }
+            }
+        }
+        if let Some(ref transport) = self.transport {
+            let payload = Bytes::new();
+            for _attempt in 0..4u8 {
+                let candidates = self.placement_rpc_candidates();
+                if candidates.is_empty() {
+                    break;
+                }
+                for ep in candidates {
+                    let hdr = WireFrameHeader::new(
+                        RpcOpCode::PlacementGetShardMap as u16,
+                        0,
+                        transport.tcp().next_request_id(),
+                        ChainEpoch(0),
+                        ChunkVersion::ZERO,
+                        payload.len() as u32,
+                        0,
+                    );
+                    match transport.call_rpc(&ep, hdr, payload.clone()).await {
+                        Ok(bytes) => {
+                            if let Ok(resp) =
+                                zulufs_common::decode_compact::<PlacementGetShardMapResp>(&bytes)
+                            {
+                                self.observe_remote_leader(ep.as_str());
+                                *self.cached_remote_shard_routes.write() =
+                                    (Some(Instant::now()), resp.shard_routes.clone());
+                                return resp.shard_routes;
+                            }
+                        }
+                        Err(ZulufsError::NotLeader {
+                            leader_addr: Some(addr),
+                            ..
+                        }) => {
+                            self.observe_remote_leader(&addr);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let cached = self.cached_remote_shard_routes.read().1.clone();
+        if cached.len() > local.len() {
+            cached
+        } else if !local.is_empty() {
+            local
+        } else {
+            cached
+        }
+    }
+
+    /// Registers a `Namespace Group` shard in `PlacementGroup` either locally (when leader) or
+    /// over RPC via `placement_rpc_candidates()`.
+    pub async fn register_shard_anywhere(
+        &self,
+        req: PlacementRegisterShardReq,
+        max_attempts: usize,
+    ) -> Result<PlacementGetShardMapResp> {
+        let payload = zulufs_common::encode_compact_bytes(&req)?;
+        let attempts = max_attempts.max(1);
+        let mut last_err = ZulufsError::TransportClosed("PlacementGroup unreachable".into());
+        for attempt in 0..attempts {
+            if self.is_leader()
+                && let Ok(resp) = self.register_shard(req.clone()).await
+            {
+                *self.cached_remote_shard_routes.write() =
+                    (Some(Instant::now()), resp.shard_routes.clone());
+                return Ok(resp);
+            }
+            if let Some(ref transport) = self.transport {
+                for ep in self.placement_rpc_candidates() {
+                    let hdr = WireFrameHeader::new(
+                        RpcOpCode::PlacementRegisterShard as u16,
+                        WIRE_FLAG_MUTATING,
+                        transport.tcp().next_request_id(),
+                        ChainEpoch(0),
+                        ChunkVersion::ZERO,
+                        payload.len() as u32,
+                        0,
+                    );
+                    match transport.call_rpc(&ep, hdr, payload.clone()).await {
+                        Ok(bytes) => {
+                            let resp: PlacementGetShardMapResp =
+                                zulufs_common::decode_compact(&bytes)?;
+                            self.observe_remote_leader(ep.as_str());
+                            *self.cached_remote_shard_routes.write() =
+                                (Some(Instant::now()), resp.shard_routes.clone());
+                            return Ok(resp);
+                        }
+                        Err(ZulufsError::NotLeader {
+                            leader_addr: Some(addr),
+                            ..
+                        }) => {
+                            self.observe_remote_leader(&addr);
+                            last_err = ZulufsError::NotLeader {
+                                group_id: PLACEMENT_GROUP_ID,
+                                leader_id: None,
+                                leader_addr: Some(addr),
+                            };
+                        }
+                        Err(e) => {
+                            last_err = e;
+                        }
+                    }
+                }
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Err(last_err)
     }
 
     /// Sweeps any `StorageTarget` whose Leader-anchored `2.5 s` coordinator grace window elapsed,

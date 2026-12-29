@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, CloseFileReq,
-    CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq, CrossShardRenameCommitReq, FlockReq,
-    FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
-    LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
-    ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq,
-    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq, UnfreezePartitionReq,
-    UnlinkReq, WriteBufferMode,
+    AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId,
+    ChunkAllocMap, ChunkId, CloseFileReq, CommitPartitionSplitReq, CommitWriteBarrierReq,
+    CreateReq, CrossShardRenameCommitReq, FlockReq, FreezeEmptyPartitionReq, FreezeSubrangeReq,
+    HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq, PreShardDirReq,
+    PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq, RecordChunkStripeOverrideReq,
+    RenameReq, ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq,
+    SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq,
+    UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
@@ -32,14 +33,26 @@ pub const PREFIX_RECLAIM_TASK: &[u8] = b"Q/";
 pub const PREFIX_OUTBOX: &[u8] = b"U/";
 /// Raft-persisted outbox & cross-shard rename idempotency dedup markers (`b"V/{op_id_be8}"`).
 pub const PREFIX_OUTBOX_DEDUP: &[u8] = b"V/";
+/// Persisted monotonic sender-ACK watermarks pruning `b"V/"` (`b"VW/{sender_shard_be2}"`).
+pub const PREFIX_OUTBOX_DEDUP_WATERMARK: &[u8] = b"VW/";
 /// Persisted short-lease cross-shard `RenameIntent` records (`b"M/{intent_id_be8}"`).
 pub const PREFIX_RENAME_INTENT: &[u8] = b"M/";
 /// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` records (`b"W/{dir_ino_be8}"`).
 pub const PREFIX_SPLIT_INTENT: &[u8] = b"W/";
 /// Persisted directory quota records (`b"K/{quota_root_ino_be8}"`).
 pub const PREFIX_QUOTA: &[u8] = b"K/";
+/// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0015`).
+pub const PREFIX_QUOTA_LEDGER: &[u8] = b"KL/";
+/// Persisted remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0015`).
+pub const PREFIX_QUOTA_GRANT: &[u8] = b"KQ/";
 /// Persisted delayed-trash records (`b"H/{op_id_be8}"`).
 pub const PREFIX_TRASH: &[u8] = b"H/";
+/// Expiration-timestamp-prefixed `Trash Entry` index (`b"HE/{expires_at_ms_be8}{op_id_be8}"`, `ADR-0015`).
+pub const PREFIX_TRASH_EXPIRY: &[u8] = b"HE/";
+/// Persisted short-lease cross-shard `TrashRestoreIntent` records (`b"HI/{op_id_be8}"`).
+pub const PREFIX_TRASH_RESTORE_INTENT: &[u8] = b"HI/";
+/// Persisted cross-shard `RestoreTrashDentry` idempotency markers (`b"HR/{trash_shard_be2}{op_id_be8}"`).
+pub const PREFIX_TRASH_RESTORE_DEDUP: &[u8] = b"HR/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
 
@@ -52,10 +65,70 @@ pub fn encode_ino_key(prefix: &[u8; 2], ino: InodeId) -> [u8; 10] {
 }
 
 #[inline]
+pub fn encode_ino_key3(prefix: &[u8; 3], ino: InodeId) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0..3].copy_from_slice(prefix);
+    out[3..11].copy_from_slice(&ino.as_raw().to_be_bytes());
+    out
+}
+
+#[inline]
 pub fn encode_u64_key(prefix: &[u8; 2], id: u64) -> [u8; 10] {
     let mut out = [0u8; 10];
     out[0..2].copy_from_slice(prefix);
     out[2..10].copy_from_slice(&id.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn encode_u64_key3(prefix: &[u8; 3], id: u64) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0..3].copy_from_slice(prefix);
+    out[3..11].copy_from_slice(&id.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn encode_shard_watermark_key(sender_shard: HomeShardId) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    out[0..3].copy_from_slice(b"VW/");
+    out[3..5].copy_from_slice(&sender_shard.0.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn encode_outbox_dedup_sender_prefix(sender_shard: HomeShardId) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    out[0..2].copy_from_slice(b"V/");
+    out[2..4].copy_from_slice(&sender_shard.0.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn encode_trash_expiry_key(expires_at_ms: u64, op_id: u64) -> [u8; 19] {
+    let mut out = [0u8; 19];
+    out[0..3].copy_from_slice(b"HE/");
+    out[3..11].copy_from_slice(&expires_at_ms.to_be_bytes());
+    out[11..19].copy_from_slice(&op_id.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn decode_trash_expiry_key(key: &[u8]) -> Option<(u64, u64)> {
+    if key.len() != 19 || &key[0..3] != b"HE/" {
+        return None;
+    }
+    let exp = u64::from_be_bytes(key[3..11].try_into().ok()?);
+    let op_id = u64::from_be_bytes(key[11..19].try_into().ok()?);
+    Some((exp, op_id))
+}
+
+#[inline]
+pub fn encode_trash_restore_dedup_key(trash_shard: HomeShardId, op_id: u64) -> [u8; 13] {
+    let mut out = [0u8; 13];
+    out[0..3].copy_from_slice(b"HR/");
+    out[3..5].copy_from_slice(&trash_shard.0.to_be_bytes());
+    out[5..13].copy_from_slice(&op_id.to_be_bytes());
     out
 }
 
@@ -94,6 +167,7 @@ pub struct NamespaceCounters {
     pub next_local_seq: u64,
     pub next_reclaim_task_id: u64,
     pub next_outbox_op_id: u64,
+    pub next_saga_seq: u64,
 }
 
 impl Default for NamespaceCounters {
@@ -102,6 +176,7 @@ impl Default for NamespaceCounters {
             next_local_seq: 2, // 1 is reserved for InodeId::ROOT
             next_reclaim_task_id: 1,
             next_outbox_op_id: 1,
+            next_saga_seq: 1,
         }
     }
 }
@@ -114,6 +189,7 @@ pub struct SplitIntentRecord {
     pub freeze_end: u16,
     pub dest_shard: HomeShardId,
     pub expires_at_ms: u64,
+    pub shipped_epoch: u64,
 }
 
 /// Persisted short-lease cross-shard `RenameIntent` (`b"M/{intent_id}"`, `ADR-0013`).
@@ -129,6 +205,62 @@ pub struct RenameIntentRecord {
     pub moved_inode: InodeId,
     pub moved_file_type: zulufs_common::FileType,
     pub expires_at_ms: u64,
+}
+
+/// Persisted monotonic per-sender watermark for `Cross-Shard Outbox` dedup pruning (`b"VW/{shard}"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxDedupWatermarkRecord {
+    pub acked_outbox_seq: u64,
+    pub acked_saga_seq: u64,
+}
+
+/// Value payload stored under expiration-indexed trash keys (`b"HE/{expires_at_ms_be8}{op_id_be8}"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashExpiryIndexVal {
+    pub quota_root_ino: Option<InodeId>,
+}
+
+/// Persisted short-lease cross-shard `Trash Entry` restore intent (`b"HI/{op_id_be8}"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashRestoreIntentRecord {
+    pub op_id: u64,
+    pub target_partition_shard: HomeShardId,
+    pub original_parent: InodeId,
+    pub original_name: String,
+    pub inode_id: InodeId,
+    pub file_type: zulufs_common::FileType,
+    pub expires_at_ms: u64,
+}
+
+/// Home-shard ledger tracking pre-allocated remote `Quota Grant`s (`b"KL/{quota_root_ino_be8}"`, `ADR-0015`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaRootLedger {
+    /// Monotonic configuration epoch incremented whenever `SetDirQuota` mutates limits.
+    pub quota_epoch: u64,
+    /// Active granted `(bytes, inodes)` per remote `HomeShardId`.
+    pub grants_by_shard: BTreeMap<HomeShardId, (u64, u64)>,
+    /// Unconfirmed `grant_id -> (requester_shard, granted_bytes, granted_inodes)` reconciled on next grant/recall.
+    pub unconfirmed_grants: BTreeMap<u64, (HomeShardId, u64, u64)>,
+    /// Cached previous allocations by `grant_id` for idempotent `AllocateQuotaGrant` retries.
+    pub issued_grants: BTreeMap<u64, AcquireQuotaGrantResp>,
+    /// Confirmed `recall_id`s per remote shard piggybacked on the next `RecallQuotaGrantReq` to prune remote `pending_ack_recalls`.
+    pub acked_recalls_by_shard: BTreeMap<HomeShardId, Vec<u64>>,
+}
+
+/// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0015`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaGrantRecord {
+    pub quota_root_ino: InodeId,
+    pub initialized: bool,
+    pub quota_epoch: u64,
+    pub max_bytes_unlimited: bool,
+    pub max_inodes_unlimited: bool,
+    pub avail_bytes: u64,
+    pub avail_inodes: u64,
+    pub net_used_bytes: i64,
+    pub net_used_inodes: i64,
+    pub pending_confirm_grant_ids: Vec<u64>,
+    pub pending_ack_recalls: BTreeMap<u64, zulufs_common::PendingRecalledDelta>,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -274,7 +406,11 @@ pub enum NamespaceCmd {
         revoked_flushed: Option<(u64, u32)>,
         revoked_holder: Option<u64>,
     },
-    Unlink(UnlinkReq),
+    Unlink {
+        req: UnlinkReq,
+        resolved_quota_root_ino: Option<InodeId>,
+        resolved_quota_bytes: Option<u64>,
+    },
     Rmdir(RmdirReq),
     Truncate {
         req: TruncateReq,
@@ -338,5 +474,43 @@ pub enum NamespaceCmd {
         target_dir_ino: InodeId,
         partition_shards: Vec<HomeShardId>,
         expected_partition_epoch: u64,
+    },
+    /// Monotonically prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) for a sender shard.
+    PruneOutboxDedup(PruneOutboxDedupReq),
+    /// Pre-allocates an adaptive `Quota Grant` batch on `quota_root_ino.home_shard()` (`ADR-0015`).
+    AllocateQuotaGrant {
+        req: AcquireQuotaGrantReq,
+        active_shard_count: usize,
+    },
+    /// Installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0015`).
+    InstallQuotaGrant(AcquireQuotaGrantResp),
+    /// Recalls idle `Quota Grant` capacity from a remote shard when root headroom `< 10%` or exhausted.
+    RecallQuotaGrant(RecallQuotaGrantReq),
+    /// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()`.
+    ReleaseRecalledQuota {
+        recall_id: u64,
+        shard_id: HomeShardId,
+        quota_root_ino: InodeId,
+        quota_epoch: u64,
+        recalled_bytes: u64,
+        recalled_inodes: u64,
+        flushed_unlimited_bytes: i64,
+        flushed_unlimited_inodes: i64,
+        uninstalled_grant_ids: Vec<u64>,
+        pending_recalls: Vec<zulufs_common::PendingRecalledDelta>,
+    },
+    /// Records a crash-safe cross-shard `Trash Entry` restore intent before installing remote dentry.
+    RecordTrashRestoreIntent(TrashRestoreIntentRecord),
+    /// Deletes a local `Trash Entry` after its restored dentry is durably installed on a post-split shard.
+    CompleteCrossShardTrashRestore {
+        op_id: u64,
+    },
+    /// Clears an aborted cross-shard `Trash Entry` restore intent.
+    ClearTrashRestoreIntent {
+        op_id: u64,
+    },
+    /// Reserves a persisted monotonic batch of coordinator saga sequence IDs in `NamespaceCounters` (`b"X/meta"`).
+    ReserveSagaSeqBatch {
+        count: u64,
     },
 }

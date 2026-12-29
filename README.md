@@ -103,7 +103,7 @@ flowchart TD
 | Binary | Purpose |
 | :--- | :--- |
 | `zulufs` | Cluster administration (`fsck` / `quota` / `trash`) and microbenchmark / 4D acceptance suite (`bench`) CLI |
-| `zulufs-meta` | Co-located Multi-Raft metadata daemon (`PlacementGroup` + `NamespaceGroup`) |
+| `zulufs-meta` | Co-located or dedicated-shard Multi-Raft metadata daemon (`PlacementGroup` + `1..N` `NamespaceGroup` shards) |
 | `zulufs-storage` | Per-NVMe-drive `Storage Target` initialization (`init`), inspection (`inspect`), and storage RPC daemon (`serve`) |
 | `zulufs-mount` | Co-located POSIX FUSE + `/dev/shm` USRBIO `Mount Daemon` (supports `--embedded-test-cluster` for single-process testing) |
 | `zulufs-fd-holder` | Standalone `/dev/fuse` descriptor holder companion enabling `< 50 ms` `SIGHUP` hitless live upgrades |
@@ -230,15 +230,42 @@ Three-node HA Raft cluster bootstrap (start nodes 2 and 3 without `--bootstrap` 
 
 ```bash
 # Node 2 / Node 3
-zulufs-meta --data-dir /var/lib/zulufs/meta2 --node-id 2 --listen 10.0.0.2:9001
-zulufs-meta --data-dir /var/lib/zulufs/meta3 --node-id 3 --listen 10.0.0.3:9001
+zulufs-meta --data-dir /var/lib/zulufs/meta2 --node-id 2 --listen 10.0.0.2:9001 --shards 0 --trash-hours 24
+zulufs-meta --data-dir /var/lib/zulufs/meta3 --node-id 3 --listen 10.0.0.3:9001 --shards 0 --trash-hours 24
 
 # Node 1 (initializes cluster membership and bootstraps the root `/` directory)
 zulufs-meta \
   --data-dir /var/lib/zulufs/meta1 \
   --node-id 1 \
   --listen 10.0.0.1:9001 \
+  --shards 0 \
+  --trash-hours 24 \
   --peers 1=10.0.0.1:9001,2=10.0.0.2:9001,3=10.0.0.3:9001 \
+  --bootstrap
+```
+
+Dedicated node sets hosting distinct `Namespace Group` shards (for example, Node Set B hosting `Shard 1`, registering its shard routes with `Placement Group` via `--placement-peers`, and automatically absorbing background half-splits as the least-loaded shard once any partition reaches `65,536` entries):
+
+```bash
+# Dedicated shard group (Shard 1) Node 5 / Node 6
+zulufs-meta --data-dir /var/lib/zulufs/meta5 --node-id 5 --listen 10.0.0.5:9001 \
+  --shards 1 --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001
+zulufs-meta --data-dir /var/lib/zulufs/meta6 --node-id 6 --listen 10.0.0.6:9001 \
+  --shards 1 --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001
+
+# Dedicated shard group (Shard 1) Node 4 (bootstraps the Namespace Group and registers with Placement Group)
+zulufs-meta \
+  --data-dir /var/lib/zulufs/meta4 \
+  --node-id 4 \
+  --listen 10.0.0.4:9001 \
+  --shards 1 \
+  --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
   --bootstrap
 ```
 

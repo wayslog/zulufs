@@ -16,8 +16,8 @@ use zulufs_kv::{
 use crate::namespace::dir_partition::validate_partition_writable;
 use crate::namespace::fsm::{NamespaceFsm, aligned_chunks_ceil, validate_name};
 use crate::namespace::m5_enterprise::{
-    check_and_charge_quota, check_and_charge_quota_cached, retired_quota_bytes, stage_outbox_item,
-    stage_trash_move,
+    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached,
+    retire_deleted_directory, retired_quota_bytes, stage_outbox_item, stage_trash_move,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -225,12 +225,15 @@ async fn apply_truncate_inner<K: KvEngine>(
     Ok(fence)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: UnlinkReq,
+    resolved_quota_root_ino: Option<InodeId>,
+    resolved_quota_bytes: Option<u64>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -260,9 +263,32 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     }
 
     if fsm.config().trash_retention_ms > 0 {
+        let local_attr = if entry.inode_id.home_shard() == fsm.config().home_shard {
+            fsm.load_inode(kv, cfs, entry.inode_id).await?
+        } else {
+            None
+        };
+        let qroot = if let Some(ref a) = local_attr {
+            a.quota_root_ino
+        } else if resolved_quota_bytes.is_some() {
+            resolved_quota_root_ino
+        } else {
+            parent_dm.quota_root_ino
+        };
+        let qbytes = local_attr.as_ref().map_or_else(
+            || resolved_quota_bytes.unwrap_or(0),
+            |a| {
+                if a.file_type == FileType::Regular {
+                    a.size
+                } else {
+                    0
+                }
+            },
+        );
         let mut counters = fsm.load_counters(kv, cfs).await?;
         let expires_at_ms = ts_ms.saturating_add(fsm.config().trash_retention_ms);
         let _ = stage_trash_move(
+            fsm,
             cfs,
             batch,
             &mut counters,
@@ -270,6 +296,8 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
             req.parent,
             &req.name,
             expires_at_ms,
+            qroot,
+            qbytes,
         )?;
         fsm.stage_counters(cfs, batch, &counters)?;
         return Ok(Vec::new());
@@ -299,7 +327,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     attr.nlink = attr.nlink.saturating_sub(1);
     attr.ctime_ns = now_ns;
     if attr.nlink == 0 {
-        let qroot = attr.quota_root_ino.take().or(parent_dm.quota_root_ino);
+        let qroot = attr.quota_root_ino.take();
         fsm.stage_inode(cfs, batch, &attr)?;
         retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
         let mut counters = fsm.load_counters(kv, cfs).await?;
@@ -331,7 +359,7 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     let mut counters = fsm.load_counters(kv, cfs).await?;
-    let mut quota_cache = std::collections::HashMap::new();
+    let mut quota_cache = QuotaBatchCache::default();
     let res = apply_rename_with_state(
         fsm,
         kv,
@@ -340,6 +368,7 @@ pub(crate) async fn apply_rename<K: KvEngine + DirIndexStore>(
         &mut counters,
         &mut quota_cache,
         req,
+        None,
         ts_ms,
         now_ns,
     )
@@ -355,8 +384,9 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     counters: &mut NamespaceCounters,
-    quota_cache: &mut std::collections::HashMap<InodeId, Option<zulufs_common::DirQuota>>,
+    quota_cache: &mut QuotaBatchCache,
     req: RenameReq,
+    sealed_src_override: Option<&mut InodeAttr>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -373,8 +403,9 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     }
     let src_h16 = dir_name_hash16(req.src_name.as_bytes());
     let dst_h16 = dir_name_hash16(req.dst_name.as_bytes());
-    if let Some(src_dm) = fsm.load_dir_meta(kv, cfs, req.src_parent).await? {
-        validate_partition_writable(fsm.config().home_shard, &src_dm, src_h16, ts_ms)?;
+    let src_dm_opt = fsm.load_dir_meta(kv, cfs, req.src_parent).await?;
+    if let Some(ref src_dm) = src_dm_opt {
+        validate_partition_writable(fsm.config().home_shard, src_dm, src_h16, ts_ms)?;
     }
     if req.dst_parent != req.src_parent {
         let dst_parent_attr = fsm
@@ -385,18 +416,26 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
         }
     }
-    if let Some(dst_dm) = fsm.load_dir_meta(kv, cfs, req.dst_parent).await? {
-        validate_partition_writable(fsm.config().home_shard, &dst_dm, dst_h16, ts_ms)?;
+    let dst_dm_opt = fsm.load_dir_meta(kv, cfs, req.dst_parent).await?;
+    if let Some(ref dst_dm) = dst_dm_opt {
+        validate_partition_writable(fsm.config().home_shard, dst_dm, dst_h16, ts_ms)?;
     }
 
     let src_entry = kv
         .get_dentry(cfs.dir_cf, req.src_parent, src_h16, req.src_name.as_bytes())
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
-    let mut src_attr = fsm
-        .load_inode(kv, cfs, src_entry.inode_id)
-        .await?
-        .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
+    let mut loaded_src_attr;
+    let src_attr: &mut InodeAttr = match sealed_src_override {
+        Some(sa) => sa,
+        None => {
+            loaded_src_attr = fsm
+                .load_inode(kv, cfs, src_entry.inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
+            &mut loaded_src_attr
+        }
+    };
 
     let dst_entry = kv
         .get_dentry(cfs.dir_cf, req.dst_parent, dst_h16, req.dst_name.as_bytes())
@@ -408,6 +447,16 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         && de.inode_id == src_entry.inode_id
     {
         return Ok(Vec::new());
+    }
+
+    let src_dir_qroot = src_dm_opt.as_ref().and_then(|d| d.quota_root_ino);
+    let dst_dir_qroot = dst_dm_opt.as_ref().and_then(|d| d.quota_root_ino);
+    let crosses_quota_domain = src_dir_qroot != dst_dir_qroot;
+    if crosses_quota_domain && (src_attr.file_type == FileType::Directory || src_attr.nlink > 1) {
+        return Err(ZulufsError::UnsupportedOperation(
+            "cannot rename directory or multi-link inode across distinct directory quota domains"
+                .into(),
+        ));
     }
 
     // O(depth) ancestor cycle check for directory rename via `DirMeta.parent_ino`.
@@ -456,22 +505,9 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 {
                     return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
                 }
-                batch.delete(cfs.state_cf, &encode_ino_key(b"I/", de.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"D/", de.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"O/", de.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"L/", de.inode_id));
-                check_and_charge_quota_cached(
-                    fsm,
-                    kv,
-                    cfs,
-                    batch,
-                    counters,
-                    quota_cache,
-                    dst_attr.quota_root_ino,
-                    0,
-                    -1,
-                )
-                .await?;
+                let _ = dst_attr;
+                retire_deleted_directory(fsm, kv, cfs, batch, counters, quota_cache, de.inode_id)
+                    .await?;
                 replaced_dir = true;
             }
             (FileType::Directory, _) => {
@@ -504,6 +540,39 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 }
             }
         }
+    }
+
+    if crosses_quota_domain {
+        let move_bytes = if src_attr.file_type == FileType::Regular {
+            src_attr.size as i64
+        } else {
+            0
+        };
+        check_and_charge_quota_cached(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            counters,
+            quota_cache,
+            dst_dir_qroot,
+            move_bytes,
+            1,
+        )
+        .await?;
+        check_and_charge_quota_cached(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            counters,
+            quota_cache,
+            src_attr.quota_root_ino,
+            -move_bytes,
+            -1,
+        )
+        .await?;
+        src_attr.quota_root_ino = dst_dir_qroot;
     }
 
     fsm.stage_delete_dentry(cfs, batch, req.src_parent, &req.src_name);
@@ -576,7 +645,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     }
 
     src_attr.ctime_ns = now_ns;
-    fsm.stage_inode(cfs, batch, &src_attr)?;
+    fsm.stage_inode(cfs, batch, src_attr)?;
     Ok(Vec::new())
 }
 
@@ -1284,7 +1353,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 return Err(ZulufsError::IsADirectory(req.tmp_name));
             }
             let mut counters = fsm.load_counters(kv, cfs).await?;
-            let mut quota_cache = std::collections::HashMap::new();
+            let mut quota_cache = QuotaBatchCache::default();
             if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
                 let delta = (req.final_size - attr.size) as i64;
                 check_and_charge_quota_cached(
@@ -1424,6 +1493,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     dst_parent: req.dst_parent,
                     dst_name: req.dst_name,
                 },
+                Some(&mut attr),
                 ts_ms,
                 now_ns,
             )
@@ -1444,7 +1514,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             fsm.stage_session(cfs, batch, &sess)?;
             let mut counters = fsm.load_counters(kv, cfs).await?;
-            let mut quota_cache = std::collections::HashMap::new();
+            let mut quota_cache = QuotaBatchCache::default();
             let mut inode_cache: std::collections::HashMap<InodeId, Option<InodeAttr>> =
                 std::collections::HashMap::new();
             let mut any_updated = false;

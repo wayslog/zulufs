@@ -40,21 +40,39 @@ pub(crate) async fn fetch_chain_table(
     if local_ok && (!force_leader || placement.is_leader()) {
         return Ok(local_ct);
     }
-    if let Some(ep) = placement.leader_endpoint() {
-        let payload = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::PlacementGetChainTable as u16,
-            0,
-            0,
-            ChainEpoch(0),
-            ChunkVersion::ZERO,
-            0,
-            0,
-        );
-        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(&bytes)
-        {
-            return Ok(resp.chain_table);
+    let payload = zulufs_common::encode_compact_bytes(&GetChainTableReq { min_epoch: None })?;
+    for _round in 0..2u8 {
+        let candidates = placement.placement_rpc_candidates();
+        let mut saw_hint = false;
+        for ep in candidates {
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::PlacementGetChainTable as u16,
+                0,
+                0,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            match transport.call_rpc(&ep, hdr, payload.clone()).await {
+                Ok(bytes) => {
+                    if let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(&bytes) {
+                        placement.observe_remote_leader(ep.as_str());
+                        return Ok(resp.chain_table);
+                    }
+                }
+                Err(ZulufsError::NotLeader {
+                    leader_addr: Some(addr),
+                    ..
+                }) => {
+                    placement.observe_remote_leader(&addr);
+                    saw_hint = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if !saw_hint {
+            break;
         }
     }
     if !local_ct.chains.is_empty() {
@@ -66,7 +84,7 @@ pub(crate) async fn fetch_chain_table(
 }
 
 /// Fetches an immutable `AllocView` by `view_id`, falling back to `PlacementGroup` Leader RPC
-/// when the local co-located follower lags. Never silently returns `None`.
+/// when the local co-located follower lags or `PlacementGroup` lives on a separate node set.
 pub(crate) async fn fetch_alloc_view(
     placement: &PlacementService,
     transport: &Arc<DualModeTransport>,
@@ -75,23 +93,41 @@ pub(crate) async fn fetch_alloc_view(
     if let Some(view) = placement.fsm().get_alloc_view(view_id) {
         return Ok(view);
     }
-    if let Some(ep) = placement.leader_endpoint() {
-        let payload = zulufs_common::encode_compact(&GetAllocViewReq {
-            alloc_view_id: view_id,
-        })?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::PlacementGetAllocView as u16,
-            0,
-            0,
-            ChainEpoch(0),
-            ChunkVersion::ZERO,
-            0,
-            0,
-        );
-        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(&bytes)
-        {
-            return Ok(resp.alloc_view);
+    let payload = zulufs_common::encode_compact_bytes(&GetAllocViewReq {
+        alloc_view_id: view_id,
+    })?;
+    for _round in 0..2u8 {
+        let candidates = placement.placement_rpc_candidates();
+        let mut saw_hint = false;
+        for ep in candidates {
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::PlacementGetAllocView as u16,
+                0,
+                0,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            match transport.call_rpc(&ep, hdr, payload.clone()).await {
+                Ok(bytes) => {
+                    if let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(&bytes) {
+                        placement.observe_remote_leader(ep.as_str());
+                        return Ok(resp.alloc_view);
+                    }
+                }
+                Err(ZulufsError::NotLeader {
+                    leader_addr: Some(addr),
+                    ..
+                }) => {
+                    placement.observe_remote_leader(&addr);
+                    saw_hint = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if !saw_hint {
+            break;
         }
     }
     Err(ZulufsError::EntryNotFound(format!(

@@ -452,11 +452,6 @@ impl CheckpointWriter {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
-        let dst_shard = self
-            .router
-            .resolve_dir_partition_shard(dst_parent, dst_name, false)
-            .await
-            .unwrap_or_else(|_| dst_parent.home_shard());
         let req = SealAndAtomicRenameReq {
             session_id: self.session.session_id(),
             handle_id: self.handle_id,
@@ -467,23 +462,40 @@ impl CheckpointWriter {
             final_size,
             observed_truncate_seq: obs_tseq,
         };
-        let attr: InodeAttr = match self
-            .router
-            .call_meta_shard(dst_shard, RpcOpCode::NsSealAndAtomicRename, true, &req)
-            .await
-        {
-            Ok(a) => a,
-            Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
-                let fresh = self
-                    .router
-                    .resolve_dir_partition_shard(dst_parent, dst_name, true)
-                    .await?;
-                self.router
-                    .call_meta_shard(fresh, RpcOpCode::NsSealAndAtomicRename, true, &req)
-                    .await?
+        let mut attr_opt: Option<InodeAttr> = None;
+        let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             }
-            Err(e) => return Err(e),
-        };
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(dst_shard, RpcOpCode::NsSealAndAtomicRename, true, &req)
+                .await
+            {
+                Ok(a) => {
+                    attr_opt = Some(a);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || std::time::Instant::now() < split_deadline =>
+                {
+                    self.router.invalidate_dir_meta(self.tmp_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let attr = attr_opt.ok_or_else(|| {
+            ZulufsError::Busy("ckpt finish exceeded dir partition epoch retries".into())
+        })?;
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
         self.coherence
             .on_entry_renamed(

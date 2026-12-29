@@ -80,6 +80,12 @@ pub enum RpcOpCode {
     NsPurgeTrash = 0x032D,
     NsListInodes = 0x032E,
     NsCrossShardRenameCommit = 0x032F,
+    NsGetShardLoad = 0x0330,
+    NsPruneOutboxDedup = 0x0331,
+    NsAcquireQuotaGrant = 0x0332,
+    NsRecallQuotaGrant = 0x0333,
+    NsGetQuotaGrantStatus = 0x0334,
+    NsListQuotaTrash = 0x0335,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -177,6 +183,12 @@ impl RpcOpCode {
             0x032D => Some(Self::NsPurgeTrash),
             0x032E => Some(Self::NsListInodes),
             0x032F => Some(Self::NsCrossShardRenameCommit),
+            0x0330 => Some(Self::NsGetShardLoad),
+            0x0331 => Some(Self::NsPruneOutboxDedup),
+            0x0332 => Some(Self::NsAcquireQuotaGrant),
+            0x0333 => Some(Self::NsRecallQuotaGrant),
+            0x0334 => Some(Self::NsGetQuotaGrantStatus),
+            0x0335 => Some(Self::NsListQuotaTrash),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -530,6 +542,14 @@ pub struct DirMeta {
     pub deleting: bool,
     /// Deterministic Raft timestamp (`ms`) after which a crashed split/rmdir freeze auto-expires.
     pub freeze_lease_expires_ms: u64,
+    /// In-flight multi-page `InstallPartitionEntries` subrange `(start_hash, end_hash)` on `dest_shard`
+    /// held non-readable/non-splittable until `final_batch == true` commits (or `installing_expires_ms`).
+    pub installing_subrange: Option<(u16, u16)>,
+    /// Deterministic Raft timestamp (`ms`) after which an abandoned `installing_subrange` expires.
+    pub installing_expires_ms: u64,
+    /// Uncommitted multi-page destination partition header staged before `final_batch == true` so
+    /// aborted multi-page transfers never mutate active `partitions` routing prematurely.
+    pub staging_partition: Option<DirectoryPartitionRange>,
 }
 
 impl DirMeta {
@@ -543,6 +563,9 @@ impl DirMeta {
             frozen_subrange: None,
             deleting: false,
             freeze_lease_expires_ms: 0,
+            installing_subrange: None,
+            installing_expires_ms: 0,
+            staging_partition: None,
         }
     }
 
@@ -1725,6 +1748,12 @@ pub struct InstallPartitionEntriesReq {
     pub partition: DirectoryPartitionRange,
     pub quota_root_ino: Option<InodeId>,
     pub entries: Vec<DirEntry>,
+    /// When `true`, appends a streamed page of entries to an already-installed `partition.partition_epoch`
+    /// without re-clearing entries written by earlier streamed pages (`ADR-0008`, `ADR-0013`).
+    pub append_batch: bool,
+    /// `true` on the final streamed page of `InstallPartitionEntries` so `dest_shard` atomically
+    /// exposes the partition for reads, writes, and cascading auto-splits only once 100% of pages arrive.
+    pub final_batch: bool,
 }
 
 /// Step 3 of Freeze-Ship-Switch: atomically shrinks source range, deletes migrated rows, and
@@ -1735,6 +1764,9 @@ pub struct CommitPartitionSplitReq {
     pub new_local_partition: DirectoryPartitionRange,
     pub shipped_partition: DirectoryPartitionRange,
     pub migrated_names: Vec<String>,
+    /// When `true`, deletes all local dentries in `shipped_partition.start_hash..=shipped_partition.end_hash`
+    /// directly inside `apply()` without shipping `32,768+` filenames in the Raft payload.
+    pub delete_by_shipped_range: bool,
 }
 
 /// Durable cross-shard async outbox operation (`ADR-0013`, persisted under `b"U/"` in `g{gid}_state`).
@@ -1770,6 +1802,15 @@ pub enum CrossShardOutboxOp {
         dir_ino: InodeId,
         quota_root_ino: Option<InodeId>,
     },
+    /// Rolls back uncommitted/aborted `InstallPartitionEntries` state on `dest_shard` if a
+    /// `SplitIntentRecord` expires on `source_shard` before `CommitPartitionSplit` commits.
+    AbortPartitionSplit {
+        dir_ino: InodeId,
+        start_hash: u16,
+        end_hash: u16,
+        shipped_epoch: u64,
+        restore_owner_shard: HomeShardId,
+    },
 }
 
 /// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
@@ -1780,10 +1821,19 @@ pub struct CrossShardOutboxItem {
     pub op: CrossShardOutboxOp,
 }
 
+/// Monotonic sender-acknowledged sequence watermarks for pruning `Cross-Shard Outbox` dedup keys (`b"V/"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxAckWatermark {
+    pub sender_shard: HomeShardId,
+    pub acked_outbox_seq: u64,
+    pub acked_saga_seq: u64,
+}
+
 /// Executes an idempotent [`CrossShardOutboxItem`] on `target_shard` (deduped via `b"V/{op_id}"`) (`0x0326`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyOutboxOpReq {
     pub item: CrossShardOutboxItem,
+    pub sender_acked_watermark: Option<OutboxAckWatermark>,
 }
 
 /// Short-lease empty-partition freeze for split-directory `rmdir` (`0x0327`).
@@ -1833,7 +1883,8 @@ pub struct GetDirQuotaResp {
     pub quota: Option<DirQuota>,
 }
 
-/// Delayed trash entry stored under `b"H/{op_id_be8}"` when `--trash-hours > 0`.
+/// Delayed trash entry stored under `b"H/{op_id_be8}"` (and indexed by expiration under
+/// `b"HE/{expires_at_ms_be8}{op_id_be8}"`) when `--trash-hours > 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRecord {
     pub op_id: u64,
@@ -1843,6 +1894,8 @@ pub struct TrashRecord {
     pub original_name: String,
     pub trash_name: String,
     pub expires_at_ms: u64,
+    pub quota_root_ino: Option<InodeId>,
+    pub quota_bytes: u64,
 }
 
 /// Lists active delayed-trash entries on a shard (`0x032B`).
@@ -1901,6 +1954,15 @@ pub enum CrossShardRenameAction {
         dst_name: String,
         entry: DirEntry,
     },
+    /// Idempotently restores a trashed dentry onto the partition shard currently owning `name`
+    /// after `parent` split post-unlink (`ADR-0008`, `ADR-0015`).
+    RestoreTrashDentry {
+        trash_shard: HomeShardId,
+        op_id: u64,
+        parent: InodeId,
+        name: String,
+        entry: DirEntry,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1929,4 +1991,137 @@ pub struct StorageChunkRecord {
 pub struct StorageListChunksResp {
     pub target_id: TargetId,
     pub chunks: Vec<StorageChunkRecord>,
+}
+
+/// Queries shard dentry load for automatic `Directory Partition` split placement (`0x0330`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetShardLoadReq {
+    pub dir_ino: Option<InodeId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetShardLoadResp {
+    pub shard_id: HomeShardId,
+    pub total_dentries: u64,
+    pub dir_local_dentries: u64,
+    pub dir_partition_count: u32,
+}
+
+/// Prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) up to `watermark` (`0x0331`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PruneOutboxDedupReq {
+    pub watermark: OutboxAckWatermark,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PruneOutboxDedupResp {
+    pub pruned_count: u64,
+}
+
+/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0332`, `ADR-0015`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireQuotaGrantReq {
+    pub grant_id: u64,
+    pub requester_shard: HomeShardId,
+    pub quota_root_ino: InodeId,
+    pub min_bytes: u64,
+    pub min_inodes: u64,
+    pub confirmed_grant_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireQuotaGrantResp {
+    pub grant_id: u64,
+    pub quota_root_ino: InodeId,
+    pub quota_epoch: u64,
+    pub has_quota: bool,
+    pub max_bytes_unlimited: bool,
+    pub max_inodes_unlimited: bool,
+    pub granted_bytes: u64,
+    pub granted_inodes: u64,
+}
+
+/// Unconfirmed grant descriptor reconciled during [`RecallQuotaGrantReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedGrantSpec {
+    pub grant_id: u64,
+    pub granted_bytes: u64,
+    pub granted_inodes: u64,
+}
+
+/// Unacknowledged recalled `Quota Grant` delta retained on a remote shard until confirmed by
+/// `quota_root_ino.home_shard()` (`ADR-0015`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRecalledDelta {
+    pub recall_id: u64,
+    pub recalled_bytes: u64,
+    pub recalled_inodes: u64,
+    pub net_unlimited_bytes: i64,
+    pub net_unlimited_inodes: i64,
+    pub refunded_grant_ids: Vec<u64>,
+}
+
+/// Recalls idle `Quota Grant` allowance from a remote `Namespace Group` when root headroom `< 10%`
+/// or exhausted (`0x0333`, `ADR-0015`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallQuotaGrantReq {
+    pub recall_id: u64,
+    pub quota_root_ino: InodeId,
+    pub expected_quota_epoch: u64,
+    pub keep_max_bytes: u64,
+    pub keep_max_inodes: u64,
+    pub has_quota: bool,
+    pub max_bytes_unlimited: bool,
+    pub max_inodes_unlimited: bool,
+    pub unconfirmed_grants: Vec<UnconfirmedGrantSpec>,
+    pub acked_recall_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallQuotaGrantResp {
+    pub recalled_bytes: u64,
+    pub recalled_inodes: u64,
+    pub net_unlimited_bytes: i64,
+    pub net_unlimited_inodes: i64,
+    pub pending_recalls: Vec<PendingRecalledDelta>,
+    pub flushed_outbox_items: u64,
+}
+
+/// Queries a remote shard's local `Quota Grant` status for exact multi-shard `get_dir_quota` (`0x0334`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetQuotaGrantStatusReq {
+    pub quota_root_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetQuotaGrantStatusResp {
+    pub initialized: bool,
+    pub quota_epoch: u64,
+    pub avail_bytes: u64,
+    pub avail_inodes: u64,
+    pub net_used_bytes: i64,
+    pub net_used_inodes: i64,
+    pub pending_recalls: Vec<PendingRecalledDelta>,
+}
+
+/// Summary of a `Trash Entry` belonging to a specific `quota_root_ino` for FIFO quota-pressure eviction (`0x0335`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaTrashSummary {
+    pub trash_shard: HomeShardId,
+    pub op_id: u64,
+    pub inode_id: InodeId,
+    pub file_type: FileType,
+    pub expires_at_ms: u64,
+    pub quota_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ListQuotaTrashReq {
+    pub quota_root_ino: InodeId,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListQuotaTrashResp {
+    pub items: Vec<QuotaTrashSummary>,
 }

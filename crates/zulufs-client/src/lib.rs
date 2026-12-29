@@ -22,7 +22,7 @@ pub mod session_agent;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CloseFileReq, CommitWriteBarrierReq, CreateReq,
@@ -547,7 +547,12 @@ impl ZulufsClient {
             gid,
         };
         let mut resp_opt: Option<InodeAttrResp> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -562,7 +567,9 @@ impl ZulufsClient {
                     resp_opt = Some(r);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
@@ -626,7 +633,12 @@ impl ZulufsClient {
             alloc_view_id,
         };
         let mut resp_opt: Option<OpenFileResp> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -642,7 +654,9 @@ impl ZulufsClient {
                     resp_opt = Some(r);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
@@ -896,7 +910,12 @@ impl ZulufsClient {
                     let mut rpc_res: Result<LookupDentryResp> = Err(ZulufsError::Busy(
                         "lookup exceeded dir partition epoch retries".into(),
                     ));
-                    for attempt in 0..3u8 {
+                    let split_deadline = Instant::now() + Duration::from_secs(20);
+                    for attempt in 0..512u16 {
+                        if attempt > 0 {
+                            let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
                         let shard = self
                             .router
                             .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -911,7 +930,9 @@ impl ZulufsClient {
                                 rpc_res = Ok(r);
                                 break;
                             }
-                            Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                            Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                                if attempt < 63 || Instant::now() < split_deadline =>
+                            {
                                 self.router.invalidate_dir_meta(parent);
                                 continue;
                             }
@@ -1030,7 +1051,12 @@ impl ZulufsClient {
             parent,
             name: name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1042,7 +1068,9 @@ impl ZulufsClient {
                 .await
             {
                 Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
@@ -1071,7 +1099,12 @@ impl ZulufsClient {
             parent,
             name: name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1083,7 +1116,9 @@ impl ZulufsClient {
                 .await
             {
                 Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
@@ -1161,7 +1196,16 @@ impl ZulufsClient {
         cursor: Option<u64>,
         limit: usize,
     ) -> Result<ReaddirResp> {
-        for attempt in 0..2u8 {
+        let max_attempts: u16 = if partition_epoch.is_some() { 2 } else { 512 };
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..max_attempts {
+            let can_retry_split = partition_epoch.is_none()
+                && (attempt < 63
+                    || (attempt + 1 < max_attempts && Instant::now() < split_deadline));
+            if attempt > 0 && partition_epoch.is_none() {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dm = self
                 .router
                 .get_or_fetch_dir_meta(parent, attempt > 0)
@@ -1189,10 +1233,7 @@ impl ZulufsClient {
                 {
                     Ok(resp) => {
                         let cached_ep = part.map_or(0, |p| p.partition_epoch);
-                        if partition_epoch.is_none()
-                            && attempt == 0
-                            && resp.partition_epoch > cached_ep
-                        {
+                        if can_retry_split && resp.partition_epoch > cached_ep {
                             self.router.invalidate_dir_meta(parent);
                             continue;
                         }
@@ -1200,9 +1241,7 @@ impl ZulufsClient {
                             .observe_dir_partition_epoch(parent, resp.partition_epoch);
                         return Ok(resp);
                     }
-                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
-                        if partition_epoch.is_none() && attempt == 0 =>
-                    {
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. }) if can_retry_split => {
                         self.router.invalidate_dir_meta(parent);
                         continue;
                     }
@@ -1258,19 +1297,14 @@ impl ZulufsClient {
                     .await
                 {
                     Ok(r) => r,
-                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
-                        if partition_epoch.is_none() && attempt == 0 =>
-                    {
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. }) if can_retry_split => {
                         self.router.invalidate_dir_meta(parent);
                         needs_retry = true;
                         break;
                     }
                     Err(err) => return Err(err),
                 };
-                if partition_epoch.is_none()
-                    && attempt == 0
-                    && resp.partition_epoch > part.partition_epoch
-                {
+                if can_retry_split && resp.partition_epoch > part.partition_epoch {
                     self.router.invalidate_dir_meta(parent);
                     needs_retry = true;
                     break;
@@ -1340,7 +1374,12 @@ impl ZulufsClient {
             dst_parent,
             dst_name: dst_name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dst_shard = self
                 .router
                 .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
@@ -1352,7 +1391,9 @@ impl ZulufsClient {
                 .await
             {
                 Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(src_parent);
                     self.router.invalidate_dir_meta(dst_parent);
                     continue;
@@ -1400,7 +1441,12 @@ impl ZulufsClient {
             gid,
         };
         let mut resp_opt: Option<InodeAttrResp> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1415,7 +1461,9 @@ impl ZulufsClient {
                     resp_opt = Some(r);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
@@ -1469,7 +1517,12 @@ impl ZulufsClient {
             new_name: new_name.to_owned(),
         };
         let mut attr_opt: Option<InodeAttr> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(new_parent, new_name, attempt > 0)
@@ -1484,7 +1537,9 @@ impl ZulufsClient {
                     attr_opt = Some(a);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(new_parent);
                     continue;
                 }
@@ -1632,7 +1687,12 @@ impl ZulufsClient {
             observed_truncate_seq: obs_seq,
         };
         let mut res_opt: Option<InodeAttr> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dst_shard = self
                 .router
                 .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
@@ -1647,7 +1707,9 @@ impl ZulufsClient {
                     res_opt = Some(a);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(tmp_parent);
                     self.router.invalidate_dir_meta(dst_parent);
                     continue;
@@ -3009,6 +3071,7 @@ impl ZulufsClient {
                 &RestoreTrashReq { op_id },
             )
             .await?;
+        self.router.invalidate_dir_meta(rec.original_parent);
         self.coherence
             .on_entry_created(
                 MutationOrigin::Usrbio,

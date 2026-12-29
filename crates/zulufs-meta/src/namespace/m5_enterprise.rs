@@ -1,23 +1,40 @@
-//! M5 Enterprise FSM transitions: durable `CrossShardOutbox` (`b"U/"`), Raft idempotency dedup
-//! (`b"V/"`), Directory Quotas (`b"K/"`, `EDQUOT`), and Delayed Trash (`b"H/"`, `--trash-hours`).
+//! M5 Enterprise FSM transitions: durable `Cross-Shard Outbox` (`b"U/"`), watermark-pruned Raft
+//! idempotency dedup (`b"V/"`, `b"VW/"`), Directory Quotas & adaptive `Quota Grant` batching
+//! (`b"K/"`, `b"KL/"`, `b"KQ/"`, `EDQUOT`, `ADR-0015`), and timestamp-indexed `Trash Entry`
+//! retention + quota-pressure FIFO eviction (`b"H/"`, `b"HE/"`, `--trash-hours`, `ADR-0015`).
 //!
 //! Strictly avoids single-byte key prefix `b'S'` (`CHUNK_STRIPE_KEY_TAG`).
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use zulufs_common::{
-    ApplyOutboxOpReq, CrossShardOutboxItem, CrossShardOutboxOp, DirEntry, DirQuota, FileType,
-    HomeShardId, InodeAttr, InodeId, PurgeTrashReq, PurgeTrashResp, RestoreTrashReq, Result,
-    SetDirQuotaReq, TrashRecord, ZulufsError, dir_name_hash16,
+    AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, CrossShardOutboxItem,
+    CrossShardOutboxOp, DirEntry, DirQuota, FileType, HomeShardId, InodeAttr, InodeId,
+    OutboxAckWatermark, PruneOutboxDedupReq, PruneOutboxDedupResp, PurgeTrashReq, PurgeTrashResp,
+    RecallQuotaGrantReq, RecallQuotaGrantResp, RestoreTrashReq, Result, SetDirQuotaReq,
+    TrashRecord, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
 use crate::namespace::dir_partition::validate_partition_writable;
-use crate::namespace::fsm::NamespaceFsm;
+use crate::namespace::fsm::{NamespaceFsm, PendingTrashIndexOp};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
+
+pub(crate) const QUOTA_GRANT_NEEDED_PREFIX: &str = "QUOTA_GRANT_NEEDED:";
+
+/// Per-`KvWriteBatch` quota/grant state cache preserving intra-batch consistency and cumulative
+/// batch deficit accounting across multi-inode commands (`ReportSessionState`, `SealAndAtomicRename`).
+#[derive(Default)]
+pub(crate) struct QuotaBatchCache {
+    pub quotas: HashMap<InodeId, Option<DirQuota>>,
+    pub initial_home_used: HashMap<InodeId, (u64, u64)>,
+    pub grants: HashMap<InodeId, QuotaGrantRecord>,
+    pub initial_grant_avail: HashMap<InodeId, (u64, u64)>,
+}
 
 /// Marks `op_id` executed in `b"V/{op_id_be8}"` so re-delivered outbox operations are no-ops.
 pub(crate) fn mark_dedup_done<B: KvWriteBatch>(cfs: GroupCfHandles, batch: &mut B, op_id: u64) {
@@ -33,7 +50,7 @@ pub(crate) fn rename_dedup_key(is_remove_src: bool, intent_id: u64) -> [u8; 11] 
     key
 }
 
-/// Marks a cross-shard rename action executed in `b"N/I/"` or `b"N/R/"` (`R2 P0-2`).
+/// Marks a cross-shard rename action executed in `b"NI/"` or `b"NR/"` (`R2 P0-2`).
 pub(crate) fn mark_rename_dedup_done<B: KvWriteBatch>(
     cfs: GroupCfHandles,
     batch: &mut B,
@@ -51,6 +68,15 @@ pub(crate) fn mark_rename_dedup_done<B: KvWriteBatch>(
 #[inline]
 pub(crate) fn make_scoped_op_id(source_shard: HomeShardId, seq: u64) -> u64 {
     (u64::from(source_shard.0) << 48) | (seq & 0x0000_FFFF_FFFF_FFFF)
+}
+
+/// Decodes `op_id` into `(sender_shard, is_saga, seq_47bit)`.
+#[inline]
+pub(crate) fn decode_scoped_op_id(op_id: u64) -> (HomeShardId, bool, u64) {
+    let shard = HomeShardId((op_id >> 48) as u16);
+    let is_saga = ((op_id >> 47) & 1) == 1;
+    let seq = op_id & 0x0000_7FFF_FFFF_FFFF;
+    (shard, is_saga, seq)
 }
 
 /// Allocates a globally unique shard-scoped `op_id` and stages a durable `CrossShardOutboxItem`
@@ -74,6 +100,83 @@ pub(crate) fn stage_outbox_item<B: KvWriteBatch>(
     let raw = zulufs_common::encode_compact(&item)?;
     batch.put(cfs.state_cf, &encode_u64_key(b"U/", op_id), &raw);
     Ok(op_id)
+}
+
+pub(crate) async fn load_dedup_watermark<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    sender_shard: HomeShardId,
+) -> Result<OutboxDedupWatermarkRecord> {
+    match kv
+        .get(cfs.state_cf, &encode_shard_watermark_key(sender_shard))
+        .await?
+    {
+        Some(raw) => zulufs_common::decode_compact(&raw),
+        None => Ok(OutboxDedupWatermarkRecord::default()),
+    }
+}
+
+pub(crate) fn stage_dedup_watermark<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    sender_shard: HomeShardId,
+    wm: &OutboxDedupWatermarkRecord,
+) -> Result<()> {
+    let raw = zulufs_common::encode_compact(wm)?;
+    batch.put(
+        cfs.state_cf,
+        &encode_shard_watermark_key(sender_shard),
+        &raw,
+    );
+    Ok(())
+}
+
+/// Monotonically advances `b"VW/{sender_shard}"` and prunes all acknowledged `b"V/{op_id}"` keys
+/// whose sequence `<= watermark` (`ADR-0015`).
+pub(crate) async fn prune_dedup_up_to_watermark<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    incoming: OutboxAckWatermark,
+) -> Result<(OutboxDedupWatermarkRecord, u64)> {
+    let mut wm = load_dedup_watermark(kv, cfs, incoming.sender_shard).await?;
+    let next_outbox = wm.acked_outbox_seq.max(incoming.acked_outbox_seq);
+    let next_saga = wm.acked_saga_seq.max(incoming.acked_saga_seq);
+    if next_outbox == wm.acked_outbox_seq && next_saga == wm.acked_saga_seq {
+        return Ok((wm, 0));
+    }
+    let sender_prefix = encode_outbox_dedup_sender_prefix(incoming.sender_shard);
+    let mut pruned = 0u64;
+    for (k, _v) in kv.scan_prefix(cfs.state_cf, &sender_prefix).await? {
+        if k.len() == 10 {
+            let op_id = u64::from_be_bytes(k[2..10].try_into().expect("8"));
+            let (_sh, is_saga, seq) = decode_scoped_op_id(op_id);
+            let is_acked = if is_saga {
+                seq <= next_saga
+            } else {
+                seq <= next_outbox
+            };
+            if is_acked {
+                batch.delete(cfs.state_cf, &k);
+                pruned = pruned.saturating_add(1);
+            }
+        }
+    }
+    wm.acked_outbox_seq = next_outbox;
+    wm.acked_saga_seq = next_saga;
+    stage_dedup_watermark(cfs, batch, incoming.sender_shard, &wm)?;
+    Ok((wm, pruned))
+}
+
+pub(crate) async fn apply_prune_outbox_dedup<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: PruneOutboxDedupReq,
+) -> Result<Vec<u8>> {
+    let (_wm, pruned_count) = prune_dedup_up_to_watermark(kv, cfs, batch, req.watermark).await?;
+    let resp = PruneOutboxDedupResp { pruned_count };
+    zulufs_common::encode_compact(&resp)
 }
 
 pub(crate) async fn load_dir_quota<K: KvEngine>(
@@ -104,6 +207,106 @@ pub(crate) fn stage_dir_quota<B: KvWriteBatch>(
     Ok(())
 }
 
+pub(crate) async fn load_quota_ledger<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    quota_root_ino: InodeId,
+) -> Result<QuotaRootLedger> {
+    match kv
+        .get(cfs.state_cf, &encode_ino_key3(b"KL/", quota_root_ino))
+        .await?
+    {
+        Some(raw) => zulufs_common::decode_compact(&raw),
+        None => Ok(QuotaRootLedger {
+            quota_epoch: 1,
+            ..QuotaRootLedger::default()
+        }),
+    }
+}
+
+pub(crate) fn stage_quota_ledger<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    quota_root_ino: InodeId,
+    ledger: &QuotaRootLedger,
+) -> Result<()> {
+    let raw = zulufs_common::encode_compact(ledger)?;
+    batch.put(cfs.state_cf, &encode_ino_key3(b"KL/", quota_root_ino), &raw);
+    Ok(())
+}
+
+pub(crate) async fn load_quota_grant<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    quota_root_ino: InodeId,
+) -> Result<QuotaGrantRecord> {
+    match kv
+        .get(cfs.state_cf, &encode_ino_key3(b"KQ/", quota_root_ino))
+        .await?
+    {
+        Some(raw) => zulufs_common::decode_compact(&raw),
+        None => Ok(QuotaGrantRecord {
+            quota_root_ino,
+            ..QuotaGrantRecord::default()
+        }),
+    }
+}
+
+pub(crate) fn stage_quota_grant<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    grant: &QuotaGrantRecord,
+) -> Result<()> {
+    let raw = zulufs_common::encode_compact(grant)?;
+    batch.put(
+        cfs.state_cf,
+        &encode_ino_key3(b"KQ/", grant.quota_root_ino),
+        &raw,
+    );
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn encode_quota_grant_needed(qroot: InodeId, def_bytes: u64, def_inodes: u64) -> String {
+    format!(
+        "{QUOTA_GRANT_NEEDED_PREFIX}{}:{def_bytes}:{def_inodes}",
+        qroot.as_raw()
+    )
+}
+
+pub(crate) fn parse_quota_grant_needed(msg: &str) -> Option<(InodeId, u64, u64)> {
+    let rest = msg.strip_prefix(QUOTA_GRANT_NEEDED_PREFIX)?;
+    let mut parts = rest.split(':');
+    let raw = parts.next()?.parse::<u64>().ok()?;
+    let def_b = parts.next()?.parse::<u64>().ok()?;
+    let def_i = parts.next()?.parse::<u64>().ok()?;
+    Some((InodeId::from_raw(raw), def_b, def_i))
+}
+
+#[inline]
+pub(crate) fn encode_home_quota_exceeded(
+    qroot: InodeId,
+    need_bytes: u64,
+    need_inodes: u64,
+    detail: &str,
+) -> String {
+    format!(
+        "{detail} [qroot={};need_b={need_bytes};need_i={need_inodes}]",
+        qroot.as_raw()
+    )
+}
+
+pub(crate) fn parse_home_quota_exceeded(msg: &str) -> Option<(InodeId, u64, u64)> {
+    let start = msg.rfind("[qroot=")? + "[qroot=".len();
+    let end = msg[start..].find(']')? + start;
+    let body = &msg[start..end];
+    let mut parts = body.split(';');
+    let qraw = parts.next()?.parse::<u64>().ok()?;
+    let nb = parts.next()?.strip_prefix("need_b=")?.parse::<u64>().ok()?;
+    let ni = parts.next()?.strip_prefix("need_i=")?.parse::<u64>().ok()?;
+    Some((InodeId::from_raw(qraw), nb, ni))
+}
+
 /// Returns the `DirQuota` byte credit for retiring an `nlink == 0` inode: regular files credit
 /// `-attr.size`, while symlinks/directories (charged `0` bytes on creation) credit `0` (`R7 P1`).
 #[inline]
@@ -115,9 +318,8 @@ pub(crate) fn retired_quota_bytes(attr: &InodeAttr) -> i64 {
     }
 }
 
-/// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` when local to this shard
-/// (returning `ZulufsError::QuotaExceeded` -> `EDQUOT`), or enqueues `CrossShardOutboxOp::AdjustQuota`
-/// when `quota_root_ino` resides on a remote shard.
+/// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` locally (home `DirQuota`
+/// or pre-allocated remote `Quota Grant`, `ADR-0015`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_and_charge_quota<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -129,7 +331,7 @@ pub(crate) async fn check_and_charge_quota<K: KvEngine>(
     delta_bytes: i64,
     delta_inodes: i64,
 ) -> Result<()> {
-    let mut quota_cache = HashMap::new();
+    let mut quota_cache = QuotaBatchCache::default();
     check_and_charge_quota_cached(
         fsm,
         kv,
@@ -144,8 +346,8 @@ pub(crate) async fn check_and_charge_quota<K: KvEngine>(
     .await
 }
 
-/// Cached variant of [`check_and_charge_quota`] preserving in-batch `DirQuota` mutations across
-/// multiple updates within a single `KvWriteBatch` (`R2 P0-3`).
+/// Cached variant of [`check_and_charge_quota`] enforcing strict local `EDQUOT` against home
+/// `DirQuota` or remote `Quota Grant`s (`ADR-0015`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -153,7 +355,7 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     counters: &mut NamespaceCounters,
-    quota_cache: &mut HashMap<InodeId, Option<DirQuota>>,
+    quota_cache: &mut QuotaBatchCache,
     quota_root_ino: Option<InodeId>,
     delta_bytes: i64,
     delta_inodes: i64,
@@ -161,30 +363,149 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     let Some(qroot) = quota_root_ino else {
         return Ok(());
     };
-    if qroot.home_shard() != fsm.config().home_shard {
-        if delta_bytes != 0 || delta_inodes != 0 {
-            stage_outbox_item(
-                fsm.config().home_shard,
-                cfs,
-                batch,
-                counters,
-                qroot.home_shard(),
-                CrossShardOutboxOp::AdjustQuota {
-                    quota_root_ino: qroot,
-                    delta_bytes,
-                    delta_inodes,
-                },
-            )?;
-        }
+    if delta_bytes == 0 && delta_inodes == 0 {
         return Ok(());
     }
-    if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.entry(qroot) {
+    let self_shard = fsm.config().home_shard;
+
+    // --- Remote Shard (`qroot.home_shard() != self_shard`): enforce against local `Quota Grant`! ---
+    if qroot.home_shard() != self_shard {
+        if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.grants.entry(qroot) {
+            let loaded = load_quota_grant(kv, cfs, qroot).await?;
+            let init_avail = if loaded.initialized {
+                (loaded.avail_bytes, loaded.avail_inodes)
+            } else {
+                (0, 0)
+            };
+            quota_cache.initial_grant_avail.insert(qroot, init_avail);
+            e.insert(loaded);
+        }
+        let grant = quota_cache.grants.get_mut(&qroot).expect("inserted");
+        if !grant.initialized {
+            // Pure credits (`delta <= 0`) on an uninitialized shard can safely credit home via outbox;
+            // any positive charge MUST acquire a `Quota Grant` from `qroot.home_shard()` first!
+            if delta_bytes <= 0 && delta_inodes <= 0 {
+                stage_outbox_item(
+                    self_shard,
+                    cfs,
+                    batch,
+                    counters,
+                    qroot.home_shard(),
+                    CrossShardOutboxOp::AdjustQuota {
+                        quota_root_ino: qroot,
+                        delta_bytes,
+                        delta_inodes,
+                    },
+                )?;
+                return Ok(());
+            }
+            let need_b = delta_bytes.max(0) as u64;
+            let need_i = delta_inodes.max(0) as u64;
+            return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
+                qroot, need_b, need_i,
+            )));
+        }
+
+        let need_b = if delta_bytes > 0 && !grant.max_bytes_unlimited {
+            delta_bytes as u64
+        } else {
+            0
+        };
+        let need_i = if delta_inodes > 0 && !grant.max_inodes_unlimited {
+            delta_inodes as u64
+        } else {
+            0
+        };
+        if grant.avail_bytes < need_b || grant.avail_inodes < need_i {
+            let (init_b, init_i) = quota_cache
+                .initial_grant_avail
+                .get(&qroot)
+                .copied()
+                .unwrap_or((0, 0));
+            let shortfall_b = need_b.saturating_sub(grant.avail_bytes);
+            let shortfall_i = need_i.saturating_sub(grant.avail_inodes);
+            let total_need_b = if shortfall_b > 0 {
+                init_b.saturating_add(shortfall_b)
+            } else {
+                0
+            };
+            let total_need_i = if shortfall_i > 0 {
+                init_i.saturating_add(shortfall_i)
+            } else {
+                0
+            };
+            return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
+                qroot,
+                total_need_b,
+                total_need_i,
+            )));
+        }
+
+        if delta_bytes >= 0 {
+            if !grant.max_bytes_unlimited {
+                grant.avail_bytes -= need_b;
+            } else {
+                grant.net_used_bytes = grant.net_used_bytes.saturating_add(delta_bytes);
+            }
+        } else {
+            let cred_b = delta_bytes.unsigned_abs();
+            if !grant.max_bytes_unlimited {
+                grant.avail_bytes = grant.avail_bytes.saturating_add(cred_b);
+            } else {
+                grant.net_used_bytes = grant.net_used_bytes.saturating_add(delta_bytes);
+            }
+        }
+
+        if delta_inodes >= 0 {
+            if !grant.max_inodes_unlimited {
+                grant.avail_inodes -= need_i;
+            } else {
+                grant.net_used_inodes = grant.net_used_inodes.saturating_add(delta_inodes);
+            }
+        } else {
+            let cred_i = delta_inodes.unsigned_abs();
+            if !grant.max_inodes_unlimited {
+                grant.avail_inodes = grant.avail_inodes.saturating_add(cred_i);
+            } else {
+                grant.net_used_inodes = grant.net_used_inodes.saturating_add(delta_inodes);
+            }
+        }
+
+        return stage_quota_grant(cfs, batch, grant);
+    }
+
+    // --- Home Shard (`qroot.home_shard() == self_shard`) ---
+    if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.quotas.entry(qroot) {
         let loaded = load_dir_quota(kv, cfs, qroot).await?;
+        if let Some(ref q) = loaded {
+            quota_cache
+                .initial_home_used
+                .insert(qroot, (q.used_bytes, q.used_inodes));
+        }
         e.insert(loaded);
     }
-    let Some(quota) = quota_cache.get_mut(&qroot).and_then(Option::as_mut) else {
+    if quota_cache
+        .quotas
+        .get(&qroot)
+        .and_then(Option::as_ref)
+        .is_none()
+    {
         return Ok(());
-    };
+    }
+
+    let need_b = delta_bytes.max(0) as u64;
+    let need_i = delta_inodes.max(0) as u64;
+    let (init_used_b, init_used_i) = quota_cache
+        .initial_home_used
+        .get(&qroot)
+        .copied()
+        .unwrap_or((0, 0));
+
+    let quota = quota_cache
+        .quotas
+        .get_mut(&qroot)
+        .and_then(Option::as_mut)
+        .expect("present");
     let next_bytes = if delta_bytes >= 0 {
         quota.used_bytes.saturating_add(delta_bytes as u64)
     } else {
@@ -199,15 +520,31 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     };
 
     if delta_bytes > 0 && quota.max_bytes > 0 && next_bytes > quota.max_bytes {
-        return Err(ZulufsError::QuotaExceeded(format!(
+        let batch_need_b = next_bytes.saturating_sub(init_used_b).max(need_b);
+        let batch_need_i = next_inodes.saturating_sub(init_used_i).max(need_i);
+        let detail = format!(
             "dir quota {:?} bytes exceeded: {next_bytes} > {}",
             qroot, quota.max_bytes
+        );
+        return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
+            qroot,
+            batch_need_b,
+            batch_need_i,
+            &detail,
         )));
     }
     if delta_inodes > 0 && quota.max_inodes > 0 && next_inodes > quota.max_inodes {
-        return Err(ZulufsError::QuotaExceeded(format!(
+        let batch_need_b = next_bytes.saturating_sub(init_used_b).max(need_b);
+        let batch_need_i = next_inodes.saturating_sub(init_used_i).max(need_i);
+        let detail = format!(
             "dir quota {:?} inodes exceeded: {next_inodes} > {}",
             qroot, quota.max_inodes
+        );
+        return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
+            qroot,
+            batch_need_b,
+            batch_need_i,
+            &detail,
         )));
     }
     quota.used_bytes = next_bytes;
@@ -215,8 +552,55 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
     stage_dir_quota(cfs, batch, quota)
 }
 
+/// Retires a deleted empty directory on `dir_ino.home_shard()` (or drops a remote empty split
+/// partition on non-home shards), cleaning up any attached `DirQuota`/`QuotaRootLedger` records and
+/// crediting `(0, -1)` strictly against `dir_attr.quota_root_ino` on `dir_ino.home_shard()`.
+pub(crate) async fn retire_deleted_directory<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut QuotaBatchCache,
+    dir_ino: InodeId,
+) -> Result<()> {
+    let self_shard = fsm.config().home_shard;
+    let birth_qroot = if dir_ino.home_shard() == self_shard {
+        fsm.load_inode(kv, cfs, dir_ino)
+            .await?
+            .and_then(|a| a.quota_root_ino)
+            .filter(|&qr| qr != dir_ino)
+    } else {
+        None
+    };
+    batch.delete(cfs.state_cf, &encode_ino_key(b"I/", dir_ino));
+    fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
+    batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
+    if dir_ino.home_shard() == self_shard {
+        batch.delete(cfs.state_cf, &encode_ino_key(b"K/", dir_ino));
+        batch.delete(cfs.state_cf, &encode_ino_key3(b"KL/", dir_ino));
+        if birth_qroot.is_some() {
+            check_and_charge_quota_cached(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                counters,
+                quota_cache,
+                birth_qroot,
+                0,
+                -1,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies `SetDirQuota` on `req.dir_ino.home_shard()`, attaching `quota_root_ino` to `DirMeta`
-/// and `InodeAttr`.
+/// (preserving `req.dir_ino`'s own birth `InodeAttr.quota_root_ino` for outer quota roots) and
+/// bumping `QuotaRootLedger.quota_epoch`.
 pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -224,7 +608,7 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     batch: &mut K::Batch,
     req: SetDirQuotaReq,
 ) -> Result<Vec<u8>> {
-    let mut attr = fsm
+    let attr = fsm
         .load_inode(kv, cfs, req.dir_ino)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("dir {:?} not found", req.dir_ino)))?;
@@ -244,8 +628,10 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     quota.max_inodes = req.max_inodes;
     stage_dir_quota(cfs, batch, &quota)?;
 
-    attr.quota_root_ino = Some(req.dir_ino);
-    fsm.stage_inode(cfs, batch, &attr)?;
+    let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;
+    ledger.quota_epoch = ledger.quota_epoch.max(1).saturating_add(1);
+    stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
+
     if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, req.dir_ino).await? {
         dm.quota_root_ino = Some(req.dir_ino);
         fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
@@ -253,7 +639,451 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     zulufs_common::encode_compact(&quota)
 }
 
-/// Executes an idempotent `CrossShardOutboxItem` on this shard (deduped via `b"V/{op_id}"`).
+/// Pre-allocates an adaptive `Quota Grant` batch on `quota_root_ino.home_shard()`, stepping down
+/// to exact `min_bytes` / `min_inodes` once remaining root headroom drops below `10%` (`ADR-0015`).
+pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: AcquireQuotaGrantReq,
+    active_shard_count: usize,
+) -> Result<Vec<u8>> {
+    let mut ledger = load_quota_ledger(kv, cfs, req.quota_root_ino).await?;
+    let mut ledger_dirty = false;
+    for cid in &req.confirmed_grant_ids {
+        if ledger.unconfirmed_grants.remove(cid).is_some() {
+            ledger_dirty = true;
+        }
+    }
+    if let Some(&cached) = ledger.issued_grants.get(&req.grant_id) {
+        if ledger_dirty {
+            stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
+        }
+        return zulufs_common::encode_compact(&cached);
+    }
+
+    let Some(mut quota) = load_dir_quota(kv, cfs, req.quota_root_ino).await? else {
+        let resp = AcquireQuotaGrantResp {
+            grant_id: req.grant_id,
+            quota_root_ino: req.quota_root_ino,
+            quota_epoch: ledger.quota_epoch,
+            has_quota: false,
+            max_bytes_unlimited: true,
+            max_inodes_unlimited: true,
+            granted_bytes: 0,
+            granted_inodes: 0,
+        };
+        ledger
+            .grants_by_shard
+            .entry(req.requester_shard)
+            .or_insert((0, 0));
+        ledger
+            .unconfirmed_grants
+            .insert(req.grant_id, (req.requester_shard, 0, 0));
+        while ledger.issued_grants.len() >= 256 {
+            let _ = ledger.issued_grants.pop_first();
+        }
+        ledger.issued_grants.insert(req.grant_id, resp);
+        stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
+        return zulufs_common::encode_compact(&resp);
+    };
+
+    let n_shards = (active_shard_count.max(2)) as u64;
+    let max_bytes_unlimited = quota.max_bytes == 0;
+    let max_inodes_unlimited = quota.max_inodes == 0;
+
+    let granted_bytes = if max_bytes_unlimited {
+        0
+    } else {
+        let rem_b = quota.max_bytes.saturating_sub(quota.used_bytes);
+        if rem_b < req.min_bytes {
+            let def_b = req.min_bytes - rem_b;
+            let def_i = if !max_inodes_unlimited {
+                req.min_inodes
+                    .saturating_sub(quota.max_inodes.saturating_sub(quota.used_inodes))
+            } else {
+                0
+            };
+            let detail = format!(
+                "dir quota {:?} bytes exceeded on grant request ({} + {} > {})",
+                req.quota_root_ino, quota.used_bytes, req.min_bytes, quota.max_bytes
+            );
+            return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
+                req.quota_root_ino,
+                def_b,
+                def_i,
+                &detail,
+            )));
+        }
+        if req.min_bytes == 0 {
+            0
+        } else {
+            let rem_after_min = rem_b - req.min_bytes;
+            let low_headroom = (u128::from(rem_b) * 10 < u128::from(quota.max_bytes))
+                || (u128::from(rem_after_min) * 10 < u128::from(quota.max_bytes));
+            if low_headroom {
+                req.min_bytes
+            } else {
+                let fair = (rem_b / (2 * n_shards)).min(64 * 1024 * 1024);
+                let mut g = fair.max(req.min_bytes).min(rem_b);
+                let reserve_floor = quota.max_bytes / 20;
+                if rem_b > reserve_floor && req.min_bytes <= rem_b - reserve_floor {
+                    g = g.min(rem_b - reserve_floor).max(req.min_bytes);
+                }
+                g
+            }
+        }
+    };
+
+    let granted_inodes = if max_inodes_unlimited {
+        0
+    } else {
+        let rem_i = quota.max_inodes.saturating_sub(quota.used_inodes);
+        if rem_i < req.min_inodes {
+            let def_i = req.min_inodes - rem_i;
+            let detail = format!(
+                "dir quota {:?} inodes exceeded on grant request ({} + {} > {})",
+                req.quota_root_ino, quota.used_inodes, req.min_inodes, quota.max_inodes
+            );
+            return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
+                req.quota_root_ino,
+                0,
+                def_i,
+                &detail,
+            )));
+        }
+        if req.min_inodes == 0 {
+            0
+        } else {
+            let rem_after_min = rem_i - req.min_inodes;
+            let low_headroom = (u128::from(rem_i) * 10 < u128::from(quota.max_inodes))
+                || (u128::from(rem_after_min) * 10 < u128::from(quota.max_inodes));
+            if low_headroom {
+                req.min_inodes
+            } else {
+                let fair = (rem_i / (2 * n_shards)).min(256);
+                let mut g = fair.max(req.min_inodes).min(rem_i);
+                let reserve_floor = quota.max_inodes / 20;
+                if rem_i > reserve_floor && req.min_inodes <= rem_i - reserve_floor {
+                    g = g.min(rem_i - reserve_floor).max(req.min_inodes);
+                }
+                g
+            }
+        }
+    };
+
+    quota.used_bytes = quota.used_bytes.saturating_add(granted_bytes);
+    quota.used_inodes = quota.used_inodes.saturating_add(granted_inodes);
+    stage_dir_quota(cfs, batch, &quota)?;
+
+    let shard_entry = ledger
+        .grants_by_shard
+        .entry(req.requester_shard)
+        .or_insert((0, 0));
+    shard_entry.0 = shard_entry.0.saturating_add(granted_bytes);
+    shard_entry.1 = shard_entry.1.saturating_add(granted_inodes);
+    ledger.unconfirmed_grants.insert(
+        req.grant_id,
+        (req.requester_shard, granted_bytes, granted_inodes),
+    );
+    let resp = AcquireQuotaGrantResp {
+        grant_id: req.grant_id,
+        quota_root_ino: req.quota_root_ino,
+        quota_epoch: ledger.quota_epoch,
+        has_quota: true,
+        max_bytes_unlimited,
+        max_inodes_unlimited,
+        granted_bytes,
+        granted_inodes,
+    };
+    while ledger.issued_grants.len() >= 256 {
+        let _ = ledger.issued_grants.pop_first();
+    }
+    ledger.issued_grants.insert(req.grant_id, resp);
+    stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
+    zulufs_common::encode_compact(&resp)
+}
+
+/// Idempotently installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0015`).
+pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
+    _fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    resp: AcquireQuotaGrantResp,
+) -> Result<Vec<u8>> {
+    let dedup_key = encode_u64_key3(b"KG/", resp.grant_id);
+    if kv.get(cfs.state_cf, &dedup_key).await?.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut grant = load_quota_grant(kv, cfs, resp.quota_root_ino).await?;
+    // Strictly reject stale-epoch grant responses so an in-flight earlier-epoch response can NEVER
+    // overwrite bounded `max_*_unlimited` flags after `SetDirQuota` / `RecallQuotaGrant` advanced epoch!
+    if resp.quota_epoch < grant.quota_epoch {
+        batch.put(cfs.state_cf, &dedup_key, &[2u8]);
+        return Ok(Vec::new());
+    }
+    grant.quota_epoch = resp.quota_epoch;
+    grant.initialized = resp.has_quota;
+    grant.max_bytes_unlimited = resp.max_bytes_unlimited;
+    grant.max_inodes_unlimited = resp.max_inodes_unlimited;
+    grant.avail_bytes = grant.avail_bytes.saturating_add(resp.granted_bytes);
+    grant.avail_inodes = grant.avail_inodes.saturating_add(resp.granted_inodes);
+    if grant.pending_confirm_grant_ids.len() >= 128 {
+        grant.pending_confirm_grant_ids.remove(0);
+    }
+    grant.pending_confirm_grant_ids.push(resp.grant_id);
+    batch.put(cfs.state_cf, &dedup_key, &[1u8]);
+    stage_quota_grant(cfs, batch, &grant)?;
+    Ok(Vec::new())
+}
+
+/// Atomically recalls idle `Quota Grant` allowance on a remote shard (`ADR-0015`), reconciling
+/// any unconfirmed grants so mid-RPC crashes never strand root quota capacity.
+pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
+    _fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: RecallQuotaGrantReq,
+) -> Result<Vec<u8>> {
+    let mut grant = load_quota_grant(kv, cfs, req.quota_root_ino).await?;
+    let mut pruned_acked = false;
+    for &ack_id in &req.acked_recall_ids {
+        if grant.pending_ack_recalls.remove(&ack_id).is_some() {
+            pruned_acked = true;
+        }
+        batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", ack_id));
+    }
+
+    let recall_dedup = encode_u64_key3(b"KR/", req.recall_id);
+    if let Some(cached) = kv.get(cfs.state_cf, &recall_dedup).await? {
+        if pruned_acked {
+            stage_quota_grant(cfs, batch, &grant)?;
+            if let Ok(mut resp) = zulufs_common::decode_compact::<RecallQuotaGrantResp>(&cached) {
+                resp.pending_recalls = grant.pending_ack_recalls.values().cloned().collect();
+                let encoded = zulufs_common::encode_compact(&resp)?;
+                batch.put(cfs.state_cf, &recall_dedup, &encoded);
+                return Ok(encoded);
+            }
+        }
+        return Ok(cached.to_vec());
+    }
+
+    let mut recalled_bytes = 0u64;
+    let mut recalled_inodes = 0u64;
+    let mut refunded_grant_ids = Vec::new();
+
+    // 1. Reconcile any unconfirmed grants from root:
+    //    - `[1u8]` = installed locally (never refund).
+    //    - `[3u8]` = already refunded in an earlier `RecallQuotaGrant` (never double-refund; its
+    //                delta remains in `grant.pending_ack_recalls` until root confirms receipt!).
+    //    - `None` or `[2u8]` = uninstalled or stale-epoch rejected; transition to `[3u8]` and
+    //      refund once in this recall's persisted `PendingRecalledDelta`!
+    for spec in &req.unconfirmed_grants {
+        let gkey = encode_u64_key3(b"KG/", spec.grant_id);
+        let state = kv.get(cfs.state_cf, &gkey).await?;
+        let installed_or_already_refunded = state
+            .as_ref()
+            .is_some_and(|v| matches!(v.as_ref(), [1u8] | [3u8]));
+        if !installed_or_already_refunded {
+            batch.put(cfs.state_cf, &gkey, &[3u8]);
+            recalled_bytes = recalled_bytes.saturating_add(spec.granted_bytes);
+            recalled_inodes = recalled_inodes.saturating_add(spec.granted_inodes);
+            refunded_grant_ids.push(spec.grant_id);
+        }
+        grant
+            .pending_confirm_grant_ids
+            .retain(|&id| id != spec.grant_id);
+    }
+
+    // 2. Recall idle `avail_*` above `(keep_max_bytes, keep_max_inodes)`, flush any accumulated
+    //    unlimited-dimension deltas back to `quota_root_ino.home_shard()`, and ALWAYS advance
+    //    `grant.quota_epoch` (even when previously uninitialized) so late in-flight grants from
+    //    an earlier epoch are strictly fenced and subsequent credits stay synchronous!
+    let mut flushed_ub = 0i64;
+    let mut flushed_ui = 0i64;
+    if grant.initialized {
+        if grant.avail_bytes > req.keep_max_bytes {
+            let take_b = grant.avail_bytes - req.keep_max_bytes;
+            grant.avail_bytes = req.keep_max_bytes;
+            recalled_bytes = recalled_bytes.saturating_add(take_b);
+        }
+        if grant.avail_inodes > req.keep_max_inodes {
+            let take_i = grant.avail_inodes - req.keep_max_inodes;
+            grant.avail_inodes = req.keep_max_inodes;
+            recalled_inodes = recalled_inodes.saturating_add(take_i);
+        }
+        flushed_ub = std::mem::take(&mut grant.net_used_bytes);
+        flushed_ui = std::mem::take(&mut grant.net_used_inodes);
+    }
+    if req.expected_quota_epoch >= grant.quota_epoch {
+        grant.quota_epoch = req.expected_quota_epoch;
+        if req.has_quota {
+            grant.initialized = true;
+            grant.max_bytes_unlimited = req.max_bytes_unlimited;
+            grant.max_inodes_unlimited = req.max_inodes_unlimited;
+        } else {
+            grant.initialized = false;
+            grant.avail_bytes = 0;
+            grant.avail_inodes = 0;
+        }
+    }
+    if recalled_bytes > 0
+        || recalled_inodes > 0
+        || flushed_ub != 0
+        || flushed_ui != 0
+        || !refunded_grant_ids.is_empty()
+    {
+        grant.pending_ack_recalls.insert(
+            req.recall_id,
+            zulufs_common::PendingRecalledDelta {
+                recall_id: req.recall_id,
+                recalled_bytes,
+                recalled_inodes,
+                net_unlimited_bytes: flushed_ub,
+                net_unlimited_inodes: flushed_ui,
+                refunded_grant_ids,
+            },
+        );
+    }
+    let pending_recalls: Vec<zulufs_common::PendingRecalledDelta> =
+        grant.pending_ack_recalls.values().cloned().collect();
+    stage_quota_grant(cfs, batch, &grant)?;
+
+    let resp = RecallQuotaGrantResp {
+        recalled_bytes,
+        recalled_inodes,
+        net_unlimited_bytes: flushed_ub,
+        net_unlimited_inodes: flushed_ui,
+        pending_recalls,
+        flushed_outbox_items: 0,
+    };
+    let encoded = zulufs_common::encode_compact(&resp)?;
+    batch.put(cfs.state_cf, &recall_dedup, &encoded);
+    Ok(encoded)
+}
+
+fn encode_recall_release_dedup_key(recall_id: u64) -> [u8; 12] {
+    let mut rkey = [0u8; 12];
+    rkey[0..4].copy_from_slice(b"KRR/");
+    rkey[4..12].copy_from_slice(&recall_id.to_be_bytes());
+    rkey
+}
+
+/// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()` (`ADR-0015`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    recall_id: u64,
+    shard_id: HomeShardId,
+    quota_root_ino: InodeId,
+    _quota_epoch: u64,
+    recalled_bytes: u64,
+    recalled_inodes: u64,
+    flushed_unlimited_bytes: i64,
+    flushed_unlimited_inodes: i64,
+    uninstalled_grant_ids: &[u64],
+    pending_recalls: &[zulufs_common::PendingRecalledDelta],
+) -> Result<Vec<u8>> {
+    let fallback_single;
+    let deltas: &[zulufs_common::PendingRecalledDelta] = if !pending_recalls.is_empty() {
+        pending_recalls
+    } else if recalled_bytes > 0
+        || recalled_inodes > 0
+        || flushed_unlimited_bytes != 0
+        || flushed_unlimited_inodes != 0
+    {
+        fallback_single = [zulufs_common::PendingRecalledDelta {
+            recall_id,
+            recalled_bytes,
+            recalled_inodes,
+            net_unlimited_bytes: flushed_unlimited_bytes,
+            net_unlimited_inodes: flushed_unlimited_inodes,
+            refunded_grant_ids: Vec::new(),
+        }];
+        &fallback_single
+    } else {
+        &[]
+    };
+
+    let mut quota_opt = load_dir_quota(kv, cfs, quota_root_ino).await?;
+    let mut ledger = load_quota_ledger(kv, cfs, quota_root_ino).await?;
+
+    // Prune previously acknowledged `recall_id`s that the remote shard has already dropped from
+    // `pending_recalls`, keeping both `acked_recalls_by_shard` and `b"KRR/"` bounded.
+    if !pending_recalls.is_empty()
+        && let Some(acked_vec) = ledger.acked_recalls_by_shard.get_mut(&shard_id)
+    {
+        let still_pending: std::collections::BTreeSet<u64> =
+            pending_recalls.iter().map(|d| d.recall_id).collect();
+        let mut kept = Vec::with_capacity(acked_vec.len());
+        for old_id in acked_vec.drain(..) {
+            if still_pending.contains(&old_id) {
+                kept.push(old_id);
+            } else {
+                batch.delete(cfs.state_cf, &encode_recall_release_dedup_key(old_id));
+            }
+        }
+        *acked_vec = kept;
+    }
+
+    let mut quota_dirty = false;
+    for delta in deltas {
+        let rkey = encode_recall_release_dedup_key(delta.recall_id);
+        if kv.get(cfs.state_cf, &rkey).await?.is_none() {
+            if let Some(ref mut quota) = quota_opt {
+                quota.used_bytes = quota.used_bytes.saturating_sub(delta.recalled_bytes);
+                quota.used_inodes = quota.used_inodes.saturating_sub(delta.recalled_inodes);
+                if delta.net_unlimited_bytes >= 0 {
+                    quota.used_bytes = quota
+                        .used_bytes
+                        .saturating_add(delta.net_unlimited_bytes as u64);
+                } else {
+                    quota.used_bytes = quota
+                        .used_bytes
+                        .saturating_sub(delta.net_unlimited_bytes.unsigned_abs());
+                }
+                if delta.net_unlimited_inodes >= 0 {
+                    quota.used_inodes = quota
+                        .used_inodes
+                        .saturating_add(delta.net_unlimited_inodes as u64);
+                } else {
+                    quota.used_inodes = quota
+                        .used_inodes
+                        .saturating_sub(delta.net_unlimited_inodes.unsigned_abs());
+                }
+                quota_dirty = true;
+            }
+            let entry = ledger.grants_by_shard.entry(shard_id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_sub(delta.recalled_bytes);
+            entry.1 = entry.1.saturating_sub(delta.recalled_inodes);
+            for gid in &delta.refunded_grant_ids {
+                ledger.unconfirmed_grants.remove(gid);
+            }
+            batch.put(cfs.state_cf, &rkey, &[1u8]);
+        }
+        let acked_list = ledger.acked_recalls_by_shard.entry(shard_id).or_default();
+        if !acked_list.contains(&delta.recall_id) {
+            acked_list.push(delta.recall_id);
+        }
+    }
+
+    if quota_dirty && let Some(ref quota) = quota_opt {
+        stage_dir_quota(cfs, batch, quota)?;
+    }
+    for gid in uninstalled_grant_ids {
+        ledger.unconfirmed_grants.remove(gid);
+    }
+    ledger.grants_by_shard.entry(shard_id).or_insert((0, 0));
+    stage_quota_ledger(cfs, batch, quota_root_ino, &ledger)?;
+    Ok(Vec::new())
+}
+
+/// Executes an idempotent `CrossShardOutboxItem` on this shard (deduped via `b"V/{op_id}"` AND
+/// monotonic sender-ACK watermark `b"VW/{sender_shard}"`, `ADR-0015`).
 pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -262,11 +1092,28 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     req: ApplyOutboxOpReq,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
+    let mut updated_wm_for_sender: Option<(HomeShardId, OutboxDedupWatermarkRecord)> = None;
+    if let Some(incoming_wm) = req.sender_acked_watermark {
+        let (wm, _pruned) = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
+        updated_wm_for_sender = Some((incoming_wm.sender_shard, wm));
+    }
+
     let op_id = req.item.op_id;
-    if kv
-        .get(cfs.state_cf, &encode_u64_key(b"V/", op_id))
-        .await?
-        .is_some()
+    let (op_sender, is_saga, seq) = decode_scoped_op_id(op_id);
+    let sender_wm = match updated_wm_for_sender {
+        Some((sh, wm)) if sh == op_sender => wm,
+        _ => load_dedup_watermark(kv, cfs, op_sender).await?,
+    };
+    let already_pruned_by_wm = if is_saga {
+        seq > 0 && seq <= sender_wm.acked_saga_seq
+    } else {
+        seq > 0 && seq <= sender_wm.acked_outbox_seq
+    };
+    if already_pruned_by_wm
+        || kv
+            .get(cfs.state_cf, &encode_u64_key(b"V/", op_id))
+            .await?
+            .is_some()
     {
         return Ok(Vec::new());
     }
@@ -274,13 +1121,13 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     match req.item.op {
         CrossShardOutboxOp::DecrementNlink {
             inode_id,
-            quota_root_ino,
+            quota_root_ino: _hint_qroot,
         } => {
             if let Some(mut attr) = fsm.load_inode(kv, cfs, inode_id).await? {
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
                 if attr.nlink == 0 {
-                    let qroot = attr.quota_root_ino.take().or(quota_root_ino);
+                    let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, &attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
                     let mut counters = fsm.load_counters(kv, cfs).await?;
@@ -336,14 +1183,128 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 dm.partitions.push(new_left);
                 dm.partitions.push(new_right);
                 dm.partitions.sort_by_key(|p| p.start_hash);
+                if dm.staging_partition.is_some_and(|sp| {
+                    sp.start_hash == new_right.start_hash && sp.end_hash == new_right.end_hash
+                }) {
+                    dm.staging_partition = None;
+                }
+                if dm.installing_subrange == Some((new_right.start_hash, new_right.end_hash)) {
+                    dm.installing_subrange = None;
+                    dm.installing_expires_ms = 0;
+                }
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
             }
         }
+        CrossShardOutboxOp::AbortPartitionSplit {
+            dir_ino,
+            start_hash,
+            end_hash,
+            shipped_epoch,
+            restore_owner_shard,
+        } => {
+            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+                let self_shard = fsm.config().home_shard;
+                let newer_active = dm.partitions.iter().any(|p| {
+                    p.owner_shard == self_shard
+                        && p.start_hash <= end_hash
+                        && p.end_hash >= start_hash
+                        && p.partition_epoch > shipped_epoch
+                });
+                let newer_staging = dm.staging_partition.is_some_and(|sp| {
+                    sp.start_hash <= end_hash
+                        && sp.end_hash >= start_hash
+                        && sp.partition_epoch > shipped_epoch
+                });
+                if !newer_active && !newer_staging {
+                    let mut removed = 0u64;
+                    let mut cursor = 0u64;
+                    loop {
+                        let page = kv
+                            .list_dir(cfs.dir_cf, dir_ino, start_hash..=end_hash, cursor, 1024)
+                            .await?;
+                        for entry in &page.entries {
+                            if let Ok(name) = std::str::from_utf8(&entry.name) {
+                                fsm.stage_delete_dentry(cfs, batch, dir_ino, name);
+                                removed = removed.saturating_add(1);
+                            }
+                        }
+                        match page.next_cursor {
+                            Some(next) => cursor = next,
+                            None => break,
+                        }
+                    }
+                    dm.local_dentry_count = dm.local_dentry_count.saturating_sub(removed);
+                    if dm.staging_partition.is_some_and(|sp| {
+                        sp.start_hash == start_hash
+                            && sp.end_hash == end_hash
+                            && sp.partition_epoch <= shipped_epoch
+                    }) {
+                        dm.staging_partition = None;
+                    }
+                    if dm.installing_subrange == Some((start_hash, end_hash)) {
+                        dm.installing_subrange = None;
+                        dm.installing_expires_ms = 0;
+                    }
+                    if self_shard == dir_ino.home_shard() {
+                        for p in &mut dm.partitions {
+                            if p.owner_shard == self_shard
+                                && p.start_hash == start_hash
+                                && p.end_hash == end_hash
+                                && p.partition_epoch <= shipped_epoch
+                            {
+                                p.owner_shard = restore_owner_shard;
+                            }
+                        }
+                        dm.partitions.sort_by_key(|p| p.start_hash);
+                        let mut merged: Vec<zulufs_common::DirectoryPartitionRange> =
+                            Vec::with_capacity(dm.partitions.len());
+                        for p in dm.partitions.drain(..) {
+                            if let Some(last) = merged.last_mut()
+                                && last.owner_shard == restore_owner_shard
+                                && p.owner_shard == restore_owner_shard
+                                && last.end_hash.checked_add(1) == Some(p.start_hash)
+                            {
+                                last.end_hash = p.end_hash;
+                                last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
+                            } else {
+                                merged.push(p);
+                            }
+                        }
+                        dm.partitions = merged;
+                        fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                    } else {
+                        dm.partitions.retain(|p| {
+                            !(p.owner_shard == self_shard
+                                && p.start_hash == start_hash
+                                && p.end_hash == end_hash
+                                && p.partition_epoch <= shipped_epoch)
+                        });
+                        if dm.partitions.iter().all(|p| p.owner_shard != self_shard)
+                            && dm.staging_partition.is_none()
+                            && dm.local_dentry_count == 0
+                        {
+                            fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
+                        } else {
+                            fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                        }
+                    }
+                }
+            }
+        }
         CrossShardOutboxOp::DropEmptyPartition { dir_ino } => {
-            batch.delete(cfs.state_cf, &encode_ino_key(b"I/", dir_ino));
-            batch.delete(cfs.state_cf, &encode_ino_key(b"D/", dir_ino));
-            batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
-            batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut quota_cache = QuotaBatchCache::default();
+            retire_deleted_directory(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                &mut counters,
+                &mut quota_cache,
+                dir_ino,
+            )
+            .await?;
+            fsm.stage_counters(cfs, batch, &counters)?;
         }
         CrossShardOutboxOp::AdjustQuota {
             quota_root_ino,
@@ -381,9 +1342,12 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     Ok(Vec::new())
 }
 
-/// Stages a delayed-trash move (`--trash-hours > 0`) at `b"H/{op_id}"` preserving the inode's
-/// `nlink` until restored or expired/purged.
+/// Stages a delayed-trash move (`--trash-hours > 0`) at `b"H/{op_id}"` + expiration-timestamp index
+/// `b"HE/{expires_at_ms_be8}{op_id_be8}"`, preserving `nlink` and directory quota usage until
+/// restored, expired, or quota-pressure evicted (`ADR-0015`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_trash_move<B: KvWriteBatch>(
+    fsm: &NamespaceFsm,
     cfs: GroupCfHandles,
     batch: &mut B,
     counters: &mut NamespaceCounters,
@@ -391,9 +1355,12 @@ pub(crate) fn stage_trash_move<B: KvWriteBatch>(
     original_parent: InodeId,
     original_name: &str,
     expires_at_ms: u64,
+    quota_root_ino: Option<InodeId>,
+    quota_bytes: u64,
 ) -> Result<TrashRecord> {
-    let op_id = counters.next_outbox_op_id;
+    let seq = counters.next_outbox_op_id;
     counters.next_outbox_op_id = counters.next_outbox_op_id.saturating_add(1);
+    let op_id = make_scoped_op_id(fsm.config().home_shard, seq);
     let trash_name = format!("{expires_at_ms}_{op_id}_{original_name}");
     let rec = TrashRecord {
         op_id,
@@ -403,13 +1370,28 @@ pub(crate) fn stage_trash_move<B: KvWriteBatch>(
         original_name: original_name.to_owned(),
         trash_name,
         expires_at_ms,
+        quota_root_ino,
+        quota_bytes,
     };
     let raw = zulufs_common::encode_compact(&rec)?;
     batch.put(cfs.state_cf, &encode_u64_key(b"H/", op_id), &raw);
+
+    let idx_val = TrashExpiryIndexVal { quota_root_ino };
+    let idx_raw = zulufs_common::encode_compact(&idx_val)?;
+    batch.put(
+        cfs.state_cf,
+        &encode_trash_expiry_key(expires_at_ms, op_id),
+        &idx_raw,
+    );
+    fsm.stage_trash_index_op(PendingTrashIndexOp::Insert {
+        expires_at_ms,
+        op_id,
+        quota_root_ino,
+    });
     Ok(rec)
 }
 
-/// Restores a trashed entry back into its original parent directory (`R1 P1-3` writable check).
+/// Restores a trashed entry back into its original parent directory on the local shard (`R1 P1-3`).
 pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -457,11 +1439,50 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(1);
     fsm.stage_dir_meta(cfs, batch, rec.original_parent, &dm)?;
     batch.delete(cfs.state_cf, &key);
+    batch.delete(
+        cfs.state_cf,
+        &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
+    );
+    batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", rec.op_id));
+    fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
+        expires_at_ms: rec.expires_at_ms,
+        op_id: rec.op_id,
+        quota_root_ino: rec.quota_root_ino,
+    });
     zulufs_common::encode_compact(&rec)
 }
 
-/// Purges either a specific `op_id` or all expired trash items (`expires_at_ms <= ts_ms`),
-/// decrementing `nlink` (locally or via `CrossShardOutbox`) and retiring unlinked inodes cleanly!
+/// Completes a cross-shard `Trash Entry` restore by deleting `b"H/{op_id}"`, `b"HE/{exp}{op_id}"`,
+/// and `b"HI/{op_id}"` after the restored dentry is durably installed on the post-split target shard.
+pub(crate) async fn apply_complete_cross_shard_trash_restore<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    op_id: u64,
+) -> Result<Vec<u8>> {
+    let key = encode_u64_key(b"H/", op_id);
+    batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", op_id));
+    let Some(raw) = kv.get(cfs.state_cf, &key).await? else {
+        return Ok(Vec::new());
+    };
+    let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+    batch.delete(cfs.state_cf, &key);
+    batch.delete(
+        cfs.state_cf,
+        &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
+    );
+    fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
+        expires_at_ms: rec.expires_at_ms,
+        op_id: rec.op_id,
+        quota_root_ino: rec.quota_root_ino,
+    });
+    zulufs_common::encode_compact(&rec)
+}
+
+/// Purges either a specific `op_id` or all expired trash items (`expires_at_ms <= ts_ms`) via the
+/// expiration-timestamp index (`O(k_expired)` point lookups, **zero** full-table scans of unexpired
+/// items, `ADR-0009`, `ADR-0015`), decrementing `nlink` and retiring unlinked inodes cleanly!
 pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -473,27 +1494,64 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
 ) -> Result<Vec<u8>> {
     let mut to_purge: Vec<TrashRecord> = Vec::new();
     if let Some(op_id) = req.op_id {
-        let key = encode_u64_key(b"H/", op_id);
-        if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
-            let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
-            to_purge.push(rec);
+        if kv
+            .get(cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
+            .await?
+            .is_none()
+        {
+            fsm.trash_purge_point_gets.fetch_add(1, Ordering::Relaxed);
+            let key = encode_u64_key(b"H/", op_id);
+            if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
+                let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+                to_purge.push(rec);
+            }
         }
     } else {
-        for (_k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH).await? {
-            if let Ok(rec) = zulufs_common::decode_compact::<TrashRecord>(&v)
-                && ts_ms >= rec.expires_at_ms
+        for (exp_ms, op_id) in fsm.expired_trash_op_ids(ts_ms) {
+            if kv
+                .get(cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
+                .await?
+                .is_some()
             {
-                to_purge.push(rec);
+                continue;
+            }
+            fsm.trash_purge_point_gets.fetch_add(1, Ordering::Relaxed);
+            let key = encode_u64_key(b"H/", op_id);
+            if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
+                let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+                if ts_ms >= rec.expires_at_ms {
+                    to_purge.push(rec);
+                } else {
+                    fsm.trash_purge_unexpired_reads
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                batch.delete(cfs.state_cf, &encode_trash_expiry_key(exp_ms, op_id));
+                fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
+                    expires_at_ms: exp_ms,
+                    op_id,
+                    quota_root_ino: None,
+                });
             }
         }
     }
 
     let mut counters = fsm.load_counters(kv, cfs).await?;
     let mut inode_cache: HashMap<InodeId, Option<InodeAttr>> = HashMap::new();
-    let mut quota_cache: HashMap<InodeId, Option<DirQuota>> = HashMap::new();
+    let mut quota_cache = QuotaBatchCache::default();
     let mut purged = 0u64;
     for rec in to_purge {
         batch.delete(cfs.state_cf, &encode_u64_key(b"H/", rec.op_id));
+        batch.delete(
+            cfs.state_cf,
+            &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
+        );
+        fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
+            expires_at_ms: rec.expires_at_ms,
+            op_id: rec.op_id,
+            quota_root_ino: rec.quota_root_ino,
+        });
+
         if rec.inode_id.home_shard() == fsm.config().home_shard {
             if let std::collections::hash_map::Entry::Vacant(e) = inode_cache.entry(rec.inode_id) {
                 let loaded = fsm.load_inode(kv, cfs, rec.inode_id).await?;
@@ -531,7 +1589,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                 rec.inode_id.home_shard(),
                 CrossShardOutboxOp::DecrementNlink {
                     inode_id: rec.inode_id,
-                    quota_root_ino: None,
+                    quota_root_ino: rec.quota_root_ino,
                 },
             )?;
         }

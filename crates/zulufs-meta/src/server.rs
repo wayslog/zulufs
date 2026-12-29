@@ -27,7 +27,7 @@ use crate::raft_adaptor::{
     TransportRaftNetworkFactory, namespace_group_id, open_group_cfs,
 };
 
-/// Configuration for a co-located `zulufs-meta` node.
+/// Configuration for a co-located or dedicated-shard `zulufs-meta` node.
 #[derive(Debug, Clone)]
 pub struct MetaServerConfig {
     pub node_id: u64,
@@ -36,6 +36,11 @@ pub struct MetaServerConfig {
     pub namespace: NamespaceConfig,
     /// Multi-Raft `NamespaceGroup` shards hosted on this node (defaults to `[namespace.home_shard]`).
     pub shards: Vec<HomeShardId>,
+    /// Whether this node participates in `PlacementGroup` (`gid = 0`, defaults to `true`).
+    /// Set `false` for dedicated `Namespace Group` shard node sets discovering topology via `placement_endpoints`.
+    pub host_placement: bool,
+    /// Seed endpoints for `PlacementGroup` when hosted on a separate node set.
+    pub placement_endpoints: Vec<EndpointAddr>,
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub heartbeat_interval_ms: u64,
@@ -51,6 +56,8 @@ impl Default for MetaServerConfig {
             placement: PlacementConfig::default(),
             namespace: NamespaceConfig::default(),
             shards: vec![HomeShardId(0)],
+            host_placement: true,
+            placement_endpoints: Vec::new(),
             election_timeout_min_ms: 250,
             election_timeout_max_ms: 500,
             heartbeat_interval_ms: 80,
@@ -105,20 +112,28 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
         let p_raft = Raft::new(config.node_id, Arc::clone(&raft_cfg), p_net, p_log, p_sm)
             .await
             .map_err(|e| ZulufsError::Kv(format!("PlacementGroup Raft::new failed: {e}")))?;
-        let placement = PlacementService::new(p_raft, p_fsm);
+        let placement = PlacementService::with_cluster_routing(
+            p_raft,
+            p_fsm,
+            Some(Arc::clone(&transport)),
+            config.host_placement,
+            config.placement_endpoints.clone(),
+        );
 
-        // 2. Open all configured `NamespaceGroup` shards (`gid = s + 1`).
+        // 2. Open strictly the configured `NamespaceGroup` shards (`gid = s + 1`), allowing
+        //    dedicated node sets to host e.g. `[HomeShardId(1)]` without forcing `HomeShardId(0)`.
         let mut shard_ids = if config.shards.is_empty() {
             vec![config.namespace.home_shard]
         } else {
             config.shards.clone()
         };
-        if !shard_ids.contains(&config.namespace.home_shard) {
-            shard_ids.insert(0, config.namespace.home_shard);
-        }
         shard_ids.sort_by_key(|s| s.0);
         shard_ids.dedup();
-        let default_shard = config.namespace.home_shard;
+        let default_shard = if shard_ids.contains(&config.namespace.home_shard) {
+            config.namespace.home_shard
+        } else {
+            shard_ids[0]
+        };
 
         let mut shards: BTreeMap<HomeShardId, Arc<NamespaceService<K>>> = BTreeMap::new();
         let mut gid_to_shard: BTreeMap<u32, HomeShardId> = BTreeMap::new();
@@ -161,6 +176,33 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
         let endpoint = tcp.bind_and_serve(&config.bind_addr, handler, None).await?;
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        // Spawn a dedicated background auto-split watcher per hosted `Namespace Group` so
+        // `local_dentry_count >= split_threshold` triggers `Freeze-Ship-Switch` asynchronously
+        // without blocking foreground `create` or delaying session/outbox sweeps!
+        for ns_ref in shards.values() {
+            let ns_split = Arc::clone(ns_ref);
+            let mut split_shutdown = shutdown_rx.clone();
+            let split_tick = config.background_sweep_interval;
+            tokio::spawn(async move {
+                let notify = Arc::clone(ns_split.fsm().auto_split_notify());
+                loop {
+                    tokio::select! {
+                        _ = split_shutdown.changed() => {
+                            if *split_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = notify.notified() => {
+                            let _ = ns_split.run_auto_split_pass().await;
+                        }
+                        _ = tokio::time::sleep(split_tick) => {
+                            let _ = ns_split.run_auto_split_pass().await;
+                        }
+                    }
+                }
+            });
+        }
+
         let p_bg = Arc::clone(&placement);
         let bg_shards: Vec<Arc<NamespaceService<K>>> = shards.values().cloned().collect();
         let sweep_interval = config.background_sweep_interval;
@@ -173,8 +215,11 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
                         }
                     }
                     _ = tokio::time::sleep(sweep_interval) => {
-                        let _ = p_bg.sweep_expired_targets_once().await;
+                        if p_bg.hosts_placement() {
+                            let _ = p_bg.sweep_expired_targets_once().await;
+                        }
                         for ns in &bg_shards {
+                            let _ = ns.ensure_shard_registered_once().await;
                             let _ = ns.sweep_expired_sessions_once().await;
                             let _ = ns.run_graveyard_pass().await;
                             let _ = ns.run_outbox_delivery_pass().await;
@@ -234,84 +279,42 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
         &self.shards
     }
 
-    /// Initializes `PlacementGroup` and ALL hosted `NamespaceGroup` shards with `members`.
+    /// Initializes `PlacementGroup` (when `hosts_placement()` is true) and ALL hosted
+    /// `NamespaceGroup` shards with `members`, registering hosted shards in `PlacementGroup`.
     pub async fn initialize_cluster(&self, members: BTreeMap<u64, EndpointAddr>) -> Result<()> {
         let ep_list: Vec<String> = members.values().map(|e| e.as_str().to_owned()).collect();
         let nodes: BTreeMap<u64, BasicNode> = members
             .into_iter()
             .map(|(id, ep)| (id, BasicNode::new(ep.as_str())))
             .collect();
-        self.placement
-            .raft()
-            .initialize(nodes.clone())
-            .await
-            .map_err(|e| ZulufsError::Kv(format!("PlacementGroup initialize failed: {e}")))?;
+        if self.placement.hosts_placement() {
+            self.placement
+                .raft()
+                .initialize(nodes.clone())
+                .await
+                .map_err(|e| ZulufsError::Kv(format!("PlacementGroup initialize failed: {e}")))?;
+        }
         for ns in self.shards.values() {
             ns.raft()
                 .initialize(nodes.clone())
                 .await
                 .map_err(|e| ZulufsError::Kv(format!("NamespaceGroup initialize failed: {e}")))?;
         }
-        // Register hosted shards with whichever node wins the `PlacementGroup` election (`R1 P1-7`).
-        let mut leader_ep: Option<EndpointAddr> = None;
+        // Register hosted shards with `PlacementGroup` (locally or via `placement_endpoints`).
         for &shard_id in self.shards.keys() {
             let req = zulufs_common::PlacementRegisterShardReq {
                 shard_id,
                 endpoints: ep_list.clone(),
             };
-            let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
-            let mut registered = false;
-            for _attempt in 0..40 {
-                if self.placement.is_leader()
-                    && self.placement.register_shard(req.clone()).await.is_ok()
-                {
-                    registered = true;
-                    break;
-                }
-                let mut candidates: Vec<EndpointAddr> = Vec::with_capacity(ep_list.len() + 1);
-                if let Some(ref l) = leader_ep {
-                    candidates.push(l.clone());
-                }
-                for ep_str in &ep_list {
-                    let ep = EndpointAddr::from(ep_str.as_str());
-                    if !candidates.contains(&ep) {
-                        candidates.push(ep);
-                    }
-                }
-                for ep in candidates {
-                    let hdr = zulufs_common::WireFrameHeader::new(
-                        RpcOpCode::PlacementRegisterShard as u16,
-                        zulufs_common::WIRE_FLAG_MUTATING,
-                        self.transport.tcp().next_request_id(),
-                        zulufs_common::ChainEpoch(0),
-                        zulufs_common::ChunkVersion::ZERO,
-                        payload.len() as u32,
-                        0,
-                    );
-                    match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
-                        Ok(_) => {
-                            leader_ep = Some(ep);
-                            registered = true;
-                            break;
-                        }
-                        Err(ZulufsError::NotLeader {
-                            leader_addr: Some(addr),
-                            ..
-                        }) => {
-                            leader_ep = Some(EndpointAddr::from(addr.as_str()));
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if registered {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            if !registered {
+            if self
+                .placement
+                .register_shard_anywhere(req, 40)
+                .await
+                .is_err()
+            {
                 tracing::warn!(
                     shard = shard_id.0,
-                    "PlacementRegisterShard did not converge during initialize_cluster"
+                    "PlacementRegisterShard did not converge during initialize_cluster (background leader sync will retry)"
                 );
             }
         }
@@ -343,7 +346,7 @@ fn encode_ok<T: Serialize>(val: &T) -> Result<Bytes> {
 
 impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
     fn raft_for_group(&self, gid: u32) -> Result<&Raft<MetaTypeConfig>> {
-        if gid == PLACEMENT_GROUP_ID {
+        if gid == PLACEMENT_GROUP_ID && self.placement.hosts_placement() {
             Ok(self.placement.raft())
         } else if let Some(shard_id) = self.gid_to_shard.get(&gid)
             && let Some(ns) = self.shards.get(shard_id)
@@ -697,6 +700,52 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     &self
                         .ns_for_shard(target_shard)?
                         .cross_shard_rename_commit(req)
+                        .await?,
+                )
+            }
+            RpcOpCode::NsGetShardLoad => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(&self.ns_for_shard(target_shard)?.get_shard_load(req).await?)
+            }
+            RpcOpCode::NsPruneOutboxDedup => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .prune_outbox_dedup(req)
+                        .await?,
+                )
+            }
+            RpcOpCode::NsAcquireQuotaGrant => {
+                let req: zulufs_common::AcquireQuotaGrantReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.quota_root_ino.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.acquire_quota_grant(req).await?)
+            }
+            RpcOpCode::NsRecallQuotaGrant => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .recall_quota_grant(req)
+                        .await?,
+                )
+            }
+            RpcOpCode::NsGetQuotaGrantStatus => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .get_quota_grant_status(req)
+                        .await?,
+                )
+            }
+            RpcOpCode::NsListQuotaTrash => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .list_quota_trash(req)
                         .await?,
                 )
             }

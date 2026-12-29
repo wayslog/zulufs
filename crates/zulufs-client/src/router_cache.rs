@@ -480,6 +480,8 @@ impl RouterCache {
             };
 
             let mut retry_immediately = false;
+            let mut saw_not_hosted = false;
+            let mut saw_retriable_host_candidate = false;
             let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
             for ep in candidates {
                 tried_in_round.push(ep.clone());
@@ -511,6 +513,7 @@ impl RouterCache {
                         leader_addr: Some(addr),
                         ..
                     }) => {
+                        saw_retriable_host_candidate = true;
                         let lep = EndpointAddr::from(addr.as_str());
                         let already_tried = tried_in_round.contains(&lep);
                         {
@@ -542,11 +545,13 @@ impl RouterCache {
                     }
                     Err(e @ ZulufsError::NotLeader { .. })
                     | Err(e @ ZulufsError::TransportClosed(_)) => {
+                        saw_retriable_host_candidate = true;
                         last_err = Some(e);
                     }
                     Err(ZulufsError::EntryNotFound(msg))
                         if target_shard.is_some() && msg.contains("is not hosted on this") =>
                     {
+                        saw_not_hosted = true;
                         if let Some(sh) = target_shard {
                             self.state.write().namespace_leaders.remove(&sh);
                         }
@@ -554,6 +559,9 @@ impl RouterCache {
                     }
                     Err(other) => return Err(other),
                 }
+            }
+            if saw_not_hosted && !saw_retriable_host_candidate {
+                break;
             }
             if !retry_immediately {
                 let backoff_ms = (40 + attempt * 10).min(100);

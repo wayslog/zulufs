@@ -2,7 +2,9 @@
 //! `0 B` regular-file inline enforcement, `DirMeta` cycle detection, and `PurgedInodeCompactionFilter`
 //! synchronization across `apply()`, startup, and `InstallSnapshot`.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
@@ -10,7 +12,7 @@ use roaring::RoaringTreemap;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, ChunkAllocMap, DirEntry, DirMeta, DirectoryPartitionRange, DurabilityPolicy,
     FileType, InodeAttr, InodeAttrResp, InodeId, InodeTruncateFence, OpenFileResp, Result,
-    StripeSeed, WireRpcError, WriteBufferMode, ZulufsError, dir_name_hash16,
+    StripeSeed, TrashRecord, WireRpcError, WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{
     DirIndexStore, KvEngine, KvWriteBatch, decode_purged_inode_bitmap, encode_dentry_key,
@@ -24,17 +26,48 @@ use crate::namespace::dir_partition::{
 };
 use crate::namespace::fsm_leases;
 use crate::namespace::m5_enterprise::{
-    apply_outbox_op, apply_purge_trash, apply_restore_trash, apply_set_dir_quota,
-    check_and_charge_quota,
+    apply_allocate_quota_grant, apply_complete_cross_shard_trash_restore,
+    apply_install_quota_grant, apply_outbox_op, apply_prune_outbox_dedup, apply_purge_trash,
+    apply_recall_quota_grant, apply_release_recalled_quota, apply_restore_trash,
+    apply_set_dir_quota, check_and_charge_quota,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PendingTrashIndexOp {
+    Insert {
+        expires_at_ms: u64,
+        op_id: u64,
+        quota_root_ino: Option<InodeId>,
+    },
+    Remove {
+        expires_at_ms: u64,
+        op_id: u64,
+        quota_root_ino: Option<InodeId>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TrashIndexState {
+    pub(crate) by_expiry: BTreeMap<(u64, u64), Option<InodeId>>,
+    pub(crate) by_quota_root: BTreeSet<(InodeId, u64, u64)>,
+}
 
 /// Thread-safe deterministic FSM for a `NamespaceGroup` shard (`HomeShardId`).
 pub struct NamespaceFsm {
     pub(crate) config: NamespaceConfig,
     pub(crate) purged_inodes: Arc<RwLock<RoaringTreemap>>,
     pub(crate) pending_purged: Mutex<Vec<u64>>,
+    pub(crate) trash_index: RwLock<TrashIndexState>,
+    pub(crate) pending_trash_ops: Mutex<Vec<PendingTrashIndexOp>>,
+    pub(crate) dir_dentry_counts: RwLock<HashMap<InodeId, u64>>,
+    pub(crate) total_dentries: AtomicU64,
+    pub(crate) pending_dir_counts: Mutex<Vec<(InodeId, Option<u64>)>>,
+    pub(crate) split_candidates: Mutex<BTreeSet<InodeId>>,
+    pub(crate) auto_split_notify: Arc<tokio::sync::Notify>,
+    pub(crate) trash_purge_point_gets: AtomicU64,
+    pub(crate) trash_purge_unexpired_reads: AtomicU64,
 }
 
 impl NamespaceFsm {
@@ -43,6 +76,15 @@ impl NamespaceFsm {
             config,
             purged_inodes,
             pending_purged: Mutex::new(Vec::new()),
+            trash_index: RwLock::new(TrashIndexState::default()),
+            pending_trash_ops: Mutex::new(Vec::new()),
+            dir_dentry_counts: RwLock::new(HashMap::new()),
+            total_dentries: AtomicU64::new(0),
+            pending_dir_counts: Mutex::new(Vec::new()),
+            split_candidates: Mutex::new(BTreeSet::new()),
+            auto_split_notify: Arc::new(tokio::sync::Notify::new()),
+            trash_purge_point_gets: AtomicU64::new(0),
+            trash_purge_unexpired_reads: AtomicU64::new(0),
         }
     }
 
@@ -52,6 +94,65 @@ impl NamespaceFsm {
 
     pub fn purged_inodes_arc(&self) -> &Arc<RwLock<RoaringTreemap>> {
         &self.purged_inodes
+    }
+
+    pub fn auto_split_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.auto_split_notify
+    }
+
+    pub fn total_local_dentries(&self) -> u64 {
+        self.total_dentries.load(Ordering::Acquire)
+    }
+
+    /// Telemetry counter of point `kv.get("H/{op_id}")` reads performed during `apply_purge_trash`.
+    pub fn trash_purge_point_gets(&self) -> u64 {
+        self.trash_purge_point_gets.load(Ordering::Acquire)
+    }
+
+    /// Telemetry counter of unexpired trash items read during `apply_purge_trash` (invariant: `0`).
+    pub fn trash_purge_unexpired_reads(&self) -> u64 {
+        self.trash_purge_unexpired_reads.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn earliest_trash_expiry_ms(&self) -> Option<u64> {
+        self.trash_index
+            .read()
+            .by_expiry
+            .first_key_value()
+            .map(|(&(exp_ms, _), _)| exp_ms)
+    }
+
+    pub(crate) fn expired_trash_op_ids(&self, cutoff_ts_ms: u64) -> Vec<(u64, u64)> {
+        self.trash_index
+            .read()
+            .by_expiry
+            .range(..=(cutoff_ts_ms, u64::MAX))
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    pub(crate) fn trash_entries_for_quota_root(&self, qroot: InodeId) -> Vec<(u64, u64)> {
+        self.trash_index
+            .read()
+            .by_quota_root
+            .range((qroot, 0, 0)..=(qroot, u64::MAX, u64::MAX))
+            .map(|&(_qr, exp_ms, op_id)| (exp_ms, op_id))
+            .collect()
+    }
+
+    pub(crate) fn stage_trash_index_op(&self, op: PendingTrashIndexOp) {
+        self.pending_trash_ops.lock().push(op);
+    }
+
+    pub(crate) fn take_split_candidates(&self) -> Vec<InodeId> {
+        let mut guard = self.split_candidates.lock();
+        let out: Vec<InodeId> = guard.iter().copied().collect();
+        guard.clear();
+        out
+    }
+
+    pub(crate) fn requeue_split_candidate(&self, dir_ino: InodeId) {
+        self.split_candidates.lock().insert(dir_ino);
     }
 
     pub(crate) async fn load_counters<K: KvEngine>(
@@ -125,7 +226,20 @@ impl NamespaceFsm {
         let key = encode_ino_key(b"D/", ino);
         let raw = zulufs_common::encode_compact(dm)?;
         batch.put(cfs.state_cf, &key, &raw);
+        self.pending_dir_counts
+            .lock()
+            .push((ino, Some(dm.local_dentry_count)));
         Ok(())
+    }
+
+    pub(crate) fn stage_delete_dir_meta<B: KvWriteBatch>(
+        &self,
+        cfs: GroupCfHandles,
+        batch: &mut B,
+        ino: InodeId,
+    ) {
+        batch.delete(cfs.state_cf, &encode_ino_key(b"D/", ino));
+        self.pending_dir_counts.lock().push((ino, None));
     }
 
     pub(crate) async fn load_truncate_fence<K: KvEngine>(
@@ -663,6 +777,11 @@ impl NamespaceFsm {
                         DirMeta::single_partition(req.new_parent, self.default_partition())
                     });
                 validate_partition_writable(self.config().home_shard, &parent_dm, h16, ts_ms)?;
+                if target_attr.quota_root_ino != parent_dm.quota_root_ino {
+                    return Err(ZulufsError::UnsupportedOperation(
+                        "cannot hard-link inode across distinct directory quota domains".into(),
+                    ));
+                }
                 target_attr.nlink = target_attr.nlink.saturating_add(1);
                 target_attr.ctime_ns = now_ns;
                 parent_attr.mtime_ns = now_ns;
@@ -719,10 +838,6 @@ impl NamespaceFsm {
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);
 
                 self.stage_delete_dentry(cfs, batch, req.parent, &req.name);
-                batch.delete(cfs.state_cf, &encode_ino_key(b"I/", entry.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"D/", entry.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"O/", entry.inode_id));
-                batch.delete(cfs.state_cf, &encode_ino_key(b"L/", entry.inode_id));
                 if let Some(mut parent_attr) = self.load_inode(kv, cfs, req.parent).await? {
                     parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
                     parent_attr.mtime_ns = now_ns;
@@ -731,22 +846,37 @@ impl NamespaceFsm {
                 }
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
                 let mut counters = self.load_counters(kv, cfs).await?;
-                super::m5_enterprise::check_and_charge_quota(
+                let mut quota_cache = super::m5_enterprise::QuotaBatchCache::default();
+                super::m5_enterprise::retire_deleted_directory(
                     self,
                     kv,
                     cfs,
                     batch,
                     &mut counters,
-                    target_attr.quota_root_ino.or(parent_dm.quota_root_ino),
-                    0,
-                    -1,
+                    &mut quota_cache,
+                    entry.inode_id,
                 )
                 .await?;
                 self.stage_counters(cfs, batch, &counters)?;
                 Ok(Vec::new())
             }
-            NamespaceCmd::Unlink(req) => {
-                fsm_leases::apply_unlink(self, kv, cfs, batch, req, ts_ms, now_ns).await
+            NamespaceCmd::Unlink {
+                req,
+                resolved_quota_root_ino,
+                resolved_quota_bytes,
+            } => {
+                fsm_leases::apply_unlink(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    req,
+                    resolved_quota_root_ino,
+                    resolved_quota_bytes,
+                    ts_ms,
+                    now_ns,
+                )
+                .await
             }
             NamespaceCmd::Rename(req) => {
                 fsm_leases::apply_rename(self, kv, cfs, batch, req, ts_ms, now_ns).await
@@ -756,7 +886,7 @@ impl NamespaceFsm {
                 apply_freeze_subrange(self, kv, cfs, batch, req, ts_ms).await
             }
             NamespaceCmd::InstallPartitionEntries(req) => {
-                apply_install_partition_entries(self, kv, cfs, batch, req).await
+                apply_install_partition_entries(self, kv, cfs, batch, req, ts_ms).await
             }
             NamespaceCmd::CommitPartitionSplit(req) => {
                 apply_commit_partition_split(self, kv, cfs, batch, req, ts_ms).await
@@ -818,6 +948,89 @@ impl NamespaceFsm {
                 )
                 .await
             }
+            NamespaceCmd::PruneOutboxDedup(req) => {
+                apply_prune_outbox_dedup(kv, cfs, batch, req).await
+            }
+            NamespaceCmd::AllocateQuotaGrant {
+                req,
+                active_shard_count,
+            } => apply_allocate_quota_grant(kv, cfs, batch, req, active_shard_count).await,
+            NamespaceCmd::InstallQuotaGrant(resp) => {
+                apply_install_quota_grant(self, kv, cfs, batch, resp).await
+            }
+            NamespaceCmd::RecallQuotaGrant(req) => {
+                apply_recall_quota_grant(self, kv, cfs, batch, req).await
+            }
+            NamespaceCmd::ReleaseRecalledQuota {
+                recall_id,
+                shard_id,
+                quota_root_ino,
+                quota_epoch,
+                recalled_bytes,
+                recalled_inodes,
+                flushed_unlimited_bytes,
+                flushed_unlimited_inodes,
+                uninstalled_grant_ids,
+                pending_recalls,
+            } => {
+                apply_release_recalled_quota(
+                    kv,
+                    cfs,
+                    batch,
+                    recall_id,
+                    shard_id,
+                    quota_root_ino,
+                    quota_epoch,
+                    recalled_bytes,
+                    recalled_inodes,
+                    flushed_unlimited_bytes,
+                    flushed_unlimited_inodes,
+                    &uninstalled_grant_ids,
+                    &pending_recalls,
+                )
+                .await
+            }
+            NamespaceCmd::RecordTrashRestoreIntent(rec) => {
+                if kv
+                    .get(cfs.state_cf, &encode_u64_key(b"H/", rec.op_id))
+                    .await?
+                    .is_none()
+                {
+                    return Err(ZulufsError::EntryNotFound(format!(
+                        "trash item {} already purged or restored",
+                        rec.op_id
+                    )));
+                }
+                let intent_key = encode_u64_key3(b"HI/", rec.op_id);
+                if let Some(existing_raw) = kv.get(cfs.state_cf, &intent_key).await?
+                    && let Ok(existing) =
+                        zulufs_common::decode_compact::<TrashRestoreIntentRecord>(&existing_raw)
+                    && ts_ms < existing.expires_at_ms
+                {
+                    return Err(ZulufsError::Busy(format!(
+                        "trash item {} restore already in progress",
+                        rec.op_id
+                    )));
+                }
+                let raw = zulufs_common::encode_compact(&rec)?;
+                batch.put(cfs.state_cf, &intent_key, &raw);
+                Ok(Vec::new())
+            }
+            NamespaceCmd::CompleteCrossShardTrashRestore { op_id } => {
+                apply_complete_cross_shard_trash_restore(self, kv, cfs, batch, op_id).await
+            }
+            NamespaceCmd::ClearTrashRestoreIntent { op_id } => {
+                batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", op_id));
+                Ok(Vec::new())
+            }
+            NamespaceCmd::ReserveSagaSeqBatch { count } => {
+                let mut counters = self.load_counters(kv, cfs).await?;
+                let start = counters.next_saga_seq.max(1);
+                let span = count.max(1);
+                counters.next_saga_seq = start.saturating_add(span);
+                self.stage_counters(cfs, batch, &counters)?;
+                zulufs_common::encode_compact(&(start, counters.next_saga_seq))
+            }
             other => {
                 fsm_leases::apply_lease_or_data_cmd(self, kv, cfs, batch, other, ts_ms, now_ns)
                     .await
@@ -844,6 +1057,8 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
         req: &MetaRaftRequest,
     ) -> MetaRaftResponse {
         self.pending_purged.lock().clear();
+        self.pending_trash_ops.lock().clear();
+        self.pending_dir_counts.lock().clear();
         let cmd: NamespaceCmd = match zulufs_common::decode_compact(&req.payload) {
             Ok(c) => c,
             Err(e) => return MetaRaftResponse::Err(WireRpcError::Codec(e.to_string())),
@@ -855,29 +1070,155 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
             Ok(bytes) => MetaRaftResponse::Ok(bytes),
             Err(err) => {
                 self.pending_purged.lock().clear();
+                self.pending_trash_ops.lock().clear();
+                self.pending_dir_counts.lock().clear();
                 MetaRaftResponse::Err(WireRpcError::from(&err))
             }
         }
     }
 
     fn post_commit(&self) {
-        let mut pending = self.pending_purged.lock();
-        if !pending.is_empty() {
-            let mut bm = self.purged_inodes.write();
-            for ino_raw in pending.drain(..) {
-                bm.insert(ino_raw);
+        {
+            let mut pending = self.pending_purged.lock();
+            if !pending.is_empty() {
+                let mut bm = self.purged_inodes.write();
+                for ino_raw in pending.drain(..) {
+                    bm.insert(ino_raw);
+                }
+            }
+        }
+        {
+            let mut t_ops = self.pending_trash_ops.lock();
+            if !t_ops.is_empty() {
+                let mut idx = self.trash_index.write();
+                for op in t_ops.drain(..) {
+                    match op {
+                        PendingTrashIndexOp::Insert {
+                            expires_at_ms,
+                            op_id,
+                            quota_root_ino,
+                        } => {
+                            idx.by_expiry.insert((expires_at_ms, op_id), quota_root_ino);
+                            if let Some(qr) = quota_root_ino {
+                                idx.by_quota_root.insert((qr, expires_at_ms, op_id));
+                            }
+                        }
+                        PendingTrashIndexOp::Remove {
+                            expires_at_ms,
+                            op_id,
+                            quota_root_ino,
+                        } => {
+                            let prev_qr = idx.by_expiry.remove(&(expires_at_ms, op_id)).flatten();
+                            if let Some(qr) = quota_root_ino.or(prev_qr) {
+                                idx.by_quota_root.remove(&(qr, expires_at_ms, op_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut d_ops = self.pending_dir_counts.lock();
+            if !d_ops.is_empty() {
+                let mut counts = self.dir_dentry_counts.write();
+                let mut total = self.total_dentries.load(Ordering::Acquire);
+                let mut notify_split = false;
+                let mut cands = self.split_candidates.lock();
+                for (ino, next_opt) in d_ops.drain(..) {
+                    match next_opt {
+                        Some(new_cnt) => {
+                            let prev = counts.insert(ino, new_cnt).unwrap_or(0);
+                            total = total.saturating_sub(prev).saturating_add(new_cnt);
+                            if self.config.split_threshold > 0
+                                && new_cnt >= self.config.split_threshold
+                            {
+                                cands.insert(ino);
+                                notify_split = true;
+                            }
+                        }
+                        None => {
+                            if let Some(prev) = counts.remove(&ino) {
+                                total = total.saturating_sub(prev);
+                            }
+                            cands.remove(&ino);
+                        }
+                    }
+                }
+                self.total_dentries.store(total, Ordering::Release);
+                drop(cands);
+                drop(counts);
+                if notify_split {
+                    self.auto_split_notify.notify_one();
+                }
             }
         }
     }
 
     async fn reload_from_kv(&self, kv: &K, cfs: GroupCfHandles) -> Result<()> {
-        // Reload persisted PurgedInodeBitmap into PurgedInodeCompactionFilter's Arc<RwLock<RoaringTreemap>>!
+        // 1. Reload persisted PurgedInodeBitmap into PurgedInodeCompactionFilter's Arc<RwLock<RoaringTreemap>>!
         let treemap = match kv.get(cfs.state_cf, KEY_PURGED_BITMAP).await? {
             Some(bytes) => decode_purged_inode_bitmap(&bytes)?,
             None => RoaringTreemap::new(),
         };
         *self.purged_inodes.write() = treemap;
         self.pending_purged.lock().clear();
+
+        // 2. Rebuild per-directory dentry counts + hot auto-split candidate set from `D/`.
+        let mut dir_counts = HashMap::new();
+        let mut total = 0u64;
+        let mut split_cands = BTreeSet::new();
+        for (k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_DIR_META).await? {
+            if k.len() == 10
+                && let Ok(dm) = zulufs_common::decode_compact::<DirMeta>(&v)
+            {
+                let ino = InodeId::from_raw(u64::from_be_bytes(k[2..10].try_into().expect("8")));
+                dir_counts.insert(ino, dm.local_dentry_count);
+                total = total.saturating_add(dm.local_dentry_count);
+                if self.config.split_threshold > 0
+                    && dm.local_dentry_count >= self.config.split_threshold
+                {
+                    split_cands.insert(ino);
+                }
+            }
+        }
+        let has_cands = !split_cands.is_empty();
+        *self.dir_dentry_counts.write() = dir_counts;
+        self.total_dentries.store(total, Ordering::Release);
+        *self.split_candidates.lock() = split_cands;
+        self.pending_dir_counts.lock().clear();
+
+        // 3. Rebuild timestamp-ordered `TrashIndexState` from `b"HE/"` and merge any pre-upgrade
+        //    legacy `b"H/"` records so mixed rolling-upgrade snapshots never drop old trash entries.
+        let mut trash_idx = TrashIndexState::default();
+        for (k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH_EXPIRY).await? {
+            if let Some((exp_ms, op_id)) = decode_trash_expiry_key(&k) {
+                let qroot = zulufs_common::decode_compact::<TrashExpiryIndexVal>(&v)
+                    .ok()
+                    .and_then(|iv| iv.quota_root_ino);
+                trash_idx.by_expiry.insert((exp_ms, op_id), qroot);
+                if let Some(qr) = qroot {
+                    trash_idx.by_quota_root.insert((qr, exp_ms, op_id));
+                }
+            }
+        }
+        for (_k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH).await? {
+            if let Ok(rec) = zulufs_common::decode_compact::<TrashRecord>(&v)
+                && let std::collections::btree_map::Entry::Vacant(e) =
+                    trash_idx.by_expiry.entry((rec.expires_at_ms, rec.op_id))
+            {
+                e.insert(rec.quota_root_ino);
+                if let Some(qr) = rec.quota_root_ino {
+                    trash_idx
+                        .by_quota_root
+                        .insert((qr, rec.expires_at_ms, rec.op_id));
+                }
+            }
+        }
+        *self.trash_index.write() = trash_idx;
+        self.pending_trash_ops.lock().clear();
+        if has_cands {
+            self.auto_split_notify.notify_one();
+        }
         Ok(())
     }
 }
