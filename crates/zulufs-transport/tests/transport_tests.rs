@@ -1817,7 +1817,7 @@ async fn wire_rkey_rpc_binds_responder_to_dispatch_qp_generation() {
                 let desc: RmaWindowDesc = zulufs_common::decode_compact(&payload)?;
                 if ctx.header.request_id == 1 {
                     entered.notify_one();
-                    release.notified().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), release.notified()).await;
                 }
                 ctx.rma
                     .rma_write_to_remote(
@@ -1882,7 +1882,9 @@ async fn wire_rkey_rpc_binds_responder_to_dispatch_qp_generation() {
             .await
     });
 
-    entered_slow.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), entered_slow.notified())
+        .await
+        .expect("entered_slow timed out");
     // Simulate QP fence + rebuild installing generation 2.
     current_gen.store(2, Ordering::Release);
 
@@ -1988,7 +1990,9 @@ async fn linux_hw_rdma_stale_handler_cannot_dma_over_rebuilt_qp() {
                         let is_rdma = (ctx.header.flags & WIRE_FLAG_RDMA_RKEY) != 0;
                         if ctx.header.request_id == 777 && is_rdma {
                             entered.notify_one();
-                            release.notified().await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(10), release.notified())
+                                    .await;
                             let res = ctx
                                 .rma
                                 .rma_write_to_remote(
@@ -2098,8 +2102,8 @@ async fn linux_hw_rdma_stale_handler_cannot_dma_over_rebuilt_qp() {
     let dual_c = Arc::clone(&dual);
     let addr_c = addr.clone();
     let slow_slice = ext_reg.slice(0, 64 * 1024, None).unwrap();
-    let slow_call = tokio::spawn(async move {
-        let _ = dual_c
+    let mut slow_call = tokio::spawn(async move {
+        dual_c
             .call_rpc_with_rma(
                 &addr_c,
                 slow_hdr,
@@ -2107,12 +2111,34 @@ async fn linux_hw_rdma_stale_handler_cannot_dma_over_rebuilt_qp() {
                 64 * 1024,
                 |d| zulufs_common::encode_compact_bytes(&d),
             )
-            .await;
+            .await
+            .map(|(resp, _)| resp)
     });
 
-    entered_slow.notified().await;
-    // Wait for client's 200ms RDMA timeout to trip QP1 drain + TCP fallback fence (which fences QP1 on server).
-    let _ = slow_call.await;
+    tokio::select! {
+        biased;
+        _ = entered_slow.notified() => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut slow_call)
+                .await
+                .expect("slow_call must complete within 5s after RDMA timeout")
+                .expect("slow_call task must not panic");
+        }
+        res = &mut slow_call => {
+            panic!(
+                "slow_call finished before RDMA handler was entered: res={res:?}, peer_state={:?}, has_peer_rdma={}",
+                dual.peer_state(&addr),
+                rdma_srv.has_peer_rdma(dual.tcp().instance_id())
+            );
+        }
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            slow_call.abort();
+            panic!(
+                "timed out waiting for slow RDMA handler entry: peer_state={:?}, has_peer_rdma={}",
+                dual.peer_state(&addr),
+                rdma_srv.has_peer_rdma(dual.tcp().instance_id())
+            );
+        }
+    }
     for _ in 0..120 {
         if dual.peer_state(&addr) == PeerCircuitState::RdmaHealthy
             && dual.rebuild_success_count() >= 1
