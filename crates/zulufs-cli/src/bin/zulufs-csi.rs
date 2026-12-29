@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use zulufs_cli::csi::{
     CsiControllerService, CsiNodeConfig, CsiNodeService, MountControlClient,
     normalize_unix_endpoint, render_kubernetes_manifests, serve_controller_unix, serve_node_unix,
+    validate_volumes_root,
 };
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
@@ -119,6 +120,10 @@ async fn main() -> ExitCode {
             endpoint,
             volumes_root,
         } => {
+            if let Err(e) = validate_volumes_root(&volumes_root) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
             let eps = meta_endpoints
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
@@ -130,7 +135,14 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let svc = Arc::new(CsiControllerService::new(Arc::clone(&client), volumes_root));
+            let svc = match CsiControllerService::try_new(Arc::clone(&client), volumes_root) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    client.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            };
             let sock_path = normalize_unix_endpoint(&endpoint);
             let res = serve_controller_unix(&sock_path, svc, shutdown_signal()).await;
             client.shutdown();
@@ -151,6 +163,10 @@ async fn main() -> ExitCode {
             fuse_mountpoint,
             pod_socket_dir,
         } => {
+            if node_id.trim().is_empty() {
+                eprintln!("error: --node-id must not be empty");
+                return ExitCode::FAILURE;
+            }
             let node_cfg = CsiNodeConfig {
                 node_id,
                 shared_fuse_mountpoint: fuse_mountpoint.clone(),

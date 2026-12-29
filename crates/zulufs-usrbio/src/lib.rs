@@ -25,8 +25,9 @@ pub use ring_abi::{
     errno_to_error, error_to_errno,
 };
 pub use scm_rights::{
-    HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    SlabAllocatorSnapshot, SlabPoolKind, SlabState, recv_framed_with_fd, send_framed_with_fd,
+    HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,
+    PrewarmSessionMeta, SessionRingConfig, SlabAllocatorSnapshot, SlabPoolKind, SlabState,
+    recv_framed_with_fd, send_framed_with_fd,
 };
 pub use session_client::{ReadRangeItem, UsrbioClient, UsrbioClientConfig};
 

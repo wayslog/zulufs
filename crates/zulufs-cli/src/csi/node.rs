@@ -471,6 +471,12 @@ impl CsiNodeService {
             let source_subpath =
                 ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
             stage_was_mounted = ctx.mounter.is_mountpoint(&req.staging_target_path)?;
+            if stage_was_mounted && ctx.mounter.is_stale_mount(&req.staging_target_path) {
+                // Self-heal stale `ENOTCONN` staging mounts left behind after a `zulufs-mount`
+                // crash/restart so kubelet retries cleanly re-bind onto the live FUSE mount.
+                ctx.mounter.detach_unmount(&req.staging_target_path)?;
+                stage_was_mounted = false;
+            }
             if stage_was_mounted {
                 if !ctx
                     .mounter
@@ -623,7 +629,24 @@ impl CsiNodeService {
                     req.target_path.display()
                 )));
             }
-            return Ok(existing);
+            let target_stale = self
+                .bind_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.mounter.is_stale_mount(&req.target_path));
+            let stage_to_check = normalized_staging.clone().or_else(|| {
+                self.staged
+                    .lock()
+                    .get(&req.volume_id)
+                    .map(|s| s.staging_target_path.clone())
+            });
+            let stage_stale = self.bind_ctx.as_ref().is_some_and(|ctx| {
+                stage_to_check
+                    .as_ref()
+                    .is_some_and(|s| ctx.mounter.is_stale_mount(s))
+            });
+            if !target_stale && !stage_stale {
+                return Ok(existing);
+            }
         }
         let clean_subpath = validate_mount_subpath(&req.mount_subpath)?;
 
@@ -632,12 +655,41 @@ impl CsiNodeService {
             let source_subpath =
                 ensure_real_subpath_dir(&ctx.shared_fuse_mountpoint, &clean_subpath)?;
 
+            let repair_stale_stage = |stage: &Path| -> Result<()> {
+                if stage == req.target_path {
+                    return Err(ZulufsError::InvalidArgument(
+                        "staging_target_path must not equal target_path".into(),
+                    ));
+                }
+                let _stage_in_flight = self.acquire_in_flight(stage)?;
+                let staged_matches = self.staged.lock().get(&req.volume_id).is_some_and(|s| {
+                    s.staging_target_path == stage && s.mount_subpath == req.mount_subpath
+                });
+                if !staged_matches {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "staging_target_path {} is a stale mount after FUSE restart; re-stage volume before publishing",
+                        stage.display()
+                    )));
+                }
+                ctx.mounter.detach_unmount(stage)?;
+                ensure_unmounted_target_dir(stage)?;
+                ctx.mounter.bind_mount(&source_subpath, stage, false)?;
+                if let Err(err) = ctx.mounter.make_slave(stage) {
+                    let _ = ctx.mounter.unmount(stage);
+                    return Err(err);
+                }
+                Ok(())
+            };
+
             let (mount_source, used_staging) = if let Some(ref stage) = normalized_staging {
                 if !ctx.mounter.is_mountpoint(stage)? {
                     return Err(ZulufsError::StaleHandle(format!(
                         "staging_target_path {} is not mounted; stage volume before publishing",
                         stage.display()
                     )));
+                }
+                if ctx.mounter.is_stale_mount(stage) {
+                    repair_stale_stage(stage)?;
                 }
                 if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
                     return Err(ZulufsError::PermissionDenied(format!(
@@ -654,7 +706,12 @@ impl CsiNodeService {
                     .get(&req.volume_id)
                     .map(|s| s.staging_target_path.clone());
                 match cached_stage {
-                    Some(ref stage) if ctx.mounter.is_mountpoint(stage)? => {
+                    Some(ref stage)
+                        if stage != &req.target_path && ctx.mounter.is_mountpoint(stage)? =>
+                    {
+                        if ctx.mounter.is_stale_mount(stage) {
+                            repair_stale_stage(stage)?;
+                        }
                         if !ctx.mounter.is_bind_mount_of(&source_subpath, stage)? {
                             return Err(ZulufsError::PermissionDenied(format!(
                                 "staging_target_path {} is not bound to volume subpath {}",
@@ -668,7 +725,15 @@ impl CsiNodeService {
                 }
             };
 
-            let target_was_mounted = ctx.mounter.is_mountpoint(&req.target_path)?;
+            let mut target_was_mounted = ctx.mounter.is_mountpoint(&req.target_path)?;
+            if target_was_mounted && ctx.mounter.is_stale_mount(&req.target_path) {
+                // Self-heal stale `ENOTCONN` target mounts (and dead child `usrbio.sock`
+                // submounts) after a `zulufs-mount` crash/restart instead of returning a dead
+                // cached mount or failing with `AlreadyExists`.
+                ctx.mounter.detach_unmount(&req.target_path)?;
+                self.published.lock().remove(&req.target_path);
+                target_was_mounted = false;
+            }
             if target_was_mounted {
                 let matches_source = ctx
                     .mounter

@@ -27,9 +27,9 @@ use crate::ring_abi::{
     ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
-    HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    configure_socket_nosigpipe, recv_framed_with_fd, recv_with_fd, ring_doorbell_nonblocking,
-    send_framed_with_fd, send_with_fd, set_cloexec,
+    HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,
+    PrewarmSessionMeta, SessionRingConfig, configure_socket_nosigpipe, recv_framed_with_fd,
+    recv_with_fd, ring_doorbell_nonblocking, send_framed_with_fd, send_with_fd, set_cloexec,
 };
 use crate::session_client::{
     ReadRangeItem, UsrbioCreatePayload, UsrbioMkdirPayload, UsrbioOpenPayload,
@@ -395,6 +395,16 @@ struct BoundListenerScope {
     enforced_readonly: bool,
 }
 
+struct BoundListenerEntry {
+    scope: BoundListenerScope,
+    /// Cloned standard `UnixListener` (`FD_CLOEXEC`) keeping the original kernel listening socket
+    /// inode (`S_IFSOCK`) open across `SIGHUP` cutover so standby adopts the exact same listening
+    /// FD via `SCM_RIGHTS` (preserving single-file bind-mounted `<target_path>/usrbio.sock` inside
+    /// running Pods without `ECONNREFUSED`), and enabling outgoing rollback if cutover aborts.
+    std_listener: std::os::unix::net::UnixListener,
+    accept_task: Option<JoinHandle<()>>,
+}
+
 /// Node-shared Mount Daemon USRBIO server managing per-session isolated `/dev/shm` rings.
 pub struct UsrbioDaemon {
     config: UsrbioDaemonConfig,
@@ -411,7 +421,7 @@ pub struct UsrbioDaemon {
     accept_task: Mutex<Option<JoinHandle<()>>>,
     /// Per-Pod tenant-bound listeners whose sockets enforce daemon-side `mount_subpath` +
     /// `kv_namespace_id` regardless of untrusted client `HandshakeReq` values (`ADR-0005`).
-    bound_listeners: Mutex<HashMap<PathBuf, (BoundListenerScope, JoinHandle<()>)>>,
+    bound_listeners: Mutex<HashMap<PathBuf, BoundListenerEntry>>,
 }
 
 impl UsrbioDaemon {
@@ -511,44 +521,14 @@ impl UsrbioDaemon {
         )
     }
 
-    /// Registers an additional CSI / per-Pod UNIX listener at `sock_path` with daemon-enforced
-    /// `enforced_mount_subpath`, `enforced_kv_namespace_id`, and `enforced_readonly` (`ADR-0005`).
-    /// When `enforced_readonly` is `true`, all mutating POSIX and `Chunk KV` USRBIO operations
-    /// fail immediately with `PermissionDenied` (`EACCES`).
-    pub fn add_bound_listener_with_readonly(
+    fn spawn_bound_listener_accept_task(
         self: &Arc<Self>,
-        sock_path: PathBuf,
-        enforced_mount_subpath: String,
-        enforced_kv_namespace_id: KvNamespaceId,
-        enforced_readonly: bool,
-    ) -> Result<()> {
-        if let Some(parent) = sock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)?;
-        set_cloexec(listener.as_raw_fd())?;
-        // Allow non-root Pod workloads to `connect(2)` via their bind-mounted `<target>/usrbio.sock`
-        // while the parent host `pod_socket_dir` stays `0o700` to isolate host-side socket discovery.
-        if let Err(err) = std::fs::set_permissions(
-            &sock_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o666),
-        ) {
-            let _ = std::fs::remove_file(&sock_path);
-            return Err(ZulufsError::Io(err));
-        }
-
-        let scope = BoundListenerScope {
-            enforced_mount_subpath,
-            enforced_kv_namespace_id,
-            enforced_readonly,
-        };
-        let scope_for_map = scope.clone();
+        listener: UnixListener,
+        scope: BoundListenerScope,
+    ) -> JoinHandle<()> {
         let d = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => break,
@@ -575,13 +555,75 @@ impl UsrbioDaemon {
                     }
                 }
             }
-        });
-        if let Some((_, old)) = self
-            .bound_listeners
-            .lock()
-            .insert(sock_path, (scope_for_map, handle))
+        })
+    }
+
+    fn adopt_bound_listener_std(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        scope: BoundListenerScope,
+        std_listener: std::os::unix::net::UnixListener,
+    ) -> Result<()> {
+        set_cloexec(std_listener.as_raw_fd())?;
+        std_listener.set_nonblocking(true)?;
+        let retained_listener = std_listener.try_clone()?;
+        set_cloexec(retained_listener.as_raw_fd())?;
+        retained_listener.set_nonblocking(true)?;
+        let tokio_listener = UnixListener::from_std(std_listener)?;
+        let handle = self.spawn_bound_listener_accept_task(tokio_listener, scope.clone());
+        let entry = BoundListenerEntry {
+            scope,
+            std_listener: retained_listener,
+            accept_task: Some(handle),
+        };
+        if let Some(old) = self.bound_listeners.lock().insert(sock_path, entry)
+            && let Some(h) = old.accept_task
         {
-            old.abort();
+            h.abort();
+        }
+        Ok(())
+    }
+
+    /// Registers an additional CSI / per-Pod UNIX listener at `sock_path` with daemon-enforced
+    /// `enforced_mount_subpath`, `enforced_kv_namespace_id`, and `enforced_readonly` (`ADR-0005`).
+    /// When `enforced_readonly` is `true`, all mutating POSIX and `Chunk KV` USRBIO operations
+    /// fail immediately with `PermissionDenied` (`EACCES`).
+    pub fn add_bound_listener_with_readonly(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        enforced_mount_subpath: String,
+        enforced_kv_namespace_id: KvNamespaceId,
+        enforced_readonly: bool,
+    ) -> Result<()> {
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        if let Err(err) = set_cloexec(std_listener.as_raw_fd()) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(err);
+        }
+        // Allow non-root Pod workloads to `connect(2)` via their bind-mounted `<target>/usrbio.sock`
+        // while the parent host `pod_socket_dir` stays `0o700` to isolate host-side socket discovery.
+        if let Err(err) = std::fs::set_permissions(
+            &sock_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        ) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(ZulufsError::Io(err));
+        }
+
+        let scope = BoundListenerScope {
+            enforced_mount_subpath,
+            enforced_kv_namespace_id,
+            enforced_readonly,
+        };
+        if let Err(err) = self.adopt_bound_listener_std(sock_path.clone(), scope, std_listener) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(err);
         }
         Ok(())
     }
@@ -590,12 +632,104 @@ impl UsrbioDaemon {
     pub fn remove_bound_listener(&self, sock_path: &std::path::Path) -> bool {
         let removed = self.bound_listeners.lock().remove(sock_path);
         let _ = std::fs::remove_file(sock_path);
-        if let Some((_, handle)) = removed {
-            handle.abort();
+        if let Some(entry) = removed {
+            if let Some(handle) = entry.accept_task {
+                handle.abort();
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Stops all per-Pod bound-listener accept tasks WITHOUT closing the retained listening FDs
+    /// or unlinking socket paths so the kernel listen queue stays active while `SCM_RIGHTS`
+    /// transfers each listening FD to standby (`ADR-0005`, `ADR-0007`).
+    pub async fn pause_bound_listeners_for_handoff(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut map = self.bound_listeners.lock();
+            map.values_mut()
+                .filter_map(|entry| entry.accept_task.take())
+                .collect()
+        };
+        for h in tasks {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    /// Transfers every registered per-Pod bound listener's metadata and live listening `UnixListener`
+    /// FD via `SCM_RIGHTS` over `standby_sock` without unlinking `sock_path` (`ADR-0005`, `ADR-0007`).
+    pub fn handoff_bound_listeners(
+        &self,
+        standby_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let snapshot: Vec<(HandoffBoundListenerMeta, std::os::unix::net::UnixListener)> = {
+            let map = self.bound_listeners.lock();
+            let mut out = Vec::with_capacity(map.len());
+            for (path, entry) in map.iter() {
+                let dup = entry.std_listener.try_clone()?;
+                set_cloexec(dup.as_raw_fd())?;
+                out.push((
+                    HandoffBoundListenerMeta {
+                        sock_path: path.clone(),
+                        mount_subpath: entry.scope.enforced_mount_subpath.clone(),
+                        kv_namespace_id: entry.scope.enforced_kv_namespace_id.0,
+                        readonly: entry.scope.enforced_readonly,
+                    },
+                    dup,
+                ));
+            }
+            out
+        };
+        let count = snapshot.len();
+        send_framed_with_fd(
+            standby_sock.as_raw_fd(),
+            &(count as u32).to_le_bytes(),
+            None,
+        )?;
+        for (meta, listener) in snapshot {
+            let payload = zulufs_common::encode_compact(&meta)?;
+            send_framed_with_fd(
+                standby_sock.as_raw_fd(),
+                &payload,
+                Some(listener.as_raw_fd()),
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
+    /// Adopts each live listening `OwnedFd` directly into `tokio::net::UnixListener` WITHOUT
+    /// calling `remove_file` or `UnixListener::bind`, preserving the original `S_IFSOCK` inode
+    /// pinned by single-file bind-mounts (`<target_path>/usrbio.sock`) inside running Pods.
+    pub fn adopt_bound_listeners(
+        self: &Arc<Self>,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let (cnt_bytes, _) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64)?;
+        if cnt_bytes.len() != 4 {
+            return Err(ZulufsError::Codec("bad bound listener count frame".into()));
+        }
+        let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+        for _ in 0..count {
+            let (meta_bytes, fd_opt) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64 * 1024)?;
+            let meta: HandoffBoundListenerMeta = zulufs_common::decode_compact(&meta_bytes)?;
+            let fd = fd_opt.ok_or_else(|| {
+                ZulufsError::Codec(format!(
+                    "missing SCM_RIGHTS listening fd for bound listener {}",
+                    meta.sock_path.display()
+                ))
+            })?;
+            let std_listener = std::os::unix::net::UnixListener::from(fd);
+            let scope = BoundListenerScope {
+                enforced_mount_subpath: meta.mount_subpath,
+                enforced_kv_namespace_id: KvNamespaceId(meta.kv_namespace_id),
+                enforced_readonly: meta.readonly,
+            };
+            self.adopt_bound_listener_std(meta.sock_path, scope, std_listener)?;
+        }
+        Ok(count)
     }
 
     /// Exports all registered per-Pod bound listener specs so standby re-binds them after cutover (`R1 P1-3`).
@@ -603,11 +737,11 @@ impl UsrbioDaemon {
         self.bound_listeners
             .lock()
             .iter()
-            .map(|(path, (scope, _))| {
+            .map(|(path, entry)| {
                 (
                     path.clone(),
-                    scope.enforced_mount_subpath.clone(),
-                    scope.enforced_kv_namespace_id,
+                    entry.scope.enforced_mount_subpath.clone(),
+                    entry.scope.enforced_kv_namespace_id,
                 )
             })
             .collect()
@@ -620,12 +754,12 @@ impl UsrbioDaemon {
         self.bound_listeners
             .lock()
             .iter()
-            .map(|(path, (scope, _))| {
+            .map(|(path, entry)| {
                 (
                     path.clone(),
-                    scope.enforced_mount_subpath.clone(),
-                    scope.enforced_kv_namespace_id,
-                    scope.enforced_readonly,
+                    entry.scope.enforced_mount_subpath.clone(),
+                    entry.scope.enforced_kv_namespace_id,
+                    entry.scope.enforced_readonly,
                 )
             })
             .collect()
@@ -691,8 +825,7 @@ impl UsrbioDaemon {
         self.upgrading.store(reject, Ordering::SeqCst);
     }
 
-    /// Cleanly resumes all sessions and re-enables handshakes if a handoff aborts before cutover.
-    pub fn resume_after_aborted_handoff(&self) {
+    fn resume_sessions_after_aborted_handoff(&self) {
         let live: Vec<Arc<ActiveSession>> = {
             let map = self.sessions.lock();
             self.upgrading.store(false, Ordering::SeqCst);
@@ -702,6 +835,41 @@ impl UsrbioDaemon {
             sess.handoff_frozen.store(false, Ordering::Release);
             sess.handoff_paused.store(false, Ordering::Release);
             sess.ring_notify.notify_waiters();
+        }
+    }
+
+    /// Cleanly resumes all sessions, re-enables handshakes, and re-spawns any paused bound
+    /// listener accept tasks from their retained `std::os::unix::net::UnixListener`s if a handoff
+    /// aborts before `CUTOVER_OK`.
+    pub fn resume_after_aborted_handoff(self: &Arc<Self>) {
+        self.resume_sessions_after_aborted_handoff();
+        let mut map = self.bound_listeners.lock();
+        for (sock_path, entry) in map.iter_mut() {
+            if entry.accept_task.is_some() {
+                continue;
+            }
+            match entry
+                .std_listener
+                .try_clone()
+                .map_err(ZulufsError::Io)
+                .and_then(|cloned| {
+                    set_cloexec(cloned.as_raw_fd())?;
+                    cloned.set_nonblocking(true)?;
+                    UnixListener::from_std(cloned).map_err(ZulufsError::Io)
+                }) {
+                Ok(tokio_listener) => {
+                    entry.accept_task = Some(
+                        self.spawn_bound_listener_accept_task(tokio_listener, entry.scope.clone()),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        sock = %sock_path.display(),
+                        error = %err,
+                        "failed to restore paused bound listener accept task after aborted handoff"
+                    );
+                }
+            }
         }
     }
 
@@ -743,7 +911,7 @@ impl UsrbioDaemon {
                 return Ok(());
             }
             if Instant::now() >= drain_deadline {
-                self.resume_after_aborted_handoff();
+                self.resume_sessions_after_aborted_handoff();
                 return Err(ZulufsError::Busy(format!(
                     "USRBIO handoff drain deadline exceeded (all_paused={all_paused}, in_flight={in_flight}, quarantined={})",
                     self.quarantine.len()
@@ -1002,10 +1170,13 @@ impl UsrbioDaemon {
         if let Some(h) = self.accept_task.lock().take() {
             h.abort();
         }
-        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+        let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
-        for (_sock_path, (_, h)) in bound {
-            h.abort();
+        for (_sock_path, entry) in bound {
+            if let Some(h) = entry.accept_task {
+                h.abort();
+            }
+            drop(entry.std_listener);
         }
         self.sessions.lock().clear();
     }
@@ -1090,10 +1261,13 @@ impl UsrbioDaemon {
         if let Some(h) = self.accept_task.lock().take() {
             h.abort();
         }
-        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+        let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
-        for (sock_path, (_, h)) in bound {
-            h.abort();
+        for (sock_path, entry) in bound {
+            if let Some(h) = entry.accept_task {
+                h.abort();
+            }
+            drop(entry.std_listener);
             let _ = std::fs::remove_file(sock_path);
         }
         let _ = std::fs::remove_file(&self.config.socket_path);

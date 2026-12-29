@@ -47,6 +47,15 @@ pub trait MountOps: Send + Sync {
     fn detach_unmount(&self, target: &Path) -> Result<()> {
         self.unmount(target)
     }
+
+    /// Returns `true` if `target` is a stale/aborted mountpoint (e.g. Linux FUSE returning
+    /// `ENOTCONN` after an unexpected `Mount Daemon` crash).
+    fn is_stale_mount(&self, target: &Path) -> bool {
+        matches!(
+            std::fs::symlink_metadata(target),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN)
+        )
+    }
 }
 
 /// Returns the default platform [`MountOps`] implementation (`LinuxMounter` on Linux,
@@ -252,6 +261,7 @@ impl LinuxMounter {
         }
         // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `libc::stat` is a plain POD C struct safe to zero-initialize.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `owned` is a valid open descriptor and `st` is writable stack memory.
         let rc = unsafe { libc::fstat(owned.as_raw_fd(), &mut st) };

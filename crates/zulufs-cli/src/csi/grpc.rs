@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -843,8 +844,12 @@ impl Node for CsiNodeGrpc {
         &self,
         _request: Request<NodeGetInfoRequest>,
     ) -> std::result::Result<Response<NodeGetInfoResponse>, Status> {
+        let node_id = self.svc.node_id();
+        if node_id.trim().is_empty() {
+            return Err(Status::internal("node_id must not be empty"));
+        }
         Ok(Response::new(NodeGetInfoResponse {
-            node_id: self.svc.node_id().to_owned(),
+            node_id: node_id.to_owned(),
             max_volumes_per_node: 0,
             accessible_topology: None,
         }))
@@ -864,6 +869,10 @@ fn bind_unix_listener(endpoint: &Path) -> Result<UnixListener> {
     }
     let _ = std::fs::remove_file(endpoint);
     let listener = UnixListener::bind(endpoint)?;
+    if let Err(err) = std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(endpoint);
+        return Err(ZulufsError::Io(err));
+    }
     Ok(listener)
 }
 

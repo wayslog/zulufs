@@ -8,7 +8,9 @@ pub mod mounter;
 pub mod node;
 pub mod proto;
 
-pub use controller::{CreateVolumeReq, CsiControllerService, CsiVolumeInfo, DeleteVolumeReq};
+pub use controller::{
+    CreateVolumeReq, CsiControllerService, CsiVolumeInfo, DeleteVolumeReq, validate_volumes_root,
+};
 pub use ctl::{
     BoundListenerRegistrar, MountControlClient, MountControlRequest, MountControlResponse,
     MountControlServer,
@@ -58,7 +60,6 @@ reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
   metaEndpoints: "{meta_endpoints}"
-  dirShards: "0,1"
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -212,7 +213,7 @@ spec:
             - name: zulufs-run
               mountPath: /var/run/zulufs
             - name: zulufs-fuse-mnt
-              mountPath: /var/lib/zulufs/mnt
+              mountPath: /var/lib/zulufs
               mountPropagation: Bidirectional
             - name: dshm
               mountPath: /dev/shm
@@ -239,7 +240,7 @@ spec:
             - name: zulufs-run
               mountPath: /var/run/zulufs
             - name: zulufs-fuse-mnt
-              mountPath: /var/lib/zulufs/mnt
+              mountPath: /var/lib/zulufs
               mountPropagation: HostToContainer
             - name: kubelet-dir
               mountPath: /var/lib/kubelet
@@ -287,7 +288,7 @@ spec:
             type: Directory
         - name: zulufs-fuse-mnt
           hostPath:
-            path: /var/lib/zulufs/mnt
+            path: /var/lib/zulufs
             type: DirectoryOrCreate
         - name: zulufs-run
           hostPath:

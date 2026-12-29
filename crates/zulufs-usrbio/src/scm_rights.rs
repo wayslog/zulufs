@@ -3,6 +3,7 @@
 
 use std::mem::{size_of, zeroed};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::ptr;
 
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,18 @@ pub struct HandoffSessionCursor {
     pub free_write_tail: u64,
     pub return_read_head: u64,
     pub allocator_snapshot: SlabAllocatorSnapshot,
+}
+
+/// Bound per-Pod UNIX listener metadata transferred alongside its listening socket FD via
+/// `SCM_RIGHTS` during `SIGHUP` cutover so single-file bind-mounted `<target_path>/usrbio.sock`
+/// keeps the exact same kernel `S_IFSOCK` inode across live upgrades (`ADR-0005`, `ADR-0007`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffBoundListenerMeta {
+    pub sock_path: PathBuf,
+    pub mount_subpath: String,
+    pub kv_namespace_id: u64,
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 /// Marks `fd` with `FD_CLOEXEC`.

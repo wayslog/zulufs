@@ -294,6 +294,10 @@ impl MountUpgradeCoordinator {
         let phase2_res: Result<(usize, usize)> = async {
             pre_snapshot_hook()?;
             client.flush_all_buffered_writes().await?;
+            // Stop outgoing bound-listener accept loops WITHOUT closing the retained listening
+            // socket FDs so the kernel listen queue stays open while `SCM_RIGHTS` transfers each
+            // `S_IFSOCK` listener inode intact to standby.
+            daemon.pause_bound_listeners_for_handoff().await;
 
             let snap = DaemonHandoffSnapshot {
                 session_agent: client.session().export_snapshot(),
@@ -311,6 +315,7 @@ impl MountUpgradeCoordinator {
                 tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
                     let delta = d_cut.export_delta_sessions_for_cutover(&sock_cut)?;
                     let cursors = d_cut.handoff_sessions_cursors(&sock_cut)?;
+                    let _bound = d_cut.handoff_bound_listeners(&sock_cut)?;
                     Ok((delta, cursors))
                 })
                 .await
@@ -400,7 +405,14 @@ impl MountUpgradeCoordinator {
         let (snap_bytes, _) = recv_framed_async(standby_sock, 16 * 1024 * 1024).await?;
         let snap: DaemonHandoffSnapshot = zulufs_common::decode_compact(&snap_bytes)?;
 
-        let client = ZulufsClient::connect_adopting_session(client_cfg, snap.session_agent).await?;
+        let client =
+            match ZulufsClient::connect_adopting_session(client_cfg, snap.session_agent).await {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+                    return Err(err);
+                }
+            };
         let vfs = ZulufsVfs::new(Arc::clone(&client), vfs_cfg);
         vfs.handles().import_snapshot(snap.handle_table);
         let bridge = UsrbioClientBridge::new(Arc::clone(&client), bridge_cfg);
@@ -415,34 +427,44 @@ impl MountUpgradeCoordinator {
             daemon.insert_prewarmed_shm(meta, shm);
         }
 
-        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s!
+        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s + live bound
+        // per-Pod `UnixListener` FDs (preserving original `S_IFSOCK` inodes across upgrades)!
         let sock_adopt = standby_sock.try_clone()?;
         let d_adopt = Arc::clone(&daemon);
         let handle = tokio::runtime::Handle::current();
-        let adopted = tokio::task::spawn_blocking(move || {
+        let adopted_res = tokio::task::spawn_blocking(move || -> Result<usize> {
             let _guard = handle.enter();
-            d_adopt.adopt_handoff_sessions(&sock_adopt)
+            let adopted = d_adopt.adopt_handoff_sessions(&sock_adopt)?;
+            let _bound = d_adopt.adopt_bound_listeners(&sock_adopt)?;
+            Ok(adopted)
         })
         .await
-        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
-        // Bind primary + CSI per-Pod bound UNIX socket listeners BEFORE sending `CUTOVER_OK` so
-        // any standby bind failure cleanly aborts & rolls back outgoing (`R2 P2-2`).
-        daemon.activate_listeners_after_cutover()?;
-        if !snap.readonly_bound_listeners.is_empty() {
-            for (sock_path, mount_subpath, kv_ns, readonly) in snap.readonly_bound_listeners {
-                daemon.add_bound_listener_with_readonly(
-                    sock_path,
-                    mount_subpath,
-                    kv_ns,
-                    readonly,
-                )?;
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())));
+        let adopted = match adopted_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) | Err(err) => {
+                daemon.shutdown_for_handoff().await;
+                client.shutdown_for_handoff();
+                let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+                return Err(err);
             }
-        } else {
-            for (sock_path, mount_subpath, kv_ns) in snap.bound_listeners {
-                daemon.add_bound_listener(sock_path, mount_subpath, kv_ns)?;
-            }
+        };
+        // Activate the primary UNIX socket listener BEFORE sending `CUTOVER_OK` so any standby
+        // bind failure cleanly tears down standby without unlinking handed-over bound sockets and
+        // lets outgoing roll back cleanly (`R2 P2-2`).
+        if let Err(err) = daemon.activate_listeners_after_cutover() {
+            daemon.shutdown_for_handoff().await;
+            client.shutdown_for_handoff();
+            let _ = send_framed_async(standby_sock, b"CUTOVER_ERR".to_vec(), None).await;
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(err);
         }
-        send_framed_async(standby_sock, b"CUTOVER_OK".to_vec(), None).await?;
+        if let Err(err) = send_framed_async(standby_sock, b"CUTOVER_OK".to_vec(), None).await {
+            daemon.shutdown_for_handoff().await;
+            client.shutdown_for_handoff();
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(err);
+        }
         Ok((client, vfs, bridge, daemon, adopted))
     }
 }

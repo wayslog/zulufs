@@ -2,8 +2,8 @@
 //! `csi.v1.Controller`, `csi.v1.Node`) over UNIX domain sockets and shared `Mount Daemon` FUSE
 //! subpath bind-mounting + per-Pod bound `usrbio.sock` injection (Issue #18).
 
-use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use zulufs_cli::csi::{
     connect_unix_channel, mount_options_is_readonly, normalize_unix_endpoint,
     parse_mountinfo_entry_options, parse_mountinfo_has_target, render_kubernetes_manifests,
     serve_controller_unix, serve_node_unix, unescape_mountinfo_path, validate_clean_absolute_path,
-    validate_mount_subpath,
+    validate_mount_subpath, validate_volumes_root,
 };
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HomeShardId, HostId, InodeId, KvNamespaceId, Result, TargetId, ZulufsError};
@@ -221,6 +221,7 @@ impl MountOps for SymlinkBindMounter {
 #[derive(Default)]
 struct RecordingMounter {
     active: Mutex<HashMap<PathBuf, ActiveMount>>,
+    stale_mounts: Mutex<HashSet<PathBuf>>,
     ops: Mutex<Vec<MountOpLog>>,
     fail_on_bind_target_suffix: Mutex<Option<String>>,
     fail_on_unmount_target_suffix: Mutex<Option<String>>,
@@ -228,6 +229,10 @@ struct RecordingMounter {
 }
 
 impl RecordingMounter {
+    fn mark_stale(&self, target: &Path) {
+        self.stale_mounts.lock().insert(target.to_path_buf());
+    }
+
     fn register_existing_mount(&self, mountpoint: &Path) {
         self.active.lock().insert(
             mountpoint.to_path_buf(),
@@ -275,6 +280,9 @@ impl MountOps for RecordingMounter {
     }
 
     fn is_bind_mount_of(&self, source: &Path, target: &Path) -> Result<bool> {
+        if self.stale_mounts.lock().contains(target) {
+            return Ok(false);
+        }
         let active = self.active.lock();
         let mut cur = target;
         for _ in 0..8 {
@@ -322,6 +330,7 @@ impl MountOps for RecordingMounter {
                 readonly,
             },
         );
+        self.stale_mounts.lock().remove(target);
         self.ops.lock().push(MountOpLog::Bind {
             source: source.to_path_buf(),
             target: target.to_path_buf(),
@@ -338,6 +347,7 @@ impl MountOps for RecordingMounter {
             return Err(ZulufsError::Io(std::io::Error::from_raw_os_error(errno)));
         }
         if self.active.lock().remove(target).is_some() {
+            self.stale_mounts.lock().remove(target);
             self.ops.lock().push(MountOpLog::Unmount {
                 target: target.to_path_buf(),
             });
@@ -351,10 +361,15 @@ impl MountOps for RecordingMounter {
         self.active
             .lock()
             .retain(|k, _| !k.starts_with(target) || k == target);
+        self.stale_mounts.lock().retain(|k| !k.starts_with(target));
         self.ops.lock().push(MountOpLog::DetachUnmount {
             target: target.to_path_buf(),
         });
         Ok(())
+    }
+
+    fn is_stale_mount(&self, target: &Path) -> bool {
+        self.stale_mounts.lock().contains(target)
     }
 }
 
@@ -2195,8 +2210,11 @@ fn mountinfo_parser_subpath_validation_endpoint_and_manifests_cli() {
         "--csi-ctl-sock=/var/run/zulufs/mount-ctl.sock",
         "--mount-ctl-sock=/var/run/zulufs/mount-ctl.sock",
         "--allow-other",
+        "--mountpoint=/var/lib/zulufs/mnt",
         "--fuse-mountpoint=/var/lib/zulufs/mnt",
         "--pod-socket-dir=/var/run/zulufs/pods",
+        "mountPath: /var/lib/zulufs\n",
+        "path: /var/lib/zulufs\n",
         "mountPropagation: Bidirectional",
         "mountPropagation: HostToContainer",
         "mountPath: /dev/shm",
@@ -2224,17 +2242,29 @@ fn mountinfo_parser_subpath_validation_endpoint_and_manifests_cli() {
         !yaml.contains("csi-usrbio.sock"),
         "zulufs-csi-node must NOT boot a second UsrbioDaemon; it delegates via --mount-ctl-sock"
     );
-    // `zulufs-mount` `/var/lib/zulufs/mnt` and `zulufs-csi-node` `/var/lib/kubelet` are Bidirectional (2),
-    // while `zulufs-csi-node` `/var/lib/zulufs/mnt` is HostToContainer (1) to avoid MS_SHARED RWX overmounts.
+    assert!(
+        !yaml.contains("dirShards:"),
+        "default StorageClass must not hardcode dirShards incompatible with single-shard zulufs-meta"
+    );
+    assert!(
+        !yaml.contains("mountPath: /var/lib/zulufs/mnt"),
+        "DaemonSet must mount parent /var/lib/zulufs rather than FUSE mountpoint /var/lib/zulufs/mnt directly"
+    );
+    assert!(
+        !yaml.contains("path: /var/lib/zulufs/mnt"),
+        "DaemonSet hostPath must point to parent /var/lib/zulufs so ENOTCONN never wedges container restart"
+    );
+    // `zulufs-mount` `/var/lib/zulufs` and `zulufs-csi-node` `/var/lib/kubelet` are Bidirectional (2),
+    // while `zulufs-csi-node` `/var/lib/zulufs` is HostToContainer (1) to avoid MS_SHARED RWX overmounts.
     assert_eq!(
         yaml.matches("mountPropagation: Bidirectional").count(),
         2,
-        "expected exactly 2 Bidirectional volumeMounts (zulufs-mount FUSE + zulufs-csi-node kubelet)"
+        "expected exactly 2 Bidirectional volumeMounts (zulufs-mount FUSE parent + zulufs-csi-node kubelet)"
     );
     assert_eq!(
         yaml.matches("mountPropagation: HostToContainer").count(),
         1,
-        "expected HostToContainer mountPropagation on zulufs-csi-node /var/lib/zulufs/mnt"
+        "expected HostToContainer mountPropagation on zulufs-csi-node /var/lib/zulufs"
     );
 
     // 4. `zulufs-csi` and `zulufs-mount` binary CLI smoke checks.
@@ -2746,15 +2776,41 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
     use std::os::unix::process::ExitStatusExt;
     use zulufs_cli::csi::LinuxMounter;
 
+    // Re-exec inside a dedicated `--test-threads=1` subprocess before calling `libc::fork()` so
+    // the forked child never inherits locks from sibling test threads while allocating on the heap.
+    if std::env::var_os("ZULUFS_LINUX_MOUNTER_USERNS_SUBPROC").is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = Command::new(exe)
+            .env("ZULUFS_LINUX_MOUNTER_USERNS_SUBPROC", "1")
+            .args([
+                "--exact",
+                "linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protection",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn single-threaded LinuxMounter userns subprocess");
+        assert!(
+            out.status.success(),
+            "single-threaded LinuxMounter userns subprocess failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return;
+    }
+
     // Run inside a forked child with `unshare(CLONE_NEWUSER | CLONE_NEWNS)` so we exercise real
     // Linux kernel `mount(2)` / `umount2(2)` / `/proc/self/mountinfo` without polluting the test
     // runner's mount namespace. Gracefully skips when unprivileged user namespaces are disabled.
-    // SAFETY: single-threaded test helper before spawning any threads in child; child exits via `_exit`.
+    // SAFETY: invoked inside a `--test-threads=1` subprocess before spawning extra threads; child exits via `_exit`.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork failed");
     if pid == 0 {
         let rc = (|| -> i32 {
+            // SAFETY: `getuid` is async-signal-safe and always safe to call.
             let uid = unsafe { libc::getuid() };
+            // SAFETY: `getgid` is async-signal-safe and always safe to call.
             let gid = unsafe { libc::getgid() };
             // SAFETY: `unshare` with user+mount namespace flags is safe in the forked child.
             if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
@@ -2854,12 +2910,21 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
             let _ = std::fs::remove_file(&spoof_link);
 
             // 3b. Single-file bind-mount of a real AF_UNIX socket (`S_IFSOCK`) onto a 0-byte
-            //     regular placeholder via `O_PATH | O_NOFOLLOW` + clean `UMOUNT_NOFOLLOW` unmount.
+            //     regular placeholder via `O_PATH | O_NOFOLLOW`, verify `UnixStream::connect`
+            //     through the bind-mounted placeholder succeeds AFTER duplicating/handing off the
+            //     listening FD and closing the outgoing `UnixListener`, plus clean `UMOUNT_NOFOLLOW`.
             let real_sock = tmp.path().join("pod.sock");
-            let _unix_listener = match std::os::unix::net::UnixListener::bind(&real_sock) {
+            let outgoing_listener = match std::os::unix::net::UnixListener::bind(&real_sock) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("UnixListener::bind failed: {e}");
+                    return 35;
+                }
+            };
+            let sock_ino_before = match std::fs::metadata(&real_sock) {
+                Ok(meta) => meta.ino(),
+                Err(e) => {
+                    eprintln!("metadata real_sock failed: {e}");
                     return 35;
                 }
             };
@@ -2875,6 +2940,32 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
                 eprintln!("bound socket placeholder not detected as mountpoint");
                 return 38;
             }
+            let standby_listener = match outgoing_listener.try_clone() {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("UnixListener::try_clone failed: {e}");
+                    return 45;
+                }
+            };
+            drop(outgoing_listener);
+            if std::fs::metadata(&real_sock).map(|meta| meta.ino()).ok() != Some(sock_ino_before) {
+                eprintln!("host socket inode changed during listener handoff");
+                return 46;
+            }
+            let _client_conn = match std::os::unix::net::UnixStream::connect(&placeholder) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!(
+                        "UnixStream::connect via bind-mounted placeholder failed after outgoing close: {e}"
+                    );
+                    return 47;
+                }
+            };
+            if let Err(e) = standby_listener.accept() {
+                eprintln!("standby_listener.accept failed: {e}");
+                return 48;
+            }
+            drop(standby_listener);
             if let Err(e) = m.unmount(&placeholder) {
                 eprintln!("unmount socket placeholder failed: {e}");
                 return 39;
@@ -3028,9 +3119,76 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     .unwrap()
     .expect("register RO listener via MountControlClient");
 
-    // 2. Simulate `< 50 ms` `SIGHUP` hot-upgrade handoff of `zulufs-mount` + `MountControlServer`:
-    //    Stop outgoing control server WITHOUT unlinking, hand off live `UsrbioDaemon` + bound
-    //    listeners to standby, then bind standby `MountControlServer` on the same `--csi-ctl-sock`!
+    // Record S_IFSOCK inode numbers BEFORE SIGHUP handoff: SCM_RIGHTS listening-FD transfer MUST
+    // keep the exact same inode across consecutive upgrades so single-file bind-mounted
+    // `<target_path>/usrbio.sock` inside running Pods never fails with `ECONNREFUSED`!
+    let rw_host_sock = pub_rw
+        .host_usrbio_sock
+        .clone()
+        .expect("host_usrbio_sock recorded");
+    let rw_host_ino_orig = std::fs::metadata(&rw_host_sock).unwrap().ino();
+    let ro_host_ino_orig = std::fs::metadata(&ro_host_sock).unwrap().ino();
+
+    // 2a. Aborted handoff BEFORE `CUTOVER_OK` MUST preserve outgoing's bound-listener inodes AND
+    //     resume outgoing accept tasks so new `UsrbioClient::connect` calls still succeed!
+    {
+        let vfs_abort = ZulufsVfs::new(Arc::clone(&cluster.client), ZulufsVfsConfig::default());
+        let bridge_abort =
+            UsrbioClientBridge::new(Arc::clone(&cluster.client), UsrbioBridgeConfig::default());
+        let (sock_out_ab, sock_in_ab) =
+            std::os::unix::net::UnixStream::pair().expect("unix pair abort");
+        let meta_ep_ab = cluster.meta.endpoint().clone();
+        // Force standby primary listener activation failure by pointing `--usrbio-sock` under a
+        // regular file so standby aborts right after adopting bound listeners (before CUTOVER_OK).
+        let blocking_file = cluster.root.join("not-a-dir-for-standby");
+        std::fs::write(&blocking_file, b"block").unwrap();
+        let bad_standby_primary = blocking_file.join("usrbio.sock");
+
+        let (out_ab_res, in_ab_res) = tokio::join!(
+            MountUpgradeCoordinator::execute_outgoing_handoff(
+                &sock_out_ab,
+                &cluster.client,
+                &vfs_abort,
+                &bridge_abort,
+                &cluster.daemon,
+                Duration::from_secs(1),
+            ),
+            MountUpgradeCoordinator::execute_standby_adopt(
+                &sock_in_ab,
+                ZulufsClientConfig::new(vec![meta_ep_ab]),
+                ZulufsVfsConfig::default(),
+                UsrbioBridgeConfig::default(),
+                UsrbioDaemonConfig::new(bad_standby_primary),
+            ),
+        );
+        assert!(out_ab_res.is_err(), "aborted outgoing handoff must fail");
+        assert!(in_ab_res.is_err(), "bad standby adopt must fail");
+        assert_eq!(
+            std::fs::metadata(&rw_host_sock).unwrap().ino(),
+            rw_host_ino_orig,
+            "aborted handoff must not unlink or replace RW bound socket inode"
+        );
+        assert_eq!(
+            std::fs::metadata(&ro_host_sock).unwrap().ino(),
+            ro_host_ino_orig,
+            "aborted handoff must not unlink or replace RO bound socket inode"
+        );
+        let rw_sock_rollback = pub_rw.pod_usrbio_sock.clone();
+        tokio::task::spawn_blocking(move || {
+            let rw = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock_rollback))
+                .expect("outgoing must keep accepting bound-listener connections after rollback");
+            let mut buf = vec![0u8; 15];
+            let n = rw.pread_into("/before-hup.txt", 0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], b"survives-sighup");
+        })
+        .await
+        .unwrap();
+    }
+
+    // 2b. Simulate TWO consecutive `< 50 ms` `SIGHUP` hot-upgrade handoffs of `zulufs-mount` +
+    //     `MountControlServer`: Stop outgoing control server WITHOUT unlinking, hand off live
+    //     `UsrbioDaemon` + bound listener FDs to standby1, verify identical inodes + RW/RO I/O,
+    //     then hand off standby1 -> standby2 and verify identical inodes + RW/RO I/O AGAIN!
     ctl_srv_outgoing.stop_without_unlink().await;
 
     let vfs_out = ZulufsVfs::new(Arc::clone(&cluster.client), ZulufsVfsConfig::default());
@@ -3051,17 +3209,83 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
         ),
         MountUpgradeCoordinator::execute_standby_adopt(
             &sock_in,
-            ZulufsClientConfig::new(vec![meta_ep]),
+            ZulufsClientConfig::new(vec![meta_ep.clone()]),
             ZulufsVfsConfig::default(),
             UsrbioBridgeConfig::default(),
             UsrbioDaemonConfig::new(standby_primary_sock),
         ),
     );
-    out_res.expect("outgoing handoff");
-    let (standby_client, _standby_vfs, _standby_bridge, standby_daemon, _adopted) =
-        in_res.expect("standby adopt");
+    out_res.expect("outgoing handoff #1");
+    let (standby1_client, standby1_vfs, standby1_bridge, standby1_daemon, _adopted) =
+        in_res.expect("standby adopt #1");
 
-    // Standby immediately activates `MountControlServer` on the same `--csi-ctl-sock`!
+    assert_eq!(
+        std::fs::metadata(&rw_host_sock).unwrap().ino(),
+        rw_host_ino_orig,
+        "SIGHUP #1 must preserve exact RW S_IFSOCK inode for bind-mounted usrbio.sock"
+    );
+    assert_eq!(
+        std::fs::metadata(&ro_host_sock).unwrap().ino(),
+        ro_host_ino_orig,
+        "SIGHUP #1 must preserve exact RO S_IFSOCK inode for bind-mounted usrbio.sock"
+    );
+
+    // Verify RW & RO work on standby #1 before doing consecutive SIGHUP #2.
+    let rw_sock_mid = pub_rw.pod_usrbio_sock.clone();
+    let ro_sock_mid = ro_host_sock.clone();
+    tokio::task::spawn_blocking(move || {
+        let rw = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock_mid))
+            .expect("connect rw post-handoff #1");
+        let (fh, _) = rw.create("/after-hup-1.txt", 0o644, None).expect("create");
+        rw.pwrite_handle(fh, 0, b"after-first-hup").expect("pwrite");
+        rw.close(fh).expect("close");
+
+        let ro = UsrbioClient::connect(UsrbioClientConfig::new(ro_sock_mid))
+            .expect("connect ro post-handoff #1");
+        let mut buf = vec![0u8; 15];
+        let n = ro.pread_into("/after-hup-1.txt", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"after-first-hup");
+        assert!(ro.create("/ro-blocked-1.txt", 0o644, None).is_err());
+    })
+    .await
+    .unwrap();
+
+    // Consecutive SIGHUP #2: standby1 -> standby2!
+    let (sock_out2, sock_in2) = std::os::unix::net::UnixStream::pair().expect("unix pair #2");
+    let standby2_primary_sock = cluster.root.join("usrbio-standby-2.sock");
+    let (out2_res, in2_res) = tokio::join!(
+        MountUpgradeCoordinator::execute_outgoing_handoff(
+            &sock_out2,
+            &standby1_client,
+            &standby1_vfs,
+            &standby1_bridge,
+            &standby1_daemon,
+            Duration::from_secs(1),
+        ),
+        MountUpgradeCoordinator::execute_standby_adopt(
+            &sock_in2,
+            ZulufsClientConfig::new(vec![meta_ep]),
+            ZulufsVfsConfig::default(),
+            UsrbioBridgeConfig::default(),
+            UsrbioDaemonConfig::new(standby2_primary_sock),
+        ),
+    );
+    out2_res.expect("outgoing handoff #2");
+    let (standby_client, _standby_vfs, _standby_bridge, standby_daemon, _adopted2) =
+        in2_res.expect("standby adopt #2");
+
+    assert_eq!(
+        std::fs::metadata(&rw_host_sock).unwrap().ino(),
+        rw_host_ino_orig,
+        "consecutive SIGHUP #2 must STILL preserve exact RW S_IFSOCK inode"
+    );
+    assert_eq!(
+        std::fs::metadata(&ro_host_sock).unwrap().ino(),
+        ro_host_ino_orig,
+        "consecutive SIGHUP #2 must STILL preserve exact RO S_IFSOCK inode"
+    );
+
+    // Standby #2 immediately activates `MountControlServer` on the same `--csi-ctl-sock`!
     let ctl_srv_standby = MountControlServer::start(ctl_sock.clone(), Arc::clone(&standby_daemon))
         .expect("standby ctl server");
 
@@ -3674,5 +3898,349 @@ async fn csi_regression_fixes_stage_unstage_enotconn_paths_controller_and_ro_fsy
     assert_eq!(synced_attr.size, open_resp.attr.size);
     cluster.client.close(&ro_fh).await.unwrap();
 
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn csi_node_self_heals_stale_enotconn_stage_and_publish_mounts() {
+    let cluster = TestCluster::start().await;
+    let shared_fuse = cluster.root.join("fuse-stale");
+    let pod_socks = cluster.root.join("pods-stale");
+    std::fs::create_dir_all(&shared_fuse).unwrap();
+
+    let ctrl = CsiControllerService::new(Arc::clone(&cluster.client), "csi_stale");
+    let vol = ctrl
+        .create_volume(CreateVolumeReq {
+            volume_id: "pvc-stale".into(),
+            capacity_bytes: 2 * 1024 * 1024,
+            max_inodes: 0,
+            dir_shards: vec![],
+            tenant_namespace: Some("ns-stale".into()),
+        })
+        .await
+        .expect("create pvc-stale");
+
+    let mounter = Arc::new(RecordingMounter::default());
+    mounter.register_existing_mount(&shared_fuse);
+    let node = CsiNodeService::with_mounter(
+        CsiNodeConfig {
+            node_id: "worker-stale".into(),
+            shared_fuse_mountpoint: shared_fuse.clone(),
+            pod_socket_dir: pod_socks.clone(),
+        },
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&mounter) as Arc<dyn MountOps>,
+    );
+
+    let stage_path = cluster.root.join("stage-stale");
+    node.node_stage_volume(NodeStageVolumeReq {
+        volume_id: vol.volume_id.clone(),
+        staging_target_path: stage_path.clone(),
+        mount_subpath: vol.mount_subpath.clone(),
+        kv_namespace_id: vol.kv_namespace_id,
+    })
+    .expect("initial stage");
+
+    // 1. Simulate `zulufs-mount` crash + restart: `stage_path` is now a stale `ENOTCONN` mount.
+    //    Retrying `node_stage_volume` MUST detach and cleanly re-bind `stage_path`!
+    mounter.mark_stale(&stage_path);
+    assert!(mounter.is_stale_mount(&stage_path));
+    node.node_stage_volume(NodeStageVolumeReq {
+        volume_id: vol.volume_id.clone(),
+        staging_target_path: stage_path.clone(),
+        mount_subpath: vol.mount_subpath.clone(),
+        kv_namespace_id: vol.kv_namespace_id,
+    })
+    .expect("node_stage_volume must self-heal stale ENOTCONN stage mount");
+    assert!(!mounter.is_stale_mount(&stage_path));
+    assert!(
+        mounter
+            .ops()
+            .iter()
+            .any(|op| matches!(op, MountOpLog::DetachUnmount { target } if target == &stage_path)),
+        "expected detach_unmount on stale stage_path"
+    );
+
+    // 2. Publish Pod A, then simulate another `zulufs-mount` crash + restart leaving BOTH
+    //    `stage_path` and `target_a` stale (`ENOTCONN`). Calling `node_publish_volume_with_options`
+    //    again MUST NOT short-circuit on `self.published`; it must detach and self-heal BOTH!
+    let target_a = cluster.root.join("pod-stale-a/mount");
+    let pub_a1 = node
+        .node_publish_volume_with_options(
+            NodePublishVolumeReq {
+                volume_id: vol.volume_id.clone(),
+                pod_uid: "pod-a".into(),
+                target_path: target_a.clone(),
+                mount_subpath: vol.mount_subpath.clone(),
+                kv_namespace_id: vol.kv_namespace_id,
+                pod_usrbio_sock: None,
+            },
+            Some(stage_path.clone()),
+            false,
+        )
+        .expect("initial publish A");
+    assert_eq!(node.published_count(), 1);
+
+    mounter.mark_stale(&stage_path);
+    mounter.mark_stale(&target_a);
+    let pub_a2 = node
+        .node_publish_volume_with_options(
+            NodePublishVolumeReq {
+                volume_id: vol.volume_id.clone(),
+                pod_uid: "pod-a".into(),
+                target_path: target_a.clone(),
+                mount_subpath: vol.mount_subpath.clone(),
+                kv_namespace_id: vol.kv_namespace_id,
+                pod_usrbio_sock: None,
+            },
+            Some(stage_path.clone()),
+            false,
+        )
+        .expect("cached publish retry must self-heal stale stage + target mounts");
+    assert!(!mounter.is_stale_mount(&stage_path));
+    assert!(!mounter.is_stale_mount(&target_a));
+    assert_eq!(pub_a2.pod_usrbio_sock, pub_a1.pod_usrbio_sock);
+    assert!(
+        mounter
+            .ops()
+            .iter()
+            .any(|op| matches!(op, MountOpLog::DetachUnmount { target } if target == &target_a)),
+        "expected detach_unmount on stale target_a"
+    );
+
+    // Verify the re-published host bound socket serves USRBIO cleanly!
+    let host_sock_a = pub_a2.host_usrbio_sock.clone().unwrap();
+    tokio::task::spawn_blocking(move || {
+        let c = UsrbioClient::connect(UsrbioClientConfig::new(host_sock_a))
+            .expect("connect healed pod A socket");
+        c.ping().expect("ping after self-heal");
+    })
+    .await
+    .unwrap();
+
+    // 3. Simulate `zulufs-csi-node` restart (fresh `CsiNodeService` with empty `self.staged` and
+    //    `self.published`) after `zulufs-mount` crash:
+    //    3a. Stale `stage_path` without matching `self.staged` entry MUST fail with `StaleHandle`
+    //        (mapped to `FailedPrecondition` so kubelet re-stages safely).
+    let restarted_node = CsiNodeService::with_mounter(
+        CsiNodeConfig {
+            node_id: "worker-stale".into(),
+            shared_fuse_mountpoint: shared_fuse.clone(),
+            pod_socket_dir: pod_socks.clone(),
+        },
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&mounter) as Arc<dyn MountOps>,
+    );
+    mounter.mark_stale(&stage_path);
+    let err_unstaged_stale = restarted_node.node_publish_volume_with_options(
+        NodePublishVolumeReq {
+            volume_id: vol.volume_id.clone(),
+            pod_uid: "pod-b".into(),
+            target_path: cluster.root.join("pod-stale-b/mount"),
+            mount_subpath: vol.mount_subpath.clone(),
+            kv_namespace_id: vol.kv_namespace_id,
+            pod_usrbio_sock: None,
+        },
+        Some(stage_path.clone()),
+        false,
+    );
+    assert!(
+        matches!(err_unstaged_stale, Err(ZulufsError::StaleHandle(_))),
+        "stale stage without matching staged record must return StaleHandle, got {err_unstaged_stale:?}"
+    );
+
+    //    3b. Once kubelet re-stages `stage_path` (healthy again), publishing onto a stale
+    //        `target_a` (not in `restarted_node.published`) MUST detach and re-bind cleanly!
+    restarted_node
+        .node_stage_volume(NodeStageVolumeReq {
+            volume_id: vol.volume_id.clone(),
+            staging_target_path: stage_path.clone(),
+            mount_subpath: vol.mount_subpath.clone(),
+            kv_namespace_id: vol.kv_namespace_id,
+        })
+        .expect("re-stage on restarted node");
+    mounter.mark_stale(&target_a);
+    restarted_node
+        .node_publish_volume_with_options(
+            NodePublishVolumeReq {
+                volume_id: vol.volume_id.clone(),
+                pod_uid: "pod-a".into(),
+                target_path: target_a.clone(),
+                mount_subpath: vol.mount_subpath.clone(),
+                kv_namespace_id: vol.kv_namespace_id,
+                pod_usrbio_sock: None,
+            },
+            Some(stage_path.clone()),
+            false,
+        )
+        .expect("fresh publish on restarted node must self-heal stale target_a");
+    assert!(!mounter.is_stale_mount(&target_a));
+
+    restarted_node
+        .node_unpublish_volume(NodeUnpublishVolumeReq {
+            volume_id: vol.volume_id.clone(),
+            target_path: target_a,
+        })
+        .expect("unpublish healed target_a");
+    restarted_node
+        .node_unstage_volume(NodeUnstageVolumeReq {
+            volume_id: vol.volume_id,
+            staging_target_path: stage_path,
+        })
+        .expect("unstage healed stage_path");
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn csi_cli_and_service_validation_volumes_root_node_id_and_socket_mode() {
+    let cluster = TestCluster::start().await;
+
+    // 1. `validate_volumes_root` and `CsiControllerService::try_new` / method validation.
+    assert!(validate_volumes_root("csi_volumes").is_ok());
+    let long_name = "a".repeat(256);
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "/abs",
+        "bad\0name",
+        long_name.as_str(),
+    ] {
+        assert!(
+            matches!(
+                validate_volumes_root(bad),
+                Err(ZulufsError::InvalidArgument(_))
+            ),
+            "expected InvalidArgument for volumes_root='{bad}'"
+        );
+        assert!(matches!(
+            CsiControllerService::try_new(Arc::clone(&cluster.client), bad),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+    }
+    let bad_ctrl = CsiControllerService::new(Arc::clone(&cluster.client), "bad/root");
+    assert!(matches!(
+        bad_ctrl
+            .create_volume(CreateVolumeReq {
+                volume_id: "pvc-bad-root".into(),
+                capacity_bytes: 0,
+                max_inodes: 0,
+                dir_shards: vec![],
+                tenant_namespace: None,
+            })
+            .await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bad_ctrl.volume_exists("pvc-bad-root").await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+
+    // 2. CLI startup validation: `zulufs-csi controller` rejects invalid `--volumes-root` and
+    //    `zulufs-csi node` rejects empty / whitespace `--node-id` before connecting.
+    let bin = env!("CARGO_BIN_EXE_zulufs-csi");
+    let bad_root_out = Command::new(bin)
+        .args([
+            "controller",
+            "--meta-endpoints=127.0.0.1:1",
+            "--endpoint",
+            &cluster.root.join("bad-root.sock").to_string_lossy(),
+            "--volumes-root=bad/root",
+        ])
+        .output()
+        .expect("run zulufs-csi controller with bad volumes_root");
+    assert!(
+        !bad_root_out.status.success(),
+        "zulufs-csi controller must fail on invalid --volumes-root"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_root_out.stderr).contains("volumes_root"),
+        "expected volumes_root error on stderr, got: {}",
+        String::from_utf8_lossy(&bad_root_out.stderr)
+    );
+
+    for bad_node_id in ["", "   "] {
+        let bad_node_out = Command::new(bin)
+            .args([
+                "node",
+                &format!("--node-id={bad_node_id}"),
+                "--endpoint",
+                &cluster.root.join("bad-node.sock").to_string_lossy(),
+                "--mount-ctl-sock",
+                &cluster.root.join("unused-ctl.sock").to_string_lossy(),
+            ])
+            .output()
+            .expect("run zulufs-csi node with empty node_id");
+        assert!(
+            !bad_node_out.status.success(),
+            "zulufs-csi node must reject empty/whitespace --node-id='{bad_node_id}'"
+        );
+        assert!(
+            String::from_utf8_lossy(&bad_node_out.stderr).contains("--node-id"),
+            "expected --node-id error on stderr, got: {}",
+            String::from_utf8_lossy(&bad_node_out.stderr)
+        );
+    }
+
+    // 3. `CsiNodeGrpc::node_get_info` returns `Code::Internal` when `node_id` is empty/whitespace,
+    //    AND `serve_controller_unix` / `serve_node_unix` enforce `0o600` socket permissions!
+    let ctrl_sock = cluster.root.join("perm-ctrl.sock");
+    let ctrl_svc = Arc::new(
+        CsiControllerService::try_new(Arc::clone(&cluster.client), "csi_perm_vols")
+            .expect("valid volumes_root"),
+    );
+    let (ctrl_sd_tx, ctrl_sd_rx) = oneshot::channel::<()>();
+    let ctrl_sock_srv = ctrl_sock.clone();
+    let ctrl_h = tokio::spawn(async move {
+        serve_controller_unix(&ctrl_sock_srv, ctrl_svc, async {
+            let _ = ctrl_sd_rx.await;
+        })
+        .await
+    });
+
+    let node_sock = cluster.root.join("perm-node.sock");
+    let empty_node_svc = Arc::new(CsiNodeService::new("   ", Arc::clone(&cluster.daemon)));
+    let (node_sd_tx, node_sd_rx) = oneshot::channel::<()>();
+    let node_sock_srv = node_sock.clone();
+    let node_h = tokio::spawn(async move {
+        serve_node_unix(&node_sock_srv, empty_node_svc, async {
+            let _ = node_sd_rx.await;
+        })
+        .await
+    });
+
+    for sock in [&ctrl_sock, &node_sock] {
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mode = std::fs::metadata(sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "CSI gRPC UNIX socket {} must have mode 0o600, got {:o}",
+            sock.display(),
+            mode
+        );
+    }
+
+    let node_ch = connect_unix_channel(&node_sock)
+        .await
+        .expect("connect node");
+    let mut node_client = NodeClient::new(node_ch);
+    let info_err = node_client
+        .node_get_info(NodeGetInfoRequest::default())
+        .await
+        .expect_err("empty/whitespace node_id must fail NodeGetInfo");
+    assert_eq!(info_err.code(), Code::Internal);
+
+    let _ = node_sd_tx.send(());
+    let _ = ctrl_sd_tx.send(());
+    node_h.await.unwrap().unwrap();
+    ctrl_h.await.unwrap().unwrap();
     cluster.shutdown().await;
 }

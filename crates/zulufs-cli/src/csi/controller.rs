@@ -68,6 +68,27 @@ impl Drop for ControllerInFlightGuard<'_> {
     }
 }
 
+/// Validates that a CSI `--volumes-root` directory name is a single clean directory segment
+/// (non-empty, no `/` or NUL bytes, not `.` or `..`, and `<= 255` bytes).
+pub fn validate_volumes_root(name: &str) -> Result<()> {
+    validate_single_segment_name(name, "volumes_root")
+}
+
+fn validate_single_segment_name(name: &str, field_name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+    {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "invalid CSI {field_name} '{name}'"
+        )));
+    }
+    Ok(())
+}
+
 impl CsiControllerService {
     pub fn new(client: Arc<ZulufsClient>, volumes_root_name: impl Into<String>) -> Self {
         Self {
@@ -76,6 +97,17 @@ impl CsiControllerService {
             volumes: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Creates a [`CsiControllerService`] after validating that `volumes_root_name` is a single
+    /// clean directory segment under ZuluFS `/`.
+    pub fn try_new(
+        client: Arc<ZulufsClient>,
+        volumes_root_name: impl Into<String>,
+    ) -> Result<Self> {
+        let volumes_root_name = volumes_root_name.into();
+        validate_volumes_root(&volumes_root_name)?;
+        Ok(Self::new(client, volumes_root_name))
     }
 
     fn acquire_in_flight(&self, volume_id: &str) -> Result<ControllerInFlightGuard<'_>> {
@@ -92,6 +124,7 @@ impl CsiControllerService {
     }
 
     async fn lookup_volumes_root(&self) -> Result<Option<InodeId>> {
+        validate_volumes_root(&self.volumes_root_name)?;
         match self
             .client
             .lookup(InodeId::ROOT, &self.volumes_root_name)
@@ -112,6 +145,7 @@ impl CsiControllerService {
     }
 
     async fn ensure_volumes_root(&self) -> Result<InodeId> {
+        validate_volumes_root(&self.volumes_root_name)?;
         if let Some(ino) = self.lookup_volumes_root().await? {
             return Ok(ino);
         }
@@ -140,18 +174,7 @@ impl CsiControllerService {
     }
 
     fn validate_volume_id(id: &str) -> Result<()> {
-        if id.is_empty()
-            || id.contains('/')
-            || id.contains('\0')
-            || id == "."
-            || id == ".."
-            || id.len() > 255
-        {
-            return Err(ZulufsError::InvalidArgument(format!(
-                "invalid CSI volume_id '{id}'"
-            )));
-        }
-        Ok(())
+        validate_single_segment_name(id, "volume_id")
     }
 
     fn check_existing_capacity_compat(
@@ -214,6 +237,7 @@ impl CsiControllerService {
         required_bytes: u64,
         limit_bytes: u64,
     ) -> Result<CsiVolumeInfo> {
+        validate_volumes_root(&self.volumes_root_name)?;
         Self::validate_volume_id(&req.volume_id)?;
         let _in_flight = self.acquire_in_flight(&req.volume_id)?;
 

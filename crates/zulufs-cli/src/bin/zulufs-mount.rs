@@ -310,6 +310,22 @@ async fn main() -> ExitCode {
         }
     }
 
+    // Ensure `--mountpoint` exists (e.g. child `/var/lib/zulufs/mnt` beneath the DaemonSet's
+    // `/var/lib/zulufs` `Bidirectional` hostPath mount) before `canonicalize()` / `FuseSession::new()`.
+    if args.standby_upgrade_sock.is_none()
+        && let Some(ref mp) = args.mountpoint
+        && let Err(e) = std::fs::create_dir_all(mp)
+    {
+        eprintln!(
+            "zulufs-mount failed to create mountpoint directory {}: {e}",
+            mp.display()
+        );
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     let canonical_mp = args
         .mountpoint
         .as_ref()
