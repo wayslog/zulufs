@@ -27,6 +27,7 @@ const MAX_KNOWN_DIR_ENTRIES: usize = 32_768;
 
 #[derive(Debug, Clone, Copy)]
 struct NegativeDentryEntry {
+    shard: HomeShardId,
     dir_partition_epoch: u64,
     expires_at: Instant,
     seq: u64,
@@ -34,7 +35,8 @@ struct NegativeDentryEntry {
 
 struct NegativeDentryState {
     ttl: Duration,
-    dir_epochs: HashMap<InodeId, u64>,
+    dir_epoch_floors: HashMap<InodeId, u64>,
+    shard_epochs: HashMap<(InodeId, HomeShardId), u64>,
     entries: HashMap<(InodeId, String), NegativeDentryEntry>,
     fifo: VecDeque<((InodeId, String), u64)>,
     next_seq: u64,
@@ -45,7 +47,8 @@ impl NegativeDentryState {
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            dir_epochs: HashMap::new(),
+            dir_epoch_floors: HashMap::new(),
+            shard_epochs: HashMap::new(),
             entries: HashMap::new(),
             fifo: VecDeque::new(),
             next_seq: 1,
@@ -53,30 +56,65 @@ impl NegativeDentryState {
         }
     }
 
-    fn current_dir_epoch(&self, parent: InodeId) -> u64 {
-        self.dir_epochs.get(&parent).copied().unwrap_or(1)
+    fn current_shard_epoch(&self, parent: InodeId, shard: HomeShardId) -> u64 {
+        let floor = self.dir_epoch_floors.get(&parent).copied().unwrap_or(1);
+        self.shard_epochs
+            .get(&(parent, shard))
+            .copied()
+            .unwrap_or(floor)
+            .max(floor)
     }
 
-    fn observe_dir_epoch(&mut self, parent: InodeId, epoch: u64) {
+    fn observe_shard_epoch(&mut self, parent: InodeId, shard: HomeShardId, epoch: u64) {
         if epoch == 0 {
             return;
         }
-        let prev = self.dir_epochs.entry(parent).or_insert(epoch);
-        if epoch > *prev {
-            *prev = epoch;
-            self.entries
-                .retain(|(p, _), ent| *p != parent || ent.dir_partition_epoch >= epoch);
+        let prev = self.current_shard_epoch(parent, shard);
+        self.shard_epochs
+            .entry((parent, shard))
+            .and_modify(|e| *e = (*e).max(epoch))
+            .or_insert(epoch.max(prev));
+        if epoch > prev {
+            self.entries.retain(|(p, _), ent| {
+                !(*p == parent && ent.shard == shard && ent.dir_partition_epoch < epoch)
+            });
         }
     }
 
-    fn check_negative(&mut self, parent: InodeId, name: &str) -> bool {
+    fn observe_dir_epoch_all_shards(&mut self, parent: InodeId, epoch: u64) {
+        if epoch == 0 {
+            return;
+        }
+        let floor = self.dir_epoch_floors.entry(parent).or_insert(1);
+        if epoch > *floor {
+            *floor = epoch;
+        }
+        for ((p, _sh), ep) in &mut self.shard_epochs {
+            if *p == parent && *ep < epoch {
+                *ep = epoch;
+            }
+        }
+        self.entries
+            .retain(|(p, _), ent| *p != parent || ent.dir_partition_epoch >= epoch);
+    }
+
+    fn check_negative(
+        &mut self,
+        parent: InodeId,
+        name: &str,
+        expected_shard: Option<HomeShardId>,
+    ) -> bool {
         if self.ttl.is_zero() {
             return false;
         }
-        let cur_epoch = self.current_dir_epoch(parent);
         let key = (parent, name.to_owned());
         if let Some(&ent) = self.entries.get(&key) {
-            if Instant::now() < ent.expires_at && ent.dir_partition_epoch == cur_epoch {
+            let shard_matches = expected_shard.is_none_or(|sh| sh == ent.shard);
+            let cur_epoch = self.current_shard_epoch(parent, ent.shard);
+            if shard_matches
+                && Instant::now() < ent.expires_at
+                && ent.dir_partition_epoch == cur_epoch
+            {
                 return true;
             }
             self.entries.remove(&key);
@@ -84,13 +122,13 @@ impl NegativeDentryState {
         false
     }
 
-    fn insert_negative(&mut self, parent: InodeId, name: &str, epoch: u64) {
+    fn insert_negative(&mut self, parent: InodeId, shard: HomeShardId, name: &str, epoch: u64) {
         if self.ttl.is_zero() {
             return;
         }
         let eff_epoch = epoch.max(1);
-        self.observe_dir_epoch(parent, eff_epoch);
-        if eff_epoch < self.current_dir_epoch(parent) {
+        self.observe_shard_epoch(parent, shard, eff_epoch);
+        if eff_epoch < self.current_shard_epoch(parent, shard) {
             return;
         }
         let now = Instant::now();
@@ -111,6 +149,7 @@ impl NegativeDentryState {
         self.entries.insert(
             key.clone(),
             NegativeDentryEntry {
+                shard,
                 dir_partition_epoch: eff_epoch,
                 expires_at: now + self.ttl,
                 seq,
@@ -131,7 +170,8 @@ impl NegativeDentryState {
 
     fn purge_dir(&mut self, dir_ino: InodeId) {
         self.entries.retain(|(p, _), _| *p != dir_ino);
-        self.dir_epochs.remove(&dir_ino);
+        self.dir_epoch_floors.remove(&dir_ino);
+        self.shard_epochs.retain(|(p, _), _| *p != dir_ino);
     }
 }
 
@@ -267,7 +307,16 @@ impl RouterCache {
     }
 
     pub fn check_negative_dentry(&self, parent: InodeId, name: &str) -> bool {
-        let hit = self.neg_dentry.lock().check_negative(parent, name);
+        let expected_shard = self
+            .state
+            .read()
+            .dir_partition_cache
+            .get(&parent)
+            .and_then(|dm| dm.shard_for_hash16(dir_name_hash16(name.as_bytes())));
+        let hit = self
+            .neg_dentry
+            .lock()
+            .check_negative(parent, name, expected_shard);
         if hit {
             self.negative_dentry_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -301,8 +350,11 @@ impl RouterCache {
         })
     }
 
+    /// Raises the observed `dir_partition_epoch` floor across all shards of `parent`.
     pub fn observe_dir_partition_epoch(&self, parent: InodeId, epoch: u64) {
-        self.neg_dentry.lock().observe_dir_epoch(parent, epoch);
+        self.neg_dentry
+            .lock()
+            .observe_dir_epoch_all_shards(parent, epoch);
         if epoch > 0 {
             let mut st = self.state.write();
             if st
@@ -315,18 +367,51 @@ impl RouterCache {
         }
     }
 
+    /// Raises the observed `dir_partition_epoch` for a specific `(parent, shard)` partition owner
+    /// without invalidating lower-epoch sibling partitions on `K >= 3` unbalanced split trees.
+    pub fn observe_shard_dir_partition_epoch(
+        &self,
+        parent: InodeId,
+        shard: HomeShardId,
+        epoch: u64,
+    ) {
+        self.neg_dentry
+            .lock()
+            .observe_shard_epoch(parent, shard, epoch);
+        if epoch > 0 {
+            let mut st = self.state.write();
+            let stale_cached = st.dir_partition_cache.get(&parent).is_some_and(|dm| {
+                let cached_shard_ep = if shard == parent.home_shard() {
+                    dm.max_partition_epoch()
+                } else {
+                    dm.partitions
+                        .iter()
+                        .filter(|p| p.owner_shard == shard)
+                        .map(|p| p.partition_epoch)
+                        .max()
+                        .unwrap_or(0)
+                };
+                cached_shard_ep < epoch
+            });
+            if stale_cached {
+                st.dir_partition_cache.remove(&parent);
+            }
+        }
+    }
+
     /// Inserts a negative dentry ONLY if `mutation_seq` has not changed since before `NsLookupDentry`.
     pub fn record_negative_dentry_if_unchanged(
         &self,
         parent: InodeId,
+        shard: HomeShardId,
         name: &str,
         dir_partition_epoch: u64,
         pre_mutation_seq: u64,
     ) {
         let mut neg = self.neg_dentry.lock();
-        neg.observe_dir_epoch(parent, dir_partition_epoch);
+        neg.observe_shard_epoch(parent, shard, dir_partition_epoch);
         if self.mutation_seq.load(Ordering::Acquire) == pre_mutation_seq {
-            neg.insert_negative(parent, name, dir_partition_epoch);
+            neg.insert_negative(parent, shard, name, dir_partition_epoch);
         }
     }
 
@@ -667,7 +752,15 @@ impl RouterCache {
             )
             .await?;
         let ep = resp.dir_meta.max_partition_epoch();
-        self.observe_dir_partition_epoch(dir_ino, ep);
+        {
+            let mut neg = self.neg_dentry.lock();
+            neg.observe_shard_epoch(dir_ino, dir_ino.home_shard(), ep);
+            for p in &resp.dir_meta.partitions {
+                if p.owner_shard != dir_ino.home_shard() {
+                    neg.observe_shard_epoch(dir_ino, p.owner_shard, p.partition_epoch);
+                }
+            }
+        }
         self.state
             .write()
             .dir_partition_cache

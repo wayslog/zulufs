@@ -18,7 +18,9 @@ use zulufs_common::{
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
-use crate::namespace::dir_partition::validate_partition_writable;
+use crate::namespace::dir_partition::{
+    merge_u16_ranges, subtract_u16_range, validate_partition_writable,
+};
 use crate::namespace::fsm::{NamespaceFsm, PendingTrashIndexOp};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::types::*;
@@ -663,7 +665,15 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
             for &rid in grant.pending_ack_recalls.keys() {
                 batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", rid));
             }
+            for d in grant.pending_ack_recalls.values() {
+                for &gid in &d.refunded_grant_ids {
+                    batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
+                }
+            }
             for &gid in &grant.pending_confirm_grant_ids {
+                batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
+            }
+            for &gid in &grant.tracked_grant_dedup_ids {
                 batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
             }
         }
@@ -961,6 +971,49 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     zulufs_common::encode_compact(&resp)
 }
 
+const MAX_PENDING_CONFIRM_GRANT_IDS: usize = 128;
+const MAX_TRACKED_GRANT_DEDUP_IDS: usize = 256;
+
+fn track_grant_dedup_id(grant: &mut QuotaGrantRecord, gid: u64) -> bool {
+    if !grant.tracked_grant_dedup_ids.contains(&gid) {
+        grant.tracked_grant_dedup_ids.push(gid);
+        true
+    } else {
+        false
+    }
+}
+
+/// Bounds `pending_confirm_grant_ids` (`<= 128`) and `tracked_grant_dedup_ids` (`<= 256`) in FIFO
+/// order, deleting evicted `b"KG/{grant_id}"` keys from `state_cf` while NEVER evicting any ID
+/// still referenced by `pending_confirm_grant_ids` or `pending_ack_recalls`.
+fn prune_tracked_grant_dedup_ids<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    grant: &mut QuotaGrantRecord,
+) -> bool {
+    let mut dirty = false;
+    while grant.pending_confirm_grant_ids.len() > MAX_PENDING_CONFIRM_GRANT_IDS {
+        grant.pending_confirm_grant_ids.remove(0);
+        dirty = true;
+    }
+    while grant.tracked_grant_dedup_ids.len() > MAX_TRACKED_GRANT_DEDUP_IDS {
+        let evict_pos = grant.tracked_grant_dedup_ids.iter().position(|&gid| {
+            !grant.pending_confirm_grant_ids.contains(&gid)
+                && !grant
+                    .pending_ack_recalls
+                    .values()
+                    .any(|d| d.refunded_grant_ids.contains(&gid))
+        });
+        let Some(pos) = evict_pos else {
+            break;
+        };
+        let evicted_gid = grant.tracked_grant_dedup_ids.remove(pos);
+        batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", evicted_gid));
+        dirty = true;
+    }
+    dirty
+}
+
 /// Idempotently installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0016`).
 pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     _fsm: &NamespaceFsm,
@@ -968,16 +1021,35 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     resp: AcquireQuotaGrantResp,
+    confirmed_grant_ids: &[u64],
 ) -> Result<Vec<u8>> {
+    let mut grant = load_quota_grant(kv, cfs, resp.quota_root_ino).await?;
+    let mut grant_dirty = false;
+    if !confirmed_grant_ids.is_empty() {
+        let prev_len = grant.pending_confirm_grant_ids.len();
+        grant
+            .pending_confirm_grant_ids
+            .retain(|id| *id == resp.grant_id || !confirmed_grant_ids.contains(id));
+        if grant.pending_confirm_grant_ids.len() != prev_len {
+            grant_dirty = true;
+        }
+    }
     let dedup_key = encode_u64_key3(b"KG/", resp.grant_id);
     if kv.get(cfs.state_cf, &dedup_key).await?.is_some() {
+        grant_dirty |= track_grant_dedup_id(&mut grant, resp.grant_id);
+        grant_dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
+        if grant_dirty {
+            stage_quota_grant(cfs, batch, &grant)?;
+        }
         return Ok(Vec::new());
     }
-    let mut grant = load_quota_grant(kv, cfs, resp.quota_root_ino).await?;
     // Strictly reject stale-epoch grant responses so an in-flight earlier-epoch response can NEVER
     // overwrite bounded `max_*_unlimited` flags after `SetDirQuota` / `RecallQuotaGrant` advanced epoch!
     if resp.quota_epoch < grant.quota_epoch {
         batch.put(cfs.state_cf, &dedup_key, &[2u8]);
+        track_grant_dedup_id(&mut grant, resp.grant_id);
+        prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
+        stage_quota_grant(cfs, batch, &grant)?;
         return Ok(Vec::new());
     }
     grant.quota_epoch = resp.quota_epoch;
@@ -986,11 +1058,12 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     grant.max_inodes_unlimited = resp.max_inodes_unlimited;
     grant.avail_bytes = grant.avail_bytes.saturating_add(resp.granted_bytes);
     grant.avail_inodes = grant.avail_inodes.saturating_add(resp.granted_inodes);
-    if grant.pending_confirm_grant_ids.len() >= 128 {
-        grant.pending_confirm_grant_ids.remove(0);
+    if !grant.pending_confirm_grant_ids.contains(&resp.grant_id) {
+        grant.pending_confirm_grant_ids.push(resp.grant_id);
     }
-    grant.pending_confirm_grant_ids.push(resp.grant_id);
     batch.put(cfs.state_cf, &dedup_key, &[1u8]);
+    track_grant_dedup_id(&mut grant, resp.grant_id);
+    prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
     stage_quota_grant(cfs, batch, &grant)?;
     Ok(Vec::new())
 }
@@ -1016,6 +1089,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     let recall_dedup = encode_u64_key3(b"KR/", req.recall_id);
     if let Some(cached) = kv.get(cfs.state_cf, &recall_dedup).await? {
         if pruned_acked {
+            prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
             stage_quota_grant(cfs, batch, &grant)?;
             if let Ok(mut resp) = zulufs_common::decode_compact::<RecallQuotaGrantResp>(&cached) {
                 resp.pending_recalls = grant.pending_ack_recalls.values().cloned().collect();
@@ -1030,6 +1104,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     let mut recalled_bytes = 0u64;
     let mut recalled_inodes = 0u64;
     let mut refunded_grant_ids = Vec::new();
+    let mut grant_dirty = pruned_acked;
 
     // 1. Reconcile any unconfirmed grants from root:
     //    - `[1u8]` = installed locally (never refund).
@@ -1048,10 +1123,18 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             recalled_bytes = recalled_bytes.saturating_add(spec.granted_bytes);
             recalled_inodes = recalled_inodes.saturating_add(spec.granted_inodes);
             refunded_grant_ids.push(spec.grant_id);
+            grant_dirty = true;
         }
+        if state.is_some() || !installed_or_already_refunded {
+            grant_dirty |= track_grant_dedup_id(&mut grant, spec.grant_id);
+        }
+        let prev_len = grant.pending_confirm_grant_ids.len();
         grant
             .pending_confirm_grant_ids
             .retain(|&id| id != spec.grant_id);
+        if grant.pending_confirm_grant_ids.len() != prev_len {
+            grant_dirty = true;
+        }
     }
 
     // 2. Fence stale-epoch recall packets (`expected_quota_epoch < grant.quota_epoch`) so a
@@ -1070,9 +1153,13 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
                     refunded_grant_ids,
                 },
             );
+            prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
             stage_quota_grant(cfs, batch, &grant)?;
-        } else if pruned_acked {
-            stage_quota_grant(cfs, batch, &grant)?;
+        } else {
+            grant_dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
+            if grant_dirty {
+                stage_quota_grant(cfs, batch, &grant)?;
+            }
         }
         let pending_recalls: Vec<zulufs_common::PendingRecalledDelta> =
             grant.pending_ack_recalls.values().cloned().collect();
@@ -1139,6 +1226,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             },
         );
     }
+    prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
     let pending_recalls: Vec<zulufs_common::PendingRecalledDelta> =
         grant.pending_ack_recalls.values().cloned().collect();
     stage_quota_grant(cfs, batch, &grant)?;
@@ -1426,72 +1514,110 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             new_right,
         } => {
             if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
-                // Remove old range AND any matching new_left/new_right already installed when
-                // `dest_shard == dir_ino.home_shard()` (`R1 P0-6`).
-                dm.partitions.retain(|p| {
-                    !(p.start_hash == old_range_start && p.end_hash == old_range_end)
-                        && !(p.start_hash == new_left.start_hash && p.end_hash == new_left.end_hash)
-                        && !(p.start_hash == new_right.start_hash
-                            && p.end_hash == new_right.end_hash)
+                let self_shard = fsm.config().home_shard;
+                let valid_geometry = old_range_start <= old_range_end
+                    && new_left.start_hash == old_range_start
+                    && new_left.start_hash <= new_left.end_hash
+                    && new_right.start_hash <= new_right.end_hash
+                    && new_right.end_hash == old_range_end
+                    && new_left.end_hash.checked_add(1) == Some(new_right.start_hash);
+                let mut overlapping: Vec<zulufs_common::DirectoryPartitionRange> = dm
+                    .partitions
+                    .iter()
+                    .copied()
+                    .filter(|p| p.start_hash <= old_range_end && p.end_hash >= old_range_start)
+                    .collect();
+                overlapping.sort_by_key(|p| p.start_hash);
+                let exact_bounds_and_contiguous = !overlapping.is_empty()
+                    && overlapping.first().unwrap().start_hash == old_range_start
+                    && overlapping.last().unwrap().end_hash == old_range_end
+                    && overlapping
+                        .windows(2)
+                        .all(|w| w[0].end_hash.checked_add(1) == Some(w[1].start_hash));
+                let has_source_owner = overlapping.iter().any(|p| {
+                    p.owner_shard == new_left.owner_shard
+                        && p.partition_epoch < new_left.partition_epoch
                 });
-                dm.partitions.push(new_left);
-                dm.partitions.push(new_right);
-                dm.partitions.sort_by_key(|p| p.start_hash);
-                if dm.staging_partition.is_some_and(|sp| {
-                    sp.start_hash == new_right.start_hash && sp.end_hash == new_right.end_hash
-                }) {
-                    dm.staging_partition = None;
-                }
-                if dm.installing_subrange == Some((new_right.start_hash, new_right.end_hash)) {
-                    dm.installing_subrange = None;
-                    dm.installing_expires_ms = 0;
-                }
-                let qroot = dm.quota_root_ino;
-                fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
-
-                // If `SetDirQuota` committed on `dir_ino.home_shard()` before a cascading remote split's
-                // `UpdateDirPartitionTable` arrived, durably propagate `SetPartitionQuotaRoot` to the
-                // newly-added partition shard(s) in the SAME atomic batch!
-                if qroot.is_some() {
-                    let self_shard = fsm.config().home_shard;
-                    let mut targets: Vec<HomeShardId> = Vec::new();
-                    for sh in [new_left.owner_shard, new_right.owner_shard] {
-                        if sh != self_shard && !targets.contains(&sh) {
-                            targets.push(sh);
-                        }
+                let all_valid_predecessors = overlapping.iter().all(|p| {
+                    (p.owner_shard == new_left.owner_shard
+                        && p.partition_epoch < new_left.partition_epoch)
+                        || (p.owner_shard == self_shard
+                            && (p.partition_epoch < new_left.partition_epoch
+                                || (new_right.owner_shard == self_shard
+                                    && p.start_hash == new_right.start_hash
+                                    && p.end_hash == new_right.end_hash
+                                    && p.partition_epoch <= new_right.partition_epoch)))
+                });
+                if valid_geometry
+                    && exact_bounds_and_contiguous
+                    && has_source_owner
+                    && all_valid_predecessors
+                {
+                    // Replace `[old_range_start..=old_range_end]` strictly without ever creating
+                    // overlapping partition intervals (`R5 Blocking 2`).
+                    dm.partitions
+                        .retain(|p| p.end_hash < old_range_start || p.start_hash > old_range_end);
+                    dm.partitions.push(new_left);
+                    dm.partitions.push(new_right);
+                    dm.partitions.sort_by_key(|p| p.start_hash);
+                    if dm.staging_partition.is_some_and(|sp| {
+                        sp.start_hash == new_right.start_hash && sp.end_hash == new_right.end_hash
+                    }) {
+                        dm.staging_partition = None;
                     }
-                    if !targets.is_empty() {
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        for &sh in &targets {
-                            stage_outbox_item(
-                                self_shard,
-                                cfs,
-                                batch,
-                                &mut counters,
-                                sh,
-                                CrossShardOutboxOp::SetPartitionQuotaRoot {
-                                    dir_ino,
-                                    quota_root_ino: qroot,
-                                },
-                            )?;
-                        }
-                        fsm.stage_counters(cfs, batch, &counters)?;
-                        if self_shard == dir_ino.home_shard()
-                            && qroot == Some(dir_ino)
-                            && load_dir_quota(kv, cfs, dir_ino).await?.is_some()
-                        {
-                            let mut ledger = load_quota_ledger(kv, cfs, dir_ino).await?;
-                            let mut dirty = false;
-                            for sh in targets {
-                                if let std::collections::btree_map::Entry::Vacant(e) =
-                                    ledger.grants_by_shard.entry(sh)
-                                {
-                                    e.insert((0, 0));
-                                    dirty = true;
-                                }
+                    if let Some((is, ie)) = dm.installing_subrange
+                        && is >= old_range_start
+                        && ie <= old_range_end
+                    {
+                        dm.installing_subrange = None;
+                        dm.installing_expires_ms = 0;
+                    }
+                    let qroot = dm.quota_root_ino;
+                    fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+
+                    // If `SetDirQuota` committed on `dir_ino.home_shard()` before a cascading remote split's
+                    // `UpdateDirPartitionTable` arrived, durably propagate `SetPartitionQuotaRoot` to the
+                    // newly-added partition shard(s) in the SAME atomic batch!
+                    if qroot.is_some() {
+                        let mut targets: Vec<HomeShardId> = Vec::new();
+                        for sh in [new_left.owner_shard, new_right.owner_shard] {
+                            if sh != self_shard && !targets.contains(&sh) {
+                                targets.push(sh);
                             }
-                            if dirty {
-                                stage_quota_ledger(cfs, batch, dir_ino, &ledger)?;
+                        }
+                        if !targets.is_empty() {
+                            let mut counters = fsm.load_counters(kv, cfs).await?;
+                            for &sh in &targets {
+                                stage_outbox_item(
+                                    self_shard,
+                                    cfs,
+                                    batch,
+                                    &mut counters,
+                                    sh,
+                                    CrossShardOutboxOp::SetPartitionQuotaRoot {
+                                        dir_ino,
+                                        quota_root_ino: qroot,
+                                    },
+                                )?;
+                            }
+                            fsm.stage_counters(cfs, batch, &counters)?;
+                            if self_shard == dir_ino.home_shard()
+                                && qroot == Some(dir_ino)
+                                && load_dir_quota(kv, cfs, dir_ino).await?.is_some()
+                            {
+                                let mut ledger = load_quota_ledger(kv, cfs, dir_ino).await?;
+                                let mut dirty = false;
+                                for sh in targets {
+                                    if let std::collections::btree_map::Entry::Vacant(e) =
+                                        ledger.grants_by_shard.entry(sh)
+                                    {
+                                        e.insert((0, 0));
+                                        dirty = true;
+                                    }
+                                }
+                                if dirty {
+                                    stage_quota_ledger(cfs, batch, dir_ino, &ledger)?;
+                                }
                             }
                         }
                     }
@@ -1505,47 +1631,85 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             shipped_epoch,
             restore_owner_shard,
         } => {
+            if start_hash > end_hash {
+                return Ok(Vec::new());
+            }
             let self_shard = fsm.config().home_shard;
             let dm_opt = fsm.load_dir_meta(kv, cfs, dir_ino).await?;
-            let newer_active = dm_opt.as_ref().is_some_and(|dm| {
-                dm.partitions.iter().any(|p| {
-                    p.owner_shard == self_shard
+            let mut newer_covered: Vec<(u16, u16)> = Vec::new();
+            if let Some(ref dm) = dm_opt {
+                for p in &dm.partitions {
+                    if p.owner_shard == self_shard
+                        && p.partition_epoch > shipped_epoch
                         && p.start_hash <= end_hash
                         && p.end_hash >= start_hash
-                        && p.partition_epoch > shipped_epoch
-                })
-            });
-            let newer_staging = dm_opt.as_ref().is_some_and(|dm| {
-                dm.staging_partition.is_some_and(|sp| {
-                    sp.start_hash <= end_hash
-                        && sp.end_hash >= start_hash
-                        && sp.partition_epoch > shipped_epoch
-                })
-            });
-            if !newer_active && !newer_staging {
-                // Persist per-subrange aborted epoch fence (`b"DA/{dir_ino}"`) even when `DirMeta`
-                // does not exist yet or is deleted below, so any delayed pre-abort
-                // `InstallPartitionEntries(epoch <= shipped_epoch)` is strictly rejected!
-                let mut aborted_ranges = load_aborted_split_epochs(kv, cfs, dir_ino).await?;
-                if let Some(existing) = aborted_ranges
-                    .iter_mut()
-                    .find(|(s, e, _)| *s == start_hash && *e == end_hash)
-                {
-                    existing.2 = existing.2.max(shipped_epoch);
-                } else {
-                    if aborted_ranges.len() >= 64 {
-                        aborted_ranges.remove(0);
+                    {
+                        newer_covered
+                            .push((p.start_hash.max(start_hash), p.end_hash.min(end_hash)));
                     }
-                    aborted_ranges.push((start_hash, end_hash, shipped_epoch));
+                }
+                if let Some(sp) = dm.staging_partition
+                    && sp.partition_epoch > shipped_epoch
+                    && sp.start_hash <= end_hash
+                    && sp.end_hash >= start_hash
+                {
+                    newer_covered.push((sp.start_hash.max(start_hash), sp.end_hash.min(end_hash)));
+                }
+            }
+            let newer_covered = merge_u16_ranges(newer_covered);
+            let mut uncovered_subranges = vec![(start_hash, end_hash)];
+            for &(cs, ce) in &newer_covered {
+                uncovered_subranges = subtract_u16_range(uncovered_subranges, cs, ce);
+            }
+
+            if !uncovered_subranges.is_empty() {
+                // Persist per-subrange aborted epoch fences (`b"DA/{dir_ino}"`) for every
+                // uncovered subrange even when `DirMeta` does not exist yet or is deleted below,
+                // so delayed pre-abort `InstallPartitionEntries(epoch <= shipped_epoch)` packets
+                // overlapping any uncovered subrange are strictly rejected!
+                let mut aborted_ranges = load_aborted_split_epochs(kv, cfs, dir_ino).await?;
+                for &(sub_s, sub_e) in &uncovered_subranges {
+                    if let Some(existing) = aborted_ranges
+                        .iter_mut()
+                        .find(|(s, e, _)| *s == sub_s && *e == sub_e)
+                    {
+                        existing.2 = existing.2.max(shipped_epoch);
+                    } else {
+                        if aborted_ranges.len() >= 64 {
+                            aborted_ranges.remove(0);
+                        }
+                        aborted_ranges.push((sub_s, sub_e, shipped_epoch));
+                    }
                 }
                 stage_aborted_split_epochs(cfs, batch, dir_ino, &aborted_ranges)?;
+            }
 
-                if let Some(mut dm) = dm_opt {
-                    let mut removed = 0u64;
+            if let Some(mut dm) = dm_opt {
+                let mut dentry_cleanup_ranges = uncovered_subranges.clone();
+                let mut dm_changed = !dentry_cleanup_ranges.is_empty();
+                if let Some(sp) = dm.staging_partition
+                    && sp.partition_epoch <= shipped_epoch
+                    && sp.start_hash <= end_hash
+                    && sp.end_hash >= start_hash
+                {
+                    let mut sp_uncovered = vec![(sp.start_hash, sp.end_hash)];
+                    for p in &dm.partitions {
+                        if p.owner_shard == self_shard && p.partition_epoch > shipped_epoch {
+                            sp_uncovered =
+                                subtract_u16_range(sp_uncovered, p.start_hash, p.end_hash);
+                        }
+                    }
+                    dentry_cleanup_ranges.extend(sp_uncovered);
+                    dm.staging_partition = None;
+                    dm_changed = true;
+                }
+                let dentry_cleanup_ranges = merge_u16_ranges(dentry_cleanup_ranges);
+                let mut removed = 0u64;
+                for (sub_s, sub_e) in dentry_cleanup_ranges {
                     let mut cursor = 0u64;
                     loop {
                         let page = kv
-                            .list_dir(cfs.dir_cf, dir_ino, start_hash..=end_hash, cursor, 1024)
+                            .list_dir(cfs.dir_cf, dir_ino, sub_s..=sub_e, cursor, 1024)
                             .await?;
                         for entry in &page.entries {
                             if let Ok(name) = std::str::from_utf8(&entry.name) {
@@ -1558,60 +1722,90 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                             None => break,
                         }
                     }
-                    dm.local_dentry_count = dm.local_dentry_count.saturating_sub(removed);
-                    if dm.staging_partition.is_some_and(|sp| {
-                        sp.start_hash == start_hash
-                            && sp.end_hash == end_hash
-                            && sp.partition_epoch <= shipped_epoch
-                    }) {
-                        dm.staging_partition = None;
+                }
+                dm.local_dentry_count = dm.local_dentry_count.saturating_sub(removed);
+
+                if let Some((is, ie)) = dm.installing_subrange
+                    && dm.staging_partition.is_none()
+                {
+                    let mut rem_inst = vec![(is, ie)];
+                    for &(sub_s, sub_e) in &uncovered_subranges {
+                        rem_inst = subtract_u16_range(rem_inst, sub_s, sub_e);
                     }
-                    if dm.installing_subrange == Some((start_hash, end_hash)) {
+                    if rem_inst.is_empty() {
                         dm.installing_subrange = None;
                         dm.installing_expires_ms = 0;
-                    }
-                    if self_shard == dir_ino.home_shard() {
-                        for p in &mut dm.partitions {
-                            if p.owner_shard == self_shard
-                                && p.start_hash == start_hash
-                                && p.end_hash == end_hash
-                                && p.partition_epoch <= shipped_epoch
-                            {
-                                p.owner_shard = restore_owner_shard;
-                            }
-                        }
-                        dm.partitions.sort_by_key(|p| p.start_hash);
-                        let mut merged: Vec<zulufs_common::DirectoryPartitionRange> =
-                            Vec::with_capacity(dm.partitions.len());
-                        for p in dm.partitions.drain(..) {
-                            if let Some(last) = merged.last_mut()
-                                && last.owner_shard == restore_owner_shard
-                                && p.owner_shard == restore_owner_shard
-                                && last.end_hash.checked_add(1) == Some(p.start_hash)
-                            {
-                                last.end_hash = p.end_hash;
-                                last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
-                            } else {
-                                merged.push(p);
-                            }
-                        }
-                        dm.partitions = merged;
-                        fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                        dm_changed = true;
                     } else {
-                        dm.partitions.retain(|p| {
-                            !(p.owner_shard == self_shard
-                                && p.start_hash == start_hash
-                                && p.end_hash == end_hash
-                                && p.partition_epoch <= shipped_epoch)
-                        });
-                        if dm.partitions.iter().all(|p| p.owner_shard != self_shard)
-                            && dm.staging_partition.is_none()
-                            && dm.local_dentry_count == 0
-                        {
-                            fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
-                        } else {
-                            fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                        let new_bounds = (rem_inst.first().unwrap().0, rem_inst.last().unwrap().1);
+                        if new_bounds != (is, ie) {
+                            dm.installing_subrange = Some(new_bounds);
+                            dm_changed = true;
                         }
+                    }
+                }
+
+                let is_home = self_shard == dir_ino.home_shard();
+                let mut rebuilt: Vec<zulufs_common::DirectoryPartitionRange> =
+                    Vec::with_capacity(dm.partitions.len() + 2);
+                for p in dm.partitions.drain(..) {
+                    if p.owner_shard == self_shard
+                        && p.partition_epoch <= shipped_epoch
+                        && p.start_hash <= end_hash
+                        && p.end_hash >= start_hash
+                    {
+                        dm_changed = true;
+                        if p.start_hash < start_hash {
+                            let mut left = p;
+                            left.end_hash = start_hash - 1;
+                            rebuilt.push(left);
+                        }
+                        if is_home {
+                            rebuilt.push(zulufs_common::DirectoryPartitionRange {
+                                start_hash: p.start_hash.max(start_hash),
+                                end_hash: p.end_hash.min(end_hash),
+                                owner_shard: restore_owner_shard,
+                                partition_epoch: p.partition_epoch,
+                            });
+                        }
+                        if p.end_hash > end_hash {
+                            let mut right = p;
+                            right.start_hash = end_hash + 1;
+                            rebuilt.push(right);
+                        }
+                    } else {
+                        rebuilt.push(p);
+                    }
+                }
+                rebuilt.sort_by_key(|p| p.start_hash);
+                if is_home {
+                    let mut merged: Vec<zulufs_common::DirectoryPartitionRange> =
+                        Vec::with_capacity(rebuilt.len());
+                    for p in rebuilt {
+                        if let Some(last) = merged.last_mut()
+                            && last.owner_shard == restore_owner_shard
+                            && p.owner_shard == restore_owner_shard
+                            && last.end_hash.checked_add(1) == Some(p.start_hash)
+                        {
+                            last.end_hash = p.end_hash;
+                            last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
+                        } else {
+                            merged.push(p);
+                        }
+                    }
+                    dm.partitions = merged;
+                    if dm_changed {
+                        fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+                    }
+                } else {
+                    dm.partitions = rebuilt;
+                    if dm.partitions.iter().all(|p| p.owner_shard != self_shard)
+                        && dm.staging_partition.is_none()
+                        && dm.local_dentry_count == 0
+                    {
+                        fsm.stage_delete_dir_meta(cfs, batch, dir_ino);
+                    } else if dm_changed {
+                        fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
                     }
                 }
             }

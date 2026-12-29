@@ -860,6 +860,13 @@ impl NamespaceFsm {
                             "directory is undergoing dynamic split".into(),
                         ));
                     }
+                    if (d.installing_subrange.is_some() || d.staging_partition.is_some())
+                        && ts_ms < d.installing_expires_ms
+                    {
+                        return Err(ZulufsError::Busy(
+                            "directory has an active partition installation in progress".into(),
+                        ));
+                    }
                     if d.local_dentry_count > 0
                         || d.partitions.len() > 1
                         || d.partitions
@@ -967,7 +974,8 @@ impl NamespaceFsm {
                 name,
                 target_dir_ino,
                 partition_shards,
-                expected_partition_epoch,
+                expected_partitions,
+                freeze_expires_at_ms,
             } => {
                 apply_rmdir_split_dir(
                     self,
@@ -978,7 +986,8 @@ impl NamespaceFsm {
                     &name,
                     target_dir_ino,
                     partition_shards,
-                    expected_partition_epoch,
+                    expected_partitions,
+                    freeze_expires_at_ms,
                     ts_ms,
                     now_ns,
                 )
@@ -992,8 +1001,12 @@ impl NamespaceFsm {
                 active_shard_count,
             } => apply_allocate_quota_grant(kv, cfs, batch, req, active_shard_count).await,
             NamespaceCmd::InstallQuotaGrant(resp) => {
-                apply_install_quota_grant(self, kv, cfs, batch, resp).await
+                apply_install_quota_grant(self, kv, cfs, batch, resp, &[]).await
             }
+            NamespaceCmd::InstallQuotaGrantConfirmed {
+                resp,
+                confirmed_grant_ids,
+            } => apply_install_quota_grant(self, kv, cfs, batch, resp, &confirmed_grant_ids).await,
             NamespaceCmd::RecallQuotaGrant(req) => {
                 apply_recall_quota_grant(self, kv, cfs, batch, req).await
             }

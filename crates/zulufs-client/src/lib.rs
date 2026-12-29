@@ -546,7 +546,7 @@ impl ZulufsClient {
             uid,
             gid,
         };
-        let mut resp_opt: Option<InodeAttrResp> = None;
+        let mut resp_opt: Option<(HomeShardId, InodeAttrResp)> = None;
         let split_deadline = Instant::now() + Duration::from_secs(20);
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -564,7 +564,7 @@ impl ZulufsClient {
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
@@ -576,11 +576,14 @@ impl ZulufsClient {
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("mkdir exceeded dir partition epoch retries".into())
         })?;
-        self.router
-            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.router.observe_shard_dir_partition_epoch(
+            parent,
+            used_shard,
+            resp.parent_dir_partition_epoch,
+        );
         self.coherence
             .on_entry_created(origin, parent, name, resp.attr.inode_id, true)
             .await;
@@ -632,7 +635,7 @@ impl ZulufsClient {
             expected_size,
             alloc_view_id,
         };
-        let mut resp_opt: Option<OpenFileResp> = None;
+        let mut resp_opt: Option<(HomeShardId, OpenFileResp)> = None;
         let split_deadline = Instant::now() + Duration::from_secs(20);
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -651,7 +654,7 @@ impl ZulufsClient {
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
@@ -663,11 +666,11 @@ impl ZulufsClient {
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("create exceeded dir partition epoch retries".into())
         })?;
         self.router
-            .observe_dir_partition_epoch(parent, resp.dir_partition_epoch);
+            .observe_shard_dir_partition_epoch(parent, used_shard, resp.dir_partition_epoch);
         let ino = resp.attr.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
@@ -907,9 +910,9 @@ impl ZulufsClient {
                         parent,
                         name: name.to_owned(),
                     };
-                    let mut rpc_res: Result<LookupDentryResp> = Err(ZulufsError::Busy(
-                        "lookup exceeded dir partition epoch retries".into(),
-                    ));
+                    let mut rpc_res: Result<(HomeShardId, LookupDentryResp)> = Err(
+                        ZulufsError::Busy("lookup exceeded dir partition epoch retries".into()),
+                    );
                     let split_deadline = Instant::now() + Duration::from_secs(20);
                     for attempt in 0..512u16 {
                         if attempt > 0 {
@@ -927,7 +930,7 @@ impl ZulufsClient {
                             .await
                         {
                             Ok(r) => {
-                                rpc_res = Ok(r);
+                                rpc_res = Ok((shard, r));
                                 break;
                             }
                             Err(ZulufsError::StaleDirPartitionEpoch { .. })
@@ -943,10 +946,11 @@ impl ZulufsClient {
                         }
                     }
                     match rpc_res {
-                        Ok(resp) => {
+                        Ok((used_shard, resp)) => {
                             if let Some(attr) = resp.attr {
-                                self.router.observe_dir_partition_epoch(
+                                self.router.observe_shard_dir_partition_epoch(
                                     parent,
+                                    used_shard,
                                     resp.parent_dir_partition_epoch,
                                 );
                                 if attr.file_type == FileType::Directory {
@@ -957,6 +961,7 @@ impl ZulufsClient {
                             }
                             self.router.record_negative_dentry_if_unchanged(
                                 parent,
+                                used_shard,
                                 name,
                                 resp.parent_dir_partition_epoch,
                                 pre_seq,
@@ -986,8 +991,11 @@ impl ZulufsClient {
             )
             .await?;
         if resp.attr.file_type == FileType::Directory && resp.dir_partition_epoch > 0 {
-            self.router
-                .observe_dir_partition_epoch(inode_id, resp.dir_partition_epoch);
+            self.router.observe_shard_dir_partition_epoch(
+                inode_id,
+                inode_id.home_shard(),
+                resp.dir_partition_epoch,
+            );
         }
         Ok(resp)
     }
@@ -1295,8 +1303,11 @@ impl ZulufsClient {
                             self.router.invalidate_dir_meta(parent);
                             continue;
                         }
-                        self.router
-                            .observe_dir_partition_epoch(parent, resp.partition_epoch);
+                        self.router.observe_shard_dir_partition_epoch(
+                            parent,
+                            shard,
+                            resp.partition_epoch,
+                        );
                         return Ok(resp);
                     }
                     Err(ZulufsError::StaleDirPartitionEpoch { .. }) if can_retry_split => {
@@ -1367,6 +1378,11 @@ impl ZulufsClient {
                     needs_retry = true;
                     break;
                 }
+                self.router.observe_shard_dir_partition_epoch(
+                    parent,
+                    part.owner_shard,
+                    resp.partition_epoch,
+                );
                 max_epoch = max_epoch.max(resp.partition_epoch);
                 if counted_shards.insert(part.owner_shard) {
                     total_count = total_count.saturating_add(resp.local_dentry_count);
@@ -1385,7 +1401,6 @@ impl ZulufsClient {
             if needs_retry {
                 continue;
             }
-            self.router.observe_dir_partition_epoch(parent, max_epoch);
             return Ok(ReaddirResp {
                 partition_epoch: max_epoch,
                 entries: merged_entries,
@@ -1532,7 +1547,7 @@ impl ZulufsClient {
             uid,
             gid,
         };
-        let mut resp_opt: Option<InodeAttrResp> = None;
+        let mut resp_opt: Option<(HomeShardId, InodeAttrResp)> = None;
         let split_deadline = Instant::now() + Duration::from_secs(20);
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -1550,7 +1565,7 @@ impl ZulufsClient {
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. })
@@ -1562,11 +1577,14 @@ impl ZulufsClient {
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("symlink exceeded dir partition epoch retries".into())
         })?;
-        self.router
-            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.router.observe_shard_dir_partition_epoch(
+            parent,
+            used_shard,
+            resp.parent_dir_partition_epoch,
+        );
         self.coherence
             .on_entry_created(origin, parent, name, resp.attr.inode_id, false)
             .await;

@@ -130,6 +130,11 @@ pub fn decode_trash_expiry_key(key: &[u8]) -> Option<(u64, u64)> {
 }
 
 #[inline]
+pub fn effective_trash_restore_id(op_id: u64, intent_id: u64) -> u64 {
+    if intent_id != 0 { intent_id } else { op_id }
+}
+
+#[inline]
 pub fn encode_trash_restore_dedup_key(trash_shard: HomeShardId, op_id: u64) -> [u8; 13] {
     let mut out = [0u8; 13];
     out[0..3].copy_from_slice(b"HR/");
@@ -245,6 +250,8 @@ pub struct TrashExpiryIndexVal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRestoreIntentRecord {
     pub op_id: u64,
+    #[serde(default)]
+    pub intent_id: u64,
     pub target_partition_shard: HomeShardId,
     pub original_parent: InodeId,
     pub original_name: String,
@@ -286,6 +293,8 @@ pub struct QuotaGrantRecord {
     pub net_used_inodes: i64,
     pub pending_confirm_grant_ids: Vec<u64>,
     pub pending_ack_recalls: BTreeMap<u64, zulufs_common::PendingRecalledDelta>,
+    #[serde(default)]
+    pub tracked_grant_dedup_ids: Vec<u64>,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -499,7 +508,8 @@ pub enum NamespaceCmd {
         name: String,
         target_dir_ino: InodeId,
         partition_shards: Vec<HomeShardId>,
-        expected_partition_epoch: u64,
+        expected_partitions: Vec<zulufs_common::DirectoryPartitionRange>,
+        freeze_expires_at_ms: u64,
     },
     /// Monotonically prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) for a sender shard.
     PruneOutboxDedup(PruneOutboxDedupReq),
@@ -510,6 +520,12 @@ pub enum NamespaceCmd {
     },
     /// Installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0016`).
     InstallQuotaGrant(AcquireQuotaGrantResp),
+    /// Installs a pre-allocated `Quota Grant` batch onto a remote shard while pruning previously
+    /// confirmed `grant_id`s from `QuotaGrantRecord.pending_confirm_grant_ids`.
+    InstallQuotaGrantConfirmed {
+        resp: AcquireQuotaGrantResp,
+        confirmed_grant_ids: Vec<u64>,
+    },
     /// Recalls idle `Quota Grant` capacity from a remote shard when root headroom `< 10%` or exhausted.
     RecallQuotaGrant(RecallQuotaGrantReq),
     /// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()`.

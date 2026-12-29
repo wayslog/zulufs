@@ -473,3 +473,155 @@ async fn symlink_sandbox_enforces_d064_on_relative_absolute_prefix_and_eloop() {
     client.shutdown();
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_dentry_tracks_per_shard_epochs_across_unbalanced_3_way_split() {
+    use zulufs_common::{HomeShardId, SplitDirSubrangeReq, dir_name_hash16};
+    use zulufs_meta::NamespaceConfig;
+
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            shards: vec![HomeShardId(0), HomeShardId(1), HomeShardId(2)],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            ..Default::default()
+        },
+        meta_kv,
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.unwrap();
+    for _ in 0..80 {
+        if meta.placement().is_leader()
+            && [HomeShardId(0), HomeShardId(1), HomeShardId(2)]
+                .iter()
+                .all(|&sh| meta.namespace_shard(sh).unwrap().is_leader())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.unwrap();
+    for sh in [HomeShardId(0), HomeShardId(1), HomeShardId(2)] {
+        meta.namespace_shard(sh)
+            .unwrap()
+            .ensure_shard_registered_once()
+            .await
+            .unwrap();
+    }
+    let s0 = meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let mut ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    ccfg.negative_dentry_ttl = Duration::from_secs(30);
+    let client = ZulufsClient::connect(ccfg).await.unwrap();
+
+    let dir = client
+        .mkdir(InodeId::ROOT, "unbalanced_k3", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    // Split 1: `[0x8000..=0xFFFF]` -> `Shard 1` (`epoch = 2` on Shard 1).
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    // Split 2: `[0x4000..=0x7FFF]` -> `Shard 2` (`epoch = 3` on Shard 0 & Shard 2, while Shard 1 stays at `epoch = 2`!).
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dir,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+
+    let miss_s0 = (0u32..)
+        .map(|i| format!("miss_s0_{i}.so"))
+        .find(|n| dir_name_hash16(n.as_bytes()) < 0x4000)
+        .unwrap();
+    let miss_s2 = (0u32..)
+        .map(|i| format!("miss_s2_{i}.so"))
+        .find(|n| {
+            let h = dir_name_hash16(n.as_bytes());
+            (0x4000..0x8000).contains(&h)
+        })
+        .unwrap();
+    let miss_s1 = (0u32..)
+        .map(|i| format!("miss_s1_{i}.so"))
+        .find(|n| dir_name_hash16(n.as_bytes()) >= 0x8000)
+        .unwrap();
+
+    // Warm `DirMeta` (`max_partition_epoch == 3`) and touch higher-epoch shards first:
+    assert!(matches!(
+        client.lookup(dir, &miss_s0).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    assert!(matches!(
+        client.lookup(dir, &miss_s2).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    // Now lookup on lower-epoch `Shard 1` (`parent_dir_partition_epoch == 2 < 3`):
+    assert!(matches!(
+        client.lookup(dir, &miss_s1).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    // Subsequent `readdir` across all 3 shards MUST NOT drop `Shard 1`'s `epoch = 2` negative dentry!
+    let _ = client.readdir(dir, None, 64).await.unwrap();
+
+    let rpcs_before = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    let hits_before = client.router().negative_dentry_stats().negative_dentry_hits;
+    for _ in 0..5 {
+        assert!(matches!(
+            client.lookup(dir, &miss_s1).await,
+            Err(ZulufsError::EntryNotFound(_))
+        ));
+        assert!(matches!(
+            client.lookup(dir, &miss_s2).await,
+            Err(ZulufsError::EntryNotFound(_))
+        ));
+    }
+    let st_after = client.router().negative_dentry_stats();
+    assert_eq!(
+        st_after.lookup_meta_rpcs, rpcs_before,
+        "lower-epoch Shard 1 negative dentries must be cached and survive K=3 readdir"
+    );
+    assert_eq!(st_after.negative_dentry_hits, hits_before + 10);
+
+    // Bumping ONLY `Shard 2`'s epoch (`5 -> 6`) invalidates `miss_s2` while keeping `miss_s1` (`epoch = 3`) cached!
+    client
+        .router()
+        .observe_shard_dir_partition_epoch(dir, HomeShardId(2), 6);
+    let rpcs_mid = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    let _ = client.lookup(dir, &miss_s1).await;
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_mid,
+        "Shard 2 epoch bump must not evict Shard 1 negative dentry"
+    );
+    let _ = client.lookup(dir, &miss_s2).await;
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_mid + 1,
+        "Shard 2 epoch bump must force revalidation on Shard 2"
+    );
+
+    // Directory-wide `observe_dir_partition_epoch(dir, 7)` raises the floor across ALL shards!
+    client.router().observe_dir_partition_epoch(dir, 7);
+    let rpcs_floor = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    let _ = client.lookup(dir, &miss_s1).await;
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_floor + 1,
+        "directory-wide observe_dir_partition_epoch must invalidate all shards including Shard 1"
+    );
+
+    client.shutdown();
+    meta.shutdown().await;
+}

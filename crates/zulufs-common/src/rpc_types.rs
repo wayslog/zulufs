@@ -1849,6 +1849,8 @@ pub struct ApplyOutboxOpReq {
 pub struct FreezeEmptyPartitionReq {
     pub dir_ino: InodeId,
     pub lease_ms: u64,
+    #[serde(default)]
+    pub expected_partitions: Vec<DirectoryPartitionRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1968,9 +1970,24 @@ pub enum CrossShardRenameAction {
     RestoreTrashDentry {
         trash_shard: HomeShardId,
         op_id: u64,
+        #[serde(default)]
+        intent_id: u64,
         parent: InodeId,
         name: String,
         entry: DirEntry,
+    },
+    /// Fences an expired/aborted cross-shard `RestoreTrashDentry`: returns `overwritten: Some(_)`
+    /// if `b"HR/{trash_shard}{eff_id}" == [1u8]` (already committed — even if `name` was
+    /// subsequently renamed, unlinked, or migrated), otherwise writes `b"HR/{trash_shard}{eff_id}" = [2u8]`.
+    AbortTrashRestore {
+        trash_shard: HomeShardId,
+        op_id: u64,
+        #[serde(default)]
+        intent_id: u64,
+        parent: InodeId,
+        name: String,
+        expected_inode: InodeId,
+        expected_file_type: FileType,
     },
     /// Fences an expired/aborted cross-shard `InsertLink(intent_id)`: returns `overwritten: Some(_)`
     /// if `b"NL/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NL/{intent_id}" = [2u8]`.
