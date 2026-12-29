@@ -5,20 +5,29 @@
 //! `opcode::ReadFixed` / `opcode::WriteFixed` using the buffer's sub-offset pointer inside that
 //! registered Super-Region.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use io_uring::{IoUring, opcode, types};
 use parking_lot::{Condvar, Mutex};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Notify, mpsc, oneshot};
 use zulufs_common::{Result, ZulufsError};
 
 use crate::buffer_pool::{AlignedBufferPool, FixedBufMut, FixedBufSlice};
 use crate::core_affinity::pin_current_thread;
-use crate::driver::{IoCompletion, ReadFixedFuture, SyncDataFuture, WriteFixedFuture};
+use crate::driver::{
+    IoCompletion, ReadFixedFuture, SyncDataFuture, UringSetupStage, WriteFixedFuture,
+    diagnose_uring_error,
+};
 use crate::poller::{AdaptiveHybridPoller, DEFAULT_SPIN_BUDGET, PollerConfig, PollerWaker};
 
 /// Reserved `user_data` value for the reactor `eventfd` wakeup `PollAdd` SQE.
@@ -179,6 +188,9 @@ struct UringDriverHandle {
     shared: Arc<UringShared>,
     reactor: Option<JoinHandle<()>>,
     pool: AlignedBufferPool,
+    bound_partition: Option<u16>,
+    registered_bytes: usize,
+    registered_iovec_count: usize,
 }
 
 impl Drop for UringDriverHandle {
@@ -198,6 +210,33 @@ impl Drop for UringDriverHandle {
     }
 }
 
+fn resolve_fixed_buf_index(
+    pool: &AlignedBufferPool,
+    bound_partition: Option<u16>,
+    buf_pool_id: u64,
+    buf_super_region_id: u16,
+    buf_partition_id: u16,
+    buf_partition_buf_index: u16,
+    kind: &str,
+) -> Result<u16> {
+    if buf_pool_id != pool.pool_id() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "{kind} does not belong to the AlignedBufferPool registered on this io_uring driver"
+        )));
+    }
+    if let Some(expected_p) = bound_partition {
+        if buf_partition_id != expected_p {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{kind} belongs to buffer partition {buf_partition_id}, but this io_uring ring is \
+                 registered exclusively for partition {expected_p}"
+            )));
+        }
+        Ok(buf_partition_buf_index)
+    } else {
+        Ok(buf_super_region_id)
+    }
+}
+
 /// Linux `io_uring` driver backed by pre-registered `64 MiB` Super-Region `FixedBuffers`.
 #[derive(Clone)]
 pub struct UringIoDriver {
@@ -205,8 +244,12 @@ pub struct UringIoDriver {
 }
 
 impl UringIoDriver {
-    /// Creates a new `io_uring` driver and registers every `SuperRegion` of `pool` via
-    /// `submitter().register_buffers(&iovecs)` (`1 iovec` per Super-Region).
+    /// Creates a new `io_uring` driver and registers `pool.registered_iovecs()` via
+    /// `submitter().register_buffers(&iovecs)` (`1 iovec` per owned Super-Region).
+    ///
+    /// When `pool` is obtained from [`AlignedBufferPool::partition_handle`], only that worker
+    /// partition's disjoint Super-Regions are registered, keeping aggregate `RLIMIT_MEMLOCK` at
+    /// `1x` across all workers.
     pub fn new(pool: &AlignedBufferPool, config: UringDriverConfig) -> Result<Self> {
         if config.ring_entries < 8 || !config.ring_entries.is_power_of_two() {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -221,7 +264,10 @@ impl UringIoDriver {
         }
 
         let ring = IoUring::new(config.ring_entries)?;
-        let iovecs = pool.super_region_iovecs();
+        let iovecs = pool.registered_iovecs();
+        let registered_bytes = pool.registered_bytes();
+        let registered_iovec_count = iovecs.len();
+        let bound_partition = pool.bound_partition().map(|p| p as u16);
         // SAFETY: `iovecs` point to `SuperRegion` anonymous `mmap` allocations owned by `pool`.
         // `UringDriverHandle` retains a cloned `AlignedBufferPool` and joins the reactor thread
         // (which drains CQEs, calls `unregister_buffers()`, and drops `ring`) in `Drop` BEFORE
@@ -262,6 +308,9 @@ impl UringIoDriver {
                 shared,
                 reactor: Some(reactor_handle),
                 pool: pool.clone(),
+                bound_partition,
+                registered_bytes,
+                registered_iovec_count,
             }),
         })
     }
@@ -272,6 +321,18 @@ impl UringIoDriver {
         &self.handle.pool
     }
 
+    /// Total bytes pinned via `IORING_REGISTER_BUFFERS` on this ring.
+    #[inline]
+    pub fn registered_bytes(&self) -> usize {
+        self.handle.registered_bytes
+    }
+
+    /// Number of `SuperRegion` `iovec` entries registered on this ring.
+    #[inline]
+    pub fn registered_iovec_count(&self) -> usize {
+        self.handle.registered_iovec_count
+    }
+
     pub(crate) fn submit_read(
         &self,
         file: Arc<File>,
@@ -279,16 +340,18 @@ impl UringIoDriver {
         buf: FixedBufMut,
         len: usize,
     ) -> ReadFixedFuture {
-        if buf.pool_id() != self.handle.pool.pool_id() {
-            return ReadFixedFuture::ready(
-                buf,
-                Err(ZulufsError::InvalidArgument(
-                    "FixedBufMut does not belong to the AlignedBufferPool registered on this UringIoDriver"
-                        .into(),
-                )),
-            );
-        }
-        let buf_index = buf.super_region_id();
+        let buf_index = match resolve_fixed_buf_index(
+            &self.handle.pool,
+            self.handle.bound_partition,
+            buf.pool_id(),
+            buf.super_region_id(),
+            buf.partition_id(),
+            buf.partition_buf_index(),
+            "FixedBufMut",
+        ) {
+            Ok(idx) => idx,
+            Err(err) => return ReadFixedFuture::ready(buf, Err(err)),
+        };
         let completion = IoCompletion::new();
         self.handle.shared.enqueue(InflightOp::Read {
             file,
@@ -309,13 +372,18 @@ impl UringIoDriver {
         buf: FixedBufSlice,
         len: usize,
     ) -> WriteFixedFuture {
-        if buf.pool_id() != self.handle.pool.pool_id() {
-            return WriteFixedFuture::ready(Err(ZulufsError::InvalidArgument(
-                "FixedBufSlice does not belong to the AlignedBufferPool registered on this UringIoDriver"
-                    .into(),
-            )));
-        }
-        let buf_index = buf.super_region_id();
+        let buf_index = match resolve_fixed_buf_index(
+            &self.handle.pool,
+            self.handle.bound_partition,
+            buf.pool_id(),
+            buf.super_region_id(),
+            buf.partition_id(),
+            buf.partition_buf_index(),
+            "FixedBufSlice",
+        ) {
+            Ok(idx) => idx,
+            Err(err) => return WriteFixedFuture::ready(Err(err)),
+        };
         let completion = IoCompletion::new();
         self.handle.shared.enqueue(InflightOp::Write {
             file,
@@ -694,6 +762,855 @@ fn complete_with_error(op: InflightOp, err: ZulufsError) {
     }
 }
 
+// ============================================================================
+// Per-worker thread-local `io_uring` `FixedBuffers` reactor (zero SubmitQueue mutex)
+// ============================================================================
+
+static NEXT_LOCAL_RING_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Active thread-local `io_uring` reactors owned by the calling pinned slice worker thread.
+    static LOCAL_URINGS: RefCell<Vec<(u64, Rc<RefCell<LocalUringState>>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn register_local_uring(ring_id: u64, state: Rc<RefCell<LocalUringState>>) {
+    LOCAL_URINGS.with(|cell| {
+        cell.borrow_mut().push((ring_id, state));
+    });
+}
+
+fn unregister_local_uring(ring_id: u64) {
+    LOCAL_URINGS.with(|cell| {
+        cell.borrow_mut().retain(|(id, _)| *id != ring_id);
+    });
+}
+
+fn lookup_local_uring(ring_id: u64) -> Option<Rc<RefCell<LocalUringState>>> {
+    LOCAL_URINGS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(id, _)| *id == ring_id)
+            .map(|(_, st)| Rc::clone(st))
+    })
+}
+
+/// Non-owning fd wrapper for `tokio::io::unix::AsyncFd` over an `IoUring` ring fd.
+///
+/// `LocalUringReactor` strictly drops `AsyncFd<RingFd>` BEFORE closing `IoUring`.
+struct RingFd(RawFd);
+
+impl AsRawFd for RingFd {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+/// Deferred completion delivered AFTER dropping the `RefCell<LocalUringState>` borrow so
+/// waking a local future can never trigger re-entrant `BorrowMutError`.
+enum ReadyCompletion {
+    Read(
+        Arc<IoCompletion<(FixedBufMut, Result<usize>)>>,
+        FixedBufMut,
+        Result<usize>,
+    ),
+    WriteOrSync(Arc<IoCompletion<Result<()>>>, Result<()>),
+}
+
+impl ReadyCompletion {
+    fn from_error(op: InflightOp, err: ZulufsError) -> Self {
+        match op {
+            InflightOp::Read {
+                buf, completion, ..
+            } => Self::Read(completion, buf, Err(err)),
+            InflightOp::Write {
+                buf, completion, ..
+            } => {
+                // Release DMA pin BEFORE delivering error to caller.
+                drop(buf);
+                Self::WriteOrSync(completion, Err(err))
+            }
+            InflightOp::SyncData { completion, .. } => Self::WriteOrSync(completion, Err(err)),
+        }
+    }
+
+    fn deliver(self) {
+        match self {
+            Self::Read(completion, buf, res) => completion.complete((buf, res)),
+            Self::WriteOrSync(completion, res) => completion.complete(res),
+        }
+    }
+}
+
+struct LocalUringState {
+    ring: Option<IoUring>,
+    inflight: HashMap<u64, InflightOp>,
+    pending_ops: VecDeque<InflightOp>,
+    next_op_id: u64,
+    fatal_error: Option<String>,
+    fatal_notify: Rc<Notify>,
+}
+
+impl LocalUringState {
+    fn new(ring: IoUring) -> Self {
+        Self {
+            ring: Some(ring),
+            inflight: HashMap::new(),
+            pending_ops: VecDeque::new(),
+            next_op_id: 1,
+            fatal_error: None,
+            fatal_notify: Rc::new(Notify::new()),
+        }
+    }
+
+    fn alloc_op_id(&mut self) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        id
+    }
+
+    #[inline]
+    fn unsubmitted_sqe_len(&mut self) -> usize {
+        self.ring.as_mut().map_or(0, |r| r.submission().len())
+    }
+
+    #[inline]
+    fn has_unsubmitted_sqes(&mut self) -> bool {
+        self.unsubmitted_sqe_len() > 0
+    }
+
+    fn record_fatal_error(&mut self, msg: String, ready_out: &mut Vec<ReadyCompletion>) {
+        tracing::error!(error = %msg, "local io_uring fatal error");
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(msg.clone());
+        }
+        while let Some(op) = self.pending_ops.pop_front() {
+            ready_out.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::other(msg.clone())),
+            ));
+        }
+        self.fatal_notify.notify_one();
+    }
+
+    fn push_pending_to_sq(&mut self, ready_out: &mut Vec<ReadyCompletion>) -> (bool, usize) {
+        let mut submitted_any = false;
+        let mut reaped_total = 0usize;
+        while let Some(mut op) = self.pending_ops.pop_front() {
+            if let Some(ref reason) = self.fatal_error {
+                ready_out.push(ReadyCompletion::from_error(
+                    op,
+                    ZulufsError::Io(std::io::Error::other(reason.clone())),
+                ));
+                continue;
+            }
+            if self.ring.is_none() {
+                ready_out.push(ReadyCompletion::from_error(
+                    op,
+                    ZulufsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "local io_uring reactor closed",
+                    )),
+                ));
+                continue;
+            }
+            let sq_full = self.ring.as_mut().is_some_and(|r| r.submission().is_full());
+            if sq_full {
+                reaped_total += self.submit_ring(ready_out);
+                if let Some(ref reason) = self.fatal_error {
+                    ready_out.push(ReadyCompletion::from_error(
+                        op,
+                        ZulufsError::Io(std::io::Error::other(reason.clone())),
+                    ));
+                    break;
+                }
+                if self.ring.as_mut().is_none_or(|r| r.submission().is_full()) {
+                    self.pending_ops.push_front(op);
+                    break;
+                }
+            }
+            let op_id = self.alloc_op_id();
+            let sqe = build_sqe(op_id, &mut op);
+            // SAFETY: `op` (owning `Arc<File>`, `FixedBufMut`, or DMA-pinned `FixedBufSlice`)
+            // stays inside `self.inflight` until its matching CQE completes, and `LocalUringReactor`
+            // unregisters fixed buffers and closes `IoUring` BEFORE dropping `_pool`.
+            let pushed = unsafe {
+                self.ring
+                    .as_mut()
+                    .expect("ring checked live above")
+                    .submission()
+                    .push(&sqe)
+            };
+            match pushed {
+                Ok(()) => {
+                    self.inflight.insert(op_id, op);
+                    submitted_any = true;
+                }
+                Err(_) => {
+                    self.pending_ops.push_front(op);
+                    break;
+                }
+            }
+        }
+        (submitted_any, reaped_total)
+    }
+
+    fn submit_ring(&mut self, ready_out: &mut Vec<ReadyCompletion>) -> usize {
+        if self.fatal_error.is_some() {
+            return 0;
+        }
+        let mut total_reaped = 0usize;
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..8 {
+            let submit_res = match self.ring.as_mut() {
+                Some(ring) => ring.submit(),
+                None => return total_reaped,
+            };
+            match submit_res {
+                Ok(_) => {
+                    if !self.has_unsubmitted_sqes() {
+                        return total_reaped;
+                    }
+                    // Partial batch submit left remaining SQEs; drain CQEs to relieve kernel
+                    // backpressure and retry submitting the remainder.
+                    total_reaped += self.reap_cqes_only(ready_out);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {
+                    if attempt == 7 {
+                        self.record_fatal_error(
+                            format!("local io_uring submit repeatedly interrupted: {err}"),
+                            ready_out,
+                        );
+                        return total_reaped;
+                    }
+                    last_err = Some(err);
+                }
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN)) => {
+                    // Drain CQEs without recursing into `submit_ring` to relieve CQ pressure.
+                    let reaped = self.reap_cqes_only(ready_out);
+                    total_reaped += reaped;
+                    last_err = Some(err);
+                    if reaped == 0 && attempt >= 1 {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    self.record_fatal_error(
+                        format!("local io_uring submit failed: {err}"),
+                        ready_out,
+                    );
+                    return total_reaped;
+                }
+            }
+        }
+        // If unsubmitted SQEs remain after all retry attempts and no already-submitted kernel ops
+        // exist to wake `AsyncFd`, fail fast so callers and worker shutdown cannot deadlock.
+        if self.has_unsubmitted_sqes() && self.inflight.len() <= self.unsubmitted_sqe_len() {
+            let detail = match last_err {
+                Some(err) => format!("local io_uring submit stalled with {err}"),
+                None => {
+                    "local io_uring submit left unsubmitted SQEs with no in-flight ops".to_owned()
+                }
+            };
+            self.record_fatal_error(detail, ready_out);
+        }
+        total_reaped
+    }
+
+    fn enqueue_and_submit(&mut self, op: InflightOp, ready_out: &mut Vec<ReadyCompletion>) {
+        if let Some(ref reason) = self.fatal_error {
+            ready_out.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::other(reason.clone())),
+            ));
+            return;
+        }
+        if self.ring.is_none() {
+            ready_out.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "local io_uring reactor closed",
+                )),
+            ));
+            return;
+        }
+        self.pending_ops.push_back(op);
+        let (pushed, _) = self.push_pending_to_sq(ready_out);
+        if pushed || self.has_unsubmitted_sqes() {
+            let _ = self.submit_ring(ready_out);
+        }
+        let _ = self.reap_completions(ready_out);
+    }
+
+    /// Reaps ready CQEs from the completion ring without triggering recursive `submit_ring` calls.
+    fn reap_cqes_only(&mut self, ready_out: &mut Vec<ReadyCompletion>) -> usize {
+        let mut cqes = Vec::new();
+        if let Some(ring) = self.ring.as_mut() {
+            let mut cq = ring.completion();
+            for cqe in &mut cq {
+                cqes.push((cqe.user_data(), cqe.result()));
+            }
+        }
+        if cqes.is_empty() {
+            return 0;
+        }
+
+        let count = cqes.len();
+        for (op_id, result) in cqes {
+            let Some(op) = self.inflight.remove(&op_id) else {
+                continue;
+            };
+
+            if result < 0 {
+                let os_err = std::io::Error::from_raw_os_error(-result);
+                if os_err.kind() == std::io::ErrorKind::Interrupted {
+                    self.pending_ops.push_front(op);
+                    continue;
+                }
+                ready_out.push(ReadyCompletion::from_error(op, ZulufsError::Io(os_err)));
+                continue;
+            }
+
+            match op {
+                InflightOp::Read {
+                    file,
+                    file_offset,
+                    buf,
+                    total_len,
+                    mut done,
+                    buf_index,
+                    completion,
+                } => {
+                    let n = result as usize;
+                    done += n;
+                    if n == 0 || done >= total_len {
+                        ready_out.push(ReadyCompletion::Read(completion, buf, Ok(done)));
+                    } else {
+                        self.pending_ops.push_front(InflightOp::Read {
+                            file,
+                            file_offset,
+                            buf,
+                            total_len,
+                            done,
+                            buf_index,
+                            completion,
+                        });
+                    }
+                }
+                InflightOp::Write {
+                    file,
+                    file_offset,
+                    buf,
+                    total_len,
+                    mut done,
+                    buf_index,
+                    completion,
+                } => {
+                    let n = result as usize;
+                    if n == 0 {
+                        drop(buf);
+                        ready_out.push(ReadyCompletion::WriteOrSync(
+                            completion,
+                            Err(ZulufsError::Io(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "io_uring WriteFixed returned 0 bytes",
+                            ))),
+                        ));
+                    } else {
+                        done += n;
+                        if done >= total_len {
+                            drop(buf);
+                            ready_out.push(ReadyCompletion::WriteOrSync(completion, Ok(())));
+                        } else {
+                            self.pending_ops.push_front(InflightOp::Write {
+                                file,
+                                file_offset,
+                                buf,
+                                total_len,
+                                done,
+                                buf_index,
+                                completion,
+                            });
+                        }
+                    }
+                }
+                InflightOp::SyncData { completion, .. } => {
+                    ready_out.push(ReadyCompletion::WriteOrSync(completion, Ok(())));
+                }
+            }
+        }
+        count
+    }
+
+    fn reap_completions(&mut self, ready_out: &mut Vec<ReadyCompletion>) -> usize {
+        let mut count = self.reap_cqes_only(ready_out);
+        if self
+            .ring
+            .as_mut()
+            .is_some_and(|r| r.submission().cq_overflow())
+        {
+            count += self.submit_ring(ready_out);
+            count += self.reap_cqes_only(ready_out);
+        }
+        while self.fatal_error.is_none() {
+            let (pushed, push_reaped) = self.push_pending_to_sq(ready_out);
+            count += push_reaped;
+            let prev_unsubmitted = self.unsubmitted_sqe_len();
+            if !pushed && prev_unsubmitted == 0 {
+                break;
+            }
+            let submit_reaped = self.submit_ring(ready_out);
+            let post_reaped = self.reap_cqes_only(ready_out);
+            count += submit_reaped + post_reaped;
+            if self.fatal_error.is_some() {
+                break;
+            }
+            // Stop looping if unsubmitted SQEs made no forward progress and no CQEs were
+            // drained; remaining already-submitted in-flight ops will wake `AsyncFd`.
+            if self.has_unsubmitted_sqes()
+                && self.unsubmitted_sqe_len() >= prev_unsubmitted
+                && push_reaped == 0
+                && submit_reaped == 0
+                && post_reaped == 0
+            {
+                break;
+            }
+        }
+        count
+    }
+
+    fn drain_for_shutdown(&mut self, ready_out: &mut Vec<ReadyCompletion>) {
+        // Flush any queued pending ops and drain all in-flight kernel CQEs before unregistering.
+        while (!self.inflight.is_empty() || !self.pending_ops.is_empty())
+            && self.fatal_error.is_none()
+        {
+            let _ = self.push_pending_to_sq(ready_out);
+            let _ = self.reap_completions(ready_out);
+            if self.inflight.is_empty() && self.pending_ops.is_empty() {
+                break;
+            }
+            if self.fatal_error.is_some() {
+                break;
+            }
+            let Some(ring) = self.ring.as_mut() else {
+                break;
+            };
+            match ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let msg = format!("local io_uring shutdown drain failed: {err}");
+                    tracing::error!(error = %err, "local io_uring shutdown drain failed");
+                    self.fatal_error = Some(msg);
+                    break;
+                }
+            }
+            let _ = self.reap_completions(ready_out);
+        }
+
+        if let Some(ring) = self.ring.as_ref() {
+            let _ = ring.submitter().unregister_buffers();
+        }
+    }
+
+    fn close_ring_and_fail_remaining(&mut self, ready_out: &mut Vec<ReadyCompletion>) {
+        // CRITICAL SAFETY INVARIANT: Drop `IoUring` BEFORE returning/failing any leftover
+        // `inflight` buffers so kernel DMA can never write into reused `AlignedBufferPool` slots.
+        drop(self.ring.take());
+        let reason = self
+            .fatal_error
+            .clone()
+            .unwrap_or_else(|| "local io_uring reactor shut down".to_owned());
+        for (_, op) in self.inflight.drain() {
+            ready_out.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::other(reason.clone())),
+            ));
+        }
+        while let Some(op) = self.pending_ops.pop_front() {
+            ready_out.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::other(reason.clone())),
+            ));
+        }
+    }
+}
+
+struct LocalUringDriverInner {
+    ring_id: u64,
+    owner_thread: ThreadId,
+    pool: AlignedBufferPool,
+    bound_partition: Option<u16>,
+    registered_bytes: usize,
+    registered_iovec_count: usize,
+    cross_tx: mpsc::UnboundedSender<InflightOp>,
+}
+
+/// Cloneable handle to a per-worker thread-local Linux `io_uring` `FixedBuffers` reactor.
+///
+/// Submissions originating on the owning pinned worker thread bypass all mutexes, condvars,
+/// and cross-thread channels by pushing SQEs directly into the thread-local `IoUring`.
+/// Submissions from any other thread (e.g. cold scrubber segment opens) safely forward via
+/// an unbounded channel onto the owning worker thread.
+#[derive(Clone)]
+pub struct LocalUringDriver {
+    inner: Arc<LocalUringDriverInner>,
+}
+
+impl LocalUringDriver {
+    /// Returns the partition-scoped [`AlignedBufferPool`] registered with this worker's ring.
+    #[inline]
+    pub fn pool(&self) -> &AlignedBufferPool {
+        &self.inner.pool
+    }
+
+    /// Total bytes pinned via `IORING_REGISTER_BUFFERS` on this worker's ring.
+    #[inline]
+    pub fn registered_bytes(&self) -> usize {
+        self.inner.registered_bytes
+    }
+
+    /// Number of `SuperRegion` `iovec` entries registered on this worker's ring.
+    #[inline]
+    pub fn registered_iovec_count(&self) -> usize {
+        self.inner.registered_iovec_count
+    }
+
+    fn dispatch_op(&self, op: InflightOp) {
+        if std::thread::current().id() == self.inner.owner_thread
+            && let Some(local) = lookup_local_uring(self.inner.ring_id)
+        {
+            let mut ready = Vec::new();
+            local.borrow_mut().enqueue_and_submit(op, &mut ready);
+            for item in ready {
+                item.deliver();
+            }
+            return;
+        }
+        if let Err(mpsc::error::SendError(op)) = self.inner.cross_tx.send(op) {
+            complete_with_error(
+                op,
+                ZulufsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "per-worker local io_uring reactor has shut down",
+                )),
+            );
+        }
+    }
+
+    pub(crate) fn submit_read(
+        &self,
+        file: Arc<File>,
+        file_offset: u64,
+        buf: FixedBufMut,
+        len: usize,
+    ) -> ReadFixedFuture {
+        let buf_index = match resolve_fixed_buf_index(
+            &self.inner.pool,
+            self.inner.bound_partition,
+            buf.pool_id(),
+            buf.super_region_id(),
+            buf.partition_id(),
+            buf.partition_buf_index(),
+            "FixedBufMut",
+        ) {
+            Ok(idx) => idx,
+            Err(err) => return ReadFixedFuture::ready(buf, Err(err)),
+        };
+        let completion = IoCompletion::new();
+        self.dispatch_op(InflightOp::Read {
+            file,
+            file_offset,
+            buf,
+            total_len: len,
+            done: 0,
+            buf_index,
+            completion: Arc::clone(&completion),
+        });
+        ReadFixedFuture::pending(completion)
+    }
+
+    pub(crate) fn submit_write(
+        &self,
+        file: Arc<File>,
+        file_offset: u64,
+        buf: FixedBufSlice,
+        len: usize,
+    ) -> WriteFixedFuture {
+        let buf_index = match resolve_fixed_buf_index(
+            &self.inner.pool,
+            self.inner.bound_partition,
+            buf.pool_id(),
+            buf.super_region_id(),
+            buf.partition_id(),
+            buf.partition_buf_index(),
+            "FixedBufSlice",
+        ) {
+            Ok(idx) => idx,
+            Err(err) => return WriteFixedFuture::ready(Err(err)),
+        };
+        let completion = IoCompletion::new();
+        self.dispatch_op(InflightOp::Write {
+            file,
+            file_offset,
+            buf,
+            total_len: len,
+            done: 0,
+            buf_index,
+            completion: Arc::clone(&completion),
+        });
+        WriteFixedFuture::pending(completion)
+    }
+
+    pub(crate) fn submit_sync(&self, file: Arc<File>) -> SyncDataFuture {
+        let completion = IoCompletion::new();
+        self.dispatch_op(InflightOp::SyncData {
+            file,
+            completion: Arc::clone(&completion),
+        });
+        SyncDataFuture::pending(completion)
+    }
+}
+
+/// Thread-local (`!Send`, `!Sync`) reactor driving one pinned slice worker's `io_uring` ring.
+pub struct LocalUringReactor {
+    ring_id: u64,
+    shut_down: bool,
+    /// Dropped FIRST so `AsyncFd` deregisters from epoll while `IoUring` fd is still open.
+    async_fd: Option<AsyncFd<RingFd>>,
+    /// Dropped SECOND after draining CQEs and calling `unregister_buffers()`.
+    state: Rc<RefCell<LocalUringState>>,
+    cross_rx: mpsc::UnboundedReceiver<InflightOp>,
+    /// Dropped LAST so registered `SuperRegion` mappings remain live throughout `IoUring` life.
+    _pool: AlignedBufferPool,
+}
+
+impl LocalUringReactor {
+    /// Drives CQE reaping and cold cross-thread submissions on the owning worker's `LocalSet`
+    /// until `shutdown_rx` resolves, then drains CQEs and unregisters fixed buffers cleanly.
+    pub async fn run_until_shutdown(mut self, mut shutdown_rx: oneshot::Receiver<()>) {
+        let fatal_notify = Rc::clone(&self.state.borrow().fatal_notify);
+        loop {
+            if self.state.borrow().fatal_error.is_some() {
+                break;
+            }
+            let Some(ref async_fd) = self.async_fd else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => {
+                    break;
+                }
+                _ = fatal_notify.notified() => {
+                    break;
+                }
+                readable = async_fd.readable() => {
+                    match readable {
+                        Ok(mut guard) => {
+                            guard.clear_ready();
+                            loop {
+                                let mut ready = Vec::new();
+                                let reaped = self.state.borrow_mut().reap_completions(&mut ready);
+                                for item in ready {
+                                    item.deliver();
+                                }
+                                if reaped == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "local io_uring AsyncFd readable failed");
+                            break;
+                        }
+                    }
+                }
+                maybe_op = self.cross_rx.recv() => {
+                    match maybe_op {
+                        Some(op) => {
+                            let mut ready = Vec::new();
+                            self.state.borrow_mut().enqueue_and_submit(op, &mut ready);
+                            for item in ready {
+                                item.deliver();
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.finish_shutdown();
+    }
+
+    fn finish_shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        unregister_local_uring(self.ring_id);
+        self.cross_rx.close();
+
+        let mut ready = Vec::new();
+        self.state.borrow_mut().drain_for_shutdown(&mut ready);
+
+        // Deregister epoll BEFORE closing the `io_uring` fd!
+        drop(self.async_fd.take());
+
+        self.state
+            .borrow_mut()
+            .close_ring_and_fail_remaining(&mut ready);
+
+        while let Ok(op) = self.cross_rx.try_recv() {
+            ready.push(ReadyCompletion::from_error(
+                op,
+                ZulufsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "local io_uring reactor shut down",
+                )),
+            ));
+        }
+
+        for item in ready {
+            item.deliver();
+        }
+    }
+}
+
+impl Drop for LocalUringReactor {
+    fn drop(&mut self) {
+        self.finish_shutdown();
+    }
+}
+
+fn finish_local_uring_setup(
+    ring: IoUring,
+    pool: &AlignedBufferPool,
+    bound_partition: Option<u16>,
+    registered_bytes: usize,
+    registered_iovec_count: usize,
+) -> Result<(LocalUringDriver, LocalUringReactor)> {
+    // SAFETY: `ring.as_raw_fd()` is a live, open `io_uring` file descriptor owned by
+    // `LocalUringState`, and `LocalUringReactor` strictly drops `async_fd` BEFORE closing `ring`.
+    let async_fd =
+        unsafe { AsyncFd::register_with_interest(RingFd(ring.as_raw_fd()), Interest::READABLE) }
+            .map_err(|err| ZulufsError::Io(err.into_parts().1))?;
+    let ring_id = NEXT_LOCAL_RING_ID.fetch_add(1, Ordering::Relaxed);
+    let state = Rc::new(RefCell::new(LocalUringState::new(ring)));
+    register_local_uring(ring_id, Rc::clone(&state));
+
+    let (cross_tx, cross_rx) = mpsc::unbounded_channel();
+    let driver = LocalUringDriver {
+        inner: Arc::new(LocalUringDriverInner {
+            ring_id,
+            owner_thread: std::thread::current().id(),
+            pool: pool.clone(),
+            bound_partition,
+            registered_bytes,
+            registered_iovec_count,
+            cross_tx,
+        }),
+    };
+    let reactor = LocalUringReactor {
+        ring_id,
+        shut_down: false,
+        async_fd: Some(async_fd),
+        state,
+        cross_rx,
+        _pool: pool.clone(),
+    };
+    Ok((driver, reactor))
+}
+
+/// Creates a per-worker thread-local `io_uring` `FixedBuffers` ring on the calling worker thread.
+///
+/// MUST be invoked inside the worker thread's `current_thread` Tokio runtime so `AsyncFd`
+/// registers directly with that worker's epoll reactor.
+pub fn create_local_uring(
+    pool: &AlignedBufferPool,
+    config: UringDriverConfig,
+) -> Result<(LocalUringDriver, LocalUringReactor)> {
+    if config.ring_entries < 8 || !config.ring_entries.is_power_of_two() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ring_entries ({}) must be a power of two >= 8",
+            config.ring_entries
+        )));
+    }
+
+    let ring = IoUring::new(config.ring_entries)?;
+    let iovecs = pool.registered_iovecs();
+    let registered_bytes = pool.registered_bytes();
+    let registered_iovec_count = iovecs.len();
+    let bound_partition = pool.bound_partition().map(|p| p as u16);
+    // SAFETY: `iovecs` point to `SuperRegion` anonymous `mmap` allocations owned by `pool`.
+    // `LocalUringReactor` retains `_pool` as its final field and drains CQEs, unregisters buffers,
+    // and drops `IoUring` before `_pool` drops.
+    unsafe {
+        ring.submitter().register_buffers(&iovecs)?;
+    }
+
+    finish_local_uring_setup(
+        ring,
+        pool,
+        bound_partition,
+        registered_bytes,
+        registered_iovec_count,
+    )
+}
+
+/// Like [`create_local_uring`], but wraps `io_uring_setup` / `IORING_REGISTER_BUFFERS` failures
+/// into an actionable [`ZulufsError::UringUnavailable`] diagnostic reporting `RLIMIT_MEMLOCK` /
+/// `CAP_IPC_LOCK` / seccomp and the `--portable-io` fallback flag.
+pub fn create_local_uring_diagnosed(
+    pool: &AlignedBufferPool,
+    config: UringDriverConfig,
+    total_memlock_bytes: usize,
+    workers: usize,
+) -> Result<(LocalUringDriver, LocalUringReactor)> {
+    if config.ring_entries < 8 || !config.ring_entries.is_power_of_two() {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ring_entries ({}) must be a power of two >= 8",
+            config.ring_entries
+        )));
+    }
+
+    let ring = IoUring::new(config.ring_entries).map_err(|err| {
+        diagnose_uring_error(
+            UringSetupStage::RingCreate,
+            err.raw_os_error(),
+            &err.to_string(),
+            total_memlock_bytes,
+            workers,
+        )
+    })?;
+    let iovecs = pool.registered_iovecs();
+    let registered_bytes = pool.registered_bytes();
+    let registered_iovec_count = iovecs.len();
+    let bound_partition = pool.bound_partition().map(|p| p as u16);
+    // SAFETY: `iovecs` point to `SuperRegion` anonymous `mmap` allocations owned by `pool`.
+    // `LocalUringReactor` retains `_pool` as its final field and drains CQEs, unregisters buffers,
+    // and drops `IoUring` before `_pool` drops.
+    if let Err(err) = unsafe { ring.submitter().register_buffers(&iovecs) } {
+        return Err(diagnose_uring_error(
+            UringSetupStage::RegisterBuffers,
+            err.raw_os_error(),
+            &err.to_string(),
+            total_memlock_bytes,
+            workers,
+        ));
+    }
+
+    finish_local_uring_setup(
+        ring,
+        pool,
+        bound_partition,
+        registered_bytes,
+        registered_iovec_count,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -820,5 +1737,117 @@ mod tests {
             shared_weak.upgrade().is_none(),
             "UringShared leaked: reactor thread did not exit on Drop"
         );
+    }
+
+    #[test]
+    fn local_uring_partitioned_workers_keep_1x_memlock_and_reject_cross_partition_buffers() {
+        let dir = tempdir().expect("tempdir");
+        // Total pool = 4 MiB (2 base pages) split across 2 workers -> 2 MiB per ring, 4 MiB 1x total,
+        // fitting well inside unprivileged Linux runners' default 8 MiB RLIMIT_MEMLOCK.
+        let small_quotas = ChannelQuotas {
+            client_hop1_pages: 1,
+            chain_hop2_pages: 0,
+            tail_hop3_pages: 0,
+            read_staging_pages: 1,
+            admin_bg_pages: 0,
+        };
+        let pool = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 4 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(small_quotas),
+            },
+            2,
+        )
+        .expect("create 2-way partitioned pool");
+        assert_eq!(pool.total_bytes(), 4 * 1024 * 1024);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current_thread runtime");
+        let local = tokio::task::LocalSet::new();
+
+        local.block_on(&rt, async move {
+            let p0 = pool.partition_handle(0).unwrap();
+            let p1 = pool.partition_handle(1).unwrap();
+            let (drv0, reactor0) = match create_local_uring(&p0, UringDriverConfig::default()) {
+                Ok(pair) => pair,
+                Err(ZulufsError::Io(err))
+                    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) =>
+                {
+                    return;
+                }
+                Err(err) => panic!("unexpected create_local_uring(0) error: {err:?}"),
+            };
+            let (drv1, reactor1) = match create_local_uring(&p1, UringDriverConfig::default()) {
+                Ok(pair) => pair,
+                Err(ZulufsError::Io(err))
+                    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) =>
+                {
+                    return;
+                }
+                Err(err) => panic!("unexpected create_local_uring(1) error: {err:?}"),
+            };
+
+            // Verify 1x aggregate pinned memory across both worker rings.
+            assert_eq!(drv0.registered_bytes(), 2 * 1024 * 1024);
+            assert_eq!(drv1.registered_bytes(), 2 * 1024 * 1024);
+            assert_eq!(
+                drv0.registered_bytes() + drv1.registered_bytes(),
+                pool.total_bytes()
+            );
+
+            let (stop0_tx, stop0_rx) = oneshot::channel();
+            let (stop1_tx, stop1_rx) = oneshot::channel();
+            let r0_task = tokio::task::spawn_local(reactor0.run_until_shutdown(stop0_rx));
+            let r1_task = tokio::task::spawn_local(reactor1.run_until_shutdown(stop1_rx));
+
+            let driver0 = IoDriver::LocalLinuxUring(drv0);
+            let path0 = dir.path().join("local_uring_w0.dat");
+            let file0 = driver0
+                .open_segment(&path0, 64 * 1024, true)
+                .or_else(|_| driver0.open_segment(&path0, 64 * 1024, false))
+                .expect("open segment on worker 0");
+
+            let mut wbuf = p0.alloc(HopChannel::ClientHop1, BufClass::Size16K).unwrap();
+            wbuf[..4096].fill(0xA5);
+            let wslice = wbuf.freeze_len(4096).unwrap();
+            file0.write_fixed(0, &wslice, 4096).await.unwrap();
+            file0.sync_data().await.unwrap();
+            drop(wslice);
+
+            // A buffer from partition 1 MUST be rejected by worker 0's ring!
+            let wrong_buf = p1
+                .alloc(HopChannel::ReadStaging, BufClass::Size16K)
+                .unwrap();
+            let (wrong_buf, wrong_res) = file0.read_fixed(0, wrong_buf, 4096).await;
+            assert!(matches!(wrong_res, Err(ZulufsError::InvalidArgument(_))));
+            drop(wrong_buf);
+
+            // Reading with partition 0's buffer succeeds cleanly.
+            let rbuf = p0
+                .alloc(HopChannel::ReadStaging, BufClass::Size16K)
+                .unwrap();
+            let (rbuf, rres) = file0.read_fixed(0, rbuf, 4096).await;
+            assert_eq!(rres.unwrap(), 4096);
+            assert!(rbuf[..4096].iter().all(|&b| b == 0xA5));
+            drop(rbuf);
+
+            // Forgotten in-flight ReadFixedFuture must drain cleanly on reactor shutdown.
+            let forgotten = p0
+                .alloc(HopChannel::ReadStaging, BufClass::Size16K)
+                .unwrap();
+            std::mem::forget(file0.read_fixed(0, forgotten, 4096));
+
+            drop(file0);
+            drop(driver0);
+            drop(drv1);
+            let _ = stop0_tx.send(());
+            let _ = stop1_tx.send(());
+            r0_task.await.unwrap();
+            r1_task.await.unwrap();
+        });
     }
 }
