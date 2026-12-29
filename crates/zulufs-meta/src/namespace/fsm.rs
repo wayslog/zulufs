@@ -62,6 +62,8 @@ pub struct NamespaceFsm {
     pub(crate) trash_index: RwLock<TrashIndexState>,
     pub(crate) pending_trash_ops: Mutex<Vec<PendingTrashIndexOp>>,
     pub(crate) dir_dentry_counts: RwLock<HashMap<InodeId, u64>>,
+    pub(crate) dir_mutation_seqs: RwLock<HashMap<InodeId, u64>>,
+    pub(crate) reload_gen: AtomicU64,
     pub(crate) total_dentries: AtomicU64,
     pub(crate) pending_dir_counts: Mutex<Vec<(InodeId, Option<u64>)>>,
     pub(crate) split_candidates: Mutex<BTreeSet<InodeId>>,
@@ -79,6 +81,8 @@ impl NamespaceFsm {
             trash_index: RwLock::new(TrashIndexState::default()),
             pending_trash_ops: Mutex::new(Vec::new()),
             dir_dentry_counts: RwLock::new(HashMap::new()),
+            dir_mutation_seqs: RwLock::new(HashMap::new()),
+            reload_gen: AtomicU64::new(0),
             total_dentries: AtomicU64::new(0),
             pending_dir_counts: Mutex::new(Vec::new()),
             split_candidates: Mutex::new(BTreeSet::new()),
@@ -153,6 +157,18 @@ impl NamespaceFsm {
 
     pub(crate) fn requeue_split_candidate(&self, dir_ino: InodeId) {
         self.split_candidates.lock().insert(dir_ino);
+    }
+
+    pub(crate) fn dir_mutation_seq(&self, dir_ino: InodeId) -> u64 {
+        self.dir_mutation_seqs
+            .read()
+            .get(&dir_ino)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn reload_generation(&self) -> u64 {
+        self.reload_gen.load(Ordering::Acquire)
     }
 
     pub(crate) async fn load_counters<K: KvEngine>(
@@ -1064,12 +1080,42 @@ impl NamespaceFsm {
                 active_shard_count,
             } => apply_allocate_quota_grant(kv, cfs, batch, req, active_shard_count).await,
             NamespaceCmd::InstallQuotaGrant(resp) => {
-                apply_install_quota_grant(self, kv, cfs, batch, resp, &[]).await
+                apply_install_quota_grant(self, kv, cfs, batch, resp, &[], &[], &[]).await
             }
             NamespaceCmd::InstallQuotaGrantConfirmed {
                 resp,
                 confirmed_grant_ids,
-            } => apply_install_quota_grant(self, kv, cfs, batch, resp, &confirmed_grant_ids).await,
+            } => {
+                apply_install_quota_grant(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    resp,
+                    &confirmed_grant_ids,
+                    &[],
+                    &[],
+                )
+                .await
+            }
+            NamespaceCmd::DetachDeletedQuotaRoot {
+                resp,
+                confirmed_grant_ids,
+                detach_inodes,
+                detach_dirs,
+            } => {
+                apply_install_quota_grant(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    resp,
+                    &confirmed_grant_ids,
+                    &detach_inodes,
+                    &detach_dirs,
+                )
+                .await
+            }
             NamespaceCmd::RecallQuotaGrant(req) => {
                 apply_recall_quota_grant(self, kv, cfs, batch, req).await
             }
@@ -1281,6 +1327,7 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
             let mut d_ops = self.pending_dir_counts.lock();
             if !d_ops.is_empty() {
                 let mut counts = self.dir_dentry_counts.write();
+                let mut mut_seqs = self.dir_mutation_seqs.write();
                 let mut total = self.total_dentries.load(Ordering::Acquire);
                 let mut notify_split = false;
                 let mut cands = self.split_candidates.lock();
@@ -1289,6 +1336,17 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                         Some(new_cnt) => {
                             let prev = counts.insert(ino, new_cnt).unwrap_or(0);
                             total = total.saturating_sub(prev).saturating_add(new_cnt);
+                            // Advance the monotonic per-directory positive mutation sequence on
+                            // growth (`new_cnt > prev`, e.g. `create` or batch install) and on
+                            // net-neutral directory mutations (`new_cnt == prev`, e.g. non-overwriting
+                            // intra-directory `rename` across partitions), while never decrementing
+                            // on `unlink` (`new_cnt < prev`) so sibling-partition unlinks cannot
+                            // suppress multi-partition auto-splits.
+                            if new_cnt >= prev {
+                                let delta_seq = (new_cnt - prev).max(1);
+                                let entry = mut_seqs.entry(ino).or_insert(0);
+                                *entry = entry.saturating_add(delta_seq);
+                            }
                             if self.config.split_threshold > 0
                                 && new_cnt >= self.config.split_threshold
                             {
@@ -1300,12 +1358,14 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                             if let Some(prev) = counts.remove(&ino) {
                                 total = total.saturating_sub(prev);
                             }
+                            mut_seqs.remove(&ino);
                             cands.remove(&ino);
                         }
                     }
                 }
                 self.total_dentries.store(total, Ordering::Release);
                 drop(cands);
+                drop(mut_seqs);
                 drop(counts);
                 if notify_split {
                     self.auto_split_notify.notify_one();
@@ -1342,6 +1402,20 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
             }
         }
         let has_cands = !split_cands.is_empty();
+        {
+            let mut seqs = self.dir_mutation_seqs.write();
+            let mut next_seqs = HashMap::with_capacity(dir_counts.len());
+            for (&ino, &cnt) in &dir_counts {
+                let bumped = seqs
+                    .get(&ino)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(cnt.max(1));
+                next_seqs.insert(ino, bumped);
+            }
+            *seqs = next_seqs;
+        }
+        self.reload_gen.fetch_add(1, Ordering::Release);
         *self.dir_dentry_counts.write() = dir_counts;
         self.total_dentries.store(total, Ordering::Release);
         *self.split_candidates.lock() = split_cands;

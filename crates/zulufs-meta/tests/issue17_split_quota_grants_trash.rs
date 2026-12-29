@@ -15370,3 +15370,1060 @@ async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_re
     srv_s1.shutdown().await;
     srv.shutdown().await;
 }
+
+/// Regression for Blocking 1:
+/// 1. `--trash-hours > 0`: `/qdir` on `Shard 0` has a `DirQuota` and is split/pre-sharded onto
+///    `Shard 1`. An open file `fh` on `Shard 1` is `unlink`ed into Trash (retaining
+///    `InodeAttr.quota_root_ino = Some(qdir)`), and `/qdir` is deleted via `rmdir("/qdir")`.
+///    Subsequent `SessionHeartbeat` (`reported_sizes`), `fsync` (`commit_write_barrier`),
+///    `ftruncate` (`truncate`), and `close_file` on `fh` MUST succeed with zero `EDQUOT`, keep
+///    `ClientSessionLease` healthy across `sweep_expired_sessions_once`, and leave ZERO zombie
+///    `b"KL/"`, `b"KQ/"`, `b"KG/"`, `b"KR/"`, or `b"KRR/"` keys after `purge_trash`.
+/// 2. A still-existing unquoted directory (`load_dir_quota == None`, `has_quota == false`) on
+///    `Shard 0` mirrors home-shard no-op quota semantics on remote shards without looping on
+///    `QUOTA_GRANT_NEEDED`, and a subsequent `SetDirQuota` on that directory advances
+///    `quota_epoch`, recalls remote shards, and enforces bounded `EDQUOT` limits immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_and_unquoted_remote_quota_grant_no_edquot_loop_healthy_lease_and_zero_zombie_keys()
+{
+    use zulufs_common::{RmdirReq, TruncateReq};
+    use zulufs_meta::namespace::types::encode_u64_key;
+
+    let kv = Arc::new(MemoryEngine::new());
+    let shards = vec![HomeShardId(0), HomeShardId(1)];
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        shards: shards.clone(),
+        namespace: NamespaceConfig {
+            home_shard: HomeShardId(0),
+            session_grace_ms: 1_200,
+            split_threshold: 0,
+            trash_retention_ms: 3_600_000,
+        },
+        background_sweep_interval: Duration::from_secs(3600),
+        ..MetaServerConfig::default()
+    };
+    let srv = MetaServer::start(cfg, Arc::clone(&kv))
+        .await
+        .expect("start MetaServer");
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    while !srv.placement().is_leader()
+        || !srv.namespace_shard(HomeShardId(0)).unwrap().is_leader()
+        || !srv.namespace_shard(HomeShardId(1)).unwrap().is_leader()
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+    let ep = srv.endpoint().as_str().to_owned();
+    for &sh in &shards {
+        srv.placement()
+            .register_shard(zulufs_common::PlacementRegisterShardReq {
+                shard_id: sh,
+                endpoints: vec![ep.clone()],
+            })
+            .await
+            .unwrap();
+    }
+
+    // --- Part 1: Deleted quota root (`/qdir`) with open file in Trash on remote `Shard 1` ---
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_deleted_grant".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 64_000,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qdir,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    // Create an untouched trashed sibling file `f_idle` (closed before `rmdir`) and an actively
+    // written open file `f_open` (`session_id = 5150, handle_id = 1`) on `Shard 1`.
+    let idle_attr = s1
+        .create(CreateReq {
+            parent: qdir,
+            name: "idle_trashed.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5150,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: idle_attr.inode_id,
+        session_id: 5150,
+        handle_id: 2,
+        write: true,
+        final_size: Some(2_048),
+        observed_truncate_seq: idle_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qdir,
+        name: "idle_trashed.bin".into(),
+    })
+    .await
+    .unwrap();
+
+    let open_attr = s1
+        .create(CreateReq {
+            parent: qdir,
+            name: "open_trashed.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5150,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(open_attr.quota_root_ino, Some(qdir));
+
+    // Unlink `open_trashed.bin` into Trash while `handle_id = 1` stays open, then `rmdir("/qdir")`!
+    s1.unlink(UnlinkReq {
+        parent: qdir,
+        name: "open_trashed.bin".into(),
+    })
+    .await
+    .unwrap();
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "qdir_deleted_grant".into(),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+
+    struct ClientCbStub;
+    impl zulufs_transport::RpcHandler for ClientCbStub {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == zulufs_common::RpcOpCode::ClientRevokeWriteBuffer as u16 {
+                    let req: zulufs_common::RevokeWriteBufferReq =
+                        zulufs_common::decode_compact(&payload)?;
+                    let resp = zulufs_common::RevokeWriteBufferResp {
+                        inode_id: req.inode_id,
+                        flushed_size: 12_288,
+                        observed_truncate_seq: 0,
+                    };
+                    Ok(bytes::Bytes::from(zulufs_common::encode_compact(&resp)?))
+                } else {
+                    let req: zulufs_common::FlushWriteBufferReq =
+                        zulufs_common::decode_compact(&payload)?;
+                    let resp = zulufs_common::FlushWriteBufferResp {
+                        inode_id: req.inode_id,
+                        flushed_size: 12_288,
+                        observed_truncate_seq: 0,
+                    };
+                    Ok(bytes::Bytes::from(zulufs_common::encode_compact(&resp)?))
+                }
+            })
+        }
+    }
+    let cb_tcp = zulufs_transport::TcpTransport::new();
+    let cb_ep = cb_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::new(ClientCbStub), None)
+        .await
+        .unwrap();
+
+    // 1) `SessionHeartbeat` reporting written size growth on `f_open` MUST succeed with zero
+    //    `EDQUOT` and keep `session_id = 5150`'s `ClientSessionLease` alive past `session_grace_ms`!
+    s1.session_heartbeat(SessionHeartbeatReq {
+        session_id: 5150,
+        heartbeat_seq: 1,
+        callback_endpoint: Some(cb_ep.as_str().to_owned()),
+        reported_sizes: vec![ReportedInodeSize {
+            inode_id: open_attr.inode_id,
+            size: 4_096,
+            observed_truncate_seq: open_attr.truncate_seq,
+        }],
+    })
+    .await
+    .expect("SessionHeartbeat on unlinked open file after rmdir(qdir) must not hit EDQUOT");
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    s1.session_heartbeat(SessionHeartbeatReq {
+        session_id: 5150,
+        heartbeat_seq: 2,
+        callback_endpoint: None,
+        reported_sizes: vec![ReportedInodeSize {
+            inode_id: open_attr.inode_id,
+            size: 8_192,
+            observed_truncate_seq: open_attr.truncate_seq,
+        }],
+    })
+    .await
+    .expect("second SessionHeartbeat must renew lease cleanly");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Total elapsed `1,400 ms > session_grace_ms (1,200 ms)`, yet renewed `700 ms` ago:
+    let evicted = s1.sweep_expired_sessions_once().await.unwrap();
+    assert_eq!(
+        evicted, 0,
+        "ClientSessionLease must remain healthy and un-evicted"
+    );
+    assert!(
+        kv.get(s1.cfs().state_cf, &encode_u64_key(b"Z/", 5150))
+            .await
+            .unwrap()
+            .is_none(),
+        "session 5150 must not have an eviction tombstone b\"Z/5150\""
+    );
+
+    // 2) `fsync` (`commit_write_barrier`), `ftruncate` (`truncate`), and `close_file` expanding size
+    //    MUST all succeed with zero `EDQUOT`!
+    let after_fsync = s1
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: open_attr.inode_id,
+            session_id: 5150,
+            min_size: 12_288,
+            observed_truncate_seq: open_attr.truncate_seq,
+        })
+        .await
+        .expect("fsync after rmdir(qdir) must not fail with EDQUOT");
+    assert_eq!(after_fsync.size, 12_288);
+
+    let after_trunc = s1
+        .truncate(TruncateReq {
+            inode_id: open_attr.inode_id,
+            new_size: 16_384,
+        })
+        .await
+        .expect("ftruncate after rmdir(qdir) must not fail with EDQUOT");
+    assert_eq!(after_trunc.size, 16_384);
+
+    s1.close_file(CloseFileReq {
+        inode_id: open_attr.inode_id,
+        session_id: 5150,
+        handle_id: 1,
+        write: true,
+        final_size: Some(20_480),
+        observed_truncate_seq: after_trunc.truncate_seq,
+    })
+    .await
+    .expect("close_file after rmdir(qdir) must not fail with EDQUOT");
+
+    // 3) Purge all Trash entries on `Shard 1` and drain outboxes: ZERO zombie `KL/`, `KQ/`, `KG/`,
+    //    `KR/`, or `KRR/` keys may remain on any shard!
+    let trash_items = s1.list_trash().await.unwrap().items;
+    assert_eq!(trash_items.len(), 2);
+    s1.purge_trash(PurgeTrashReq {
+        op_id: Some(trash_items[0].op_id),
+    })
+    .await
+    .unwrap();
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: u64::MAX / 2,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::PurgeTrash(PurgeTrashReq {
+                op_id: None,
+            }))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    for (label, ns) in [("Shard 0", &s0), ("Shard 1", &s1)] {
+        for prefix in [
+            &b"KL/"[..],
+            &b"KQ/"[..],
+            &b"KG/"[..],
+            &b"KR/"[..],
+            &b"KRR/"[..],
+        ] {
+            let leaked = kv.scan_prefix(ns.cfs().state_cf, prefix).await.unwrap();
+            assert!(
+                leaked.is_empty(),
+                "{label} leaked {} zombie key(s) under prefix {:?} after rmdir(qdir) + purge_trash",
+                leaked.len(),
+                std::str::from_utf8(prefix).unwrap_or("?")
+            );
+        }
+    }
+
+    // --- Part 2: Live unquoted directory (`has_quota == false`) followed by `SetDirQuota` ---
+    let live_plain = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "live_unquoted_then_quoted".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: live_plain,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    // Attach `quota_root_ino = Some(live_plain)` to `Shard 1`'s partition BEFORE any `SetDirQuota`
+    // has been configured on `live_plain` (`load_dir_quota == None` on `Shard 0`), then execute
+    // both `create` (+1 inode) and `commit_write_barrier` (+9,000 B) on `Shard 1`!
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ApplyOutboxOp(
+                ApplyOutboxOpReq {
+                    item: CrossShardOutboxItem {
+                        op_id: (99u64 << 48) | 1,
+                        target_shard: HomeShardId(1),
+                        op: CrossShardOutboxOp::SetPartitionQuotaRoot {
+                            dir_ino: live_plain,
+                            quota_root_ino: Some(live_plain),
+                        },
+                    },
+                    sender_acked_watermark: None,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let pre_file = s1
+        .create(CreateReq {
+            parent: live_plain,
+            name: "pre_quota.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5151,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("remote create on live unquoted directory must not loop on QUOTA_GRANT_NEEDED")
+        .attr;
+
+    // Expanding `pre_file` on `Shard 1` triggers `NsAcquireQuotaGrant` against `Shard 0` while
+    // `load_dir_quota(live_plain) == None` (`has_quota == false, quota_epoch >= 1`): MUST succeed
+    // cleanly without `QUOTA_GRANT_NEEDED` retry exhaustion!
+    let pre_grown = s1
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: pre_file.inode_id,
+            session_id: 5151,
+            min_size: 9_000,
+            observed_truncate_seq: pre_file.truncate_seq,
+        })
+        .await
+        .expect("remote write on live unquoted directory must mirror home no-op quota semantics");
+    assert_eq!(pre_grown.size, 9_000);
+    s1.close_file(CloseFileReq {
+        inode_id: pre_file.inode_id,
+        session_id: 5151,
+        handle_id: 1,
+        write: true,
+        final_size: Some(9_000),
+        observed_truncate_seq: pre_grown.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let st_unquoted = s1
+        .get_quota_grant_status(GetQuotaGrantStatusReq {
+            quota_root_ino: live_plain,
+        })
+        .await
+        .unwrap();
+    assert!(st_unquoted.initialized);
+    assert!(st_unquoted.quota_epoch >= 1);
+
+    // Now configure `SetDirQuota(max_bytes = 6_000, max_inodes = 2)` on `live_plain`:
+    // MUST bump `quota_epoch`, recall `Shard 1` out of `unquoted` mode, and strictly enforce
+    // `max_inodes = 2` and `max_bytes = 6_000` on new `Shard 1` writes!
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: live_plain,
+        max_bytes: 6_000,
+        max_inodes: 2,
+    })
+    .await
+    .unwrap();
+    let st_quoted = s1
+        .get_quota_grant_status(GetQuotaGrantStatusReq {
+            quota_root_ino: live_plain,
+        })
+        .await
+        .unwrap();
+    assert!(st_quoted.quota_epoch > st_unquoted.quota_epoch);
+
+    let qf1 = s1
+        .create(CreateReq {
+            parent: live_plain,
+            name: "post_q1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5151,
+            handle_id: 10,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: qf1.inode_id,
+        session_id: 5151,
+        handle_id: 10,
+        write: true,
+        final_size: Some(4_000),
+        observed_truncate_seq: qf1.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    let qf2 = s1
+        .create(CreateReq {
+            parent: live_plain,
+            name: "post_q2.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5151,
+            handle_id: 11,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let byte_overflow = s1
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: qf2.inode_id,
+            session_id: 5151,
+            min_size: 3_000, // `4_000 + 3_000 = 7_000 > 6_000`
+            observed_truncate_seq: qf2.truncate_seq,
+        })
+        .await
+        .expect_err("SetDirQuota after unquoted grant must enforce bounded max_bytes on Shard 1");
+    assert_eq!(byte_overflow.posix_error_kind(), PosixErrorKind::Edquot);
+
+    let inode_overflow = s1
+        .create(CreateReq {
+            parent: live_plain,
+            name: "post_q3.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5151,
+            handle_id: 12,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect_err("SetDirQuota after unquoted grant must enforce bounded max_inodes on Shard 1");
+    assert_eq!(inode_overflow.posix_error_kind(), PosixErrorKind::Edquot);
+
+    cb_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Regression for Important 2:
+/// When a shard owns `K_local = 2` disjoint partitions (`P_1 = [0..=16383]`, `P_2 = [32768..=49151]`)
+/// of a directory whose total `local_dentry_count >= split_threshold` while each individual
+/// partition is below `split_threshold`, `split_backoff` MUST gate on the monotonic per-directory
+/// positive mutation sequence rather than net `dm.local_dentry_count`:
+/// 1. Sibling `unlink`s in `P_2` paired with `create` in `P_1` crossing `split_threshold` trigger
+///    immediate auto-split even though net `local_dentry_count` decreased below the prior total.
+/// 2. Intra-directory `rename` from `P_2` into `P_1` crossing `split_threshold` triggers immediate
+///    auto-split even though net `local_dentry_count` changed by `0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_partition_split_backoff_not_suppressed_by_sibling_unlinks_or_intradir_renames() {
+    let split_threshold = 6u64;
+    let srv = start_manual_sweep_meta(&[0, 1], split_threshold, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    // --- Case 1: `P_2` `unlink`s + `P_1` `create` crossing `split_threshold` ---
+    let dir_mix = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "multipart_unlink_create".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir_mix,
+        shard_ids: vec![
+            HomeShardId(0), // P_1: [0..=16383]
+            HomeShardId(1), //      [16384..=32767]
+            HomeShardId(0), // P_2: [32768..=49151]
+            HomeShardId(1), //      [49152..=65535]
+        ],
+    })
+    .await
+    .unwrap();
+
+    let mut p1_names = Vec::new();
+    for i in 0..5usize {
+        let name = find_name_in_range("mix_p1", 100, 16_000, i);
+        s0.create(CreateReq {
+            parent: dir_mix,
+            name: name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6101,
+            handle_id: (i + 1) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+        p1_names.push(name);
+    }
+    let mut p2_names = Vec::new();
+    for i in 0..4usize {
+        let name = find_name_in_range("mix_p2", 33_000, 49_000, i);
+        s0.create(CreateReq {
+            parent: dir_mix,
+            name: name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6101,
+            handle_id: (100 + i) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+        p2_names.push(name);
+    }
+
+    // Wait briefly for any background `notify` pass and ensure `split_backoff` is armed at
+    // `(P_1 = 5, P_2 = 4, local_dentry_count = 9, needed_growth = 1)`.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(s0.run_auto_split_pass().await.unwrap(), 0);
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: dir_mix })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .len(),
+        4
+    );
+
+    // Unlink `3` entries from `P_2` (`local_dentry_count: 9 -> 6`), then create `1` entry in `P_1`
+    // (`P_1: 5 -> 6 == split_threshold`, while `local_dentry_count = 7 < 9 + 1 = 10`!).
+    for victim in p2_names.iter().take(3) {
+        s0.unlink(UnlinkReq {
+            parent: dir_mix,
+            name: victim.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    let trigger_p1 = find_name_in_range("mix_p1", 100, 16_000, 5);
+    s0.create(CreateReq {
+        parent: dir_mix,
+        name: trigger_p1.clone(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 6101,
+        handle_id: 200,
+        callback_endpoint: None,
+        expected_size: None,
+        alloc_view_id: 1,
+    })
+    .await
+    .unwrap();
+    p1_names.push(trigger_p1);
+
+    let split_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = s0.run_auto_split_pass().await.unwrap();
+        let _ = s0.run_outbox_delivery_pass().await.unwrap();
+        let dm = s0
+            .get_dir_meta(GetDirMetaReq { dir_ino: dir_mix })
+            .await
+            .unwrap()
+            .dir_meta;
+        if dm.partitions.len() == 5 {
+            break;
+        }
+        assert!(
+            Instant::now() < split_deadline,
+            "P_1 must immediately auto-split across threshold despite sibling P_2 unlinks (partitions={:?})",
+            dm.partitions
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify all `6` `P_1` files + `1` remaining `P_2` file remain routable across Shard 0 & Shard 1.
+    let dm_mix = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: dir_mix })
+        .await
+        .unwrap()
+        .dir_meta;
+    for name in p1_names.iter().chain(p2_names.iter().skip(3)) {
+        let owner = dm_mix
+            .shard_for_hash16(dir_name_hash16(name.as_bytes()))
+            .unwrap();
+        let ns = if owner == HomeShardId(0) { &s0 } else { &s1 };
+        ns.lookup(LookupReq {
+            parent: dir_mix,
+            name: name.clone(),
+        })
+        .await
+        .expect("all post-split dentries must resolve cleanly");
+    }
+
+    // --- Case 2: Intra-directory `rename` from `P_2` into `P_1` (`new_cnt == prev`) ---
+    let dir_ren = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "multipart_intradir_rename".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir_ren,
+        shard_ids: vec![
+            HomeShardId(0), // P_1: [0..=16383]
+            HomeShardId(1),
+            HomeShardId(0), // P_2: [32768..=49151]
+            HomeShardId(1),
+        ],
+    })
+    .await
+    .unwrap();
+
+    for i in 0..5usize {
+        s0.create(CreateReq {
+            parent: dir_ren,
+            name: find_name_in_range("ren_p1", 100, 16_000, i),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6102,
+            handle_id: (i + 1) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+    }
+    let mut ren_p2 = Vec::new();
+    for i in 0..3usize {
+        let name = find_name_in_range("ren_p2", 33_000, 49_000, i);
+        s0.create(CreateReq {
+            parent: dir_ren,
+            name: name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6102,
+            handle_id: (100 + i) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+        ren_p2.push(name);
+    }
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(s0.run_auto_split_pass().await.unwrap(), 0);
+
+    // Move 1 entry within `dir_ren` from `P_2` (`[32768..=49151]`) into `P_1` (`[0..=16383]`):
+    // `P_1` grows `5 -> 6 == split_threshold` while `dm.local_dentry_count` stays `8` (`delta = 0`)!
+    let moved_into_p1 = find_name_in_range("ren_into_p1", 100, 16_000, 99);
+    s0.rename(RenameReq {
+        src_parent: dir_ren,
+        src_name: ren_p2[0].clone(),
+        dst_parent: dir_ren,
+        dst_name: moved_into_p1.clone(),
+    })
+    .await
+    .unwrap();
+
+    let ren_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = s0.run_auto_split_pass().await.unwrap();
+        let _ = s0.run_outbox_delivery_pass().await.unwrap();
+        let dm = s0
+            .get_dir_meta(GetDirMetaReq { dir_ino: dir_ren })
+            .await
+            .unwrap()
+            .dir_meta;
+        if dm.partitions.len() == 5 {
+            let owner = dm
+                .shard_for_hash16(dir_name_hash16(moved_into_p1.as_bytes()))
+                .unwrap();
+            let ns = if owner == HomeShardId(0) { &s0 } else { &s1 };
+            ns.lookup(LookupReq {
+                parent: dir_ren,
+                name: moved_into_p1.clone(),
+            })
+            .await
+            .expect("renamed entry in split P_1 must resolve cleanly");
+            break;
+        }
+        assert!(
+            Instant::now() < ren_deadline,
+            "intra-directory rename pushing P_1 to split_threshold must immediately auto-split"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    srv.shutdown().await;
+}
+
+/// Regression for Minor–Important 3:
+/// When `run_auto_split_pass` drains multiple hot directories `[d1, d2, d3]` from
+/// `split_candidates` and transiently loses Raft leadership mid-pass (while processing `d1`),
+/// EVERY remaining directory in `candidates` (`d1`, `d2`, AND `d3`) MUST be requeued rather than
+/// breaking out after `d2` and silently dropping `d3`. Once the node regains leadership (with zero
+/// new foreground writes to `d1`, `d2`, or `d3`), `run_auto_split_pass` splits all 3 directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_split_pass_transient_leadership_loss_preserves_all_remaining_split_candidates() {
+    use std::sync::atomic::AtomicBool;
+
+    let p_srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 10,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: Vec::new(),
+            host_placement: true,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut p_members = BTreeMap::new();
+    p_members.insert(10u64, p_srv.endpoint().clone());
+    p_srv.initialize_cluster(p_members).await.unwrap();
+    while !p_srv.placement().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let placement_eps = vec![p_srv.endpoint().clone()];
+    let mk_s0_node = |nid: u64| {
+        let peps = placement_eps.clone();
+        async move {
+            MetaServer::start(
+                MetaServerConfig {
+                    node_id: nid,
+                    bind_addr: "127.0.0.1:0".into(),
+                    shards: vec![HomeShardId(0)],
+                    host_placement: false,
+                    placement_endpoints: peps,
+                    namespace: NamespaceConfig {
+                        home_shard: HomeShardId(0),
+                        session_grace_ms: 60_000,
+                        split_threshold: 4,
+                        trash_retention_ms: 0,
+                    },
+                    election_timeout_min_ms: 150,
+                    election_timeout_max_ms: 300,
+                    heartbeat_interval_ms: 50,
+                    background_sweep_interval: Duration::from_secs(3600),
+                    ..MetaServerConfig::default()
+                },
+                Arc::new(MemoryEngine::new()),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let n1 = mk_s0_node(1).await;
+    let n2 = mk_s0_node(2).await;
+    let n3 = mk_s0_node(3).await;
+    let mut s0_members = BTreeMap::new();
+    s0_members.insert(1u64, n1.endpoint().clone());
+    s0_members.insert(2u64, n2.endpoint().clone());
+    s0_members.insert(3u64, n3.endpoint().clone());
+    n1.initialize_cluster(s0_members).await.unwrap();
+
+    let s0_nodes = [Arc::clone(&n1), Arc::clone(&n2), Arc::clone(&n3)];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let leader_a_srv = loop {
+        if let Some(l) = s0_nodes
+            .iter()
+            .find(|n| n.namespace_shard(HomeShardId(0)).unwrap().is_leader())
+            .cloned()
+        {
+            break l;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Shard 0 leader election timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let follower_b_srv = s0_nodes
+        .iter()
+        .find(|n| n.node_id() != leader_a_srv.node_id())
+        .cloned()
+        .unwrap();
+    let follower_c_srv = s0_nodes
+        .iter()
+        .find(|n| n.node_id() != leader_a_srv.node_id() && n.node_id() != follower_b_srv.node_id())
+        .cloned()
+        .unwrap();
+    let leader_a = leader_a_srv.namespace_shard(HomeShardId(0)).unwrap();
+    let follower_b = follower_b_srv.namespace_shard(HomeShardId(0)).unwrap();
+    let follower_c = follower_c_srv.namespace_shard(HomeShardId(0)).unwrap();
+    follower_c.raft().runtime_config().elect(false);
+
+    leader_a.bootstrap_root().await.unwrap();
+    p_srv
+        .placement()
+        .register_shard(zulufs_common::PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![
+                n1.endpoint().as_str().to_owned(),
+                n2.endpoint().as_str().to_owned(),
+                n3.endpoint().as_str().to_owned(),
+            ],
+        })
+        .await
+        .unwrap();
+
+    // Populate 3 hot directories `[d1, d2, d3]` (`4` entries each `>= split_threshold = 4`)
+    // BEFORE registering `Shard 1` so all 3 directories sit queued in `leader_a`'s `split_candidates`.
+    let mut hot_dirs = Vec::new();
+    for d_idx in 0..3usize {
+        let dir_ino = leader_a
+            .mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name: format!("stepdown_cand_{d_idx}"),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id;
+        for f_idx in 0..4usize {
+            let fname = if f_idx < 2 {
+                find_name_in_range(&format!("lo_{d_idx}"), 100, 30_000, f_idx)
+            } else {
+                find_name_in_range(&format!("hi_{d_idx}"), 35_000, 65_000, f_idx)
+            };
+            leader_a
+                .create(CreateReq {
+                    parent: dir_ino,
+                    name: fname,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    session_id: 7200 + d_idx as u64,
+                    handle_id: (f_idx + 1) as u64,
+                    callback_endpoint: None,
+                    expected_size: None,
+                    alloc_view_id: 1,
+                })
+                .await
+                .unwrap();
+        }
+        hot_dirs.push(dir_ino);
+    }
+
+    // Let the initial `notify` wake finish (`other_shards.is_empty()` requeues all 3 with 200ms retry).
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    // Start `Shard 1` behind an RPC proxy that forces `leader_a` to lose Raft leadership to
+    // `follower_b` mid-pass when `NsGetShardLoad` fires for the very first candidate (`d1`)!
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 20,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: placement_eps,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut s1_members = BTreeMap::new();
+    s1_members.insert(20u64, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(s1_members).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    struct StepdownOnLoadProxy {
+        fwd_tcp: Arc<zulufs_transport::TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        leader_a: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+        follower_b: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+        trigger_stepdown_once: AtomicBool,
+    }
+    impl zulufs_transport::RpcHandler for StepdownOnLoadProxy {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == zulufs_common::RpcOpCode::NsGetShardLoad as u16
+                    && self.trigger_stepdown_once.swap(false, Ordering::SeqCst)
+                {
+                    self.leader_a.raft().runtime_config().heartbeat(false);
+                    self.leader_a.raft().runtime_config().elect(false);
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    let _ = self.follower_b.raft().trigger().elect().await;
+                    let step_deadline = Instant::now() + Duration::from_secs(5);
+                    while self.leader_a.is_leader() || !self.follower_b.is_leader() {
+                        assert!(
+                            Instant::now() < step_deadline,
+                            "timed out waiting for leader_a transient stepdown"
+                        );
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(3))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = zulufs_transport::TcpTransport::new();
+    let proxy = Arc::new(StepdownOnLoadProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        leader_a: Arc::clone(leader_a),
+        follower_b: Arc::clone(follower_b),
+        trigger_stepdown_once: AtomicBool::new(true),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    p_srv
+        .placement()
+        .register_shard(zulufs_common::PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    // Run `leader_a.run_auto_split_pass()`: during `d1`, `leader_a` steps down, requeues `d1` on
+    // `Err`, and MUST requeue BOTH `d2` AND `d3` via `if !self.is_leader() { ... continue; }`!
+    let executed_during_stepdown = leader_a.run_auto_split_pass().await.unwrap();
+    assert_eq!(executed_during_stepdown, 0);
+
+    // Re-elect `leader_a` without issuing ANY new foreground writes to `d1`, `d2`, or `d3`!
+    follower_b.raft().runtime_config().heartbeat(false);
+    follower_b.raft().runtime_config().elect(false);
+    leader_a.raft().runtime_config().heartbeat(true);
+    leader_a.raft().runtime_config().elect(true);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let _ = leader_a.raft().trigger().elect().await;
+    let reelect_deadline = Instant::now() + Duration::from_secs(5);
+    while !leader_a.is_leader() {
+        assert!(
+            Instant::now() < reelect_deadline,
+            "timed out waiting for leader_a re-election"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(240)).await;
+
+    let executed_after_reelect = leader_a.run_auto_split_pass().await.unwrap();
+    assert_eq!(
+        executed_after_reelect, 3,
+        "all 3 queued split_candidates [d1, d2, d3] must survive transient leadership loss and split"
+    );
+    let _ = leader_a.run_outbox_delivery_pass().await.unwrap();
+    for &dir_ino in &hot_dirs {
+        let dm = leader_a
+            .get_dir_meta(GetDirMetaReq { dir_ino })
+            .await
+            .unwrap()
+            .dir_meta;
+        assert_eq!(
+            dm.partitions.len(),
+            2,
+            "directory {dir_ino:?} must be half-split across Shard 0 and Shard 1"
+        );
+    }
+
+    proxy_tcp.shutdown();
+    srv_s1.shutdown().await;
+    for n in s0_nodes {
+        n.shutdown().await;
+    }
+    p_srv.shutdown().await;
+}

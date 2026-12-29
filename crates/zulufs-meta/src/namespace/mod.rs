@@ -99,6 +99,14 @@ impl Drop for SagaSeqGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SplitBackoffEntry {
+    retry_not_before: Option<Instant>,
+    min_mutation_seq: u64,
+    reload_gen: u64,
+    local_partition_count: usize,
+}
+
 /// High-level `NamespaceGroup` Raft service.
 pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     raft: Raft<MetaTypeConfig>,
@@ -124,10 +132,9 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     saga_alloc_lock: tokio::sync::Mutex<()>,
     /// Strictly monotonic Raft-backed shard-local saga sequence + watermark tracker (`ADR-0016`).
     saga_tracker: Mutex<SagaTracker>,
-    /// Per-directory auto-split scan/probe backoff `(retry_not_before, min_local_dentries_to_recheck)`
-    /// preventing `O(N^2)` multi-partition dentry counts or `NsGetShardLoad` storms when a directory
-    /// cannot currently split.
-    split_backoff: Mutex<HashMap<InodeId, (Option<Instant>, u64)>>,
+    /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
+    /// counts or `NsGetShardLoad` storms when a directory cannot currently split.
+    split_backoff: Mutex<HashMap<InodeId, SplitBackoffEntry>>,
     /// Tracks active foreground `restore_trash(op_id)` executions on this leader so concurrent
     /// duplicate RPCs return `Busy` while retries after a failed/interrupted RPC immediately
     /// probe & fence any residual `b"HI/{op_id}"` without waiting for `expires_at_ms`.
@@ -490,7 +497,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if let Some((qroot, def_b, def_i)) =
                         m5_enterprise::parse_quota_grant_needed(&msg)
                     {
-                        self.acquire_remote_quota_grant(qroot, def_b, def_i).await?;
+                        self.acquire_remote_quota_grant(qroot, def_b, def_i, &cmd)
+                            .await?;
                         continue;
                     }
                     if home_reclaim_attempts < 3
@@ -3387,6 +3395,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             return Ok(0);
         }
         let self_shard = self.fsm.config().home_shard;
+        let cur_reload_gen = self.fsm.reload_generation();
         let routes = self.placement.resolve_shard_routes(None, false).await;
         let other_shards: Vec<zulufs_common::HomeShardId> = routes
             .keys()
@@ -3397,25 +3406,71 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let retry_at = Instant::now() + Duration::from_millis(200);
             let mut bo = self.split_backoff.lock();
             for dir_ino in candidates {
-                bo.insert(dir_ino, (Some(retry_at), 0));
+                bo.insert(
+                    dir_ino,
+                    SplitBackoffEntry {
+                        retry_not_before: Some(retry_at),
+                        min_mutation_seq: 0,
+                        reload_gen: cur_reload_gen,
+                        local_partition_count: 0,
+                    },
+                );
                 self.fsm.requeue_split_candidate(dir_ino);
             }
             return Ok(0);
         }
 
+        struct CandidateDrainGuard<'a> {
+            fsm: &'a NamespaceFsm,
+            candidates: Vec<InodeId>,
+            next_idx: usize,
+            in_flight: Option<InodeId>,
+        }
+        impl Drop for CandidateDrainGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cur) = self.in_flight.take() {
+                    self.fsm.requeue_split_candidate(cur);
+                }
+                for &dir_ino in &self.candidates[self.next_idx..] {
+                    self.fsm.requeue_split_candidate(dir_ino);
+                }
+            }
+        }
+
+        let mut drain_guard = CandidateDrainGuard {
+            fsm: self.fsm.as_ref(),
+            candidates,
+            next_idx: 0,
+            in_flight: None,
+        };
         let mut splits_executed = 0usize;
-        for dir_ino in candidates {
+        while drain_guard.next_idx < drain_guard.candidates.len() {
+            let dir_ino = drain_guard.candidates[drain_guard.next_idx];
+            drain_guard.next_idx += 1;
+            drain_guard.in_flight = Some(dir_ino);
+
             if !self.is_leader() {
                 self.fsm.requeue_split_candidate(dir_ino);
-                break;
+                drain_guard.in_flight = None;
+                continue;
             }
-            let Ok(Some(dm)) = self
+            let cur_mut_seq = self.fsm.dir_mutation_seq(dir_ino);
+            let dm = match self
                 .fsm
                 .load_dir_meta(self.kv.as_ref(), self.cfs, dir_ino)
                 .await
-            else {
-                self.split_backoff.lock().remove(&dir_ino);
-                continue;
+            {
+                Ok(Some(dm)) => dm,
+                Ok(None) => {
+                    self.split_backoff.lock().remove(&dir_ino);
+                    drain_guard.in_flight = None;
+                    continue;
+                }
+                Err(_) => {
+                    self.fsm.requeue_split_candidate(dir_ino);
+                    drain_guard.in_flight = None;
+                    continue;
+                }
             };
             let now_ms = now_wall_ms();
             if ((dm.deleting || dm.frozen_subrange.is_some())
@@ -3423,6 +3478,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 || (dm.installing_subrange.is_some() && now_ms < dm.installing_expires_ms)
             {
                 self.fsm.requeue_split_candidate(dir_ino);
+                drain_guard.in_flight = None;
                 continue;
             }
             let local_owned: Vec<_> = dm
@@ -3431,27 +3487,49 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .filter(|p| p.owner_shard == self_shard)
                 .copied()
                 .collect();
+            let local_part_cnt = local_owned.len();
             if local_owned.is_empty() || dm.local_dentry_count < threshold {
                 self.split_backoff.lock().remove(&dir_ino);
+                drain_guard.in_flight = None;
                 continue;
             }
             {
-                let bo = self.split_backoff.lock();
-                if let Some(&(not_before, min_cnt)) = bo.get(&dir_ino) {
-                    if dm.local_dentry_count < min_cnt {
-                        // Multiple local partitions each below `threshold`: wait until future
-                        // creates push `local_dentry_count >= min_cnt` (`post_commit` re-notifies).
-                        continue;
-                    }
-                    if not_before.is_some_and(|t| Instant::now() < t) {
-                        self.fsm.requeue_split_candidate(dir_ino);
-                        continue;
+                let mut bo = self.split_backoff.lock();
+                if let Some(&entry) = bo.get(&dir_ino) {
+                    if entry.reload_gen != cur_reload_gen
+                        || (entry.local_partition_count != 0
+                            && entry.local_partition_count != local_part_cnt)
+                    {
+                        bo.remove(&dir_ino);
+                    } else {
+                        if cur_mut_seq < entry.min_mutation_seq {
+                            // Multiple local partitions each below `threshold`: wait until future
+                            // positive/rename mutations advance `cur_mut_seq >= min_mutation_seq`
+                            // (`post_commit` re-notifies).
+                            drain_guard.in_flight = None;
+                            continue;
+                        }
+                        if entry.retry_not_before.is_some_and(|t| Instant::now() < t) {
+                            drop(bo);
+                            self.fsm.requeue_split_candidate(dir_ino);
+                            drain_guard.in_flight = None;
+                            continue;
+                        }
                     }
                 }
             }
             let (target_part, part_count) = if local_owned.len() == 1 {
                 if local_owned[0].end_hash <= local_owned[0].start_hash {
-                    self.split_backoff.lock().insert(dir_ino, (None, u64::MAX));
+                    self.split_backoff.lock().insert(
+                        dir_ino,
+                        SplitBackoffEntry {
+                            retry_not_before: None,
+                            min_mutation_seq: u64::MAX,
+                            reload_gen: cur_reload_gen,
+                            local_partition_count: local_part_cnt,
+                        },
+                    );
+                    drain_guard.in_flight = None;
                     continue;
                 }
                 (local_owned[0], dm.local_dentry_count)
@@ -3474,17 +3552,33 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 match best_opt {
                     Some(p) => (p, best_cnt),
                     None => {
-                        self.split_backoff.lock().insert(dir_ino, (None, u64::MAX));
+                        self.split_backoff.lock().insert(
+                            dir_ino,
+                            SplitBackoffEntry {
+                                retry_not_before: None,
+                                min_mutation_seq: u64::MAX,
+                                reload_gen: cur_reload_gen,
+                                local_partition_count: local_part_cnt,
+                            },
+                        );
+                        drain_guard.in_flight = None;
                         continue;
                     }
                 }
             };
             if part_count < threshold {
                 let needed_growth = threshold - part_count;
-                let next_check_cnt = dm.local_dentry_count.saturating_add(needed_growth);
-                self.split_backoff
-                    .lock()
-                    .insert(dir_ino, (None, next_check_cnt));
+                let next_check_seq = cur_mut_seq.saturating_add(needed_growth);
+                self.split_backoff.lock().insert(
+                    dir_ino,
+                    SplitBackoffEntry {
+                        retry_not_before: None,
+                        min_mutation_seq: next_check_seq,
+                        reload_gen: cur_reload_gen,
+                        local_partition_count: local_part_cnt,
+                    },
+                );
+                drain_guard.in_flight = None;
                 continue;
             }
 
@@ -3504,9 +3598,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 if !home_confirmed {
                     self.split_backoff.lock().insert(
                         dir_ino,
-                        (Some(Instant::now() + Duration::from_millis(200)), 0),
+                        SplitBackoffEntry {
+                            retry_not_before: Some(Instant::now() + Duration::from_millis(200)),
+                            min_mutation_seq: 0,
+                            reload_gen: cur_reload_gen,
+                            local_partition_count: local_part_cnt,
+                        },
                     );
                     self.fsm.requeue_split_candidate(dir_ino);
+                    drain_guard.in_flight = None;
                     continue;
                 }
             }
@@ -3539,9 +3639,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             else {
                 self.split_backoff.lock().insert(
                     dir_ino,
-                    (Some(Instant::now() + Duration::from_millis(200)), 0),
+                    SplitBackoffEntry {
+                        retry_not_before: Some(Instant::now() + Duration::from_millis(200)),
+                        min_mutation_seq: 0,
+                        reload_gen: cur_reload_gen,
+                        local_partition_count: local_part_cnt,
+                    },
                 );
                 self.fsm.requeue_split_candidate(dir_ino);
+                drain_guard.in_flight = None;
                 continue;
             };
 
@@ -3560,11 +3666,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 Err(_) => {
                     self.split_backoff.lock().insert(
                         dir_ino,
-                        (Some(Instant::now() + Duration::from_millis(200)), 0),
+                        SplitBackoffEntry {
+                            retry_not_before: Some(Instant::now() + Duration::from_millis(200)),
+                            min_mutation_seq: 0,
+                            reload_gen: cur_reload_gen,
+                            local_partition_count: local_part_cnt,
+                        },
                     );
                     self.fsm.requeue_split_candidate(dir_ino);
                 }
             }
+            drain_guard.in_flight = None;
         }
         Ok(splits_executed)
     }
@@ -3848,18 +3960,83 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok(resp)
     }
 
+    async fn quota_detach_targets_for_cmd(
+        &self,
+        cmd: &NamespaceCmd,
+    ) -> (Vec<InodeId>, Vec<InodeId>) {
+        let mut inodes = Vec::new();
+        let mut dirs = Vec::new();
+        match cmd {
+            NamespaceCmd::Mkdir(r) => dirs.push(r.parent),
+            NamespaceCmd::Create(r) => dirs.push(r.parent),
+            NamespaceCmd::Symlink(r) => dirs.push(r.parent),
+            NamespaceCmd::OpenRead { inode_id, .. } | NamespaceCmd::OpenWrite { inode_id, .. } => {
+                inodes.push(*inode_id);
+            }
+            NamespaceCmd::CloseFile(r) => inodes.push(r.inode_id),
+            NamespaceCmd::Setattr { req: r, .. } => inodes.push(r.inode_id),
+            NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
+            NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
+            NamespaceCmd::ReportSessionState { reported_sizes, .. } => {
+                for rep in reported_sizes {
+                    if !inodes.contains(&rep.inode_id) {
+                        inodes.push(rep.inode_id);
+                    }
+                }
+            }
+            NamespaceCmd::Rename(r) => {
+                dirs.push(r.src_parent);
+                if r.dst_parent != r.src_parent {
+                    dirs.push(r.dst_parent);
+                }
+                for (p, name) in [(r.src_parent, &r.src_name), (r.dst_parent, &r.dst_name)] {
+                    let h16 = zulufs_common::dir_name_hash16(name.as_bytes());
+                    if let Ok(Some(de)) = self
+                        .kv
+                        .get_dentry(self.cfs.dir_cf, p, h16, name.as_bytes())
+                        .await
+                        && !inodes.contains(&de.inode_id)
+                    {
+                        inodes.push(de.inode_id);
+                    }
+                }
+            }
+            NamespaceCmd::SealAndAtomicRename(r) => {
+                dirs.push(r.tmp_parent);
+                if r.dst_parent != r.tmp_parent {
+                    dirs.push(r.dst_parent);
+                }
+                for (p, name) in [(r.tmp_parent, &r.tmp_name), (r.dst_parent, &r.dst_name)] {
+                    let h16 = zulufs_common::dir_name_hash16(name.as_bytes());
+                    if let Ok(Some(de)) = self
+                        .kv
+                        .get_dentry(self.cfs.dir_cf, p, h16, name.as_bytes())
+                        .await
+                        && !inodes.contains(&de.inode_id)
+                    {
+                        inodes.push(de.inode_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        (inodes, dirs)
+    }
+
     async fn acquire_remote_quota_grant(
         &self,
         qroot: InodeId,
         need_bytes: u64,
         need_inodes: u64,
+        cmd: &NamespaceCmd,
     ) -> zulufs_common::Result<()> {
         let _grant_guard = self.quota_grant_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let cur = m5_enterprise::load_quota_grant(self.kv.as_ref(), self.cfs, qroot).await?;
         if cur.initialized
-            && (cur.max_bytes_unlimited || cur.avail_bytes >= need_bytes)
-            && (cur.max_inodes_unlimited || cur.avail_inodes >= need_inodes)
+            && (cur.unquoted
+                || ((cur.max_bytes_unlimited || cur.avail_bytes >= need_bytes)
+                    && (cur.max_inodes_unlimited || cur.avail_inodes >= need_inodes)))
         {
             return Ok(());
         }
@@ -3906,7 +4083,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let after =
                     m5_enterprise::load_quota_grant(self.kv.as_ref(), self.cfs, qroot).await?;
                 if after.initialized
-                    && (after.avail_bytes > prev_avail.0
+                    && (after.unquoted
+                        || after.avail_bytes > prev_avail.0
                         || after.avail_inodes > prev_avail.1
                         || after.quota_epoch > prev_epoch)
                 {
@@ -3916,12 +4094,24 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
             Err(other) => return Err(other),
         };
-        let _ = self
-            .propose_internal(NamespaceCmd::InstallQuotaGrantConfirmed {
-                resp,
-                confirmed_grant_ids,
-            })
-            .await?;
+        if !resp.has_quota && resp.quota_epoch == 0 {
+            let (detach_inodes, detach_dirs) = self.quota_detach_targets_for_cmd(cmd).await;
+            let _ = self
+                .propose_internal(NamespaceCmd::DetachDeletedQuotaRoot {
+                    resp,
+                    confirmed_grant_ids,
+                    detach_inodes,
+                    detach_dirs,
+                })
+                .await?;
+        } else {
+            let _ = self
+                .propose_internal(NamespaceCmd::InstallQuotaGrantConfirmed {
+                    resp,
+                    confirmed_grant_ids,
+                })
+                .await?;
+        }
         Ok(())
     }
 

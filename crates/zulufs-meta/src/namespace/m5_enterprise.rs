@@ -502,6 +502,11 @@ pub(crate) async fn check_and_charge_quota_cached<K: KvEngine>(
                 qroot, need_b, need_i,
             )));
         }
+        if grant.unquoted {
+            // Live directory on `qroot.home_shard()` currently has no active `DirQuota`: mirror
+            // home-shard `load_dir_quota == None` no-op behavior until `SetDirQuota` recalls this epoch.
+            return Ok(());
+        }
 
         let need_b = if delta_bytes > 0 && !grant.max_bytes_unlimited {
             delta_bytes as u64
@@ -749,28 +754,40 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
             .await?;
         }
     } else {
-        if let Some(raw_grant) = kv
-            .get(cfs.state_cf, &encode_ino_key3(b"KQ/", dir_ino))
-            .await?
-            && let Ok(grant) = zulufs_common::decode_compact::<QuotaGrantRecord>(&raw_grant)
-        {
-            for &rid in grant.pending_ack_recalls.keys() {
-                batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", rid));
-            }
-            for d in grant.pending_ack_recalls.values() {
-                for &gid in &d.refunded_grant_ids {
-                    batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
-                }
-            }
-            for &gid in &grant.pending_confirm_grant_ids {
-                batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
-            }
-            for &gid in &grant.tracked_grant_dedup_ids {
+        purge_remote_quota_grant_keys(kv, cfs, batch, dir_ino).await?;
+    }
+    Ok(())
+}
+
+/// Deletes `b"KQ/{quota_root_ino}"` together with all associated `b"KG/*"` and `b"KR/*"` dedup keys
+/// on a remote shard when `quota_root_ino` is retired.
+pub(crate) async fn purge_remote_quota_grant_keys<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    quota_root_ino: InodeId,
+) -> Result<()> {
+    if let Some(raw_grant) = kv
+        .get(cfs.state_cf, &encode_ino_key3(b"KQ/", quota_root_ino))
+        .await?
+        && let Ok(grant) = zulufs_common::decode_compact::<QuotaGrantRecord>(&raw_grant)
+    {
+        for &rid in grant.pending_ack_recalls.keys() {
+            batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", rid));
+        }
+        for d in grant.pending_ack_recalls.values() {
+            for &gid in &d.refunded_grant_ids {
                 batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
             }
         }
-        batch.delete(cfs.state_cf, &encode_ino_key3(b"KQ/", dir_ino));
+        for &gid in &grant.pending_confirm_grant_ids {
+            batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
+        }
+        for &gid in &grant.tracked_grant_dedup_ids {
+            batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", gid));
+        }
     }
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"KQ/", quota_root_ino));
     Ok(())
 }
 
@@ -918,6 +935,41 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     }
 
     let Some(mut quota) = load_dir_quota(kv, cfs, req.quota_root_ino).await? else {
+        let qroot_exists = kv
+            .get(cfs.state_cf, &encode_ino_key(b"I/", req.quota_root_ino))
+            .await?
+            .is_some();
+        if !qroot_exists {
+            // `quota_root_ino` has already been permanently deleted (`rmdir` / directory overwrite):
+            // NEVER resurrect a zombie `b"KL/{qroot}"` ledger! Return `quota_epoch = 0, has_quota = false`
+            // so the requesting remote shard detaches orphaned `quota_root_ino` references and purges
+            // any residual `KQ/`/`KG/` state cleanly.
+            if kv
+                .get(cfs.state_cf, &encode_ino_key3(b"KL/", req.quota_root_ino))
+                .await?
+                .is_some()
+            {
+                for acked_ids in ledger.acked_recalls_by_shard.values() {
+                    for &rid in acked_ids {
+                        batch.delete(cfs.state_cf, &encode_recall_release_dedup_key(rid));
+                    }
+                }
+                batch.delete(cfs.state_cf, &encode_ino_key3(b"KL/", req.quota_root_ino));
+            }
+            let resp = AcquireQuotaGrantResp {
+                grant_id: req.grant_id,
+                quota_root_ino: req.quota_root_ino,
+                quota_epoch: 0,
+                has_quota: false,
+                max_bytes_unlimited: true,
+                max_inodes_unlimited: true,
+                granted_bytes: 0,
+                granted_inodes: 0,
+            };
+            return zulufs_common::encode_compact(&resp);
+        }
+
+        ledger.quota_epoch = ledger.quota_epoch.max(1);
         let resp = AcquireQuotaGrantResp {
             grant_id: req.grant_id,
             quota_root_ino: req.quota_root_ino,
@@ -937,9 +989,6 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
             .entry(req.requester_shard)
             .or_insert(0);
         *ep = (*ep).max(ledger.quota_epoch);
-        ledger
-            .unconfirmed_grants
-            .insert(req.grant_id, (req.requester_shard, 0, 0));
         record_issued_grant(&mut ledger, req.grant_id, resp);
         stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
         return zulufs_common::encode_compact(&resp);
@@ -1107,14 +1156,53 @@ fn prune_tracked_grant_dedup_ids<B: KvWriteBatch>(
 }
 
 /// Idempotently installs a pre-allocated `Quota Grant` batch onto a remote shard (`ADR-0016`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
-    _fsm: &NamespaceFsm,
+    fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     resp: AcquireQuotaGrantResp,
     confirmed_grant_ids: &[u64],
+    detach_inodes: &[InodeId],
+    detach_dirs: &[InodeId],
 ) -> Result<Vec<u8>> {
+    if !resp.has_quota && resp.quota_epoch == 0 {
+        // `resp.quota_root_ino` was permanently deleted on its home shard: purge any residual
+        // `KQ/`/`KG/`/`KR/` state without writing new grant keys, and detach orphaned
+        // `quota_root_ino` references on the local target inodes/directories so open-unlinked
+        // files in Trash never loop on `QUOTA_GRANT_NEEDED` or leak zombie grant keys!
+        purge_remote_quota_grant_keys(kv, cfs, batch, resp.quota_root_ino).await?;
+        batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", resp.grant_id));
+        for &cid in confirmed_grant_ids {
+            batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", cid));
+        }
+        for &ino in detach_inodes {
+            if let Some(mut attr) = fsm.load_inode(kv, cfs, ino).await?
+                && attr.quota_root_ino == Some(resp.quota_root_ino)
+            {
+                attr.quota_root_ino = None;
+                fsm.stage_inode(cfs, batch, &attr)?;
+            }
+        }
+        for &dir_ino in detach_dirs {
+            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
+                && dm.quota_root_ino == Some(resp.quota_root_ino)
+            {
+                dm.quota_root_ino = None;
+                fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+            }
+            let pending_key = encode_ino_key3(b"DQ/", dir_ino);
+            if let Some(raw_dq) = kv.get(cfs.state_cf, &pending_key).await?
+                && let Ok(Some(pq)) = zulufs_common::decode_compact::<Option<InodeId>>(&raw_dq)
+                && pq == resp.quota_root_ino
+            {
+                batch.delete(cfs.state_cf, &pending_key);
+            }
+        }
+        return Ok(Vec::new());
+    }
+
     let mut grant = load_quota_grant(kv, cfs, resp.quota_root_ino).await?;
     let mut grant_dirty = false;
     if !confirmed_grant_ids.is_empty() {
@@ -1145,11 +1233,19 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
         return Ok(Vec::new());
     }
     grant.quota_epoch = resp.quota_epoch;
-    grant.initialized = resp.has_quota;
+    grant.initialized = true;
+    grant.unquoted = !resp.has_quota;
     grant.max_bytes_unlimited = resp.max_bytes_unlimited;
     grant.max_inodes_unlimited = resp.max_inodes_unlimited;
-    grant.avail_bytes = grant.avail_bytes.saturating_add(resp.granted_bytes);
-    grant.avail_inodes = grant.avail_inodes.saturating_add(resp.granted_inodes);
+    if resp.has_quota {
+        grant.avail_bytes = grant.avail_bytes.saturating_add(resp.granted_bytes);
+        grant.avail_inodes = grant.avail_inodes.saturating_add(resp.granted_inodes);
+    } else {
+        grant.avail_bytes = 0;
+        grant.avail_inodes = 0;
+        grant.net_used_bytes = 0;
+        grant.net_used_inodes = 0;
+    }
     if !grant.pending_confirm_grant_ids.contains(&resp.grant_id) {
         grant.pending_confirm_grant_ids.push(resp.grant_id);
     }
@@ -1169,6 +1265,19 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     batch: &mut K::Batch,
     req: RecallQuotaGrantReq,
 ) -> Result<Vec<u8>> {
+    if !req.has_quota
+        && req.unconfirmed_grants.is_empty()
+        && kv
+            .get(cfs.state_cf, &encode_ino_key3(b"KQ/", req.quota_root_ino))
+            .await?
+            .is_none()
+    {
+        for &ack_id in &req.acked_recall_ids {
+            batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", ack_id));
+        }
+        return zulufs_common::encode_compact(&RecallQuotaGrantResp::default());
+    }
+
     let mut grant = load_quota_grant(kv, cfs, req.quota_root_ino).await?;
     let mut pruned_acked = false;
     for &ack_id in &req.acked_recall_ids {
@@ -1295,10 +1404,19 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         grant.quota_epoch = req.expected_quota_epoch;
         if req.has_quota {
             grant.initialized = true;
+            grant.unquoted = false;
             grant.max_bytes_unlimited = req.max_bytes_unlimited;
             grant.max_inodes_unlimited = req.max_inodes_unlimited;
+        } else if req.expected_quota_epoch > 0 {
+            grant.initialized = true;
+            grant.unquoted = true;
+            grant.max_bytes_unlimited = true;
+            grant.max_inodes_unlimited = true;
+            grant.avail_bytes = 0;
+            grant.avail_inodes = 0;
         } else {
             grant.initialized = false;
+            grant.unquoted = false;
             grant.avail_bytes = 0;
             grant.avail_inodes = 0;
         }
@@ -1386,6 +1504,20 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
 
     let mut quota_opt = load_dir_quota(kv, cfs, quota_root_ino).await?;
     let mut ledger = load_quota_ledger(kv, cfs, quota_root_ino).await?;
+    if quota_opt.is_none()
+        && kv
+            .get(cfs.state_cf, &encode_ino_key(b"I/", quota_root_ino))
+            .await?
+            .is_none()
+    {
+        for acked_ids in ledger.acked_recalls_by_shard.values() {
+            for &rid in acked_ids {
+                batch.delete(cfs.state_cf, &encode_recall_release_dedup_key(rid));
+            }
+        }
+        batch.delete(cfs.state_cf, &encode_ino_key3(b"KL/", quota_root_ino));
+        return Ok(Vec::new());
+    }
 
     // Prune previously acknowledged `recall_id`s that the remote shard has already dropped from
     // `pending_recalls` (including when `pending_recalls` drains completely empty!), keeping both
