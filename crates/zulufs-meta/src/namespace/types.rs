@@ -291,10 +291,6 @@ pub struct QuotaRootLedger {
 pub struct QuotaGrantRecord {
     pub quota_root_ino: InodeId,
     pub initialized: bool,
-    /// `true` when `quota_root_ino` still exists on its home shard without an active `DirQuota`
-    /// (`has_quota == false`), matching home-shard `load_dir_quota == None` no-op semantics until
-    /// a subsequent `SetDirQuota` advances `quota_epoch` and recalls remote shards.
-    pub unquoted: bool,
     pub quota_epoch: u64,
     pub max_bytes_unlimited: bool,
     pub max_inodes_unlimited: bool,
@@ -305,6 +301,14 @@ pub struct QuotaGrantRecord {
     pub pending_confirm_grant_ids: Vec<u64>,
     pub pending_ack_recalls: BTreeMap<u64, zulufs_common::PendingRecalledDelta>,
     pub tracked_grant_dedup_ids: Vec<u64>,
+    /// `true` when `quota_root_ino` still exists on its home shard without an active `DirQuota`
+    /// (`has_quota == false`), matching home-shard `load_dir_quota == None` no-op semantics until
+    /// a subsequent `SetDirQuota` advances `quota_epoch` and recalls remote shards.
+    pub unquoted: bool,
+    /// Bounded FIFO tracker of `b"KR/{recall_id}"` dedup keys written for this quota root so
+    /// zero-delta recalls never accumulate unbounded `b"KR/"` state and directory retirement
+    /// (`DropEmptyPartition` / `DetachDeletedQuotaRoot`) purges 100% of `b"KR/"` keys.
+    pub tracked_recall_dedup_ids: Vec<u64>,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -538,14 +542,6 @@ pub enum NamespaceCmd {
         resp: AcquireQuotaGrantResp,
         confirmed_grant_ids: Vec<u64>,
     },
-    /// Purges residual remote `Quota Grant` keys (`b"KQ/"`, `b"KG/"`, `b"KR/"`) and detaches
-    /// orphaned `quota_root_ino` references when `quota_root_ino` was already deleted on home.
-    DetachDeletedQuotaRoot {
-        resp: AcquireQuotaGrantResp,
-        confirmed_grant_ids: Vec<u64>,
-        detach_inodes: Vec<InodeId>,
-        detach_dirs: Vec<InodeId>,
-    },
     /// Recalls idle `Quota Grant` capacity from a remote shard when root headroom `< 10%` or exhausted.
     RecallQuotaGrant(RecallQuotaGrantReq),
     /// Credits recalled remote `Quota Grant` capacity back to `quota_root_ino.home_shard()`.
@@ -584,5 +580,13 @@ pub enum NamespaceCmd {
     ClearLinkIntent {
         intent_id: u64,
         stage_rollback_outbox: bool,
+    },
+    /// Purges residual remote `Quota Grant` keys (`b"KQ/"`, `b"KG/"`, `b"KR/"`) and detaches
+    /// orphaned `quota_root_ino` references when `quota_root_ino` was already deleted on home.
+    DetachDeletedQuotaRoot {
+        resp: AcquireQuotaGrantResp,
+        confirmed_grant_ids: Vec<u64>,
+        detach_inodes: Vec<InodeId>,
+        detach_dirs: Vec<InodeId>,
     },
 }

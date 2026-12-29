@@ -15861,6 +15861,354 @@ async fn deleted_and_unquoted_remote_quota_grant_no_edquot_loop_healthy_lease_an
         .expect_err("SetDirQuota after unquoted grant must enforce bounded max_inodes on Shard 1");
     assert_eq!(inode_overflow.posix_error_kind(), PosixErrorKind::Edquot);
 
+    // Issue 270 zero-delta `RecallQuotaGrant`s on `Shard 1` for `live_plain` to verify `b"KR/"`
+    // recall dedup keys stay strictly FIFO-bounded (`<= 256`), then retire `live_plain` and verify
+    // ZERO zombie `KL/`, `KQ/`, `KG/`, `KR/`, or `KRR/` keys remain!
+    for r_idx in 0..270u64 {
+        s1.recall_quota_grant(zulufs_common::RecallQuotaGrantReq {
+            recall_id: (1u64 << 47) | (910_000 + r_idx),
+            quota_root_ino: live_plain,
+            expected_quota_epoch: st_quoted.quota_epoch,
+            keep_max_bytes: u64::MAX,
+            keep_max_inodes: u64::MAX,
+            has_quota: true,
+            max_bytes_unlimited: false,
+            max_inodes_unlimited: false,
+            unconfirmed_grants: Vec::new(),
+            acked_recall_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let kr_during_live = kv
+        .scan_prefix(s1.cfs().state_cf, &b"KR/"[..])
+        .await
+        .unwrap();
+    assert!(
+        kr_during_live.len() <= 256,
+        "steady-state zero-delta RecallQuotaGrant b\"KR/\" keys must be bounded <= 256, got {}",
+        kr_during_live.len()
+    );
+
+    s1.close_file(CloseFileReq {
+        inode_id: qf2.inode_id,
+        session_id: 5151,
+        handle_id: 11,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: qf2.truncate_seq,
+    })
+    .await
+    .unwrap();
+    for fname in ["pre_quota.bin", "post_q1.bin", "post_q2.bin"] {
+        s1.unlink(UnlinkReq {
+            parent: live_plain,
+            name: fname.into(),
+        })
+        .await
+        .unwrap();
+    }
+    for item in s1.list_trash().await.unwrap().items {
+        s1.purge_trash(PurgeTrashReq {
+            op_id: Some(item.op_id),
+        })
+        .await
+        .unwrap();
+    }
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "live_unquoted_then_quoted".into(),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+
+    for (label, ns) in [("Shard 0", &s0), ("Shard 1", &s1)] {
+        for prefix in [
+            &b"KL/"[..],
+            &b"KQ/"[..],
+            &b"KG/"[..],
+            &b"KR/"[..],
+            &b"KRR/"[..],
+        ] {
+            let leaked = kv.scan_prefix(ns.cfs().state_cf, prefix).await.unwrap();
+            assert!(
+                leaked.is_empty(),
+                "{label} leaked {} zombie key(s) under prefix {:?} after live_plain rmdir + purge_trash",
+                leaked.len(),
+                std::str::from_utf8(prefix).unwrap_or("?")
+            );
+        }
+    }
+
+    // --- Part 3: Out-of-order race where `DropEmptyPartition` stays queued in `Shard 0`'s outbox
+    //     while `Shard 1` holds non-zero `quota_epoch >= 3` + `b"KR/"` when `DetachDeletedQuotaRoot`
+    //     arrives, followed later by delayed `DropEmptyPartition` delivery ---
+    let qdir_race = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_delayed_drop_race".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_race,
+        max_bytes: 32_000,
+        max_inodes: 8,
+    })
+    .await
+    .unwrap();
+    let sub_race = s0
+        .mkdir(MkdirReq {
+            parent: qdir_race,
+            name: "sub_race".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sub_race,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let race_open = s1
+        .create(CreateReq {
+            parent: sub_race,
+            name: "race_open.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5152,
+            handle_id: 1,
+            callback_endpoint: Some(cb_ep.as_str().to_owned()),
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    // Re-apply `SetDirQuota` so `Shard 1` holds `b"KQ/{qdir_race}"` at `quota_epoch >= 3` with
+    // `avail_bytes = 0` AND a persisted `b"KR/"` recall dedup key.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_race,
+        max_bytes: 32_000,
+        max_inodes: 8,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: sub_race,
+        name: "race_open.bin".into(),
+    })
+    .await
+    .unwrap();
+    s0.rmdir(RmdirReq {
+        parent: qdir_race,
+        name: "sub_race".into(),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    // Single-partition `rmdir(qdir_race)` commits on `Shard 0` and stages `DropEmptyPartition`
+    // for child-grant holder `Shard 1` in `Shard 0`'s `b"U/"` WITHOUT synchronous outbox drain!
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "qdir_delayed_drop_race".into(),
+    })
+    .await
+    .unwrap();
+    let st_before_detach = s1
+        .get_quota_grant_status(GetQuotaGrantStatusReq {
+            quota_root_ino: qdir_race,
+        })
+        .await
+        .unwrap();
+    assert!(st_before_detach.initialized && st_before_detach.quota_epoch >= 3);
+
+    let race_grown = s1
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: race_open.inode_id,
+            session_id: 5152,
+            min_size: 4_096,
+            observed_truncate_seq: race_open.truncate_seq,
+        })
+        .await
+        .expect("DetachDeletedQuotaRoot must override non-zero remote quota_epoch before DropEmptyPartition arrives");
+    assert_eq!(race_grown.size, 4_096);
+    assert!(
+        kv.get(
+            s1.cfs().state_cf,
+            &zulufs_meta::namespace::types::encode_ino_key3(b"KQ/", qdir_race)
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "DetachDeletedQuotaRoot must immediately purge b\"KQ/{{qdir_race}}\""
+    );
+    // Now deliver the delayed `DropEmptyPartition` from `Shard 0`'s outbox, close, and purge Trash!
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: race_open.inode_id,
+        session_id: 5152,
+        handle_id: 1,
+        write: true,
+        final_size: Some(8_192),
+        observed_truncate_seq: race_grown.truncate_seq,
+    })
+    .await
+    .unwrap();
+    for item in s1.list_trash().await.unwrap().items {
+        s1.purge_trash(PurgeTrashReq {
+            op_id: Some(item.op_id),
+        })
+        .await
+        .unwrap();
+    }
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // --- Part 4: Single `SessionHeartbeat` batch reporting size growth across `10` (`> 8`)
+    //     distinct deleted remote quota roots (`qdir_batch_0..qdir_batch_9`) ---
+    let mut batch_open_files = Vec::new();
+    for b_idx in 0..10usize {
+        let qd_name = format!("qdir_hb_batch_{b_idx}");
+        let qd_ino = s0
+            .mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name: qd_name.clone(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id;
+        s0.set_dir_quota(SetDirQuotaReq {
+            dir_ino: qd_ino,
+            max_bytes: 32_000,
+            max_inodes: 8,
+        })
+        .await
+        .unwrap();
+        s0.pre_shard_dir(PreShardDirReq {
+            dir_ino: qd_ino,
+            shard_ids: vec![HomeShardId(1)],
+        })
+        .await
+        .unwrap();
+        let f_attr = s1
+            .create(CreateReq {
+                parent: qd_ino,
+                name: format!("hb_open_{b_idx}.bin"),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 5153,
+                handle_id: (b_idx + 1) as u64,
+                callback_endpoint: Some(cb_ep.as_str().to_owned()),
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s1.unlink(UnlinkReq {
+            parent: qd_ino,
+            name: format!("hb_open_{b_idx}.bin"),
+        })
+        .await
+        .unwrap();
+        s0.rmdir(RmdirReq {
+            parent: InodeId::ROOT,
+            name: qd_name,
+        })
+        .await
+        .unwrap();
+        batch_open_files.push(f_attr);
+    }
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let batch_reports: Vec<ReportedInodeSize> = batch_open_files
+        .iter()
+        .map(|a| ReportedInodeSize {
+            inode_id: a.inode_id,
+            size: 4_096,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .collect();
+    s1.session_heartbeat(SessionHeartbeatReq {
+        session_id: 5153,
+        heartbeat_seq: 1,
+        callback_endpoint: None,
+        reported_sizes: batch_reports,
+    })
+    .await
+    .expect(
+        "SessionHeartbeat across 10 distinct deleted remote quota roots must not hit 8-attempt cap",
+    );
+
+    for (b_idx, a) in batch_open_files.iter().enumerate() {
+        let ga = s1
+            .getattr(GetattrReq {
+                inode_id: a.inode_id,
+            })
+            .await
+            .unwrap()
+            .attr;
+        assert_eq!(ga.size, 4_096);
+        assert_eq!(ga.quota_root_ino, None);
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 5153,
+            handle_id: (b_idx + 1) as u64,
+            write: true,
+            final_size: Some(4_096),
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+    }
+    for item in s1.list_trash().await.unwrap().items {
+        s1.purge_trash(PurgeTrashReq {
+            op_id: Some(item.op_id),
+        })
+        .await
+        .unwrap();
+    }
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    for (label, ns) in [("Shard 0", &s0), ("Shard 1", &s1)] {
+        for prefix in [
+            &b"KL/"[..],
+            &b"KQ/"[..],
+            &b"KG/"[..],
+            &b"KR/"[..],
+            &b"KRR/"[..],
+        ] {
+            let leaked = kv.scan_prefix(ns.cfs().state_cf, prefix).await.unwrap();
+            assert!(
+                leaked.is_empty(),
+                "{label} leaked {} zombie key(s) under prefix {:?} after Parts 3 & 4 cleanup",
+                leaked.len(),
+                std::str::from_utf8(prefix).unwrap_or("?")
+            );
+        }
+    }
+
     cb_tcp.shutdown();
     srv.shutdown().await;
 }
@@ -16126,6 +16474,116 @@ async fn multi_partition_split_backoff_not_suppressed_by_sibling_unlinks_or_intr
         assert!(
             Instant::now() < ren_deadline,
             "intra-directory rename pushing P_1 to split_threshold must immediately auto-split"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // --- Case 3: Snapshot reload (`reload_from_kv`) while `split_backoff` is armed, followed by
+    //     `P_2` `unlink`s + `P_1` `create` crossing `split_threshold` ---
+    let dir_snap = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "multipart_reload_backoff".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir_snap,
+        shard_ids: vec![
+            HomeShardId(0), // P_1: [0..=16383]
+            HomeShardId(1),
+            HomeShardId(0), // P_2: [32768..=49151]
+            HomeShardId(1),
+        ],
+    })
+    .await
+    .unwrap();
+    for i in 0..5usize {
+        s0.create(CreateReq {
+            parent: dir_snap,
+            name: find_name_in_range("snap_p1", 100, 16_000, i),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6103,
+            handle_id: (i + 1) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+    }
+    let mut snap_p2 = Vec::new();
+    for i in 0..4usize {
+        let name = find_name_in_range("snap_p2", 33_000, 49_000, i);
+        s0.create(CreateReq {
+            parent: dir_snap,
+            name: name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 6103,
+            handle_id: (100 + i) as u64,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+        snap_p2.push(name);
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(s0.run_auto_split_pass().await.unwrap(), 0);
+
+    // Simulate Raft snapshot installation (`reload_from_kv`), then re-arm or exercise mixed
+    // `unlink` + `create` across `reload_gen`:
+    zulufs_meta::GroupFsm::reload_from_kv(s0.fsm().as_ref(), srv.kv().as_ref(), s0.cfs())
+        .await
+        .unwrap();
+    for victim in snap_p2.iter().take(3) {
+        s0.unlink(UnlinkReq {
+            parent: dir_snap,
+            name: victim.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    s0.create(CreateReq {
+        parent: dir_snap,
+        name: find_name_in_range("snap_p1", 100, 16_000, 5),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 6103,
+        handle_id: 200,
+        callback_endpoint: None,
+        expected_size: None,
+        alloc_view_id: 1,
+    })
+    .await
+    .unwrap();
+
+    let snap_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = s0.run_auto_split_pass().await.unwrap();
+        let _ = s0.run_outbox_delivery_pass().await.unwrap();
+        let dm = s0
+            .get_dir_meta(GetDirMetaReq { dir_ino: dir_snap })
+            .await
+            .unwrap()
+            .dir_meta;
+        if dm.partitions.len() == 5 {
+            break;
+        }
+        assert!(
+            Instant::now() < snap_deadline,
+            "snapshot reload_from_kv must not leave stale SplitBackoffEntry suppressing P_1 split"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -16399,7 +16857,6 @@ async fn auto_split_pass_transient_leadership_loss_preserves_all_remaining_split
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    tokio::time::sleep(Duration::from_millis(240)).await;
 
     let executed_after_reelect = leader_a.run_auto_split_pass().await.unwrap();
     assert_eq!(
