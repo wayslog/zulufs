@@ -686,9 +686,44 @@ impl<K: KvEngine> StorageTarget<K> {
         new_chain_id: ChainId,
         freeze_only: bool,
     ) -> Result<()> {
+        self.tombstone_redirected_chunk_inner_scoped(
+            chain_id,
+            chunk_id,
+            new_chain_id,
+            freeze_only,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn tombstone_redirected_chunk_bg_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+        freeze_only: bool,
+    ) -> Result<()> {
+        self.tombstone_redirected_chunk_inner_scoped(
+            chain_id,
+            chunk_id,
+            new_chain_id,
+            freeze_only,
+            false,
+        )
+        .await
+    }
+
+    async fn tombstone_redirected_chunk_inner_scoped(
+        &self,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        new_chain_id: ChainId,
+        freeze_only: bool,
+        record_fg_latency: bool,
+    ) -> Result<()> {
         let slice = self.slice_runtime(self.slice_for_chunk(chunk_id))?;
         self.observe_local_op(
-            true,
+            record_fg_latency,
             slice_ops::tombstone_redirected_chunk(
                 &self.shared,
                 slice,

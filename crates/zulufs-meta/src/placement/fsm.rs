@@ -163,10 +163,7 @@ impl PlacementFsm {
                     st.ext.invalidate_original_delta_estimates(req.target_id);
                 }
 
-                if !was_evicted
-                    && !st.ext.is_draining_or_drained(req.target_id)
-                    && (restarted || returning_from_transient)
-                {
+                if !was_evicted && (restarted || returning_from_transient) {
                     if restarted {
                         st.fault.perseus.remove(&req.target_id.0);
                         st.fault.record_flap(
@@ -178,7 +175,18 @@ impl PlacementFsm {
                             &fcfg,
                         );
                     }
-                    rejoin_target_on_chains(st, req.target_id, self.config.replication_factor);
+                    if st.ext.is_draining_or_drained(req.target_id) {
+                        if let Some(minted) = fence_restarted_draining_target(
+                            st,
+                            req.target_id,
+                            self.config,
+                            proposed_ts_ms,
+                        ) {
+                            newly_minted_view = Some(minted);
+                        }
+                    } else {
+                        rejoin_target_on_chains(st, req.target_id, self.config.replication_factor);
+                    }
                 }
 
                 // Form initial or incremental scale-out virtual chains once `>= replication_factor` distinct hosts exist.
@@ -235,14 +243,9 @@ impl PlacementFsm {
                 }
 
                 let returning_from_transient = prev.state == TargetState::TransientSuspect;
-                if !st.ext.is_draining_or_drained(target_id)
-                    && (restarted || returning_from_transient)
-                {
+                if restarted || returning_from_transient {
                     let rack_id = prev.rack_id;
                     let rack_targets = count_targets_in_rack(&st.chain_table.targets, rack_id);
-                    if let Some(tmut) = st.chain_table.targets.get_mut(&target_id) {
-                        tmut.state = TargetState::ProbationCatchUp;
-                    }
                     if restarted {
                         st.fault.perseus.remove(&target_id.0);
                         st.fault.record_flap(
@@ -259,7 +262,21 @@ impl PlacementFsm {
                         rec.fenced_since_ms = None;
                         rec.soak_healthy_since_ms = Some(proposed_ts_ms);
                     }
-                    rejoin_target_on_chains(st, target_id, self.config.replication_factor);
+                    if st.ext.is_draining_or_drained(target_id) {
+                        if let Some(minted) = fence_restarted_draining_target(
+                            st,
+                            target_id,
+                            self.config,
+                            proposed_ts_ms,
+                        ) {
+                            newly_minted_view = Some(minted);
+                        }
+                    } else {
+                        if let Some(tmut) = st.chain_table.targets.get_mut(&target_id) {
+                            tmut.state = TargetState::ProbationCatchUp;
+                        }
+                        rejoin_target_on_chains(st, target_id, self.config.replication_factor);
+                    }
                     st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
                 }
 
@@ -1057,8 +1074,12 @@ impl PlacementFsm {
                 Ok((bytes, minted))
             }
             PlacementCmd::CancelTargetDrain(req) => {
-                let (resp, minted) =
-                    crate::placement::autonomy::apply_cancel_target_drain(st, req, proposed_ts_ms)?;
+                let (resp, minted) = crate::placement::autonomy::apply_cancel_target_drain(
+                    st,
+                    self.config,
+                    req,
+                    proposed_ts_ms,
+                )?;
                 let bytes = zulufs_common::encode_compact(&resp)?;
                 Ok((bytes, minted))
             }
@@ -1077,6 +1098,43 @@ impl PlacementFsm {
             }
         }
     }
+}
+
+fn fence_restarted_draining_target(
+    st: &mut PlacementState,
+    target_id: TargetId,
+    cfg: PlacementConfig,
+    proposed_ts_ms: u64,
+) -> Option<AllocView> {
+    let mut affected_cids: Vec<ChainId> = st
+        .chain_table
+        .chains
+        .values()
+        .filter(|c| c.members.contains(&target_id) || c.tail_learner == Some(target_id))
+        .map(|c| c.chain_id)
+        .collect();
+    for (&raw_cid, m) in &st.fault.chain_stages {
+        let cid = ChainId(raw_cid);
+        if m.contains_key(&target_id.0) && !affected_cids.contains(&cid) {
+            affected_cids.push(cid);
+        }
+    }
+    remove_target_from_chains(st, target_id, cfg.replication_factor);
+    for stage_map in st.fault.chain_stages.values_mut() {
+        stage_map.remove(&target_id.0);
+    }
+    let min_safe_ep = st.chain_table.table_epoch.saturating_add(1);
+    for cid in affected_cids {
+        st.ext.record_evicted_from_chain(cid, target_id);
+        st.ext.queue_pending_purge(target_id, cid, min_safe_ep);
+    }
+    st.fault.perseus.remove(&target_id.0);
+    if let Some(tmut) = st.chain_table.targets.get_mut(&target_id) {
+        tmut.state = TargetState::EvictedRebuilding;
+    }
+    let (_, minted) =
+        crate::placement::autonomy::reconcile_healing_and_drains_in_state(st, cfg, proposed_ts_ms);
+    minted
 }
 
 fn count_active_chain_members(st: &PlacementState, chain: &ChainEntry) -> usize {
@@ -1109,6 +1167,13 @@ fn fence_target_transient_suspect(
     ) {
         return false;
     }
+    let affected_cids: Vec<ChainId> = st
+        .chain_table
+        .chains
+        .values()
+        .filter(|c| c.members.contains(&target_id))
+        .map(|c| c.chain_id)
+        .collect();
     if let Some(tmut) = st.chain_table.targets.get_mut(&target_id) {
         tmut.state = TargetState::TransientSuspect;
     }
@@ -1128,6 +1193,16 @@ fn fence_target_transient_suspect(
         rec.soak_healthy_since_ms = None;
     }
     remove_target_from_chains(st, target_id, replication_factor);
+    if st.ext.is_draining_or_drained(target_id) {
+        for stage_map in st.fault.chain_stages.values_mut() {
+            stage_map.remove(&target_id.0);
+        }
+        let min_safe_ep = st.chain_table.table_epoch.saturating_add(1);
+        for cid in affected_cids {
+            st.ext.record_evicted_from_chain(cid, target_id);
+            st.ext.queue_pending_purge(target_id, cid, min_safe_ep);
+        }
+    }
     true
 }
 

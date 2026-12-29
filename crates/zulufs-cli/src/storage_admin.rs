@@ -108,15 +108,15 @@ pub async fn init_storage_target_with_options(
 pub fn build_storage_serve_config(
     data_dir: &Path,
     target_id: TargetId,
-    workers: usize,
+    workers_override: Option<usize>,
     capacity_override: Option<u64>,
     rack_override: Option<u16>,
 ) -> Result<(StorageTargetConfig, Option<RackId>)> {
     std::fs::create_dir_all(data_dir)?;
     let mut cfg = StorageTargetConfig::production(data_dir);
     cfg.target_id = target_id;
-    cfg.workers = workers.max(1);
 
+    let mut manifest_workers = None;
     let mut manifest_bytes = None;
     let mut manifest_rack = None;
     let manifest_path = data_dir.join(TARGET_MANIFEST_FILE);
@@ -126,9 +126,11 @@ pub fn build_storage_serve_config(
             .map_err(|e| ZulufsError::Codec(format!("decode target manifest: {e}")))?;
         cfg.virtual_slices = manifest.virtual_slices;
         cfg.slabs_per_segment = manifest.slabs_per_segment;
+        manifest_workers = Some(manifest.workers);
         manifest_bytes = manifest.total_drive_bytes;
         manifest_rack = manifest.rack_id;
     }
+    cfg.workers = workers_override.or(manifest_workers).unwrap_or(4).max(1);
 
     let drive_bytes = match capacity_override.or(manifest_bytes) {
         Some(b) => b,

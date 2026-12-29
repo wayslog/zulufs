@@ -921,6 +921,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         )
                     };
                     st.update_lease_monotonic(anchor);
+                } else {
+                    st.lease = None;
                 }
                 st.update_chain_table(self.config.target_id, resp.chain_table, was_readable);
                 self.prune_stale_4b_state(&st.chain_table);
@@ -2997,6 +2999,143 @@ mod tests {
         assert_eq!(req.target_id, TargetId(7));
         assert_eq!(req.errno_code, EIO_CODE);
         assert_eq!(req.reason, "early EIO wakeup");
+
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perseus_latency_samples_expire_and_never_re_report_historical_p99_without_fresh_completions()
+     {
+        let kv = MemoryEngine::new();
+        let (autonomy, _rx) = StorageAutonomyState::new(StorageAutonomyConfig {
+            health_report_interval: Duration::from_millis(60),
+            ..StorageAutonomyConfig::default()
+        });
+
+        // 1. Record a brief slow local I/O burst (`420_000 us`): first report consumes it once.
+        autonomy.record_io_sample(420_000);
+        let (first_p99, first_qd) = autonomy.take_fresh_p99_and_qd();
+        assert_eq!(first_p99, 420_000);
+        assert!(first_qd >= 1);
+
+        // 2. While a foreground RPC remains outstanding (e.g. waiting on client RMA or downstream
+        //    CRAQ acknowledgements) with ZERO new local I/O completions, subsequent health reports
+        //    MUST NOT re-report the historical `420_000 us` burst!
+        let _outstanding_rpc = ForegroundIoScope::enter(&autonomy, &kv, true);
+        let (second_p99, second_qd) = autonomy.take_fresh_p99_and_qd();
+        assert_eq!(
+            (second_p99, second_qd),
+            (0, 0),
+            "historical local P99 must not be re-reported when no fresh local completions occurred"
+        );
+
+        // 3. Once the time-bounded window (`2 * 60 ms = 120 ms`) elapses, read-only `sample_p99_and_qd`
+        //    also expires the stale sample back to `0`.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let (expired_p99, live_qd) = autonomy.sample_p99_and_qd();
+        assert_eq!(expired_p99, 0, "expired latency sample must age out to 0");
+        assert_eq!(live_qd, 1);
+    }
+
+    #[tokio::test]
+    async fn deferred_retired_chain_purge_returns_none_until_min_safe_epoch_is_reached() {
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(3);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 1;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(3),
+                host_id: HostId(3),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 303,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target,
+        )
+        .await
+        .unwrap();
+
+        let chunk = ChunkId::new(InodeId::new(zulufs_common::HomeShardId(0), 55).unwrap(), 0);
+        let _ = srv
+            .target()
+            .install_full_chunk_snapshot_scoped(
+                ChainId(1),
+                chunk,
+                ChunkVersion::new(ChainEpoch(1), zulufs_common::SliceSeq(1)),
+                0,
+                b"retired-bytes",
+                HopChannel::AdminBg,
+            )
+            .await
+            .unwrap();
+
+        let mut ct = ChainTable {
+            table_epoch: 5,
+            ..ChainTable::default()
+        };
+        ct.chains.insert(
+            ChainId(1),
+            ChainEntry {
+                chain_id: ChainId(1),
+                chain_epoch: ChainEpoch(2),
+                members: vec![TargetId(1), TargetId(2), TargetId(4)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: vec![TargetId(1), TargetId(2), TargetId(4)],
+            },
+        );
+        srv.set_test_lease_and_table(ct.clone());
+
+        // When local `table_epoch` (5) trails `min_safe_table_epoch` (10), purge MUST return
+        // `Ok(None)` so `completed_purges` never falsely ACKs an unexecuted purge!
+        assert_eq!(
+            srv.purge_retired_chain_chunks_cancellable(ChainId(1), 10, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            srv.target()
+                .meta_store()
+                .scan_chain_chunk_metas(&**srv.target().kv(), ChainId(1))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Once `table_epoch` reaches `10`, the sweep executes and returns `Ok(Some(1))`!
+        ct.table_epoch = 10;
+        srv.set_test_lease_and_table(ct);
+        assert_eq!(
+            srv.purge_retired_chain_chunks_cancellable(ChainId(1), 10, None)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(
+            srv.target()
+                .meta_store()
+                .scan_chain_chunk_metas(&**srv.target().kv(), ChainId(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         srv.shutdown();
     }

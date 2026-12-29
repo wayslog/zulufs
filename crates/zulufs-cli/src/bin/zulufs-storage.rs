@@ -91,9 +91,9 @@ struct ServeArgs {
     /// Optional explicit physical drive capacity override in bytes (defaults to manifest or `statvfs`).
     #[arg(long)]
     capacity_bytes: Option<u64>,
-    /// Number of runtime worker contexts owning virtual slices M:1.
-    #[arg(long, default_value_t = 4)]
-    workers: usize,
+    /// Optional override for number of runtime worker contexts (`None` uses manifest or `4`).
+    #[arg(long)]
+    workers: Option<usize>,
 }
 
 #[tokio::main]

@@ -13,10 +13,10 @@
 //! 5. **Reactive Single-Chunk Bit-Rot Point-Repair + Foreground-Aware `BackgroundScrubber`**.
 //! 6. **Idle-Gated `ProgressiveZeroWarmer` & Layer-4 Sparse-Slab Evacuation (`popcount <= 3`)**.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -35,6 +35,14 @@ use crate::craq::pipeline::fetch_chunk_raw_from_peer;
 use crate::rpc_server::StorageRpcServer;
 
 const LATENCY_RING_LEN: usize = 256;
+
+#[derive(Clone, Copy)]
+struct LatencySample {
+    recorded_at: Instant,
+    elapsed_us: u64,
+    qd_at_sample: u32,
+    reported: bool,
+}
 
 struct ActiveHealHandle {
     task: HealingTask,
@@ -158,15 +166,13 @@ pub fn extract_fatal_media_errno(err: &ZulufsError) -> Option<(i32, String)> {
     }
 }
 
-/// Lock-free foreground I/O queue-depth, rolling `P99` local storage latency, and fatal-I/O state
-/// shared with [`StorageRpcServer`].
+/// Foreground I/O queue-depth, time-bounded `P99` local storage latency window, and fatal-I/O
+/// state shared with [`StorageRpcServer`].
 pub struct StorageAutonomyState {
     config: StorageAutonomyConfig,
     in_flight_reads: AtomicU32,
     in_flight_writes: AtomicU32,
-    latency_ring_us: [AtomicU64; LATENCY_RING_LEN],
-    latency_cursor: AtomicUsize,
-    latency_samples: AtomicUsize,
+    latency_samples: Mutex<VecDeque<LatencySample>>,
     fatal_io_errno: AtomicI32,
     fatal_io_reported: AtomicBool,
     fatal_io_reason: Mutex<String>,
@@ -185,15 +191,12 @@ impl StorageAutonomyState {
         config: StorageAutonomyConfig,
     ) -> (Arc<Self>, mpsc::Receiver<(ChainId, ChunkId)>) {
         let (tx, rx) = mpsc::channel(256);
-        let ring = std::array::from_fn(|_| AtomicU64::new(0));
         (
             Arc::new(Self {
                 config,
                 in_flight_reads: AtomicU32::new(0),
                 in_flight_writes: AtomicU32::new(0),
-                latency_ring_us: ring,
-                latency_cursor: AtomicUsize::new(0),
-                latency_samples: AtomicUsize::new(0),
+                latency_samples: Mutex::new(VecDeque::with_capacity(LATENCY_RING_LEN)),
                 fatal_io_errno: AtomicI32::new(0),
                 fatal_io_reported: AtomicBool::new(false),
                 fatal_io_reason: Mutex::new(String::new()),
@@ -259,44 +262,86 @@ impl StorageAutonomyState {
             .fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn record_io_sample(&self, elapsed_us: u64) {
-        let idx = self.latency_cursor.fetch_add(1, Ordering::Relaxed) % LATENCY_RING_LEN;
-        self.latency_ring_us[idx].store(elapsed_us.max(1), Ordering::Relaxed);
-        let prev = self.latency_samples.load(Ordering::Relaxed);
-        if prev < LATENCY_RING_LEN {
-            let _ = self.latency_samples.compare_exchange(
-                prev,
-                (prev + 1).min(LATENCY_RING_LEN),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+    #[inline]
+    fn sample_ttl(&self) -> Duration {
+        self.config
+            .health_report_interval
+            .saturating_mul(2)
+            .max(Duration::from_millis(100))
+    }
+
+    fn prune_expired_samples(&self, ring: &mut VecDeque<LatencySample>, now: Instant) {
+        let ttl = self.sample_ttl();
+        while let Some(front) = ring.front() {
+            if now.saturating_duration_since(front.recorded_at) > ttl {
+                ring.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
-    /// Computes rolling `(p99_local_us, active_queue_depth)` for `Perseus` health reporting.
+    pub(crate) fn record_io_sample(&self, elapsed_us: u64) {
+        let now = Instant::now();
+        let (w, r) = self.in_flight_counts();
+        let qd = w.saturating_add(r).max(1);
+        let mut ring = self.latency_samples.lock();
+        self.prune_expired_samples(&mut ring, now);
+        if ring.len() >= LATENCY_RING_LEN {
+            ring.pop_front();
+        }
+        ring.push_back(LatencySample {
+            recorded_at: now,
+            elapsed_us: elapsed_us.max(1),
+            qd_at_sample: qd,
+            reported: false,
+        });
+    }
+
+    /// Computes live time-bounded `(p99_local_us, active_queue_depth)` over non-expired local
+    /// completions (returning `p99_local_us == 0` once historical samples age past the window).
     pub fn sample_p99_and_qd(&self) -> (u64, u32) {
         let (w, r) = self.in_flight_counts();
         let qd = w.saturating_add(r);
-        let n = self
-            .latency_samples
-            .load(Ordering::Relaxed)
-            .min(LATENCY_RING_LEN);
-        if n == 0 {
+        let now = Instant::now();
+        let mut ring = self.latency_samples.lock();
+        self.prune_expired_samples(&mut ring, now);
+        if ring.is_empty() {
             return (0, qd);
         }
-        let mut samples = Vec::with_capacity(n);
-        for slot in self.latency_ring_us.iter().take(n) {
-            let v = slot.load(Ordering::Relaxed);
-            if v > 0 {
-                samples.push(v);
-            }
-        }
-        if samples.is_empty() {
-            return (0, qd);
-        }
+        let mut samples: Vec<u64> = ring.iter().map(|s| s.elapsed_us).collect();
+        drop(ring);
         samples.sort_unstable();
         let p99_idx = ((samples.len() * 99) / 100).min(samples.len() - 1);
         (samples[p99_idx], qd)
+    }
+
+    /// Consumes ONLY fresh, non-expired local I/O completions recorded since the previous
+    /// `Perseus` report. When zero fresh local operations completed in this interval, returns
+    /// `(0, 0)` so stale historical bursts never repeatedly advance `Perseus` outlier timers while
+    /// foreground RPCs wait on client RMA or downstream peers.
+    pub fn take_fresh_p99_and_qd(&self) -> (u64, u32) {
+        let (w, r) = self.in_flight_counts();
+        let live_qd = w.saturating_add(r);
+        let now = Instant::now();
+        let mut ring = self.latency_samples.lock();
+        self.prune_expired_samples(&mut ring, now);
+        let mut fresh: Vec<u64> = Vec::with_capacity(ring.len());
+        let mut max_sample_qd = 0u32;
+        for s in ring.iter_mut() {
+            if !s.reported {
+                s.reported = true;
+                fresh.push(s.elapsed_us);
+                max_sample_qd = max_sample_qd.max(s.qd_at_sample);
+            }
+        }
+        drop(ring);
+        if fresh.is_empty() {
+            return (0, 0);
+        }
+        fresh.sort_unstable();
+        let p99_idx = ((fresh.len() * 99) / 100).min(fresh.len() - 1);
+        (fresh[p99_idx], live_qd.max(max_sample_qd).max(1))
     }
 
     pub(crate) fn latch_fatal_io(&self, errno_code: i32, reason: String) -> bool {
@@ -824,12 +869,16 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                         .await;
                     srv.autonomy().live_4a_progress.lock().remove(&chain_id);
                     if let Ok(cp) = res
-                        && cp.attached
                         && !cancel.load(Ordering::Acquire)
                     {
-                        let _ = srv
-                            .run_tail_sync_4b_and_promote(chain_id, replace_member)
-                            .await;
+                        if cp.attached {
+                            let _ = srv
+                                .run_tail_sync_4b_and_promote(chain_id, replace_member)
+                                .await;
+                        } else if cp.retry_after_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(cp.retry_after_ms.min(1_000)))
+                                .await;
+                        }
                     }
                 }
                 HealingTask::RunPromote4b {
@@ -849,10 +898,15 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     min_safe_table_epoch,
                 } => {
                     if !cancel.load(Ordering::Acquire)
-                        && srv
-                            .purge_retired_chain_chunks(chain_id, min_safe_table_epoch)
-                            .await
-                            .is_ok()
+                        && matches!(
+                            srv.purge_retired_chain_chunks_cancellable(
+                                chain_id,
+                                min_safe_table_epoch,
+                                Some(&cancel),
+                            )
+                            .await,
+                            Ok(Some(_))
+                        )
                     {
                         srv.autonomy().completed_purges.lock().insert(chain_id);
                     }
@@ -959,7 +1013,7 @@ async fn probe_neighbors_and_report_health<K: KvEngine>(
         }
     }
 
-    let (p99_local_us, queue_depth) = server.autonomy().sample_p99_and_qd();
+    let (p99_local_us, queue_depth) = server.autonomy().take_fresh_p99_and_qd();
     let worker_progress_tickets = server.target().probe_workers_liveness().await;
     let req = ReportHealthAndWitnessReq {
         reporter_target_id: my_tid,

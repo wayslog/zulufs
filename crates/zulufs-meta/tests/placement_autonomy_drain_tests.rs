@@ -896,3 +896,209 @@ async fn placement_ext_state_persists_across_rocksdb_meta_server_restart() {
     assert_eq!(cluster_st.chains.len(), 4);
     srv2.shutdown().await;
 }
+
+#[tokio::test]
+async fn restarted_draining_member_is_fenced_without_lease_renewal_and_drain_waits_for_rf_rebuild()
+{
+    let kv = Arc::new(zulufs_kv::MemoryEngine::new());
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                auto_expand_chains: true,
+                target_grace_ms: 400,
+                ..PlacementConfig::default()
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        kv,
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for i in 1..=4u32 {
+        srv.placement()
+            .register_target(reg_req(i, i, i as u16, 1))
+            .await
+            .unwrap();
+    }
+
+    // Begin non-destructive drain on `TargetId(3)` while `T3` is still active on 3 chains.
+    let start_drain = srv
+        .placement()
+        .start_target_drain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(start_drain.phase, TargetDrainPhase::Draining);
+    let initial_draining_cids: Vec<ChainId> = start_drain
+        .remaining_chains
+        .iter()
+        .map(|p| p.chain_id)
+        .collect();
+    assert!(!initial_draining_cids.is_empty());
+
+    let epochs_before: BTreeMap<ChainId, u64> = {
+        let ct = srv.placement().get_chain_table().await.unwrap().chain_table;
+        initial_draining_cids
+            .iter()
+            .map(|&cid| (cid, ct.chains[&cid].chain_epoch.0))
+            .collect()
+    };
+
+    // 1. `TargetId(3)` restarts mid-drain (`boot_instance_id = 2`) and sends a heartbeat
+    //    (and then `register_target` with `boot_instance_id = 3`):
+    //    - `T3` MUST be immediately removed from `chain.members` with `chain_epoch` bumped;
+    //    - `T3` MUST transition to `EvictedRebuilding` and receive `lease_renewed == false`;
+    //    - `TargetDrainPhase` MUST remain `Draining` (NOT prematurely `Completed`!) until
+    //      replacement `T4` finishes rebuilding all evacuated chains back to `RF = 3`!
+    let hb_resp = srv
+        .placement()
+        .target_heartbeat(zulufs_common::TargetHeartbeatReq {
+            target_id: TargetId(3),
+            boot_instance_id: 2,
+            heartbeat_seq: 1,
+            free_bytes: 900_000_000_000,
+            total_bytes: 1_000_000_000_000,
+            worker_progress_tickets: vec![1, 1],
+        })
+        .await
+        .unwrap();
+    assert!(
+        !hb_resp.lease_renewed,
+        "restarted draining member must NOT have its coordinator lease renewed"
+    );
+    assert_eq!(
+        hb_resp.chain_table.targets[&TargetId(3)].state,
+        TargetState::EvictedRebuilding
+    );
+    for &cid in &initial_draining_cids {
+        let entry = &hb_resp.chain_table.chains[&cid];
+        assert!(
+            !entry.members.contains(&TargetId(3)),
+            "restarted draining member T3 must be immediately fenced out of {cid:?}"
+        );
+        assert!(
+            entry.chain_epoch.0 > epochs_before[&cid],
+            "fencing restarted draining member must bump ChainEpoch on {cid:?}"
+        );
+    }
+
+    // Verify `register_target` on a fresh `Draining` restart (`T2` draining -> `register_target`
+    // with new `boot_instance_id`) ALSO fences memberships and withholds lease renewal!
+    let reg_restarted = srv
+        .placement()
+        .register_target(reg_req(3, 3, 3, 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        reg_restarted.chain_table.targets[&TargetId(3)].state,
+        TargetState::EvictedRebuilding
+    );
+
+    let mid_status = srv
+        .placement()
+        .get_drain_status(zulufs_common::GetDrainStatusReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mid_status.phase,
+        TargetDrainPhase::Draining,
+        "drain must stay Draining while evacuated chains are still < RF awaiting T4 rebuild"
+    );
+    assert_eq!(
+        mid_status.remaining_chains.len(),
+        initial_draining_cids.len()
+    );
+
+    // 2. Replacement `T4` finishes `4a -> 4b -> PromoteTailLearner` on all evacuated chains:
+    //    NOW `get_drain_status(T3)` transitions cleanly to `Completed` (`0` remaining chains)!
+    for _round in 0..8 {
+        let poll = srv
+            .placement()
+            .poll_healing_tasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            })
+            .await
+            .unwrap();
+        if poll.tasks.is_empty() {
+            break;
+        }
+        for task in poll.tasks {
+            if let HealingTask::RunCatchUp4a {
+                chain_id,
+                replace_member,
+            } = task
+            {
+                let cp = srv
+                    .placement()
+                    .complete_probation(CompleteProbationReq {
+                        chain_id,
+                        target_id: TargetId(4),
+                        residual_delta_bytes: 0,
+                    })
+                    .await
+                    .unwrap();
+                assert!(cp.attached);
+                let ep = cp.chain_table.chains[&chain_id].chain_epoch;
+                srv.placement()
+                    .promote_tail_learner(PromoteTailLearnerReq {
+                        chain_id,
+                        replace_member,
+                        expected_chain_epoch: Some(ep),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    let final_status = srv
+        .placement()
+        .get_drain_status(zulufs_common::GetDrainStatusReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_status.phase, TargetDrainPhase::Completed);
+    assert!(final_status.remaining_chains.is_empty());
+
+    // 3. Running `cancel_target_drain` (`undrain`) on the cleanly drained healthy drive re-commissions it!
+    let undrained = srv
+        .placement()
+        .cancel_target_drain(CancelTargetDrainReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(undrained.phase, TargetDrainPhase::NotDraining);
+    assert_eq!(
+        srv.placement()
+            .get_chain_table()
+            .await
+            .unwrap()
+            .chain_table
+            .targets[&TargetId(3)]
+            .state,
+        TargetState::HealthyActive
+    );
+    srv.shutdown().await;
+}

@@ -106,6 +106,18 @@ async fn statvfs_probing_and_capacity_rack_manifest_persistence() {
     let insp = inspect_storage_target(td.path()).await.unwrap();
     assert!(insp.bitmap_consistent);
     assert_eq!(insp.total_drive_bytes, custom_cap);
+    assert_eq!(insp.workers, 2);
+
+    let (serve_cfg, serve_rack) =
+        zulufs_cli::build_storage_serve_config(td.path(), TargetId(9), None, None, None).unwrap();
+    assert_eq!(serve_cfg.workers, 2, "serve must inherit manifest workers");
+    assert_eq!(serve_cfg.total_drive_bytes, custom_cap);
+    assert_eq!(serve_rack, Some(RackId(7)));
+
+    let (override_cfg, _) =
+        zulufs_cli::build_storage_serve_config(td.path(), TargetId(9), Some(6), None, None)
+            .unwrap();
+    assert_eq!(override_cfg.workers, 6);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

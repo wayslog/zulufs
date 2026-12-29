@@ -211,7 +211,14 @@ impl PlacementService {
         // BEFORE registering so stale expired timestamps from an earlier term are wiped cleanly!
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::RegisterTarget(req)).await?;
+        let resp: RegisterTargetResp = zulufs_common::decode_compact(&raw)?;
         let grace = self.fsm.config().target_grace_ms;
+        let allow_lease = resp.chain_table.targets.get(&target_id).is_some_and(|t| {
+            !matches!(
+                t.state,
+                TargetState::TransientSuspect | TargetState::EvictedRebuilding
+            )
+        });
         {
             let mut leases = self.leases.lock();
             // P1-8 / A-P1-2: Clear stale worker stall history ONLY when `boot_instance_id` changed!
@@ -222,14 +229,18 @@ impl PlacementService {
             {
                 leases.worker_tickets.remove(&target_id);
             }
-            let now_ms = leases.now_mono_ms();
-            let new_exp = now_ms.saturating_add(grace);
-            let entry = leases.expiries_ms.entry(target_id).or_insert(0);
-            if new_exp > *entry {
-                *entry = new_exp;
+            if allow_lease {
+                let now_ms = leases.now_mono_ms();
+                let new_exp = now_ms.saturating_add(grace);
+                let entry = leases.expiries_ms.entry(target_id).or_insert(0);
+                if new_exp > *entry {
+                    *entry = new_exp;
+                }
+            } else {
+                leases.expiries_ms.remove(&target_id);
             }
         }
-        zulufs_common::decode_compact(&raw)
+        Ok(resp)
     }
 
     /// Handles `TargetHeartbeat`: verifies linearizable leadership BEFORE inspecting local state,
@@ -239,7 +250,7 @@ impl PlacementService {
         let _op_guard = self.lease_op_lock.lock().await;
         let t_recv = self.ensure_linearizable_leader().await?;
 
-        let (needs_write, allow_lease_renew) = {
+        let needs_write = {
             let st = self.fsm.snapshot_state();
             match st.chain_table.targets.get(&req.target_id) {
                 None => {
@@ -266,13 +277,11 @@ impl PlacementService {
                             .get(&req.target_id.0)
                             .and_then(|r| r.soak_healthy_since_ms)
                             .is_none();
-                    let changed = recovering_transient
+                    recovering_transient
                         || info.boot_instance_id != req.boot_instance_id
                         || info.free_bytes != req.free_bytes
                         || info.capacity_bytes != req.total_bytes
-                        || evicted_needs_soak_stamp;
-                    let renew = info.state != TargetState::EvictedRebuilding;
-                    (changed, renew)
+                        || evicted_needs_soak_stamp
                 }
             }
         };
@@ -306,6 +315,14 @@ impl PlacementService {
             self.fsm.snapshot_chain_table()
         };
 
+        // Evaluate lease eligibility AFTER `UpdateTargetCapacity` commits so a restarted draining
+        // target fenced to `EvictedRebuilding` never receives a renewed coordinator lease!
+        let allow_lease_renew = chain_table.targets.get(&req.target_id).is_some_and(|t| {
+            !matches!(
+                t.state,
+                TargetState::TransientSuspect | TargetState::EvictedRebuilding
+            )
+        });
         let grace = self.fsm.config().target_grace_ms;
         if allow_lease_renew {
             let new_exp = t_recv.saturating_add(grace);
@@ -314,6 +331,8 @@ impl PlacementService {
             if new_exp > *entry {
                 *entry = new_exp;
             }
+        } else {
+            self.leases.lock().expiries_ms.remove(&req.target_id);
         }
 
         Ok(TargetHeartbeatResp {
@@ -637,9 +656,13 @@ impl PlacementService {
         req: CancelTargetDrainReq,
     ) -> Result<TargetDrainStatusResp> {
         let _op_guard = self.lease_op_lock.lock().await;
-        let _ = self.ensure_linearizable_leader().await?;
+        let now_ms = self.ensure_linearizable_leader().await?;
         let raw = self.propose(PlacementCmd::CancelTargetDrain(req)).await?;
-        zulufs_common::decode_compact(&raw)
+        let resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw)?;
+        let (ct, _) = self.fsm.snapshot_chain_table();
+        self.prune_fenced_leases(&ct);
+        self.seed_missing_leases_for_active_targets(&ct, now_ms);
+        Ok(resp)
     }
 
     /// Queries linearizable `Target Drain` progress for `req.target_id`.
@@ -652,7 +675,8 @@ impl PlacementService {
                 req.target_id
             )));
         }
-        Ok(autonomy::build_drain_status_resp(&st, req.target_id))
+        let rf = self.fsm.config().replication_factor.max(1);
+        Ok(autonomy::build_drain_status_resp(&st, rf, req.target_id))
     }
 
     /// Queries linearizable cluster-wide topology, target health, healing plans, and `AllocView` slots.

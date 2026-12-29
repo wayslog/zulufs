@@ -683,8 +683,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         .map_or(ChunkVersion::ZERO, |m| m.committed_version)
                         < e.committed_version
             })
-            .map(|e| u64::from(e.logical_byte_len))
-            .sum();
+            .fold(0u64, |acc, e| {
+                acc.saturating_add(u64::from(e.logical_byte_len))
+            });
         Ok(delta_bytes)
     }
 
@@ -843,8 +844,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                 .map_or(ChunkVersion::ZERO, |m| m.committed_version)
                                 < e.committed_version
                     })
-                    .map(|e| u64::from(e.logical_byte_len))
-                    .sum();
+                    .fold(0u64, |acc, e| {
+                        acc.saturating_add(u64::from(e.logical_byte_len))
+                    });
                 let mut pulled_bytes = 0u64;
                 if is_cancelled() {
                     return Ok(cancelled_resp());
@@ -863,7 +865,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     tail_chunk_set.insert(entry.chunk_id);
                     if entry.is_tombstone {
                         self.target()
-                            .tombstone_redirected_chunk_scoped(
+                            .tombstone_redirected_chunk_bg_scoped(
                                 chain_id,
                                 entry.chunk_id,
                                 entry.redirect_target.unwrap_or(ChainId(0)),
@@ -992,18 +994,37 @@ impl<K: KvEngine> StorageRpcServer<K> {
         chain_id: ChainId,
         min_safe_table_epoch: u64,
     ) -> Result<usize> {
+        Ok(self
+            .purge_retired_chain_chunks_cancellable(chain_id, min_safe_table_epoch, None)
+            .await?
+            .unwrap_or(0))
+    }
+
+    /// Cancellable retired-chain reclamation returning `Ok(None)` whenever the purge was deferred
+    /// (`table_epoch < min_safe_table_epoch` or still present in topology) or cancelled mid-sweep,
+    /// and `Ok(Some(purged_chunks))` strictly when the full retired-chain sweep completed.
+    pub async fn purge_retired_chain_chunks_cancellable(
+        &self,
+        chain_id: ChainId,
+        min_safe_table_epoch: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<usize>> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
         self.refresh_chain_table().await?;
+        if is_cancelled() {
+            return Ok(None);
+        }
         {
             let ct = self.chain_table_snapshot();
             if ct.table_epoch < min_safe_table_epoch {
-                return Ok(0);
+                return Ok(None);
             }
             if let Some(entry) = ct.chains.get(&chain_id)
                 && (entry.members.contains(&self.target_id())
                     || entry.tail_learner == Some(self.target_id())
                     || entry.last_serving.contains(&self.target_id()))
             {
-                return Ok(0);
+                return Ok(None);
             }
         }
 
@@ -1017,6 +1038,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             dirty_cids.insert(pd.chunk_id);
         }
         for cid in dirty_cids {
+            if is_cancelled() {
+                return Ok(None);
+            }
             let cur_ver = self
                 .target()
                 .meta_store()
@@ -1036,6 +1060,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .await?;
         let mut purged = 0usize;
         for (cid, _) in local_chunks {
+            if is_cancelled() {
+                return Ok(None);
+            }
             if self
                 .target()
                 .delete_chunk_if_seq_lt_bg_scoped(chain_id, cid, None)
@@ -1050,6 +1077,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .scan_chain_redirect_hints(&**self.target().kv(), chain_id)
             .await?;
         for (cid, _) in redirs {
+            if is_cancelled() {
+                return Ok(None);
+            }
             let _ = self
                 .target()
                 .meta_store()
@@ -1058,7 +1088,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
         let _ = self.target().reap_all_unpinned_reclaims().await;
         self.set_last_4a_seq(chain_id, 0);
-        Ok(purged)
+        Ok(Some(purged))
     }
 
     /// Executes on-path `4b. TailSyncing` final pre-promotion drain (`e4b_cut_seq`) and calls
@@ -1245,7 +1275,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     } => {
                         match self
                             .target()
-                            .delete_chunk_if_seq_lt_scoped(
+                            .delete_chunk_if_seq_lt_bg_scoped(
                                 chain_id,
                                 entry.chunk_id,
                                 cutoff_truncate_seq,
@@ -1258,7 +1288,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     }
                     ChainMutationKind::Tombstone { new_chain_id } => {
                         self.target()
-                            .tombstone_redirected_chunk_scoped(
+                            .tombstone_redirected_chunk_bg_scoped(
                                 chain_id,
                                 entry.chunk_id,
                                 new_chain_id,
