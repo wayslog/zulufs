@@ -96,6 +96,22 @@ impl SegmentLayout {
     }
 }
 
+/// Storage I/O driver selection policy for [`crate::StorageTarget::open_rocksdb`] and
+/// [`crate::StorageTarget::open_with_kv_configured`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IoDriverMode {
+    /// Platform default: Linux per-worker `io_uring` `FixedBuffers` reactors (`1x` `RLIMIT_MEMLOCK`,
+    /// fail-fast diagnostics with zero silent degradation) when compiled on Linux with
+    /// `--features linux-uring`; portable bounded-thread-pool `pread`/`pwrite` otherwise.
+    #[default]
+    Auto,
+    /// Strictly require Linux per-worker `io_uring` `FixedBuffers` reactors; fail fast with an
+    /// actionable `RLIMIT_MEMLOCK` / `CAP_IPC_LOCK` / seccomp / feature diagnostic if unavailable.
+    LinuxUring,
+    /// Explicitly opt into the portable bounded-thread-pool `pread`/`pwrite` backend.
+    Portable,
+}
+
 /// Configuration for a per-drive `Storage Target` (`ADR-0002`, `ADR-0010`, `ADR-0011`).
 #[derive(Debug, Clone)]
 pub struct StorageTargetConfig {
@@ -127,6 +143,10 @@ pub struct StorageTargetConfig {
     pub sync_wal: bool,
     /// Call `DirectFile::sync_data()` after durable data writes before committing metadata.
     pub sync_data_on_write: bool,
+    /// I/O driver selection policy (defaults to Linux `io_uring` `FixedBuffers` when enabled).
+    pub io_driver_mode: IoDriverMode,
+    /// Per-worker Linux `io_uring` submission queue depth (power of two `>= 8`, default `256`).
+    pub uring_ring_entries: u32,
     /// Aligned DMA buffer pool configuration.
     pub buffer_pool_config: BufferPoolConfig,
     /// Drive-local `RocksDB` engine configuration.
@@ -152,7 +172,23 @@ impl StorageTargetConfig {
             direct_io: true,
             sync_wal: true,
             sync_data_on_write: true,
-            buffer_pool_config: BufferPoolConfig::default(),
+            io_driver_mode: IoDriverMode::Auto,
+            uring_ring_entries: 256,
+            // P1-3: Production pool allocates `8 x 64 MiB = 512 MiB` (`256` base pages) with a
+            // `128 MiB` (`64` pages) `ReadStaging` budget so full `64 MiB` `read_range_pinned`
+            // scans stay 100% pinned without detaching to heap `Bytes`.
+            buffer_pool_config: BufferPoolConfig {
+                super_region_bytes: zulufs_io::DEFAULT_SUPER_REGION_BYTES,
+                super_region_count: 8,
+                num_cores: BufferPoolConfig::default().num_cores,
+                quotas: Some(zulufs_io::ChannelQuotas {
+                    client_hop1_pages: 80,
+                    chain_hop2_pages: 48,
+                    tail_hop3_pages: 48,
+                    read_staging_pages: 64,
+                    admin_bg_pages: 16,
+                }),
+            },
             rocksdb_config: RocksDbConfig::default(),
         }
     }
@@ -185,8 +221,10 @@ impl StorageTargetConfig {
             direct_io: true,
             sync_wal: false,
             sync_data_on_write: false,
+            io_driver_mode: IoDriverMode::Auto,
+            uring_ring_entries: 256,
             buffer_pool_config: BufferPoolConfig {
-                super_region_bytes: 32 * 1024 * 1024,
+                super_region_bytes: 64 * 1024 * 1024,
                 super_region_count: 1,
                 num_cores: 4,
                 quotas: None,
@@ -216,6 +254,12 @@ impl StorageTargetConfig {
             return Err(ZulufsError::InvalidArgument(
                 "workers must be >= 1".to_owned(),
             ));
+        }
+        if self.uring_ring_entries < 8 || !self.uring_ring_entries.is_power_of_two() {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "uring_ring_entries ({}) must be a power of two >= 8",
+                self.uring_ring_entries
+            )));
         }
         let _ = SegmentLayout::new(self.slabs_per_segment)?;
         if self.ephemeral_segment_bytes < CRC_BLOCK_SIZE_BYTES as u64
@@ -348,6 +392,32 @@ impl SegmentFile {
         layout: SegmentLayout,
         direct_io: bool,
     ) -> Result<Self> {
+        Self::open_or_create_with_hop(
+            driver,
+            pool,
+            HopChannel::AdminBg,
+            path,
+            slice_id,
+            segment_id,
+            layout,
+            direct_io,
+        )
+        .await
+    }
+
+    /// Lazily creates or reopens `slice_{slice_id:02}/seg_{segment_id:05}.dat`, attributing any
+    /// CRC header hydration fallback allocation to `hop` if `HopChannel::AdminBg` is saturated.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_or_create_with_hop(
+        driver: &IoDriver,
+        pool: &AlignedBufferPool,
+        hop: HopChannel,
+        path: &Path,
+        slice_id: SliceId,
+        segment_id: u16,
+        layout: SegmentLayout,
+        direct_io: bool,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -356,7 +426,8 @@ impl SegmentFile {
         let mut crc_mirror = vec![0u32; layout.blocks_4k_per_segment as usize];
 
         if existed {
-            Self::load_crc_header_into(&file, pool, &mut crc_mirror, layout.crc_raw_bytes).await?;
+            Self::load_crc_header_into(&file, pool, hop, &mut crc_mirror, layout.crc_raw_bytes)
+                .await?;
         }
 
         let header_sector_locks = (0..CRC_HEADER_LOCK_STRIPES)
@@ -377,11 +448,21 @@ impl SegmentFile {
     async fn load_crc_header_into(
         file: &DirectFile,
         pool: &AlignedBufferPool,
+        hop: HopChannel,
         crc_mirror: &mut [u32],
         crc_raw_bytes: u64,
     ) -> Result<()> {
         let mut offset = 0u64;
-        let mut buf = pool.alloc(HopChannel::AdminBg, BufClass::Size2M)?;
+        // Prefer `AdminBg` so lazy segment opens do not consume foreground quota when idle, but
+        // fall back to the caller's `hop` on `BufferPoolExhausted` so background `AdminBg`
+        // pressure (or `admin_bg_pages == 0` configs) can never starve foreground opens.
+        let mut buf = match pool.alloc(HopChannel::AdminBg, BufClass::Size2M) {
+            Ok(b) => b,
+            Err(ZulufsError::BufferPoolExhausted { .. }) if hop != HopChannel::AdminBg => {
+                pool.alloc(hop, BufClass::Size2M)?
+            }
+            Err(err) => return Err(err),
+        };
         while offset < crc_raw_bytes {
             let chunk_len = ((crc_raw_bytes - offset) as usize).min(buf.capacity());
             let aligned_len = chunk_len.next_multiple_of(CRC_BLOCK_SIZE_BYTES);
@@ -521,7 +602,7 @@ impl SegmentFile {
             sector_guards.push(self.header_sector_locks[idx].lock().await);
         }
 
-        let mut crc_buf = pool.alloc_for_len(channel, header_write_len)?;
+        let mut crc_buf = alloc_crc_header_buf(pool, channel, header_write_len).await?;
         {
             let mut mirror = self.crc_mirror.write();
             mirror[first_block..last_block_excl].copy_from_slice(block_crcs);
@@ -582,5 +663,68 @@ impl std::fmt::Debug for SegmentFile {
             .field("layout", &self.layout)
             .field("path", &self.file.path())
             .finish()
+    }
+}
+
+/// Allocates a tiny `4 KiB`/`8 KiB` CRC header buffer for `write_blocks_with_crcs`.
+///
+/// Prefers `channel` directly; if `channel` is 100% saturated by caller-held zero-copy `2 MiB`
+/// `FixedBufSlice`s (e.g., `AdminBg` with `quota == 1` or `N == quota` concurrent `2 MiB` writes
+/// on `ClientHop1`/`ChainHop2`), falls back non-blockingly to `AdminBg`/`ReadStaging` (NEVER
+/// encroaching on `ChainHop2`/`TailHop3` reserves per `ADR-0003`) before waiting with backpressure.
+async fn alloc_crc_header_buf(
+    pool: &AlignedBufferPool,
+    channel: HopChannel,
+    len: usize,
+) -> Result<FixedBufMut> {
+    let class = BufClass::for_len(len)?;
+    match pool.alloc(channel, class) {
+        Ok(buf) => return Ok(buf),
+        Err(ZulufsError::BufferPoolExhausted { .. }) => {}
+        Err(other) => return Err(other),
+    }
+    // Brief yield on the primary channel before borrowing a tiny CRC header slot.
+    tokio::task::yield_now().await;
+    if let Ok(buf) = pool.alloc(channel, class) {
+        return Ok(buf);
+    }
+    if channel != HopChannel::AdminBg
+        && let Ok(buf) = pool.alloc(HopChannel::AdminBg, class)
+    {
+        return Ok(buf);
+    }
+    if channel != HopChannel::ReadStaging
+        && let Ok(buf) = pool.alloc(HopChannel::ReadStaging, class)
+    {
+        return Ok(buf);
+    }
+    alloc_with_backpressure(pool, channel, class).await
+}
+
+/// Allocates a `class` buffer from `channel`, retrying briefly on transient `BufferPoolExhausted`
+/// bursts up to `500 ms` so concurrent `2 MiB` pipelines drain smoothly without false failures.
+pub(crate) async fn alloc_with_backpressure(
+    pool: &AlignedBufferPool,
+    channel: HopChannel,
+    class: BufClass,
+) -> Result<FixedBufMut> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut yields = 0u32;
+    loop {
+        match pool.alloc(channel, class) {
+            Ok(buf) => return Ok(buf),
+            Err(err @ ZulufsError::BufferPoolExhausted { .. }) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                if yields < 4 {
+                    yields += 1;
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
+            Err(other) => return Err(other),
+        }
     }
 }

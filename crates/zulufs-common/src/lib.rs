@@ -33,9 +33,9 @@ pub use protocol::{
     CHUNK_STATE_WRITE_FROZEN, ChunkDmaPinCounter, DEFAULT_CHUNK_KV_MAX_TTL_MS, ExtentRun,
     LOCAL_CHUNK_META_FAST_PATH_LEN, LocalChunkMeta, PhysicalSlotAddr, RmaWindowDesc, SegmentRole,
     ShadowSlotDesc, SlotTier, WIRE_FLAG_HAS_CHAIN_EPOCH, WIRE_FLAG_HAS_TARGET_SHARD,
-    WIRE_FLAG_IS_ERROR, WIRE_FLAG_IS_RESPONSE, WIRE_FLAG_MUTATING, WIRE_FLAG_READ_COMPAT_EPOCH,
-    WIRE_FLAG_TCP_FALLBACK, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION, WireFrameHeader,
-    is_ephemeral_expired, monotonic_now_ms,
+    WIRE_FLAG_IS_ERROR, WIRE_FLAG_IS_RESPONSE, WIRE_FLAG_MUTATING, WIRE_FLAG_RDMA_RKEY,
+    WIRE_FLAG_READ_COMPAT_EPOCH, WIRE_FLAG_TCP_FALLBACK, WIRE_FRAME_MAGIC, WIRE_FRAME_VERSION,
+    WireFrameHeader, is_ephemeral_expired, monotonic_now_ms,
 };
 pub use rpc_types::*;
 pub use topology::{

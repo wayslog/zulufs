@@ -431,6 +431,8 @@ impl TreiberPageStack {
 /// Metadata and lock-free sub-slicing bitmasks for one `2 MiB` base page.
 struct PageMeta {
     super_region_id: u16,
+    partition_id: u16,
+    partition_buf_index: u16,
     region_offset: u32,
     base_ptr: NonNull<u8>,
     home_core: u16,
@@ -464,12 +466,16 @@ unsafe impl Sync for PageMeta {}
 impl PageMeta {
     fn new(
         super_region_id: u16,
+        partition_id: u16,
+        partition_buf_index: u16,
         region_offset: u32,
         base_ptr: NonNull<u8>,
         home_core: u16,
     ) -> Self {
         Self {
             super_region_id,
+            partition_id,
+            partition_buf_index,
             region_offset,
             base_ptr,
             home_core,
@@ -610,10 +616,179 @@ impl CoreShard {
     }
 }
 
+/// Per-partition priority-preserving quota limits (`TailHop3 > ChainHop2 > {ClientHop1,
+/// ReadStaging, AdminBg}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartitionQuotaLimits {
+    client_hop1_cap: usize,
+    read_staging_cap: usize,
+    admin_bg_cap: usize,
+    low_priority_limit: usize,
+    non_tail_limit: usize,
+}
+
+impl PartitionQuotaLimits {
+    #[inline]
+    fn low_channel_cap(self, channel: HopChannel) -> usize {
+        match channel {
+            HopChannel::ClientHop1 => self.client_hop1_cap,
+            HopChannel::ReadStaging => self.read_staging_cap,
+            HopChannel::AdminBg => self.admin_bg_cap,
+            HopChannel::ChainHop2 | HopChannel::TailHop3 => 0,
+        }
+    }
+
+    fn from_partition_quotas(pq: ChannelQuotas, part_pages: usize) -> Self {
+        Self {
+            client_hop1_cap: pq.client_hop1_pages,
+            read_staging_cap: pq.read_staging_pages,
+            admin_bg_cap: pq.admin_bg_pages,
+            low_priority_limit: part_pages
+                .saturating_sub(pq.chain_hop2_pages.saturating_add(pq.tail_hop3_pages)),
+            non_tail_limit: part_pages.saturating_sub(pq.tail_hop3_pages),
+        }
+    }
+
+    fn distribute_weighted<const N: usize>(
+        budget: usize,
+        mins: [usize; N],
+        caps: [usize; N],
+    ) -> [usize; N] {
+        let mut alloc = mins;
+        let min_sum: usize = mins.iter().sum();
+        let rem = budget.saturating_sub(min_sum);
+        if rem == 0 {
+            return alloc;
+        }
+        let surplus: [usize; N] = std::array::from_fn(|i| caps[i].saturating_sub(mins[i]));
+        let total_surplus: usize = surplus.iter().sum();
+        if rem >= total_surplus {
+            return caps;
+        }
+
+        let mut fracs: [(u128, usize); N] = [(0, 0); N];
+        let mut leftover = rem;
+        let total_u = total_surplus as u128;
+        let rem_u = rem as u128;
+        for i in 0..N {
+            let num = rem_u * (surplus[i] as u128);
+            let add = (num / total_u) as usize;
+            alloc[i] += add;
+            leftover -= add;
+            fracs[i] = (num % total_u, i);
+        }
+
+        if leftover > 0 {
+            let mut order: Vec<(u128, usize)> = fracs
+                .into_iter()
+                .filter(|&(_, i)| alloc[i] < caps[i])
+                .collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, i) in order.into_iter().take(leftover) {
+                alloc[i] += 1;
+            }
+        }
+        alloc
+    }
+
+    fn derive_for_partition(global: ChannelQuotas, part_pages: usize) -> Result<Self> {
+        let q_tail = global.tail_hop3_pages;
+        let q_chain = global.chain_hop2_pages;
+        let q_c1 = global.client_hop1_pages;
+        let q_rs = global.read_staging_pages;
+        let q_bg = global.admin_bg_pages;
+        let q_low = q_c1.saturating_add(q_rs).saturating_add(q_bg);
+
+        let need_tail = usize::from(q_tail > 0);
+        let need_chain = usize::from(q_chain > 0);
+        let has_low = usize::from(q_low > 0);
+        let min_drain_pages = need_tail + need_chain + has_low;
+        if part_pages < min_drain_pages {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "partition has {part_pages} base pages, fewer than minimum {min_drain_pages} required to preserve per-partition drain channel isolation for quotas {global:?}"
+            )));
+        }
+
+        let active_channels = need_tail
+            + need_chain
+            + usize::from(q_c1 > 0)
+            + usize::from(q_rs > 0)
+            + usize::from(q_bg > 0);
+        let sum_q = global.total_pages();
+        let budget = part_pages.min(sum_q);
+
+        if part_pages >= active_channels {
+            let mins = [
+                need_tail,
+                need_chain,
+                usize::from(q_c1 > 0),
+                usize::from(q_rs > 0),
+                usize::from(q_bg > 0),
+            ];
+            let caps = [q_tail, q_chain, q_c1, q_rs, q_bg];
+            let [p_tail, p_chain, p_c1, p_rs, p_bg] = Self::distribute_weighted(budget, mins, caps);
+            Ok(Self {
+                client_hop1_cap: p_c1,
+                read_staging_cap: p_rs,
+                admin_bg_cap: p_bg,
+                low_priority_limit: part_pages.saturating_sub(p_tail.saturating_add(p_chain)),
+                non_tail_limit: part_pages.saturating_sub(p_tail),
+            })
+        } else {
+            let mins = [need_tail, need_chain, has_low];
+            let caps = [q_tail, q_chain, q_low];
+            let [p_tail, _p_chain, p_low] = Self::distribute_weighted(budget, mins, caps);
+            Ok(Self {
+                client_hop1_cap: q_c1.min(p_low),
+                read_staging_cap: q_rs.min(p_low),
+                admin_bg_cap: q_bg.min(p_low),
+                low_priority_limit: p_low,
+                non_tail_limit: part_pages.saturating_sub(p_tail),
+            })
+        }
+    }
+}
+
+/// Disjoint Super-Region partition owned by one worker `io_uring` instance (`1x` `RLIMIT_MEMLOCK`).
+struct PartitionMeta {
+    region_range: std::ops::Range<usize>,
+    total_pages: usize,
+    pages_in_use: AtomicUsize,
+    /// Pages held by all non-`TailHop3` channels (`ClientHop1 + ReadStaging + AdminBg + ChainHop2`),
+    /// strictly capped at `limits.non_tail_limit` so `TailHop3` drain hops can NEVER be starved
+    /// inside any worker partition.
+    non_tail_pages_in_use: AtomicUsize,
+    /// Aggregate pages held by low-priority channels (`ClientHop1 + ReadStaging + AdminBg`),
+    /// strictly capped at `limits.low_priority_limit` so neither `ChainHop2` nor `TailHop3` can
+    /// be starved even on tight partitions with fewer pages than active channels.
+    low_priority_pages_in_use: AtomicUsize,
+    limits: Option<PartitionQuotaLimits>,
+    channel_pages_in_use: [AtomicUsize; HopChannel::COUNT],
+}
+
+impl PartitionMeta {
+    fn new(
+        region_range: std::ops::Range<usize>,
+        total_pages: usize,
+        limits: Option<PartitionQuotaLimits>,
+    ) -> Self {
+        Self {
+            region_range,
+            total_pages,
+            pages_in_use: AtomicUsize::new(0),
+            non_tail_pages_in_use: AtomicUsize::new(0),
+            low_priority_pages_in_use: AtomicUsize::new(0),
+            limits,
+            channel_pages_in_use: std::array::from_fn(|_| AtomicUsize::new(0)),
+        }
+    }
+}
+
 struct BufferPoolInner {
     pool_id: u64,
     super_region_bytes: usize,
     regions: Box<[SuperRegion]>,
+    partitions: Box<[PartitionMeta]>,
     pages: Box<[PageMeta]>,
     cores: Box<[CoreShard]>,
     quotas: ChannelQuotas,
@@ -628,9 +803,7 @@ impl BufferPoolInner {
         current_worker_id() % self.cores.len()
     }
 
-    fn try_reserve_channel_page(&self, channel: HopChannel) -> Result<()> {
-        let limit = self.quotas.quota_for(channel);
-        let counter = &self.channel_pages_in_use[channel.index()];
+    fn try_reserve_counter(counter: &AtomicUsize, limit: usize, channel: HopChannel) -> Result<()> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= limit {
@@ -645,9 +818,108 @@ impl BufferPoolInner {
         }
     }
 
+    fn try_reserve_channel_page(&self, channel: HopChannel) -> Result<()> {
+        let limit = self.quotas.quota_for(channel);
+        Self::try_reserve_counter(&self.channel_pages_in_use[channel.index()], limit, channel)
+    }
+
     fn release_channel_page(&self, channel: HopChannel) {
         let prev = self.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
         debug_assert!(prev > 0, "channel page quota underflow");
+    }
+
+    /// Reserves a `2 MiB` base page strictly inside `partition_id`, enforcing:
+    /// 1. Global hard [`ChannelQuotas`] (`self.quotas`).
+    /// 2. Priority-preserving per-partition hop isolation (`TailHop3 > ChainHop2 > {ClientHop1,
+    ///    ReadStaging, AdminBg}`): ingress/read/bg channels are capped individually and in
+    ///    aggregate so they can NEVER starve `ChainHop2` or `TailHop3` on this partition, while
+    ///    `ChainHop2` and `TailHop3` may burst up to the global channel quota on a hot `Mid`/`Tail`
+    ///    worker partition without ever encroaching on `TailHop3`'s reserved headroom.
+    /// 3. Strict per-partition physical page capacity (`part.total_pages`).
+    fn try_reserve_page_in_partition(
+        &self,
+        partition_id: usize,
+        channel: HopChannel,
+    ) -> Result<()> {
+        self.try_reserve_channel_page(channel)?;
+        let part = &self.partitions[partition_id];
+        let mut reserved_part_channel = false;
+        let mut reserved_low_priority = false;
+        let mut reserved_non_tail = false;
+
+        if let Some(lim) = part.limits {
+            if matches!(
+                channel,
+                HopChannel::ClientHop1 | HopChannel::ReadStaging | HopChannel::AdminBg
+            ) {
+                if let Err(err) = Self::try_reserve_counter(
+                    &part.channel_pages_in_use[channel.index()],
+                    lim.low_channel_cap(channel),
+                    channel,
+                ) {
+                    self.release_channel_page(channel);
+                    return Err(err);
+                }
+                reserved_part_channel = true;
+                if let Err(err) = Self::try_reserve_counter(
+                    &part.low_priority_pages_in_use,
+                    lim.low_priority_limit,
+                    channel,
+                ) {
+                    part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
+                    self.release_channel_page(channel);
+                    return Err(err);
+                }
+                reserved_low_priority = true;
+            }
+            if channel != HopChannel::TailHop3 {
+                if let Err(err) = Self::try_reserve_counter(
+                    &part.non_tail_pages_in_use,
+                    lim.non_tail_limit,
+                    channel,
+                ) {
+                    if reserved_low_priority {
+                        part.low_priority_pages_in_use
+                            .fetch_sub(1, Ordering::Release);
+                    }
+                    if reserved_part_channel {
+                        part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
+                    }
+                    self.release_channel_page(channel);
+                    return Err(err);
+                }
+                reserved_non_tail = true;
+            }
+        }
+
+        if let Err(err) = Self::try_reserve_counter(&part.pages_in_use, part.total_pages, channel) {
+            if reserved_non_tail {
+                part.non_tail_pages_in_use.fetch_sub(1, Ordering::Release);
+            }
+            if reserved_low_priority {
+                part.low_priority_pages_in_use
+                    .fetch_sub(1, Ordering::Release);
+            }
+            if reserved_part_channel {
+                part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
+            }
+            self.release_channel_page(channel);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Pops a free `2 MiB` base page strictly belonging to `partition_id` after capacity was reserved.
+    fn pop_base_page_in_partition(&self, partition_id: usize) -> u32 {
+        loop {
+            if let Some(idx) = self.cores[partition_id].local_free.pop(&self.pages) {
+                return idx;
+            }
+            if let Some(idx) = self.cores[partition_id].remote_return.pop(&self.pages) {
+                return idx;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Pops a free `2 MiB` base page after a channel quota slot has already been reserved.
@@ -793,63 +1065,182 @@ impl BufferPoolInner {
         None
     }
 
-    fn alloc_slot(self: &Arc<Self>, channel: HopChannel, class: BufClass) -> Result<SlotLease> {
-        let core_idx = self.current_core_idx();
-
-        let (page_idx, sub_idx, generation) = if let Some(sub_class_idx) = class.sub_class_index() {
-            // 1. Core-local lock-free partial slab fast path.
-            if let Some(found) =
-                self.try_alloc_from_core_slabs(core_idx, channel, class, sub_class_idx)
-            {
-                found
-            } else {
-                // 2. Reserve a fresh 2 MiB base page for this channel.
-                match self.try_reserve_channel_page(channel) {
-                    Ok(()) => {
-                        let page_idx = self.pop_base_page(core_idx);
-                        let generation = self.pages[page_idx as usize].init_for_allocation(
-                            channel,
-                            core_idx as u16,
-                            class,
-                        );
-                        self.cores[core_idx].publish_slab(
-                            channel,
-                            sub_class_idx,
-                            generation,
-                            page_idx,
-                        );
+    fn alloc_slot(
+        self: &Arc<Self>,
+        bound_partition: Option<u16>,
+        channel: HopChannel,
+        class: BufClass,
+    ) -> Result<SlotLease> {
+        let (page_idx, sub_idx, generation) = if self.partitions.len() > 1 {
+            if let Some(p_u16) = bound_partition {
+                let p = p_u16 as usize;
+                if let Some(sub_class_idx) = class.sub_class_index() {
+                    if let Some(found) =
+                        self.try_alloc_from_core_slabs(p, channel, class, sub_class_idx)
+                    {
+                        found
+                    } else {
+                        self.try_reserve_page_in_partition(p, channel)?;
+                        let page_idx = self.pop_base_page_in_partition(p);
+                        let generation = self.pages[page_idx as usize]
+                            .init_for_allocation(channel, p as u16, class);
+                        self.cores[p].publish_slab(channel, sub_class_idx, generation, page_idx);
                         (page_idx, 0u8, generation)
                     }
-                    Err(err) => {
-                        // 3. Quota full: scan peer cores' partial slabs for this same channel
-                        // before failing so spare sub-slots on other cores are never wasted.
-                        let mut found_peer = None;
-                        for offset in 1..self.cores.len() {
-                            let peer = (core_idx + offset) % self.cores.len();
-                            if let Some(found) =
-                                self.try_alloc_from_core_slabs(peer, channel, class, sub_class_idx)
-                            {
-                                found_peer = Some(found);
-                                break;
+                } else {
+                    self.try_reserve_page_in_partition(p, channel)?;
+                    let page_idx = self.pop_base_page_in_partition(p);
+                    let generation = self.pages[page_idx as usize].init_for_allocation(
+                        channel,
+                        p as u16,
+                        BufClass::Size2M,
+                    );
+                    (page_idx, 0u8, generation)
+                }
+            } else {
+                // Unbound allocation on a partitioned pool (e.g. RDMA/network staging):
+                // prefer the calling worker's partition, spilling to peer partitions if full.
+                let num_p = self.partitions.len();
+                let start_p = self.current_core_idx();
+                if let Some(sub_class_idx) = class.sub_class_index() {
+                    if let Some(found) =
+                        self.try_alloc_from_core_slabs(start_p, channel, class, sub_class_idx)
+                    {
+                        found
+                    } else {
+                        let mut reserved_p = None;
+                        let mut last_err = ZulufsError::BufferPoolExhausted {
+                            channel: channel.as_str(),
+                        };
+                        for offset in 0..num_p {
+                            let p = (start_p + offset) % num_p;
+                            match self.try_reserve_page_in_partition(p, channel) {
+                                Ok(()) => {
+                                    reserved_p = Some(p);
+                                    break;
+                                }
+                                Err(err) => last_err = err,
                             }
                         }
-                        match found_peer {
-                            Some(found) => found,
-                            None => return Err(err),
+                        if let Some(p) = reserved_p {
+                            let page_idx = self.pop_base_page_in_partition(p);
+                            let generation = self.pages[page_idx as usize]
+                                .init_for_allocation(channel, p as u16, class);
+                            self.cores[p].publish_slab(
+                                channel,
+                                sub_class_idx,
+                                generation,
+                                page_idx,
+                            );
+                            (page_idx, 0u8, generation)
+                        } else {
+                            let mut found_peer = None;
+                            for offset in 1..num_p {
+                                let peer = (start_p + offset) % num_p;
+                                if let Some(found) = self.try_alloc_from_core_slabs(
+                                    peer,
+                                    channel,
+                                    class,
+                                    sub_class_idx,
+                                ) {
+                                    found_peer = Some(found);
+                                    break;
+                                }
+                            }
+                            match found_peer {
+                                Some(found) => found,
+                                None => return Err(last_err),
+                            }
                         }
                     }
+                } else {
+                    let mut reserved_p = None;
+                    let mut last_err = ZulufsError::BufferPoolExhausted {
+                        channel: channel.as_str(),
+                    };
+                    for offset in 0..num_p {
+                        let p = (start_p + offset) % num_p;
+                        match self.try_reserve_page_in_partition(p, channel) {
+                            Ok(()) => {
+                                reserved_p = Some(p);
+                                break;
+                            }
+                            Err(err) => last_err = err,
+                        }
+                    }
+                    let Some(p) = reserved_p else {
+                        return Err(last_err);
+                    };
+                    let page_idx = self.pop_base_page_in_partition(p);
+                    let generation = self.pages[page_idx as usize].init_for_allocation(
+                        channel,
+                        p as u16,
+                        BufClass::Size2M,
+                    );
+                    (page_idx, 0u8, generation)
                 }
             }
         } else {
-            // Whole 2 MiB base page.
-            self.try_reserve_channel_page(channel)?;
-            let page_idx = self.pop_base_page(core_idx);
-            let generation = self.pages[page_idx as usize].init_for_allocation(
-                channel,
-                core_idx as u16,
-                BufClass::Size2M,
-            );
-            (page_idx, 0u8, generation)
+            let core_idx = self.current_core_idx();
+
+            if let Some(sub_class_idx) = class.sub_class_index() {
+                // 1. Core-local lock-free partial slab fast path.
+                if let Some(found) =
+                    self.try_alloc_from_core_slabs(core_idx, channel, class, sub_class_idx)
+                {
+                    found
+                } else {
+                    // 2. Reserve a fresh 2 MiB base page for this channel.
+                    match self.try_reserve_channel_page(channel) {
+                        Ok(()) => {
+                            let page_idx = self.pop_base_page(core_idx);
+                            let generation = self.pages[page_idx as usize].init_for_allocation(
+                                channel,
+                                core_idx as u16,
+                                class,
+                            );
+                            self.cores[core_idx].publish_slab(
+                                channel,
+                                sub_class_idx,
+                                generation,
+                                page_idx,
+                            );
+                            (page_idx, 0u8, generation)
+                        }
+                        Err(err) => {
+                            // 3. Quota full: scan peer cores' partial slabs for this same channel
+                            // before failing so spare sub-slots on other cores are never wasted.
+                            let mut found_peer = None;
+                            for offset in 1..self.cores.len() {
+                                let peer = (core_idx + offset) % self.cores.len();
+                                if let Some(found) = self.try_alloc_from_core_slabs(
+                                    peer,
+                                    channel,
+                                    class,
+                                    sub_class_idx,
+                                ) {
+                                    found_peer = Some(found);
+                                    break;
+                                }
+                            }
+                            match found_peer {
+                                Some(found) => found,
+                                None => return Err(err),
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Whole 2 MiB base page.
+                self.try_reserve_channel_page(channel)?;
+                let page_idx = self.pop_base_page(core_idx);
+                let generation = self.pages[page_idx as usize].init_for_allocation(
+                    channel,
+                    core_idx as u16,
+                    BufClass::Size2M,
+                );
+                (page_idx, 0u8, generation)
+            }
         };
 
         let page = &self.pages[page_idx as usize];
@@ -869,6 +1260,8 @@ impl BufferPoolInner {
             buf_class: class,
             channel,
             super_region_id: page.super_region_id,
+            partition_id: page.partition_id,
+            partition_buf_index: page.partition_buf_index,
             region_offset,
             ptr,
         })
@@ -879,26 +1272,40 @@ impl BufferPoolInner {
     /// reserving or popping any new `2 MiB` base page.
     fn try_alloc_existing_slab_slot(
         self: &Arc<Self>,
+        bound_partition: Option<u16>,
         channel: HopChannel,
         class: BufClass,
         page_filter: &impl Fn(u16, u32) -> bool,
     ) -> Option<SlotLease> {
         let sub_class_idx = class.sub_class_index()?;
-        let core_idx = self.current_core_idx();
-        let mut found = None;
-        for offset in 0..self.cores.len() {
-            let core = (core_idx + offset) % self.cores.len();
-            if let Some(hit) = self.try_alloc_from_core_slabs_filtered(
-                core,
+        let found = if self.partitions.len() > 1
+            && let Some(p) = bound_partition
+        {
+            self.try_alloc_from_core_slabs_filtered(
+                p as usize,
                 channel,
                 class,
                 sub_class_idx,
                 page_filter,
-            ) {
-                found = Some(hit);
-                break;
+            )
+        } else {
+            let core_idx = self.current_core_idx();
+            let mut hit_opt = None;
+            for offset in 0..self.cores.len() {
+                let core = (core_idx + offset) % self.cores.len();
+                if let Some(hit) = self.try_alloc_from_core_slabs_filtered(
+                    core,
+                    channel,
+                    class,
+                    sub_class_idx,
+                    page_filter,
+                ) {
+                    hit_opt = Some(hit);
+                    break;
+                }
             }
-        }
+            hit_opt
+        };
         let (page_idx, sub_idx, generation) = found?;
         let page = &self.pages[page_idx as usize];
         let sub_offset = (sub_idx as usize) * class.bytes();
@@ -917,6 +1324,8 @@ impl BufferPoolInner {
             buf_class: class,
             channel,
             super_region_id: page.super_region_id,
+            partition_id: page.partition_id,
+            partition_buf_index: page.partition_buf_index,
             region_offset,
             ptr,
         })
@@ -951,8 +1360,8 @@ impl BufferPoolInner {
             self.cores[owner_core].unpublish_slab(channel, sub_class_idx, old_gen, page_idx);
         }
 
-        // Push physical page back BEFORE decrementing channel quota so any subsequent thread
-        // that acquires a quota slot is guaranteed to find a free physical page.
+        // Push physical page back BEFORE decrementing partition/channel quotas so any subsequent
+        // thread that acquires a quota slot is guaranteed to find a free physical page.
         let home_core = page.home_core as usize;
         let cur_core = self.current_core_idx();
         if cur_core == home_core {
@@ -962,6 +1371,30 @@ impl BufferPoolInner {
                 .remote_return
                 .push(&self.pages, page_idx);
             self.cross_core_returns.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if self.partitions.len() > 1 {
+            let part = &self.partitions[page.partition_id as usize];
+            let prev_part = part.pages_in_use.fetch_sub(1, Ordering::Release);
+            debug_assert!(prev_part > 0, "partition page count underflow");
+            if part.limits.is_some() {
+                if channel != HopChannel::TailHop3 {
+                    let prev_nt = part.non_tail_pages_in_use.fetch_sub(1, Ordering::Release);
+                    debug_assert!(prev_nt > 0, "partition non-tail page count underflow");
+                }
+                if matches!(
+                    channel,
+                    HopChannel::ClientHop1 | HopChannel::ReadStaging | HopChannel::AdminBg
+                ) {
+                    let prev_lp = part
+                        .low_priority_pages_in_use
+                        .fetch_sub(1, Ordering::Release);
+                    debug_assert!(prev_lp > 0, "partition low-priority page count underflow");
+                    let prev_pch =
+                        part.channel_pages_in_use[channel.index()].fetch_sub(1, Ordering::Release);
+                    debug_assert!(prev_pch > 0, "partition channel quota underflow");
+                }
+            }
         }
 
         self.release_channel_page(channel);
@@ -1003,6 +1436,8 @@ struct SlotLease {
     buf_class: BufClass,
     channel: HopChannel,
     super_region_id: u16,
+    partition_id: u16,
+    partition_buf_index: u16,
     region_offset: u32,
     ptr: NonNull<u8>,
 }
@@ -1023,11 +1458,21 @@ impl Drop for SlotLease {
 #[derive(Clone)]
 pub struct AlignedBufferPool {
     inner: Arc<BufferPoolInner>,
+    bound_partition: Option<u16>,
 }
 
 impl AlignedBufferPool {
-    /// Creates a new [`AlignedBufferPool`] allocating `config.super_region_count` Super-Regions.
+    /// Creates a new [`AlignedBufferPool`] allocating `config.super_region_count` Super-Regions
+    /// as a single unpartitioned pool shared across `config.num_cores` lock-free shards.
     pub fn new(config: BufferPoolConfig) -> Result<Self> {
+        Self::new_partitioned(config, 1)
+    }
+
+    /// Creates a new [`AlignedBufferPool`] whose Super-Regions are partitioned into
+    /// `num_partitions` mutually disjoint subsets so `W` per-worker `io_uring` instances each
+    /// register only `1/W` of the pool, keeping total kernel `RLIMIT_MEMLOCK` at **`1x`** total
+    /// pool size (never `W × pool_size`).
+    pub fn new_partitioned(config: BufferPoolConfig, num_partitions: usize) -> Result<Self> {
         if config.super_region_bytes == 0
             || !config.super_region_bytes.is_multiple_of(BASE_PAGE_BYTES)
             || config.super_region_bytes > u32::MAX as usize
@@ -1051,12 +1496,64 @@ impl AlignedBufferPool {
                 u16::MAX
             )));
         }
+        if num_partitions == 0 || num_partitions > u16::MAX as usize {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "num_partitions ({num_partitions}) must be in 1..={}",
+                u16::MAX
+            )));
+        }
 
         // Safe without overflow checks: `pages_per_region <= 2047` and `super_region_count <= 65535`,
         // so `total_pages <= 134,150,145 << NONE_PAGE_IDX (u32::MAX)`.
         let pages_per_region = config.super_region_bytes / BASE_PAGE_BYTES;
         let total_pages = pages_per_region * config.super_region_count;
+        if total_pages < num_partitions {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "total base pages ({total_pages}, {} MiB) must be >= num_partitions ({num_partitions}) so each worker owns a disjoint io_uring FixedBuffers partition",
+                (total_pages * BASE_PAGE_BYTES) / (1024 * 1024)
+            )));
+        }
 
+        // Allocate Super-Regions keeping exact `1x` total mapped bytes across all partitions.
+        let mut regions = Vec::new();
+        let mut partition_ranges: Vec<(std::ops::Range<usize>, usize)> =
+            Vec::with_capacity(num_partitions);
+
+        if num_partitions == 1 {
+            regions.reserve_exact(config.super_region_count);
+            for _ in 0..config.super_region_count {
+                regions.push(SuperRegion::allocate(config.super_region_bytes)?);
+            }
+            partition_ranges.push((0..config.super_region_count, total_pages));
+        } else if config.super_region_count >= num_partitions {
+            regions.reserve_exact(config.super_region_count);
+            for _ in 0..config.super_region_count {
+                regions.push(SuperRegion::allocate(config.super_region_bytes)?);
+            }
+            let base_r = config.super_region_count / num_partitions;
+            let extra_r = config.super_region_count % num_partitions;
+            let mut cursor = 0usize;
+            for p in 0..num_partitions {
+                let count_r = base_r + usize::from(p < extra_r);
+                let end = cursor + count_r;
+                partition_ranges.push((cursor..end, count_r * pages_per_region));
+                cursor = end;
+            }
+        } else {
+            // Fewer configured Super-Regions than workers (e.g. 1 × 64 MiB across 4 workers):
+            // sub-partition total `2 MiB` base pages into `num_partitions` disjoint Super-Regions
+            // so total mapped and `RLIMIT_MEMLOCK`-pinned memory stays exact `1x`.
+            regions.reserve_exact(num_partitions);
+            let base_p = total_pages / num_partitions;
+            let extra_p = total_pages % num_partitions;
+            for p in 0..num_partitions {
+                let pages_p = base_p + usize::from(p < extra_p);
+                regions.push(SuperRegion::allocate(pages_p * BASE_PAGE_BYTES)?);
+                partition_ranges.push((p..(p + 1), pages_p));
+            }
+        }
+
+        let mut partitions = Vec::with_capacity(num_partitions);
         let quotas = match config.quotas {
             Some(q) => {
                 let sum = q.checked_total_pages().ok_or_else(|| {
@@ -1067,39 +1564,78 @@ impl AlignedBufferPool {
                         "sum of channel quotas ({sum}) exceeds total base pages ({total_pages})"
                     )));
                 }
+                for (range, part_pages) in &partition_ranges {
+                    let lim = if num_partitions > 1 {
+                        Some(PartitionQuotaLimits::derive_for_partition(q, *part_pages)?)
+                    } else {
+                        None
+                    };
+                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, lim));
+                }
                 q
             }
-            None => ChannelQuotas::default_for_pages(total_pages)?,
+            None => {
+                let global_quotas = ChannelQuotas::default_for_pages(total_pages)?;
+                for (range, part_pages) in &partition_ranges {
+                    let lim = if num_partitions > 1 {
+                        if *part_pages >= 5 {
+                            Some(PartitionQuotaLimits::from_partition_quotas(
+                                ChannelQuotas::default_for_pages(*part_pages)?,
+                                *part_pages,
+                            ))
+                        } else {
+                            Some(PartitionQuotaLimits::derive_for_partition(
+                                global_quotas,
+                                *part_pages,
+                            )?)
+                        }
+                    } else {
+                        None
+                    };
+                    partitions.push(PartitionMeta::new(range.clone(), *part_pages, lim));
+                }
+                global_quotas
+            }
         };
 
-        let mut regions = Vec::with_capacity(config.super_region_count);
-        for _ in 0..config.super_region_count {
-            regions.push(SuperRegion::allocate(config.super_region_bytes)?);
-        }
-
+        let shard_count = if num_partitions > 1 {
+            num_partitions
+        } else {
+            config.num_cores
+        };
         let mut pages = Vec::with_capacity(total_pages);
-        let mut cores = Vec::with_capacity(config.num_cores);
-        for _ in 0..config.num_cores {
+        let mut cores = Vec::with_capacity(shard_count);
+        for _ in 0..shard_count {
             cores.push(CoreShard::new());
         }
 
         let mut page_idx = 0usize;
-        for (region_idx, region) in regions.iter().enumerate() {
-            for local_page in 0..pages_per_region {
-                let region_offset = (local_page * BASE_PAGE_BYTES) as u32;
-                // SAFETY: `local_page * BASE_PAGE_BYTES < region.len`, so `base_ptr.add(...)`
-                // stays strictly within the mapped `SuperRegion`.
-                let base_ptr = unsafe {
-                    NonNull::new_unchecked(region.base_ptr.as_ptr().add(region_offset as usize))
-                };
-                let home_core = (page_idx % config.num_cores) as u16;
-                pages.push(PageMeta::new(
-                    region_idx as u16,
-                    region_offset,
-                    base_ptr,
-                    home_core,
-                ));
-                page_idx += 1;
+        for (part_idx, (range, _)) in partition_ranges.iter().enumerate() {
+            for (local_region_idx, region_idx) in range.clone().enumerate() {
+                let region = &regions[region_idx];
+                let region_pages = region.len / BASE_PAGE_BYTES;
+                for local_page in 0..region_pages {
+                    let region_offset = (local_page * BASE_PAGE_BYTES) as u32;
+                    // SAFETY: `local_page * BASE_PAGE_BYTES < region.len`, so `base_ptr.add(...)`
+                    // stays strictly within the mapped `SuperRegion`.
+                    let base_ptr = unsafe {
+                        NonNull::new_unchecked(region.base_ptr.as_ptr().add(region_offset as usize))
+                    };
+                    let home_core = if num_partitions > 1 {
+                        part_idx as u16
+                    } else {
+                        (page_idx % config.num_cores) as u16
+                    };
+                    pages.push(PageMeta::new(
+                        region_idx as u16,
+                        part_idx as u16,
+                        local_region_idx as u16,
+                        region_offset,
+                        base_ptr,
+                        home_core,
+                    ));
+                    page_idx += 1;
+                }
             }
         }
 
@@ -1116,6 +1652,7 @@ impl AlignedBufferPool {
             pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             super_region_bytes: config.super_region_bytes,
             regions: regions.into_boxed_slice(),
+            partitions: partitions.into_boxed_slice(),
             pages,
             cores,
             quotas,
@@ -1126,6 +1663,7 @@ impl AlignedBufferPool {
 
         Ok(Self {
             inner: Arc::new(inner),
+            bound_partition: None,
         })
     }
 
@@ -1135,9 +1673,98 @@ impl AlignedBufferPool {
         self.inner.pool_id
     }
 
+    /// Number of disjoint Super-Region partitions (`1` for unpartitioned pools, `W` for
+    /// worker-partitioned pools).
+    #[inline]
+    pub fn partition_count(&self) -> usize {
+        self.inner.partitions.len()
+    }
+
+    /// Partition index this handle is strictly bound to, if obtained via [`Self::partition_handle`].
+    #[inline]
+    pub fn bound_partition(&self) -> Option<usize> {
+        self.bound_partition.map(usize::from)
+    }
+
+    /// Returns a partition-scoped handle whose allocations come exclusively from `partition_id`'s
+    /// disjoint Super-Region subset so every buffer is guaranteed registered on worker
+    /// `partition_id`'s `io_uring` `FixedBuffers` ring.
+    pub fn partition_handle(&self, partition_id: usize) -> Result<Self> {
+        if partition_id >= self.inner.partitions.len() {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "partition_id ({partition_id}) out of range (partition_count = {})",
+                self.inner.partitions.len()
+            )));
+        }
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            bound_partition: Some(partition_id as u16),
+        })
+    }
+
+    /// Returns the disjoint `libc::iovec`s belonging exclusively to `partition_id`
+    /// (`buf_index == FixedBufMut::partition_buf_index()`).
+    pub fn partition_iovecs(&self, partition_id: usize) -> Result<Vec<libc::iovec>> {
+        let part = self.inner.partitions.get(partition_id).ok_or_else(|| {
+            ZulufsError::InvalidArgument(format!(
+                "partition_id ({partition_id}) out of range (partition_count = {})",
+                self.inner.partitions.len()
+            ))
+        })?;
+        Ok(self.inner.regions[part.region_range.clone()]
+            .iter()
+            .map(SuperRegion::as_iovec)
+            .collect())
+    }
+
+    /// Total mapped bytes owned by `partition_id` (equals the exact `RLIMIT_MEMLOCK` footprint
+    /// registered on worker `partition_id`'s `io_uring` ring).
+    pub fn partition_bytes(&self, partition_id: usize) -> Result<usize> {
+        let part = self.inner.partitions.get(partition_id).ok_or_else(|| {
+            ZulufsError::InvalidArgument(format!(
+                "partition_id ({partition_id}) out of range (partition_count = {})",
+                self.inner.partitions.len()
+            ))
+        })?;
+        Ok(self.inner.regions[part.region_range.clone()]
+            .iter()
+            .map(|r| r.len)
+            .sum())
+    }
+
+    /// Returns the `libc::iovec`s to register with `io_uring_register_buffers` for this handle:
+    /// only the bound partition's Super-Regions if partition-scoped, otherwise all Super-Regions.
+    pub fn registered_iovecs(&self) -> Vec<libc::iovec> {
+        match self.bound_partition {
+            Some(p) => self
+                .partition_iovecs(usize::from(p))
+                .expect("bound_partition validated at construction"),
+            None => self.super_region_iovecs(),
+        }
+    }
+
+    /// Total bytes covered by [`Self::registered_iovecs`].
+    #[inline]
+    pub fn registered_bytes(&self) -> usize {
+        match self.bound_partition {
+            Some(p) => self
+                .partition_bytes(usize::from(p))
+                .expect("bound_partition validated at construction"),
+            None => self.total_bytes(),
+        }
+    }
+
+    /// Total mapped bytes across all Super-Regions in the pool (`1x` aggregate memory).
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.inner.pages.len() * BASE_PAGE_BYTES
+    }
+
     /// Allocates an aligned mutable buffer of `class` charged to `channel`'s isolated quota.
     pub fn alloc(&self, channel: HopChannel, class: BufClass) -> Result<FixedBufMut> {
-        let lease = self.inner.alloc_slot(channel, class)?;
+        let lease = self
+            .inner
+            .alloc_slot(self.bound_partition, channel, class)?;
         let cap = class.bytes() as u32;
         Ok(FixedBufMut {
             lease,
@@ -1165,9 +1792,12 @@ impl AlignedBufferPool {
     where
         F: Fn(u16, u32) -> bool,
     {
-        let lease = self
-            .inner
-            .try_alloc_existing_slab_slot(channel, class, &page_filter)?;
+        let lease = self.inner.try_alloc_existing_slab_slot(
+            self.bound_partition,
+            channel,
+            class,
+            &page_filter,
+        )?;
         let cap = class.bytes() as u32;
         Some(FixedBufMut {
             lease,
@@ -1192,7 +1822,9 @@ impl AlignedBufferPool {
         self.inner.regions.len()
     }
 
-    /// Byte size of each Super-Region.
+    /// Configured byte size of each Super-Region (for sub-partitioned pools where
+    /// `super_region_count < num_partitions`, inspect [`Self::super_region_iovecs`] or
+    /// [`Self::partition_bytes`] for exact per-region lengths).
     #[inline]
     pub fn super_region_bytes(&self) -> usize {
         self.inner.super_region_bytes
@@ -1257,10 +1889,22 @@ impl FixedBufMut {
         self.lease.pool.pool_id
     }
 
-    /// Super-Region index (`buf_index` for Linux `io_uring` `FixedBuffers`).
+    /// Super-Region index (`buf_index` for full-pool Linux `io_uring` `FixedBuffers`).
     #[inline]
     pub fn super_region_id(&self) -> u16 {
         self.lease.super_region_id
+    }
+
+    /// Worker partition index owning this buffer's Super-Region (`0..partition_count()`).
+    #[inline]
+    pub fn partition_id(&self) -> u16 {
+        self.lease.partition_id
+    }
+
+    /// Local `io_uring` `FixedBuffers` `buf_index` within this buffer's worker partition.
+    #[inline]
+    pub fn partition_buf_index(&self) -> u16 {
+        self.lease.partition_buf_index
     }
 
     /// Byte offset of this buffer inside its `SuperRegion`.
@@ -1385,10 +2029,22 @@ impl FixedBufSlice {
         self.shared.lease.pool.pool_id
     }
 
-    /// Super-Region index (`buf_index` for Linux `io_uring` `FixedBuffers`).
+    /// Super-Region index (`buf_index` for full-pool Linux `io_uring` `FixedBuffers`).
     #[inline]
     pub fn super_region_id(&self) -> u16 {
         self.shared.lease.super_region_id
+    }
+
+    /// Worker partition index owning this buffer's Super-Region (`0..partition_count()`).
+    #[inline]
+    pub fn partition_id(&self) -> u16 {
+        self.shared.lease.partition_id
+    }
+
+    /// Local `io_uring` `FixedBuffers` `buf_index` within this buffer's worker partition.
+    #[inline]
+    pub fn partition_buf_index(&self) -> u16 {
+        self.shared.lease.partition_buf_index
     }
 
     /// Byte offset of this buffer inside its `SuperRegion`.
@@ -1458,6 +2114,13 @@ impl FixedBufSlice {
     }
 }
 
+impl AsRef<[u8]> for FixedBufMut {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl Deref for FixedBufSlice {
     type Target = [u8];
 
@@ -1468,6 +2131,13 @@ impl Deref for FixedBufSlice {
         unsafe {
             std::slice::from_raw_parts(self.shared.lease.ptr.as_ptr(), self.shared.len as usize)
         }
+    }
+}
+
+impl AsRef<[u8]> for FixedBufSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
     }
 }
 
@@ -2017,5 +2687,383 @@ mod tests {
         drop(s1_re);
         assert_eq!(pool.channel_pages_in_use(HopChannel::ClientHop1), 0);
         assert_eq!(pool.stats().active_buffers, 0);
+    }
+
+    #[test]
+    fn partitioned_pool_keeps_1x_memlock_disjoint_iovecs_and_strict_isolation() {
+        // Case 1: Fewer configured Super-Regions (1 × 32 MiB) than workers (4).
+        let pool = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 32 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 4,
+                quotas: None,
+            },
+            4,
+        )
+        .expect("create 4-way partitioned 32 MiB pool");
+
+        assert_eq!(pool.partition_count(), 4);
+        assert_eq!(pool.total_bytes(), 32 * 1024 * 1024);
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut total_registered_bytes = 0usize;
+        for w in 0..4 {
+            let p_handle = pool.partition_handle(w).expect("partition handle");
+            assert_eq!(p_handle.bound_partition(), Some(w));
+            let iovecs = p_handle.registered_iovecs();
+            assert_eq!(iovecs.len(), 1);
+            assert_eq!(p_handle.registered_bytes(), 8 * 1024 * 1024);
+            total_registered_bytes += p_handle.registered_bytes();
+            let start = iovecs[0].iov_base as usize;
+            let end = start + iovecs[0].iov_len;
+            assert_eq!(start % SUPER_REGION_ALIGN_BYTES, 0);
+            ranges.push((start, end));
+
+            // Every allocation from worker w's handle MUST land strictly inside worker w's iovec.
+            let buf = p_handle
+                .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                .expect("alloc 2M in partition");
+            assert_eq!(buf.partition_id(), w as u16);
+            assert_eq!(buf.partition_buf_index(), 0);
+            let ptr = buf.as_ptr() as usize;
+            assert!(ptr >= start && ptr + buf.capacity() <= end);
+            let slice = buf.freeze();
+            assert_eq!(slice.partition_id(), w as u16);
+            assert_eq!(slice.partition_buf_index(), 0);
+        }
+        assert_eq!(
+            total_registered_bytes,
+            pool.total_bytes(),
+            "sum of worker io_uring iovecs must stay exact 1x total pool size"
+        );
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "partition iovecs must be pairwise disjoint: {pair:?}"
+            );
+        }
+
+        // Exhausting partition 0 must return BufferPoolExhausted cleanly without stealing or spinning!
+        let p0 = pool.partition_handle(0).unwrap();
+        let p1 = pool.partition_handle(1).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            match p0.alloc(HopChannel::ClientHop1, BufClass::Size2M) {
+                Ok(b) => {
+                    assert_eq!(b.partition_id(), 0);
+                    held.push(b);
+                }
+                Err(ZulufsError::BufferPoolExhausted { .. }) => break,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(!held.is_empty());
+        assert!(matches!(
+            p0.alloc(HopChannel::ClientHop1, BufClass::Size2M),
+            Err(ZulufsError::BufferPoolExhausted { .. })
+        ));
+        // Partition 1 remains unaffected and allocatable while partition 0 is full.
+        let b1 = p1
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .expect("partition 1 unaffected");
+        assert_eq!(b1.partition_id(), 1);
+        drop(b1);
+        drop(held);
+        assert_eq!(pool.stats().active_buffers, 0);
+
+        // Case 2: Multiple Super-Regions (6 × 10 MiB = 60 MiB) across 4 workers -> exact 1x total.
+        let multi = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 10 * 1024 * 1024,
+                super_region_count: 6,
+                num_cores: 4,
+                quotas: None,
+            },
+            4,
+        )
+        .expect("create 6-region 4-worker pool");
+        assert_eq!(multi.total_bytes(), 60 * 1024 * 1024);
+        let mut multi_sum = 0usize;
+        let mut multi_iovec_count = 0usize;
+        for w in 0..4 {
+            let ph = multi.partition_handle(w).unwrap();
+            let iovs = ph.registered_iovecs();
+            multi_iovec_count += iovs.len();
+            multi_sum += ph.registered_bytes();
+            let b = ph.alloc(HopChannel::TailHop3, BufClass::Size64K).unwrap();
+            assert_eq!(b.partition_id(), w as u16);
+            assert!((b.partition_buf_index() as usize) < iovs.len());
+        }
+        assert_eq!(multi_iovec_count, 6);
+        assert_eq!(multi_sum, 60 * 1024 * 1024);
+
+        // Rejects too few pages for worker count.
+        assert!(matches!(
+            AlignedBufferPool::new_partitioned(
+                BufferPoolConfig {
+                    super_region_bytes: 4 * 1024 * 1024, // 2 base pages
+                    super_region_count: 1,
+                    num_cores: 4,
+                    quotas: Some(ChannelQuotas {
+                        client_hop1_pages: 1,
+                        chain_hop2_pages: 0,
+                        tail_hop3_pages: 0,
+                        read_staging_pages: 1,
+                        admin_bg_pages: 0,
+                    }),
+                },
+                4, // 4 partitions > 2 pages
+            ),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        // Priority-preserving per-partition hop isolation (64 MiB / 2 workers = 16 pages/worker):
+        // 1. Saturating ClientHop1 + ReadStaging + AdminBg on partition 0 NEVER starves ChainHop2 or TailHop3.
+        // 2. Bursting ChainHop2 up to global quota on an idle partition (hot Mid replica) succeeds and
+        //    NEVER starves TailHop3.
+        let craq_pool = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 64 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: None,
+            },
+            2,
+        )
+        .expect("create 64 MiB 2-way partitioned pool");
+        let cp0 = craq_pool.partition_handle(0).unwrap();
+
+        // Burst 5 concurrent 2 MiB ChainHop2 pages on a single hot Mid partition (global quota = 6).
+        let mut hop2_burst = Vec::new();
+        for _ in 0..5 {
+            hop2_burst.push(
+                cp0.alloc(HopChannel::ChainHop2, BufClass::Size2M)
+                    .expect("Mid partition must burst ChainHop2 up to global quota"),
+            );
+        }
+        // TailHop3 still has its full reserved headroom on the same partition.
+        let mut tail_held = Vec::new();
+        for _ in 0..3 {
+            tail_held.push(
+                cp0.alloc(HopChannel::TailHop3, BufClass::Size2M)
+                    .expect("TailHop3 must never be starved by ChainHop2 burst"),
+            );
+        }
+        drop(hop2_burst);
+        drop(tail_held);
+
+        // Now saturate ClientHop1, ReadStaging, and AdminBg on partition 0 to their caps.
+        let mut ingress_held = Vec::new();
+        for ch in [
+            HopChannel::ClientHop1,
+            HopChannel::ReadStaging,
+            HopChannel::AdminBg,
+        ] {
+            while let Ok(b) = cp0.alloc(ch, BufClass::Size2M) {
+                ingress_held.push(b);
+            }
+        }
+        // Both ChainHop2 and TailHop3 STILL have their full per-partition reserves (3 pages each)!
+        let mut drain_held = Vec::new();
+        for _ in 0..3 {
+            drain_held.push(
+                cp0.alloc(HopChannel::ChainHop2, BufClass::Size2M)
+                    .expect("ChainHop2 reserve protected under ingress saturation"),
+            );
+            drain_held.push(
+                cp0.alloc(HopChannel::TailHop3, BufClass::Size2M)
+                    .expect("TailHop3 reserve protected under ingress saturation"),
+            );
+        }
+        drop(drain_held);
+        drop(ingress_held);
+        for ch in HopChannel::ALL {
+            assert_eq!(craq_pool.channel_pages_in_use(ch), 0);
+        }
+        assert_eq!(craq_pool.stats().active_buffers, 0);
+    }
+
+    #[test]
+    fn explicit_quotas_preserve_partition_drain_reserves_and_reject_undersized_layouts() {
+        // 1. Exact repro: 16 MiB (8 base pages) split across 2 workers (4 pages/worker) with all
+        //    5 channels active and ClientHop1 = 4. ClientHop1 MUST be capped so ChainHop2 and
+        //    TailHop3 each retain their partition-local reserve page on every worker.
+        let tight_pool = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 16 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 4,
+                    chain_hop2_pages: 1,
+                    tail_hop3_pages: 1,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 1,
+                }),
+            },
+            2,
+        )
+        .expect("create 16 MiB 2-way partitioned explicit-quota pool");
+        let p0 = tight_pool.partition_handle(0).unwrap();
+        let p1 = tight_pool.partition_handle(1).unwrap();
+
+        let mut p0_hop1 = Vec::new();
+        for _ in 0..2 {
+            p0_hop1.push(
+                p0.alloc(HopChannel::ClientHop1, BufClass::Size2M)
+                    .expect("ClientHop1 fits within partition 0 low-priority budget"),
+            );
+        }
+        assert!(
+            matches!(
+                p0.alloc(HopChannel::ClientHop1, BufClass::Size2M),
+                Err(ZulufsError::BufferPoolExhausted {
+                    channel: "client_hop1",
+                })
+            ),
+            "3rd ClientHop1 page on partition 0 must not encroach on drain reserves"
+        );
+        // Drain reserves remain available on partition 0 even while low-priority cap is saturated.
+        let p0_h2 = p0
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .expect("ChainHop2 reserve preserved on partition 0");
+        let p0_h3 = p0
+            .alloc(HopChannel::TailHop3, BufClass::Size2M)
+            .expect("TailHop3 reserve preserved on partition 0");
+        drop((p0_h2, p0_h3, p0_hop1));
+
+        // Partition 1 has the same protection independently.
+        let p1_h1_a = p1.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        let p1_h1_b = p1.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        assert!(matches!(
+            p1.alloc(HopChannel::ClientHop1, BufClass::Size2M),
+            Err(ZulufsError::BufferPoolExhausted {
+                channel: "client_hop1",
+            })
+        ));
+        let p1_h2 = p1.alloc(HopChannel::ChainHop2, BufClass::Size2M).unwrap();
+        let p1_h3 = p1.alloc(HopChannel::TailHop3, BufClass::Size2M).unwrap();
+        drop((p1_h1_a, p1_h1_b, p1_h2, p1_h3));
+
+        // 2. Explicit quotas with part_pages >= active_channels preserve full per-channel isolation
+        //    AND allow ChainHop2 bursting without starving TailHop3.
+        let roomy = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 20 * 1024 * 1024, // 10 pages = 5 pages/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 4,
+                    chain_hop2_pages: 2,
+                    tail_hop3_pages: 2,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 1,
+                }),
+            },
+            2,
+        )
+        .expect("create 20 MiB 2-way partitioned explicit-quota pool");
+        let rp0 = roomy.partition_handle(0).unwrap();
+        let mut r_ingress = Vec::new();
+        for ch in [
+            HopChannel::ClientHop1,
+            HopChannel::ReadStaging,
+            HopChannel::AdminBg,
+        ] {
+            while let Ok(b) = rp0.alloc(ch, BufClass::Size2M) {
+                r_ingress.push(b);
+            }
+        }
+        let rh2 = rp0
+            .alloc(HopChannel::ChainHop2, BufClass::Size2M)
+            .expect("ChainHop2 preserved under explicit-quota ingress saturation");
+        let rh3 = rp0
+            .alloc(HopChannel::TailHop3, BufClass::Size2M)
+            .expect("TailHop3 preserved under explicit-quota ingress saturation");
+        drop((rh2, rh3, r_ingress));
+
+        let roomy64 = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 64 * 1024 * 1024, // 32 pages = 16 pages/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 12,
+                    chain_hop2_pages: 6,
+                    tail_hop3_pages: 6,
+                    read_staging_pages: 4,
+                    admin_bg_pages: 4,
+                }),
+            },
+            2,
+        )
+        .expect("create 64 MiB 2-way partitioned explicit-quota pool");
+        let sp0 = roomy64.partition_handle(0).unwrap();
+        let mut burst_h2 = Vec::new();
+        for _ in 0..5 {
+            burst_h2.push(
+                sp0.alloc(HopChannel::ChainHop2, BufClass::Size2M)
+                    .expect("ChainHop2 bursts without starving TailHop3"),
+            );
+        }
+        let mut held_h3 = Vec::new();
+        for _ in 0..3 {
+            held_h3.push(
+                sp0.alloc(HopChannel::TailHop3, BufClass::Size2M)
+                    .expect("TailHop3 keeps reserved pages during ChainHop2 burst"),
+            );
+        }
+        drop((burst_h2, held_h3));
+
+        // 3. Reject layouts with fewer pages per partition than required to isolate active drain
+        //    channels (ClientHop1 + ChainHop2 + TailHop3 needs >= 3 pages/partition).
+        assert!(matches!(
+            AlignedBufferPool::new_partitioned(
+                BufferPoolConfig {
+                    super_region_bytes: 8 * 1024 * 1024, // 4 pages = 2 pages/worker
+                    super_region_count: 1,
+                    num_cores: 2,
+                    quotas: Some(ChannelQuotas {
+                        client_hop1_pages: 2,
+                        chain_hop2_pages: 1,
+                        tail_hop3_pages: 1,
+                        read_staging_pages: 0,
+                        admin_bg_pages: 0,
+                    }),
+                },
+                2,
+            ),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        // 4. Minimal non-CRAQ layout (4 MiB / 2 workers, ChainHop2=0, TailHop3=0) stays valid.
+        let minimal = AlignedBufferPool::new_partitioned(
+            BufferPoolConfig {
+                super_region_bytes: 4 * 1024 * 1024, // 2 pages = 1 page/worker
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 1,
+                    chain_hop2_pages: 0,
+                    tail_hop3_pages: 0,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 0,
+                }),
+            },
+            2,
+        )
+        .expect("minimal non-CRAQ layout remains valid");
+        let mp0 = minimal.partition_handle(0).unwrap();
+        let mb = mp0.alloc(HopChannel::ClientHop1, BufClass::Size2M).unwrap();
+        drop(mb);
+
+        for pool in [tight_pool, roomy, roomy64, minimal] {
+            for ch in HopChannel::ALL {
+                assert_eq!(pool.channel_pages_in_use(ch), 0);
+            }
+            assert_eq!(pool.stats().active_buffers, 0);
+        }
     }
 }

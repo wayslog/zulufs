@@ -811,6 +811,97 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     assert!(frz_head.iter().all(|&b| b == 0x33));
     assert_eq!(frz_tail, b"post-freeze-write");
 
+    // 3c. Pre-frozen recovery via CheckpointWriter pinned write (> 64 KiB FixedBufSlice path).
+    let mut cw = c1
+        .create_checkpoint_writer(
+            InodeId::ROOT,
+            "frozen_ckpt_recover.dat",
+            0o644,
+            Some(256 * 1024),
+            2,
+        )
+        .await
+        .unwrap();
+    let cw_ino = cw.inode_id();
+    cw.write(&vec![0x44u8; 128 * 1024]).await.unwrap();
+    cw.flush_chain().await.unwrap();
+    let cw_attr = c1.getattr(cw_ino).await.unwrap().attr;
+    let (cw_chain, _, _) = c1
+        .router()
+        .resolve_chunk_target(&cw_attr, 0, true)
+        .await
+        .unwrap();
+    let cw_head_id = cw_chain.head().unwrap();
+    let cw_srv = cluster
+        .storages
+        .iter()
+        .find(|s| s.target_id() == cw_head_id)
+        .expect("ckpt head target alive");
+    cw_srv
+        .target()
+        .tombstone_redirected_chunk(ChunkId::new(cw_ino, 0), cw_chain.chain_id, true)
+        .await
+        .unwrap();
+    cw.write(&vec![0x55u8; 128 * 1024]).await.unwrap();
+    cw.flush_chain().await.unwrap();
+    let cw_head = c2.pread(cw_ino, 0, 128 * 1024).await.unwrap();
+    let cw_tail = c2.pread(cw_ino, 128 * 1024, 128 * 1024).await.unwrap();
+    assert!(cw_head.iter().all(|&b| b == 0x44));
+    assert!(cw_tail.iter().all(|&b| b == 0x55));
+
+    // 3d. Pre-frozen recovery via zero-copy ExternalRmaSlice DMA write path.
+    let (h_dma, a_dma) = c1
+        .create(InodeId::ROOT, "frozen_dma_recover.dat", 0o644, None)
+        .await
+        .unwrap();
+    c1.pwrite(&h_dma, 0, &vec![0x66u8; 128 * 1024])
+        .await
+        .unwrap();
+    let (dma_chain, _, _) = c1
+        .router()
+        .resolve_chunk_target(&a_dma, 0, true)
+        .await
+        .unwrap();
+    let dma_head_id = dma_chain.head().unwrap();
+    let dma_srv = cluster
+        .storages
+        .iter()
+        .find(|s| s.target_id() == dma_head_id)
+        .expect("dma head target alive");
+    dma_srv
+        .target()
+        .tombstone_redirected_chunk(ChunkId::new(h_dma.inode_id, 0), dma_chain.chain_id, true)
+        .await
+        .unwrap();
+    let dma_backing = Arc::new(parking_lot::Mutex::new(vec![0x77u8; 128 * 1024]));
+    let dma_ptr = dma_backing.lock().as_mut_ptr();
+    // SAFETY: `dma_backing` remains allocated until after `pwrite_dma_with_origin` completes.
+    let dma_region = unsafe {
+        zulufs_transport::UnregisteredExternalRegion::new(
+            dma_ptr,
+            128 * 1024,
+            Arc::clone(&dma_backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let dma_slice = zulufs_transport::ExternalRmaSlice::new(dma_region, 0, 128 * 1024, None)
+        .expect("dma slice");
+    c1.pwrite_dma_with_origin(
+        &h_dma,
+        128 * 1024,
+        dma_slice,
+        zulufs_client::MutationOrigin::Usrbio,
+    )
+    .await
+    .unwrap();
+    c1.close(&h_dma).await.unwrap();
+    let dma_head = c2.pread(h_dma.inode_id, 0, 128 * 1024).await.unwrap();
+    let dma_tail = c2
+        .pread(h_dma.inode_id, 128 * 1024, 128 * 1024)
+        .await
+        .unwrap();
+    assert!(dma_head.iter().all(|&b| b == 0x66));
+    assert!(dma_tail.iter().all(|&b| b == 0x77));
+
     // 4. `PlacementGroup` `TargetLease` expiry fencing: stop StorageTarget(3) and verify
     //    PlacementGroup fences it to `EvictedRebuilding` and bumps ChainEpoch!
     let ct_before = c1.router().refresh_chain_table().await.unwrap();

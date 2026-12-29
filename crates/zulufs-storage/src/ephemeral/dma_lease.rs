@@ -68,28 +68,43 @@ impl Drop for DramDmaReadLease {
 }
 
 /// Zero-copy pinned view into a variable-size (`40 KiB–64 MiB`) [`crate::ephemeral::Tier0DramRing`]
-/// entry stored across `1..=32` RDMA-registered `AlignedBufferPool` [`FixedBufSlice`] segments.
+/// entry stored across `1..=32` RDMA-registered `AlignedBufferPool` [`FixedBufSlice`] segments
+/// (optionally hardware-registered under `RdmaDualPdServer`'s `Client-Facing PD`).
 ///
 /// The backing Super-Region buffers cannot be mutated or recycled until this struct (and its inner
-/// [`DramDmaReadLease`]) is dropped. `segments` is declared before `lease` so its `Arc` refcount
-/// drops strictly BEFORE `active_dma_pins` decrements (`R2 P2-15`).
-#[derive(Debug)]
+/// [`DramDmaReadLease`]) is dropped. `segments` and `super_region_regions` are declared before
+/// `lease` so their `Arc` refcounts drop strictly BEFORE `active_dma_pins` decrements (`R2 P2-15`).
 pub struct PinnedDramRead {
     segments: Arc<Vec<FixedBufSlice>>,
+    super_region_regions: Arc<Vec<Arc<dyn zulufs_transport::ExternalDmaRegion>>>,
     lease: DramDmaReadLease,
     len: usize,
     xxh3_64_digest: u64,
+}
+
+impl std::fmt::Debug for PinnedDramRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedDramRead")
+            .field("segment_count", &self.segments.len())
+            .field("len", &self.len)
+            .field("rdma_lkey", &self.rdma_lkey())
+            .field("lease", &self.lease)
+            .field("xxh3_64_digest", &self.xxh3_64_digest)
+            .finish()
+    }
 }
 
 impl PinnedDramRead {
     pub(crate) fn new(
         lease: DramDmaReadLease,
         segments: Arc<Vec<FixedBufSlice>>,
+        super_region_regions: Arc<Vec<Arc<dyn zulufs_transport::ExternalDmaRegion>>>,
         len: usize,
         xxh3_64_digest: u64,
     ) -> Self {
         Self {
             segments,
+            super_region_regions,
             lease,
             len,
             xxh3_64_digest,
@@ -169,5 +184,77 @@ impl PinnedDramRead {
     #[inline]
     pub const fn lease(&self) -> &DramDmaReadLease {
         &self.lease
+    }
+
+    /// Hardware `ibv_mr->lkey` for segment 0 if the parent [`crate::ephemeral::Tier0DramRing`]
+    /// Super-Regions were registered under `RdmaDualPdServer`'s `Client-Facing PD` (`P1-2`).
+    #[inline]
+    pub fn rdma_lkey(&self) -> Option<u32> {
+        let seg0 = self.segments.first()?;
+        self.super_region_regions
+            .get(usize::from(seg0.super_region_id()))?
+            .rdma_lkey()
+    }
+
+    /// Converts `[start .. start + len)` of this pinned DRAM read view into zero-copy
+    /// [`zulufs_transport::ExternalRmaSlice`]s (one per overlapping Super-Region segment),
+    /// carrying `Some(lkey)` when registered under `Client-Facing PD` AND retaining
+    /// `(segments, lease)` strictly until outbound RDMA CQE / TCP transmission completes
+    /// (`segments` drops strictly before `lease`, `ADR-0005`, `P1-2`, `R2 P2-15`).
+    pub fn into_external_rma_slices(
+        self,
+        start: usize,
+        len: usize,
+    ) -> zulufs_common::Result<Vec<zulufs_transport::ExternalRmaSlice>> {
+        let end = start.checked_add(len).ok_or_else(|| {
+            zulufs_common::ZulufsError::InvalidArgument("PinnedDramRead slice overflow".into())
+        })?;
+        if end > self.len {
+            return Err(zulufs_common::ZulufsError::InvalidArgument(format!(
+                "PinnedDramRead slice [{start}..{end}) exceeds len {}",
+                self.len
+            )));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Tuple field order guarantees `segments` drops strictly before `self.lease` (`R2 P2-15`).
+        let pin: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new((Arc::clone(&self.segments), self.lease));
+        let mut out = Vec::with_capacity(self.segments.len());
+        let mut seg_start = 0usize;
+        for seg in self.segments.iter() {
+            let seg_len = seg.len();
+            let seg_end = seg_start + seg_len;
+            if seg_end > start && seg_start < end {
+                let lo = start.saturating_sub(seg_start);
+                let hi = (end - seg_start).min(seg_len);
+                let sr_idx = usize::from(seg.super_region_id());
+                let region = self.super_region_regions.get(sr_idx).ok_or_else(|| {
+                    zulufs_common::ZulufsError::InvalidArgument(format!(
+                        "PinnedDramRead missing ExternalDmaRegion for super_region_id {sr_idx}"
+                    ))
+                })?;
+                let slice_off =
+                    (seg.region_offset() as usize)
+                        .checked_add(lo)
+                        .ok_or_else(|| {
+                            zulufs_common::ZulufsError::InvalidArgument(
+                                "PinnedDramRead region offset overflow".into(),
+                            )
+                        })?;
+                out.push(zulufs_transport::ExternalRmaSlice::new(
+                    Arc::clone(region),
+                    slice_off,
+                    hi - lo,
+                    Some(Arc::clone(&pin)),
+                )?);
+            }
+            seg_start = seg_end;
+            if seg_start >= end {
+                break;
+            }
+        }
+        Ok(out)
     }
 }

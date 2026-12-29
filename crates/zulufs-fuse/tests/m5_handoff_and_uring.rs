@@ -1657,3 +1657,773 @@ fn linux_fuse_uring_entry_dispatcher_serves_full_posix_lifecycle_via_zulufs_fuse
         meta.shutdown().await;
     });
 }
+
+#[tokio::test]
+async fn m5_standby_start_before_drain_prewarms_shm_ibv_reg_mr_before_cutover() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
+    use zulufs_transport::SimulatedRdmaBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let (meta, st_srv) = start_mini_cluster(tmp.path()).await;
+    let sock_path = tmp.path().join("usrbio-prewarm-mr.sock");
+
+    let ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    let client_a = ZulufsClient::connect(ccfg.clone()).await.unwrap();
+    let vfs_a = ZulufsVfs::new(Arc::clone(&client_a), ZulufsVfsConfig::default());
+    let bridge_a = UsrbioClientBridge::new(Arc::clone(&client_a), UsrbioBridgeConfig::default());
+    let daemon_a = UsrbioDaemon::start(
+        UsrbioDaemonConfig::new(sock_path.clone()),
+        Arc::clone(&bridge_a) as Arc<dyn UsrbioBackend>,
+        Arc::clone(client_a.router().transport()),
+    )
+    .await
+    .unwrap();
+
+    // Open TWO active USRBIO sessions before upgrade and write a >64 KiB file (RMA path!).
+    let sp1 = sock_path.clone();
+    let sp2 = sock_path.clone();
+    let (uc1, uc2, big_payload) = tokio::task::spawn_blocking(move || {
+        let c1 = UsrbioClient::connect(UsrbioClientConfig::new(sp1)).unwrap();
+        let c2 = UsrbioClient::connect(UsrbioClientConfig::new(sp2)).unwrap();
+        let data: Vec<u8> = (0..128 * 1024)
+            .map(|i| ((i * 23 + 11) & 0xFF) as u8)
+            .collect();
+        let (fh, _) = c1.create("/prewarm-rdma.bin", 0o644, None).unwrap();
+        assert_eq!(c1.pwrite_handle(fh, 0, &data).unwrap(), data.len());
+        c1.close(fh).unwrap();
+        (c1, c2, data)
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon_a.active_session_count(), 2);
+
+    // Prepare standby's RDMA-simulated transport so we can observe exact `ibv_reg_mr` timing!
+    let standby_tcp = TcpTransport::new();
+    let sim_standby = SimulatedRdmaBackend::new(
+        Arc::clone(&standby_tcp),
+        DualModeConfig::default().rdma_rpc_timeout,
+    );
+    let standby_transport =
+        DualModeTransport::with_rma(standby_tcp, sim_standby.clone(), DualModeConfig::default());
+    let standby_pool = Arc::new(AlignedBufferPool::new(BufferPoolConfig::default()).unwrap());
+
+    let (out_sock, std_sock) = UnixStream::pair().unwrap();
+    let prewarm_checked_before_cutover = Arc::new(AtomicBool::new(false));
+    let prewarm_flag = Arc::clone(&prewarm_checked_before_cutover);
+    let sim_obs = Arc::clone(&sim_standby);
+
+    let out_fut = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+        &out_sock,
+        &client_a,
+        &vfs_a,
+        &bridge_a,
+        &daemon_a,
+        Duration::from_secs(2),
+        move || {
+            // Runs right after standby replies `PREWARM_OK` and BEFORE cutover adoption!
+            assert_eq!(
+                sim_obs.registered_external_mr_count(),
+                2,
+                "ADR-0007: standby MUST pre-register ALL active USRBIO shm_fd MRs BEFORE cutover!"
+            );
+            prewarm_flag.store(true, Ordering::Release);
+            Ok(())
+        },
+    );
+    let standby_fut = MountUpgradeCoordinator::execute_standby_adopt_with_transport_and_pool(
+        &std_sock,
+        ccfg,
+        ZulufsVfsConfig::default(),
+        UsrbioBridgeConfig::default(),
+        UsrbioDaemonConfig::new(sock_path.clone()),
+        standby_transport,
+        standby_pool,
+    );
+
+    let (report, standby_res) = tokio::join!(out_fut, standby_fut);
+    let report = report.expect("outgoing handoff");
+    let (client_b, _vfs_b, _bridge_b, daemon_b, adopted) = standby_res.expect("standby adopt");
+
+    assert!(prewarm_checked_before_cutover.load(Ordering::Acquire));
+    assert_eq!(report.prewarmed_sessions, 2);
+    assert_eq!(report.delta_sessions, 0);
+    assert_eq!(adopted, 2);
+    assert_eq!(
+        sim_standby.total_external_mr_registrations(),
+        2,
+        "0 redundant ibv_reg_mr calls during < 50 ms cutover window!"
+    );
+    assert_eq!(daemon_b.hw_registered_session_mr_count(), 2);
+
+    // Both existing USRBIO sessions read the 128 KiB file cleanly post-cutover with 0 errors!
+    let expected = big_payload.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut b1 = vec![0u8; expected.len()];
+        let n1 = uc1.pread_into("/prewarm-rdma.bin", 0, &mut b1).unwrap();
+        assert_eq!(n1, expected.len());
+        assert_eq!(b1, expected);
+
+        let mut b2 = vec![0u8; expected.len()];
+        let n2 = uc2.pread_into("/prewarm-rdma.bin", 0, &mut b2).unwrap();
+        assert_eq!(n2, expected.len());
+        assert_eq!(b2, expected);
+    })
+    .await
+    .unwrap();
+
+    daemon_b.shutdown().await;
+    client_b.shutdown();
+    st_srv.shutdown();
+    meta.shutdown().await;
+}
+
+#[tokio::test]
+async fn m5_three_replica_craq_usrbio_and_standby_handoff_with_auto_rdma() {
+    use zulufs_common::{ChunkKvKey, KvNamespaceId, ModelLayoutSalt};
+    use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
+    use zulufs_transport::RdmaMrRole;
+
+    let tmp = TempDir::new().unwrap();
+    let kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            placement: PlacementConfig {
+                replication_factor: 3,
+                target_grace_ms: 60_000,
+                ..PlacementConfig::default()
+            },
+            ..MetaServerConfig::default()
+        },
+        kv,
+    )
+    .await
+    .expect("start meta");
+    let mut members = BTreeMap::new();
+    members.insert(1u64, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("init meta");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+
+    // Boot 3 StorageRpcServers on distinct hosts so PlacementGroup forms a 3-replica CRAQ chain
+    // (`Head -> Mid -> Tail`), exercising BOTH `Client-Facing PD` and `Peer-Cluster PD` when
+    // compiled with `--features rdma` on Linux with an HCA, and clean TCP fallback otherwise.
+    let mut servers = Vec::new();
+    for i in 1..=3u32 {
+        let mut st_cfg =
+            StorageTargetConfig::miniaturized_for_test(tmp.path().join(format!("st{i}")));
+        st_cfg.target_id = TargetId(i);
+        st_cfg.virtual_slices = 2;
+        st_cfg.workers = 2;
+        st_cfg.direct_io = false;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                st_cfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .expect("open storage"),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(i),
+                host_id: HostId(i),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: vec![meta.endpoint().clone()],
+                boot_instance_id: u64::from(i),
+                heartbeat_interval: Duration::from_millis(200),
+            },
+            target,
+        )
+        .await
+        .expect("start storage");
+        servers.push(srv);
+    }
+    for srv in &servers {
+        srv.refresh_chain_table().await.expect("refresh ct");
+    }
+
+    let sock_path = tmp.path().join("usrbio-3rep-rdma.sock");
+    let ccfg = ZulufsClientConfig::new(vec![meta.endpoint().clone()]);
+    let client_a = ZulufsClient::connect(ccfg.clone()).await.unwrap();
+    let vfs_a = ZulufsVfs::new(Arc::clone(&client_a), ZulufsVfsConfig::default());
+    let bridge_a = UsrbioClientBridge::new(Arc::clone(&client_a), UsrbioBridgeConfig::default());
+    let daemon_a = UsrbioDaemon::start(
+        UsrbioDaemonConfig::new(sock_path.clone()),
+        Arc::clone(&bridge_a) as Arc<dyn UsrbioBackend>,
+        Arc::clone(client_a.router().transport()),
+    )
+    .await
+    .unwrap();
+
+    // Exercise 256 KiB USRBIO zero-copy file write/read + Chunk KV across the 3-replica CRAQ chain.
+    let sp = sock_path.clone();
+    let (uc, payload) = tokio::task::spawn_blocking(move || {
+        let c = UsrbioClient::connect(UsrbioClientConfig::new(sp)).unwrap();
+        let data: Vec<u8> = (0..256 * 1024)
+            .map(|i| ((i * 37 + 19) & 0xFF) as u8)
+            .collect();
+        let (fh, _) = c.create("/craq3-rdma.bin", 0o644, None).unwrap();
+        assert_eq!(c.pwrite_handle(fh, 0, &data).unwrap(), data.len());
+        c.close(fh).unwrap();
+
+        let mut got = vec![0u8; data.len()];
+        assert_eq!(
+            c.pread_into("/craq3-rdma.bin", 0, &mut got).unwrap(),
+            data.len()
+        );
+        assert_eq!(got, data);
+
+        // Chunk KV put + get over USRBIO zero-copy `/dev/shm` slabs.
+        let kv_key = ChunkKvKey::new(KvNamespaceId(0), ModelLayoutSalt(0x4242), 0x1234_5678);
+        // SAFETY: `data` is a valid slice for `data.len()` readable bytes.
+        let written_reps = unsafe {
+            c.chunk_kv_put_raw(
+                kv_key.model_layout_salt.0,
+                kv_key.prefix_hash_128,
+                data.as_ptr(),
+                data.len(),
+                2,
+            )
+            .unwrap()
+        };
+        assert_eq!(written_reps, 2);
+        let mut kv_out = vec![0u8; data.len()];
+        // SAFETY: `kv_out` is a valid mutable slice for `kv_out.len()` writable bytes.
+        let kv_hit = unsafe {
+            c.chunk_kv_get_into_raw(
+                kv_key.model_layout_salt.0,
+                kv_key.prefix_hash_128,
+                kv_out.as_mut_ptr(),
+                kv_out.len(),
+                2,
+            )
+            .unwrap()
+            .expect("ChunkKv hit")
+        };
+        assert_eq!(kv_hit, data.len());
+        assert_eq!(kv_out, data);
+        (c, data)
+    })
+    .await
+    .unwrap();
+
+    // Standby pre-warm + cutover handoff using `DualModeTransport::auto_with_pool`!
+    let standby_pool = Arc::new(AlignedBufferPool::new(BufferPoolConfig::default()).unwrap());
+    let standby_transport = DualModeTransport::auto_with_pool(
+        TcpTransport::new(),
+        &standby_pool,
+        RdmaMrRole::Client,
+        None,
+        DualModeConfig::default(),
+    );
+    let standby_is_hw_rdma = standby_transport.is_hardware_rdma_enabled();
+    let (out_sock, std_sock) = UnixStream::pair().unwrap();
+    let out_fut = MountUpgradeCoordinator::execute_outgoing_handoff(
+        &out_sock,
+        &client_a,
+        &vfs_a,
+        &bridge_a,
+        &daemon_a,
+        Duration::from_secs(2),
+    );
+    let standby_fut = MountUpgradeCoordinator::execute_standby_adopt_with_transport_and_pool(
+        &std_sock,
+        ccfg,
+        ZulufsVfsConfig::default(),
+        UsrbioBridgeConfig::default(),
+        UsrbioDaemonConfig::new(sock_path),
+        standby_transport,
+        standby_pool,
+    );
+    let (report, standby_res) = tokio::join!(out_fut, standby_fut);
+    let report = report.expect("outgoing handoff");
+    let (client_b, _vfs_b, _bridge_b, daemon_b, adopted) = standby_res.expect("standby adopt");
+    assert_eq!(report.prewarmed_sessions, 1);
+    assert_eq!(adopted, 1);
+    if standby_is_hw_rdma {
+        assert_eq!(
+            daemon_b.hw_registered_session_mr_count(),
+            1,
+            "standby cutover on Linux RDMA host must carry hardware-registered /dev/shm ibv_mr"
+        );
+    }
+
+    // Post-cutover zero-copy read over the adopted `/dev/shm` USRBIO session succeeds!
+    tokio::task::spawn_blocking(move || {
+        let mut out = vec![0u8; payload.len()];
+        assert_eq!(
+            uc.pread_into("/craq3-rdma.bin", 0, &mut out).unwrap(),
+            payload.len()
+        );
+        assert_eq!(out, payload);
+    })
+    .await
+    .unwrap();
+
+    daemon_b.shutdown().await;
+    client_b.shutdown();
+    for srv in servers {
+        srv.shutdown();
+    }
+    meta.shutdown().await;
+}
+
+/// Regression test for `[P1-1]`: when `open_with_origin` or `create_as` blocks past
+/// `UsrbioDaemonConfig::op_timeout` inside `read_inode_data_close_to_open_dma` or
+/// `UsrbioRequest::PwritePath`, `UsrbioClientBridge` MUST drop the slab view and release
+/// `DmaStoppedSignal` immediately upon `tx.closed()` so `UsrbioDaemon::wait_dma_stopped()`
+/// unblocks in ~0 ms and posts `ETIMEDOUT` promptly, then drain the pending `open`/`create`
+/// in background and close the returned Meta handle without ever starting DMA (`writer_count == 0`,
+/// `reader_count == 0`).
+#[tokio::test]
+async fn usrbio_bridge_open_or_create_timeout_unblocks_dma_barrier_promptly_and_closes_leaked_handles()
+ {
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_common::{GetattrReq, InodeId, LookupReq, PlacementGetShardMapResp, RpcOpCode};
+    use zulufs_kv::KvEngine;
+    use zulufs_meta::namespace::{InodeOpenState, encode_ino_key};
+    use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler};
+
+    struct DelayedMetaCreateProxy {
+        upstream_tcp: Arc<TcpTransport>,
+        upstream_ep: EndpointAddr,
+        self_ep: Arc<parking_lot::Mutex<Option<String>>>,
+        delay_create: Arc<AtomicBool>,
+        create_reached_meta: Arc<tokio::sync::Notify>,
+        release_create: Arc<tokio::sync::Notify>,
+    }
+
+    impl RpcHandler for DelayedMetaCreateProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            Box::pin(async move {
+                let mut fwd_hdr = ctx.header;
+                fwd_hdr.request_id = 0;
+                let resp = self
+                    .upstream_tcp
+                    .call_rpc_frame(&self.upstream_ep, fwd_hdr, payload, Duration::from_secs(5))
+                    .await?;
+                if RpcOpCode::from_u16(ctx.header.op_code) == Some(RpcOpCode::PlacementGetShardMap)
+                    && let Some(proxy_str) = self.self_ep.lock().clone()
+                {
+                    let mut map: PlacementGetShardMapResp = zulufs_common::decode_compact(&resp)?;
+                    for eps in map.shard_routes.values_mut() {
+                        *eps = vec![proxy_str.clone()];
+                    }
+                    return zulufs_common::encode_compact_bytes(&map);
+                }
+                if RpcOpCode::from_u16(ctx.header.op_code) == Some(RpcOpCode::NsCreate)
+                    && self.delay_create.load(Ordering::Acquire)
+                {
+                    let release = self.release_create.notified();
+                    self.create_reached_meta.notify_waiters();
+                    release.await;
+                }
+                Ok(resp)
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (meta, st_srv) = start_mini_cluster(tmp.path()).await;
+
+    let delay_create = Arc::new(AtomicBool::new(false));
+    let create_reached_meta = Arc::new(tokio::sync::Notify::new());
+    let release_create = Arc::new(tokio::sync::Notify::new());
+    let self_ep = Arc::new(parking_lot::Mutex::new(None));
+    let proxy_tcp = TcpTransport::new();
+    let proxy_ep = proxy_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(DelayedMetaCreateProxy {
+                upstream_tcp: TcpTransport::new(),
+                upstream_ep: meta.endpoint().clone(),
+                self_ep: Arc::clone(&self_ep),
+                delay_create: Arc::clone(&delay_create),
+                create_reached_meta: Arc::clone(&create_reached_meta),
+                release_create: Arc::clone(&release_create),
+            }),
+            None,
+        )
+        .await
+        .expect("bind meta proxy");
+    *self_ep.lock() = Some(proxy_ep.as_str().to_owned());
+
+    let sock_path = tmp.path().join("usrbio-p1-open-timeout.sock");
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![proxy_ep]))
+        .await
+        .expect("connect client");
+    let bridge = UsrbioClientBridge::new(
+        Arc::clone(&client),
+        UsrbioBridgeConfig {
+            read_meta_ttl: Duration::ZERO,
+            ..UsrbioBridgeConfig::default()
+        },
+    );
+    let mut daemon_cfg = UsrbioDaemonConfig::new(sock_path.clone());
+    daemon_cfg.op_timeout = Duration::from_millis(120);
+    let daemon = UsrbioDaemon::start(
+        daemon_cfg,
+        Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
+        Arc::clone(client.router().transport()),
+    )
+    .await
+    .expect("start daemon");
+
+    let load_open_state = |ino: InodeId| {
+        let meta = Arc::clone(&meta);
+        async move {
+            let key = encode_ino_key(b"O/", ino);
+            match meta
+                .namespace()
+                .kv()
+                .get(meta.namespace().cfs().state_cf, &key)
+                .await
+                .unwrap()
+            {
+                Some(raw) => zulufs_common::decode_compact::<InodeOpenState>(&raw).unwrap(),
+                None => InodeOpenState::default(),
+            }
+        }
+    };
+
+    // Seed `/p1_existing.bin` with 4 KiB of 0xAA.
+    let initial = vec![0xAAu8; 4096];
+    let (seed_fh, seed_attr) = client
+        .create(InodeId::ROOT, "p1_existing.bin", 0o644, None)
+        .await
+        .unwrap();
+    assert_eq!(client.pwrite(&seed_fh, 0, &initial).await.unwrap(), 4096);
+    client.close(&seed_fh).await.unwrap();
+    let ino_existing = seed_attr.inode_id;
+
+    let uc = tokio::task::spawn_blocking(move || {
+        UsrbioClient::connect(UsrbioClientConfig::new(sock_path)).unwrap()
+    })
+    .await
+    .unwrap();
+    let uc = Arc::new(uc);
+
+    // -------------------------------------------------------------------------
+    // Case 1: `UsrbioRequest::PwritePath` existing-inode `open_with_origin` blocks
+    // on `inode_io_lock` past `op_timeout` -> MUST post ETIMEDOUT promptly and
+    // close the leaked writer handle once `open_with_origin` completes!
+    // -------------------------------------------------------------------------
+    {
+        let io_guard = client
+            .session()
+            .inode_io_lock(ino_existing)
+            .lock_owned()
+            .await;
+        let uc_w = Arc::clone(&uc);
+        let t0 = Instant::now();
+        let res = tokio::task::spawn_blocking(move || {
+            let payload = vec![0xBBu8; 128 * 1024];
+            uc_w.pwrite("/p1_existing.bin", 0, &payload)
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        match res {
+            Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {}
+            other => panic!("expected ETIMEDOUT on blocked PwritePath open, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "UsrbioDaemon must post ETIMEDOUT promptly without waiting on blocked open_with_origin (took {elapsed:?})"
+        );
+
+        // Wait briefly to confirm Meta actually registered the in-flight writer handle before
+        // we release `io_guard`.
+        for _ in 0..40 {
+            if load_open_state(ino_existing).await.total_writer_handles() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            load_open_state(ino_existing).await.total_writer_handles(),
+            1,
+            "open_with_origin must have reached Meta before blocking on inode_io_lock"
+        );
+
+        // Release `inode_io_lock` -> background `open_fut` resolves and immediately closes handle!
+        drop(io_guard);
+        for _ in 0..100 {
+            let st = load_open_state(ino_existing).await;
+            if st.total_writer_handles() == 0 && st.total_reader_handles() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let st = load_open_state(ino_existing).await;
+        assert_eq!(st.total_writer_handles(), 0, "leaked writer_count!");
+        assert_eq!(st.total_reader_handles(), 0, "leaked reader_count!");
+
+        // Verify DMA write was NEVER started after cancel: original 4 KiB 0xAA is intact.
+        let ga = client.getattr(ino_existing).await.unwrap();
+        assert_eq!(ga.attr.size, 4096);
+        assert_eq!(ga.writer_count, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: `read_inode_data_close_to_open_dma` (`PreadPath` with active writer)
+    // blocks on `inode_io_lock` past `op_timeout` -> MUST post ETIMEDOUT promptly
+    // and close the leaked temporary reader handle once `open_with_origin` resolves!
+    // -------------------------------------------------------------------------
+    {
+        let (active_writer_fh, _) = client
+            .open(ino_existing, true, false, None)
+            .await
+            .expect("open active writer");
+        assert_eq!(
+            load_open_state(ino_existing).await.total_writer_handles(),
+            1
+        );
+
+        let io_guard = client
+            .session()
+            .inode_io_lock(ino_existing)
+            .lock_owned()
+            .await;
+        let uc_r = Arc::clone(&uc);
+        let t0 = Instant::now();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; 128 * 1024];
+            uc_r.pread_into("/p1_existing.bin", 0, &mut buf)
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        match res {
+            Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {}
+            other => panic!("expected ETIMEDOUT on blocked PreadPath open, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "UsrbioDaemon must post ETIMEDOUT promptly without waiting on blocked read open (took {elapsed:?})"
+        );
+
+        for _ in 0..40 {
+            if load_open_state(ino_existing).await.total_reader_handles() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            load_open_state(ino_existing).await.total_reader_handles(),
+            1,
+            "temporary reader open_with_origin must have reached Meta before blocking on inode_io_lock"
+        );
+
+        drop(io_guard);
+        for _ in 0..100 {
+            if load_open_state(ino_existing).await.total_reader_handles() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            load_open_state(ino_existing).await.total_reader_handles(),
+            0,
+            "leaked temporary reader_count!"
+        );
+        client.close(&active_writer_fh).await.unwrap();
+        let st = load_open_state(ino_existing).await;
+        assert_eq!(st.total_writer_handles(), 0);
+        assert_eq!(st.total_reader_handles(), 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: `UsrbioRequest::PwritePath` `EntryNotFound` `create_as` blocks in Meta
+    // response past `op_timeout` -> MUST post ETIMEDOUT promptly and close the newly
+    // created handle once `create_as` resolves, without ever starting DMA!
+    // -------------------------------------------------------------------------
+    {
+        delay_create.store(true, Ordering::Release);
+        let reached = create_reached_meta.notified();
+        tokio::pin!(reached);
+        let uc_c = Arc::clone(&uc);
+        let t0 = Instant::now();
+        let res = tokio::task::spawn_blocking(move || {
+            let payload = vec![0xCCu8; 128 * 1024];
+            uc_c.pwrite("/p1_new_create.bin", 0, &payload)
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        match res {
+            Err(ZulufsError::Io(ref e)) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {}
+            other => panic!("expected ETIMEDOUT on blocked PwritePath create_as, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "UsrbioDaemon must post ETIMEDOUT promptly without waiting on blocked create_as (took {elapsed:?})"
+        );
+
+        // Wait until the proxy confirms `NsCreate` committed on Meta (zero-race on slow CI).
+        tokio::time::timeout(Duration::from_secs(2), reached)
+            .await
+            .expect("NsCreate must reach Meta proxy");
+
+        // Confirm `NsCreate` succeeded on Meta and is holding `writer_count == 1` while the
+        // proxy still blocks returning the response to `create_as`.
+        let created_attr = meta
+            .namespace()
+            .lookup(LookupReq {
+                parent: InodeId::ROOT,
+                name: "p1_new_create.bin".into(),
+            })
+            .await
+            .expect("NsCreate must have committed on Meta")
+            .attr;
+        let ino_new = created_attr.inode_id;
+        assert_eq!(
+            load_open_state(ino_new).await.total_writer_handles(),
+            1,
+            "NsCreate must hold writer_count == 1 before proxy releases response"
+        );
+
+        // Release proxy -> background `create_fut` resolves and immediately calls `close_with_origin`!
+        delay_create.store(false, Ordering::Release);
+        release_create.notify_waiters();
+
+        for _ in 0..100 {
+            let st = load_open_state(ino_new).await;
+            if st.total_writer_handles() == 0 && st.total_reader_handles() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let st = load_open_state(ino_new).await;
+        assert_eq!(
+            st.total_writer_handles(),
+            0,
+            "leaked writer_count after cancelled create_as!"
+        );
+        assert_eq!(st.total_reader_handles(), 0);
+        let ga_new = meta
+            .namespace()
+            .getattr(GetattrReq { inode_id: ino_new })
+            .await
+            .unwrap();
+        assert_eq!(ga_new.writer_count, 0);
+        assert_eq!(
+            ga_new.attr.size, 0,
+            "cancelled create_as must NEVER start DMA pwrite!"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: Pre-poll cancellation of `PwritePath` `EntryNotFound`: if `rx` is
+    // dropped after `tokio::spawn` queues the task but BEFORE `create_as` is ever
+    // polled once, the spawned task MUST drop `slice_opt` + `dma_signal` and return
+    // immediately WITHOUT invoking `create_as` (no ghost 0-byte file on Meta!).
+    // -------------------------------------------------------------------------
+    {
+        use std::task::Poll;
+        use zulufs_common::KvNamespaceId;
+        use zulufs_transport::{ExternalRmaSlice, UnregisteredExternalRegion};
+        use zulufs_usrbio::{
+            ActivePeersTracker, SessionIsolationCtx, UsrbioRequest, UsrbioWritePayload,
+        };
+
+        let ctx = SessionIsolationCtx {
+            session_id: 9999,
+            client_pid: 1,
+            mount_subpath: "/".into(),
+            kv_namespace_id: KvNamespaceId(0),
+        };
+        // Warm session `root_ino` cache AND `NegativeDentryCache` for `"p1_never_created.bin"` so
+        // `PwritePath` reaches `tokio::spawn` + `rx.await` synchronously on its very first poll!
+        let _ = bridge
+            .handle_op(
+                &ctx,
+                UsrbioRequest::Stat { path: "/".into() },
+                ActivePeersTracker::new(),
+            )
+            .await
+            .expect("warm root_ino");
+        let _ = client.lookup(InodeId::ROOT, "p1_never_created.bin").await;
+
+        let backing = Arc::new(parking_lot::Mutex::new(vec![0xDDu8; 128 * 1024]));
+        let ptr = backing.lock().as_mut_ptr();
+        // SAFETY: `backing` stays alive for the lifetime of the `ExternalRmaSlice`.
+        let reg = unsafe {
+            UnregisteredExternalRegion::new(
+                ptr,
+                128 * 1024,
+                Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+            )
+        };
+        let slice = ExternalRmaSlice::new(reg, 0, 128 * 1024, None).unwrap();
+        let peers = ActivePeersTracker::new();
+        let mut fut = bridge.handle_op(
+            &ctx,
+            UsrbioRequest::PwritePath {
+                path: "/p1_never_created.bin".into(),
+                offset: 0,
+                data: UsrbioWritePayload::new(slice),
+            },
+            peers.clone(),
+        );
+
+        // Drive `fut` until `register_active_dma_barrier` + `tokio::spawn` have JUST queued the
+        // unpolled `create_as` task and `rx.await` yields `Pending`, then immediately drop `fut`
+        // BEFORE the current-thread runtime ever polls the spawned task!
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    if peers.pending_dma_barrier_count() > 0 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }
+                Poll::Ready(res) => {
+                    panic!("expected PwritePath to park on rx.await, got {res:?}")
+                }
+            }),
+        )
+        .await
+        .expect("drive PwritePath to spawned rx.await");
+        assert_eq!(peers.pending_dma_barrier_count(), 1);
+        drop(fut);
+
+        tokio::time::timeout(Duration::from_secs(2), peers.wait_dma_stopped())
+            .await
+            .expect("DMA barrier must unblock promptly on pre-poll cancel");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let lookup_res = meta
+            .namespace()
+            .lookup(LookupReq {
+                parent: InodeId::ROOT,
+                name: "p1_never_created.bin".into(),
+            })
+            .await;
+        assert!(
+            matches!(lookup_res, Err(ZulufsError::EntryNotFound(_))),
+            "pre-poll cancelled PwritePath MUST NOT create a ghost file on Meta, got {lookup_res:?}"
+        );
+    }
+
+    drop(uc);
+    daemon.shutdown().await;
+    client.shutdown();
+    proxy_tcp.shutdown();
+    st_srv.shutdown();
+    meta.shutdown().await;
+}

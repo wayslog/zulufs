@@ -19,7 +19,10 @@ use tokio::task::JoinHandle;
 use zulufs_common::{
     InodeAttr, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
 };
-use zulufs_transport::{DualModeTransport, EndpointAddr};
+use zulufs_transport::{
+    DualModeTransport, EndpointAddr, ExternalRmaSlice, RegisteredDmaRegion, UnfencedPeersHandle,
+    UnregisteredExternalRegion,
+};
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
@@ -72,10 +75,15 @@ pub struct SessionIsolationCtx {
 }
 
 /// Request-scoped tracker recording every storage [`EndpointAddr`] touched BEFORE dispatching any
-/// storage RPC (including hedged secondary replicas) so timeout/crash quarantine drains every peer.
+/// storage RPC (including hedged secondary replicas), unfenced DMA slice handles, and spawned
+/// background DMA-stopped barriers so timeout/crash/cancel quarantine drains every peer (`ADR-0004`).
 #[derive(Clone, Default)]
 pub struct ActivePeersTracker {
     peers: Arc<Mutex<Vec<EndpointAddr>>>,
+    detached_dma_peers: Arc<Mutex<Vec<EndpointAddr>>>,
+    write_unfenced: Arc<Mutex<Option<UnfencedPeersHandle>>>,
+    read_unfenced: Arc<Mutex<Option<UnfencedPeersHandle>>>,
+    dma_stopped_waiters: Arc<Mutex<Vec<tokio::sync::watch::Receiver<bool>>>>,
 }
 
 impl ActivePeersTracker {
@@ -90,8 +98,202 @@ impl ActivePeersTracker {
         }
     }
 
+    pub fn record_detached_dma_peer(&self, peer: EndpointAddr) {
+        self.record_peer(peer.clone());
+        let mut g = self.detached_dma_peers.lock();
+        if !g.contains(&peer) {
+            g.push(peer);
+        }
+    }
+
+    /// Registers a `watch::Receiver<bool>` that resolves to `true` as soon as a spawned
+    /// background bridge task has stopped/cancelled its DMA future (strictly before `close`).
+    pub fn register_dma_stopped_barrier(&self, rx: tokio::sync::watch::Receiver<bool>) {
+        self.dma_stopped_waiters.lock().push(rx);
+    }
+
+    /// Returns the number of registered DMA-stopped barriers awaiting drain.
+    pub fn pending_dma_barrier_count(&self) -> usize {
+        self.dma_stopped_waiters.lock().len()
+    }
+
+    /// Awaits all registered DMA-stopped barriers so no background bridge task can still touch
+    /// `/dev/shm` slabs or record new peers before quarantine/release runs (`P0-5`).
+    pub async fn wait_dma_stopped(&self) {
+        loop {
+            let waiters: Vec<tokio::sync::watch::Receiver<bool>> = {
+                let mut g = self.dma_stopped_waiters.lock();
+                std::mem::take(&mut *g)
+            };
+            if waiters.is_empty() {
+                break;
+            }
+            for mut rx in waiters {
+                let _ = rx.wait_for(|&stopped| stopped).await;
+            }
+        }
+    }
+
+    pub(crate) fn attach_write_unfenced(&self, handle: UnfencedPeersHandle) {
+        *self.write_unfenced.lock() = Some(handle);
+    }
+
+    pub(crate) fn attach_read_unfenced(&self, handle: UnfencedPeersHandle) {
+        *self.read_unfenced.lock() = Some(handle);
+    }
+
     pub fn snapshot(&self) -> Vec<EndpointAddr> {
         self.peers.lock().clone()
+    }
+
+    pub fn snapshot_detached_dma_peers(&self) -> Vec<EndpointAddr> {
+        self.detached_dma_peers.lock().clone()
+    }
+
+    /// Deduplicated union of write-slice unfenced peers and detached DMA peers (`P0-5`).
+    pub fn snapshot_write_unfenced_peers(&self) -> Vec<EndpointAddr> {
+        let mut out = self.detached_dma_peers.lock().clone();
+        if let Some(handle) = self.write_unfenced.lock().clone() {
+            for ep in handle.snapshot_unfenced_peers() {
+                if !out.contains(&ep) {
+                    out.push(ep);
+                }
+            }
+        }
+        out
+    }
+
+    /// Deduplicated union of read-slice unfenced peers and detached DMA peers (`P0-5`).
+    pub fn snapshot_read_unfenced_peers(&self) -> Vec<EndpointAddr> {
+        let mut out = self.detached_dma_peers.lock().clone();
+        if let Some(handle) = self.read_unfenced.lock().clone() {
+            for ep in handle.snapshot_unfenced_peers() {
+                if !out.contains(&ep) {
+                    out.push(ep);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn register_shm_with_fallback(
+    transport: &DualModeTransport,
+    shm: &Arc<ShmRegion>,
+) -> Result<RegisteredDmaRegion> {
+    // SAFETY: `shm` (`Arc<ShmRegion>`) is retained as `backing_owner` until after `ibv_dereg_mr`.
+    match unsafe {
+        transport.register_external_dma_region(shm.base_ptr(), shm.len(), Arc::clone(shm))
+    } {
+        Ok(reg) => Ok(reg),
+        Err(ZulufsError::RdmaUnavailable(reason)) => {
+            tracing::warn!(
+                shm_bytes = shm.len(),
+                %reason,
+                "RDMA ibv_reg_mr unavailable for USRBIO /dev/shm region; falling back to UnregisteredExternalRegion"
+            );
+            // SAFETY: `shm` remains validly mapped for the entire lifetime of `backing_owner`.
+            let fallback = unsafe {
+                UnregisteredExternalRegion::new(
+                    shm.base_ptr(),
+                    shm.len(),
+                    Arc::clone(shm) as Arc<dyn std::any::Any + Send + Sync>,
+                )
+            };
+            Ok(RegisteredDmaRegion::new(fallback, false))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Zero-copy DMA-pinned write payload view directly into a client `/dev/shm` Write slab
+/// (backed by the session's `ibv_reg_mr` registration when RDMA is active, `ADR-0004`).
+#[derive(Debug, Clone)]
+pub struct UsrbioWritePayload {
+    slice: ExternalRmaSlice,
+}
+
+impl UsrbioWritePayload {
+    pub fn new(slice: ExternalRmaSlice) -> Self {
+        Self { slice }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slice.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slice.is_empty()
+    }
+
+    #[inline]
+    pub fn as_dma_slice(&self) -> &ExternalRmaSlice {
+        &self.slice
+    }
+
+    #[inline]
+    pub fn into_dma_slice(self) -> ExternalRmaSlice {
+        self.slice
+    }
+
+    pub fn subslice(&self, offset: usize, len: usize) -> Result<Self> {
+        Ok(Self {
+            slice: self.slice.subslice(offset, len)?,
+        })
+    }
+
+    /// Volatile copy out to a `Vec<u8>` (used by small inline/test paths).
+    pub fn to_vec_volatile(&self) -> Vec<u8> {
+        self.slice.to_vec_volatile()
+    }
+}
+
+/// Zero-copy DMA-pinned destination view directly into a pre-acquired `/dev/shm` Read slab
+/// (backed by the session's `ibv_reg_mr` registration when RDMA is active, `ADR-0004`).
+#[derive(Debug, Clone)]
+pub struct UsrbioReadTarget {
+    slice: ExternalRmaSlice,
+}
+
+impl UsrbioReadTarget {
+    pub fn new(slice: ExternalRmaSlice) -> Self {
+        Self { slice }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slice.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slice.is_empty()
+    }
+
+    #[inline]
+    pub fn as_dma_slice(&self) -> &ExternalRmaSlice {
+        &self.slice
+    }
+
+    #[inline]
+    pub fn into_dma_slice(self) -> ExternalRmaSlice {
+        self.slice
+    }
+
+    pub fn subslice(&self, offset: usize, len: usize) -> Result<Self> {
+        Ok(Self {
+            slice: self.slice.subslice(offset, len)?,
+        })
+    }
+
+    pub fn write_volatile(&self, offset: usize, src: &[u8]) -> Result<()> {
+        self.slice.write_volatile_from(offset, src)
+    }
+
+    pub fn zero_volatile(&self, offset: usize, len: usize) -> Result<()> {
+        self.slice.zero_volatile(offset, len)
     }
 }
 
@@ -126,29 +328,33 @@ pub enum UsrbioRequest {
         path: String,
         offset: u64,
         len: usize,
+        dst: Option<UsrbioReadTarget>,
     },
     PreadHandle {
         handle_id: u64,
         offset: u64,
         len: usize,
+        dst: Option<UsrbioReadTarget>,
     },
     PwritePath {
         path: String,
         offset: u64,
-        data: Vec<u8>,
+        data: UsrbioWritePayload,
     },
     PwriteHandle {
         handle_id: u64,
         offset: u64,
-        data: Vec<u8>,
+        data: UsrbioWritePayload,
     },
     ReadRangesPath {
         items: Vec<ReadRangeItem>,
         total_slab_bytes: usize,
+        dst: Option<UsrbioReadTarget>,
     },
     ReadRangesInode {
         specs: Vec<ReadRangeSpec>,
         total_slab_bytes: usize,
+        dst: Option<UsrbioReadTarget>,
     },
     SealAndAtomicRename {
         handle_id: u64,
@@ -186,7 +392,7 @@ pub enum UsrbioRequest {
         prefix_hash_128: u128,
         replicas: u8,
         ttl_ms: Option<u64>,
-        data: Vec<u8>,
+        data: UsrbioWritePayload,
     },
     /// `256-bit` `Chunk KV` get (`0` Write slab consumed — 24 B inline in `SqEntry`).
     ChunkKvGet {
@@ -194,6 +400,7 @@ pub enum UsrbioRequest {
         prefix_hash_128: u128,
         max_len: usize,
         replicas: u8,
+        dst: Option<UsrbioReadTarget>,
     },
     /// Batched `Chunk KV` get across multiple `128-bit` prefix hashes under one `model_layout_salt`.
     ChunkKvBatchGet {
@@ -228,6 +435,11 @@ pub enum UsrbioResponse {
     Bytes(Vec<u8>),
     /// `Some(bytes)` on `ChunkKv` hit (`aux_flags = 1`) or `None` on `CacheMiss` (`aux_flags = 0`).
     OptionalBytes(Option<Vec<u8>>),
+    /// Zero-copy DMA read completed directly into the pre-acquired `/dev/shm` Read slab (`0` copies!).
+    DmaReadCompleted {
+        bytes_transferred: usize,
+        aux_flags: u32,
+    },
     Written(usize),
     Text(String),
 }
@@ -280,13 +492,20 @@ struct DaemonCursors {
     return_read_head: u64,
 }
 
-type InFlightTaskEntry = (JoinHandle<()>, Option<SlabLease>, ActivePeersTracker);
+type InFlightTaskEntry = (
+    JoinHandle<()>,
+    Option<SlabLease>,
+    Option<SlabLease>,
+    ActivePeersTracker,
+);
 type InFlightTasksMap = Arc<Mutex<HashMap<u64, InFlightTaskEntry>>>;
 
 struct ActiveSession {
     ctx: SessionIsolationCtx,
     ring_config: SessionRingConfig,
     shm: Arc<ShmRegion>,
+    /// Per-session `/dev/shm` RDMA `ibv_mr` registration (or zero-copy fallback view on TCP-only).
+    registered_shm: RegisteredDmaRegion,
     allocator: Arc<SlabAllocator>,
     cursors: Mutex<DaemonCursors>,
     in_flight_tasks: InFlightTasksMap,
@@ -300,6 +519,28 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
+    /// Builds a bounds-checked zero-copy [`ExternalRmaSlice`] pointing directly into `lease`'s
+    /// `/dev/shm` slab (pinning both `RegisteredDmaRegion` and `SlabLease` until dropped).
+    fn slab_dma_slice(
+        &self,
+        lease: &SlabLease,
+        rel_offset: usize,
+        len: usize,
+    ) -> Result<ExternalRmaSlice> {
+        let slab_size = self.shm.layout().slab_size as usize;
+        let end = rel_offset
+            .checked_add(len)
+            .ok_or_else(|| ZulufsError::InvalidArgument("slab DMA slice offset overflow".into()))?;
+        if end > slab_size {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "slab DMA slice [{rel_offset}..{end}) exceeds slab_size {slab_size}"
+            )));
+        }
+        let slab_base = self.shm.slab_byte_offset(lease.slab_index)?;
+        self.registered_shm
+            .slice(slab_base + rel_offset, len, Some(Arc::new(lease.clone())))
+    }
+
     fn ring_client_doorbell(&self) {
         if let Some(fd) = *self.sock_fd.lock() {
             ring_doorbell_nonblocking(fd);
@@ -362,6 +603,8 @@ struct BoundListenerScope {
     enforced_kv_namespace_id: KvNamespaceId,
 }
 
+type PrewarmedShmEntry = (PrewarmSessionMeta, Arc<ShmRegion>, RegisteredDmaRegion);
+
 /// Node-shared Mount Daemon USRBIO server managing per-session isolated `/dev/shm` rings.
 pub struct UsrbioDaemon {
     config: UsrbioDaemonConfig,
@@ -369,8 +612,9 @@ pub struct UsrbioDaemon {
     transport: Arc<DualModeTransport>,
     quarantine: Arc<UsrbioQuarantineQueue>,
     sessions: Arc<Mutex<HashMap<u64, Arc<ActiveSession>>>>,
-    /// Standby-side pre-warmed `shm_fd` mappings keyed by `session_id` awaiting cutover (`ADR-0007`).
-    prewarmed_shms: Mutex<HashMap<u64, (PrewarmSessionMeta, Arc<ShmRegion>)>>,
+    /// Standby-side pre-warmed `shm_fd` mappings + `ibv_reg_mr` registrations keyed by
+    /// `session_id` awaiting `< 50 ms` cutover (`ADR-0007`).
+    prewarmed_shms: Mutex<HashMap<u64, PrewarmedShmEntry>>,
     /// Outgoing-side `session_id`s already exported during `export_sessions_for_prewarm`.
     exported_prewarm_ids: Mutex<HashSet<u64>>,
     upgrading: Arc<AtomicBool>,
@@ -551,11 +795,52 @@ impl UsrbioDaemon {
             .collect()
     }
 
-    /// Registers a pre-warmed `ShmRegion` directly on standby (avoiding single-threaded socketpair replay).
-    pub fn insert_prewarmed_shm(&self, meta: PrewarmSessionMeta, shm: Arc<ShmRegion>) {
+    /// Registers a pre-warmed `ShmRegion` directly on standby, immediately running `ibv_reg_mr`
+    /// pinning via `self.transport.register_external_dma_region` at `0 ms` pause (`ADR-0007`),
+    /// falling back to `UnregisteredExternalRegion` on `RdmaUnavailable` and returning any fatal
+    /// error (`P2-1`).
+    pub fn insert_prewarmed_shm(
+        &self,
+        meta: PrewarmSessionMeta,
+        shm: Arc<ShmRegion>,
+    ) -> Result<()> {
+        let registered = register_shm_with_fallback(&self.transport, &shm)?;
         self.prewarmed_shms
             .lock()
-            .insert(meta.session_id, (meta, shm));
+            .insert(meta.session_id, (meta, shm, registered));
+        Ok(())
+    }
+
+    /// Inserts a pre-warmed `ShmRegion` alongside its already-pinned [`RegisteredDmaRegion`]
+    /// (pre-registered during standby Phase 1 prior to `PREWARM_OK`, `ADR-0007`).
+    pub fn insert_prewarmed_shm_with_mr(
+        &self,
+        meta: PrewarmSessionMeta,
+        shm: Arc<ShmRegion>,
+        registered: RegisteredDmaRegion,
+    ) {
+        self.prewarmed_shms
+            .lock()
+            .insert(meta.session_id, (meta, shm, registered));
+    }
+
+    /// Number of pre-warmed standby `/dev/shm` sessions currently pinned and awaiting cutover.
+    pub fn prewarmed_mr_count(&self) -> usize {
+        self.prewarmed_shms.lock().len()
+    }
+
+    /// Number of active sessions with a registered `/dev/shm` DMA region.
+    pub fn registered_session_mr_count(&self) -> usize {
+        self.sessions.lock().len()
+    }
+
+    /// Number of active sessions whose `/dev/shm` arena is pinned by a hardware/simulated `ibv_mr`.
+    pub fn hw_registered_session_mr_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .values()
+            .filter(|s| s.registered_shm.is_hw_registered())
+            .count()
     }
 
     pub fn socket_path(&self) -> &PathBuf {
@@ -795,9 +1080,12 @@ impl UsrbioDaemon {
                 meta.ring_config.slab_size,
             )?;
             let shm = Arc::new(ShmRegion::from_fd(shm_fd, layout)?);
+            // Pre-register duplicated `/dev/shm` arena via `ibv_reg_mr` during Phase 1 (`ADR-0007`),
+            // falling back cleanly to `UnregisteredExternalRegion` on `RdmaUnavailable` (`P2-1`).
+            let registered = register_shm_with_fallback(&self.transport, &shm)?;
             self.prewarmed_shms
                 .lock()
-                .insert(meta.session_id, (meta, shm));
+                .insert(meta.session_id, (meta, shm, registered));
         }
         Ok(count)
     }
@@ -822,7 +1110,7 @@ impl UsrbioDaemon {
             let (cur_bytes, sock_fd_opt) =
                 recv_framed_with_fd(outgoing_sock.as_raw_fd(), 256 * 1024)?;
             let cursor: HandoffSessionCursor = zulufs_common::decode_compact(&cur_bytes)?;
-            let Some((_, shm)) = prewarmed.remove(&cursor.session_id) else {
+            let Some((_, shm, registered_shm)) = prewarmed.remove(&cursor.session_id) else {
                 return Err(ZulufsError::EntryNotFound(format!(
                     "missing prewarmed shm_fd for session {}",
                     cursor.session_id
@@ -870,6 +1158,7 @@ impl UsrbioDaemon {
                 },
                 ring_config: cursor.ring_config,
                 shm: Arc::clone(&shm),
+                registered_shm,
                 allocator,
                 cursors: Mutex::new(DaemonCursors {
                     sq_head: cursor.sq_head,
@@ -1097,13 +1386,49 @@ impl UsrbioDaemon {
             None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id)),
         };
         let mount_root_hash = ephemeral_block_xxh3_64(eff_mount_subpath.as_bytes());
-        let shm = Arc::new(ShmRegion::create_isolated(
+        let shm = match ShmRegion::create_isolated(
             &self.config.shm_dir,
             session_id,
             eff_kv_namespace_id.0,
             mount_root_hash,
             layout,
-        )?);
+        ) {
+            Ok(region) => Arc::new(region),
+            Err(err) => {
+                let resp = HandshakeResp {
+                    accepted: false,
+                    upgrading: false,
+                    error_message: Some(format!("failed creating USRBIO shm region: {err}")),
+                    session_id: 0,
+                    daemon_epoch: 0,
+                    ring_config: clamped_cfg,
+                };
+                if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
+                    let _ = send_with_fd_async(&stream, &bytes, None).await;
+                }
+                return Err(err);
+            }
+        };
+        // Register per-session `/dev/shm` arena with the Mount Daemon's RDMA Protection Domain
+        // (`ibv_reg_mr`), falling back to `UnregisteredExternalRegion` on `RdmaUnavailable` and
+        // returning a structured `HandshakeResp` rejection on fatal registration errors (`P2-1`).
+        let registered_shm = match register_shm_with_fallback(&self.transport, &shm) {
+            Ok(reg) => reg,
+            Err(err) => {
+                let resp = HandshakeResp {
+                    accepted: false,
+                    upgrading: false,
+                    error_message: Some(format!("failed registering USRBIO DMA region: {err}")),
+                    session_id: 0,
+                    daemon_epoch: 0,
+                    ring_config: clamped_cfg,
+                };
+                if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
+                    let _ = send_with_fd_async(&stream, &bytes, None).await;
+                }
+                return Err(err);
+            }
+        };
         let allocator = Arc::new(SlabAllocator::new(session_id, Arc::clone(&shm)));
 
         let session = Arc::new(ActiveSession {
@@ -1115,6 +1440,7 @@ impl UsrbioDaemon {
             },
             ring_config: clamped_cfg,
             shm: Arc::clone(&shm),
+            registered_shm,
             allocator: Arc::clone(&allocator),
             cursors: Mutex::new(DaemonCursors {
                 sq_head: 0,
@@ -1351,17 +1677,31 @@ impl UsrbioDaemon {
         // Abort all in-flight tasks and AWAIT every aborted handle so no task can still insert
         // Meta `FileHandle`s or record new storage peers AFTER `on_session_closed` runs (R3 P1 #2)!
         let remaining: Vec<(u64, InFlightTaskEntry)> = in_flight_tasks.lock().drain().collect();
-        for (_rid, (handle, _, _)) in &remaining {
+        for (_rid, (handle, _, _, _)) in &remaining {
             handle.abort();
         }
-        for (_rid, (handle, write_lease_opt, peers_tracker)) in remaining {
+        for (_rid, (handle, write_lease_opt, read_lease_opt, peers_tracker)) in remaining {
             let _ = handle.await;
+            // P0-5: Wait for any spawned bridge DMA task to observe cancellation and stop before
+            // snapshotting attributed & unfenced peers!
+            peers_tracker.wait_dma_stopped().await;
+            let mut w_peers = peers_tracker.snapshot();
+            for ep in peers_tracker.snapshot_write_unfenced_peers() {
+                if !w_peers.contains(&ep) {
+                    w_peers.push(ep);
+                }
+            }
+            let mut r_peers = peers_tracker.snapshot();
+            for ep in peers_tracker.snapshot_read_unfenced_peers() {
+                if !r_peers.contains(&ep) {
+                    r_peers.push(ep);
+                }
+            }
             if let Some(w_lease) = write_lease_opt {
-                self.quarantine_and_drain_slab(
-                    Arc::clone(&session),
-                    w_lease,
-                    peers_tracker.snapshot(),
-                );
+                self.quarantine_and_drain_slab(Arc::clone(&session), w_lease, w_peers);
+            }
+            if let Some(r_lease) = read_lease_opt {
+                self.quarantine_and_drain_slab(Arc::clone(&session), r_lease, r_peers);
             }
         }
 
@@ -1410,10 +1750,14 @@ impl UsrbioDaemon {
             None
         };
 
-        // Snapshot write payload bytes out of SHM via volatile loads BEFORE decoding/dispatching!
-        let payload_bytes = if let Some(ref w_lease) = write_lease {
+        let slab_size = session.shm.layout().slab_size as usize;
+        // Zero-copy write-payload decoding (`ADR-0004`): bulk write ops (`PwriteHandle`,
+        // `PwritePath`, `ChunkKvPut`) pass an `ExternalRmaSlice` pointing directly at the pinned
+        // `/dev/shm` Write slab (0 intermediate `Vec<u8>` copies!). Small metadata/control ops
+        // snapshot their tiny compact-binary/path bytes via volatile loads.
+        let decoded = if let Some(ref w_lease) = write_lease {
             let plen = sqe.payload_len as usize;
-            if plen > session.shm.layout().slab_size as usize {
+            if plen > slab_size {
                 if let Some(tok) = session.allocator.release_write_slab_for_reuse(w_lease) {
                     session.push_free_write_token(tok);
                 }
@@ -1425,31 +1769,11 @@ impl UsrbioDaemon {
                 });
                 return;
             }
-            let mut buf = vec![0u8; plen];
-            if plen > 0
-                && let Err(err) =
-                    session
-                        .shm
-                        .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)
-            {
-                if let Some(tok) = session.allocator.release_write_slab_for_reuse(w_lease) {
-                    session.push_free_write_token(tok);
-                }
-                session.post_cq_entry(CqEntry {
-                    req_id: sqe.req_id,
-                    status_errno: error_to_errno(&err),
-                    slab_index: NO_SLAB_INDEX,
-                    ..CqEntry::default()
-                });
-                return;
-            }
-            Some(buf)
+            decode_sqe_request_zero_copy(&session, op, &sqe, Some((w_lease, plen)), slab_size)
         } else {
-            None
+            decode_sqe_request_zero_copy(&session, op, &sqe, None, slab_size)
         };
-
-        let slab_size = session.shm.layout().slab_size as usize;
-        let decoded = match decode_sqe_request(op, &sqe, payload_bytes.as_deref(), slab_size) {
+        let decoded = match decoded {
             Ok(req) => req,
             Err(err) => {
                 if let Some(ref w_lease) = write_lease
@@ -1471,6 +1795,9 @@ impl UsrbioDaemon {
         let sess = Arc::clone(&session);
         let map_ref = Arc::clone(&in_flight_tasks);
         let peers_tracker = ActivePeersTracker::new();
+        if let Some(write_unfenced) = extract_write_unfenced_handle(&decoded) {
+            peers_tracker.attach_write_unfenced(write_unfenced);
+        }
         let peers_for_task = peers_tracker.clone();
         let w_lease_for_map = write_lease.clone();
         let req_id = sqe.req_id;
@@ -1500,6 +1827,52 @@ impl UsrbioDaemon {
                 task_id,
             };
 
+            // Pre-acquire a `/dev/shm` Read slab for zero-copy read operations (`Pread*`,
+            // `ReadRanges*`, `ChunkKvGet`) and register it in `in_flight_tasks` BEFORE invoking
+            // `backend.handle_op` so timeout/crash cleanup quarantines it until `QpDrainFenceToken`!
+            let mut decoded = decoded;
+            if let Some(read_len) = requested_dma_read_len(&decoded)
+                && read_len > 0
+                && read_len <= sess.shm.layout().slab_size as usize
+            {
+                let r_lease = sess.allocator.acquire_read_slab().await;
+                if !sess.alive.load(Ordering::Acquire) {
+                    sess.allocator.abort_read_slab_to_free(&r_lease);
+                    return;
+                }
+                match sess.slab_dma_slice(&r_lease, 0, read_len) {
+                    Ok(dma_slice) => {
+                        peers_for_task.attach_read_unfenced(dma_slice.unfenced_handle());
+                        {
+                            let mut m = map_ref.lock();
+                            let Some(entry) = m.get_mut(&task_id) else {
+                                sess.allocator.abort_read_slab_to_free(&r_lease);
+                                return;
+                            };
+                            entry.2 = Some(r_lease);
+                        }
+                        attach_dma_read_target(&mut decoded, UsrbioReadTarget::new(dma_slice));
+                    }
+                    Err(err) => {
+                        sess.allocator.abort_read_slab_to_free(&r_lease);
+                        let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                        if let Some(ref wl) = claimed_w
+                            && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
+                            && sess.alive.load(Ordering::Acquire)
+                        {
+                            sess.push_free_write_token(tok);
+                        }
+                        sess.post_cq_entry(CqEntry {
+                            req_id,
+                            status_errno: error_to_errno(&err),
+                            slab_index: NO_SLAB_INDEX,
+                            ..CqEntry::default()
+                        });
+                        return;
+                    }
+                }
+            }
+
             let timeout = daemon.config.op_timeout;
             let op_res = tokio::time::timeout(
                 timeout,
@@ -1509,26 +1882,41 @@ impl UsrbioDaemon {
             )
             .await;
 
-            // Atomically claim `write_lease` from `in_flight_tasks`; if `task_id` was already
-            // drained by disconnect cleanup, return immediately to prevent double-quarantine!
-            let claimed_write_lease = {
+            // P0-5: Ensure any spawned bridge task has stopped its DMA future before we inspect
+            // attributed/unfenced peers or release/quarantine `/dev/shm` slabs!
+            peers_for_task.wait_dma_stopped().await;
+
+            // Atomically claim `(write_lease, read_lease)` from `in_flight_tasks`; if `task_id`
+            // was already drained by disconnect cleanup, return immediately to prevent double-quarantine!
+            let (claimed_write_lease, claimed_read_lease) = {
                 let mut m = map_ref.lock();
                 let Some(entry) = m.get_mut(&task_id) else {
                     return;
                 };
-                entry.1.take()
+                (entry.1.take(), entry.2.take())
             };
 
             match op_res {
                 Err(_elapsed) => {
-                    // RPC timed out! Quarantine write slab (if any) until every attributed peer
-                    // delivers a real post-quarantine `QpDrainFenceToken` (`ADR-0004`).
+                    // RPC timed out! Quarantine BOTH write and read slabs until every attributed
+                    // & unfenced peer delivers a real post-quarantine `QpDrainFenceToken` (`ADR-0004`).
+                    let mut w_peers = peers_for_task.snapshot();
+                    for ep in peers_for_task.snapshot_write_unfenced_peers() {
+                        if !w_peers.contains(&ep) {
+                            w_peers.push(ep);
+                        }
+                    }
+                    let mut r_peers = peers_for_task.snapshot();
+                    for ep in peers_for_task.snapshot_read_unfenced_peers() {
+                        if !r_peers.contains(&ep) {
+                            r_peers.push(ep);
+                        }
+                    }
                     if let Some(w_lease) = claimed_write_lease {
-                        daemon.quarantine_and_drain_slab(
-                            Arc::clone(&sess),
-                            w_lease,
-                            peers_for_task.snapshot(),
-                        );
+                        daemon.quarantine_and_drain_slab(Arc::clone(&sess), w_lease, w_peers);
+                    }
+                    if let Some(r_lease) = claimed_read_lease {
+                        daemon.quarantine_and_drain_slab(Arc::clone(&sess), r_lease, r_peers);
                     }
                     if sess.alive.load(Ordering::Acquire) {
                         sess.post_cq_entry(CqEntry {
@@ -1540,30 +1928,141 @@ impl UsrbioDaemon {
                     }
                 }
                 Ok(res) => {
-                    // Normal completion: release Write slab back onto `free_write_ring` with new gen.
-                    if let Some(ref w_lease) = claimed_write_lease
-                        && let Some(tok) = sess.allocator.release_write_slab_for_reuse(w_lease)
-                        && sess.alive.load(Ordering::Acquire)
-                    {
-                        sess.push_free_write_token(tok);
+                    // P0-5: Quarantine Write slab whenever ANY unfenced or detached DMA peer
+                    // remains; only return to `free_write_ring` when 100% fenced!
+                    let write_unfenced = peers_for_task.snapshot_write_unfenced_peers();
+                    let read_unfenced = peers_for_task.snapshot_read_unfenced_peers();
+                    if let Some(w_lease) = claimed_write_lease {
+                        if !write_unfenced.is_empty() {
+                            daemon.quarantine_and_drain_slab(
+                                Arc::clone(&sess),
+                                w_lease,
+                                write_unfenced,
+                            );
+                        } else if let Some(tok) =
+                            sess.allocator.release_write_slab_for_reuse(&w_lease)
+                            && sess.alive.load(Ordering::Acquire)
+                        {
+                            sess.push_free_write_token(tok);
+                        }
                     }
                     if !sess.alive.load(Ordering::Acquire) {
+                        if let Some(r_lease) = claimed_read_lease {
+                            if !read_unfenced.is_empty() {
+                                daemon.quarantine_and_drain_slab(
+                                    Arc::clone(&sess),
+                                    r_lease,
+                                    read_unfenced,
+                                );
+                            } else {
+                                sess.allocator.abort_read_slab_to_free(&r_lease);
+                            }
+                        }
                         return;
                     }
                     match res {
-                        Ok(resp) => daemon.send_success_cqe(&sess, req_id, resp).await,
-                        Err(err) => sess.post_cq_entry(CqEntry {
-                            req_id,
-                            status_errno: error_to_errno(&err),
-                            slab_index: NO_SLAB_INDEX,
-                            ..CqEntry::default()
-                        }),
+                        Ok(UsrbioResponse::DmaReadCompleted {
+                            bytes_transferred,
+                            aux_flags,
+                        }) => {
+                            if let Some(r_lease) = claimed_read_lease {
+                                if !read_unfenced.is_empty() {
+                                    // Defense-in-depth (`ADR-0004`): if any unfenced or detached
+                                    // primary DMA task still touches `r_lease`, quarantine `r_lease`
+                                    // and NEVER expose or recycle it until fenced!
+                                    daemon.quarantine_and_drain_slab(
+                                        Arc::clone(&sess),
+                                        r_lease,
+                                        read_unfenced,
+                                    );
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: libc::EBUSY,
+                                        slab_index: NO_SLAB_INDEX,
+                                        ..CqEntry::default()
+                                    });
+                                } else if bytes_transferred == 0 && aux_flags == 0 {
+                                    sess.allocator.abort_read_slab_to_free(&r_lease);
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: 0,
+                                        slab_index: NO_SLAB_INDEX,
+                                        bytes_transferred: 0,
+                                        ..CqEntry::default()
+                                    });
+                                } else if let Err(err) =
+                                    sess.allocator.mark_read_completed_awaiting_client(&r_lease)
+                                {
+                                    sess.allocator.abort_read_slab_to_free(&r_lease);
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: error_to_errno(&err),
+                                        slab_index: NO_SLAB_INDEX,
+                                        ..CqEntry::default()
+                                    });
+                                } else {
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: 0,
+                                        slab_index: r_lease.slab_index,
+                                        slab_generation: r_lease.generation,
+                                        bytes_transferred: bytes_transferred as u32,
+                                        aux_flags,
+                                        ..CqEntry::default()
+                                    });
+                                }
+                            } else {
+                                sess.post_cq_entry(CqEntry {
+                                    req_id,
+                                    status_errno: 0,
+                                    slab_index: NO_SLAB_INDEX,
+                                    bytes_transferred: bytes_transferred as u32,
+                                    aux_flags,
+                                    ..CqEntry::default()
+                                });
+                            }
+                        }
+                        Ok(resp) => {
+                            if let Some(r_lease) = claimed_read_lease {
+                                if !read_unfenced.is_empty() {
+                                    // Hedged secondary won into a staging buffer while primary
+                                    // still holds in-flight DMA on `r_lease` -> quarantine `r_lease`!
+                                    daemon.quarantine_and_drain_slab(
+                                        Arc::clone(&sess),
+                                        r_lease,
+                                        read_unfenced,
+                                    );
+                                } else {
+                                    sess.allocator.abort_read_slab_to_free(&r_lease);
+                                }
+                            }
+                            daemon.send_success_cqe(&sess, req_id, resp).await;
+                        }
+                        Err(err) => {
+                            if let Some(r_lease) = claimed_read_lease {
+                                if !read_unfenced.is_empty() {
+                                    daemon.quarantine_and_drain_slab(
+                                        Arc::clone(&sess),
+                                        r_lease,
+                                        read_unfenced,
+                                    );
+                                } else {
+                                    sess.allocator.abort_read_slab_to_free(&r_lease);
+                                }
+                            }
+                            sess.post_cq_entry(CqEntry {
+                                req_id,
+                                status_errno: error_to_errno(&err),
+                                slab_index: NO_SLAB_INDEX,
+                                ..CqEntry::default()
+                            });
+                        }
                     }
                 }
             }
         });
 
-        tasks_guard.insert(task_id, (handle, w_lease_for_map, peers_tracker));
+        tasks_guard.insert(task_id, (handle, w_lease_for_map, None, peers_tracker));
     }
 
     async fn send_success_cqe(&self, sess: &Arc<ActiveSession>, req_id: u64, resp: UsrbioResponse) {
@@ -1599,6 +2098,17 @@ impl UsrbioDaemon {
                 self.send_read_slab_cqe_with_flags(sess, req_id, &bytes, 0, 0, 1)
                     .await;
             }
+            UsrbioResponse::DmaReadCompleted {
+                bytes_transferred,
+                aux_flags,
+            } => sess.post_cq_entry(CqEntry {
+                req_id,
+                status_errno: 0,
+                slab_index: NO_SLAB_INDEX,
+                bytes_transferred: bytes_transferred as u32,
+                aux_flags,
+                ..CqEntry::default()
+            }),
             UsrbioResponse::Written(n) => sess.post_cq_entry(CqEntry {
                 req_id,
                 status_errno: 0,
@@ -1791,12 +2301,133 @@ impl UsrbioDaemon {
     }
 }
 
-fn decode_sqe_request(
+fn requested_dma_read_len(req: &UsrbioRequest) -> Option<usize> {
+    match req {
+        UsrbioRequest::PreadPath { len, .. } | UsrbioRequest::PreadHandle { len, .. } => Some(*len),
+        UsrbioRequest::ReadRangesPath {
+            total_slab_bytes, ..
+        }
+        | UsrbioRequest::ReadRangesInode {
+            total_slab_bytes, ..
+        } => Some(*total_slab_bytes),
+        UsrbioRequest::ChunkKvGet { max_len, .. } => Some(*max_len),
+        _ => None,
+    }
+}
+
+fn attach_dma_read_target(req: &mut UsrbioRequest, target: UsrbioReadTarget) {
+    match req {
+        UsrbioRequest::PreadPath { dst, .. }
+        | UsrbioRequest::PreadHandle { dst, .. }
+        | UsrbioRequest::ReadRangesPath { dst, .. }
+        | UsrbioRequest::ReadRangesInode { dst, .. }
+        | UsrbioRequest::ChunkKvGet { dst, .. } => {
+            *dst = Some(target);
+        }
+        _ => {}
+    }
+}
+
+fn extract_write_unfenced_handle(req: &UsrbioRequest) -> Option<UnfencedPeersHandle> {
+    match req {
+        UsrbioRequest::PwriteHandle { data, .. }
+        | UsrbioRequest::PwritePath { data, .. }
+        | UsrbioRequest::ChunkKvPut { data, .. } => Some(data.as_dma_slice().unfenced_handle()),
+        _ => None,
+    }
+}
+
+fn decode_sqe_request_zero_copy(
+    session: &ActiveSession,
     op: UsrbioOp,
     sqe: &SqEntry,
-    payload: Option<&[u8]>,
+    write_slab: Option<(&SlabLease, usize)>,
     slab_size: usize,
 ) -> Result<UsrbioRequest> {
+    // Bulk write hot paths (`PwriteHandle`, `PwritePath`, `ChunkKvPut`): NEVER copy the write
+    // payload into a `Vec<u8>`; construct a zero-copy `UsrbioWritePayload` (`ExternalRmaSlice`)
+    // pointing directly into the session's pinned `/dev/shm` Write slab (`ADR-0004`)!
+    match op {
+        UsrbioOp::Pwrite => {
+            let (w_lease, plen) = write_slab.ok_or_else(|| {
+                ZulufsError::InvalidArgument("Pwrite requires payload slab".into())
+            })?;
+            if sqe.flags == 1 {
+                let slice = session.slab_dma_slice(w_lease, 0, plen)?;
+                return Ok(UsrbioRequest::PwriteHandle {
+                    handle_id: sqe.inode_id,
+                    offset: sqe.offset,
+                    data: UsrbioWritePayload::new(slice),
+                });
+            }
+            if plen < 4 {
+                return Err(ZulufsError::InvalidArgument("short PwritePath slab".into()));
+            }
+            let mut hdr_len = [0u8; 4];
+            session
+                .shm
+                .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut hdr_len)?;
+            let path_len = u32::from_le_bytes(hdr_len) as usize;
+            let path_end = 4usize
+                .checked_add(path_len)
+                .filter(|&e| e <= plen)
+                .ok_or_else(|| ZulufsError::InvalidArgument("bad PwritePath len".into()))?;
+            let mut path_bytes = vec![0u8; path_len];
+            if path_len > 0 {
+                session
+                    .shm
+                    .read_slab_bytes_volatile(w_lease.slab_index, 4, &mut path_bytes)?;
+            }
+            let path = String::from_utf8(path_bytes)
+                .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 path: {e}")))?;
+            let slice = session.slab_dma_slice(w_lease, path_end, plen - path_end)?;
+            return Ok(UsrbioRequest::PwritePath {
+                path,
+                offset: sqe.offset,
+                data: UsrbioWritePayload::new(slice),
+            });
+        }
+        UsrbioOp::ChunkKvPut => {
+            let (w_lease, plen) = write_slab.ok_or_else(|| {
+                ZulufsError::InvalidArgument("ChunkKvPut requires payload slab".into())
+            })?;
+            let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
+            let replicas = ((sqe.flags & SQE_FLAG_CHUNK_KV_REPLICAS_MASK) as u8).clamp(1, 3);
+            let ttl_ms = if (sqe.flags & SQE_FLAG_CHUNK_KV_HAS_TTL) != 0 {
+                if sqe.offset == 0 {
+                    return Err(ZulufsError::InvalidArgument(
+                        "ChunkKvPut ttl_ms must be > 0".into(),
+                    ));
+                }
+                Some(sqe.offset)
+            } else {
+                None
+            };
+            let slice = session.slab_dma_slice(w_lease, 0, plen)?;
+            return Ok(UsrbioRequest::ChunkKvPut {
+                model_layout_salt: sqe.inode_id,
+                prefix_hash_128,
+                replicas,
+                ttl_ms,
+                data: UsrbioWritePayload::new(slice),
+            });
+        }
+        _ => {}
+    }
+
+    // Control/metadata ops carry tiny path/compact-binary payloads -> snapshot safely via volatile loads.
+    let payload_buf = if let Some((w_lease, plen)) = write_slab {
+        let mut buf = vec![0u8; plen];
+        if plen > 0 {
+            session
+                .shm
+                .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)?;
+        }
+        Some(buf)
+    } else {
+        None
+    };
+    let payload = payload_buf.as_deref();
     let require_payload = || {
         payload.ok_or_else(|| ZulufsError::InvalidArgument(format!("{op:?} requires payload slab")))
     };
@@ -1854,42 +2485,18 @@ fn decode_sqe_request(
                     handle_id: sqe.inode_id,
                     offset: sqe.offset,
                     len,
+                    dst: None,
                 })
             } else {
                 Ok(UsrbioRequest::PreadPath {
                     path: require_str()?,
                     offset: sqe.offset,
                     len,
+                    dst: None,
                 })
             }
         }
-        UsrbioOp::Pwrite => {
-            let p = require_payload()?;
-            if sqe.flags == 1 {
-                Ok(UsrbioRequest::PwriteHandle {
-                    handle_id: sqe.inode_id,
-                    offset: sqe.offset,
-                    data: p.to_vec(),
-                })
-            } else {
-                if p.len() < 4 {
-                    return Err(ZulufsError::InvalidArgument("short PwritePath slab".into()));
-                }
-                let path_len = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
-                let path_end = 4usize
-                    .checked_add(path_len)
-                    .filter(|&e| e <= p.len())
-                    .ok_or_else(|| ZulufsError::InvalidArgument("bad PwritePath len".into()))?;
-                let path = std::str::from_utf8(&p[4..path_end])
-                    .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 path: {e}")))?
-                    .to_owned();
-                Ok(UsrbioRequest::PwritePath {
-                    path,
-                    offset: sqe.offset,
-                    data: p[path_end..].to_vec(),
-                })
-            }
-        }
+        UsrbioOp::Pwrite | UsrbioOp::ChunkKvPut => unreachable!("handled zero-copy above"),
         UsrbioOp::ReadRanges => {
             let p = require_payload()?;
             let total_slab_bytes = usize::try_from(sqe.length)
@@ -1941,6 +2548,7 @@ fn decode_sqe_request(
                 Ok(UsrbioRequest::ReadRangesInode {
                     specs,
                     total_slab_bytes,
+                    dst: None,
                 })
             } else {
                 let items: Vec<ReadRangeItem> = zulufs_common::decode_compact(p)?;
@@ -1959,6 +2567,7 @@ fn decode_sqe_request(
                 Ok(UsrbioRequest::ReadRangesPath {
                     items,
                     total_slab_bytes,
+                    dst: None,
                 })
             }
         }
@@ -2007,28 +2616,6 @@ fn decode_sqe_request(
                 new_size: p.new_size,
             })
         }
-        UsrbioOp::ChunkKvPut => {
-            let p = require_payload()?;
-            let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
-            let replicas = ((sqe.flags & SQE_FLAG_CHUNK_KV_REPLICAS_MASK) as u8).clamp(1, 3);
-            let ttl_ms = if (sqe.flags & SQE_FLAG_CHUNK_KV_HAS_TTL) != 0 {
-                if sqe.offset == 0 {
-                    return Err(ZulufsError::InvalidArgument(
-                        "ChunkKvPut ttl_ms must be > 0".into(),
-                    ));
-                }
-                Some(sqe.offset)
-            } else {
-                None
-            };
-            Ok(UsrbioRequest::ChunkKvPut {
-                model_layout_salt: sqe.inode_id,
-                prefix_hash_128,
-                replicas,
-                ttl_ms,
-                data: p.to_vec(),
-            })
-        }
         UsrbioOp::ChunkKvGet => {
             let max_len = usize::try_from(sqe.length)
                 .map_err(|_| ZulufsError::InvalidArgument("ChunkKvGet length overflow".into()))?;
@@ -2044,6 +2631,7 @@ fn decode_sqe_request(
                 prefix_hash_128,
                 max_len,
                 replicas,
+                dst: None,
             })
         }
         UsrbioOp::ChunkKvBatchGet => {

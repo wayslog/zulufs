@@ -37,7 +37,8 @@ pub use fsck::{
     FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,
 };
 pub use storage_admin::{
-    StorageInspectReport, format_storage_inspect_table, init_storage_target, inspect_storage_target,
+    StorageInspectReport, format_storage_inspect_table, init_storage_target,
+    init_storage_target_with_io_mode, inspect_storage_target, inspect_storage_target_with_io_mode,
 };
 
 /// Initializes `tracing_subscriber` writing filtered warnings/errors to stderr.

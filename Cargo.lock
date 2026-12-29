@@ -2055,6 +2055,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2122,6 +2123,7 @@ dependencies = [
 name = "zulufs-fuse"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "fuse-backend-rs",
  "io-uring",
  "libc",

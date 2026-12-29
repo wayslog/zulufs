@@ -8,8 +8,13 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+rdma = ["zulufs-transport/rdma", "zulufs-client/rdma", "zulufs-usrbio/rdma"]
+
 [dependencies]
 zulufs-common.workspace = true
+zulufs-io.workspace = true
 zulufs-client.workspace = true
 zulufs-usrbio.workspace = true
 zulufs-transport.workspace = true
@@ -24,6 +29,7 @@ fuse-backend-rs = { version = "0.14", default-features = false, features = ["fus
 io-uring.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 tempfile.workspace = true
 zulufs-io.workspace = true
 zulufs-kv.workspace = true

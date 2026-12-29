@@ -3,6 +3,7 @@
 //! (`active_dma_pins`), high-watermark (`80%`) asynchronous background NVMe spilling, exact
 //! O(active-spills) anti-ABA spill guards, and per-entry `ttl_ms` expiration (`ADR-0005`).
 
+use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -22,11 +23,13 @@ use zulufs_io::{
     DEFAULT_SUPER_REGION_BYTES, FixedBufMut, FixedBufSlice, HopChannel, available_cores,
 };
 use zulufs_kv::KvEngine;
+use zulufs_transport::{ExternalDmaRegion, RdmaDualPdServer, UnregisteredExternalRegion};
 
 use crate::engine::meta_store::EphemeralKey;
 use crate::ephemeral::dma_lease::{DramDmaReadLease, PinnedDramRead};
 use crate::worker::{
-    EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq, StorageTarget,
+    EphemeralCaller, EphemeralReadOutcome, EphemeralReadReq, EphemeralWriteReq,
+    PinnedEphemeralReadOutcome, StorageTarget,
 };
 
 /// Default total byte capacity of [`Tier0DramRing`] (`1 GiB` = `16 × 64 MiB` RDMA Super-Regions).
@@ -191,6 +194,28 @@ pub enum Tier0GetOutcome {
         expires_at_ms: u64,
     },
     /// Clean `CacheMiss` (absent, expired via TTL, or NVMe anti-`NaN` digest mismatch).
+    Miss,
+}
+
+/// Zero-copy RMA-oriented outcome of [`Tier0DramRing::get_pinned_or_spill_rma`] avoiding heap
+/// bounce copies for `< 2 MiB` `Fifo4K` NVMe spill hits (`P1-2`).
+pub enum Tier0RmaGetOutcome {
+    /// Zero-copy DMA-pinned hit directly in RDMA-registered Tier-0 DRAM Ring (carrying hardware
+    /// `lkey` per Super-Region when registered under `Client-Facing PD`).
+    DramHit(PinnedDramRead),
+    /// Zero-copy `AlignedBufferPool` `FixedBufSlice` hit spilled in NVMe `Fifo4K` (`0` copies!).
+    SpillHitPinned {
+        buf: FixedBufSlice,
+        xxh3_64_digest: u64,
+        expires_at_ms: u64,
+    },
+    /// Multi-subblock `Slot2M64M` hit spilled on NVMe.
+    SpillHitBytes {
+        data: Bytes,
+        xxh3_64_digest: u64,
+        expires_at_ms: u64,
+    },
+    /// Clean `CacheMiss`.
     Miss,
 }
 
@@ -730,6 +755,10 @@ impl Drop for SpillCancelGuard<'_> {
 pub struct Tier0DramRing {
     config: Tier0DramRingConfig,
     pool: AlignedBufferPool,
+    /// Per-SuperRegion hardware RDMA registration handles under `Client-Facing PD` (or
+    /// `UnregisteredExternalRegion` fallbacks on TCP-only / non-RDMA hosts), ordered 1:1 with
+    /// `pool.super_region_iovecs()` (`P1-2`).
+    super_region_regions: Arc<Vec<Arc<dyn ExternalDmaRegion>>>,
     hop_channel: HopChannel,
     /// `true` when `pool` may be concurrently used by other channels or callers on `hop_channel`.
     is_shared_pool: bool,
@@ -762,6 +791,15 @@ impl Tier0DramRing {
     /// Allocates a new [`Tier0DramRing`] backed by a dedicated RDMA-registerable
     /// [`AlignedBufferPool`] sized to `config.capacity_bytes`.
     pub fn try_new(config: Tier0DramRingConfig) -> Result<Self> {
+        Self::try_new_with_rdma(config, None)
+    }
+
+    /// Allocates a new [`Tier0DramRing`] and, when `rdma` is `Some`, registers every
+    /// `SuperRegion` under `RdmaDualPdServer`'s `Client-Facing PD` (`IBV_ACCESS_LOCAL_WRITE` only).
+    pub fn try_new_with_rdma(
+        config: Tier0DramRingConfig,
+        rdma: Option<&RdmaDualPdServer>,
+    ) -> Result<Self> {
         config.validate()?;
         let sr_bytes = config.super_region_bytes.min(config.capacity_bytes);
         let sr_count = config.capacity_bytes.div_ceil(sr_bytes);
@@ -787,12 +825,19 @@ impl Tier0DramRing {
             }),
         };
         let pool = AlignedBufferPool::new(pool_cfg)?;
-        Self::with_pool(config, pool, HopChannel::ClientHop1)
+        Self::with_pool_and_rdma(config, pool, HopChannel::ClientHop1, rdma)
     }
 
     /// Convenience constructor panicking only if `config` is invalid or `mmap` fails.
     pub fn new(config: Tier0DramRingConfig) -> Self {
         Self::try_new(config).expect("valid Tier0DramRingConfig and SuperRegion mmap")
+    }
+
+    /// Convenience constructor optionally registering every `SuperRegion` under `rdma`'s
+    /// `Client-Facing PD`, panicking only if `config` is invalid or `mmap` fails.
+    pub fn new_with_rdma(config: Tier0DramRingConfig, rdma: Option<&RdmaDualPdServer>) -> Self {
+        Self::try_new_with_rdma(config, rdma)
+            .expect("valid Tier0DramRingConfig and SuperRegion mmap")
     }
 
     /// Creates a [`Tier0DramRing`] over a caller-provided RDMA-registered [`AlignedBufferPool`].
@@ -807,6 +852,18 @@ impl Tier0DramRing {
         config: Tier0DramRingConfig,
         pool: AlignedBufferPool,
         hop_channel: HopChannel,
+    ) -> Result<Self> {
+        Self::with_pool_and_rdma(config, pool, hop_channel, None)
+    }
+
+    /// Creates a [`Tier0DramRing`] over `pool` and optionally registers each `SuperRegion`
+    /// under `rdma`'s `Client-Facing PD` (`IBV_ACCESS_LOCAL_WRITE` only), falling back to
+    /// [`UnregisteredExternalRegion`] on TCP-only hosts or registration error.
+    pub fn with_pool_and_rdma(
+        config: Tier0DramRingConfig,
+        pool: AlignedBufferPool,
+        hop_channel: HopChannel,
+        rdma: Option<&RdmaDualPdServer>,
     ) -> Result<Self> {
         config.validate()?;
         let quotas = pool.quotas();
@@ -825,10 +882,12 @@ impl Tier0DramRing {
                 min_required_pages.saturating_mul(BASE_PAGE_BYTES),
             )));
         }
+        let super_region_regions = build_super_region_dma_regions(&pool, rdma);
         let is_shared_pool = has_other_channels || channel_pages > ring_pages;
         Ok(Self {
             config,
             pool,
+            super_region_regions,
             hop_channel,
             is_shared_pool,
             alloc_gate: RwLock::new(()),
@@ -1412,70 +1471,10 @@ impl Tier0DramRing {
         target: &StorageTarget<K>,
         key: ChunkKvKey,
     ) -> Result<Tier0GetOutcome> {
-        let now_ms = monotonic_now_ms();
-        let mut dropped_expired_segments: Option<Arc<Vec<FixedBufSlice>>> = None;
-        let mut sync_delete_expired_spill = false;
-        let mut notify_bg_delete = false;
-
-        let check_spill_seq = {
-            let mut inner = self.inner.lock();
-            if let Some(entry) = inner.entries.get_mut(&key) {
-                if entry.is_expired_at(now_ms) {
-                    // Cancel any in-flight NVMe spill for this expired entry so it cannot orphan
-                    // `Slot2M64M` units or resurrect expired bytes into `spill_index`.
-                    inner.in_flight_spills.remove(&key);
-                    dropped_expired_segments = inner.remove_dram_entry(&key).flatten();
-                    inner.maybe_compact_eviction_queue();
-                    self.ttl_dram_drops.fetch_add(1, Ordering::Relaxed);
-                    self.dram_misses.fetch_add(1, Ordering::Relaxed);
-                    None
-                } else {
-                    entry.referenced = true;
-                    let lease = DramDmaReadLease::acquire(
-                        entry.entry_id,
-                        entry.entry_epoch,
-                        Arc::clone(&entry.active_dma_pins),
-                    );
-                    let pinned = PinnedDramRead::new(
-                        lease,
-                        Arc::clone(&entry.segments),
-                        entry.logical_len,
-                        entry.xxh3_64_digest,
-                    );
-                    self.dram_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Tier0GetOutcome::DramHit(pinned));
-                }
-            } else {
-                self.dram_misses.fetch_add(1, Ordering::Relaxed);
-                match inner.spill_index.get(&key).copied() {
-                    Some(entry) if is_ephemeral_expired(entry.expires_at_ms, now_ms) => {
-                        inner.remove_spill_entry(&key);
-                        self.ttl_spill_drops.fetch_add(1, Ordering::Relaxed);
-                        if self.has_bg_worker() {
-                            inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfExpired { now_ms });
-                            notify_bg_delete = true;
-                        } else {
-                            sync_delete_expired_spill = true;
-                        }
-                        None
-                    }
-                    Some(entry) => Some(entry.spill_seq),
-                    None => None,
-                }
-            }
-        };
-
-        drop(dropped_expired_segments);
-        if notify_bg_delete {
-            self.spill_notify.notify_one();
-        }
-        if sync_delete_expired_spill {
-            let _nvme_guard = self.nvme_key_lock(&key).await;
-            let _ = target
-                .delete_ephemeral_if_expired(EphemeralKey::ChunkKv(key), now_ms)
-                .await;
-        }
-        let Some(seen_spill_seq) = check_spill_seq else {
+        let Some(seen_spill_seq) = (match self.lookup_dram_or_spill_seq(target, key).await {
+            Ok(pinned) => return Ok(Tier0GetOutcome::DramHit(pinned)),
+            Err(spill_seq) => spill_seq,
+        }) else {
             return Ok(Tier0GetOutcome::Miss);
         };
 
@@ -1510,6 +1509,140 @@ impl Tier0DramRing {
                 Ok(Tier0GetOutcome::Miss)
             }
         }
+    }
+
+    /// Zero-copy RMA-oriented read returning:
+    /// 1. `DramHit(PinnedDramRead)` with `Client-Facing PD` `lkey` per Super-Region when present;
+    /// 2. `SpillHitPinned` (`< 2 MiB` `Fifo4K` NVMe read kept directly in `AlignedBufferPool`);
+    /// 3. `SpillHitBytes` (`> 2 MiB` `Slot2M64M` NVMe spill read);
+    /// 4. `Miss` (absent, TTL-expired, or digest mismatch).
+    pub async fn get_pinned_or_spill_rma<K: KvEngine>(
+        &self,
+        target: &StorageTarget<K>,
+        key: ChunkKvKey,
+    ) -> Result<Tier0RmaGetOutcome> {
+        let Some(seen_spill_seq) = (match self.lookup_dram_or_spill_seq(target, key).await {
+            Ok(pinned) => return Ok(Tier0RmaGetOutcome::DramHit(pinned)),
+            Err(spill_seq) => spill_seq,
+        }) else {
+            return Ok(Tier0RmaGetOutcome::Miss);
+        };
+
+        match target
+            .read_ephemeral_pinned(EphemeralReadReq {
+                key: EphemeralKey::ChunkKv(key),
+                caller: EphemeralCaller::ChunkKv,
+            })
+            .await?
+        {
+            PinnedEphemeralReadOutcome::HitPinned {
+                buf,
+                xxh3_64_digest,
+                expires_at_ms,
+            } => {
+                self.spill_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Tier0RmaGetOutcome::SpillHitPinned {
+                    buf,
+                    xxh3_64_digest,
+                    expires_at_ms,
+                })
+            }
+            PinnedEphemeralReadOutcome::HitBytes {
+                data,
+                xxh3_64_digest,
+                expires_at_ms,
+            } => {
+                self.spill_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Tier0RmaGetOutcome::SpillHitBytes {
+                    data,
+                    xxh3_64_digest,
+                    expires_at_ms,
+                })
+            }
+            PinnedEphemeralReadOutcome::CacheMiss => {
+                let mut inner = self.inner.lock();
+                if inner
+                    .spill_index
+                    .get(&key)
+                    .is_some_and(|e| e.spill_seq == seen_spill_seq)
+                {
+                    inner.remove_spill_entry(&key);
+                }
+                Ok(Tier0RmaGetOutcome::Miss)
+            }
+        }
+    }
+
+    async fn lookup_dram_or_spill_seq<K: KvEngine>(
+        &self,
+        target: &StorageTarget<K>,
+        key: ChunkKvKey,
+    ) -> std::result::Result<PinnedDramRead, Option<u64>> {
+        let now_ms = monotonic_now_ms();
+        let mut dropped_expired_segments: Option<Arc<Vec<FixedBufSlice>>> = None;
+        let mut sync_delete_expired_spill = false;
+        let mut notify_bg_delete = false;
+
+        let check_spill_seq = {
+            let mut inner = self.inner.lock();
+            if let Some(entry) = inner.entries.get_mut(&key) {
+                if entry.is_expired_at(now_ms) {
+                    // Cancel any in-flight NVMe spill for this expired entry so it cannot orphan
+                    // `Slot2M64M` units or resurrect expired bytes into `spill_index`.
+                    inner.in_flight_spills.remove(&key);
+                    dropped_expired_segments = inner.remove_dram_entry(&key).flatten();
+                    inner.maybe_compact_eviction_queue();
+                    self.ttl_dram_drops.fetch_add(1, Ordering::Relaxed);
+                    self.dram_misses.fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    entry.referenced = true;
+                    let lease = DramDmaReadLease::acquire(
+                        entry.entry_id,
+                        entry.entry_epoch,
+                        Arc::clone(&entry.active_dma_pins),
+                    );
+                    let pinned = PinnedDramRead::new(
+                        lease,
+                        Arc::clone(&entry.segments),
+                        Arc::clone(&self.super_region_regions),
+                        entry.logical_len,
+                        entry.xxh3_64_digest,
+                    );
+                    self.dram_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(pinned);
+                }
+            } else {
+                self.dram_misses.fetch_add(1, Ordering::Relaxed);
+                match inner.spill_index.get(&key).copied() {
+                    Some(entry) if is_ephemeral_expired(entry.expires_at_ms, now_ms) => {
+                        inner.remove_spill_entry(&key);
+                        self.ttl_spill_drops.fetch_add(1, Ordering::Relaxed);
+                        if self.has_bg_worker() {
+                            inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfExpired { now_ms });
+                            notify_bg_delete = true;
+                        } else {
+                            sync_delete_expired_spill = true;
+                        }
+                        None
+                    }
+                    Some(entry) => Some(entry.spill_seq),
+                    None => None,
+                }
+            }
+        };
+
+        drop(dropped_expired_segments);
+        if notify_bg_delete {
+            self.spill_notify.notify_one();
+        }
+        if sync_delete_expired_spill {
+            let _nvme_guard = self.nvme_key_lock(&key).await;
+            let _ = target
+                .delete_ephemeral_if_expired(EphemeralKey::ChunkKv(key), now_ms)
+                .await;
+        }
+        Err(check_spill_seq)
     }
 
     /// Deletes `key` from DRAM (detaching anonymously if DMA-pinned) and NVMe ephemeral spill.
@@ -2515,4 +2648,44 @@ const fn nvme_key_stripe(key: &ChunkKvKey) -> usize {
     h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
     (h as usize) & (NVME_KEY_LOCK_STRIPES - 1)
+}
+
+fn build_super_region_dma_regions(
+    pool: &AlignedBufferPool,
+    rdma: Option<&RdmaDualPdServer>,
+) -> Arc<Vec<Arc<dyn ExternalDmaRegion>>> {
+    let backing: Arc<dyn Any + Send + Sync> = Arc::new(pool.clone());
+    let iovecs = pool.super_region_iovecs();
+    let mut regions = Vec::with_capacity(iovecs.len());
+    for (idx, iov) in iovecs.into_iter().enumerate() {
+        let ptr = iov.iov_base.cast::<u8>();
+        let len = iov.iov_len;
+        let region: Arc<dyn ExternalDmaRegion> = match rdma {
+            Some(server) => {
+                // SAFETY: `backing` retains a clone of `pool` keeping all Super-Region mmaps alive
+                // strictly longer than every registered `ExternalDmaRegion`.
+                match unsafe {
+                    server.register_client_facing_local_region(ptr, len, Arc::clone(&backing))
+                } {
+                    Ok(mr) => mr,
+                    Err(err) => {
+                        tracing::debug!(
+                            super_region_id = idx,
+                            len,
+                            error = %err,
+                            "Tier0DramRing falling back to UnregisteredExternalRegion for SuperRegion"
+                        );
+                        // SAFETY: Same `backing` lifetime invariant as above.
+                        unsafe { UnregisteredExternalRegion::new(ptr, len, Arc::clone(&backing)) }
+                    }
+                }
+            }
+            None => {
+                // SAFETY: Same `backing` lifetime invariant as above.
+                unsafe { UnregisteredExternalRegion::new(ptr, len, Arc::clone(&backing)) }
+            }
+        };
+        regions.push(region);
+    }
+    Arc::new(regions)
 }

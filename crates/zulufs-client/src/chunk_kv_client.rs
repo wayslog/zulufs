@@ -22,7 +22,7 @@ use zulufs_common::{
     verify_ephemeral_block_xxh3_64,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, HopChannel};
-use zulufs_transport::{DualModeTransport, EndpointAddr, RmaBufferOwner};
+use zulufs_transport::{DualModeTransport, EndpointAddr, ExternalRmaSlice, RmaBufferOwner};
 
 use crate::router_cache::RouterCache;
 
@@ -231,6 +231,123 @@ impl ChunkKvClient {
             }
         }
         Ok(written)
+    }
+
+    /// Zero-copy DMA `Chunk KV` put exporting an externally-pinned [`ExternalRmaSlice`] (e.g.,
+    /// USRBIO `/dev/shm` Write slab) directly via `RmaBufferOwner::ExternalReadOnly`.
+    pub async fn put_chunk_dma(
+        &self,
+        key: ChunkKvKey,
+        data: ExternalRmaSlice,
+        replicas: u8,
+    ) -> Result<usize> {
+        self.put_chunk_dma_with_ttl(key, data, replicas, None).await
+    }
+
+    /// Zero-copy DMA `Chunk KV` put with an optional per-entry `ttl_ms` (bounded by each target's
+    /// configured `max_ttl_ms` ceiling), exporting `data` directly via `RmaBufferOwner::ExternalReadOnly`.
+    pub async fn put_chunk_dma_with_ttl(
+        &self,
+        key: ChunkKvKey,
+        data: ExternalRmaSlice,
+        replicas: u8,
+        ttl_ms: Option<u64>,
+    ) -> Result<usize> {
+        if data.is_empty() {
+            return Err(ZulufsError::InvalidArgument(
+                "ChunkKv put payload cannot be empty".to_owned(),
+            ));
+        }
+        if data.len() > CHUNK_SIZE_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ChunkKv put payload {} B exceeds CHUNK_SIZE_BYTES ({CHUNK_SIZE_BYTES})",
+                data.len()
+            )));
+        }
+        if ttl_ms == Some(0) {
+            return Err(ZulufsError::InvalidArgument(
+                "ChunkKv put ttl_ms must be > 0".to_owned(),
+            ));
+        }
+        let target_k = usize::from(replicas.clamp(1, 3));
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut written = 0usize;
+        for (tid, ep) in candidates {
+            if written >= target_k {
+                break;
+            }
+            // P0-5: Never reuse an `ExternalRmaSlice` in-place after an unfenced failure!
+            if data.has_unfenced_peers() {
+                let _ = crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &data).await;
+                return Err(ZulufsError::TransportClosed(
+                    "refusing ChunkKvPut DMA retry on unfenced external slice".into(),
+                ));
+            }
+            crate::file_io::record_active_peer(&ep);
+            let res = self.put_dma_to_target(&ep, key, data.clone(), ttl_ms).await;
+            match res {
+                Ok(_) => written += 1,
+                Err(e @ ZulufsError::InvalidArgument(_)) => {
+                    let _ =
+                        crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &data).await;
+                    return Err(e);
+                }
+                Err(ZulufsError::Busy(_) | ZulufsError::BufferPoolExhausted { .. }) => {
+                    // Transient staging or buffer-pool pressure: fall through to the next healthy
+                    // HRW candidate without blacklisting a healthy target (`[P1-R3-1]`).
+                }
+                Err(_) => self.trip_target(tid),
+            }
+        }
+        crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &data).await?;
+        Ok(written)
+    }
+
+    /// Zero-copy DMA `Chunk KV` get landing bytes directly into `dst` (`/dev/shm` Read slab) via
+    /// `RmaBufferOwner::ExternalWriteOnly`, returning `Ok(Some(len))` on hit or `Ok(None)` on miss.
+    pub async fn get_chunk_into_dma(
+        &self,
+        key: ChunkKvKey,
+        dst: ExternalRmaSlice,
+        replicas: u8,
+    ) -> Result<Option<usize>> {
+        if dst.is_empty() {
+            return Ok(None);
+        }
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
+        for (tid, ep) in candidates {
+            // P0-5: Refuse in-place retry reuse when `dst` still has unfenced remote peers!
+            if dst.has_unfenced_peers() {
+                let _ = crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &dst).await;
+                return Err(ZulufsError::TransportClosed(
+                    "refusing ChunkKvGet DMA retry on unfenced external slice".into(),
+                ));
+            }
+            crate::file_io::record_active_peer(&ep);
+            match self.get_dma_from_target(&ep, key, dst.clone()).await {
+                Ok(Some(n)) => {
+                    crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &dst).await?;
+                    return Ok(Some(n));
+                }
+                Ok(None) => continue,
+                Err(e @ ZulufsError::InvalidArgument(_)) => {
+                    let _ =
+                        crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &dst).await;
+                    return Err(e);
+                }
+                Err(ZulufsError::Busy(_) | ZulufsError::BufferPoolExhausted { .. }) => continue,
+                Err(_) => {
+                    self.trip_target(tid);
+                    continue;
+                }
+            }
+        }
+        crate::file_io::drain_unfenced_if_direct_sdk(&self.transport, &dst).await?;
+        Ok(None)
     }
 
     /// Reads `key` directly into `dst`, probing up to `K = replicas.clamp(1, 3)` healthy HRW
@@ -809,9 +926,273 @@ impl ChunkKvClient {
                 }
                 Bytes::copy_from_slice(&b[..expected_got])
             }
-            RmaBufferOwner::ReadOnly(_) => unreachable!("allocated WriteOnly"),
+            _ => unreachable!("allocated WriteOnly"),
         };
         Ok(Some((total, resp.xxh3_64_digest, bytes)))
+    }
+
+    async fn put_dma_to_target(
+        &self,
+        ep: &EndpointAddr,
+        key: ChunkKvKey,
+        data: ExternalRmaSlice,
+        ttl_ms: Option<u64>,
+    ) -> Result<ChunkKvPutResp> {
+        if data.len() <= TINY_KV_MAX_BYTES {
+            let inline = data.to_vec_volatile();
+            let req = ChunkKvPutReq {
+                key,
+                byte_len: inline.len() as u32,
+                inline_data: Some(inline),
+                rma_window: None,
+                stream_offset: 0,
+                total_byte_len: None,
+                commit_final: None,
+                stream_id: None,
+                expected_xxh3_64: None,
+                ttl_ms,
+            };
+            return self.call_target_rpc(ep, RpcOpCode::ChunkKvPut, &req).await;
+        }
+        if data.len() <= SUBBLOCK_SIZE_BYTES {
+            return self
+                .put_dma_rma_window(ep, key, data, 0, None, None, None, None, ttl_ms)
+                .await;
+        }
+        let stream_id = next_kv_stream_id();
+        let whole_digest = ephemeral_xxh3_64_volatile(&data, data.len())?;
+        let total = data.len();
+        let mut off = 0usize;
+        let mut last_resp = None;
+        let mut window0_deadline: Option<Instant> = None;
+        let mut window0_backoff = WINDOW0_BUSY_INITIAL_BACKOFF;
+        while off < total {
+            let step = (total - off).min(SUBBLOCK_SIZE_BYTES);
+            let is_final = off + step == total;
+            let sub = data.subslice(off, step)?;
+            let res = self
+                .put_dma_rma_window(
+                    ep,
+                    key,
+                    sub,
+                    off as u32,
+                    Some(total as u32),
+                    Some(is_final),
+                    Some(stream_id),
+                    is_final.then_some(whole_digest),
+                    ttl_ms,
+                )
+                .await;
+            let resp = match res {
+                Ok(resp) => resp,
+                Err(ZulufsError::Busy(msg)) if off == 0 => {
+                    if data.has_unfenced_peers() {
+                        return Err(ZulufsError::Busy(msg));
+                    }
+                    let deadline = *window0_deadline
+                        .get_or_insert_with(|| Instant::now() + self.config.window0_busy_max_wait);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ZulufsError::Busy(msg));
+                    }
+                    let sleep_dur = window0_backoff.min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(sleep_dur).await;
+                    window0_backoff = window0_backoff
+                        .saturating_mul(2)
+                        .min(WINDOW0_BUSY_MAX_BACKOFF);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            last_resp = Some(resp);
+            off += step;
+        }
+        last_resp.ok_or_else(|| ZulufsError::InvalidArgument("empty ChunkKv payload".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_dma_rma_window(
+        &self,
+        ep: &EndpointAddr,
+        key: ChunkKvKey,
+        slice: ExternalRmaSlice,
+        stream_offset: u32,
+        total_byte_len: Option<u32>,
+        commit_final: Option<bool>,
+        stream_id: Option<u64>,
+        expected_xxh3_64: Option<u64>,
+        ttl_ms: Option<u64>,
+    ) -> Result<ChunkKvPutResp> {
+        let len = slice.len() as u32;
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::ChunkKvPut as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        let (resp_bytes, _owner) = self
+            .transport
+            .call_rpc_with_rma(
+                ep,
+                hdr,
+                RmaBufferOwner::ExternalReadOnly(slice),
+                len,
+                |desc| {
+                    let req = ChunkKvPutReq {
+                        key,
+                        byte_len: len,
+                        inline_data: None,
+                        rma_window: Some(desc),
+                        stream_offset,
+                        total_byte_len,
+                        commit_final,
+                        stream_id,
+                        expected_xxh3_64,
+                        ttl_ms,
+                    };
+                    zulufs_common::encode_compact_bytes(&req)
+                },
+            )
+            .await?;
+        zulufs_common::decode_compact(&resp_bytes)
+    }
+
+    async fn get_dma_from_target(
+        &self,
+        ep: &EndpointAddr,
+        key: ChunkKvKey,
+        dst: ExternalRmaSlice,
+    ) -> Result<Option<usize>> {
+        let max_len = dst.len();
+        if max_len == 0 {
+            return Ok(None);
+        }
+        if max_len <= TINY_KV_MAX_BYTES {
+            let req = ChunkKvGetReq {
+                key,
+                rma_window: None,
+                offset: 0,
+                max_len: Some(max_len as u32),
+            };
+            let resp: ChunkKvGetResp = self
+                .call_target_rpc(ep, RpcOpCode::ChunkKvGet, &req)
+                .await?;
+            if !resp.hit {
+                return Ok(None);
+            }
+            if resp.byte_len as usize > max_len {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvGet payload {} B exceeds destination buffer {max_len} B",
+                    resp.byte_len
+                )));
+            }
+            let bytes = resp.inline_data.as_deref().unwrap_or(&[]);
+            if bytes.len() != resp.byte_len as usize {
+                return Err(ZulufsError::Codec(format!(
+                    "ChunkKvGetResp inline len {} != byte_len {}",
+                    bytes.len(),
+                    resp.byte_len
+                )));
+            }
+            if let Some(expected_digest) = resp.xxh3_64_digest
+                && verify_ephemeral_block_xxh3_64(bytes, expected_digest).is_err()
+            {
+                return Ok(None);
+            }
+            if !bytes.is_empty() {
+                dst.write_volatile_from(0, bytes)?;
+            }
+            return Ok(Some(bytes.len()));
+        }
+
+        let first_cap = max_len.min(SUBBLOCK_SIZE_BYTES);
+        let first_sub = dst.subslice(0, first_cap)?;
+        let Some((total, first_digest, first_got)) =
+            self.get_dma_rma_window(ep, key, 0, first_sub).await?
+        else {
+            return Ok(None);
+        };
+        if total > max_len {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ChunkKvGet payload {total} B exceeds destination buffer {max_len} B"
+            )));
+        }
+        if total <= first_cap {
+            if let Some(expected_digest) = first_digest
+                && ephemeral_xxh3_64_volatile(&dst, first_got)? != expected_digest
+            {
+                return Ok(None);
+            }
+            return Ok(Some(first_got));
+        }
+        let Some(expected_digest) = first_digest else {
+            return Ok(None);
+        };
+        let mut off = first_got;
+        while off < total {
+            let step = (total - off).min(SUBBLOCK_SIZE_BYTES);
+            let sub = dst.subslice(off, step)?;
+            let Some((cur_total, cur_digest, got)) =
+                self.get_dma_rma_window(ep, key, off as u32, sub).await?
+            else {
+                return Ok(None);
+            };
+            if cur_total != total || got != step || cur_digest != Some(expected_digest) {
+                return Ok(None);
+            }
+            off += got;
+        }
+        if ephemeral_xxh3_64_volatile(&dst, total)? != expected_digest {
+            return Ok(None);
+        }
+        Ok(Some(total))
+    }
+
+    async fn get_dma_rma_window(
+        &self,
+        ep: &EndpointAddr,
+        key: ChunkKvKey,
+        offset: u32,
+        dst: ExternalRmaSlice,
+    ) -> Result<Option<(usize, Option<u64>, usize)>> {
+        let win_len = dst.len();
+        let hdr = WireFrameHeader::new(
+            RpcOpCode::ChunkKvGet as u16,
+            0,
+            0,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        );
+        let (resp_bytes, _owner) = self
+            .transport
+            .call_rpc_with_rma(
+                ep,
+                hdr,
+                RmaBufferOwner::ExternalWriteOnly(dst),
+                win_len as u32,
+                |desc| {
+                    let req = ChunkKvGetReq {
+                        key,
+                        rma_window: Some(desc),
+                        offset,
+                        max_len: Some(win_len as u32),
+                    };
+                    zulufs_common::encode_compact_bytes(&req)
+                },
+            )
+            .await?;
+        let resp: ChunkKvGetResp = zulufs_common::decode_compact(&resp_bytes)?;
+        if !resp.hit {
+            return Ok(None);
+        }
+        let total = resp.byte_len as usize;
+        let expected_got = total.saturating_sub(offset as usize).min(win_len);
+        Ok(Some((total, resp.xxh3_64_digest, expected_got)))
     }
 
     async fn call_target_rpc<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -846,4 +1227,19 @@ fn weighted_hrw_score(key_bytes: &[u8; 32], target_id: TargetId, capacity_bytes:
     let u = (((h >> 11) as f64) + 0.5) / ((1u64 << 53) as f64);
     let weight = (capacity_bytes.max(1) as f64).max(1.0);
     -weight / u.ln()
+}
+
+/// Computes `xxh3_64` over `[0 .. len)` of an [`ExternalRmaSlice`] in streaming `4 KiB` stack
+/// chunks using volatile loads (zero heap allocations, safe for shared `/dev/shm` slabs).
+fn ephemeral_xxh3_64_volatile(slice: &ExternalRmaSlice, len: usize) -> Result<u64> {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut scratch = [0u8; 4096];
+    let mut off = 0usize;
+    while off < len {
+        let step = (len - off).min(scratch.len());
+        slice.read_volatile_into(off, &mut scratch[..step])?;
+        hasher.update(&scratch[..step]);
+        off += step;
+    }
+    Ok(hasher.digest())
 }

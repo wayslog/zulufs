@@ -837,4 +837,38 @@ impl RouterCache {
             reason: format!("no writable alternate chain available excluding {excluded:?}"),
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_topology(
+        transport: Arc<DualModeTransport>,
+        hedged_reader: Arc<HedgedReader>,
+        chain_table: ChainTable,
+        alloc_view: AllocView,
+    ) -> Arc<Self> {
+        let view_id = alloc_view.alloc_view_id;
+        let mut alloc_views = HashMap::new();
+        alloc_views.insert(view_id, Arc::new(alloc_view));
+        Arc::new(Self {
+            transport,
+            hedged_reader,
+            state: RwLock::new(RouterState {
+                meta_endpoints: Vec::new(),
+                placement_leader: None,
+                namespace_leaders: HashMap::new(),
+                shard_routes: BTreeMap::new(),
+                dir_partition_cache: HashMap::new(),
+                chain_table_arc: Arc::new(chain_table.clone()),
+                chain_table,
+                active_alloc_view_id: view_id,
+                alloc_views,
+                chunk_overrides: HashMap::new(),
+            }),
+            neg_dentry: Mutex::new(NegativeDentryState::new(DEFAULT_NEGATIVE_DENTRY_TTL)),
+            in_flight_lookups: Arc::new(Mutex::new(HashMap::new())),
+            next_flight_id: AtomicU64::new(1),
+            mutation_seq: AtomicU64::new(1),
+            lookup_meta_rpcs: AtomicU64::new(0),
+            negative_dentry_hits: AtomicU64::new(0),
+        })
+    }
 }

@@ -533,6 +533,18 @@ impl ShmRegion {
         self.fd.as_raw_fd()
     }
 
+    /// Base virtual address of the mapped `/dev/shm` arena (used by daemon-side `ibv_reg_mr`).
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Byte offset of `slab_index` from [`Self::base_ptr`].
+    #[inline]
+    pub fn slab_byte_offset(&self, slab_index: u32) -> Result<usize> {
+        self.layout.slab_byte_offset(slab_index)
+    }
+
     #[inline]
     pub const fn layout(&self) -> ShmLayout {
         self.layout

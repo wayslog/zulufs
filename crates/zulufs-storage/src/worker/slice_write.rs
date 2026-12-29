@@ -6,6 +6,7 @@
 //! `ADR-0003`, `ADR-0012`).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -16,18 +17,18 @@ use zulufs_common::{
     SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, SliceSeq, SlotTier,
     TINY_KV_MAX_BYTES, ZulufsError, compute_subblock_crc_vec,
 };
-use zulufs_io::{BufClass, HopChannel};
+use zulufs_io::{BufClass, FixedBufSlice, HopChannel};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{DirtyShadowRecord, PendingDirtyEntry};
-use crate::engine::segment::SegmentFile;
+use crate::engine::segment::{SegmentFile, alloc_with_backpressure};
 use crate::engine::slot_allocator::{
     AllocIntent, Large64MAlloc, NewlyCreatedSegment, UNITS_2M_PER_SLAB, coalesce_extent_runs,
     expand_extent_runs,
 };
 use crate::worker::slice_ops::apply_truncate_in_batch;
 use crate::worker::slice_state::{
-    PendingReclaim, SliceRuntime, SliceState, TargetShared, align_up_4k, collect_meta_reclaims,
+    LocalSlice, PendingReclaim, SliceState, WorkerIoEnv, align_up_4k, collect_meta_reclaims,
     collect_slot_reclaims, register_meta_owners, resolve_subblock_unit, slab_64m_data_offset,
     subblock_valid_len, subslot_256k_data_offset, touched_subblock_mask, unit_2m_data_offset,
     validate_chunk_range,
@@ -53,29 +54,37 @@ enum ShadowAllocPlan {
 /// Post-NVMe `Head` version stamper invoked under `slice.state.lock()` strictly AFTER slot
 /// allocation and NVMe I/O succeed so local `ENOSPC` / `EIO` leaves `0` version holes (`P0-2`).
 pub(crate) type HeadVersionStamper =
-    dyn Fn(ChunkVersion, u64) -> (ChunkVersion, ChunkVersion) + Send + Sync;
+    dyn Fn(ChunkVersion, u64) -> Result<(ChunkVersion, ChunkVersion)> + Send + Sync;
 
-/// Cancel-safe RAII rollback guard for tentative Phase 2a allocator bits while `slice.state`
-/// is released across lock-free Phase 2b NVMe I/O (`B-P2-4`).
-struct Phase2bTentativeGuard {
-    slice: Arc<SliceRuntime>,
+/// Cancel-safe RAII rollback guard for tentative Phase 2a/2b allocator bits and newly created
+/// segment handles across any `.await` cancellation or early error return (`B-P2-4`).
+struct TentativeAllocGuard {
+    slice: Rc<LocalSlice>,
     seg_deltas: Vec<(u16, zulufs_kv::SliceSegMetaDelta)>,
+    new_segments: Vec<NewlyCreatedSegment>,
 }
 
-impl Drop for Phase2bTentativeGuard {
+impl Drop for TentativeAllocGuard {
     fn drop(&mut self) {
-        if self.seg_deltas.is_empty() {
+        if self.seg_deltas.is_empty() && self.new_segments.is_empty() {
             return;
         }
         let deltas = std::mem::take(&mut self.seg_deltas);
-        let slice = Arc::clone(&self.slice);
-        if let Ok(mut state) = slice.state.try_lock() {
-            state.allocator.rollback_tentative_alloc(&deltas, &[]);
+        let new_segs = std::mem::take(&mut self.new_segments);
+        let slice = Rc::clone(&self.slice);
+        if let Some(mut state) = slice.state.try_lock() {
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
+                state.segments.remove(&ns.segment_id);
+            }
             slice.refresh_cached_free(&state);
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+        } else {
+            tokio::task::spawn_local(async move {
                 let mut state = slice.state.lock().await;
-                state.allocator.rollback_tentative_alloc(&deltas, &[]);
+                state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+                for ns in &new_segs {
+                    state.segments.remove(&ns.segment_id);
+                }
                 slice.refresh_cached_free(&state);
             });
         }
@@ -85,11 +94,18 @@ impl Drop for Phase2bTentativeGuard {
 /// Persists a durable write (and commits immediately when `req.commit_immediately == true`).
 /// Returns `(DurableWriteResp, prev_version)` so `Head` knows the exact stamped predecessor version.
 pub(crate) async fn write_durable_inner<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &Arc<SliceRuntime>,
+    shared: &WorkerIoEnv<K>,
+    slice: &Rc<LocalSlice>,
     req: DurableWriteReq,
     head_stamper: Option<&HeadVersionStamper>,
-) -> Result<(DurableWriteResp, ChunkVersion)> {
+    pinned_data: Option<FixedBufSlice>,
+    retain_pinned_for_caller: bool,
+) -> Result<(
+    DurableWriteResp,
+    ChunkVersion,
+    bytes::Bytes,
+    Option<FixedBufSlice>,
+)> {
     let raw_write_end = validate_chunk_range(req.offset, req.data.len())?;
     let write_end = if req.data.is_empty() {
         0
@@ -117,6 +133,14 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
 
     // ADR-0001 / ADR-0010: bump mutation epoch synchronously BEFORE the first `.await`.
     slice.sync_state.lock().bump_epoch(scoped);
+
+    // Declare BEFORE acquiring `slice.state` so Rust drops `state` first on future cancellation,
+    // allowing `TentativeAllocGuard::drop` to acquire `slice.state.try_lock()` synchronously.
+    let mut tentative_guard = TentativeAllocGuard {
+        slice: Rc::clone(slice),
+        seg_deltas: Vec::new(),
+        new_segments: Vec::new(),
+    };
 
     // Phase 1: Acquire slice lock, validate fences, allocate slots, persist NewlyCreatedSegment
     // base `Put`s BEFORE releasing lock for parallel NVMe I/O (`P0-1`).
@@ -207,6 +231,11 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             && pm.committed_version >= new_ver
             && req.assigned_version.is_some()
         {
+            let (rb, rp) = if retain_pinned_for_caller {
+                (req.data, pinned_data)
+            } else {
+                (bytes::Bytes::new(), None)
+            };
             return Ok((
                 DurableWriteResp {
                     chunk_id,
@@ -216,6 +245,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     committed: true,
                 },
                 prev_ver,
+                rb,
+                rp,
             ));
         }
         if active_existing_dsh.iter().any(|d| d.version == new_ver) {
@@ -224,6 +255,11 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     shared, slice, &mut state, chain_id, chunk_id, new_ver, hop,
                 )
                 .await?;
+                let (rb, rp) = if retain_pinned_for_caller {
+                    (req.data, pinned_data)
+                } else {
+                    (bytes::Bytes::new(), None)
+                };
                 return Ok((
                     DurableWriteResp {
                         chunk_id,
@@ -233,12 +269,19 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                         committed: true,
                     },
                     prev_ver,
+                    rb,
+                    rp,
                 ));
             }
             let d = active_existing_dsh
                 .iter()
                 .find(|d| d.version == new_ver)
                 .expect("found");
+            let (rb, rp) = if retain_pinned_for_caller {
+                (req.data, pinned_data)
+            } else {
+                (bytes::Bytes::new(), None)
+            };
             return Ok((
                 DurableWriteResp {
                     chunk_id,
@@ -248,6 +291,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     committed: false,
                 },
                 prev_ver,
+                rb,
+                rp,
             ));
         }
     }
@@ -262,7 +307,7 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             None => {
                 let stamper = head_stamper.expect("head_stamper present");
                 let alloc_seq = state.next_seq;
-                let (av, pv) = stamper(ChunkVersion::ZERO, alloc_seq);
+                let (av, pv) = stamper(ChunkVersion::ZERO, alloc_seq)?;
                 if state.next_seq <= av.seq.0 {
                     state.next_seq = av.seq.0.saturating_add(1);
                 }
@@ -414,6 +459,11 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             .counters
             .durable_writes
             .fetch_add(1, Ordering::Relaxed);
+        let (rb, rp) = if retain_pinned_for_caller {
+            (req.data, pinned_data)
+        } else {
+            (bytes::Bytes::new(), None)
+        };
         return Ok((
             DurableWriteResp {
                 chunk_id,
@@ -423,6 +473,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 committed: req.commit_immediately,
             },
             prev_ver,
+            rb,
+            rp,
         ));
     }
 
@@ -435,8 +487,6 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
         .as_ref()
         .map_or(req.truncate_seq, |m| m.truncate_seq.max(req.truncate_seq));
 
-    let mut seg_deltas: Vec<(u16, SliceSegMetaDelta)> = Vec::new();
-    let mut new_segments: Vec<NewlyCreatedSegment> = Vec::new();
     let mut hydration_segs: HashMap<u16, Arc<SegmentFile>> = HashMap::new();
 
     let alloc_plan_res: Result<ShadowAllocPlan> = async {
@@ -446,7 +496,7 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 SlotTier::SubSlot256K | SlotTier::Large64M => {
                     if let Some(addr) = prev.single_slot_addr {
                         let s = shared
-                            .get_or_open_segment(&mut state, addr.segment_id)
+                            .get_or_open_segment(&mut state, addr.segment_id, hop)
                             .await?;
                         hydration_segs.insert(addr.segment_id, s);
                     }
@@ -457,7 +507,7 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                             hydration_segs.entry(run.segment_id)
                         {
                             let s = shared
-                                .get_or_open_segment(&mut state, run.segment_id)
+                                .get_or_open_segment(&mut state, run.segment_id, hop)
                                 .await?;
                             v.insert(s);
                         }
@@ -477,10 +527,10 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 AllocIntent::NewChunk
             };
             let alloc = state.allocator.alloc_subslot_256k(intent)?;
-            seg_deltas.extend(alloc.deltas);
-            new_segments.extend(alloc.new_segments);
+            tentative_guard.seg_deltas.extend(alloc.deltas);
+            tentative_guard.new_segments.extend(alloc.new_segments);
             let dest_seg = shared
-                .get_or_open_segment(&mut state, alloc.addr.segment_id)
+                .get_or_open_segment(&mut state, alloc.addr.segment_id, hop)
                 .await?;
             return Ok(ShadowAllocPlan::SubSlot256K {
                 addr: alloc.addr,
@@ -499,10 +549,10 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     deltas,
                     new_segments: ns,
                 } => {
-                    seg_deltas.extend(deltas);
-                    new_segments.extend(ns);
+                    tentative_guard.seg_deltas.extend(deltas);
+                    tentative_guard.new_segments.extend(ns);
                     let dest_seg = shared
-                        .get_or_open_segment(&mut state, addr.segment_id)
+                        .get_or_open_segment(&mut state, addr.segment_id, hop)
                         .await?;
                     return Ok(ShadowAllocPlan::Large64M { addr, dest_seg });
                 }
@@ -511,13 +561,13 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     deltas,
                     new_segments: ns,
                 } => {
-                    seg_deltas.extend(deltas);
-                    new_segments.extend(ns);
+                    tentative_guard.seg_deltas.extend(deltas);
+                    tentative_guard.new_segments.extend(ns);
                     let map = expand_extent_runs(&runs);
                     let mut dest_slots = Vec::with_capacity(SUBBLOCKS_PER_CHUNK);
                     for (sb, slot) in map.iter().enumerate() {
                         let (seg_id, unit_2m) = slot.expect("scatter-gather covers all 32");
-                        let dest_seg = shared.get_or_open_segment(&mut state, seg_id).await?;
+                        let dest_seg = shared.get_or_open_segment(&mut state, seg_id, hop).await?;
                         dest_slots.push((sb, seg_id, unit_2m, dest_seg));
                     }
                     return Ok(ShadowAllocPlan::Medium2M {
@@ -568,10 +618,12 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 AllocIntent::NewChunk
             };
             let alloc = state.allocator.alloc_medium_2m_units(1, intent, None)?;
-            seg_deltas.extend(alloc.deltas);
-            new_segments.extend(alloc.new_segments);
+            tentative_guard.seg_deltas.extend(alloc.deltas);
+            tentative_guard.new_segments.extend(alloc.new_segments);
             let (dest_seg_id, dest_unit_2m) = alloc.units[0];
-            let dest_seg = shared.get_or_open_segment(&mut state, dest_seg_id).await?;
+            let dest_seg = shared
+                .get_or_open_segment(&mut state, dest_seg_id, hop)
+                .await?;
             dest_slots.push((sb, dest_seg_id, dest_unit_2m, dest_seg));
         }
 
@@ -585,21 +637,22 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     let alloc_plan = match alloc_plan_res {
         Ok(p) => p,
         Err(err) => {
-            state
-                .allocator
-                .rollback_tentative_alloc(&seg_deltas, &new_segments);
-            for ns in &new_segments {
+            let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+            let new_segs = std::mem::take(&mut tentative_guard.new_segments);
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
                 state.segments.remove(&ns.segment_id);
             }
+            slice.refresh_cached_free(&state);
             return Err(err);
         }
     };
 
     // P0-1: Commit any `NewlyCreatedSegment` base `Put`s BEFORE releasing `slice.state.lock()` so
     // sibling concurrent writers can safely allocate from those segments without late base-Put wipes!
-    if !new_segments.is_empty() {
+    if !tentative_guard.new_segments.is_empty() {
         let mut init_batch = shared.kv.write_batch();
-        for ns in &new_segments {
+        for ns in &tentative_guard.new_segments {
             shared.meta_store.stage_put_seg_meta_base(
                 &mut init_batch,
                 state.slice_id,
@@ -612,15 +665,16 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
             .commit_batch(init_batch, shared.config.sync_wal)
             .await
         {
-            state
-                .allocator
-                .rollback_tentative_alloc(&seg_deltas, &new_segments);
-            for ns in &new_segments {
+            let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+            let new_segs = std::mem::take(&mut tentative_guard.new_segments);
+            state.allocator.rollback_tentative_alloc(&deltas, &new_segs);
+            for ns in &new_segs {
                 state.segments.remove(&ns.segment_id);
             }
+            slice.refresh_cached_free(&state);
             return Err(err);
         }
-        new_segments.clear();
+        tentative_guard.new_segments.clear();
     }
 
     let slice_id = state.slice_id;
@@ -639,37 +693,35 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     } else {
         None
     };
-    // B-P2-4: Arm cancel-safe RAII rollback guard for `seg_deltas` BEFORE dropping `slice.state.lock()`
-    // so dropping/cancelling this future mid-NVMe-I/O can never leak tentative in-memory bitmap bits!
-    let mut tentative_guard = Phase2bTentativeGuard {
-        slice: Arc::clone(slice),
-        seg_deltas,
-    };
     // Release `slice.state.lock()` so disjoint `2 MiB` sub-block NVMe writes execute in parallel!
+    // `tentative_guard` remains armed across Phase 2b/2c until `commit_batch` succeeds.
     drop(state);
 
     // Phase 2b (LOCK-FREE NVMe data + CRC I/O): hydrate + splice + write using `hop`.
     let (io_ver, io_prev) = pre_stamped
         .map(|(v, pv, _)| (v, pv))
         .unwrap_or((ChunkVersion::ZERO, ChunkVersion::ZERO));
-    let io_res: Result<DirtyShadowRecord> = execute_shadow_nvme_io(
-        shared,
-        chain_id,
-        chunk_id,
-        slice_id,
-        prior_meta_snapshot.as_ref(),
-        &hydration_segs,
-        alloc_plan,
-        req.offset,
-        &req.data,
-        new_logical_len,
-        new_truncate_seq,
-        req.min_valid_truncate_seq,
-        io_ver,
-        io_prev,
-        hop,
-    )
-    .await;
+    let io_res: Result<(DirtyShadowRecord, bytes::Bytes, Option<FixedBufSlice>)> =
+        execute_shadow_nvme_io(
+            shared,
+            chain_id,
+            chunk_id,
+            slice_id,
+            prior_meta_snapshot.as_ref(),
+            &hydration_segs,
+            alloc_plan,
+            req.offset,
+            req.data,
+            pinned_data,
+            new_logical_len,
+            new_truncate_seq,
+            req.min_valid_truncate_seq,
+            io_ver,
+            io_prev,
+            hop,
+            retain_pinned_for_caller,
+        )
+        .await;
     // Release hydration DMA pin now that NVMe hydration reads finished so Phase 2c can reap!
     drop(hydration_pin);
 
@@ -677,8 +729,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
     // `commit_batch` succeeds (or explicit rollback runs) so any early `?` or cancellation
     // across Phase 2c `.await` points rolls back tentative RAM bits cleanly (`R6 P1-1`)!
     let mut state = slice.state.lock().await;
-    let mut dsh = match io_res {
-        Ok(d) => d,
+    let (mut dsh, ret_bytes, ret_pinned) = match io_res {
+        Ok(triple) => triple,
         Err(err) => {
             let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
             state.allocator.rollback_tentative_alloc(&deltas, &[]);
@@ -738,6 +790,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     committed: true,
                 },
                 pv,
+                ret_bytes,
+                ret_pinned,
             ));
         }
     }
@@ -766,6 +820,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                     committed: true,
                 },
                 pv,
+                ret_bytes,
+                ret_pinned,
             ));
         }
         return Ok((
@@ -777,6 +833,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 committed: false,
             },
             pv,
+            ret_bytes,
+            ret_pinned,
         ));
     }
 
@@ -789,7 +847,15 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
         None => {
             let stamper = head_stamper.expect("head_stamper present");
             let alloc_seq = state.next_seq;
-            let (av, pv) = stamper(eff_committed_fresh, alloc_seq);
+            let (av, pv) = match stamper(eff_committed_fresh, alloc_seq) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let deltas = std::mem::take(&mut tentative_guard.seg_deltas);
+                    state.allocator.rollback_tentative_alloc(&deltas, &[]);
+                    slice.refresh_cached_free(&state);
+                    return Err(err);
+                }
+            };
             if state.next_seq <= av.seq.0 {
                 state.next_seq = av.seq.0.saturating_add(1);
             }
@@ -938,6 +1004,8 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 committed: true,
             },
             prev_ver,
+            ret_bytes,
+            ret_pinned,
         ))
     } else {
         shared
@@ -953,13 +1021,54 @@ pub(crate) async fn write_durable_inner<K: KvEngine>(
                 committed: false,
             },
             prev_ver,
+            ret_bytes,
+            ret_pinned,
         ))
     }
 }
 
+async fn alloc_shadow_with_pinned_pressure_fallback(
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    class: BufClass,
+    data_opt: &mut Option<bytes::Bytes>,
+    pinned_data: &mut Option<FixedBufSlice>,
+) -> Result<zulufs_io::FixedBufMut> {
+    match pool.alloc(hop, class) {
+        Ok(buf) => Ok(buf),
+        Err(ZulufsError::BufferPoolExhausted { .. }) => {
+            // Pressure fallback: detach pinned ingestion page into heap `Bytes` and drop ALL
+            // local `FixedBufSlice` refs BEFORE waiting in `alloc_with_backpressure` so a
+            // non-reusable write NEVER holds an ingestion page while waiting for a shadow page!
+            if pinned_data.is_some() {
+                if let Some(d) = data_opt.as_ref() {
+                    let detached = bytes::Bytes::copy_from_slice(d);
+                    *pinned_data = None;
+                    *data_opt = Some(detached);
+                } else {
+                    *pinned_data = None;
+                }
+            }
+            alloc_with_backpressure(pool, hop, class).await
+        }
+        Err(other) => Err(other),
+    }
+}
+
+#[inline]
+fn pinned_compatible_with_pool(
+    pool: &zulufs_io::AlignedBufferPool,
+    pinned: &FixedBufSlice,
+) -> bool {
+    pinned.pool_id() == pool.pool_id()
+        && pool
+            .bound_partition()
+            .is_none_or(|expected| usize::from(pinned.partition_id()) == expected)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_shadow_nvme_io<K: KvEngine>(
-    shared: &TargetShared<K>,
+    shared: &WorkerIoEnv<K>,
     chain_id: ChainId,
     chunk_id: ChunkId,
     slice_id: zulufs_common::SliceId,
@@ -967,38 +1076,73 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
     hydration_segs: &HashMap<u16, Arc<SegmentFile>>,
     plan: ShadowAllocPlan,
     offset: u32,
-    data: &[u8],
+    data: bytes::Bytes,
+    mut pinned_data: Option<FixedBufSlice>,
     new_logical_len: u32,
     new_truncate_seq: u32,
     min_valid_truncate_seq: u32,
     version: ChunkVersion,
     prev_version: ChunkVersion,
     hop: HopChannel,
-) -> Result<DirtyShadowRecord> {
+    retain_pinned_for_caller: bool,
+) -> Result<(DirtyShadowRecord, bytes::Bytes, Option<FixedBufSlice>)> {
     let write_end = offset as usize + data.len();
+    let mut data_opt = Some(data);
 
-    match plan {
+    let dsh = match plan {
         ShadowAllocPlan::SubSlot256K { addr, dest_seg } => {
             let aligned_len = align_up_4k(new_logical_len as usize).max(CRC_BLOCK_SIZE_BYTES);
-            let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned_len)?)?;
-            buf[..aligned_len].fill(0);
-            if let Some(prev) = prior_meta {
-                hydrate_small_prefix_lockfree(
-                    shared,
-                    chain_id,
-                    chunk_id,
-                    prev,
-                    hydration_segs,
-                    &mut buf[..aligned_len],
+            let can_reuse_pinned = pinned_data.as_ref().is_some_and(|p| {
+                prior_meta.is_none()
+                    && offset == 0
+                    && p.len() == aligned_len
+                    && pinned_compatible_with_pool(&shared.pool, p)
+            });
+            let slice_buf = if can_reuse_pinned {
+                if !retain_pinned_for_caller {
+                    // Drop `data_opt` (`Bytes::from_owner(pinned.clone())`) BEFORE moving `pinned`
+                    // into `write_blocks_with_crcs` so `drop(data_slice)` releases the pool page
+                    // immediately when the caller does not retain an extra clone!
+                    drop(data_opt.take());
+                    pinned_data.take().expect("checked is_some")
+                } else {
+                    pinned_data.as_ref().expect("checked is_some").clone()
+                }
+            } else {
+                let mut buf = alloc_shadow_with_pinned_pressure_fallback(
+                    &shared.pool,
                     hop,
+                    BufClass::for_len(aligned_len)?,
+                    &mut data_opt,
+                    &mut pinned_data,
                 )
                 .await?;
-            }
-            if !data.is_empty() {
-                buf[offset as usize..write_end].copy_from_slice(data);
-            }
-            let crcs = compute_subblock_crc_vec(&buf[..aligned_len]);
-            let slice_buf = buf.freeze_len(aligned_len)?;
+                if let Some(prev) = prior_meta {
+                    buf = hydrate_small_prefix_lockfree(
+                        shared,
+                        chain_id,
+                        chunk_id,
+                        prev,
+                        hydration_segs,
+                        buf,
+                        aligned_len,
+                    )
+                    .await?;
+                } else {
+                    buf[..aligned_len].fill(0);
+                }
+                if let Some(data_ref) = data_opt.as_ref()
+                    && !data_ref.is_empty()
+                {
+                    buf[offset as usize..write_end].copy_from_slice(data_ref);
+                }
+                if !retain_pinned_for_caller {
+                    pinned_data = None;
+                    data_opt = None;
+                }
+                buf.freeze_len(aligned_len)?
+            };
+            let crcs = compute_subblock_crc_vec(&slice_buf[..aligned_len]);
             dest_seg
                 .write_blocks_with_crcs(
                     &shared.pool,
@@ -1010,7 +1154,7 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 )
                 .await?;
 
-            Ok(DirtyShadowRecord {
+            DirtyShadowRecord {
                 chain_id,
                 chunk_id,
                 slice_id: slice_id.0,
@@ -1025,22 +1169,32 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 single_slot_addr: Some(addr),
                 extent_runs: Vec::new(),
                 tiny_kv_ver: None,
-            })
+            }
         }
         ShadowAllocPlan::Large64M { addr, dest_seg } => {
-            let base_off = slab_64m_data_offset(addr.unit_index as u16);
-            for sb in 0..SUBBLOCKS_PER_CHUNK {
-                let sb_bytes = &data[sb * SUBBLOCK_SIZE_BYTES..(sb + 1) * SUBBLOCK_SIZE_BYTES];
-                write_2m_bytes(
-                    shared,
-                    &dest_seg,
-                    base_off + (sb as u64) * SUBBLOCK_SIZE_BYTES as u64,
-                    sb_bytes,
-                    hop,
-                )
-                .await?;
+            if !retain_pinned_for_caller {
+                pinned_data = None;
             }
-            Ok(DirtyShadowRecord {
+            let base_off = slab_64m_data_offset(addr.unit_index as u16);
+            {
+                let data_ref = data_opt.as_ref().expect("data present for Large64M write");
+                for sb in 0..SUBBLOCKS_PER_CHUNK {
+                    let sb_bytes =
+                        &data_ref[sb * SUBBLOCK_SIZE_BYTES..(sb + 1) * SUBBLOCK_SIZE_BYTES];
+                    write_2m_bytes(
+                        shared,
+                        &dest_seg,
+                        base_off + (sb as u64) * SUBBLOCK_SIZE_BYTES as u64,
+                        sb_bytes,
+                        hop,
+                    )
+                    .await?;
+                }
+            }
+            if !retain_pinned_for_caller {
+                data_opt = None;
+            }
+            DirtyShadowRecord {
                 chain_id,
                 chunk_id,
                 slice_id: slice_id.0,
@@ -1055,14 +1209,18 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 single_slot_addr: Some(addr),
                 extent_runs: Vec::new(),
                 tiny_kv_ver: None,
-            })
+            }
         }
         ShadowAllocPlan::Medium2M {
             subblock_mask,
             dest_slots,
         } => {
             let mut shadow_map = [None; SUBBLOCKS_PER_CHUNK];
-            for (sb, dest_seg_id, dest_unit_2m, dest_seg) in dest_slots {
+            let total_slots = dest_slots.len();
+            let single_slot = total_slots == 1;
+            for (slot_idx, (sb, dest_seg_id, dest_unit_2m, dest_seg)) in
+                dest_slots.into_iter().enumerate()
+            {
                 shadow_map[sb] = Some((dest_seg_id, dest_unit_2m));
                 let sb_start = sb * SUBBLOCK_SIZE_BYTES;
                 let sb_end = sb_start + SUBBLOCK_SIZE_BYTES;
@@ -1071,8 +1229,6 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
 
                 let new_sb_valid = subblock_valid_len(new_logical_len, sb);
                 let write_aligned = align_up_4k(new_sb_valid).max(CRC_BLOCK_SIZE_BYTES);
-                let mut buf = shared.pool.alloc(hop, BufClass::for_len(write_aligned)?)?;
-                buf[..write_aligned].fill(0);
 
                 let existed_before = prior_meta.is_some_and(|m| {
                     (m.subblock_valid_bitmap & (1u32 << sb)) != 0
@@ -1081,33 +1237,70 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 let full_overwrite = overlap_start == sb_start
                     && overlap_end >= sb_start + new_sb_valid
                     && overlap_end > overlap_start;
-                if existed_before
-                    && !full_overwrite
-                    && let Some(prev) = prior_meta
-                {
-                    hydrate_subblock_lockfree(
-                        shared,
-                        chain_id,
-                        chunk_id,
-                        prev,
-                        hydration_segs,
-                        sb,
-                        &mut buf[..write_aligned],
+
+                let can_reuse_pinned = pinned_data.as_ref().is_some_and(|pinned| {
+                    (!existed_before || full_overwrite)
+                        && overlap_start == sb_start
+                        && offset as usize == sb_start
+                        && overlap_end - overlap_start == write_aligned
+                        && pinned.len() == write_aligned
+                        && pinned_compatible_with_pool(&shared.pool, pinned)
+                });
+                let slice_buf = if can_reuse_pinned {
+                    // True zero-copy NVMe write directly from the RDMA-pinned `FixedBufSlice`!
+                    // On single-slot writes without caller retention, drop `data_opt` and move
+                    // `pinned_data` by value so `drop(data_slice)` inside `write_blocks_with_crcs`
+                    // frees the pool page immediately when no external clone exists.
+                    if single_slot && !retain_pinned_for_caller {
+                        drop(data_opt.take());
+                        pinned_data.take().expect("checked is_some")
+                    } else {
+                        pinned_data.as_ref().expect("checked is_some").clone()
+                    }
+                } else {
+                    let mut buf = alloc_shadow_with_pinned_pressure_fallback(
+                        &shared.pool,
                         hop,
+                        BufClass::for_len(write_aligned)?,
+                        &mut data_opt,
+                        &mut pinned_data,
                     )
                     .await?;
-                }
+                    if existed_before
+                        && !full_overwrite
+                        && let Some(prev) = prior_meta
+                    {
+                        buf = hydrate_subblock_lockfree(
+                            shared,
+                            chain_id,
+                            chunk_id,
+                            prev,
+                            hydration_segs,
+                            sb,
+                            buf,
+                            write_aligned,
+                        )
+                        .await?;
+                    } else {
+                        buf[..write_aligned].fill(0);
+                    }
 
-                if overlap_end > overlap_start {
-                    let src_start = overlap_start - offset as usize;
-                    let src_end = overlap_end - offset as usize;
-                    let dst_start = overlap_start - sb_start;
-                    let dst_end = overlap_end - sb_start;
-                    buf[dst_start..dst_end].copy_from_slice(&data[src_start..src_end]);
-                }
+                    if overlap_end > overlap_start {
+                        let src_start = overlap_start - offset as usize;
+                        let src_end = overlap_end - offset as usize;
+                        let dst_start = overlap_start - sb_start;
+                        let dst_end = overlap_end - sb_start;
+                        let data_ref = data_opt.as_ref().expect("data present for copy path");
+                        buf[dst_start..dst_end].copy_from_slice(&data_ref[src_start..src_end]);
+                    }
+                    if !retain_pinned_for_caller && slot_idx + 1 == total_slots {
+                        pinned_data = None;
+                        data_opt = None;
+                    }
+                    buf.freeze_len(write_aligned)?
+                };
 
-                let crcs = compute_subblock_crc_vec(&buf[..write_aligned]);
-                let slice_buf = buf.freeze_len(write_aligned)?;
+                let crcs = compute_subblock_crc_vec(&slice_buf[..write_aligned]);
                 dest_seg
                     .write_blocks_with_crcs(
                         &shared.pool,
@@ -1120,7 +1313,7 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                     .await?;
             }
 
-            Ok(DirtyShadowRecord {
+            DirtyShadowRecord {
                 chain_id,
                 chunk_id,
                 slice_id: slice_id.0,
@@ -1135,19 +1328,21 @@ async fn execute_shadow_nvme_io<K: KvEngine>(
                 single_slot_addr: None,
                 extent_runs: coalesce_extent_runs(&shadow_map),
                 tiny_kv_ver: None,
-            })
+            }
         }
-    }
+    };
+
+    Ok((dsh, data_opt.unwrap_or_default(), pinned_data))
 }
 
 async fn write_2m_bytes<K: KvEngine>(
-    shared: &TargetShared<K>,
+    shared: &WorkerIoEnv<K>,
     seg: &SegmentFile,
     data_offset: u64,
     bytes: &[u8],
     hop: HopChannel,
 ) -> Result<()> {
-    let mut buf = shared.pool.alloc(hop, BufClass::Size2M)?;
+    let mut buf = alloc_with_backpressure(&shared.pool, hop, BufClass::Size2M).await?;
     buf[..SUBBLOCK_SIZE_BYTES].copy_from_slice(bytes);
     let crcs = compute_subblock_crc_vec(&buf[..SUBBLOCK_SIZE_BYTES]);
     let slice_buf = buf.freeze();
@@ -1163,27 +1358,29 @@ async fn write_2m_bytes<K: KvEngine>(
 }
 
 async fn hydrate_small_prefix_lockfree<K: KvEngine>(
-    shared: &TargetShared<K>,
+    shared: &WorkerIoEnv<K>,
     chain_id: ChainId,
     chunk_id: ChunkId,
     prev: &LocalChunkMeta,
     hydration_segs: &HashMap<u16, Arc<SegmentFile>>,
-    dst: &mut [u8],
-    hop: HopChannel,
-) -> Result<()> {
-    let old_len = (prev.logical_byte_len as usize).min(dst.len());
+    mut buf: zulufs_io::FixedBufMut,
+    aligned_len: usize,
+) -> Result<zulufs_io::FixedBufMut> {
+    let old_len = (prev.logical_byte_len as usize).min(aligned_len);
     if old_len == 0 {
-        return Ok(());
+        buf[..aligned_len].fill(0);
+        return Ok(buf);
     }
     match prev.tier {
         SlotTier::TinyKv => {
+            buf[..aligned_len].fill(0);
             if let Some((_hdr, bytes)) = shared
                 .tiny_kv
                 .get_verified(&*shared.kv, chain_id, chunk_id, prev.committed_version)
                 .await?
             {
                 let n = bytes.len().min(old_len);
-                dst[..n].copy_from_slice(&bytes[..n]);
+                buf[..n].copy_from_slice(&bytes[..n]);
             }
         }
         SlotTier::SubSlot256K => {
@@ -1191,11 +1388,12 @@ async fn hydrate_small_prefix_lockfree<K: KvEngine>(
                 && let Some(seg) = hydration_segs.get(&addr.segment_id)
             {
                 let read_len = align_up_4k(old_len);
-                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
-                let rbuf = seg
-                    .read_blocks_verified(subslot_256k_data_offset(addr), rbuf, read_len)
+                buf = seg
+                    .read_blocks_verified(subslot_256k_data_offset(addr), buf, read_len)
                     .await?;
-                dst[..old_len].copy_from_slice(&rbuf[..old_len]);
+                buf[old_len..aligned_len].fill(0);
+            } else {
+                buf[..aligned_len].fill(0);
             }
         }
         SlotTier::Medium2M | SlotTier::Large64M => {
@@ -1204,29 +1402,32 @@ async fn hydrate_small_prefix_lockfree<K: KvEngine>(
                 && let Some(seg) = hydration_segs.get(&seg_id)
             {
                 let read_len = align_up_4k(old_len);
-                let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
-                let rbuf = seg
-                    .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
+                buf = seg
+                    .read_blocks_verified(unit_2m_data_offset(unit_2m), buf, read_len)
                     .await?;
-                dst[..old_len].copy_from_slice(&rbuf[..old_len]);
+                buf[old_len..aligned_len].fill(0);
+            } else {
+                buf[..aligned_len].fill(0);
             }
         }
-        SlotTier::Empty | SlotTier::EphemeralFifo4K => {}
+        SlotTier::Empty | SlotTier::EphemeralFifo4K => {
+            buf[..aligned_len].fill(0);
+        }
     }
-    Ok(())
+    Ok(buf)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn hydrate_subblock_lockfree<K: KvEngine>(
-    shared: &TargetShared<K>,
+    shared: &WorkerIoEnv<K>,
     chain_id: ChainId,
     chunk_id: ChunkId,
     prev: &LocalChunkMeta,
     hydration_segs: &HashMap<u16, Arc<SegmentFile>>,
     sb: usize,
-    dst: &mut [u8],
-    hop: HopChannel,
-) -> Result<()> {
+    mut buf: zulufs_io::FixedBufMut,
+    write_aligned: usize,
+) -> Result<zulufs_io::FixedBufMut> {
     if sb == 0 && matches!(prev.tier, SlotTier::TinyKv | SlotTier::SubSlot256K) {
         return hydrate_small_prefix_lockfree(
             shared,
@@ -1234,35 +1435,37 @@ async fn hydrate_subblock_lockfree<K: KvEngine>(
             chunk_id,
             prev,
             hydration_segs,
-            dst,
-            hop,
+            buf,
+            write_aligned,
         )
         .await;
     }
-    let old_sb_len = subblock_valid_len(prev.logical_byte_len, sb).min(dst.len());
+    let old_sb_len = subblock_valid_len(prev.logical_byte_len, sb).min(write_aligned);
     if old_sb_len == 0 {
-        return Ok(());
+        buf[..write_aligned].fill(0);
+        return Ok(buf);
     }
     let Some((seg_id, unit_2m)) = resolve_subblock_unit(prev, sb) else {
-        return Ok(());
+        buf[..write_aligned].fill(0);
+        return Ok(buf);
     };
     let Some(seg) = hydration_segs.get(&seg_id) else {
-        return Ok(());
+        buf[..write_aligned].fill(0);
+        return Ok(buf);
     };
     let read_len = align_up_4k(old_sb_len);
-    let rbuf = shared.pool.alloc(hop, BufClass::for_len(read_len)?)?;
-    let rbuf = seg
-        .read_blocks_verified(unit_2m_data_offset(unit_2m), rbuf, read_len)
+    buf = seg
+        .read_blocks_verified(unit_2m_data_offset(unit_2m), buf, read_len)
         .await?;
-    dst[..old_sb_len].copy_from_slice(&rbuf[..old_sb_len]);
-    Ok(())
+    buf[old_sb_len..write_aligned].fill(0);
+    Ok(buf)
 }
 
 /// Stages a chain-replicated `DirtyOpKind::Truncate` shadow (`subblock_mask = u32::MAX`) under lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_dirty_truncate<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     assigned_version: ChunkVersion,
@@ -1371,8 +1574,8 @@ pub(crate) async fn stage_dirty_truncate<K: KvEngine>(
 
 /// Stages a chain-replicated `DirtyOpKind::Delete` shadow (`subblock_mask = u32::MAX`) under lock.
 pub(crate) async fn stage_dirty_delete<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     assigned_version: ChunkVersion,
@@ -1481,8 +1684,8 @@ pub(crate) async fn stage_dirty_delete<K: KvEngine>(
 /// Public entry point to commit all locally persisted `dsh/` shadows `<= target_version`
 /// strictly in ascending `prev_version == effective_committed_version` prefix order (`P0-3`).
 pub(crate) async fn commit_clean_up_to<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     target_version: ChunkVersion,
@@ -1504,8 +1707,8 @@ pub(crate) async fn commit_clean_up_to<K: KvEngine>(
 }
 
 pub(crate) async fn commit_clean_up_to_locked<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     state: &mut SliceState,
     chain_id: ChainId,
     chunk_id: ChunkId,
@@ -1918,8 +2121,8 @@ pub(crate) async fn commit_clean_up_to_locked<K: KvEngine>(
 /// reclaiming only their tentatively allocated slots and returning `(dropped_count, local_committed)`
 /// measured atomically under `slice.state.lock()` (`R6 P0-2`).
 pub(crate) async fn rollback_dirty_above<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     committed_ceiling: ChunkVersion,
@@ -2039,8 +2242,8 @@ pub(crate) async fn rollback_dirty_above<K: KvEngine>(
 /// Rolls back a single uncommitted `dsh/` shadow matching `target_version` on `(chain_id, chunk_id)`
 /// without disturbing concurrent sibling sub-block shadows (`B-P0-2`).
 pub(crate) async fn rollback_specific_dirty_version<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     target_version: ChunkVersion,
@@ -2148,8 +2351,8 @@ pub(crate) async fn rollback_specific_dirty_version<K: KvEngine>(
 /// In-place bit-rot repair preserving exact `committed_version`, `truncate_seq`, and `TinyKV v=1`
 /// tier (`P1-5`), allocating replacement physical slots via `AllocIntent::CowTurnover` + `AdminBg`.
 pub(crate) async fn repair_chunk_in_place<K: KvEngine>(
-    shared: &TargetShared<K>,
-    slice: &SliceRuntime,
+    shared: &WorkerIoEnv<K>,
+    slice: &LocalSlice,
     chain_id: ChainId,
     chunk_id: ChunkId,
     expected_version: ChunkVersion,
@@ -2210,15 +2413,15 @@ pub(crate) async fn repair_chunk_in_place<K: KvEngine>(
                     .alloc_subslot_256k(AllocIntent::CowTurnover)?;
                 seg_deltas.extend(alloc.deltas);
                 new_segments.extend(alloc.new_segments);
+                let seg = shared
+                    .get_or_open_segment(&mut state, alloc.addr.segment_id, hop)
+                    .await?;
                 let aligned = align_up_4k(verified_bytes.len()).max(CRC_BLOCK_SIZE_BYTES);
                 let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
                 buf[..aligned].fill(0);
                 buf[..verified_bytes.len()].copy_from_slice(verified_bytes);
                 let crcs = compute_subblock_crc_vec(&buf[..aligned]);
                 let wslice = buf.freeze_len(aligned)?;
-                let seg = shared
-                    .get_or_open_segment(&mut state, alloc.addr.segment_id)
-                    .await?;
                 seg.write_blocks_with_crcs(
                     &shared.pool,
                     hop,
@@ -2249,6 +2452,9 @@ pub(crate) async fn repair_chunk_in_place<K: KvEngine>(
                     let (dst_seg_id, dst_unit_2m) = alloc.units[0];
                     *slot = Some((dst_seg_id, dst_unit_2m));
 
+                    let seg = shared
+                        .get_or_open_segment(&mut state, dst_seg_id, hop)
+                        .await?;
                     let aligned = align_up_4k(sb_len).max(CRC_BLOCK_SIZE_BYTES);
                     let mut buf = shared.pool.alloc(hop, BufClass::for_len(aligned)?)?;
                     buf[..aligned].fill(0);
@@ -2256,7 +2462,6 @@ pub(crate) async fn repair_chunk_in_place<K: KvEngine>(
                     buf[..sb_len].copy_from_slice(&verified_bytes[sb_off..sb_off + sb_len]);
                     let crcs = compute_subblock_crc_vec(&buf[..aligned]);
                     let wslice = buf.freeze_len(aligned)?;
-                    let seg = shared.get_or_open_segment(&mut state, dst_seg_id).await?;
                     seg.write_blocks_with_crcs(
                         &shared.pool,
                         hop,

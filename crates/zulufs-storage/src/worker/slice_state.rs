@@ -2,6 +2,7 @@
 //! deferred DMA-pin reclaim queue, active-scrub reclaim tracker, and shared target context.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -12,7 +13,7 @@ use zulufs_common::{
     ExtentRun, LocalChunkMeta, PhysicalSlotAddr, Result, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK,
     SUBSLOT_256K_BYTES, SliceId, SlotTier, ZulufsError,
 };
-use zulufs_io::{AlignedBufferPool, DirectFile, IoDriver};
+use zulufs_io::{AlignedBufferPool, DirectFile, HopChannel, IoDriver};
 use zulufs_kv::{KvEngine, SliceSegMetaDelta};
 
 use crate::engine::meta_store::{ChainLogSeqTracker, ChunkMetaStore};
@@ -22,6 +23,7 @@ use crate::engine::slot_allocator::{
     UNITS_2M_PER_SLAB, expand_extent_runs,
 };
 use crate::engine::tiny_kv_store::TinyKvStore;
+use crate::worker::local_mutex::LocalAsyncMutex;
 
 /// Unified chain-scoped chunk identifier preventing shared-target rotated-chain collisions.
 pub(crate) type ScopedChunkId = (ChainId, ChunkId);
@@ -136,20 +138,42 @@ pub(crate) struct SliceState {
     pub(crate) owners_hydrated: bool,
 }
 
-/// Runtime container for one virtual slice (`sync_state` never held across `.await`).
-pub(crate) struct SliceRuntime {
+/// Lightweight cross-thread metadata handle for one virtual slice (`0..V`).
+///
+/// NOTE: Mutable [`SliceState`] does NOT live here—it is owned exclusively (`!Send`, `!Sync`)
+/// inside [`LocalSlice`] on the single pinned worker thread `worker_id = slice_id % W`.
+pub(crate) struct SliceHandle {
     pub(crate) slice_id: SliceId,
     pub(crate) worker_id: usize,
     pub(crate) sync_state: Arc<SyncMutex<SliceEpochTable>>,
     /// Lock-free cached `available_new_chunk_2m_units` for non-blocking heartbeats (`P1-1`).
     pub(crate) cached_avail_new_2m: AtomicU32,
-    pub(crate) state: AsyncMutex<SliceState>,
 }
 
-impl SliceRuntime {
+/// Thread-local (`!Send`, `!Sync`) runtime container for one virtual slice owned exclusively by
+/// its pinned slice worker thread (`ADR-0010`), eliminating cross-core `SliceState` lock contention.
+pub(crate) struct LocalSlice {
+    pub(crate) slice_id: SliceId,
+    pub(crate) worker_id: usize,
+    pub(crate) sync_state: Arc<SyncMutex<SliceEpochTable>>,
+    pub(crate) handle: Arc<SliceHandle>,
+    pub(crate) state: LocalAsyncMutex<SliceState>,
+}
+
+impl LocalSlice {
+    pub(crate) fn new(handle: Arc<SliceHandle>, state: SliceState) -> Self {
+        Self {
+            slice_id: handle.slice_id,
+            worker_id: handle.worker_id,
+            sync_state: Arc::clone(&handle.sync_state),
+            handle,
+            state: LocalAsyncMutex::new(state),
+        }
+    }
+
     #[inline]
     pub(crate) fn refresh_cached_free(&self, state: &SliceState) {
-        self.cached_avail_new_2m.store(
+        self.handle.cached_avail_new_2m.store(
             state.allocator.stats().available_new_chunk_2m_units,
             Ordering::Relaxed,
         );
@@ -168,12 +192,13 @@ pub(crate) struct TargetCounters {
     pub(crate) cold_sst_epoch_conflicts: AtomicU64,
 }
 
-/// Shared immutable handles passed to slice read/write routines.
+/// Shared immutable target handles shared across all `W` pinned slice workers.
 pub(crate) struct TargetShared<K: KvEngine> {
     pub(crate) config: StorageTargetConfig,
     pub(crate) layout: SegmentLayout,
     pub(crate) kv: Arc<K>,
-    pub(crate) driver: IoDriver,
+    /// Master `AlignedBufferPool` (aggregate `1x` pool used for RDMA/network staging and split into
+    /// disjoint worker partitions `0..W` for per-worker `io_uring` `FixedBuffers` registration).
     pub(crate) pool: AlignedBufferPool,
     pub(crate) meta_store: ChunkMetaStore,
     pub(crate) tiny_kv: TinyKvStore,
@@ -201,21 +226,45 @@ impl<K: KvEngine> TargetShared<K> {
             .map(|c| c.load(Ordering::Relaxed))
             .collect()
     }
+}
 
-    /// Lazily opens (or returns cached) durable `SegmentFile` for `(slice_id, segment_id)`.
+/// Per-worker I/O execution environment binding a pinned slice worker (`0..W`) to its own
+/// `IoDriver` (per-worker `io_uring` `FixedBuffers` ring on Linux) and its own disjoint
+/// [`AlignedBufferPool`] Super-Region partition (`1x` aggregate `RLIMIT_MEMLOCK`).
+pub(crate) struct WorkerIoEnv<K: KvEngine> {
+    pub(crate) target: Arc<TargetShared<K>>,
+    pub(crate) driver: IoDriver,
+    /// Partition-scoped [`AlignedBufferPool`] handle so all disk I/O buffers allocated on this
+    /// worker belong exclusively to this worker's registered `io_uring` Super-Regions.
+    pub(crate) pool: AlignedBufferPool,
+}
+
+impl<K: KvEngine> Deref for WorkerIoEnv<K> {
+    type Target = TargetShared<K>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.target
+    }
+}
+
+impl<K: KvEngine> WorkerIoEnv<K> {
+    /// Lazily opens (or returns cached) durable `SegmentFile` bound to this worker's [`IoDriver`].
     pub(crate) async fn get_or_open_segment(
         &self,
         state: &mut SliceState,
         segment_id: u16,
+        hop: HopChannel,
     ) -> Result<Arc<SegmentFile>> {
         if let Some(seg) = state.segments.get(&segment_id) {
             return Ok(Arc::clone(seg));
         }
         let path = self.config.durable_segment_path(state.slice_id, segment_id);
         let seg = Arc::new(
-            SegmentFile::open_or_create(
+            SegmentFile::open_or_create_with_hop(
                 &self.driver,
                 &self.pool,
+                hop,
                 &path,
                 state.slice_id,
                 segment_id,
@@ -228,7 +277,7 @@ impl<K: KvEngine> TargetShared<K> {
         Ok(seg)
     }
 
-    /// Lazily opens (or returns cached) ephemeral `DirectFile` for `state.slice_id`.
+    /// Lazily opens (or returns cached) ephemeral `DirectFile` bound to this worker's [`IoDriver`].
     pub(crate) fn get_or_open_ephemeral_file(&self, state: &mut SliceState) -> Result<DirectFile> {
         if let Some(file) = &state.ephemeral_file {
             return Ok(file.clone());
@@ -246,7 +295,8 @@ impl<K: KvEngine> TargetShared<K> {
         Ok(file)
     }
 
-    /// Lazily opens (or returns cached) segregated large-ephemeral `DirectFile` (`seg_id >= 1`).
+    /// Lazily opens (or returns cached) segregated large-ephemeral `DirectFile` (`seg_id >= 1`)
+    /// bound to this worker's [`IoDriver`].
     pub(crate) fn get_or_open_ephemeral_large_file(
         &self,
         state: &mut SliceState,
@@ -278,7 +328,7 @@ impl<K: KvEngine> TargetShared<K> {
     /// freed `SliceSegMetaDelta`s and obsolete `tiny_kv` deletions atomically.
     pub(crate) async fn reap_unpinned_in_slice(
         &self,
-        slice: &SliceRuntime,
+        slice: &LocalSlice,
         state: &mut SliceState,
     ) -> Result<usize> {
         if state.pending_reclaims.is_empty() {

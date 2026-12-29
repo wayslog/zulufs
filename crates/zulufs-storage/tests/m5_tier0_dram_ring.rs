@@ -1851,6 +1851,7 @@ async fn shared_pool_single_admin_bg_page_cancel_and_concurrent_spill_safety() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cfg = StorageTargetConfig::miniaturized_for_test(dir.path());
     cfg.direct_io = false;
+    cfg.workers = 1;
     // Pool with 9 base pages (18 MiB): ClientHop1 = 4 pages (3 for ring + 1 external), AdminBg = 1 page (2 MiB).
     cfg.buffer_pool_config = BufferPoolConfig {
         super_region_bytes: 18 * 1024 * 1024,
@@ -1984,6 +1985,7 @@ async fn shared_pool_single_admin_bg_page_cancel_and_concurrent_spill_safety() {
     let dir_zero = tempfile::tempdir().expect("tempdir zero");
     let mut cfg_zero = StorageTargetConfig::miniaturized_for_test(dir_zero.path());
     cfg_zero.direct_io = false;
+    cfg_zero.workers = 1;
     cfg_zero.buffer_pool_config = BufferPoolConfig {
         super_region_bytes: 8 * 1024 * 1024,
         super_region_count: 1,
@@ -2035,6 +2037,7 @@ async fn foreground_bypass_ttl_anchors_at_publication_while_bg_spill_preserves_d
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cfg = StorageTargetConfig::miniaturized_for_test(dir.path());
     cfg.direct_io = false;
+    cfg.workers = 1;
     cfg.ephemeral_segment_bytes = 16 * 1024 * 1024;
     cfg.buffer_pool_config = BufferPoolConfig {
         super_region_bytes: 16 * 1024 * 1024,

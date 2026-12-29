@@ -613,6 +613,38 @@ fn compact_codec_hot_path_rpcs_and_512_crc32c_footprint() {
 }
 
 #[test]
+fn wire_rpc_error_preserves_legacy_variant_indices_and_appends_uring_unavailable() {
+    let cases = [
+        (WireRpcError::RdmaUnavailable("r".into()), 29u8),
+        (WireRpcError::TransportClosed("t".into()), 30u8),
+        (WireRpcError::Io("i".into()), 31u8),
+        (WireRpcError::Kv("k".into()), 32u8),
+        (WireRpcError::Codec("c".into()), 33u8),
+        (WireRpcError::UringUnavailable("u".into()), 34u8),
+    ];
+    for (err, expected_idx) in cases {
+        let enc = encode_compact(&err).expect("encode WireRpcError");
+        assert!(
+            enc.len() >= 2,
+            "encoded WireRpcError too short for {err:?}: {enc:?}"
+        );
+        assert_eq!(enc[0], COMPACT_CODEC_VERSION_V1);
+        assert_eq!(enc[1], expected_idx, "unexpected variant index for {err:?}");
+        let dec: WireRpcError = decode_compact(&enc).expect("decode WireRpcError");
+        assert_eq!(dec, err);
+    }
+
+    let src = ZulufsError::UringUnavailable("memlock".into());
+    let wire = WireRpcError::from(&src);
+    let enc = encode_compact(&wire).expect("encode UringUnavailable");
+    let dec: WireRpcError = decode_compact(&enc).expect("decode UringUnavailable");
+    match ZulufsError::from(dec) {
+        ZulufsError::UringUnavailable(msg) => assert_eq!(msg, "memlock"),
+        other => panic!("expected ZulufsError::UringUnavailable, got {other:?}"),
+    }
+}
+
+#[test]
 fn compact_codec_deserialize_bytes_with_zero_copy_and_json_fallback() {
     #[derive(Debug, PartialEq, Eq)]
     struct BorrowProbe {

@@ -31,6 +31,9 @@ pub const WIRE_FLAG_MUTATING: u32 = 1 << 4;
 pub const WIRE_FLAG_TCP_FALLBACK: u32 = 1 << 5;
 /// Header flag: upper 32 bits of `reserved` carry an explicit `HomeShardId` for Multi-Raft `Ns*` routing.
 pub const WIRE_FLAG_HAS_TARGET_SHARD: u32 = 1 << 6;
+/// Header flag: payload embeds a hardware RDMA `ibv_mr->rkey` and MUST be dispatched exclusively
+/// to `RdmaDualPdServer` (NEVER routed to software `TcpTransport::ExportedRmaRegistry`).
+pub const WIRE_FLAG_RDMA_RKEY: u32 = 1 << 7;
 
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
 pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;

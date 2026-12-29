@@ -17,15 +17,57 @@ use zulufs_common::{
     ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
     SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
 };
-use zulufs_io::AlignedBufferPool;
+use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, FixedBufSlice, HopChannel};
 
 use crate::coherence::{CoherenceBus, MutationOrigin};
-use crate::file_io::{write_chunk_with_enospc_fallback, write_chunk_with_enospc_fallback_inner};
+use crate::file_io::{
+    write_chunk_pinned_with_enospc_fallback, write_chunk_pinned_with_enospc_fallback_inner,
+    write_chunk_with_enospc_fallback, write_chunk_with_enospc_fallback_inner,
+};
 use crate::router_cache::RouterCache;
 use crate::session_agent::SessionAgent;
 
 /// Default maximum concurrent in-flight `2 MiB` sub-block pipeline flushes per writer.
 pub const DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS: usize = 4;
+
+/// Staging buffer for [`CheckpointWriter`] preferring zero-copy pinned `FixedBufMut` (`P1-3`).
+enum CkptActiveBuf {
+    Pinned { buf: FixedBufMut, len: usize },
+    Heap(Vec<u8>),
+    Empty,
+}
+
+impl CkptActiveBuf {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pinned { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+            Self::Empty => 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+enum CkptFlushBuf {
+    Pinned(FixedBufSlice),
+    Heap(Vec<u8>),
+}
+
+impl CkptFlushBuf {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pinned(s) => s.len(),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Double-buffered high-throughput `2 MiB` sub-block pipelined checkpoint writer.
 pub struct CheckpointWriter {
@@ -44,8 +86,8 @@ pub struct CheckpointWriter {
     chunk_locks: Arc<parking_lot::Mutex<HashMap<u32, Arc<AsyncRwLock<()>>>>>,
     inflight_sem: Arc<Semaphore>,
     tasks: JoinSet<Result<u64>>,
-    /// Active double-buffer staging incoming bytes up to `2 MiB` (`SUBBLOCK_SIZE_BYTES`).
-    active_buf: Vec<u8>,
+    /// Active double-buffer staging incoming bytes directly into a pinned `FixedBufMut` (`P1-3`).
+    active_buf: CkptActiveBuf,
     /// Logical file byte offset of `active_buf[0]`.
     buf_file_offset: u64,
     /// Total logical bytes written through this writer so far.
@@ -87,7 +129,7 @@ impl CheckpointWriter {
             chunk_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             inflight_sem: Arc::new(Semaphore::new(max_in_flight_subblocks.max(1))),
             tasks: JoinSet::new(),
-            active_buf: Vec::with_capacity(SUBBLOCK_SIZE_BYTES),
+            active_buf: CkptActiveBuf::Empty,
             buf_file_offset: 0,
             total_written: 0,
             reserved_chunks,
@@ -122,27 +164,50 @@ impl CheckpointWriter {
         Ok(())
     }
 
+    fn ensure_active_buf(&mut self) {
+        if matches!(self.active_buf, CkptActiveBuf::Empty) {
+            self.active_buf = match self.pool.alloc(HopChannel::ClientHop1, BufClass::Size2M) {
+                Ok(buf) => CkptActiveBuf::Pinned { buf, len: 0 },
+                Err(_) => CkptActiveBuf::Heap(Vec::with_capacity(SUBBLOCK_SIZE_BYTES)),
+            };
+        }
+    }
+
+    fn take_active_for_flush(&mut self) -> Result<CkptFlushBuf> {
+        let taken = std::mem::replace(&mut self.active_buf, CkptActiveBuf::Empty);
+        match taken {
+            CkptActiveBuf::Pinned { buf, len } => Ok(CkptFlushBuf::Pinned(buf.freeze_len(len)?)),
+            CkptActiveBuf::Heap(v) => Ok(CkptFlushBuf::Heap(v)),
+            CkptActiveBuf::Empty => Ok(CkptFlushBuf::Heap(Vec::new())),
+        }
+    }
+
     /// Appends `data` into the double-buffered `2 MiB` pipeline, dispatching full aligned `2 MiB`
     /// sub-blocks asynchronously into the concurrent CRAQ write pipeline (`<= max_in_flight_subblocks`).
     pub async fn write(&mut self, mut data: &[u8]) -> Result<()> {
         self.ensure_writable_and_healthy()?;
         while !data.is_empty() {
+            self.ensure_active_buf();
             // Limit `active_buf` to the end of the current `2 MiB` sub-block boundary so every
             // dispatched flush is strictly sub-block-aligned (maximizing disjoint CRAQ parallelism!).
             let cur_pos = self.buf_file_offset + self.active_buf.len() as u64;
             let sb_rem = SUBBLOCK_SIZE_BYTES - (cur_pos as usize % SUBBLOCK_SIZE_BYTES);
             let take = data.len().min(sb_rem);
-            self.active_buf.extend_from_slice(&data[..take]);
+            match &mut self.active_buf {
+                CkptActiveBuf::Pinned { buf, len } => {
+                    buf[*len..*len + take].copy_from_slice(&data[..take]);
+                    *len += take;
+                }
+                CkptActiveBuf::Heap(v) => v.extend_from_slice(&data[..take]),
+                CkptActiveBuf::Empty => unreachable!("initialized by ensure_active_buf"),
+            }
             data = &data[take..];
 
             let next_pos = self.buf_file_offset + self.active_buf.len() as u64;
             if (next_pos as usize).is_multiple_of(SUBBLOCK_SIZE_BYTES)
                 && !self.active_buf.is_empty()
             {
-                let flush_buf = std::mem::replace(
-                    &mut self.active_buf,
-                    Vec::with_capacity(SUBBLOCK_SIZE_BYTES),
-                );
+                let flush_buf = self.take_active_for_flush()?;
                 let flush_off = self.buf_file_offset;
                 if let Err(err) = self.dispatch_subblock(flush_off, flush_buf).await {
                     self.poisoned = true;
@@ -188,7 +253,7 @@ impl CheckpointWriter {
         Ok(())
     }
 
-    async fn dispatch_subblock(&mut self, file_offset: u64, buf: Vec<u8>) -> Result<()> {
+    async fn dispatch_subblock(&mut self, file_offset: u64, buf: CkptFlushBuf) -> Result<()> {
         self.ensure_writable_and_healthy()?;
         if buf.is_empty() {
             return Ok(());
@@ -235,10 +300,27 @@ impl CheckpointWriter {
                     let g = shared_meta.lock().await;
                     (g.0.clone(), g.1.clone())
                 };
-                let r = write_chunk_with_enospc_fallback_inner(
-                    &router, &pool, &mut attr, &mut fence, chunk_idx, chunk_off, &buf, false,
-                )
-                .await;
+                let r = match &buf {
+                    CkptFlushBuf::Pinned(slice) => {
+                        write_chunk_pinned_with_enospc_fallback_inner(
+                            &router,
+                            &pool,
+                            &mut attr,
+                            &mut fence,
+                            chunk_idx,
+                            chunk_off,
+                            slice.clone(),
+                            false,
+                        )
+                        .await
+                    }
+                    CkptFlushBuf::Heap(vec) => {
+                        write_chunk_with_enospc_fallback_inner(
+                            &router, &pool, &mut attr, &mut fence, chunk_idx, chunk_off, vec, false,
+                        )
+                        .await
+                    }
+                };
                 (r, attr, fence)
             };
 
@@ -254,10 +336,20 @@ impl CheckpointWriter {
                     let g = shared_meta.lock().await;
                     (g.0.clone(), g.1.clone())
                 };
-                let _ = write_chunk_with_enospc_fallback(
-                    &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, &buf,
-                )
-                .await?;
+                let _ = match buf {
+                    CkptFlushBuf::Pinned(slice) => {
+                        write_chunk_pinned_with_enospc_fallback(
+                            &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, slice,
+                        )
+                        .await?
+                    }
+                    CkptFlushBuf::Heap(vec) => {
+                        write_chunk_with_enospc_fallback(
+                            &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, &vec,
+                        )
+                        .await?
+                    }
+                };
                 let mut g = shared_meta.lock().await;
                 g.0.has_stripe_overrides |= a2.has_stripe_overrides;
                 if a2.truncate_seq > g.0.truncate_seq {
@@ -291,7 +383,7 @@ impl CheckpointWriter {
     pub async fn flush_chain(&mut self) -> Result<u64> {
         self.ensure_writable_and_healthy()?;
         if !self.active_buf.is_empty() {
-            let tail = std::mem::take(&mut self.active_buf);
+            let tail = self.take_active_for_flush()?;
             let off = self.buf_file_offset;
             let next_off = off + tail.len() as u64;
             if let Err(err) = self.dispatch_subblock(off, tail).await {

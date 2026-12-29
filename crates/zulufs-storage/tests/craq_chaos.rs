@@ -2245,3 +2245,145 @@ async fn craq_r4_predecessor_gap_delete_truncate_dup_phase2c_and_torn_multihop_h
         r.srv.shutdown();
     }
 }
+
+#[tokio::test]
+async fn craq_head_write_cancellation_leaves_no_abandoned_dirty_shadow_and_subsequent_write_commits()
+ {
+    let r1 = spawn_replica(1).await;
+    let r2 = spawn_replica(2).await;
+    let r3 = spawn_replica(3).await;
+    let all = [&r1, &r2, &r3];
+    let ct = build_chain_table(
+        1,
+        &all,
+        vec![(
+            ChainId(1),
+            ChainEpoch(1),
+            vec![TargetId(1), TargetId(2), TargetId(3)],
+            None,
+            false,
+        )],
+    );
+    install_table(&all, &ct);
+
+    let pool = Arc::new(
+        AlignedBufferPool::new(BufferPoolConfig {
+            super_region_bytes: 16 * 1024 * 1024,
+            super_region_count: 1,
+            num_cores: 2,
+            quotas: None,
+        })
+        .unwrap(),
+    );
+    let client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+
+    let chunk_id = ChunkId::new(InodeId::from_raw(77_701), 0);
+    let v1_data = vec![0x11u8; 96_000];
+    let v1_resp = rpc_write(
+        &client,
+        &pool,
+        r1.srv.endpoint(),
+        ChainId(1),
+        ChainEpoch(1),
+        chunk_id,
+        0,
+        &v1_data,
+        1,
+        0,
+    )
+    .await
+    .expect("initial v1 commit");
+    assert!(v1_resp.committed);
+
+    // Issue a Head write concurrently and cancel it rapidly via JoinHandle::abort().
+    let v2_cancelled = vec![0x22u8; 96_000];
+    let ep_head = r1.srv.endpoint().clone();
+    let c_cancel = client.clone();
+    let p_cancel = Arc::clone(&pool);
+    let cancel_handle = tokio::spawn(async move {
+        let _ = rpc_write(
+            &c_cancel,
+            &p_cancel,
+            &ep_head,
+            ChainId(1),
+            ChainEpoch(1),
+            chunk_id,
+            0,
+            &v2_cancelled,
+            1,
+            0,
+        )
+        .await;
+    });
+    tokio::task::yield_now().await;
+    cancel_handle.abort();
+    let _ = cancel_handle.await;
+
+    // Wait briefly for any in-flight cancelled Head request / reconciliation to settle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = r1.srv.target().probe_workers_liveness().await;
+
+    let head_dsh = r1
+        .srv
+        .target()
+        .meta_store()
+        .scan_dirty_shadows_for_chunk(&**r1.srv.target().kv(), ChainId(1), chunk_id)
+        .await
+        .expect("scan Head dsh");
+    assert!(
+        head_dsh.is_empty(),
+        "Head must not retain abandoned Dirty shadows after cancelled write: {head_dsh:?}"
+    );
+    let verify = r1.srv.target().verify_bitmaps_online().await.unwrap();
+    assert!(
+        verify.is_consistent(),
+        "Head bitmap mismatch after cancelled write: {:?}",
+        verify.mismatches
+    );
+
+    // Subsequent 3-replica write MUST commit cleanly across Head, Mid, and Tail.
+    let v3_data = vec![0x33u8; 96_000];
+    let v3_resp = rpc_write(
+        &client,
+        &pool,
+        r1.srv.endpoint(),
+        ChainId(1),
+        ChainEpoch(1),
+        chunk_id,
+        0,
+        &v3_data,
+        1,
+        0,
+    )
+    .await
+    .expect("subsequent 3-replica write after Head cancellation must commit cleanly");
+    assert!(v3_resp.committed);
+
+    for replica in &all {
+        let (rresp, bytes) = rpc_read(
+            &client,
+            &pool,
+            replica.srv.endpoint(),
+            ChainId(1),
+            ChainEpoch(1),
+            chunk_id,
+            0,
+            v3_data.len() as u32,
+            0,
+        )
+        .await
+        .expect("read from replica");
+        assert!(
+            rresp.committed_version >= v3_resp.version,
+            "replica {:?} version {:?} < {:?}",
+            replica.srv.target_id(),
+            rresp.committed_version,
+            v3_resp.version
+        );
+        assert_eq!(bytes, v3_data);
+    }
+
+    for r in &all {
+        r.srv.shutdown();
+    }
+}
