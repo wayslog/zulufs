@@ -1489,6 +1489,7 @@ async fn shared_pool_watermark_isolation_atomic_replace_rollback_and_mid_spill_t
             key: EphemeralKey::ChunkKv(make_key(142, 999)),
             data: bytes::Bytes::from(full_8m),
             expires_at_ms: 0,
+            ttl_ms: None,
         })
         .await
         .expect("full 8MiB Slot2M64M write must succeed with 0 leaked units");
@@ -1524,6 +1525,7 @@ async fn slot2m64m_write_ephemeral_and_drain_cancel_never_leak_2mib_units() {
                 key,
                 data: payload_4m.clone(),
                 expires_at_ms: 0,
+                ttl_ms: None,
             }),
         )
         .await;
@@ -1555,6 +1557,7 @@ async fn slot2m64m_write_ephemeral_and_drain_cancel_never_leak_2mib_units() {
             key: full_key,
             data: full_8m.clone(),
             expires_at_ms: 0,
+            ttl_ms: None,
         })
         .await
         .expect("full-capacity 8 MiB Slot2M64M allocation must succeed with 0 leaked units");
@@ -2022,4 +2025,360 @@ async fn shared_pool_single_admin_bg_page_cancel_and_concurrent_spill_safety() {
         ),
         "expected BufferPoolExhausted(admin_bg), got {zero_err:?}"
     );
+}
+
+/// Regression test: foreground bypass writes with `ttl_ms` shorter than the NVMe staging-buffer
+/// wait must anchor expiration at post-I/O publication (never born expired), while background
+/// watermark spills preserve the original DRAM publication deadline.
+#[tokio::test]
+async fn foreground_bypass_ttl_anchors_at_publication_while_bg_spill_preserves_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = StorageTargetConfig::miniaturized_for_test(dir.path());
+    cfg.direct_io = false;
+    cfg.ephemeral_segment_bytes = 16 * 1024 * 1024;
+    cfg.buffer_pool_config = BufferPoolConfig {
+        super_region_bytes: 16 * 1024 * 1024,
+        super_region_count: 1,
+        num_cores: 1,
+        quotas: Some(ChannelQuotas {
+            client_hop1_pages: 3, // 2 for ring + 1 external hold
+            chain_hop2_pages: 1,
+            tail_hop3_pages: 1,
+            read_staging_pages: 2,
+            admin_bg_pages: 1,
+        }),
+    };
+    let target = Arc::new(
+        StorageTarget::open_with_kv(
+            cfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().expect("driver"),
+        )
+        .await
+        .expect("open target"),
+    );
+    let mut ring_cfg = Tier0DramRingConfig::miniaturized_for_test(4 * 1024 * 1024);
+    ring_cfg.pool_num_cores = 1;
+    ring_cfg.max_block_bytes = 2 * 1024 * 1024;
+    ring_cfg.high_watermark_pct = 80;
+    ring_cfg.low_watermark_pct = 50;
+    let ring = Arc::new(
+        Tier0DramRing::with_pool(ring_cfg, target.pool().clone(), HopChannel::ClientHop1)
+            .expect("shared ring"),
+    );
+
+    let _ext_hop1 = target
+        .pool()
+        .alloc(HopChannel::ClientHop1, zulufs_io::BufClass::Size2M)
+        .expect("hold external ClientHop1 page");
+
+    // Pin both 2 MiB DRAM slots so foreground puts deterministically bypass to NVMe.
+    let anchor1 = make_key(240, 1);
+    let anchor2 = make_key(240, 2);
+    assert!(
+        ring.put_or_spill(&target, anchor1, &vec![0x11u8; 2 * 1024 * 1024])
+            .await
+            .expect("fill slot 1")
+            .stored_in_dram
+    );
+    assert!(
+        ring.put_or_spill(&target, anchor2, &vec![0x22u8; 2 * 1024 * 1024])
+            .await
+            .expect("fill slot 2")
+            .stored_in_dram
+    );
+    let pin1 = match ring.get_pinned_or_spill(&target, anchor1).await.unwrap() {
+        Tier0GetOutcome::DramHit(p) => p,
+        other => panic!("expected DramHit for anchor1, got {other:?}"),
+    };
+    let pin2 = match ring.get_pinned_or_spill(&target, anchor2).await.unwrap() {
+        Tier0GetOutcome::DramHit(p) => p,
+        other => panic!("expected DramHit for anchor2, got {other:?}"),
+    };
+
+    // 1. `< 2 MiB` (40 KiB Fifo4K) foreground bypass with 400 ms TTL delayed 550 ms on AdminBg.
+    let k_fifo = make_key(240, 10);
+    let v_fifo = vec![0x33u8; 40_960];
+    let held_fifo = target
+        .pool()
+        .alloc(HopChannel::AdminBg, zulufs_io::BufClass::Size2M)
+        .expect("hold AdminBg for fifo bypass");
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        drop(held_fifo);
+    });
+    let t0 = std::time::Instant::now();
+    let out_fifo = ring
+        .put_or_spill_with_ttl(&target, k_fifo, &v_fifo, Some(400))
+        .await
+        .expect("fifo bypass put");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(450),
+        "expected fifo bypass to wait on AdminBg staging past TTL, waited {:?}",
+        t0.elapsed()
+    );
+    releaser.await.expect("fifo releaser");
+    assert!(!out_fifo.stored_in_dram);
+    assert_eq!(out_fifo.effective_ttl_ms, Some(400));
+    match ring.get_pinned_or_spill(&target, k_fifo).await.unwrap() {
+        Tier0GetOutcome::SpillHit { data, .. } => assert_eq!(data.as_ref(), v_fifo.as_slice()),
+        other => panic!("freshly published fifo bypass must not be born expired: {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(480)).await;
+    assert!(matches!(
+        ring.get_pinned_or_spill(&target, k_fifo).await.unwrap(),
+        Tier0GetOutcome::Miss
+    ));
+
+    // 2. `2 MiB` (Slot2M64M) foreground bypass with 400 ms TTL delayed 550 ms on AdminBg.
+    let k_large = make_key(240, 11);
+    let v_large = vec![0x44u8; 2 * 1024 * 1024];
+    let held_large = target
+        .pool()
+        .alloc(HopChannel::AdminBg, zulufs_io::BufClass::Size2M)
+        .expect("hold AdminBg for large bypass");
+    let releaser2 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        drop(held_large);
+    });
+    let t1 = std::time::Instant::now();
+    let out_large = ring
+        .put_or_spill_with_ttl(&target, k_large, &v_large, Some(400))
+        .await
+        .expect("large bypass put");
+    assert!(
+        t1.elapsed() >= Duration::from_millis(450),
+        "expected large bypass to wait on AdminBg staging past TTL, waited {:?}",
+        t1.elapsed()
+    );
+    releaser2.await.expect("large releaser");
+    assert!(!out_large.stored_in_dram);
+    assert_eq!(out_large.effective_ttl_ms, Some(400));
+    match ring.get_pinned_or_spill(&target, k_large).await.unwrap() {
+        Tier0GetOutcome::SpillHit { data, .. } => assert_eq!(data.as_ref(), v_large.as_slice()),
+        other => panic!("freshly published large bypass must not be born expired: {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(480)).await;
+    assert!(matches!(
+        ring.get_pinned_or_spill(&target, k_large).await.unwrap(),
+        Tier0GetOutcome::Miss
+    ));
+
+    // 3. Background spill control: an already-published DRAM entry with 200 ms TTL delayed
+    //    350 ms on AdminBg during `drain_watermark_once` must NOT have its deadline extended.
+    drop(pin1);
+    drop(pin2);
+    let _ = ring.delete(&target, anchor1).await.unwrap();
+    let _ = ring.delete(&target, anchor2).await.unwrap();
+    let _ = ring.delete(&target, k_fifo).await.unwrap();
+    let _ = ring.delete(&target, k_large).await.unwrap();
+
+    let k_bg_ttl = make_key(240, 20);
+    let k_bg_live = make_key(240, 21);
+    assert!(
+        ring.put_or_spill_with_ttl(&target, k_bg_ttl, &vec![0x55u8; 2 * 1024 * 1024], Some(200))
+            .await
+            .expect("put bg ttl")
+            .stored_in_dram
+    );
+    assert!(
+        ring.put_or_spill(&target, k_bg_live, &vec![0x66u8; 2 * 1024 * 1024])
+            .await
+            .expect("put bg live")
+            .stored_in_dram
+    );
+    let held_bg = target
+        .pool()
+        .alloc(HopChannel::AdminBg, zulufs_io::BufClass::Size2M)
+        .expect("hold AdminBg for bg spill");
+    let releaser3 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        drop(held_bg);
+    });
+    let t2 = std::time::Instant::now();
+    let spilled = ring
+        .drain_watermark_once(&target, true)
+        .await
+        .expect("drain watermark");
+    assert!(
+        t2.elapsed() >= Duration::from_millis(250),
+        "expected bg spill to block on AdminBg staging past TTL, waited {:?}",
+        t2.elapsed()
+    );
+    releaser3.await.expect("bg releaser");
+    assert_eq!(spilled, 0);
+    assert_eq!(
+        ring.stats().live_spill_entries,
+        0,
+        "expired bg spill must not be published into spill_index with extended TTL"
+    );
+    assert!(matches!(
+        ring.get_pinned_or_spill(&target, k_bg_ttl).await.unwrap(),
+        Tier0GetOutcome::Miss
+    ));
+    assert!(matches!(
+        ring.get_pinned_or_spill(&target, k_bg_live).await.unwrap(),
+        Tier0GetOutcome::DramHit(_)
+    ));
+}
+
+/// Regression test: `drain_watermark_once` drains expired entries incrementally via `dram_ttl_heap`
+/// without full-ring scans, bounds pinned expired skips per iteration (`> 8` pinned expired keys),
+/// spills live victims cleanly to `<= 60%`, and drops the formerly-pinned expired keys with zero
+/// extra NVMe writes once unpinned.
+#[tokio::test]
+async fn watermark_drain_incremental_ttl_heap_avoids_full_ring_scans_and_handles_pinned_expired() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tcfg = StorageTargetConfig::miniaturized_for_test(dir.path());
+    tcfg.direct_io = false;
+    tcfg.ephemeral_segment_bytes = 32 * 1024 * 1024;
+    let target = Arc::new(
+        StorageTarget::open_with_kv(
+            tcfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().expect("driver"),
+        )
+        .await
+        .expect("open target"),
+    );
+
+    let mut cfg = Tier0DramRingConfig::miniaturized_for_test(20 * 1024 * 1024);
+    cfg.high_watermark_pct = 80;
+    cfg.low_watermark_pct = 60;
+    let ring = Arc::new(Tier0DramRing::try_new(cfg).expect("ring"));
+
+    // 256 non-TTL 48 KiB blocks (Size64K reserved = 16 MiB).
+    let non_ttl_payload = vec![0xAAu8; 48 * 1024];
+    for i in 0..256u128 {
+        let out = ring
+            .put_or_spill(&target, make_key(250, i), &non_ttl_payload)
+            .await
+            .expect("put non-ttl");
+        assert!(out.stored_in_dram);
+    }
+
+    // 10 unpinned short-TTL blocks + 10 pinned short-TTL blocks (> MAX_LOOP_PINNED_EXPIRED_SKIPS=8).
+    let short_payload = vec![0xBBu8; 48 * 1024];
+    let mut unpinned_expired_keys = Vec::new();
+    for i in 0..10u128 {
+        let k = make_key(251, i);
+        assert!(
+            ring.put_or_spill_with_ttl(&target, k, &short_payload, Some(150))
+                .await
+                .expect("put unpinned short ttl")
+                .stored_in_dram
+        );
+        unpinned_expired_keys.push(k);
+    }
+    let mut pinned_expired_keys = Vec::new();
+    let mut pins = Vec::new();
+    for i in 0..10u128 {
+        let k = make_key(252, i);
+        assert!(
+            ring.put_or_spill_with_ttl(&target, k, &short_payload, Some(150))
+                .await
+                .expect("put pinned short ttl")
+                .stored_in_dram
+        );
+        match ring.get_pinned_or_spill(&target, k).await.unwrap() {
+            Tier0GetOutcome::DramHit(p) => pins.push(p),
+            other => panic!("expected DramHit to pin key {i}, got {other:?}"),
+        }
+        pinned_expired_keys.push(k);
+    }
+
+    // 16 long-TTL blocks.
+    let long_payload = vec![0xCCu8; 48 * 1024];
+    for i in 0..16u128 {
+        assert!(
+            ring.put_or_spill_with_ttl(&target, make_key(253, i), &long_payload, Some(30_000))
+                .await
+                .expect("put long ttl")
+                .stored_in_dram
+        );
+    }
+
+    // Wait for all 20 short-TTL entries to expire.
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let drops_before = ring.stats().ttl_dram_drops;
+    let writes_before = target.metrics().await.ephemeral_writes;
+
+    let spilled = ring
+        .drain_watermark_once(&target, true)
+        .await
+        .expect("drain watermark");
+    let stats_after = ring.stats();
+    assert_eq!(
+        stats_after.ttl_dram_drops - drops_before,
+        10,
+        "only the 10 unpinned expired entries should drop while 10 remain DMA-pinned"
+    );
+    assert!(spilled > 0, "expected live warm victims to spill to <= 60%");
+    assert_eq!(
+        target.metrics().await.ephemeral_writes - writes_before,
+        spilled as u64,
+        "expired entries must never incur NVMe spill writes"
+    );
+    assert!(
+        stats_after.used_dram_bytes * 100 <= 20 * 1024 * 1024 * 60,
+        "expected DRAM usage <= 60%, got {} / {}",
+        stats_after.used_dram_bytes,
+        stats_after.capacity_bytes
+    );
+    assert_eq!(stats_after.active_pinned_slots, 10);
+
+    // Unpinned expired keys are Miss; sample live non-TTL and long-TTL keys remain readable.
+    for k in unpinned_expired_keys {
+        assert!(matches!(
+            ring.get_pinned_or_spill(&target, k).await.unwrap(),
+            Tier0GetOutcome::Miss
+        ));
+    }
+    match ring
+        .get_pinned_or_spill(&target, make_key(250, 0))
+        .await
+        .unwrap()
+    {
+        Tier0GetOutcome::DramHit(p) => {
+            assert_eq!(p.as_contiguous_slice().unwrap(), non_ttl_payload.as_slice());
+        }
+        Tier0GetOutcome::SpillHit { data, .. } => {
+            assert_eq!(data.as_ref(), non_ttl_payload.as_slice());
+        }
+        Tier0GetOutcome::Miss => panic!("live non-TTL block lost during drain"),
+    }
+    match ring
+        .get_pinned_or_spill(&target, make_key(253, 0))
+        .await
+        .unwrap()
+    {
+        Tier0GetOutcome::DramHit(p) => {
+            assert_eq!(p.as_contiguous_slice().unwrap(), long_payload.as_slice());
+        }
+        Tier0GetOutcome::SpillHit { data, .. } => {
+            assert_eq!(data.as_ref(), long_payload.as_slice());
+        }
+        Tier0GetOutcome::Miss => panic!("live long-TTL block lost during drain"),
+    }
+
+    // Release DMA pins and drain again: all 10 formerly-pinned expired keys drop with 0 NVMe writes.
+    let writes_mid = target.metrics().await.ephemeral_writes;
+    drop(pins);
+    let spilled2 = ring
+        .drain_watermark_once(&target, true)
+        .await
+        .expect("second drain after unpin");
+    assert_eq!(spilled2, 0);
+    assert_eq!(
+        target.metrics().await.ephemeral_writes,
+        writes_mid,
+        "unpinned expired entries must drop in RAM with 0 extra NVMe writes"
+    );
+    assert_eq!(ring.stats().ttl_dram_drops - drops_before, 20);
+    for k in pinned_expired_keys {
+        assert!(matches!(
+            ring.get_pinned_or_spill(&target, k).await.unwrap(),
+            Tier0GetOutcome::Miss
+        ));
+    }
 }

@@ -404,10 +404,16 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             req.data.len()
         )));
     }
+    if req.ttl_ms == Some(0) {
+        return Err(ZulufsError::InvalidArgument(
+            "ephemeral write ttl_ms must be > 0".to_owned(),
+        ));
+    }
 
     let digest = ephemeral_block_xxh3_64(&req.data);
-    // Drop already-expired ephemeral blocks without incurring SSD flash writes.
-    if is_ephemeral_expired(req.expires_at_ms, monotonic_now_ms()) {
+    // Drop already-expired ephemeral blocks without incurring SSD flash writes (only applies to
+    // absolute deadlines such as background spills of already-published DRAM entries).
+    if req.ttl_ms.is_none() && is_ephemeral_expired(req.expires_at_ms, monotonic_now_ms()) {
         {
             let mut st = slice.state.lock().await;
             st.ephemeral_ring.remove_entry(&req.key);
@@ -422,6 +428,7 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             physical_offset: 0,
             byte_len: req.data.len() as u32,
             xxh3_64_digest: digest,
+            expires_at_ms: req.expires_at_ms,
             nvme_token: None,
             evicted_keys: Vec::new(),
         });
@@ -447,33 +454,6 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
         file.write_fixed(slot.physical_offset, &wslice, aligned_len)
             .await?;
 
-        let entry = EphemeralEntryMeta::Fifo4K {
-            segment_id: slot.segment_id,
-            ring_generation_block: slot.ring_generation_block,
-            physical_offset: slot.physical_offset,
-            byte_len: req.data.len() as u32,
-            block_count_4k: slot.block_count_4k,
-            xxh3_64_digest: digest,
-            expires_at_ms: req.expires_at_ms,
-        };
-
-        let installed = {
-            let mut st = slice.state.lock().await;
-            let ok = st.ephemeral_ring.record_entry(req.key, entry.clone());
-            if ok {
-                // Re-remove any concurrent `Slot2M64M` entry installed while `write_fixed` was
-                // awaiting so ring wrap can never resurrect stale large-tier data (`R3 P1-2`).
-                let _ = st.ephemeral_large_alloc.remove(&req.key);
-            }
-            ok
-        };
-        if installed {
-            // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
-            shared
-                .meta_store
-                .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
-                .await?;
-        }
         for &(ev_key, _) in &evicted {
             if ev_key != req.key {
                 let _ = shared
@@ -481,6 +461,36 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
                     .delete_ephemeral_meta(&*shared.kv, &ev_key)
                     .await;
             }
+        }
+
+        let (installed, entry, expires_at_ms) = {
+            let mut st = slice.state.lock().await;
+            let expires_at_ms = req.ttl_ms.map_or(req.expires_at_ms, |ms| {
+                monotonic_now_ms().saturating_add(ms)
+            });
+            let entry = EphemeralEntryMeta::Fifo4K {
+                segment_id: slot.segment_id,
+                ring_generation_block: slot.ring_generation_block,
+                physical_offset: slot.physical_offset,
+                byte_len: req.data.len() as u32,
+                block_count_4k: slot.block_count_4k,
+                xxh3_64_digest: digest,
+                expires_at_ms,
+            };
+            let ok = st.ephemeral_ring.record_entry(req.key, entry.clone());
+            if ok {
+                // Re-remove any concurrent `Slot2M64M` entry installed while `write_fixed` was
+                // awaiting so ring wrap can never resurrect stale large-tier data (`R3 P1-2`).
+                let _ = st.ephemeral_large_alloc.remove(&req.key);
+            }
+            (ok, entry, expires_at_ms)
+        };
+        if installed {
+            // WAL-bypass `ephemeral_meta` CF write (`0` WAL writes, `O(1)` `truncate_cf` on startup).
+            shared
+                .meta_store
+                .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+                .await?;
         }
         shared
             .counters
@@ -492,6 +502,7 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
             physical_offset: slot.physical_offset,
             byte_len: entry.byte_len(),
             xxh3_64_digest: digest,
+            expires_at_ms,
             nvme_token: installed.then_some(
                 crate::engine::slot_allocator::EphemeralFifoRing::token_for_gen(
                     slot.ring_generation_block,
@@ -561,24 +572,6 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
         return Err(err);
     }
 
-    let (entry, nvme_token) = {
-        let mut st = slice.state.lock().await;
-        let extents = std::mem::take(&mut reserve_guard.extents);
-        let _ = st.ephemeral_ring.remove_entry(&req.key);
-        st.ephemeral_large_alloc.commit_entry(
-            req.key,
-            seg_id,
-            extents,
-            req.data.len(),
-            digest,
-            req.expires_at_ms,
-        )
-    };
-
-    shared
-        .meta_store
-        .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
-        .await?;
     for &(ev_key, _) in &evicted {
         if ev_key != req.key {
             let _ = shared
@@ -587,6 +580,29 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
                 .await;
         }
     }
+
+    let (entry, nvme_token, expires_at_ms) = {
+        let mut st = slice.state.lock().await;
+        let extents = std::mem::take(&mut reserve_guard.extents);
+        let _ = st.ephemeral_ring.remove_entry(&req.key);
+        let expires_at_ms = req.ttl_ms.map_or(req.expires_at_ms, |ms| {
+            monotonic_now_ms().saturating_add(ms)
+        });
+        let (entry, nvme_token) = st.ephemeral_large_alloc.commit_entry(
+            req.key,
+            seg_id,
+            extents,
+            req.data.len(),
+            digest,
+            expires_at_ms,
+        );
+        (entry, nvme_token, expires_at_ms)
+    };
+
+    shared
+        .meta_store
+        .put_ephemeral_meta(&*shared.kv, &req.key, &entry)
+        .await?;
     shared
         .counters
         .ephemeral_writes
@@ -597,6 +613,7 @@ pub(crate) async fn write_ephemeral<K: KvEngine>(
         physical_offset: first_off,
         byte_len: entry.byte_len(),
         xxh3_64_digest: digest,
+        expires_at_ms,
         nvme_token: Some(nvme_token),
         evicted_keys: evicted,
     })

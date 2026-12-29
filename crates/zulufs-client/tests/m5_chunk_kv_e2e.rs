@@ -1373,11 +1373,84 @@ async fn concurrent_large_chunk_kv_puts_enforce_busy_admission_without_cannibali
         "sustained Busy spillover must NOT blacklist the healthy primary target"
     );
     let got_spill = kv_fast_spill
-        .get_chunk(spill_key, spill_payload.len(), 2)
+        .get_chunk(spill_key, spill_payload.len(), 1)
         .await
-        .expect("get spilled key")
-        .expect("key must be readable from secondary HRW target");
+        .expect("get spilled key with replicas=1")
+        .expect("key must be readable from secondary HRW target with replicas=1");
     assert_eq!(got_spill.as_ref(), spill_payload.as_slice());
+
+    let mut spill_dst = vec![0u8; spill_payload.len()];
+    let got_spill_len = kv_fast_spill
+        .get_chunk_into(spill_key, &mut spill_dst, 1)
+        .await
+        .expect("get_chunk_into spilled key with replicas=1")
+        .expect("get_chunk_into must hit secondary HRW target with replicas=1");
+    assert_eq!(got_spill_len, spill_payload.len());
+    assert_eq!(spill_dst.as_slice(), spill_payload.as_slice());
+
+    let batch_spill = kv_fast_spill
+        .batch_get_chunks(&[spill_key], spill_payload.len(), 1)
+        .await
+        .expect("batch_get_chunks spilled key with replicas=1");
+    assert_eq!(batch_spill.len(), 1);
+    assert_eq!(batch_spill[0].as_deref(), Some(spill_payload.as_slice()));
+
+    // Verify inline (`<= 64 KiB`) `batch_get_chunks` and `delete_chunk` also cover secondary
+    // spillover targets when called with `replicas = 1` (primary absent).
+    let inline_spill_key = ChunkKvKey::new(KvNamespaceId(92), ModelLayoutSalt(3), 3002);
+    let inline_ordered = kv_fast_spill.select_healthy_targets(&inline_spill_key, 2);
+    let secondary_tid = inline_ordered[1].0;
+    let secondary_srv = if secondary_tid == TargetId(2) {
+        &srv2
+    } else {
+        &srv
+    };
+    let inline_payload = vec![0x5Du8; 40_960];
+    secondary_srv
+        .dram_ring()
+        .put_or_spill(secondary_srv.target(), inline_spill_key, &inline_payload)
+        .await
+        .expect("seed inline spillover block on secondary target");
+    let inline_batch = kv_fast_spill
+        .batch_get_chunks(&[inline_spill_key], 64 * 1024, 1)
+        .await
+        .expect("inline batch_get_chunks with replicas=1");
+    assert_eq!(inline_batch.len(), 1);
+    assert_eq!(inline_batch[0].as_deref(), Some(inline_payload.as_slice()));
+    assert!(
+        kv_fast_spill
+            .delete_chunk(inline_spill_key, 1)
+            .await
+            .expect("delete inline spillover block with replicas=1")
+    );
+    assert!(
+        kv_fast_spill
+            .get_chunk(inline_spill_key, 64 * 1024, 2)
+            .await
+            .expect("verify inline spillover deleted")
+            .is_none()
+    );
+
+    assert!(
+        kv_fast_spill
+            .delete_chunk(spill_key, 1)
+            .await
+            .expect("delete spilled key with replicas=1")
+    );
+    assert!(
+        kv_fast_spill
+            .get_chunk(spill_key, spill_payload.len(), 1)
+            .await
+            .expect("get deleted spilled key with replicas=1")
+            .is_none()
+    );
+    assert!(
+        kv_fast_spill
+            .get_chunk(spill_key, spill_payload.len(), 2)
+            .await
+            .expect("get deleted spilled key with replicas=2")
+            .is_none()
+    );
 
     client.shutdown();
     srv2.shutdown();

@@ -37,6 +37,16 @@ const MAX_BATCH_ITEMS_PER_RPC: usize = 256;
 const WINDOW0_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const WINDOW0_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(8);
 const DEFAULT_WINDOW0_BUSY_MAX_WAIT: Duration = Duration::from_secs(5);
+/// Extra healthy HRW spillover candidates beyond `K = replicas.clamp(1, 3)` tried when a primary
+/// target is transiently `Busy` or exhausted without tripping its circuit breaker. Shared
+/// uniformly across puts, reads, batch reads, and deletes so any client can read or delete a
+/// spilled-over block using the same `replicas` setting.
+const SPILLOVER_CANDIDATE_EXTRA: usize = 2;
+
+#[inline]
+fn hrw_candidate_limit(replicas: u8) -> usize {
+    usize::from(replicas.clamp(1, 3)).saturating_add(SPILLOVER_CANDIDATE_EXTRA)
+}
 
 /// Monotonic per-put multi-window RMA stream identifier preventing concurrent multi-window puts
 /// for the same key from colliding in `StorageRpcServer::chunk_kv_staging` (`R2 P0-1`).
@@ -199,7 +209,7 @@ impl ChunkKvClient {
             ));
         }
         let target_k = usize::from(replicas.clamp(1, 3));
-        let candidates = self.select_healthy_targets(&key, target_k.saturating_add(2));
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
         if candidates.is_empty() {
             return Ok(0);
         }
@@ -224,15 +234,15 @@ impl ChunkKvClient {
     }
 
     /// Reads `key` directly into `dst`, probing up to `K = replicas.clamp(1, 3)` healthy HRW
-    /// targets with instant fallback and returning `Ok(None)` (`CacheMiss`) on miss or outage.
+    /// targets plus spillover candidates with instant fallback and returning `Ok(None)`
+    /// (`CacheMiss`) on miss or outage.
     pub async fn get_chunk_into(
         &self,
         key: ChunkKvKey,
         dst: &mut [u8],
         replicas: u8,
     ) -> Result<Option<usize>> {
-        let target_k = usize::from(replicas.clamp(1, 3));
-        let candidates = self.select_healthy_targets(&key, target_k);
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
         for (tid, ep) in candidates {
             match self.get_from_target(&ep, key, dst.len()).await {
                 Ok(Some(bytes)) => {
@@ -286,9 +296,23 @@ impl ChunkKvClient {
         replicas: u8,
         skip_oversized: bool,
     ) -> Result<Option<Bytes>> {
-        let target_k = usize::from(replicas.clamp(1, 3));
-        let candidates = self.select_healthy_targets(&key, target_k);
+        self.get_chunk_with_policy_skipping(key, max_len, replicas, skip_oversized, None)
+            .await
+    }
+
+    async fn get_chunk_with_policy_skipping(
+        &self,
+        key: ChunkKvKey,
+        max_len: usize,
+        replicas: u8,
+        skip_oversized: bool,
+        skip_target: Option<TargetId>,
+    ) -> Result<Option<Bytes>> {
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
         for (tid, ep) in candidates {
+            if skip_target == Some(tid) {
+                continue;
+            }
             match self
                 .get_from_target_with_policy(&ep, key, max_len, skip_oversized)
                 .await
@@ -306,27 +330,29 @@ impl ChunkKvClient {
         Ok(None)
     }
 
-    /// Batched `Chunk KV` lookup grouping keys by primary healthy HRW target, with replica fallback.
+    /// Batched `Chunk KV` lookup grouping keys by primary healthy HRW target, with replica and
+    /// non-tripping spillover fallback.
     pub async fn batch_get_chunks(
         &self,
         keys: &[ChunkKvKey],
         max_item_len: usize,
         replicas: u8,
     ) -> Result<Vec<Option<Bytes>>> {
-        let target_k = usize::from(replicas.clamp(1, 3));
+        type BatchGetItem = (usize, ChunkKvKey, bool);
+        let candidate_limit = hrw_candidate_limit(replicas);
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
-        let mut grouped: HashMap<TargetId, (EndpointAddr, Vec<(usize, ChunkKvKey)>)> =
-            HashMap::new();
-        let mut fallback_indices: Vec<usize> = Vec::new();
+        let mut grouped: HashMap<TargetId, (EndpointAddr, Vec<BatchGetItem>)> = HashMap::new();
+        let mut fallback_indices: Vec<(usize, TargetId)> = Vec::new();
 
         for (idx, &key) in keys.iter().enumerate() {
-            let candidates = self.select_healthy_targets(&key, target_k);
+            let candidates = self.select_healthy_targets(&key, candidate_limit);
+            let has_fallback = candidates.len() > 1;
             if let Some((tid, ep)) = candidates.into_iter().next() {
                 grouped
                     .entry(tid)
                     .or_insert_with(|| (ep, Vec::new()))
                     .1
-                    .push((idx, key));
+                    .push((idx, key, has_fallback));
             }
         }
 
@@ -337,15 +363,18 @@ impl ChunkKvClient {
                 let mut target_failed = false;
                 for chunk in batch_items.chunks(max_per_rpc) {
                     if target_failed {
-                        if target_k > 1 {
-                            fallback_indices.extend(chunk.iter().map(|&(idx, _)| idx));
-                        }
+                        fallback_indices.extend(
+                            chunk
+                                .iter()
+                                .filter(|&&(_, _, has_fallback)| has_fallback)
+                                .map(|&(idx, _, _)| (idx, tid)),
+                        );
                         continue;
                     }
                     let req = ChunkKvBatchGetReq {
                         items: chunk
                             .iter()
-                            .map(|&(_, key)| ChunkKvBatchGetItemReq {
+                            .map(|&(_, key, _)| ChunkKvBatchGetItemReq {
                                 key,
                                 rma_window: None,
                             })
@@ -361,7 +390,9 @@ impl ChunkKvClient {
                         .await
                     {
                         Ok(resp) if resp.items.len() == chunk.len() => {
-                            for (&(idx, key), item_resp) in chunk.iter().zip(resp.items) {
+                            for (&(idx, key, has_fallback), item_resp) in
+                                chunk.iter().zip(resp.items)
+                            {
                                 if item_resp.hit {
                                     if let Some(inline) = item_resp.inline_data {
                                         if inline.len() <= max_item_len {
@@ -376,29 +407,35 @@ impl ChunkKvClient {
                                     }
                                     // Oversized stored value (`byte_len > max_item_len`): skip cleanly
                                     // without tripping circuit breaker or overflowing USRBIO slabs.
-                                } else if target_k > 1 {
-                                    fallback_indices.push(idx);
+                                } else if has_fallback {
+                                    fallback_indices.push((idx, tid));
                                 }
                             }
                         }
                         Err(e @ ZulufsError::InvalidArgument(_)) => return Err(e),
                         Err(ZulufsError::Busy(_) | ZulufsError::BufferPoolExhausted { .. }) => {
-                            if target_k > 1 {
-                                fallback_indices.extend(chunk.iter().map(|&(idx, _)| idx));
-                            }
+                            fallback_indices.extend(
+                                chunk
+                                    .iter()
+                                    .filter(|&&(_, _, has_fallback)| has_fallback)
+                                    .map(|&(idx, _, _)| (idx, tid)),
+                            );
                         }
                         _ => {
                             self.trip_target(tid);
                             target_failed = true;
-                            if target_k > 1 {
-                                fallback_indices.extend(chunk.iter().map(|&(idx, _)| idx));
-                            }
+                            fallback_indices.extend(
+                                chunk
+                                    .iter()
+                                    .filter(|&&(_, _, has_fallback)| has_fallback)
+                                    .map(|&(idx, _, _)| (idx, tid)),
+                            );
                         }
                     }
                 }
             } else {
                 // Large items (`> 64 KiB`) use per-item RMA windows via `get_chunk_skip_oversized` (`R2 P2-1`).
-                for (idx, key) in batch_items {
+                for (idx, key, _) in batch_items {
                     results[idx] = self
                         .get_chunk_skip_oversized(key, max_item_len, replicas)
                         .await?;
@@ -406,10 +443,16 @@ impl ChunkKvClient {
             }
         }
 
-        for idx in fallback_indices {
+        for (idx, tried_tid) in fallback_indices {
             if results[idx].is_none() {
                 results[idx] = self
-                    .get_chunk_skip_oversized(keys[idx], max_item_len, replicas)
+                    .get_chunk_with_policy_skipping(
+                        keys[idx],
+                        max_item_len,
+                        replicas,
+                        true,
+                        Some(tried_tid),
+                    )
                     .await?;
             }
         }
@@ -417,10 +460,10 @@ impl ChunkKvClient {
         Ok(results)
     }
 
-    /// Deletes `key` across up to `K = replicas.clamp(1, 3)` healthy HRW targets.
+    /// Deletes `key` across up to `K = replicas.clamp(1, 3)` healthy HRW targets plus spillover
+    /// candidates so non-tripping spillover writes are also removed.
     pub async fn delete_chunk(&self, key: ChunkKvKey, replicas: u8) -> Result<bool> {
-        let target_k = usize::from(replicas.clamp(1, 3));
-        let candidates = self.select_healthy_targets(&key, target_k);
+        let candidates = self.select_healthy_targets(&key, hrw_candidate_limit(replicas));
         let mut any_existed = false;
         for (tid, ep) in candidates {
             let req = ChunkKvDeleteReq { key };

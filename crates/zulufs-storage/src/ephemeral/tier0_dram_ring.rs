@@ -3,7 +3,8 @@
 //! (`active_dma_pins`), high-watermark (`80%`) asynchronous background NVMe spilling, exact
 //! O(active-spills) anti-ABA spill guards, and per-entry `ttl_ms` expiration (`ADR-0005`).
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -38,6 +39,9 @@ pub const DEFAULT_TIER0_LOW_WATERMARK_PCT: u8 = 60;
 pub const DEFAULT_TIER0_BG_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 /// Power-of-two number of per-key async NVMe mutation lock stripes (never touched on DRAM hot path).
 const NVME_KEY_LOCK_STRIPES: usize = 256;
+/// Upper bound on pinned/spilling expired heap entries temporarily skipped per victim
+/// iteration in `drain_watermark_once` so pinned expired entries cannot cause O(P × V) lock work.
+const MAX_LOOP_PINNED_EXPIRED_SKIPS: usize = 8;
 
 /// Configuration for [`Tier0DramRing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +372,12 @@ struct RingInner {
     used_reserved_bytes: usize,
     /// Spilled NVMe keys mapped to `(spill_seq, expires_at_ms, nvme_token)` (`expires_at_ms == 0` = no expiry).
     spill_index: HashMap<ChunkKvKey, SpillIndexEntry>,
+    /// Lazy min-heap of TTL-bearing DRAM entries `(expires_at_ms, entry_id, key)` (`expires_at_ms != 0`).
+    dram_ttl_heap: BinaryHeap<Reverse<(u64, u64, ChunkKvKey)>>,
+    live_dram_ttl_entries: usize,
+    /// Lazy min-heap of TTL-bearing spilled entries `(expires_at_ms, spill_seq, key)` (`expires_at_ms != 0`).
+    spill_ttl_heap: BinaryHeap<Reverse<(u64, u64, ChunkKvKey)>>,
+    live_spill_ttl_entries: usize,
     /// Active out-of-lock NVMe spills (`key -> spill_seq`), O(concurrent spills) RAM.
     in_flight_spills: HashMap<ChunkKvKey, u64>,
     /// Deferred async NVMe deletions drained by the background worker so foreground DRAM puts
@@ -378,6 +388,63 @@ struct RingInner {
 }
 
 impl RingInner {
+    fn record_dram_ttl(&mut self, key: ChunkKvKey, entry_id: u64, expires_at_ms: u64) {
+        if expires_at_ms != 0 {
+            self.live_dram_ttl_entries = self.live_dram_ttl_entries.saturating_add(1);
+            self.dram_ttl_heap
+                .push(Reverse((expires_at_ms, entry_id, key)));
+        }
+    }
+
+    fn maybe_compact_ttl_heap(&mut self) {
+        let limit = self
+            .live_dram_ttl_entries
+            .saturating_mul(4)
+            .saturating_add(64);
+        if self.dram_ttl_heap.len() > limit {
+            self.dram_ttl_heap.retain(|Reverse((_, eid, k))| {
+                self.entries.get(k).is_some_and(|e| e.entry_id == *eid)
+            });
+        }
+    }
+
+    fn maybe_compact_spill_ttl_heap(&mut self) {
+        let limit = self
+            .live_spill_ttl_entries
+            .saturating_mul(4)
+            .saturating_add(64);
+        if self.spill_ttl_heap.len() > limit {
+            self.spill_ttl_heap.retain(|Reverse((_, seq, k))| {
+                self.spill_index
+                    .get(k)
+                    .is_some_and(|e| e.spill_seq == *seq && e.expires_at_ms != 0)
+            });
+        }
+    }
+
+    fn insert_spill_entry(&mut self, key: ChunkKvKey, entry: SpillIndexEntry) {
+        if let Some(prev) = self.spill_index.insert(key, entry)
+            && prev.expires_at_ms != 0
+        {
+            self.live_spill_ttl_entries = self.live_spill_ttl_entries.saturating_sub(1);
+        }
+        if entry.expires_at_ms != 0 {
+            self.live_spill_ttl_entries = self.live_spill_ttl_entries.saturating_add(1);
+            self.spill_ttl_heap
+                .push(Reverse((entry.expires_at_ms, entry.spill_seq, key)));
+        }
+        self.maybe_compact_spill_ttl_heap();
+    }
+
+    fn remove_spill_entry(&mut self, key: &ChunkKvKey) -> Option<SpillIndexEntry> {
+        let prev = self.spill_index.remove(key)?;
+        if prev.expires_at_ms != 0 {
+            self.live_spill_ttl_entries = self.live_spill_ttl_entries.saturating_sub(1);
+            self.maybe_compact_spill_ttl_heap();
+        }
+        Some(prev)
+    }
+
     fn enqueue_nvme_delete(&mut self, key: ChunkKvKey, kind: PendingNvmeDelete) {
         match (self.pending_nvme_deletes.get(&key).copied(), kind) {
             (Some(PendingNvmeDelete::IfNoLiveSpill), _) => {}
@@ -406,7 +473,7 @@ impl RingInner {
                     .get(&ck)
                     .is_some_and(|e| e.nvme_token == ev_token)
             {
-                self.spill_index.remove(&ck);
+                self.remove_spill_entry(&ck);
             }
         }
     }
@@ -468,6 +535,9 @@ impl RingInner {
     /// `Some(Some(segs))` if removed and detached for out-of-lock drop.
     fn remove_dram_entry(&mut self, key: &ChunkKvKey) -> Option<Option<Arc<Vec<FixedBufSlice>>>> {
         let old = self.entries.remove(key)?;
+        if old.expires_at_ms != 0 {
+            self.live_dram_ttl_entries = self.live_dram_ttl_entries.saturating_sub(1);
+        }
         self.used_reserved_bytes = self.used_reserved_bytes.saturating_sub(old.reserved_bytes);
         let page_keys: Vec<BasePageKey> =
             old.segments.iter().map(base_page_key_for_slice).collect();
@@ -501,14 +571,15 @@ impl RingInner {
         self.entries.len().saturating_add(self.detached_pins.len())
     }
 
-    /// Amortized `O(1)` compaction preventing unbounded `eviction_queue` growth under heavy
-    /// overwrite, delete, or TTL-expiry churn below the high watermark.
+    /// Amortized `O(1)` compaction preventing unbounded `eviction_queue` and `dram_ttl_heap`
+    /// growth under heavy overwrite, delete, or TTL-expiry churn below the high watermark.
     fn maybe_compact_eviction_queue(&mut self) {
         let limit = self.entries.len().saturating_mul(4).saturating_add(64);
         if self.eviction_queue.len() > limit {
             self.eviction_queue
                 .retain(|(k, eid)| self.entries.get(k).is_some_and(|e| e.entry_id == *eid));
         }
+        self.maybe_compact_ttl_heap();
     }
 }
 
@@ -769,6 +840,10 @@ impl Tier0DramRing {
                 reserved_new_pages: 0,
                 used_reserved_bytes: 0,
                 spill_index: HashMap::new(),
+                dram_ttl_heap: BinaryHeap::new(),
+                live_dram_ttl_entries: 0,
+                spill_ttl_heap: BinaryHeap::new(),
+                live_spill_ttl_entries: 0,
                 in_flight_spills: HashMap::new(),
                 pending_nvme_deletes: HashMap::new(),
                 next_seq: 1,
@@ -921,41 +996,44 @@ impl Tier0DramRing {
         // Step 3: Spill warm unpinned entries until usage <= low_watermark_pct AND Tier0DramRing's
         // own distinct physical 2 MiB base pages <= low_watermark_pages (or none available).
         loop {
-            let expired = self.purge_expired_in_place();
-            drop(expired);
-
-            if forced {
-                if self.force_spill_needed.swap(false, Ordering::AcqRel) {
-                    forced_spilled = 0;
-                }
-                let pages_in_use = {
-                    let mut inner = self.inner.lock();
-                    inner.prune_detached_pins();
-                    inner.owned_page_count()
-                };
-                let drained_enough_pages = if quota_pages <= 1 {
-                    forced_spilled > 0 && pages_in_use < quota_pages
-                } else {
-                    pages_in_use <= low_pages
-                };
-                if drained_enough_pages {
-                    forced = false;
-                }
-            } else if self.force_spill_needed.swap(false, Ordering::AcqRel) {
-                forced = true;
-                forced_spilled = 0;
-            }
-
+            let now_ms = monotonic_now_ms();
             let mut deferred = Vec::new();
             let mut expired_dropped = 0usize;
             let victim = {
                 let mut inner = self.inner.lock();
                 inner.prune_detached_pins();
+                let expired = self.collect_expired_unpinned_budgeted_locked(
+                    &mut inner,
+                    now_ms,
+                    MAX_LOOP_PINNED_EXPIRED_SKIPS,
+                );
+                deferred.extend(expired);
+
+                if forced {
+                    if self.force_spill_needed.swap(false, Ordering::AcqRel) {
+                        forced_spilled = 0;
+                    }
+                    let pages_in_use = inner.owned_page_count();
+                    let drained_enough_pages = if quota_pages <= 1 {
+                        forced_spilled > 0 && pages_in_use < quota_pages
+                    } else {
+                        pages_in_use <= low_pages
+                    };
+                    if drained_enough_pages {
+                        forced = false;
+                    }
+                } else if self.force_spill_needed.swap(false, Ordering::AcqRel) {
+                    forced = true;
+                    forced_spilled = 0;
+                }
+
                 if self.is_at_or_below_low_watermark_locked(&inner) && !forced {
                     break;
                 }
                 match self.select_warm_victim_locked(
                     &mut inner,
+                    now_ms,
+                    !forced,
                     &mut deferred,
                     &mut expired_dropped,
                 ) {
@@ -1139,7 +1217,13 @@ impl Tier0DramRing {
                 let victim = {
                     let mut inner = self.inner.lock();
                     inner.prune_detached_pins();
-                    self.select_warm_victim_locked(&mut inner, &mut deferred, &mut expired_dropped)
+                    self.select_warm_victim_locked(
+                        &mut inner,
+                        monotonic_now_ms(),
+                        false,
+                        &mut deferred,
+                        &mut expired_dropped,
+                    )
                 };
                 let had_expired_drops = expired_dropped > 0;
                 drop(deferred);
@@ -1213,7 +1297,7 @@ impl Tier0DramRing {
                         .take()
                         .expect("alloc present")
                         .into_installed_locked();
-                    let had_spill = inner.spill_index.remove(&key).is_some();
+                    let had_spill = inner.remove_spill_entry(&key).is_some();
                     if had_spill && self.has_bg_worker() {
                         inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfNoLiveSpill);
                     }
@@ -1239,6 +1323,7 @@ impl Tier0DramRing {
                             spilling: false,
                         },
                     );
+                    inner.record_dram_ttl(key, entry_id, expires_at_ms);
                     inner.eviction_queue.push_back((key, entry_id));
                     let trigger_bg = self.is_above_high_watermark_locked(&inner);
                     InstallDecision::Installed {
@@ -1248,7 +1333,7 @@ impl Tier0DramRing {
                 } else if self.has_bg_worker() {
                     // DRAM at 100% hard ceiling while bg worker is running: wake bg worker and
                     // bypass this overflow write to NVMe without stalling on victim eviction.
-                    inner.spill_index.remove(&key);
+                    inner.remove_spill_entry(&key);
                     let spill_seq = inner.next_token();
                     inner.in_flight_spills.insert(key, spill_seq);
                     InstallDecision::Bypass { spill_seq }
@@ -1256,6 +1341,8 @@ impl Tier0DramRing {
                     let mut expired_dropped = 0usize;
                     self.select_warm_victim_locked(
                         &mut inner,
+                        now_ms,
+                        false,
                         &mut deferred_drops,
                         &mut expired_dropped,
                     )
@@ -1263,7 +1350,7 @@ impl Tier0DramRing {
                     InstallDecision::SyncSpillVictim(victim)
                 } else {
                     // All live/detached entries are currently DMA-pinned -> bypass cleanly to NVMe!
-                    inner.spill_index.remove(&key);
+                    inner.remove_spill_entry(&key);
                     let spill_seq = inner.next_token();
                     inner.in_flight_spills.insert(key, spill_seq);
                     InstallDecision::Bypass { spill_seq }
@@ -1362,7 +1449,7 @@ impl Tier0DramRing {
                 self.dram_misses.fetch_add(1, Ordering::Relaxed);
                 match inner.spill_index.get(&key).copied() {
                     Some(entry) if is_ephemeral_expired(entry.expires_at_ms, now_ms) => {
-                        inner.spill_index.remove(&key);
+                        inner.remove_spill_entry(&key);
                         self.ttl_spill_drops.fetch_add(1, Ordering::Relaxed);
                         if self.has_bg_worker() {
                             inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfExpired { now_ms });
@@ -1418,7 +1505,7 @@ impl Tier0DramRing {
                     .get(&key)
                     .is_some_and(|e| e.spill_seq == seen_spill_seq)
                 {
-                    inner.spill_index.remove(&key);
+                    inner.remove_spill_entry(&key);
                 }
                 Ok(Tier0GetOutcome::Miss)
             }
@@ -1441,7 +1528,7 @@ impl Tier0DramRing {
             } else {
                 (false, None)
             };
-            let in_spill = inner.spill_index.remove(&key).is_some();
+            let in_spill = inner.remove_spill_entry(&key).is_some();
             (in_dram || in_spill, segs)
         };
         drop(dropped_segments);
@@ -1693,6 +1780,9 @@ impl Tier0DramRing {
             }
 
             let old = inner.entries.remove(&key).expect("just verified");
+            if old.expires_at_ms != 0 {
+                inner.live_dram_ttl_entries = inner.live_dram_ttl_entries.saturating_sub(1);
+            }
             inner.used_reserved_bytes =
                 inner.used_reserved_bytes.saturating_sub(old.reserved_bytes);
             let old_segs = Arc::try_unwrap(old.segments)
@@ -1752,7 +1842,7 @@ impl Tier0DramRing {
             let now_ms = monotonic_now_ms();
             let expires_at_ms = effective_ttl_ms.map_or(0, |ms| now_ms.saturating_add(ms));
             inner.in_flight_spills.remove(&key);
-            let had_spill = inner.spill_index.remove(&key).is_some();
+            let had_spill = inner.remove_spill_entry(&key).is_some();
             if had_spill && self.has_bg_worker() {
                 inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfNoLiveSpill);
             }
@@ -1775,6 +1865,7 @@ impl Tier0DramRing {
                     spilling: false,
                 },
             );
+            inner.record_dram_ttl(key, entry_id, expires_at_ms);
             inner.eviction_queue.push_back((key, entry_id));
             inner.maybe_compact_eviction_queue();
             let trigger_bg = self.is_above_high_watermark_locked(&inner);
@@ -1844,24 +1935,33 @@ impl Tier0DramRing {
         bytes_low && entries_low && pages_low
     }
 
-    /// Sweeps expired entries out of `spill_index` and queues safe NVMe deletion so `spill_index`
-    /// never leaks RAM under continuous TTL expiry.
+    /// Sweeps expired entries out of `spill_index` via `spill_ttl_heap` (`O(1)` when none are
+    /// expired or no entries carry a TTL) and queues safe NVMe deletion so `spill_index` never
+    /// leaks RAM under continuous TTL expiry.
     fn sweep_expired_spills(&self) {
         let now_ms = monotonic_now_ms();
         let mut inner = self.inner.lock();
-        let expired_keys: Vec<ChunkKvKey> = inner
-            .spill_index
-            .iter()
-            .filter_map(|(&k, e)| is_ephemeral_expired(e.expires_at_ms, now_ms).then_some(k))
-            .collect();
-        if expired_keys.is_empty() {
-            return;
+        let mut expired_count = 0u64;
+        while let Some(&Reverse((expires_at_ms, spill_seq, key))) = inner.spill_ttl_heap.peek() {
+            if !is_ephemeral_expired(expires_at_ms, now_ms) {
+                break;
+            }
+            inner.spill_ttl_heap.pop();
+            if inner
+                .spill_index
+                .get(&key)
+                .is_some_and(|e| e.spill_seq == spill_seq && e.expires_at_ms != 0)
+            {
+                inner.spill_index.remove(&key);
+                inner.live_spill_ttl_entries = inner.live_spill_ttl_entries.saturating_sub(1);
+                inner.enqueue_nvme_delete(key, PendingNvmeDelete::IfExpired { now_ms });
+                expired_count += 1;
+            }
         }
-        self.ttl_spill_drops
-            .fetch_add(expired_keys.len() as u64, Ordering::Relaxed);
-        for k in expired_keys {
-            inner.spill_index.remove(&k);
-            inner.enqueue_nvme_delete(k, PendingNvmeDelete::IfExpired { now_ms });
+        if expired_count > 0 {
+            inner.maybe_compact_spill_ttl_heap();
+            self.ttl_spill_drops
+                .fetch_add(expired_count, Ordering::Relaxed);
         }
     }
 
@@ -1902,7 +2002,7 @@ impl Tier0DramRing {
         key: &ChunkKvKey,
     ) -> Option<Arc<Vec<FixedBufSlice>>> {
         inner.in_flight_spills.remove(key);
-        inner.spill_index.remove(key);
+        inner.remove_spill_entry(key);
         if let Some(opt_segs) = inner.remove_dram_entry(key) {
             inner.maybe_compact_eviction_queue();
             opt_segs
@@ -1911,24 +2011,38 @@ impl Tier0DramRing {
         }
     }
 
-    /// Collects and removes all expired unpinned non-spilling DRAM entries in place without NVMe I/O.
-    fn collect_expired_unpinned_locked(
+    /// Drains expired unpinned non-spilling DRAM entries from the TTL min-heap in place without
+    /// scanning non-TTL entries or incurring NVMe I/O. Stops after encountering `max_pinned_skips`
+    /// expired entries that are currently pinned or spilling so pinned expired entries cannot
+    /// cause O(P × V) lock work inside `drain_watermark_once`.
+    fn collect_expired_unpinned_budgeted_locked(
         &self,
         inner: &mut RingInner,
         now_ms: u64,
+        max_pinned_skips: usize,
     ) -> Vec<Arc<Vec<FixedBufSlice>>> {
-        let expired_keys: Vec<ChunkKvKey> = inner
-            .entries
-            .iter()
-            .filter_map(|(&k, e)| {
-                (!e.spilling && !e.is_pinned() && e.is_expired_at(now_ms)).then_some(k)
-            })
-            .collect();
-        let mut dropped = Vec::with_capacity(expired_keys.len());
+        let mut dropped = Vec::new();
+        let mut skipped_pinned = Vec::new();
         let mut removed_any = false;
-        for k in expired_keys {
-            if let Some(opt_segs) = inner.remove_dram_entry(&k) {
-                inner.in_flight_spills.remove(&k);
+        while let Some(&Reverse((expires_at_ms, entry_id, key))) = inner.dram_ttl_heap.peek() {
+            if !is_ephemeral_expired(expires_at_ms, now_ms) {
+                break;
+            }
+            let item = inner.dram_ttl_heap.pop().expect("peeked item");
+            match inner.entries.get(&key) {
+                None => continue,
+                Some(e) if e.entry_id != entry_id => continue,
+                Some(e) if e.spilling || e.is_pinned() => {
+                    skipped_pinned.push(item);
+                    if skipped_pinned.len() >= max_pinned_skips {
+                        break;
+                    }
+                    continue;
+                }
+                Some(_) => {}
+            }
+            if let Some(opt_segs) = inner.remove_dram_entry(&key) {
+                inner.in_flight_spills.remove(&key);
                 self.ttl_dram_drops.fetch_add(1, Ordering::Relaxed);
                 removed_any = true;
                 if let Some(old_segs) = opt_segs {
@@ -1936,10 +2050,21 @@ impl Tier0DramRing {
                 }
             }
         }
+        for item in skipped_pinned {
+            inner.dram_ttl_heap.push(item);
+        }
         if removed_any {
             inner.maybe_compact_eviction_queue();
         }
         dropped
+    }
+
+    fn collect_expired_unpinned_locked(
+        &self,
+        inner: &mut RingInner,
+        now_ms: u64,
+    ) -> Vec<Arc<Vec<FixedBufSlice>>> {
+        self.collect_expired_unpinned_budgeted_locked(inner, now_ms, usize::MAX)
     }
 
     fn purge_expired_in_place(&self) -> Vec<Arc<Vec<FixedBufSlice>>> {
@@ -1954,10 +2079,11 @@ impl Tier0DramRing {
     fn select_warm_victim_locked(
         &self,
         inner: &mut RingInner,
+        now_ms: u64,
+        stop_if_low_watermark: bool,
         deferred_drops: &mut Vec<Arc<Vec<FixedBufSlice>>>,
         expired_dropped: &mut usize,
     ) -> Option<SelectedVictim> {
-        let now_ms = monotonic_now_ms();
         // Bound scan to 2 full rotations (pass 1 clears `referenced`, pass 2 picks victim).
         let max_steps = inner.eviction_queue.len().saturating_mul(2);
         for _ in 0..max_steps {
@@ -1988,6 +2114,11 @@ impl Tier0DramRing {
                         if let Some(old_segs) = opt_segs {
                             deferred_drops.push(old_segs);
                         }
+                        if stop_if_low_watermark && self.is_at_or_below_low_watermark_locked(inner)
+                        {
+                            inner.maybe_compact_eviction_queue();
+                            return None;
+                        }
                     }
                 }
                 QueueItemStatus::Select => {
@@ -1998,6 +2129,9 @@ impl Tier0DramRing {
                     let segments = Arc::clone(&ent.segments);
                     let logical_len = ent.logical_len;
                     let expires_at_ms = ent.expires_at_ms;
+                    if *expired_dropped > 0 {
+                        inner.maybe_compact_eviction_queue();
+                    }
                     return Some(SelectedVictim {
                         key: k,
                         entry_id: eid,
@@ -2008,6 +2142,9 @@ impl Tier0DramRing {
                     });
                 }
             }
+        }
+        if *expired_dropped > 0 {
+            inner.maybe_compact_eviction_queue();
         }
         None
     }
@@ -2043,6 +2180,7 @@ impl Tier0DramRing {
                     .is_some_and(|e| e.entry_id == victim.entry_id)
                 {
                     let old_segs = inner.remove_dram_entry(&victim.key).flatten();
+                    inner.maybe_compact_ttl_heap();
                     self.ttl_dram_drops.fetch_add(1, Ordering::Relaxed);
                     old_segs
                 } else {
@@ -2112,11 +2250,13 @@ impl Tier0DramRing {
             }
         }
 
+        // Background spills retain the original DRAM publication deadline (`ttl_ms: None`).
         let spill_res = target
             .write_ephemeral(EphemeralWriteReq {
                 key: EphemeralKey::ChunkKv(victim.key),
                 data: Bytes::from(payload),
                 expires_at_ms: victim.expires_at_ms,
+                ttl_ms: None,
             })
             .await;
 
@@ -2146,6 +2286,7 @@ impl Tier0DramRing {
                             .is_some_and(|e| e.entry_id == victim.entry_id)
                         {
                             evicted_segments = inner.remove_dram_entry(&victim.key).flatten();
+                            inner.maybe_compact_ttl_heap();
                             self.ttl_dram_drops.fetch_add(1, Ordering::Relaxed);
                         }
                         if resp.nvme_token.is_some() {
@@ -2167,9 +2308,10 @@ impl Tier0DramRing {
                             false
                         } else {
                             evicted_segments = inner.remove_dram_entry(&victim.key).flatten();
+                            inner.maybe_compact_ttl_heap();
                             inner.pending_nvme_deletes.remove(&victim.key);
                             if let Some(nvme_token) = resp.nvme_token {
-                                inner.spill_index.insert(
+                                inner.insert_spill_entry(
                                     victim.key,
                                     SpillIndexEntry {
                                         spill_seq: victim.spill_seq,
@@ -2202,7 +2344,7 @@ impl Tier0DramRing {
                         .get(&victim.key)
                         .is_some_and(|e| e.spill_seq <= victim.spill_seq)
                     {
-                        inner.spill_index.remove(&victim.key);
+                        inner.remove_spill_entry(&victim.key);
                     }
                     delete_nvme = resp.nvme_token.is_some();
                     if let Some(ent) = inner.entries.get_mut(&victim.key)
@@ -2272,14 +2414,15 @@ impl Tier0DramRing {
             }
         }
 
-        // Compute `expires_at_ms` strictly at publication time under `_nvme_guard`.
-        let expires_at_ms = effective_ttl_ms.map_or(0, |ms| monotonic_now_ms().saturating_add(ms));
-
+        // Anchor relative `ttl_ms` at post-I/O publication commit inside `write_ephemeral` so
+        // staging-buffer waits and NVMe write latency cannot cause a freshly published foreground
+        // bypass entry to be born expired.
         let resp = target
             .write_ephemeral(EphemeralWriteReq {
                 key: EphemeralKey::ChunkKv(key),
                 data: Bytes::copy_from_slice(data),
-                expires_at_ms,
+                expires_at_ms: 0,
+                ttl_ms: effective_ttl_ms,
             })
             .await?;
 
@@ -2289,25 +2432,20 @@ impl Tier0DramRing {
             inner.prune_evicted_spills(&resp.evicted_keys);
             if inner.in_flight_spills.get(&key) == Some(&spill_seq) {
                 inner.in_flight_spills.remove(&key);
-                if is_ephemeral_expired(expires_at_ms, monotonic_now_ms()) {
-                    self.ttl_spill_drops.fetch_add(1, Ordering::Relaxed);
-                    resp.nvme_token.is_some()
-                } else if let Some(nvme_token) = resp.nvme_token {
+                if let Some(nvme_token) = resp.nvme_token {
                     inner.pending_nvme_deletes.remove(&key);
-                    inner.spill_index.insert(
+                    inner.insert_spill_entry(
                         key,
                         SpillIndexEntry {
                             spill_seq,
-                            expires_at_ms,
+                            expires_at_ms: resp.expires_at_ms,
                             nvme_token,
                         },
                     );
-                    false
-                } else {
-                    // `Fifo4K` ring wrapped past this write before commit: already overwritten on
-                    // NVMe, so leave `spill_index` clean without spuriously counting TTL drop.
-                    false
                 }
+                // If `resp.nvme_token` is `None`, the `Fifo4K` ring wrapped past this write before
+                // commit (already overwritten on NVMe), so leave `spill_index` clean.
+                false
             } else {
                 // Superseded bypass write wrote stale bytes while holding `_nvme_guard`: delete
                 // before releasing `_nvme_guard` so newer spills/bypasses cannot be clobbered.
@@ -2317,7 +2455,7 @@ impl Tier0DramRing {
                     .get(&key)
                     .is_some_and(|e| e.spill_seq <= spill_seq)
                 {
-                    inner.spill_index.remove(&key);
+                    inner.remove_spill_entry(&key);
                 }
                 resp.nvme_token.is_some()
             }

@@ -284,8 +284,13 @@ pub struct EphemeralWriteReq {
     pub key: EphemeralKey,
     pub data: Bytes,
     /// Optional monotonic expiration deadline in ms (`0` = no TTL expiry; `> 0` = expires when
-    /// `monotonic_now_ms() > expires_at_ms`).
+    /// `monotonic_now_ms() > expires_at_ms`). Ignored when `ttl_ms` is `Some`.
     pub expires_at_ms: u64,
+    /// Optional relative TTL in ms anchored at post-I/O publication commit time
+    /// (`monotonic_now_ms().saturating_add(ttl_ms)`). When `Some`, takes precedence over
+    /// `expires_at_ms` so staging-buffer waits and NVMe write latency cannot cause a freshly
+    /// published write to be born expired.
+    pub ttl_ms: Option<u64>,
 }
 
 impl EphemeralWriteReq {
@@ -295,6 +300,7 @@ impl EphemeralWriteReq {
             key,
             data: data.into(),
             expires_at_ms: 0,
+            ttl_ms: None,
         }
     }
 
@@ -302,6 +308,13 @@ impl EphemeralWriteReq {
     #[inline]
     pub const fn with_expires_at_ms(mut self, expires_at_ms: u64) -> Self {
         self.expires_at_ms = expires_at_ms;
+        self
+    }
+
+    /// Attaches a relative TTL in ms anchored at post-I/O publication commit time.
+    #[inline]
+    pub const fn with_ttl_ms(mut self, ttl_ms: Option<u64>) -> Self {
+        self.ttl_ms = ttl_ms;
         self
     }
 }
@@ -313,6 +326,9 @@ pub struct EphemeralWriteResp {
     pub physical_offset: u64,
     pub byte_len: u32,
     pub xxh3_64_digest: u64,
+    /// Effective monotonic expiration deadline persisted in RAM allocator and `ephemeral_meta`
+    /// (`0` = no expiry).
+    pub expires_at_ms: u64,
     /// Monotonic tier-tagged token identifying this exact NVMe entry generation (`None` if the
     /// block was already expired on arrival and dropped without writing to NVMe, or if `Fifo4K`
     /// wrapped past the slot generation before `record_entry` completed).
