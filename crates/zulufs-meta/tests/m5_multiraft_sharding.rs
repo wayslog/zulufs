@@ -128,7 +128,6 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
             write: true,
             final_size: Some(64),
             observed_truncate_seq: 0,
-            require_writer_handle: false,
         })
         .await
         .expect("close");
@@ -329,6 +328,57 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .attr
         .is_none()
     );
+    // A failed rename (e.g., destination is an existing directory) MUST keep the writer handle open
+    // on `tmp_ino.home_shard()` so the caller can retry with a valid destination.
+    let mut blocking_dir = "blocking_dir_l_0".to_owned();
+    let mut b = 0u32;
+    while dir_name_hash16(blocking_dir.as_bytes()) > 0x7FFF {
+        b += 1;
+        blocking_dir = format!("blocking_dir_l_{b}");
+    }
+    s0.mkdir(MkdirReq {
+        parent: hot,
+        name: blocking_dir.clone(),
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+    })
+    .await
+    .expect("create blocking directory on shard 0");
+    let rename_err = s0
+        .seal_and_atomic_rename(SealAndAtomicRenameReq {
+            session_id: 101,
+            handle_id: 9003,
+            tmp_parent: hot,
+            tmp_name: frozen_right.clone(),
+            dst_parent: hot,
+            dst_name: blocking_dir,
+            final_size: 128,
+            observed_truncate_seq: 0,
+        })
+        .await
+        .expect_err("cross-shard seal over existing directory must fail");
+    assert!(
+        matches!(rename_err, ZulufsError::IsADirectory(_)),
+        "expected IsADirectory, got {rename_err:?}"
+    );
+    let ga_after_failed_rename = s1
+        .getattr(GetattrReq {
+            inode_id: created_on_s1.attr.inode_id,
+        })
+        .await
+        .expect("getattr after failed cross-shard rename");
+    assert_eq!(ga_after_failed_rename.writer_count, 1);
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: frozen_right.clone(),
+        })
+        .await
+        .expect("lookup untouched tmp after failed rename")
+        .attr
+        .is_some()
+    );
     let sealed_attr = s0
         .seal_and_atomic_rename(SealAndAtomicRenameReq {
             session_id: 101,
@@ -341,9 +391,18 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
             observed_truncate_seq: 0,
         })
         .await
-        .expect("cross-shard seal_and_atomic_rename");
+        .expect("cross-shard seal_and_atomic_rename retry");
     assert_eq!(sealed_attr.inode_id, created_on_s1.attr.inode_id);
     assert_eq!(sealed_attr.size, 128);
+    assert_eq!(
+        s1.getattr(GetattrReq {
+            inode_id: created_on_s1.attr.inode_id,
+        })
+        .await
+        .expect("getattr after successful seal")
+        .writer_count,
+        0
+    );
     assert!(
         s1.lookup_dentry(LookupReq {
             parent: hot,

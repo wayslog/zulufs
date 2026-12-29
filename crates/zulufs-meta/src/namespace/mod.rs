@@ -27,8 +27,8 @@ use zulufs_common::{
     ReadlinkReq, ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq, ReserveChunksReq,
     ReserveChunksResp, RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq, RpcOpCode,
     SealAndAtomicRenameReq, SessionHeartbeatReq, SessionHeartbeatResp, SetattrReq, SymlinkReq,
-    TruncateReq, UnlinkReq, UnsupportedOpKind, WireFrameHeader, WriteBufferMode, ZulufsError,
-    dir_name_hash16,
+    TruncateReq, UnlinkReq, UnsupportedOpKind, VerifyWriterHandleReq, VerifyWriterHandleResp,
+    WireFrameHeader, WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -1540,39 +1540,63 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .inode_id
         };
 
-        // 2. Atomically verify regular file + open writer handle and close on `tmp_ino.home_shard()`.
-        let close_req = CloseFileReq {
+        // 2. Read-only validation on `tmp_ino.home_shard()` without consuming the writer handle
+        //    so a failed rename remains retryable with the same `(session_id, handle_id)`.
+        let verify_req = VerifyWriterHandleReq {
             inode_id: tmp_ino,
             session_id: req.session_id,
             handle_id: req.handle_id,
-            write: true,
-            final_size: Some(req.final_size),
-            observed_truncate_seq: req.observed_truncate_seq,
-            require_writer_handle: true,
         };
-        let close_res: zulufs_common::Result<()> = if tmp_ino.home_shard() == self_shard {
-            self.close_file(close_req).await
+        let verify_resp: VerifyWriterHandleResp = if tmp_ino.home_shard() == self_shard {
+            self.verify_writer_handle(verify_req).await?
         } else {
             self.call_remote_shard(
                 tmp_ino.home_shard(),
-                RpcOpCode::NsCloseFile,
-                true,
-                &close_req,
+                RpcOpCode::NsVerifyWriterHandle,
+                false,
+                &verify_req,
             )
-            .await
+            .await?
         };
-        if let Err(err) = close_res {
-            return Err(match err {
-                ZulufsError::IsADirectory(_) => ZulufsError::IsADirectory(req.tmp_name),
-                ZulufsError::InvalidArgument(_) => ZulufsError::InvalidArgument(format!(
-                    "'{}' is not a regular file",
-                    req.tmp_name
-                )),
-                other => other,
-            });
+        if verify_resp.attr.file_type == FileType::Directory {
+            return Err(ZulufsError::IsADirectory(req.tmp_name));
+        }
+        if verify_resp.attr.file_type != FileType::Regular {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "'{}' is not a regular file",
+                req.tmp_name
+            )));
+        }
+        if !verify_resp.owns_writer {
+            return Err(ZulufsError::StaleHandle(format!(
+                "writer handle ({}, {}) is not open on {:?}",
+                req.session_id, req.handle_id, tmp_ino
+            )));
         }
 
-        // 3. Execute crash-safe cross-shard `RenameIntent` saga.
+        // 2b. Durably advance `size` and charge quota BEFORE exposing `dst_name`, while leaving
+        //     the writer handle open (`CommitWriteBarrier` is idempotent on retry).
+        let barrier_req = CommitWriteBarrierReq {
+            inode_id: tmp_ino,
+            session_id: req.session_id,
+            min_size: req.final_size,
+            observed_truncate_seq: req.observed_truncate_seq,
+        };
+        if tmp_ino.home_shard() == self_shard {
+            let _ = self.commit_write_barrier(barrier_req).await?;
+        } else {
+            let _: InodeAttr = self
+                .call_remote_shard(
+                    tmp_ino.home_shard(),
+                    RpcOpCode::NsCommitWriteBarrier,
+                    true,
+                    &barrier_req,
+                )
+                .await?;
+        }
+
+        // 3. Execute crash-safe cross-shard `RenameIntent` saga. If this fails, the writer handle
+        //    is still open on `tmp_ino.home_shard()` so the caller can retry safely.
         self.rename(RenameReq {
             src_parent: req.tmp_parent,
             src_name: req.tmp_name,
@@ -1581,7 +1605,29 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         })
         .await?;
 
-        // 4. Return sealed `InodeAttr` from `tmp_ino.home_shard()`.
+        // 4. Consume the writer handle via legacy `CloseFileReq` after `rename` succeeds.
+        let close_req = CloseFileReq {
+            inode_id: tmp_ino,
+            session_id: req.session_id,
+            handle_id: req.handle_id,
+            write: true,
+            final_size: Some(req.final_size),
+            observed_truncate_seq: req.observed_truncate_seq,
+        };
+        if tmp_ino.home_shard() == self_shard {
+            self.close_file(close_req).await?;
+        } else {
+            let _: () = self
+                .call_remote_shard(
+                    tmp_ino.home_shard(),
+                    RpcOpCode::NsCloseFile,
+                    true,
+                    &close_req,
+                )
+                .await?;
+        }
+
+        // 5. Return sealed `InodeAttr` from `tmp_ino.home_shard()`.
         let ga: GetattrResp = if tmp_ino.home_shard() == self_shard {
             self.getattr(GetattrReq { inode_id: tmp_ino }).await?
         } else {
@@ -1594,6 +1640,30 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?
         };
         Ok(ga.attr)
+    }
+
+    /// Linearizable read-only verification that `req.session_id` has not been evicted and owns
+    /// open writer handle `(req.session_id, req.handle_id)` on `req.inode_id`.
+    pub async fn verify_writer_handle(
+        &self,
+        req: VerifyWriterHandleReq,
+    ) -> zulufs_common::Result<VerifyWriterHandleResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        fsm_leases::ensure_session_not_evicted(self.kv.as_ref(), self.cfs, req.session_id).await?;
+        let attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+        let open_st = self
+            .fsm
+            .load_open_state(self.kv.as_ref(), self.cfs, req.inode_id)
+            .await?;
+        let owns_writer = open_st
+            .writer_handles
+            .get(&req.session_id)
+            .is_some_and(|handles| handles.contains(&req.handle_id));
+        Ok(VerifyWriterHandleResp { attr, owns_writer })
     }
 
     /// Quorum-verified `SessionHeartbeat`: serializes with `sweep_expired_sessions_once` under

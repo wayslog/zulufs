@@ -700,6 +700,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .await?,
                 )
             }
+            RpcOpCode::NsVerifyWriterHandle => {
+                let req: zulufs_common::VerifyWriterHandleReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.inode_id.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.verify_writer_handle(req).await?)
+            }
             RpcOpCode::RdmaExchangeQp => Err(ZulufsError::RdmaUnavailable(
                 "MetaServer serves control-plane RPCs over the TCP Control lane (ADR-0004)".into(),
             )),

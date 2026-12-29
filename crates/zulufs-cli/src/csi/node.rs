@@ -23,7 +23,8 @@ use zulufs_usrbio::UsrbioDaemon;
 
 use crate::csi::ctl::BoundListenerRegistrar;
 use crate::csi::mounter::{
-    MountOps, default_platform_mounter, deterministic_pod_socket_path, normalize_path,
+    BindMountOptions, MountOps, default_platform_mounter, deterministic_pod_socket_path,
+    normalize_path,
 };
 
 /// Filename of the per-Pod `USRBIO Session` socket exposed inside each published Pod volume.
@@ -79,6 +80,9 @@ pub struct PublishedPodMount {
     /// Whether `target_path` was published read-only.
     #[serde(default)]
     pub readonly: bool,
+    /// Per-volume bind-mount flags applied to `target_path`.
+    #[serde(default)]
+    pub mount_options: BindMountOptions,
 }
 
 /// Request to unpublish a Pod mount and remove its bound USRBIO socket.
@@ -347,9 +351,15 @@ pub struct CsiNodeService {
     node_id: String,
     registrar: Arc<dyn BoundListenerRegistrar>,
     bind_ctx: Option<BindMountContext>,
-    staged: Mutex<HashMap<String, NodeStageVolumeReq>>,
+    staged: Mutex<HashMap<String, StagedVolumeEntry>>,
     published: Mutex<HashMap<PathBuf, PublishedPodMount>>,
     in_flight_paths: Mutex<HashSet<PathBuf>>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedVolumeEntry {
+    req: NodeStageVolumeReq,
+    mount_options: BindMountOptions,
 }
 
 impl CsiNodeService {
@@ -445,7 +455,18 @@ impl CsiNodeService {
 
     /// Ensures the tenant subpath exists under the shared `Mount Daemon` FUSE mountpoint and
     /// bind-mounts it onto `staging_target_path` as `MS_SLAVE` (idempotent).
-    pub fn node_stage_volume(&self, mut req: NodeStageVolumeReq) -> Result<()> {
+    pub fn node_stage_volume(&self, req: NodeStageVolumeReq) -> Result<()> {
+        self.node_stage_volume_with_options(req, BindMountOptions::default())
+    }
+
+    /// Ensures the tenant subpath exists under the shared `Mount Daemon` FUSE mountpoint and
+    /// bind-mounts it onto `staging_target_path` as `MS_SLAVE` with requested `mount_options`
+    /// (idempotent).
+    pub fn node_stage_volume_with_options(
+        &self,
+        mut req: NodeStageVolumeReq,
+        mount_options: BindMountOptions,
+    ) -> Result<()> {
         if req.volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
@@ -459,23 +480,25 @@ impl CsiNodeService {
         {
             let staged = self.staged.lock();
             if let Some(existing) = staged.get(&req.volume_id)
-                && (existing.staging_target_path != req.staging_target_path
-                    || existing.mount_subpath != req.mount_subpath
-                    || existing.kv_namespace_id != req.kv_namespace_id)
+                && (existing.req.staging_target_path != req.staging_target_path
+                    || existing.req.mount_subpath != req.mount_subpath
+                    || existing.req.kv_namespace_id != req.kv_namespace_id
+                    || existing.mount_options != mount_options)
             {
                 return Err(ZulufsError::AlreadyExists(format!(
-                    "volume '{}' is already staged at {} with conflicting path or volume context",
+                    "volume '{}' is already staged at {} with conflicting path, volume context, or mount options",
                     req.volume_id,
-                    existing.staging_target_path.display()
+                    existing.req.staging_target_path.display()
                 )));
             }
             if let Some(other) = staged.values().find(|e| {
-                e.staging_target_path == req.staging_target_path && e.volume_id != req.volume_id
+                e.req.staging_target_path == req.staging_target_path
+                    && e.req.volume_id != req.volume_id
             }) {
                 return Err(ZulufsError::AlreadyExists(format!(
                     "staging_target_path {} is already staged for volume '{}'",
                     req.staging_target_path.display(),
-                    other.volume_id
+                    other.req.volume_id
                 )));
             }
         }
@@ -502,10 +525,23 @@ impl CsiNodeService {
                         req.staging_target_path.display()
                     )));
                 }
+                if ctx
+                    .mounter
+                    .mount_matches_options(&req.staging_target_path, mount_options)?
+                    == Some(false)
+                {
+                    return Err(ZulufsError::AlreadyExists(format!(
+                        "staging_target_path {} is already mounted with conflicting mount options",
+                        req.staging_target_path.display()
+                    )));
+                }
             } else {
                 ensure_unmounted_target_dir(&req.staging_target_path)?;
-                ctx.mounter
-                    .bind_mount(&source_subpath, &req.staging_target_path, false)?;
+                ctx.mounter.bind_mount_with_options(
+                    &source_subpath,
+                    &req.staging_target_path,
+                    mount_options,
+                )?;
             }
             // Break peer-group sharing with the shared FUSE mount so downstream per-Pod bind mounts
             // and their `usrbio.sock` child submounts never propagate across co-located RWX Pods.
@@ -522,17 +558,24 @@ impl CsiNodeService {
         let conflict = {
             let mut staged = self.staged.lock();
             if let Some(existing) = staged.get(&req.volume_id)
-                && (existing.staging_target_path != req.staging_target_path
-                    || existing.mount_subpath != req.mount_subpath
-                    || existing.kv_namespace_id != req.kv_namespace_id)
+                && (existing.req.staging_target_path != req.staging_target_path
+                    || existing.req.mount_subpath != req.mount_subpath
+                    || existing.req.kv_namespace_id != req.kv_namespace_id
+                    || existing.mount_options != mount_options)
             {
                 Some(format!(
-                    "volume '{}' is already staged at {} with conflicting path or volume context",
+                    "volume '{}' is already staged at {} with conflicting path, volume context, or mount options",
                     req.volume_id,
-                    existing.staging_target_path.display()
+                    existing.req.staging_target_path.display()
                 ))
             } else {
-                staged.insert(req.volume_id.clone(), req.clone());
+                staged.insert(
+                    req.volume_id.clone(),
+                    StagedVolumeEntry {
+                        req: req.clone(),
+                        mount_options,
+                    },
+                );
                 None
             }
         };
@@ -558,12 +601,12 @@ impl CsiNodeService {
         let _in_flight = self.acquire_in_flight(&staging_path)?;
 
         if let Some(existing) = self.staged.lock().get(&req.volume_id).cloned()
-            && existing.staging_target_path != staging_path
+            && existing.req.staging_target_path != staging_path
         {
             return Err(ZulufsError::InvalidArgument(format!(
                 "volume '{}' is staged at {}, not {}",
                 req.volume_id,
-                existing.staging_target_path.display(),
+                existing.req.staging_target_path.display(),
                 staging_path.display()
             )));
         }
@@ -581,7 +624,7 @@ impl CsiNodeService {
             let mut staged = self.staged.lock();
             if staged
                 .get(&req.volume_id)
-                .is_some_and(|e| e.staging_target_path == staging_path)
+                .is_some_and(|e| e.req.staging_target_path == staging_path)
             {
                 staged.remove(&req.volume_id);
             }
@@ -606,10 +649,26 @@ impl CsiNodeService {
     ///    `<target_path>/usrbio.sock` (or directly at `req.pod_usrbio_sock` when overridden).
     pub fn node_publish_volume_with_options(
         &self,
-        mut req: NodePublishVolumeReq,
+        req: NodePublishVolumeReq,
         staging_target_path: Option<PathBuf>,
         readonly: bool,
     ) -> Result<PublishedPodMount> {
+        self.node_publish_volume_with_mount_options(
+            req,
+            staging_target_path,
+            BindMountOptions::with_readonly(readonly),
+        )
+    }
+
+    /// Publishes a volume to a Pod with optional `staging_target_path` and explicit
+    /// [`BindMountOptions`].
+    pub fn node_publish_volume_with_mount_options(
+        &self,
+        mut req: NodePublishVolumeReq,
+        staging_target_path: Option<PathBuf>,
+        mount_options: BindMountOptions,
+    ) -> Result<PublishedPodMount> {
+        let readonly = mount_options.readonly;
         if req.volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
@@ -636,11 +695,12 @@ impl CsiNodeService {
         if let Some(existing) = self.published.lock().get(&req.target_path).cloned() {
             if existing.volume_id != req.volume_id
                 || existing.readonly != readonly
+                || existing.mount_options != mount_options
                 || existing.mount_subpath != req.mount_subpath
                 || existing.kv_namespace_id != req.kv_namespace_id
             {
                 return Err(ZulufsError::AlreadyExists(format!(
-                    "target_path {} already published with conflicting volume, context, or readonly flag",
+                    "target_path {} already published with conflicting volume, context, or mount options",
                     req.target_path.display()
                 )));
             }
@@ -655,7 +715,7 @@ impl CsiNodeService {
                 self.staged
                     .lock()
                     .get(&req.volume_id)
-                    .map(|s| s.staging_target_path.clone())
+                    .map(|s| s.req.staging_target_path.clone())
             });
             let stage_stale = self.bind_ctx.as_ref().is_some_and(|ctx| {
                 stage_to_check
@@ -680,20 +740,29 @@ impl CsiNodeService {
                     ));
                 }
                 let _stage_in_flight = self.acquire_in_flight(stage)?;
-                let staged_matches = self.staged.lock().get(&req.volume_id).is_some_and(|s| {
-                    s.staging_target_path == stage
-                        && s.mount_subpath == req.mount_subpath
-                        && s.kv_namespace_id == req.kv_namespace_id
-                });
-                if !staged_matches {
+                let staged_mount_options = self
+                    .staged
+                    .lock()
+                    .get(&req.volume_id)
+                    .filter(|s| {
+                        s.req.staging_target_path == stage
+                            && s.req.mount_subpath == req.mount_subpath
+                            && s.req.kv_namespace_id == req.kv_namespace_id
+                    })
+                    .map(|s| s.mount_options);
+                let Some(staged_mount_options) = staged_mount_options else {
                     return Err(ZulufsError::StaleHandle(format!(
                         "staging_target_path {} is a stale mount after FUSE restart; re-stage volume before publishing",
                         stage.display()
                     )));
-                }
+                };
                 ctx.mounter.detach_unmount(stage)?;
                 ensure_unmounted_target_dir(stage)?;
-                ctx.mounter.bind_mount(&source_subpath, stage, false)?;
+                ctx.mounter.bind_mount_with_options(
+                    &source_subpath,
+                    stage,
+                    staged_mount_options,
+                )?;
                 if let Err(err) = ctx.mounter.make_slave(stage) {
                     let _ = ctx.mounter.unmount(stage);
                     return Err(err);
@@ -724,7 +793,7 @@ impl CsiNodeService {
                     .staged
                     .lock()
                     .get(&req.volume_id)
-                    .map(|s| s.staging_target_path.clone());
+                    .map(|s| s.req.staging_target_path.clone());
                 match cached_stage {
                     Some(ref stage)
                         if stage != &req.target_path && ctx.mounter.is_mountpoint(stage)? =>
@@ -767,11 +836,13 @@ impl CsiNodeService {
                         req.target_path.display()
                     )));
                 }
-                if let Some(existing_ro) = ctx.mounter.mount_is_readonly(&req.target_path)?
-                    && existing_ro != readonly
+                if ctx
+                    .mounter
+                    .mount_matches_options(&req.target_path, mount_options)?
+                    == Some(false)
                 {
                     return Err(ZulufsError::AlreadyExists(format!(
-                        "target_path {} is already mounted with conflicting readonly={existing_ro} (requested readonly={readonly})",
+                        "target_path {} is already mounted with conflicting mount options",
                         req.target_path.display()
                     )));
                 }
@@ -788,8 +859,11 @@ impl CsiNodeService {
             let (pod_usrbio_sock, host_usrbio_sock) =
                 if let Some(explicit_sock) = req.pod_usrbio_sock {
                     if !target_was_mounted {
-                        ctx.mounter
-                            .bind_mount(&mount_source, &req.target_path, readonly)?;
+                        ctx.mounter.bind_mount_with_options(
+                            &mount_source,
+                            &req.target_path,
+                            mount_options,
+                        )?;
                     }
                     if let Err(err) = self.registrar.add_bound_listener_with_readonly(
                         explicit_sock.clone(),
@@ -816,8 +890,11 @@ impl CsiNodeService {
                     // BEFORE bind-mounting `target_path` (which may be remounted `MS_RDONLY`).
                     ensure_placeholder_file(&source_subpath.join(POD_USRBIO_SOCK_FILENAME))?;
                     if !target_was_mounted {
-                        ctx.mounter
-                            .bind_mount(&mount_source, &req.target_path, readonly)?;
+                        ctx.mounter.bind_mount_with_options(
+                            &mount_source,
+                            &req.target_path,
+                            mount_options,
+                        )?;
                     }
                     // When `staging_target_path` was omitted (direct Rust helper without an
                     // `MS_SLAVE` stage mount), mark `target_path` `MS_SLAVE` before binding child
@@ -875,6 +952,7 @@ impl CsiNodeService {
                 source_subpath: Some(source_subpath),
                 host_usrbio_sock,
                 readonly,
+                mount_options,
             }
         } else {
             std::fs::create_dir_all(&req.target_path)?;
@@ -899,6 +977,7 @@ impl CsiNodeService {
                 source_subpath: None,
                 host_usrbio_sock: None,
                 readonly,
+                mount_options,
             }
         };
 

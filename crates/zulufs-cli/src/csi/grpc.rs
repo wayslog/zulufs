@@ -15,6 +15,7 @@ use zulufs_common::{HomeShardId, KvNamespaceId, Result, ZulufsError, ephemeral_b
 use crate::csi::controller::{
     CreateVolumeReq, CsiControllerService, DeleteVolumeReq, ExpandVolumeError,
 };
+use crate::csi::mounter::{BindMountOptions, parse_csi_mount_flags};
 use crate::csi::node::{
     CsiNodeService, NodePublishVolumeReq, NodeStageVolumeReq, NodeUnpublishVolumeReq,
     NodeUnstageVolumeReq, validate_clean_absolute_path,
@@ -103,7 +104,10 @@ pub fn zulufs_err_to_status(err: ZulufsError) -> Status {
 }
 
 enum CapabilityCheck {
-    ValidMount { readonly_mode: bool },
+    ValidMount {
+        mount_options: BindMountOptions,
+        explicit_rw: bool,
+    },
     Unsupported(String),
     Invalid(String),
 }
@@ -131,8 +135,30 @@ fn check_volume_capability(cap: &VolumeCapability) -> CapabilityCheck {
     };
 
     match &cap.access_type {
-        Some(v1::volume_capability::AccessType::Mount(_)) => {
-            CapabilityCheck::ValidMount { readonly_mode }
+        Some(v1::volume_capability::AccessType::Mount(mount)) => {
+            match mount.fs_type.as_str() {
+                "" | "zulufs" | "fuse" | "fuse.zulufs" => {}
+                other => {
+                    return CapabilityCheck::Unsupported(format!(
+                        "unsupported fs_type '{other}'; supported values are '', 'zulufs', 'fuse', and 'fuse.zulufs'"
+                    ));
+                }
+            }
+            let parsed = match parse_csi_mount_flags(&mount.mount_flags) {
+                Ok(p) => p,
+                Err(msg) => return CapabilityCheck::Unsupported(msg),
+            };
+            if readonly_mode && parsed.explicit_rw {
+                return CapabilityCheck::Unsupported(
+                    "mount_flag 'rw' conflicts with read-only volume access mode".into(),
+                );
+            }
+            let mut mount_options = parsed.options;
+            mount_options.readonly |= readonly_mode;
+            CapabilityCheck::ValidMount {
+                mount_options,
+                explicit_rw: parsed.explicit_rw,
+            }
         }
         Some(v1::volume_capability::AccessType::Block(_)) => CapabilityCheck::Unsupported(
             "block access type is not supported by csi.zulufs.io; use filesystem mount access"
@@ -142,9 +168,14 @@ fn check_volume_capability(cap: &VolumeCapability) -> CapabilityCheck {
     }
 }
 
-fn require_mount_capability(cap: &VolumeCapability) -> std::result::Result<bool, Status> {
+fn require_mount_capability(
+    cap: &VolumeCapability,
+) -> std::result::Result<(BindMountOptions, bool), Status> {
     match check_volume_capability(cap) {
-        CapabilityCheck::ValidMount { readonly_mode } => Ok(readonly_mode),
+        CapabilityCheck::ValidMount {
+            mount_options,
+            explicit_rw,
+        } => Ok((mount_options, explicit_rw)),
         CapabilityCheck::Unsupported(msg) | CapabilityCheck::Invalid(msg) => {
             Err(Status::invalid_argument(msg))
         }
@@ -673,7 +704,7 @@ impl Node for CsiNodeGrpc {
             .volume_capability
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("volume_capability is required"))?;
-        let _ = require_mount_capability(cap)?;
+        let (mount_options, _explicit_rw) = require_mount_capability(cap)?;
 
         let (mount_subpath, kv_namespace_id) =
             resolve_subpath_and_kv_ns(&req.volume_id, &req.volume_context)?;
@@ -685,10 +716,12 @@ impl Node for CsiNodeGrpc {
             mount_subpath,
             kv_namespace_id,
         };
-        tokio::task::spawn_blocking(move || svc.node_stage_volume(stage_req))
-            .await
-            .map_err(|e| Status::internal(format!("NodeStageVolume worker panicked: {e}")))?
-            .map_err(zulufs_err_to_status)?;
+        tokio::task::spawn_blocking(move || {
+            svc.node_stage_volume_with_options(stage_req, mount_options)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("NodeStageVolume worker panicked: {e}")))?
+        .map_err(zulufs_err_to_status)?;
         Ok(Response::new(NodeStageVolumeResponse {}))
     }
 
@@ -738,7 +771,13 @@ impl Node for CsiNodeGrpc {
             .volume_capability
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("volume_capability is required"))?;
-        let readonly_mode = require_mount_capability(cap)?;
+        let (mut mount_options, explicit_rw) = require_mount_capability(cap)?;
+        if req.readonly && explicit_rw {
+            return Err(Status::invalid_argument(
+                "mount_flag 'rw' conflicts with NodePublishVolumeRequest.readonly=true",
+            ));
+        }
+        mount_options.readonly |= req.readonly;
 
         let (mount_subpath, kv_namespace_id) =
             resolve_subpath_and_kv_ns(&req.volume_id, &req.volume_context)?;
@@ -747,7 +786,6 @@ impl Node for CsiNodeGrpc {
             .get(K8S_POD_UID_ATTR)
             .cloned()
             .unwrap_or_default();
-        let readonly = req.readonly || readonly_mode;
 
         let svc = Arc::clone(&self.svc);
         let pub_req = NodePublishVolumeReq {
@@ -759,7 +797,11 @@ impl Node for CsiNodeGrpc {
             pod_usrbio_sock: None,
         };
         tokio::task::spawn_blocking(move || {
-            svc.node_publish_volume_with_options(pub_req, Some(staging_target_path), readonly)
+            svc.node_publish_volume_with_mount_options(
+                pub_req,
+                Some(staging_target_path),
+                mount_options,
+            )
         })
         .await
         .map_err(|e| Status::internal(format!("NodePublishVolume worker panicked: {e}")))?

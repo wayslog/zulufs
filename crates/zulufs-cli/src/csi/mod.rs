@@ -24,9 +24,10 @@ pub use grpc::{
 #[cfg(target_os = "linux")]
 pub use mounter::LinuxMounter;
 pub use mounter::{
-    MountOps, UnsupportedMounter, canonicalize_mount_target_parent_only, default_platform_mounter,
-    mount_options_is_readonly, parse_mountinfo_entry_options, parse_mountinfo_has_target,
-    unescape_mountinfo_path,
+    BindMountOptions, MountOps, ParsedCsiMountFlags, UnsupportedMounter,
+    canonicalize_mount_target_parent_only, default_platform_mounter, mount_options_is_readonly,
+    mount_options_match, parse_csi_mount_flags, parse_mountinfo_entry_options,
+    parse_mountinfo_has_target, unescape_mountinfo_path,
 };
 pub use node::{
     CsiNodeConfig, CsiNodeService, NodePublishVolumeReq, NodeStageVolumeReq,

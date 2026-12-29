@@ -80,6 +80,7 @@ pub enum RpcOpCode {
     NsPurgeTrash = 0x032D,
     NsListInodes = 0x032E,
     NsCrossShardRenameCommit = 0x032F,
+    NsVerifyWriterHandle = 0x0330,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -177,6 +178,7 @@ impl RpcOpCode {
             0x032D => Some(Self::NsPurgeTrash),
             0x032E => Some(Self::NsListInodes),
             0x032F => Some(Self::NsCrossShardRenameCommit),
+            0x0330 => Some(Self::NsVerifyWriterHandle),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -852,10 +854,19 @@ pub struct CloseFileReq {
     pub write: bool,
     pub final_size: Option<u64>,
     pub observed_truncate_seq: u32,
-    /// When `true` (used by cross-shard `SealAndAtomicRename`), the Raft FSM atomically verifies
-    /// that `inode_id` is a regular file and `(session_id, handle_id)` is open in
-    /// `open_st.writer_handles` before mutating state.
-    pub require_writer_handle: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleReq {
+    pub inode_id: InodeId,
+    pub session_id: u64,
+    pub handle_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleResp {
+    pub attr: InodeAttr,
+    pub owns_writer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

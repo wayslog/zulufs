@@ -26,15 +26,16 @@ use zulufs_cli::csi::proto::v1::{
     volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume, access_mode},
 };
 use zulufs_cli::csi::{
-    BoundListenerRegistrar, CSI_DRIVER_NAME, CreateVolumeReq, CsiControllerService, CsiNodeConfig,
-    CsiNodeService, DeleteVolumeReq, K8S_POD_UID_ATTR, K8S_PVC_NAMESPACE_PARAM, MountControlClient,
-    MountControlServer, MountOps, NodePublishVolumeReq, NodeStageVolumeReq, NodeUnpublishVolumeReq,
-    NodeUnstageVolumeReq, POD_USRBIO_SOCK_FILENAME, VOLUME_CTX_DIR_INO, VOLUME_CTX_KV_NAMESPACE_ID,
+    BindMountOptions, BoundListenerRegistrar, CSI_DRIVER_NAME, CreateVolumeReq,
+    CsiControllerService, CsiNodeConfig, CsiNodeService, DeleteVolumeReq, K8S_POD_UID_ATTR,
+    K8S_PVC_NAMESPACE_PARAM, MountControlClient, MountControlServer, MountOps,
+    NodePublishVolumeReq, NodeStageVolumeReq, NodeUnpublishVolumeReq, NodeUnstageVolumeReq,
+    POD_USRBIO_SOCK_FILENAME, VOLUME_CTX_DIR_INO, VOLUME_CTX_KV_NAMESPACE_ID,
     VOLUME_CTX_MOUNT_SUBPATH, VOLUME_CTX_VOLUMES_ROOT, canonicalize_mount_target_parent_only,
-    connect_unix_channel, mount_options_is_readonly, normalize_unix_endpoint,
-    parse_mountinfo_entry_options, parse_mountinfo_has_target, render_kubernetes_manifests,
-    serve_controller_unix, serve_node_unix, unescape_mountinfo_path, validate_clean_absolute_path,
-    validate_mount_subpath, validate_volumes_root,
+    connect_unix_channel, mount_options_is_readonly, mount_options_match, normalize_unix_endpoint,
+    parse_csi_mount_flags, parse_mountinfo_entry_options, parse_mountinfo_has_target,
+    render_kubernetes_manifests, serve_controller_unix, serve_node_unix, unescape_mountinfo_path,
+    validate_clean_absolute_path, validate_mount_subpath, validate_volumes_root,
 };
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{HomeShardId, HostId, InodeId, KvNamespaceId, Result, TargetId, ZulufsError};
@@ -96,6 +97,7 @@ enum MountOpLog {
 struct ActiveMount {
     source: PathBuf,
     readonly: bool,
+    options: BindMountOptions,
 }
 
 /// Cross-platform test [`MountOps`] that simulates bind-mounts using UNIX symlinks so POSIX file
@@ -114,6 +116,7 @@ impl SymlinkBindMounter {
             ActiveMount {
                 source: mountpoint.to_path_buf(),
                 readonly: false,
+                options: BindMountOptions::default(),
             },
         );
     }
@@ -154,6 +157,14 @@ impl MountOps for SymlinkBindMounter {
         Ok(self.active.lock().get(target).map(|m| m.readonly))
     }
 
+    fn mount_matches_options(
+        &self,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<Option<bool>> {
+        Ok(self.active.lock().get(target).map(|m| m.options == options))
+    }
+
     fn make_slave(&self, target: &Path) -> Result<()> {
         self.ops.lock().push(MountOpLog::MakeSlave {
             target: target.to_path_buf(),
@@ -162,9 +173,20 @@ impl MountOps for SymlinkBindMounter {
     }
 
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
+        self.bind_mount_with_options(source, target, BindMountOptions::with_readonly(readonly))
+    }
+
+    fn bind_mount_with_options(
+        &self,
+        source: &Path,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<()> {
+        let readonly = options.readonly;
         let mut active = self.active.lock();
         if let Some(existing) = active.get_mut(target) {
             existing.readonly = readonly;
+            existing.options = options;
             return Ok(());
         }
         // Validate source and target exist just like Linux `mount --bind`.
@@ -190,6 +212,7 @@ impl MountOps for SymlinkBindMounter {
             ActiveMount {
                 source: source.to_path_buf(),
                 readonly,
+                options,
             },
         );
         self.ops.lock().push(MountOpLog::Bind {
@@ -239,6 +262,7 @@ impl RecordingMounter {
             ActiveMount {
                 source: mountpoint.to_path_buf(),
                 readonly: false,
+                options: BindMountOptions::default(),
             },
         );
     }
@@ -304,6 +328,14 @@ impl MountOps for RecordingMounter {
         Ok(self.active.lock().get(target).map(|m| m.readonly))
     }
 
+    fn mount_matches_options(
+        &self,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<Option<bool>> {
+        Ok(self.active.lock().get(target).map(|m| m.options == options))
+    }
+
     fn make_slave(&self, target: &Path) -> Result<()> {
         self.ops.lock().push(MountOpLog::MakeSlave {
             target: target.to_path_buf(),
@@ -312,6 +344,16 @@ impl MountOps for RecordingMounter {
     }
 
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
+        self.bind_mount_with_options(source, target, BindMountOptions::with_readonly(readonly))
+    }
+
+    fn bind_mount_with_options(
+        &self,
+        source: &Path,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<()> {
+        let readonly = options.readonly;
         if let Some(ref suffix) = *self.fail_on_bind_target_suffix.lock()
             && target.to_string_lossy().ends_with(suffix.as_str())
         {
@@ -328,6 +370,7 @@ impl MountOps for RecordingMounter {
             ActiveMount {
                 source: source.to_path_buf(),
                 readonly,
+                options,
             },
         );
         self.stale_mounts.lock().remove(target);
@@ -4647,6 +4690,380 @@ async fn csi_cli_and_service_validation_volumes_root_node_id_and_socket_mode() {
         .await
         .expect_err("empty/whitespace node_id must fail NodeGetInfo");
     assert_eq!(info_err.code(), Code::Internal);
+
+    let _ = node_sd_tx.send(());
+    let _ = ctrl_sd_tx.send(());
+    node_h.await.unwrap().unwrap();
+    ctrl_h.await.unwrap().unwrap();
+    cluster.shutdown().await;
+}
+
+#[test]
+fn csi_mount_flags_validation_matching_and_linux_bit_merge() {
+    let parsed = parse_csi_mount_flags(&[
+        "noexec,nosuid".to_owned(),
+        "nodev".to_owned(),
+        "noatime".to_owned(),
+        "nodiratime".to_owned(),
+        "ro".to_owned(),
+    ])
+    .expect("valid mount flags");
+    assert_eq!(
+        parsed.options,
+        BindMountOptions {
+            readonly: true,
+            noexec: true,
+            nosuid: true,
+            nodev: true,
+            noatime: true,
+            nodiratime: true,
+            relatime: false,
+            strictatime: false,
+        }
+    );
+    assert!(!parsed.explicit_rw);
+    assert!(parsed.options.needs_remount());
+
+    let rw_parsed = parse_csi_mount_flags(&["rw".to_owned()]).expect("valid rw");
+    assert!(!rw_parsed.options.readonly);
+    assert!(rw_parsed.explicit_rw);
+
+    for bad in [
+        vec!["".to_owned()],
+        vec!["noexec,".to_owned()],
+        vec!["nosymfollow".to_owned()],
+        vec!["sync".to_owned()],
+        vec!["uid=1000".to_owned()],
+        vec!["exec".to_owned()],
+        vec!["ro".to_owned(), "rw".to_owned()],
+        vec!["noatime".to_owned(), "relatime".to_owned()],
+        vec!["relatime".to_owned(), "strictatime".to_owned()],
+    ] {
+        assert!(
+            parse_csi_mount_flags(&bad).is_err(),
+            "expected mount_flags {bad:?} to be rejected"
+        );
+    }
+
+    let opts_ro_noexec = BindMountOptions {
+        readonly: true,
+        noexec: true,
+        strictatime: true,
+        ..BindMountOptions::default()
+    };
+    assert!(mount_options_match(
+        &["ro".into(), "noexec".into(), "nosuid".into()],
+        opts_ro_noexec
+    ));
+    assert!(!mount_options_match(
+        &["ro".into(), "nosuid".into()],
+        opts_ro_noexec
+    ));
+    assert!(!mount_options_match(
+        &["rw".into(), "noexec".into()],
+        opts_ro_noexec
+    ));
+    assert!(!mount_options_match(
+        &["ro".into(), "noexec".into(), "relatime".into()],
+        opts_ro_noexec
+    ));
+
+    #[cfg(target_os = "linux")]
+    {
+        use zulufs_cli::csi::LinuxMounter;
+        let base = libc::MS_RELATIME | libc::MS_NOSUID;
+        let merged = LinuxMounter::apply_bind_mount_options(
+            base,
+            BindMountOptions {
+                readonly: true,
+                noexec: true,
+                noatime: true,
+                ..BindMountOptions::default()
+            },
+        );
+        assert_ne!(merged & libc::MS_RDONLY, 0);
+        assert_ne!(merged & libc::MS_NOEXEC, 0);
+        assert_ne!(merged & libc::MS_NOSUID, 0);
+        assert_ne!(merged & libc::MS_NOATIME, 0);
+        assert_eq!(merged & libc::MS_RELATIME, 0);
+
+        let strict = LinuxMounter::apply_bind_mount_options(
+            libc::MS_NOATIME,
+            BindMountOptions {
+                strictatime: true,
+                ..BindMountOptions::default()
+            },
+        );
+        assert_ne!(strict & libc::MS_STRICTATIME, 0);
+        assert_eq!(strict & libc::MS_NOATIME, 0);
+        assert_eq!(strict & libc::MS_RELATIME, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn csi_grpc_honors_supported_mount_flags_and_rejects_unsupported_ones() {
+    let cluster = TestCluster::start().await;
+    let shared_mnt = cluster.root.join("shared-mnt");
+    let pod_sock_dir = cluster.root.join("pod-socks");
+    let stage_path = cluster.root.join("stage-flags");
+    let pub_path = cluster.root.join("pub-flags");
+    std::fs::create_dir_all(&shared_mnt).unwrap();
+    std::fs::create_dir_all(&pod_sock_dir).unwrap();
+    std::fs::create_dir_all(&stage_path).unwrap();
+    std::fs::create_dir_all(&pub_path).unwrap();
+
+    let mounter = Arc::new(RecordingMounter::default());
+    mounter.register_existing_mount(&shared_mnt);
+
+    let ctrl_svc = Arc::new(
+        CsiControllerService::try_new(Arc::clone(&cluster.client), "csi_flags_vols")
+            .expect("valid volumes_root"),
+    );
+    let node_svc = Arc::new(CsiNodeService::with_mounter(
+        CsiNodeConfig {
+            node_id: "node-flags".into(),
+            shared_fuse_mountpoint: shared_mnt.clone(),
+            pod_socket_dir: pod_sock_dir.clone(),
+        },
+        Arc::clone(&cluster.daemon),
+        Arc::clone(&mounter) as Arc<dyn MountOps>,
+    ));
+
+    let ctrl_sock = cluster.root.join("flags-ctrl.sock");
+    let node_sock = cluster.root.join("flags-node.sock");
+    let (ctrl_sd_tx, ctrl_sd_rx) = oneshot::channel::<()>();
+    let (node_sd_tx, node_sd_rx) = oneshot::channel::<()>();
+    let ctrl_sock_srv = ctrl_sock.clone();
+    let node_sock_srv = node_sock.clone();
+    let ctrl_h = tokio::spawn(async move {
+        serve_controller_unix(&ctrl_sock_srv, ctrl_svc, async {
+            let _ = ctrl_sd_rx.await;
+        })
+        .await
+    });
+    let node_h = tokio::spawn(async move {
+        serve_node_unix(&node_sock_srv, node_svc, async {
+            let _ = node_sd_rx.await;
+        })
+        .await
+    });
+    for sock in [&ctrl_sock, &node_sock] {
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let mut ctrl_client = ControllerClient::new(connect_unix_channel(&ctrl_sock).await.unwrap());
+    let mut node_client = NodeClient::new(connect_unix_channel(&node_sock).await.unwrap());
+
+    let cap_with = |fs_type: &str, flags: &[&str], mode: access_mode::Mode| VolumeCapability {
+        access_type: Some(AccessType::Mount(MountVolume {
+            fs_type: fs_type.to_owned(),
+            mount_flags: flags.iter().map(|s| (*s).to_owned()).collect(),
+            volume_mount_group: String::new(),
+        })),
+        access_mode: Some(AccessMode { mode: mode as i32 }),
+    };
+
+    // 1. CreateVolume rejects unsupported mount_flags and unsupported fs_type.
+    for bad_cap in [
+        cap_with(
+            "",
+            &["noexec", "unknown_opt"],
+            access_mode::Mode::MultiNodeMultiWriter,
+        ),
+        cap_with(
+            "",
+            &["nosymfollow"],
+            access_mode::Mode::MultiNodeMultiWriter,
+        ),
+        cap_with("ext4", &[], access_mode::Mode::MultiNodeMultiWriter),
+        cap_with("", &["rw"], access_mode::Mode::MultiNodeReaderOnly),
+    ] {
+        let err = ctrl_client
+            .create_volume(CreateVolumeRequest {
+                name: "pvc-bad-flags".into(),
+                volume_capabilities: vec![bad_cap],
+                ..Default::default()
+            })
+            .await
+            .expect_err("unsupported mount capability must fail CreateVolume");
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    // Create a valid volume with supported flags.
+    let valid_flags_cap = cap_with(
+        "zulufs",
+        &["noexec", "nosuid", "nodev", "noatime"],
+        access_mode::Mode::MultiNodeMultiWriter,
+    );
+    let created = ctrl_client
+        .create_volume(CreateVolumeRequest {
+            name: "pvc-flags".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 1024 * 1024,
+                limit_bytes: 0,
+            }),
+            volume_capabilities: vec![valid_flags_cap.clone()],
+            ..Default::default()
+        })
+        .await
+        .expect("create volume with supported flags")
+        .into_inner()
+        .volume
+        .expect("volume");
+
+    // 2. ValidateVolumeCapabilities returns confirmed=None for unsupported flags/fs_type and
+    //    confirms supported flags.
+    for bad_cap in [
+        cap_with(
+            "",
+            &["noexec", "unknown_opt"],
+            access_mode::Mode::MultiNodeMultiWriter,
+        ),
+        cap_with(
+            "",
+            &["nosymfollow"],
+            access_mode::Mode::MultiNodeMultiWriter,
+        ),
+        cap_with("ext4", &[], access_mode::Mode::MultiNodeMultiWriter),
+    ] {
+        let resp = ctrl_client
+            .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+                volume_id: created.volume_id.clone(),
+                volume_context: created.volume_context.clone(),
+                volume_capabilities: vec![bad_cap],
+                ..Default::default()
+            })
+            .await
+            .expect("validate RPC succeeds with unconfirmed response")
+            .into_inner();
+        assert!(resp.confirmed.is_none());
+        assert!(!resp.message.is_empty());
+    }
+    let confirmed = ctrl_client
+        .validate_volume_capabilities(ValidateVolumeCapabilitiesRequest {
+            volume_id: created.volume_id.clone(),
+            volume_context: created.volume_context.clone(),
+            volume_capabilities: vec![valid_flags_cap],
+            ..Default::default()
+        })
+        .await
+        .expect("validate supported flags")
+        .into_inner();
+    assert!(confirmed.confirmed.is_some());
+
+    // 3. NodeStageVolume rejects unsupported flags and propagates supported flags.
+    let bad_stage = node_client
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: created.volume_id.clone(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            volume_capability: Some(cap_with(
+                "",
+                &["noexec", "bogus"],
+                access_mode::Mode::MultiNodeMultiWriter,
+            )),
+            volume_context: created.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("NodeStageVolume must reject unsupported mount_flags");
+    assert_eq!(bad_stage.code(), Code::InvalidArgument);
+
+    let stage_cap = cap_with(
+        "",
+        &["noexec", "nosuid", "ro"],
+        access_mode::Mode::MultiNodeMultiWriter,
+    );
+    let expected_opts = BindMountOptions {
+        readonly: true,
+        noexec: true,
+        nosuid: true,
+        ..BindMountOptions::default()
+    };
+    node_client
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: created.volume_id.clone(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            volume_capability: Some(stage_cap.clone()),
+            volume_context: created.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("stage with noexec,nosuid,ro");
+    assert_eq!(
+        mounter
+            .active_mount(&stage_path)
+            .expect("stage mount")
+            .options,
+        expected_opts
+    );
+
+    // 4. NodePublishVolume rejects unsupported flags and rw+readonly=true conflict.
+    let bad_pub_rw = node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: created.volume_id.clone(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            target_path: pub_path.to_string_lossy().into_owned(),
+            readonly: true,
+            volume_capability: Some(cap_with(
+                "",
+                &["rw"],
+                access_mode::Mode::MultiNodeMultiWriter,
+            )),
+            volume_context: created.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("rw flag must conflict with readonly=true");
+    assert_eq!(bad_pub_rw.code(), Code::InvalidArgument);
+
+    // Publish with mount_flags=["noexec","nosuid","ro"] and req.readonly=false: both mount options
+    // and the bound USRBIO listener MUST be read-only!
+    node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: created.volume_id.clone(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            target_path: pub_path.to_string_lossy().into_owned(),
+            readonly: false,
+            volume_capability: Some(stage_cap),
+            volume_context: created.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("publish with noexec,nosuid,ro");
+    assert_eq!(
+        mounter.active_mount(&pub_path).expect("pub mount").options,
+        expected_opts
+    );
+    let specs = cluster.daemon.export_bound_listener_specs_with_readonly();
+    assert_eq!(specs.len(), 1);
+    assert!(
+        specs[0].3,
+        "mount_flag 'ro' must enforce readonly=true on bound USRBIO listener even when req.readonly=false"
+    );
+
+    // 5. Conflicting retry on already-mounted target_path with different mount_flags fails.
+    let conflict = node_client
+        .node_publish_volume(NodePublishVolumeRequest {
+            volume_id: created.volume_id.clone(),
+            staging_target_path: stage_path.to_string_lossy().into_owned(),
+            target_path: pub_path.to_string_lossy().into_owned(),
+            readonly: false,
+            volume_capability: Some(cap_with(
+                "",
+                &["nosuid", "ro"],
+                access_mode::Mode::MultiNodeMultiWriter,
+            )),
+            volume_context: created.volume_context.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("re-publishing with conflicting mount_flags must fail");
+    assert_eq!(conflict.code(), Code::AlreadyExists);
 
     let _ = node_sd_tx.send(());
     let _ = ctrl_sd_tx.send(());

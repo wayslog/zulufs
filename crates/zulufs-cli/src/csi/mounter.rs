@@ -4,7 +4,147 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use zulufs_common::{Result, ZulufsError};
+
+/// Per-volume Linux VFS bind-mount flags honored by `csi.zulufs.io`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindMountOptions {
+    pub readonly: bool,
+    pub noexec: bool,
+    pub nosuid: bool,
+    pub nodev: bool,
+    pub noatime: bool,
+    pub nodiratime: bool,
+    pub relatime: bool,
+    pub strictatime: bool,
+}
+
+impl BindMountOptions {
+    /// Constructs options with only `readonly` toggled.
+    pub const fn with_readonly(readonly: bool) -> Self {
+        Self {
+            readonly,
+            noexec: false,
+            nosuid: false,
+            nodev: false,
+            noatime: false,
+            nodiratime: false,
+            relatime: false,
+            strictatime: false,
+        }
+    }
+
+    /// Returns `true` if any per-volume flag requires an `MS_BIND | MS_REMOUNT`.
+    pub const fn needs_remount(self) -> bool {
+        self.readonly
+            || self.noexec
+            || self.nosuid
+            || self.nodev
+            || self.noatime
+            || self.nodiratime
+            || self.relatime
+            || self.strictatime
+    }
+
+    /// Returns `true` if any flag other than `readonly` is requested.
+    pub const fn has_non_readonly_flags(self) -> bool {
+        self.noexec
+            || self.nosuid
+            || self.nodev
+            || self.noatime
+            || self.nodiratime
+            || self.relatime
+            || self.strictatime
+    }
+}
+
+/// Result of validating CSI `MountVolume.mount_flags`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedCsiMountFlags {
+    pub options: BindMountOptions,
+    pub explicit_rw: bool,
+}
+
+/// Validates and parses CSI `MountVolume.mount_flags` (supporting comma-separated entries).
+///
+/// Rejects empty tokens, conflicting flags (`ro`+`rw`, multiple atime modes), and any unsupported
+/// flag (including `nosymfollow`, because USRBIO resolves in-volume symlinks).
+pub fn parse_csi_mount_flags(
+    raw_flags: &[String],
+) -> std::result::Result<ParsedCsiMountFlags, String> {
+    let mut parsed = ParsedCsiMountFlags::default();
+    for entry in raw_flags {
+        if entry.is_empty() {
+            return Err("unsupported empty mount_flag".into());
+        }
+        for tok in entry.split(',') {
+            if tok.is_empty() {
+                return Err(format!("unsupported empty mount_flag segment in '{entry}'"));
+            }
+            match tok {
+                "ro" => parsed.options.readonly = true,
+                "rw" => parsed.explicit_rw = true,
+                "noexec" => parsed.options.noexec = true,
+                "nosuid" => parsed.options.nosuid = true,
+                "nodev" => parsed.options.nodev = true,
+                "noatime" => parsed.options.noatime = true,
+                "nodiratime" => parsed.options.nodiratime = true,
+                "relatime" => parsed.options.relatime = true,
+                "strictatime" => parsed.options.strictatime = true,
+                other => {
+                    return Err(format!("unsupported mount_flag '{other}'"));
+                }
+            }
+        }
+    }
+    if parsed.options.readonly && parsed.explicit_rw {
+        return Err("conflicting mount_flags 'ro' and 'rw'".into());
+    }
+    let atime_count = u8::from(parsed.options.noatime)
+        + u8::from(parsed.options.relatime)
+        + u8::from(parsed.options.strictatime);
+    if atime_count > 1 {
+        return Err(
+            "conflicting atime mount_flags: specify at most one of noatime, relatime, or strictatime"
+                .into(),
+        );
+    }
+    Ok(parsed)
+}
+
+/// Returns `true` if `actual_opts` parsed from `/proc/self/mountinfo` satisfies `requested`.
+pub fn mount_options_match(actual_opts: &[String], requested: BindMountOptions) -> bool {
+    if mount_options_is_readonly(actual_opts) != requested.readonly {
+        return false;
+    }
+    if requested.noexec && !actual_opts.iter().any(|o| o == "noexec") {
+        return false;
+    }
+    if requested.nosuid && !actual_opts.iter().any(|o| o == "nosuid") {
+        return false;
+    }
+    if requested.nodev && !actual_opts.iter().any(|o| o == "nodev") {
+        return false;
+    }
+    if requested.nodiratime && !actual_opts.iter().any(|o| o == "nodiratime") {
+        return false;
+    }
+    if requested.noatime && !actual_opts.iter().any(|o| o == "noatime") {
+        return false;
+    }
+    if requested.relatime && !actual_opts.iter().any(|o| o == "relatime") {
+        return false;
+    }
+    if requested.strictatime
+        && actual_opts
+            .iter()
+            .any(|o| o == "noatime" || o == "relatime")
+    {
+        return false;
+    }
+    true
+}
 
 /// Host mount operations required by [`crate::csi::CsiNodeService`] to bind-mount volume subpaths
 /// from the node-shared `Mount Daemon` FUSE mountpoint and per-Pod `usrbio.sock` listeners.
@@ -24,6 +164,22 @@ pub trait MountOps: Send + Sync {
         Ok(None)
     }
 
+    /// Returns `Some(true)` if `target` is actively mounted matching `options`, `Some(false)` if
+    /// mounted with conflicting options, or `None` if unmounted or unknown.
+    fn mount_matches_options(
+        &self,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<Option<bool>> {
+        if !options.has_non_readonly_flags() {
+            return Ok(self
+                .mount_is_readonly(target)?
+                .map(|actual_ro| actual_ro == options.readonly));
+        }
+        let _ = target;
+        Ok(None)
+    }
+
     /// Marks `target` as `MS_SLAVE` (Linux mount propagation) so child submounts (such as per-Pod
     /// `usrbio.sock` file bind-mounts) never propagate into a shared peer group across sibling
     /// RWX Pods. No-op by default for non-Linux / in-memory test mounters.
@@ -37,6 +193,22 @@ pub trait MountOps: Send + Sync {
     /// while preserving existing per-mount VFS flags.
     /// Must be idempotent when `target` is already mounted.
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()>;
+
+    /// Bind-mounts `source` onto `target` and enforces per-volume [`BindMountOptions`] via
+    /// `MS_BIND | MS_REMOUNT` when needed.
+    fn bind_mount_with_options(
+        &self,
+        source: &Path,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<()> {
+        if options.has_non_readonly_flags() {
+            return Err(ZulufsError::UnsupportedOperation(
+                "per-volume bind mount flags are not supported by this mounter".into(),
+            ));
+        }
+        self.bind_mount(source, target, options.readonly)
+    }
 
     /// Unmounts `target`. Must be idempotent if `target` is already unmounted or absent.
     fn unmount(&self, target: &Path) -> Result<()>;
@@ -337,6 +509,41 @@ impl LinuxMounter {
         }
         flags
     }
+
+    /// Merges requested per-volume [`BindMountOptions`] onto existing VFS mount flags, clearing
+    /// conflicting atime bits before applying `noatime`, `relatime`, or `strictatime`.
+    pub fn apply_bind_mount_options(
+        existing_vfs_flags: libc::c_ulong,
+        options: BindMountOptions,
+    ) -> libc::c_ulong {
+        let mut flags = existing_vfs_flags;
+        if options.readonly {
+            flags |= libc::MS_RDONLY;
+        }
+        if options.noexec {
+            flags |= libc::MS_NOEXEC;
+        }
+        if options.nosuid {
+            flags |= libc::MS_NOSUID;
+        }
+        if options.nodev {
+            flags |= libc::MS_NODEV;
+        }
+        if options.nodiratime {
+            flags |= libc::MS_NODIRATIME;
+        }
+        if options.noatime || options.relatime || options.strictatime {
+            flags &= !(libc::MS_NOATIME | libc::MS_RELATIME | libc::MS_STRICTATIME);
+            if options.noatime {
+                flags |= libc::MS_NOATIME;
+            } else if options.relatime {
+                flags |= libc::MS_RELATIME;
+            } else if options.strictatime {
+                flags |= libc::MS_STRICTATIME;
+            }
+        }
+        flags
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -369,6 +576,14 @@ impl MountOps for LinuxMounter {
         Ok(Self::read_mount_options(target)?.map(|opts| mount_options_is_readonly(&opts)))
     }
 
+    fn mount_matches_options(
+        &self,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<Option<bool>> {
+        Ok(Self::read_mount_options(target)?.map(|opts| mount_options_match(&opts, options)))
+    }
+
     fn make_slave(&self, target: &Path) -> Result<()> {
         let fd = Self::open_nofollow_path_fd(target)?;
         let c_fd = Self::proc_fd_cstring(&fd);
@@ -391,6 +606,15 @@ impl MountOps for LinuxMounter {
     }
 
     fn bind_mount(&self, source: &Path, target: &Path, readonly: bool) -> Result<()> {
+        self.bind_mount_with_options(source, target, BindMountOptions::with_readonly(readonly))
+    }
+
+    fn bind_mount_with_options(
+        &self,
+        source: &Path,
+        target: &Path,
+        options: BindMountOptions,
+    ) -> Result<()> {
         let already_mounted = self.is_mountpoint(target)?;
         let c_target = Self::path_to_cstring(target)?;
 
@@ -417,7 +641,7 @@ impl MountOps for LinuxMounter {
             }
         }
 
-        if readonly {
+        if options.needs_remount() {
             // Open a FRESH `O_PATH | O_NOFOLLOW` fd on `target` AFTER `MS_BIND` so Linux VFS
             // `traverse_mounts()` lands on the newly mounted child `vfsmount` root rather than
             // the underlying covered dentry (which would otherwise fail `MS_REMOUNT` with `EINVAL`).
@@ -444,7 +668,9 @@ impl MountOps for LinuxMounter {
                     return Err(err);
                 }
             };
-            let remount_flags = existing_flags | libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+            let remount_flags = Self::apply_bind_mount_options(existing_flags, options)
+                | libc::MS_BIND
+                | libc::MS_REMOUNT;
             let c_remount = Self::proc_fd_cstring(&remount_fd);
             // SAFETY: `c_remount` is a valid NUL-terminated `/proc/self/fd/<fd>` path backed by
             // the live `remount_fd` pointing at the newly mounted child vfsmount.
@@ -461,8 +687,8 @@ impl MountOps for LinuxMounter {
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if !already_mounted {
-                    // Roll back the writable mount so we never expose a read-write mount when
-                    // read-only was requested.
+                    // Roll back the mount so we never expose a mount missing requested flags
+                    // (e.g. `ro`, `noexec`, `nosuid`, `nodev`).
                     // SAFETY: `c_target` is a valid NUL-terminated C string.
                     let _ = unsafe { libc::umount2(c_target.as_ptr(), libc::UMOUNT_NOFOLLOW) };
                 }
