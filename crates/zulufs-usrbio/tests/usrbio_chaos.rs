@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
@@ -12,7 +13,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use zulufs_common::{
-    ChunkAllocMap, DurabilityPolicy, FileType, InodeAttr, InodeId, Result, StripeSeed, ZulufsError,
+    ChunkAllocMap, DurabilityPolicy, FileType, InodeAttr, InodeId, KvNamespaceId, Result,
+    StripeSeed, ZulufsError,
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 use zulufs_usrbio::scm_rights::{
@@ -1043,5 +1045,218 @@ async fn unfenced_write_slice_and_dma_barrier_quarantine_write_slab() {
     assert!(daemon.quarantine().is_empty());
 
     drop(client);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_enforces_handshake_timeout_and_pending_active_shm_quotas() {
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-quota-primary.sock");
+    let sock_a = tmp.path().join("listener-a.sock");
+    let sock_b = tmp.path().join("listener-b.sock");
+
+    let small_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let small_bytes = ShmLayout::compute(
+        small_ring.sq_capacity,
+        small_ring.cq_capacity,
+        small_ring.read_slab_count,
+        small_ring.write_slab_count,
+        small_ring.slab_size,
+    )
+    .expect("small layout")
+    .total_bytes;
+
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.handshake_timeout = Duration::from_millis(350);
+    dcfg.max_pending_handshakes_global = 8;
+    dcfg.max_pending_handshakes_per_uid = 4;
+    dcfg.max_pending_handshakes_per_listener = 2;
+    dcfg.max_active_sessions_global = 8;
+    dcfg.max_active_sessions_per_uid = 4;
+    dcfg.max_active_sessions_per_listener = 2;
+    dcfg.max_total_shm_bytes_global = small_bytes * 8;
+    dcfg.max_total_shm_bytes_per_uid = small_bytes * 4;
+    dcfg.max_total_shm_bytes_per_listener = small_bytes * 2;
+
+    let backend: Arc<dyn UsrbioBackend> = InMemoryBackend::new();
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, backend, transport)
+        .await
+        .expect("start quota daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(101))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(102))
+        .expect("bind listener B");
+
+    let connect_with_ring = |sock: std::path::PathBuf, ring: SessionRingConfig| {
+        let mut cfg = UsrbioClientConfig::new(sock);
+        cfg.ring_config = ring;
+        UsrbioClient::connect(cfg)
+    };
+
+    let wait_active = |daemon: &Arc<UsrbioDaemon>, expected: usize| {
+        let daemon = Arc::clone(daemon);
+        async move {
+            for _ in 0..100 {
+                if daemon.active_session_count() == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(daemon.active_session_count(), expected);
+        }
+    };
+
+    let is_closed_eof = |res: std::io::Result<usize>| match res {
+        Ok(0) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+        ),
+        Ok(_) => false,
+    };
+
+    // 1. Pending handshake quota + cross-listener isolation + handshake timeout.
+    let mut idle1 = StdUnixStream::connect(&sock_a).expect("idle1 connect");
+    let mut idle2 = StdUnixStream::connect(&sock_a).expect("idle2 connect");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut rejected3 = StdUnixStream::connect(&sock_a).expect("3rd connect");
+    rejected3
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("set read timeout");
+    let mut buf = [0u8; 1];
+    let rej_res = tokio::task::spawn_blocking(move || rejected3.read(&mut buf))
+        .await
+        .unwrap();
+    assert!(
+        is_closed_eof(rej_res),
+        "3rd pending connection on listener A must be rejected pre-spawn"
+    );
+
+    // Listener B MUST stay usable under the same UID while listener A is saturated.
+    let sb = sock_b.clone();
+    let cb = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sb, small_ring).expect("listener B unaffected by listener A pending cap")
+    })
+    .await
+    .unwrap();
+    drop(cb);
+    wait_active(&daemon, 0).await;
+
+    // Idle sockets must be closed once `handshake_timeout` elapses.
+    let (r1, r2) = tokio::task::spawn_blocking(move || {
+        idle1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("idle1 timeout");
+        idle2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("idle2 timeout");
+        let mut b1 = [0u8; 1];
+        let mut b2 = [0u8; 1];
+        (idle1.read(&mut b1), idle2.read(&mut b2))
+    })
+    .await
+    .unwrap();
+    assert!(is_closed_eof(r1), "idle1 must time out and close");
+    assert!(is_closed_eof(r2), "idle2 must time out and close");
+
+    let sa = sock_a.clone();
+    let c_after_timeout = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa, small_ring).expect("listener A accepts again after pending timeouts")
+    })
+    .await
+    .unwrap();
+    drop(c_after_timeout);
+    wait_active(&daemon, 0).await;
+
+    // 2. Active session quota + listener isolation + slot release on disconnect.
+    let sa1 = sock_a.clone();
+    let sa2 = sock_a.clone();
+    let c1 = tokio::task::spawn_blocking(move || connect_with_ring(sa1, small_ring).unwrap())
+        .await
+        .unwrap();
+    let c2 = tokio::task::spawn_blocking(move || connect_with_ring(sa2, small_ring).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(daemon.active_session_count(), 2);
+
+    let sa3 = sock_a.clone();
+    let active_err = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa3, small_ring)
+            .err()
+            .expect("3rd active session on listener A must fail")
+    })
+    .await
+    .unwrap();
+    assert!(
+        active_err.to_string().contains("active session limit"),
+        "unexpected active quota error: {active_err}"
+    );
+
+    // Listener B remains available while listener A is at its active session cap.
+    let sb2 = sock_b.clone();
+    let cb2 = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sb2, small_ring).expect("listener B unaffected by listener A active cap")
+    })
+    .await
+    .unwrap();
+    drop(cb2);
+    wait_active(&daemon, 2).await;
+
+    drop(c1);
+    wait_active(&daemon, 1).await;
+
+    let sa4 = sock_a.clone();
+    let c3 = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa4, small_ring).expect("slot released after c1 disconnect")
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.active_session_count(), 2);
+    drop(c2);
+    drop(c3);
+    wait_active(&daemon, 0).await;
+
+    // 3. SHM byte quota enforced strictly before allocating `/dev/shm`.
+    let oversized_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 4,
+        write_slab_count: 4,
+        slab_size: 64 * 1024,
+    };
+    let sa5 = sock_a.clone();
+    let shm_err = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa5, oversized_ring)
+            .err()
+            .expect("oversized SHM request must be rejected")
+    })
+    .await
+    .unwrap();
+    assert!(
+        shm_err.to_string().contains("SHM byte quota"),
+        "unexpected SHM quota error: {shm_err}"
+    );
+    assert_eq!(daemon.active_session_count(), 0);
+
+    let sa6 = sock_a.clone();
+    let c_final = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa6, small_ring).expect("rejected SHM request must not leak quota")
+    })
+    .await
+    .unwrap();
+    drop(c_final);
+    wait_active(&daemon, 0).await;
+
     daemon.shutdown().await;
 }

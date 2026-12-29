@@ -778,25 +778,25 @@ async fn main() -> ExitCode {
             }
         };
 
-        // Stop accepting new CSI control mutations and drain in-flight requests BEFORE exporting
-        // `bound_listeners` in `DaemonHandoffSnapshot` (without unlinking `--csi-ctl-sock` so the
-        // standby daemon can immediately re-bind it after cutover).
-        if let Some(ctl) = ctl_server.take() {
-            ctl.stop_without_unlink().await;
-        }
-
         #[cfg(target_os = "linux")]
         let mut fuse_detached = false;
         #[cfg(not(target_os = "linux"))]
         let fuse_detached = false;
-        let handoff_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+        let handoff_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_async_hook(
             &std_stream,
             &client,
             &vfs,
             &bridge,
             &daemon,
             Duration::from_secs(1),
-            || {
+            || async {
+                // Keep the CSI control server live during Phase 1 `PREWARM_OK` (which may take
+                // > 2s for RDMA `ibv_reg_mr`), then stop accepting new mutations and drain
+                // in-flight requests strictly before Phase 2 snapshot export (`--csi-ctl-sock` is
+                // preserved so standby can immediately re-bind it after cutover).
+                if let Some(ctl) = ctl_server.take() {
+                    ctl.stop_without_unlink().await;
+                }
                 #[cfg(target_os = "linux")]
                 if let Some(h) = fuse_handle.take() {
                     // Once `fuse_handle` is taken, even a failed `detach_for_handoff()` drops and
@@ -825,7 +825,9 @@ async fn main() -> ExitCode {
                     }
                     break;
                 }
-                if let Some(ref ctl_sock) = args.csi_ctl_sock {
+                if ctl_server.is_none()
+                    && let Some(ref ctl_sock) = args.csi_ctl_sock
+                {
                     match MountControlServer::start(ctl_sock.clone(), Arc::clone(&daemon)) {
                         Ok(srv) => ctl_server = Some(srv),
                         Err(e) => {

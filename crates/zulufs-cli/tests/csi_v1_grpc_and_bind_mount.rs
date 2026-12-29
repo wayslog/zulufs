@@ -5071,3 +5071,253 @@ async fn csi_grpc_honors_supported_mount_flags_and_rejects_unsupported_ones() {
     ctrl_h.await.unwrap().unwrap();
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn csi_control_server_stays_live_during_handoff_prewarm_and_drains_in_phase2() {
+    use std::os::fd::AsRawFd;
+    use zulufs_fuse::DaemonHandoffSnapshot;
+    use zulufs_transport::{DualModeConfig, DualModeTransport, RdmaMrRole, TcpTransport};
+    use zulufs_usrbio::scm_rights::{recv_framed_with_fd, send_framed_with_fd};
+
+    let cluster = TestCluster::start().await;
+    let ctl_sock = cluster.root.join("handoff-ctl.sock");
+    let sock_keep = cluster.root.join("pod-keep.sock");
+    let sock_remove = cluster.root.join("pod-remove.sock");
+    let sock_added = cluster.root.join("pod-added.sock");
+
+    let ctl_srv = MountControlServer::start(ctl_sock.clone(), Arc::clone(&cluster.daemon))
+        .expect("start control server");
+    let ctl_slot = Arc::new(tokio::sync::Mutex::new(Some(ctl_srv)));
+    let ctl_client = MountControlClient::with_timeouts(
+        ctl_sock.clone(),
+        Duration::from_secs(2),
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+    );
+
+    // Register `sock_keep` and `sock_remove` before handoff begins.
+    let c_init = ctl_client.clone();
+    let keep_init = sock_keep.clone();
+    let rm_init = sock_remove.clone();
+    tokio::task::spawn_blocking(move || {
+        c_init
+            .add_bound_listener_with_readonly(keep_init, "keep".into(), KvNamespaceId(301), false)
+            .expect("register sock_keep");
+        c_init
+            .add_bound_listener_with_readonly(rm_init, "remove".into(), KvNamespaceId(302), false)
+            .expect("register sock_remove");
+    })
+    .await
+    .unwrap();
+    assert!(sock_keep.exists());
+    assert!(sock_remove.exists());
+
+    let vfs_out = ZulufsVfs::new(Arc::clone(&cluster.client), ZulufsVfsConfig::default());
+    let bridge_out =
+        UsrbioClientBridge::new(Arc::clone(&cluster.client), UsrbioBridgeConfig::default());
+    let (sock_out, sock_in) = std::os::unix::net::UnixStream::pair().expect("handoff unix pair");
+
+    let (prewarm_rx_ready_tx, prewarm_rx_ready_rx) = oneshot::channel::<()>();
+    let (release_prewarm_tx, release_prewarm_rx) = oneshot::channel::<()>();
+
+    // Outgoing keeps the CSI control server live through Phase 1 `PREWARM_OK` and drains it
+    // inside the Phase 2 async pre-snapshot hook (mirroring `zulufs-mount.rs`).
+    let ctl_for_hook = Arc::clone(&ctl_slot);
+    let client_out = Arc::clone(&cluster.client);
+    let daemon_out = Arc::clone(&cluster.daemon);
+    let outgoing_task = tokio::spawn(async move {
+        MountUpgradeCoordinator::execute_outgoing_handoff_with_async_hook(
+            &sock_out,
+            &client_out,
+            &vfs_out,
+            &bridge_out,
+            &daemon_out,
+            Duration::from_secs(1),
+            move || async move {
+                if let Some(ctl) = ctl_for_hook.lock().await.take() {
+                    ctl.stop_without_unlink().await;
+                }
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    // Standby reads Phase 1 prewarm frames and intentionally holds back `PREWARM_OK` until
+    // the test completes control-socket mutations beyond `remove_retry_window` (500 ms).
+    let meta_ep = cluster.meta.endpoint().clone();
+    let standby_primary = cluster.root.join("usrbio-standby-phase2.sock");
+    let standby_task = tokio::spawn(async move {
+        let sock_pw = sock_in.try_clone()?;
+        let prewarm_count = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let (cnt_bytes, _) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64)?;
+            let count = u32::from_le_bytes(
+                cnt_bytes
+                    .try_into()
+                    .map_err(|_| ZulufsError::Codec("bad prewarm count".into()))?,
+            ) as usize;
+            for _ in 0..count {
+                let _ = recv_framed_with_fd(sock_pw.as_raw_fd(), 64 * 1024)?;
+            }
+            Ok(count)
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        assert_eq!(prewarm_count, 0);
+
+        let _ = prewarm_rx_ready_tx.send(());
+        let _ = release_prewarm_rx.await;
+
+        let sock_ok = sock_in.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            send_framed_with_fd(sock_ok.as_raw_fd(), b"PREWARM_OK", None)
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+
+        let sock_snap = sock_in.try_clone()?;
+        let snap_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let (bytes, _) = recv_framed_with_fd(sock_snap.as_raw_fd(), 16 * 1024 * 1024)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        let snap: DaemonHandoffSnapshot = zulufs_common::decode_compact(&snap_bytes)?;
+
+        let client_cfg = ZulufsClientConfig::new(vec![meta_ep]);
+        let pool = Arc::new(zulufs_io::AlignedBufferPool::new(client_cfg.buffer_pool)?);
+        let transport = DualModeTransport::auto_with_pool(
+            TcpTransport::new(),
+            &pool,
+            RdmaMrRole::Client,
+            None,
+            DualModeConfig::default(),
+        );
+        let client_in = ZulufsClient::connect_adopting_session_with_transport_and_pool(
+            client_cfg,
+            Arc::clone(&transport),
+            pool,
+            snap.session_agent.clone(),
+        )
+        .await?;
+        let vfs_in = ZulufsVfs::new(Arc::clone(&client_in), ZulufsVfsConfig::default());
+        vfs_in.handles().import_snapshot(snap.handle_table.clone());
+        let bridge_in =
+            UsrbioClientBridge::new(Arc::clone(&client_in), UsrbioBridgeConfig::default());
+        bridge_in.import_snapshot(snap.usrbio_bridge.clone());
+        let daemon_in = UsrbioDaemon::start_standby(
+            UsrbioDaemonConfig::new(standby_primary),
+            Arc::clone(&bridge_in) as Arc<dyn UsrbioBackend>,
+            Arc::clone(client_in.router().transport()),
+        );
+
+        let sock_adopt = sock_in.try_clone()?;
+        let d_adopt = Arc::clone(&daemon_in);
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _guard = rt.enter();
+            let _ = d_adopt.adopt_handoff_sessions(&sock_adopt)?;
+            let _ = d_adopt.adopt_bound_listeners_paused(&sock_adopt)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        daemon_in.activate_all_listeners_after_cutover()?;
+        let sock_done = sock_in.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            send_framed_with_fd(sock_done.as_raw_fd(), b"CUTOVER_OK", None)
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        Ok::<_, ZulufsError>((snap, client_in, daemon_in))
+    });
+
+    prewarm_rx_ready_rx
+        .await
+        .expect("standby received Phase 1 prewarm header");
+    // Wait longer than `remove_retry_window` (500 ms) while Phase 1 waits for `PREWARM_OK`.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    let c_mut = ctl_client.clone();
+    let rm_path = sock_remove.clone();
+    let add_path = sock_added.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        let removed = c_mut
+            .remove_bound_listener(&rm_path)
+            .expect("remove_bound_listener must hit live control server during Phase 1");
+        c_mut
+            .add_bound_listener_with_readonly(add_path, "added".into(), KvNamespaceId(303), true)
+            .expect("add_bound_listener must hit live control server during Phase 1");
+        removed
+    })
+    .await
+    .unwrap();
+    assert!(
+        removed,
+        "expected server-side removal (Ok(true)), not local timeout unlink fallback (Ok(false))"
+    );
+
+    let _ = release_prewarm_tx.send(());
+    outgoing_task.await.unwrap().expect("outgoing handoff ok");
+    let (snap, standby_client, standby_daemon) =
+        standby_task.await.unwrap().expect("standby adopt ok");
+    assert!(
+        ctl_slot.lock().await.is_none(),
+        "control server must be stopped and drained inside Phase 2 hook"
+    );
+
+    let snap_map: HashMap<PathBuf, (String, KvNamespaceId, bool)> = snap
+        .readonly_bound_listeners
+        .into_iter()
+        .map(|(p, sub, ns, ro)| (p, (sub, ns, ro)))
+        .collect();
+    assert_eq!(
+        snap_map.get(&sock_keep),
+        Some(&("keep".to_string(), KvNamespaceId(301), false))
+    );
+    assert_eq!(
+        snap_map.get(&sock_added),
+        Some(&("added".to_string(), KvNamespaceId(303), true))
+    );
+    assert!(
+        !snap_map.contains_key(&sock_remove),
+        "removed listener must not appear in Phase 2 snapshot"
+    );
+
+    let standby_map: HashMap<PathBuf, (String, KvNamespaceId, bool)> = standby_daemon
+        .export_bound_listener_specs_with_readonly()
+        .into_iter()
+        .map(|(p, sub, ns, ro)| (p, (sub, ns, ro)))
+        .collect();
+    assert_eq!(
+        standby_map.get(&sock_keep),
+        Some(&("keep".to_string(), KvNamespaceId(301), false))
+    );
+    assert_eq!(
+        standby_map.get(&sock_added),
+        Some(&("added".to_string(), KvNamespaceId(303), true))
+    );
+    assert!(
+        !standby_map.contains_key(&sock_remove),
+        "removed listener must not be adopted by standby"
+    );
+    assert!(!sock_remove.exists());
+
+    // Confirm both surviving listeners are actively served by standby.
+    let sk = sock_keep.clone();
+    let sa = sock_added.clone();
+    tokio::task::spawn_blocking(move || {
+        let c_keep = UsrbioClient::connect(UsrbioClientConfig::new(sk))
+            .expect("sock_keep must remain connectable on standby");
+        c_keep.close_session();
+        let c_added = UsrbioClient::connect(UsrbioClientConfig::new(sa))
+            .expect("sock_added must be connectable on standby");
+        c_added.close_session();
+    })
+    .await
+    .unwrap();
+
+    standby_daemon.shutdown().await;
+    standby_client.shutdown();
+    cluster.shutdown().await;
+}

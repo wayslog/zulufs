@@ -269,6 +269,32 @@ impl MountUpgradeCoordinator {
     where
         F: FnOnce() -> Result<()>,
     {
+        Self::execute_outgoing_handoff_with_async_hook(
+            outgoing_sock,
+            client,
+            vfs,
+            bridge,
+            daemon,
+            drain_timeout,
+            move || std::future::ready(pre_snapshot_hook()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_outgoing_handoff_with_async_hook<F, Fut>(
+        outgoing_sock: &UnixStream,
+        client: &Arc<ZulufsClient>,
+        vfs: &Arc<ZulufsVfs>,
+        bridge: &Arc<UsrbioClientBridge>,
+        daemon: &Arc<UsrbioDaemon>,
+        drain_timeout: Duration,
+        pre_snapshot_hook: F,
+    ) -> Result<HandoffCutoverReport>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         // Phase 1 (0 ms pause): Pre-warm standby with all active `shm_fd`s.
         let sock_pw = outgoing_sock.try_clone()?;
         let d_pw = Arc::clone(daemon);
@@ -295,7 +321,7 @@ impl MountUpgradeCoordinator {
         }
 
         let phase2_res: Result<(usize, usize)> = async {
-            pre_snapshot_hook()?;
+            pre_snapshot_hook().await?;
             client.flush_all_buffered_writes().await?;
             // Stop outgoing bound-listener accept loops WITHOUT closing the retained listening
             // socket FDs so the kernel listen queue stays open while `SCM_RIGHTS` transfers each
