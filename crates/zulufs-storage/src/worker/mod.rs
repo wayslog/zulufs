@@ -1062,6 +1062,19 @@ impl<K: KvEngine> StorageTarget<K> {
         .await
     }
 
+    /// Deletes an `Ephemeral1NoFsync` block only if it is already expired at monotonic `now_ms`.
+    pub async fn delete_ephemeral_if_expired(
+        &self,
+        key: EphemeralKey,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let slice_id = self.slice_for_ephemeral(&key);
+        self.dispatch_slice(slice_id, move |ctx, slice| async move {
+            slice_read::delete_ephemeral_if_expired(&ctx.env, &slice, key, now_ms).await
+        })
+        .await
+    }
+
     /// Acquires an epoch-verified [`ChunkDmaReadLease`] on default `ChainId(0)`.
     pub async fn acquire_dma_read_lease(
         &self,

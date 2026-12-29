@@ -32,7 +32,10 @@ use zulufs_client::{
     current_peer_recorder, normalize_subpath, register_active_dma_barrier, validate_symlink_target,
     with_detached_dma_recorder, with_dma_barrier_registrar, with_peer_recorder,
 };
-use zulufs_common::{FileType, InodeAttr, InodeId, InodeTruncateFence, Result, ZulufsError};
+use zulufs_common::{
+    DEFAULT_CHUNK_KV_MAX_TTL_MS, FileType, InodeAttr, InodeId, InodeTruncateFence, Result,
+    ZulufsError,
+};
 use zulufs_transport::ExternalRmaSlice;
 use zulufs_usrbio::{
     ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
@@ -178,6 +181,8 @@ pub struct UsrbioBridgeConfig {
     pub mountpoint: Option<PathBuf>,
     /// Bounded TTL for handleless path-based `Pread`/`ReadRanges` read-metadata cache (`P1-5`).
     pub read_meta_ttl: Duration,
+    /// Daemon-configured maximum `ttl_ms` ceiling enforced on `UsrbioRequest::ChunkKvPut`.
+    pub chunk_kv_max_ttl_ms: u64,
 }
 
 impl Default for UsrbioBridgeConfig {
@@ -185,6 +190,7 @@ impl Default for UsrbioBridgeConfig {
         Self {
             mountpoint: None,
             read_meta_ttl: Duration::from_millis(250),
+            chunk_kv_max_ttl_ms: DEFAULT_CHUNK_KV_MAX_TTL_MS,
         }
     }
 }
@@ -1904,6 +1910,7 @@ impl UsrbioClientBridge {
                 model_layout_salt,
                 prefix_hash_128,
                 replicas,
+                ttl_ms,
                 data,
             } => {
                 // ALWAYS stamp `ctx.kv_namespace_id` from daemon-private `SessionIsolationCtx`!
@@ -1912,10 +1919,20 @@ impl UsrbioClientBridge {
                     zulufs_common::ModelLayoutSalt(model_layout_salt),
                     prefix_hash_128,
                 );
+                let max_ttl = self.config.chunk_kv_max_ttl_ms.max(1);
+                let bounded_ttl = match ttl_ms {
+                    Some(0) => {
+                        return Err(ZulufsError::InvalidArgument(
+                            "ChunkKvPut ttl_ms must be > 0".into(),
+                        ));
+                    }
+                    Some(ms) => Some(ms.min(max_ttl)),
+                    None => None,
+                };
                 let written = self
                     .client
                     .chunk_kv()
-                    .put_chunk_dma(key, data.into_dma_slice(), replicas)
+                    .put_chunk_dma_with_ttl(key, data.into_dma_slice(), replicas, bounded_ttl)
                     .await?;
                 Ok(UsrbioResponse::U64(written as u64))
             }
@@ -1969,16 +1986,16 @@ impl UsrbioClientBridge {
                     .chunk_kv()
                     .batch_get_chunks(&keys, max_item_len, replicas)
                     .await?;
-                let mut packed = Vec::new();
+                let mut packed = Vec::with_capacity(4 + keys.len().saturating_mul(5));
                 packed.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 for opt in items {
                     match opt {
-                        Some(b) => {
+                        Some(b) if b.len() <= max_item_len => {
                             packed.push(1);
                             packed.extend_from_slice(&(b.len() as u32).to_le_bytes());
                             packed.extend_from_slice(&b);
                         }
-                        None => {
+                        _ => {
                             packed.push(0);
                             packed.extend_from_slice(&0u32.to_le_bytes());
                         }

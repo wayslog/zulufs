@@ -244,7 +244,7 @@ async fn run_suite_usrbio_fio(ops: usize) -> Result<UsrbioFioReport> {
         tmp.path(),
         3,
         vec![HomeShardId(0)],
-        Tier0DramRingConfig::default(),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
     )
     .await?;
     let client =
@@ -361,7 +361,7 @@ async fn run_suite_mdtest(files: usize) -> Result<MdtestReport> {
         tmp.path(),
         1,
         vec![HomeShardId(0), HomeShardId(1)],
-        Tier0DramRingConfig::default(),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
     )
     .await?;
     let client =
@@ -446,7 +446,7 @@ async fn run_suite_dlio() -> Result<DlioReport> {
         tmp.path(),
         1,
         vec![HomeShardId(0)],
-        Tier0DramRingConfig::default(),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
     )
     .await?;
     let client =
@@ -547,10 +547,8 @@ async fn run_suite_dlio() -> Result<DlioReport> {
 
 async fn run_suite_chunkkv_chaos(ops: usize) -> Result<ChunkKvChaosReport> {
     let tmp = TempDir::new()?;
-    let dram_cfg = Tier0DramRingConfig {
-        slot_count: 8, // Tight ring to force real DRAM eviction -> NVMe spill churn!
-        slot_bytes: 64 * 1024,
-    };
+    let mut dram_cfg = Tier0DramRingConfig::miniaturized_for_test(8 * 1024 * 1024);
+    dram_cfg.max_entries = Some(8); // Tight ring to force real DRAM eviction -> NVMe spill churn!
     let (meta, servers) = start_cluster(tmp.path(), 3, vec![HomeShardId(0)], dram_cfg).await?;
     let client =
         ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()])).await?;
@@ -588,12 +586,22 @@ async fn run_suite_chunkkv_chaos(ops: usize) -> Result<ChunkKvChaosReport> {
     let corrupt_key = ChunkKvKey::new(ns, salt, 0xDEAD_BEEF_CAFE);
     let corrupt_payload = vec![0xA5u8; payload_len];
     kv_cli.put_chunk(corrupt_key, &corrupt_payload, 1).await?;
-    // Write 16 filler keys across all 3 targets to guarantee `corrupt_key` evicts from the 8-slot DRAM ring.
+    // Write 16 filler keys across all 3 targets in batches, waiting for background watermark
+    // drains between batches so `corrupt_key` is deterministically evicted out of the 8-entry DRAM
+    // ring onto NVMe `ephem_00000.dat` rather than remaining hot while fillers bypass.
     for j in 0..16u128 {
         let filler = ChunkKvKey::new(ns, salt, 0xCAFE_0000 + j);
         kv_cli
             .put_chunk(filler, &vec![0x3Cu8; payload_len], 3)
             .await?;
+        if (j + 1) % 4 == 0 {
+            for srv in &servers {
+                let _ = srv
+                    .dram_ring()
+                    .wait_bg_spills_idle(Duration::from_secs(2))
+                    .await;
+            }
+        }
     }
     let mut check_buf = vec![0u8; payload_len];
     let pre_corrupt_hit = kv_cli

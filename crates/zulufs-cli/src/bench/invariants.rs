@@ -192,10 +192,7 @@ async fn check_ephemeral_xxh3_corruption_cache_miss(dir: &Path) -> Result<String
     ));
     let payload = vec![0x5Au8; 40 * 1024];
     let w = target
-        .write_ephemeral(EphemeralWriteReq {
-            key: kv_key,
-            data: payload.clone().into(),
-        })
+        .write_ephemeral(EphemeralWriteReq::new(kv_key, payload.clone()))
         .await?;
 
     let hit = target
@@ -204,7 +201,7 @@ async fn check_ephemeral_xxh3_corruption_cache_miss(dir: &Path) -> Result<String
             caller: EphemeralCaller::ChunkKv,
         })
         .await?;
-    if !matches!(hit, EphemeralReadOutcome::Hit(ref b) if b[..] == payload[..]) {
+    if !matches!(hit, EphemeralReadOutcome::Hit { ref data, .. } if data[..] == payload[..]) {
         return Err(zulufs_common::ZulufsError::InvalidArgument(
             "clean ephemeral read did not return exact Hit".to_owned(),
         ));

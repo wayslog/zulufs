@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{InodeAttr, InodeId, Result, ZulufsError};
 
 use crate::ring_abi::{
-    CqEntry, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
-    ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
+    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion,
+    SlabToken, SqEntry, UsrbioOp, errno_to_error,
 };
 use crate::scm_rights::{
     HandshakeReq, HandshakeResp, SessionRingConfig, configure_socket_nosigpipe,
@@ -1830,9 +1831,41 @@ impl UsrbioClient {
         src_len: usize,
         replicas: u8,
     ) -> Result<usize> {
+        // SAFETY: caller upholds raw pointer readability contract for `src_len` bytes.
+        unsafe {
+            self.chunk_kv_put_raw_with_ttl(
+                model_layout_salt,
+                prefix_hash_128,
+                src,
+                src_len,
+                replicas,
+                None,
+            )
+        }
+    }
+
+    /// Writes a `256-bit` `Chunk KV` block with an optional per-entry `ttl_ms` (bounded by the
+    /// Mount / Storage Daemon max TTL ceiling) directly from raw pointer `src` (`src_len` bytes).
+    ///
+    /// # Safety
+    /// Caller must ensure `src` is valid for `src_len` readable bytes for the duration of this call.
+    pub unsafe fn chunk_kv_put_raw_with_ttl(
+        &self,
+        model_layout_salt: u64,
+        prefix_hash_128: u128,
+        src: *const u8,
+        src_len: usize,
+        replicas: u8,
+        ttl_ms: Option<u64>,
+    ) -> Result<usize> {
         if src_len == 0 {
             return Err(ZulufsError::InvalidArgument(
                 "chunk_kv_put_raw payload cannot be empty".into(),
+            ));
+        }
+        if ttl_ms == Some(0) {
+            return Err(ZulufsError::InvalidArgument(
+                "chunk_kv_put_raw ttl_ms must be > 0".into(),
             ));
         }
         let slab_size = self.slab_size() as usize;
@@ -1843,12 +1876,19 @@ impl UsrbioClient {
         }
         let hi = (prefix_hash_128 >> 64) as u64;
         let lo = prefix_hash_128 as u64;
-        let rep = u16::from(replicas.clamp(1, 3));
+        let mut flags = u16::from(replicas.clamp(1, 3));
+        let offset = match ttl_ms {
+            Some(ms) => {
+                flags |= SQE_FLAG_CHUNK_KV_HAS_TTL;
+                ms
+            }
+            None => 0,
+        };
         self.execute_op_with_writer(
             UsrbioOp::ChunkKvPut,
-            rep,
+            flags,
             model_layout_salt,
-            0,
+            offset,
             src_len as u64,
             hi,
             lo,
@@ -1948,8 +1988,12 @@ impl UsrbioClient {
                 // `4 + next_count * (5 + next_max) <= slab_size` (`R1 P2-2`).
                 let worst_resp = 4usize
                     .saturating_add(next_count.saturating_mul(5usize.saturating_add(next_max)));
-                let req_len = 4usize.saturating_add(next_count * 16);
-                if (worst_resp > slab_size || req_len > slab_size) && batch_end > idx {
+                let req_len = 4usize.saturating_add(next_count.saturating_mul(16));
+                if (next_count > MAX_USRBIO_CHUNK_KV_BATCH_ITEMS
+                    || worst_resp > slab_size
+                    || req_len > slab_size)
+                    && batch_end > idx
+                {
                     break;
                 }
                 if worst_resp > slab_size || req_len > slab_size {
@@ -1962,14 +2006,20 @@ impl UsrbioClient {
             if batch_end == idx {
                 let (ptr, len) = dsts[idx];
                 // SAFETY: caller guarantees `(ptr, len)` is writable.
-                results[idx] = unsafe {
+                results[idx] = match unsafe {
                     self.chunk_kv_get_into_raw(
                         model_layout_salt,
                         prefix_hashes[idx],
                         ptr,
                         len,
                         replicas,
-                    )?
+                    )
+                } {
+                    Ok(val) => val,
+                    // Oversized item exceeding `dst_len` / `slab_size`: skip cleanly instead of
+                    // aborting the entire batch (`R2 P2-1`).
+                    Err(ZulufsError::InvalidArgument(_)) => None,
+                    Err(e) => return Err(e),
                 };
                 idx += 1;
                 continue;
@@ -2031,9 +2081,11 @@ impl UsrbioClient {
                             ));
                         }
                         if item_len > dst_len {
-                            return Err(ZulufsError::InvalidArgument(format!(
-                                "ChunkKvBatchGet item {item_len} B exceeds dst_len {dst_len} B"
-                            )));
+                            // Heterogeneous batch: item fit `max_item_len` but exceeds this slot's
+                            // `dst_len`; skip cleanly without aborting remaining items (`R2 P2-1`).
+                            pos += item_len;
+                            out.push(None);
+                            continue;
                         }
                         if item_len > 0 {
                             // SAFETY: caller guarantees `dst_ptr` is writable for `dst_len >= item_len`

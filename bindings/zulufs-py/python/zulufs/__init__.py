@@ -215,9 +215,14 @@ class ZulufsChunkKv:
         prefix_hash: bytes | int,
         buf: Any,
         replicas: int = 1,
+        ttl_ms: int | None = None,
     ) -> int:
         return self._native.put(
-            model_layout_salt, prefix_hash, ZulufsClient._unwrap_buffer(buf), replicas=replicas
+            model_layout_salt,
+            prefix_hash,
+            ZulufsClient._unwrap_buffer(buf),
+            replicas=replicas,
+            ttl_ms=ttl_ms,
         )
 
     def get_into(

@@ -30,8 +30,10 @@ pub use engine::tiny_kv_store::{
 };
 pub use engine::zero_warmer::{ProgressiveZeroWarmer, ZeroWarmStepReport};
 pub use ephemeral::{
-    DramDmaReadLease, PinnedDramRead, Tier0DramRing, Tier0DramRingConfig, Tier0DramRingStats,
-    Tier0GetOutcome, Tier0PutOutcome,
+    BackgroundSpillHandle, DEFAULT_TIER0_BG_SWEEP_INTERVAL, DEFAULT_TIER0_CAPACITY_BYTES,
+    DEFAULT_TIER0_HIGH_WATERMARK_PCT, DEFAULT_TIER0_LOW_WATERMARK_PCT, DramDmaReadLease,
+    PinnedDramRead, Tier0DramRing, Tier0DramRingConfig, Tier0DramRingStats, Tier0GetOutcome,
+    Tier0PutOutcome, Tier0RmaGetOutcome,
 };
 pub use rpc_server::{StorageRpcServer, StorageRpcServerConfig};
 pub use scrubber::{BackgroundScrubber, ScrubReport};

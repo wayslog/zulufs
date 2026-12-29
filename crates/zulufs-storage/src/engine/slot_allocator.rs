@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, ExtentRun, PhysicalSlotAddr, Result,
     SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK, SUBSLOT_256K_BYTES, SegmentRole, SliceId,
-    ZulufsError,
+    ZulufsError, monotonic_now_ms,
 };
 use zulufs_kv::{SliceSegMeta, SliceSegMetaDelta};
 
@@ -1002,6 +1002,11 @@ pub struct EphemeralRingSlot {
     pub block_count_4k: u32,
 }
 
+/// Evicted ephemeral key paired with its tier-tagged allocator token.
+pub type EvictedEphemeralEntry = (EphemeralKey, u64);
+/// Reserved `Slot2M64M` units `(segment_id, extents, evicted_entries)` from two-phase reservation.
+pub type ReservedLargeUnits = (u16, Vec<ExtentRun>, Vec<EvictedEphemeralEntry>);
+
 /// Pure-RAM `4 KiB`-aligned append-only Ephemeral FIFO spill ring (`SegmentRole::Ephemeral`,
 /// `0` `RocksDB` WAL writes for ring cursors/bitmaps, `O(1)` reset on startup).
 #[derive(Debug)]
@@ -1011,6 +1016,9 @@ pub struct EphemeralFifoRing {
     total_4k_blocks: u64,
     write_cursor_block: u64,
     entries: HashMap<EphemeralKey, EphemeralEntryMeta>,
+    /// Exact generation-ordered index (`ring_generation_block -> key`) enabling `O(k log N)`
+    /// wrap-around eviction tracking even when async writes record out of order.
+    gen_index: BTreeMap<u64, EphemeralKey>,
 }
 
 impl EphemeralFifoRing {
@@ -1023,6 +1031,7 @@ impl EphemeralFifoRing {
             total_4k_blocks,
             write_cursor_block: 0,
             entries: HashMap::new(),
+            gen_index: BTreeMap::new(),
         }
     }
 
@@ -1032,9 +1041,20 @@ impl EphemeralFifoRing {
         self.total_4k_blocks * CRC_BLOCK_SIZE_BYTES as u64
     }
 
+    /// Encodes a `Fifo4K` ring generation into a tier-tagged `nvme_token` (bit 0 = `0`).
+    #[inline]
+    pub const fn token_for_gen(ring_generation_block: u64) -> u64 {
+        ring_generation_block << 1
+    }
+
     /// Allocates contiguous `4 KiB`-aligned blocks in FIFO order (wrapping to offset `0` if a
     /// block would straddle the ring end so reads/writes stay `1.0x` single-I/O).
-    pub fn allocate_contiguous(&mut self, byte_len: usize) -> Result<EphemeralRingSlot> {
+    ///
+    /// Returns the allocated slot and exact `(key, nvme_token)` pairs evicted by wrap-around.
+    pub fn allocate_contiguous(
+        &mut self,
+        byte_len: usize,
+    ) -> Result<(EphemeralRingSlot, Vec<(EphemeralKey, u64)>)> {
         let block_count = byte_len.max(1).div_ceil(CRC_BLOCK_SIZE_BYTES) as u64;
         if block_count > self.total_4k_blocks {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -1052,33 +1072,55 @@ impl EphemeralFifoRing {
         let physical_offset = (start_gen % self.total_4k_blocks) * CRC_BLOCK_SIZE_BYTES as u64;
         self.write_cursor_block += block_count;
 
-        // Lazily prune evicted entries from the RAM map when cursor advances past ring capacity.
+        // Prune exact wrap-around evicted entries in generation order so upstream spill indexes
+        // never leak RAM under continuous NVMe spilling.
         let min_live = self.write_cursor_block.saturating_sub(self.total_4k_blocks);
-        if min_live > 0 && self.entries.len() > 64 {
-            self.entries
-                .retain(|_, v| v.fifo_ring_gen().is_some_and(|g| g >= min_live));
+        let mut evicted = Vec::new();
+        if min_live > 0 {
+            while let Some((&gen_blk, _)) = self.gen_index.first_key_value() {
+                if gen_blk >= min_live {
+                    break;
+                }
+                if let Some((_, k)) = self.gen_index.pop_first()
+                    && self.entries.get(&k).and_then(|m| m.fifo_ring_gen()) == Some(gen_blk)
+                {
+                    self.entries.remove(&k);
+                    evicted.push((k, Self::token_for_gen(gen_blk)));
+                }
+            }
         }
 
-        Ok(EphemeralRingSlot {
-            segment_id: self.segment_id,
-            ring_generation_block: start_gen,
-            physical_offset,
-            block_count_4k: block_count as u32,
-        })
+        Ok((
+            EphemeralRingSlot {
+                segment_id: self.segment_id,
+                ring_generation_block: start_gen,
+                physical_offset,
+                block_count_4k: block_count as u32,
+            },
+            evicted,
+        ))
     }
 
-    /// Records a newly written ephemeral entry in RAM if its ring generation is at least as new
-    /// as any existing entry for `key`. Returns `true` if `meta` was installed.
+    /// Records a newly written ephemeral entry in RAM if its ring generation is still live and at
+    /// least as new as any existing entry for `key`. Returns `true` if `meta` was installed.
     pub fn record_entry(&mut self, key: EphemeralKey, meta: EphemeralEntryMeta) -> bool {
         let Some(new_gen) = meta.fifo_ring_gen() else {
             return false;
         };
-        if let Some(existing) = self.entries.get(&key)
-            && existing.fifo_ring_gen().is_some_and(|g| g > new_gen)
-        {
+        let min_live = self.write_cursor_block.saturating_sub(self.total_4k_blocks);
+        if new_gen < min_live {
             return false;
         }
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.fifo_ring_gen().is_some_and(|g| g > new_gen) {
+                return false;
+            }
+            if let Some(old_gen) = existing.fifo_ring_gen() {
+                self.gen_index.remove(&old_gen);
+            }
+        }
         self.entries.insert(key, meta);
+        self.gen_index.insert(new_gen, key);
         true
     }
 
@@ -1094,7 +1136,11 @@ impl EphemeralFifoRing {
 
     /// Removes an entry (e.g. after detecting a corrupt digest on Chunk KV read-back).
     pub fn remove_entry(&mut self, key: &EphemeralKey) -> Option<EphemeralEntryMeta> {
-        self.entries.remove(key)
+        let removed = self.entries.remove(key)?;
+        if let Some(old_gen) = removed.fifo_ring_gen() {
+            self.gen_index.remove(&old_gen);
+        }
+        Some(removed)
     }
 
     /// Checks whether `meta`'s ring blocks have not yet been overwritten by FIFO wrap-around.
@@ -1150,13 +1196,37 @@ impl EphemeralLargeSlotAllocator {
         self.segment_id
     }
 
+    /// Encodes a `Slot2M64M` sequence number into a tier-tagged `nvme_token` (bit 0 = `1`).
+    #[inline]
+    pub const fn token_for_seq(seq: u64) -> u64 {
+        (seq << 1) | 1
+    }
+
+    /// Current length of the internal FIFO eviction queue (exposed for memory-bound regression tests).
+    #[inline]
+    pub fn fifo_order_len(&self) -> usize {
+        self.fifo_order.len()
+    }
+
+    /// Amortized `O(1)` compaction preventing unbounded `fifo_order` growth when TTL expiry or
+    /// overwrites/deletes reclaim units without draining the FIFO queue.
+    fn maybe_compact_fifo_order(&mut self) {
+        let limit = self.entries.len().saturating_mul(4).saturating_add(64);
+        if self.fifo_order.len() > limit {
+            self.fifo_order.retain(|(k, seq)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(cur_seq, _)| cur_seq == seq)
+            });
+        }
+    }
+
     /// Phase 1 of two-phase `Slot2M64M` write (`R1 P0-2`): reserves `ceil(byte_len / 2 MiB)` units
     /// in pure RAM (FIFO-evicting oldest published entries if full) WITHOUT publishing `key` into
     /// `self.entries`, so concurrent readers can NEVER read unwritten disk units!
-    pub fn reserve_units(
-        &mut self,
-        byte_len: usize,
-    ) -> Result<(u16, Vec<ExtentRun>, Vec<EphemeralKey>)> {
+    ///
+    /// Returns `(segment_id, extents, evicted_keys_with_tokens)`.
+    pub fn reserve_units(&mut self, byte_len: usize) -> Result<ReservedLargeUnits> {
         let need = byte_len.max(1).div_ceil(zulufs_common::SUBBLOCK_SIZE_BYTES);
         if need > self.total_units_2m as usize {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -1167,6 +1237,23 @@ impl EphemeralLargeSlotAllocator {
         }
 
         let mut evicted = Vec::new();
+        // Reclaim expired Slot2M64M entries first before FIFO-evicting live warm blocks.
+        if self.free_units() < need {
+            let now_ms = monotonic_now_ms();
+            let expired_keys: Vec<(EphemeralKey, u64)> = self
+                .entries
+                .iter()
+                .filter_map(|(k, (seq, m))| {
+                    m.is_expired_at(now_ms)
+                        .then_some((*k, Self::token_for_seq(*seq)))
+                })
+                .collect();
+            for (ek, tok) in expired_keys {
+                if self.remove(&ek).is_some() {
+                    evicted.push((ek, tok));
+                }
+            }
+        }
         while self.free_units() < need {
             let Some((victim_key, victim_seq)) = self.fifo_order.pop_front() else {
                 break;
@@ -1177,9 +1264,10 @@ impl EphemeralLargeSlotAllocator {
                 .is_some_and(|(seq, _)| *seq == victim_seq);
             if is_current {
                 let _ = self.remove(&victim_key);
-                evicted.push(victim_key);
+                evicted.push((victim_key, Self::token_for_seq(victim_seq)));
             }
         }
+        self.maybe_compact_fifo_order();
 
         let mut chosen = Vec::with_capacity(need);
         for (idx, used) in self.used_units.iter_mut().enumerate() {
@@ -1215,6 +1303,8 @@ impl EphemeralLargeSlotAllocator {
 
     /// Phase 2 of two-phase `Slot2M64M` write (`R1 P0-2`): publishes `key` into `self.entries`
     /// ONLY AFTER `file.write_fixed` has completed, reclaiming any prior units for `key`.
+    ///
+    /// Returns `(meta, nvme_token)`.
     pub fn commit_entry(
         &mut self,
         key: EphemeralKey,
@@ -1222,19 +1312,22 @@ impl EphemeralLargeSlotAllocator {
         extents: Vec<ExtentRun>,
         byte_len: usize,
         xxh3_64_digest: u64,
-    ) -> EphemeralEntryMeta {
+        expires_at_ms: u64,
+    ) -> (EphemeralEntryMeta, u64) {
         let _ = self.remove(&key);
         let meta = EphemeralEntryMeta::Slot2M64M {
             segment_id,
             extents,
             byte_len: byte_len as u32,
             xxh3_64_digest,
+            expires_at_ms,
         };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.entries.insert(key, (seq, meta.clone()));
         self.fifo_order.push_back((key, seq));
-        meta
+        self.maybe_compact_fifo_order();
+        (meta, Self::token_for_seq(seq))
     }
 
     /// Releases previously reserved units if async `file.write_fixed` fails before commit (`R1 P0-2`).
@@ -1255,8 +1348,8 @@ impl EphemeralLargeSlotAllocator {
     ) -> Result<(EphemeralEntryMeta, Vec<EphemeralKey>)> {
         let _ = self.remove(&key);
         let (seg_id, extents, evicted) = self.reserve_units(byte_len)?;
-        let meta = self.commit_entry(key, seg_id, extents, byte_len, xxh3_64_digest);
-        Ok((meta, evicted))
+        let (meta, _) = self.commit_entry(key, seg_id, extents, byte_len, xxh3_64_digest, 0);
+        Ok((meta, evicted.into_iter().map(|(k, _)| k).collect()))
     }
 
     /// Looks up a live `Slot2M64M` entry.
@@ -1274,6 +1367,7 @@ impl EphemeralLargeSlotAllocator {
                 }
             }
         }
+        self.maybe_compact_fifo_order();
         Some(meta)
     }
 

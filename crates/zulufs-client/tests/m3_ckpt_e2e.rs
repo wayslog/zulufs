@@ -133,7 +133,13 @@ impl M3Cluster {
             boot_instance_id,
             heartbeat_interval: Duration::from_millis(200),
         };
-        let srv = StorageRpcServer::start(scfg, target).await.unwrap();
+        let srv = StorageRpcServer::start_with_dram_ring(
+            scfg,
+            target,
+            zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
         (srv, td)
     }
 

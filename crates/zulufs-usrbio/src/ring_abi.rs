@@ -29,6 +29,8 @@ pub const DEFAULT_WRITE_SLABS: u32 = 16;
 /// Default per-slab payload size (`256 KiB` — fits compact control payloads + `64 KiB`/`256 KiB` data bursts
 /// while keeping per-session `/dev/shm` footprint lean under 16-worker chaos tests).
 pub const DEFAULT_SLAB_SIZE: u32 = 256 * 1024;
+/// Maximum number of items allowed in a single `UsrbioOp::ChunkKvBatchGet` SQE.
+pub const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
 
 /// USRBIO submission opcode (`u16`).
 #[repr(u16)]
@@ -167,6 +169,11 @@ pub struct CqEntry {
 
 /// Sentinel `slab_index` indicating no slab is attached to an `SqEntry` or `CqEntry`.
 pub const NO_SLAB_INDEX: u32 = u32::MAX;
+
+/// Mask extracting `replicas` (`1..=3`) from `SqEntry::flags` for `ChunkKv*` ops.
+pub const SQE_FLAG_CHUNK_KV_REPLICAS_MASK: u16 = 0x00FF;
+/// Flag bit in `SqEntry::flags` indicating `SqEntry::offset` carries a `ttl_ms: u64` for `ChunkKvPut`.
+pub const SQE_FLAG_CHUNK_KV_HAS_TTL: u16 = 1 << 8;
 
 /// `8 B` generation-tagged slab token transferred across `free_write_ring` and `return_read_ring`.
 #[repr(C)]
