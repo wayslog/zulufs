@@ -427,15 +427,16 @@ impl MountUpgradeCoordinator {
             daemon.insert_prewarmed_shm(meta, shm);
         }
 
-        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s + live bound
-        // per-Pod `UnixListener` FDs (preserving original `S_IFSOCK` inodes across upgrades)!
+        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s + paused bound
+        // per-Pod `UnixListener` FDs (preserving original `S_IFSOCK` inodes across upgrades without
+        // stealing queued kernel-backlog connections before primary listener activation succeeds)!
         let sock_adopt = standby_sock.try_clone()?;
         let d_adopt = Arc::clone(&daemon);
         let handle = tokio::runtime::Handle::current();
         let adopted_res = tokio::task::spawn_blocking(move || -> Result<usize> {
             let _guard = handle.enter();
             let adopted = d_adopt.adopt_handoff_sessions(&sock_adopt)?;
-            let _bound = d_adopt.adopt_bound_listeners(&sock_adopt)?;
+            let _bound = d_adopt.adopt_bound_listeners_paused(&sock_adopt)?;
             Ok(adopted)
         })
         .await
@@ -449,10 +450,13 @@ impl MountUpgradeCoordinator {
                 return Err(err);
             }
         };
-        // Activate the primary UNIX socket listener BEFORE sending `CUTOVER_OK` so any standby
-        // bind failure cleanly tears down standby without unlinking handed-over bound sockets and
-        // lets outgoing roll back cleanly (`R2 P2-2`).
-        if let Err(err) = daemon.activate_listeners_after_cutover() {
+        // Activate the primary UNIX socket listener and then spawn paused bound-listener accept
+        // tasks BEFORE sending `CUTOVER_OK` so any standby bind failure cleanly tears down standby
+        // without unlinking handed-over bound sockets or stealing queued connections (`R2 P2-2`).
+        if let Err(err) = daemon
+            .activate_listeners_after_cutover()
+            .and_then(|()| daemon.activate_bound_listeners_after_cutover().map(|_| ()))
+        {
             daemon.shutdown_for_handoff().await;
             client.shutdown_for_handoff();
             let _ = send_framed_async(standby_sock, b"CUTOVER_ERR".to_vec(), None).await;

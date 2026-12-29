@@ -700,11 +700,14 @@ impl UsrbioDaemon {
     }
 
     /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
-    /// Adopts each live listening `OwnedFd` directly into `tokio::net::UnixListener` WITHOUT
-    /// calling `remove_file` or `UnixListener::bind`, preserving the original `S_IFSOCK` inode
-    /// pinned by single-file bind-mounts (`<target_path>/usrbio.sock`) inside running Pods.
-    pub fn adopt_bound_listeners(
-        self: &Arc<Self>,
+    /// Validates and stores each live listening `OwnedFd` in paused state (`accept_task: None`)
+    /// WITHOUT calling `remove_file`, `UnixListener::bind`, or spawning accept loops yet, so
+    /// standby never steals connections from the kernel listen queue if primary listener
+    /// activation fails before `CUTOVER_OK` (`ADR-0005`, `ADR-0007`).
+    ///
+    /// Call [`Self::activate_bound_listeners_after_cutover`] once standby is ready to serve.
+    pub fn adopt_bound_listeners_paused(
+        &self,
         outgoing_sock: &std::os::unix::net::UnixStream,
     ) -> Result<usize> {
         let (cnt_bytes, _) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64)?;
@@ -712,6 +715,7 @@ impl UsrbioDaemon {
             return Err(ZulufsError::Codec("bad bound listener count frame".into()));
         }
         let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+        let mut staged: Vec<(PathBuf, BoundListenerEntry)> = Vec::with_capacity(count);
         for _ in 0..count {
             let (meta_bytes, fd_opt) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64 * 1024)?;
             let meta: HandoffBoundListenerMeta = zulufs_common::decode_compact(&meta_bytes)?;
@@ -722,13 +726,68 @@ impl UsrbioDaemon {
                 ))
             })?;
             let std_listener = std::os::unix::net::UnixListener::from(fd);
+            set_cloexec(std_listener.as_raw_fd())?;
+            std_listener.set_nonblocking(true)?;
             let scope = BoundListenerScope {
                 enforced_mount_subpath: meta.mount_subpath,
                 enforced_kv_namespace_id: KvNamespaceId(meta.kv_namespace_id),
                 enforced_readonly: meta.readonly,
             };
-            self.adopt_bound_listener_std(meta.sock_path, scope, std_listener)?;
+            staged.push((
+                meta.sock_path,
+                BoundListenerEntry {
+                    scope,
+                    std_listener,
+                    accept_task: None,
+                },
+            ));
         }
+        let mut map = self.bound_listeners.lock();
+        for (sock_path, entry) in staged {
+            if let Some(old) = map.insert(sock_path, entry)
+                && let Some(h) = old.accept_task
+            {
+                h.abort();
+            }
+        }
+        Ok(count)
+    }
+
+    /// Spawns accept loops for all paused bound UNIX listeners previously staged via
+    /// [`Self::adopt_bound_listeners_paused`], preserving each original `S_IFSOCK` inode.
+    pub fn activate_bound_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
+        let mut map = self.bound_listeners.lock();
+        let mut prepared: Vec<(PathBuf, UnixListener, BoundListenerScope)> = Vec::new();
+        for (sock_path, entry) in map.iter() {
+            if entry.accept_task.is_some() {
+                continue;
+            }
+            let cloned = entry.std_listener.try_clone()?;
+            set_cloexec(cloned.as_raw_fd())?;
+            cloned.set_nonblocking(true)?;
+            let tokio_listener = UnixListener::from_std(cloned)?;
+            prepared.push((sock_path.clone(), tokio_listener, entry.scope.clone()));
+        }
+        let started = prepared.len();
+        for (sock_path, tokio_listener, scope) in prepared {
+            if let Some(entry) = map.get_mut(&sock_path) {
+                entry.accept_task =
+                    Some(self.spawn_bound_listener_accept_task(tokio_listener, scope));
+            }
+        }
+        Ok(started)
+    }
+
+    /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
+    /// Adopts each live listening `OwnedFd` directly into `tokio::net::UnixListener` WITHOUT
+    /// calling `remove_file` or `UnixListener::bind`, preserving the original `S_IFSOCK` inode
+    /// pinned by single-file bind-mounts (`<target_path>/usrbio.sock`) inside running Pods.
+    pub fn adopt_bound_listeners(
+        self: &Arc<Self>,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let count = self.adopt_bound_listeners_paused(outgoing_sock)?;
+        let _ = self.activate_bound_listeners_after_cutover()?;
         Ok(count)
     }
 
@@ -1167,16 +1226,21 @@ impl UsrbioDaemon {
             sess.ring_notify.notify_waiters();
         }
         let _ = self.shutdown_tx.send(true);
+        let mut tasks = Vec::new();
         if let Some(h) = self.accept_task.lock().take() {
-            h.abort();
+            tasks.push(h);
         }
         let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
         for (_sock_path, entry) in bound {
             if let Some(h) = entry.accept_task {
-                h.abort();
+                tasks.push(h);
             }
             drop(entry.std_listener);
+        }
+        for h in tasks {
+            h.abort();
+            let _ = h.await;
         }
         self.sessions.lock().clear();
     }
@@ -1258,16 +1322,25 @@ impl UsrbioDaemon {
             sess.ring_client_doorbell();
             sess.ring_notify.notify_waiters();
         }
+        let mut tasks = Vec::new();
         if let Some(h) = self.accept_task.lock().take() {
-            h.abort();
+            tasks.push(h);
         }
         let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
+        let mut bound_paths = Vec::with_capacity(bound.len());
         for (sock_path, entry) in bound {
             if let Some(h) = entry.accept_task {
-                h.abort();
+                tasks.push(h);
             }
             drop(entry.std_listener);
+            bound_paths.push(sock_path);
+        }
+        for h in tasks {
+            h.abort();
+            let _ = h.await;
+        }
+        for sock_path in bound_paths {
             let _ = std::fs::remove_file(sock_path);
         }
         let _ = std::fs::remove_file(&self.config.socket_path);

@@ -360,6 +360,7 @@ impl CsiControllerService {
     /// under `<volumes_root>` (e.g. containing `/` or exceeding 255 bytes) return `Ok(false)` so
     /// callers map them to `NOT_FOUND`.
     pub async fn volume_exists(&self, volume_id: &str) -> Result<bool> {
+        validate_volumes_root(&self.volumes_root_name)?;
         if volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
@@ -413,6 +414,7 @@ impl CsiControllerService {
         new_capacity_bytes: u64,
         limit_bytes: u64,
     ) -> std::result::Result<CsiVolumeInfo, ExpandVolumeError> {
+        validate_volumes_root(&self.volumes_root_name).map_err(ExpandVolumeError::Zulufs)?;
         if volume_id.is_empty() {
             return Err(ExpandVolumeError::Zulufs(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),
@@ -591,6 +593,7 @@ impl CsiControllerService {
     /// Per CSI v1 opaque `volume_id` semantics, non-empty IDs that cannot exist under
     /// `<volumes_root>` (e.g. containing `/` or exceeding 255 bytes) succeed idempotently.
     pub async fn delete_volume(&self, req: DeleteVolumeReq) -> Result<()> {
+        validate_volumes_root(&self.volumes_root_name)?;
         if req.volume_id.is_empty() {
             return Err(ZulufsError::InvalidArgument(
                 "volume_id must not be empty".into(),

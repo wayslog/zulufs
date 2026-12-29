@@ -299,10 +299,25 @@ fn ensure_shared_fuse_mounted(ctx: &BindMountContext) -> Result<()> {
             ctx.shared_fuse_mountpoint.display()
         )));
     }
-    // Probe the mountpoint itself so a dead/disconnected FUSE mount (e.g. `ENOTCONN`) surfaces as
+    if ctx.mounter.is_stale_mount(&ctx.shared_fuse_mountpoint) {
+        return Err(ZulufsError::TransportClosed(format!(
+            "shared Mount Daemon FUSE mountpoint {} is stale (ENOTCONN)",
+            ctx.shared_fuse_mountpoint.display()
+        )));
+    }
+    // Probe the mountpoint itself (including `read_dir`, which bypasses kernel `attr_timeout`
+    // caching) so a dead/disconnected FUSE mount (`ENOTCONN`) surfaces immediately as
     // `Unavailable` instead of failing later as an unexpected `Internal` I/O error.
     match std::fs::metadata(&ctx.shared_fuse_mountpoint) {
-        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.is_dir() => {
+            std::fs::read_dir(&ctx.shared_fuse_mountpoint).map_err(|err| {
+                ZulufsError::TransportClosed(format!(
+                    "shared Mount Daemon FUSE mountpoint {} is inaccessible: {err}",
+                    ctx.shared_fuse_mountpoint.display()
+                ))
+            })?;
+            Ok(())
+        }
         Ok(_) => Err(ZulufsError::NotADirectory(format!(
             "shared Mount Daemon FUSE mountpoint {} is not a directory",
             ctx.shared_fuse_mountpoint.display()
@@ -629,10 +644,13 @@ impl CsiNodeService {
                     req.target_path.display()
                 )));
             }
-            let target_stale = self
-                .bind_ctx
-                .as_ref()
-                .is_some_and(|ctx| ctx.mounter.is_stale_mount(&req.target_path));
+            let target_needs_republish = match &self.bind_ctx {
+                Some(ctx) => {
+                    !ctx.mounter.is_mountpoint(&req.target_path)?
+                        || ctx.mounter.is_stale_mount(&req.target_path)
+                }
+                None => false,
+            };
             let stage_to_check = normalized_staging.clone().or_else(|| {
                 self.staged
                     .lock()
@@ -644,7 +662,7 @@ impl CsiNodeService {
                     .as_ref()
                     .is_some_and(|s| ctx.mounter.is_stale_mount(s))
             });
-            if !target_stale && !stage_stale {
+            if !target_needs_republish && !stage_stale {
                 return Ok(existing);
             }
         }
@@ -663,7 +681,9 @@ impl CsiNodeService {
                 }
                 let _stage_in_flight = self.acquire_in_flight(stage)?;
                 let staged_matches = self.staged.lock().get(&req.volume_id).is_some_and(|s| {
-                    s.staging_target_path == stage && s.mount_subpath == req.mount_subpath
+                    s.staging_target_path == stage
+                        && s.mount_subpath == req.mount_subpath
+                        && s.kv_namespace_id == req.kv_namespace_id
                 });
                 if !staged_matches {
                     return Err(ZulufsError::StaleHandle(format!(

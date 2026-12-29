@@ -49,12 +49,18 @@ pub trait MountOps: Send + Sync {
     }
 
     /// Returns `true` if `target` is a stale/aborted mountpoint (e.g. Linux FUSE returning
-    /// `ENOTCONN` after an unexpected `Mount Daemon` crash).
+    /// `ENOTCONN` after an unexpected `Mount Daemon` crash). Probes `read_dir` on non-symlink
+    /// directories too so an aborted FUSE superblock is detected immediately even while Linux
+    /// `icache` still caches `stat`/`lstat` attributes within `attr_timeout`.
     fn is_stale_mount(&self, target: &Path) -> bool {
-        matches!(
-            std::fs::symlink_metadata(target),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN)
-        )
+        match std::fs::symlink_metadata(target) {
+            Err(e) => e.raw_os_error() == Some(libc::ENOTCONN),
+            Ok(meta) if meta.is_dir() => matches!(
+                std::fs::read_dir(target),
+                Err(e) if e.raw_os_error() == Some(libc::ENOTCONN)
+            ),
+            Ok(_) => false,
+        }
     }
 }
 

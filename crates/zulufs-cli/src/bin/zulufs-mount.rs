@@ -284,12 +284,19 @@ async fn main() -> ExitCode {
 
     // On non-standby Linux startup, detach any stale aborted FUSE mount (`ENOTCONN`, e.g. after an
     // unexpected `Mount Daemon` crash where `zulufs-fd-holder` closed `/dev/fuse`) BEFORE calling
-    // `canonicalize()` or mounting fresh.
+    // `canonicalize()` or mounting fresh. Probe `read_dir` when `symlink_metadata` succeeds on a
+    // directory so a cached `attr_timeout` stat cannot mask an aborted FUSE superblock.
     #[cfg(target_os = "linux")]
     if args.standby_upgrade_sock.is_none()
         && let Some(ref mp) = args.mountpoint
-        && let Err(err) = std::fs::metadata(mp)
-        && err.raw_os_error() == Some(libc::ENOTCONN)
+        && match std::fs::symlink_metadata(mp) {
+            Err(err) => err.raw_os_error() == Some(libc::ENOTCONN),
+            Ok(meta) if meta.is_dir() => matches!(
+                std::fs::read_dir(mp),
+                Err(err) if err.raw_os_error() == Some(libc::ENOTCONN)
+            ),
+            Ok(_) => false,
+        }
     {
         use std::os::unix::ffi::OsStrExt;
         if let Ok(c_mp) = std::ffi::CString::new(mp.as_os_str().as_bytes()) {

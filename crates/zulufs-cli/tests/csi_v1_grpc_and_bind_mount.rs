@@ -2864,6 +2864,10 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
                 eprintln!("dst_rw should be rw");
                 return 13;
             }
+            if m.is_stale_mount(&dst_rw) {
+                eprintln!("live dst_rw unexpectedly reported stale");
+                return 15;
+            }
             if let Err(e) = m.make_slave(&dst_rw) {
                 eprintln!("make_slave failed: {e}");
                 return 14;
@@ -2952,7 +2956,7 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
                 eprintln!("host socket inode changed during listener handoff");
                 return 46;
             }
-            let _client_conn = match std::os::unix::net::UnixStream::connect(&placeholder) {
+            let client_conn = match std::os::unix::net::UnixStream::connect(&placeholder) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!(
@@ -2965,6 +2969,11 @@ fn linux_mounter_real_kernel_userns_bind_mount_remount_slave_and_symlink_protect
                 eprintln!("standby_listener.accept failed: {e}");
                 return 48;
             }
+            if m.is_stale_mount(&placeholder) {
+                eprintln!("live socket placeholder unexpectedly reported stale");
+                return 49;
+            }
+            drop(client_conn);
             drop(standby_listener);
             if let Err(e) = m.unmount(&placeholder) {
                 eprintln!("unmount socket placeholder failed: {e}");
@@ -3129,8 +3138,10 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     let rw_host_ino_orig = std::fs::metadata(&rw_host_sock).unwrap().ino();
     let ro_host_ino_orig = std::fs::metadata(&ro_host_sock).unwrap().ino();
 
-    // 2a. Aborted handoff BEFORE `CUTOVER_OK` MUST preserve outgoing's bound-listener inodes AND
-    //     resume outgoing accept tasks so new `UsrbioClient::connect` calls still succeed!
+    // 2a. Aborted handoff BEFORE `CUTOVER_OK` MUST preserve outgoing's bound-listener inodes,
+    //     MUST NOT steal a client connection already queued in the kernel listen backlog while
+    //     bound listeners are paused, and MUST resume outgoing accept tasks so the queued client
+    //     and subsequent `UsrbioClient::connect` calls succeed with zero dropped connections!
     {
         let vfs_abort = ZulufsVfs::new(Arc::clone(&cluster.client), ZulufsVfsConfig::default());
         let bridge_abort =
@@ -3139,10 +3150,23 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
             std::os::unix::net::UnixStream::pair().expect("unix pair abort");
         let meta_ep_ab = cluster.meta.endpoint().clone();
         // Force standby primary listener activation failure by pointing `--usrbio-sock` under a
-        // regular file so standby aborts right after adopting bound listeners (before CUTOVER_OK).
+        // regular file so standby aborts right after adopting paused bound listeners (before CUTOVER_OK).
         let blocking_file = cluster.root.join("not-a-dir-for-standby");
         std::fs::write(&blocking_file, b"block").unwrap();
         let bad_standby_primary = blocking_file.join("usrbio.sock");
+
+        // Pause outgoing bound listeners and connect a client directly into the kernel listen
+        // backlog BEFORE handoff begins, verifying standby does not steal it on abort.
+        cluster.daemon.pause_bound_listeners_for_handoff().await;
+        let queued_abort_sock = pub_rw.pod_usrbio_sock.clone();
+        let queued_abort_client = tokio::task::spawn_blocking(move || {
+            let rw = UsrbioClient::connect(UsrbioClientConfig::new(queued_abort_sock))
+                .expect("queued backlog client must complete on outgoing after rollback");
+            let mut buf = vec![0u8; 15];
+            let n = rw.pread_into("/before-hup.txt", 0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], b"survives-sighup");
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         let (out_ab_res, in_ab_res) = tokio::join!(
             MountUpgradeCoordinator::execute_outgoing_handoff(
@@ -3163,6 +3187,7 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
         );
         assert!(out_ab_res.is_err(), "aborted outgoing handoff must fail");
         assert!(in_ab_res.is_err(), "bad standby adopt must fail");
+        queued_abort_client.await.unwrap();
         assert_eq!(
             std::fs::metadata(&rw_host_sock).unwrap().ino(),
             rw_host_ino_orig,
@@ -3250,7 +3275,20 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     .await
     .unwrap();
 
-    // Consecutive SIGHUP #2: standby1 -> standby2!
+    // Consecutive SIGHUP #2: standby1 -> standby2 with a client queued in the kernel listen
+    // backlog while standby1's bound listeners are paused, verifying standby2 drains the queued
+    // connection seamlessly on the exact same `S_IFSOCK` inode!
+    standby1_daemon.pause_bound_listeners_for_handoff().await;
+    let queued_hup2_sock = pub_rw.pod_usrbio_sock.clone();
+    let queued_hup2_client = tokio::task::spawn_blocking(move || {
+        let rw = UsrbioClient::connect(UsrbioClientConfig::new(queued_hup2_sock))
+            .expect("queued backlog client must be accepted by standby #2");
+        let mut buf = vec![0u8; 15];
+        let n = rw.pread_into("/after-hup-1.txt", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"after-first-hup");
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
     let (sock_out2, sock_in2) = std::os::unix::net::UnixStream::pair().expect("unix pair #2");
     let standby2_primary_sock = cluster.root.join("usrbio-standby-2.sock");
     let (out2_res, in2_res) = tokio::join!(
@@ -3273,6 +3311,7 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     out2_res.expect("outgoing handoff #2");
     let (standby_client, _standby_vfs, _standby_bridge, standby_daemon, _adopted2) =
         in2_res.expect("standby adopt #2");
+    queued_hup2_client.await.unwrap();
 
     assert_eq!(
         std::fs::metadata(&rw_host_sock).unwrap().ino(),
@@ -4076,6 +4115,40 @@ async fn csi_node_self_heals_stale_enotconn_stage_and_publish_mounts() {
         .expect("fresh publish on restarted node must self-heal stale target_a");
     assert!(!mounter.is_stale_mount(&target_a));
 
+    // 4. Stale `shared_fuse_mountpoint` itself (`ENOTCONN`) MUST reject both stage and publish
+    //    with `TransportClosed` (gRPC `Unavailable`), and an externally unmounted `target_a` (even
+    //    when still cached in `self.published`) MUST re-publish cleanly instead of short-circuiting!
+    mounter.mark_stale(&shared_fuse);
+    assert!(matches!(
+        restarted_node.node_stage_volume(NodeStageVolumeReq {
+            volume_id: vol.volume_id.clone(),
+            staging_target_path: stage_path.clone(),
+            mount_subpath: vol.mount_subpath.clone(),
+            kv_namespace_id: vol.kv_namespace_id,
+        }),
+        Err(ZulufsError::TransportClosed(_))
+    ));
+    mounter.detach_unmount(&shared_fuse).unwrap();
+    mounter.register_existing_mount(&shared_fuse);
+
+    mounter.unmount(&target_a).unwrap();
+    assert!(!mounter.is_mountpoint(&target_a).unwrap());
+    restarted_node
+        .node_publish_volume_with_options(
+            NodePublishVolumeReq {
+                volume_id: vol.volume_id.clone(),
+                pod_uid: "pod-a".into(),
+                target_path: target_a.clone(),
+                mount_subpath: vol.mount_subpath.clone(),
+                kv_namespace_id: vol.kv_namespace_id,
+                pod_usrbio_sock: None,
+            },
+            Some(stage_path.clone()),
+            false,
+        )
+        .expect("cached publish retry must re-bind an externally unmounted target_a");
+    assert!(mounter.is_mountpoint(&target_a).unwrap());
+
     restarted_node
         .node_unpublish_volume(NodeUnpublishVolumeReq {
             volume_id: vol.volume_id.clone(),
@@ -4135,6 +4208,23 @@ async fn csi_cli_and_service_validation_volumes_root_node_id_and_socket_mode() {
     ));
     assert!(matches!(
         bad_ctrl.volume_exists("pvc-bad-root").await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    // Even with opaque invalid `volume_id`, misconfigured `volumes_root` must still fail fast.
+    assert!(matches!(
+        bad_ctrl.volume_exists("opaque/id").await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bad_ctrl
+            .delete_volume(DeleteVolumeReq {
+                volume_id: "opaque/id".into(),
+            })
+            .await,
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        bad_ctrl.expand_volume("opaque/id", 4096).await,
         Err(ZulufsError::InvalidArgument(_))
     ));
 
