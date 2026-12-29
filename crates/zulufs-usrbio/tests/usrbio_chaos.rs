@@ -525,6 +525,11 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
         recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("recv prewarm");
     let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes).expect("meta");
     assert_eq!(meta.session_id, orig_sid);
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_eq!(meta.peer_uid, euid);
+    assert_eq!(meta.peer_gid, egid);
+    assert!(!meta.bound_scope);
     let prewarm_shm_fd = shm_fd_opt.expect("received shm_fd via SCM_RIGHTS");
     let layout = ShmLayout::compute(
         meta.ring_config.sq_capacity,
@@ -547,6 +552,9 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
     let (cur_bytes, sock_fd_opt) = recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("cursor");
     let cursor: HandoffSessionCursor = zulufs_common::decode_compact(&cur_bytes).expect("cursor");
     assert_eq!(cursor.session_id, orig_sid);
+    assert_eq!(cursor.peer_uid, euid);
+    assert_eq!(cursor.peer_gid, egid);
+    assert!(!cursor.bound_scope);
     assert!(sock_fd_opt.is_some(), "must receive live session_sock_fd");
 
     // 3. `RING_FLAG_DAEMON_UPGRADING` transparent reconnect fallback!

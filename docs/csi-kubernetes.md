@@ -66,6 +66,7 @@ To avoid all three issues, `CsiNodeService::node_publish_volume_with_options` pe
 Inside the Pod:
 - POSIX I/O under the PVC mountpoint traverses the bind-mounted subpath backed by the shared `Mount Daemon` FUSE mount.
 - Zero-copy `USRBIO Session` clients (e.g. `zulufs-py`) connect to `<mountpoint>/usrbio.sock` and receive a tenant-isolated `/dev/shm` ring via `SCM_RIGHTS` whose `mount_subpath` and `256-bit` `Chunk KV` namespace cannot be spoofed by the Pod.
+- On every connection (and preserved across `SIGHUP` upgrades), `UsrbioDaemon` captures kernel-authenticated peer credentials (`SO_PEERCRED` and Linux `SO_PEERGROUPS` for supplementary groups such as `fsGroup`), and `UsrbioClientBridge` stamps peer `uid`/`gid` on newly created entries and enforces POSIX UID/GID/supplementary-group/mode/sticky-bit/hardlink authorization across every USRBIO POSIX operation — matching kernel FUSE `default_permissions`.
 - If `zulufs-csi-node` restarts between publish and unpublish, the deterministic socket filename allows `NodeUnpublishVolume` to cleanly unmount `<target_path>/usrbio.sock`, unlink the host-local socket, and unmount `<target_path>`.
 
 ## Deployment & Verification

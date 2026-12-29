@@ -73,6 +73,104 @@ async fn run_with_usrbio_recorders<T, F: Future<Output = T>>(
 const MAX_AUTHORIZED_INODES_PER_SESSION: usize = 8192;
 const MAX_READ_META_CACHE_ENTRIES: usize = 16_384;
 
+const POSIX_R: u32 = 0o4;
+const POSIX_W: u32 = 0o2;
+const POSIX_X: u32 = 0o1;
+const S_ISVTX: u32 = 0o1000;
+const S_ISGID: u32 = 0o2000;
+const S_ISUID: u32 = 0o4000;
+
+/// Enforces standard POSIX DAC non-fallthrough class selection against kernel-authenticated
+/// peer credentials (`uid == 0` bypasses DAC checks).
+fn check_inode_access(ctx: &SessionIsolationCtx, attr: &InodeAttr, want_mask: u32) -> Result<()> {
+    if ctx.peer_uid == 0 {
+        return Ok(());
+    }
+    let class_bits = if ctx.peer_uid == attr.uid {
+        (attr.mode >> 6) & 0o7
+    } else if ctx.in_group(attr.gid) {
+        (attr.mode >> 3) & 0o7
+    } else {
+        attr.mode & 0o7
+    };
+    if (class_bits & want_mask) != want_mask {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "UID {} (GID {}) lacks mode mask {want_mask:#o} on inode {:?} (owner {}:{}, mode {:#o})",
+            ctx.peer_uid,
+            ctx.peer_gid,
+            attr.inode_id,
+            attr.uid,
+            attr.gid,
+            attr.mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces sticky-bit (`S_ISVTX`) ownership checks for deletion/rename/overwrite inside `parent_attr`.
+fn check_sticky_delete(
+    ctx: &SessionIsolationCtx,
+    parent_attr: &InodeAttr,
+    target_attr: &InodeAttr,
+) -> Result<()> {
+    if (parent_attr.mode & S_ISVTX) != 0
+        && ctx.peer_uid != 0
+        && ctx.peer_uid != parent_attr.uid
+        && ctx.peer_uid != target_attr.uid
+    {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "sticky bit on directory {:?} denies UID {} removing inode {:?} owned by UID {}",
+            parent_attr.inode_id, ctx.peer_uid, target_attr.inode_id, target_attr.uid
+        )));
+    }
+    Ok(())
+}
+
+/// Derives `(uid, gid, mode)` for a newly created directory, regular file, or symlink using
+/// kernel-authenticated peer credentials and parent directory `S_ISGID` inheritance.
+fn derive_create_owner_and_mode(
+    ctx: &SessionIsolationCtx,
+    parent_attr: &InodeAttr,
+    req_mode: u32,
+    is_dir: bool,
+) -> (u32, u32, u32) {
+    let uid = ctx.peer_uid;
+    let parent_sgid = (parent_attr.mode & S_ISGID) != 0;
+    let gid = if parent_sgid {
+        parent_attr.gid
+    } else {
+        ctx.peer_gid
+    };
+    let mut mode = req_mode & 0o7777;
+    if is_dir && parent_sgid {
+        mode |= S_ISGID;
+    }
+    if ctx.peer_uid != 0 {
+        mode &= !S_ISUID;
+        if !(is_dir && parent_sgid) && !ctx.in_group(gid) {
+            mode &= !S_ISGID;
+        }
+    }
+    (uid, gid, mode)
+}
+
+/// Matches Linux `fs.protected_hardlinks = 1` semantics for hardlink creation.
+fn check_protected_hardlink(ctx: &SessionIsolationCtx, src_attr: &InodeAttr) -> Result<()> {
+    if ctx.peer_uid == 0 || ctx.peer_uid == src_attr.uid {
+        return Ok(());
+    }
+    if src_attr.file_type == FileType::Regular
+        && (src_attr.mode & (S_ISUID | S_ISGID)) == 0
+        && check_inode_access(ctx, src_attr, POSIX_R | POSIX_W).is_ok()
+    {
+        return Ok(());
+    }
+    Err(ZulufsError::PermissionDenied(format!(
+        "UID {} denied hardlink to inode {:?} owned by UID {}",
+        ctx.peer_uid, src_attr.inode_id, src_attr.uid
+    )))
+}
+
 /// Configuration for [`UsrbioClientBridge`].
 #[derive(Debug, Clone)]
 pub struct UsrbioBridgeConfig {
@@ -202,6 +300,7 @@ impl ReadMetaCache {
 struct PerSessionTables {
     root_ino: HashMap<u64, InodeId>,
     handles: HashMap<u64, HashMap<u64, FileHandle>>,
+    unreadable_handles: HashMap<u64, HashSet<u64>>,
     authorized_inodes: HashMap<u64, LruInodeSet>,
     in_flight_ops: HashMap<u64, usize>,
     closed_sessions: HashSet<u64>,
@@ -212,6 +311,7 @@ impl PerSessionTables {
         Self {
             root_ino: HashMap::new(),
             handles: HashMap::new(),
+            unreadable_handles: HashMap::new(),
             authorized_inodes: HashMap::new(),
             in_flight_ops: HashMap::new(),
             closed_sessions: HashSet::new(),
@@ -239,6 +339,26 @@ impl PerSessionTables {
         self.authorized_inodes
             .get(&session_id)
             .is_some_and(|set| set.contains(ino))
+    }
+
+    fn is_handle_unreadable(&self, session_id: u64, handle_id: u64) -> bool {
+        self.unreadable_handles
+            .get(&session_id)
+            .is_some_and(|set| set.contains(&handle_id))
+    }
+
+    fn clear_handle_unreadable(&mut self, session_id: u64, handle_id: u64) -> bool {
+        let mut removed = false;
+        let remove_entry = if let Some(set) = self.unreadable_handles.get_mut(&session_id) {
+            removed = set.remove(&handle_id);
+            set.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            self.unreadable_handles.remove(&session_id);
+        }
+        removed
     }
 
     fn begin_in_flight(&mut self, session_id: u64) -> bool {
@@ -283,6 +403,8 @@ pub struct UsrbioSessionBridgeSnapshot {
     pub session_id: u64,
     pub root_ino: Option<InodeId>,
     pub handles: Vec<(u64, FileHandle)>,
+    #[serde(default)]
+    pub unreadable_handles: Vec<u64>,
     pub authorized_inodes: Vec<InodeId>,
 }
 
@@ -317,6 +439,7 @@ impl UsrbioClientBridge {
         let tbl = self.tables.lock();
         let mut sids: HashSet<u64> = tbl.root_ino.keys().copied().collect();
         sids.extend(tbl.handles.keys().copied());
+        sids.extend(tbl.unreadable_handles.keys().copied());
         sids.extend(tbl.authorized_inodes.keys().copied());
         let mut sessions = Vec::with_capacity(sids.len());
         for sid in sids {
@@ -325,6 +448,11 @@ impl UsrbioClientBridge {
                 .handles
                 .get(&sid)
                 .map(|m| m.iter().map(|(&fh, h)| (fh, h.clone())).collect())
+                .unwrap_or_default();
+            let unreadable_handles = tbl
+                .unreadable_handles
+                .get(&sid)
+                .map(|set| set.iter().copied().collect())
                 .unwrap_or_default();
             let authorized_inodes = tbl
                 .authorized_inodes
@@ -335,6 +463,7 @@ impl UsrbioClientBridge {
                 session_id: sid,
                 root_ino,
                 handles,
+                unreadable_handles,
                 authorized_inodes,
             });
         }
@@ -351,6 +480,7 @@ impl UsrbioClientBridge {
         let mut tbl = self.tables.lock();
         tbl.root_ino.clear();
         tbl.handles.clear();
+        tbl.unreadable_handles.clear();
         tbl.authorized_inodes.clear();
         tbl.closed_sessions.clear();
         for s in snap.sessions {
@@ -360,6 +490,10 @@ impl UsrbioClientBridge {
             if !s.handles.is_empty() {
                 tbl.handles
                     .insert(s.session_id, s.handles.into_iter().collect());
+            }
+            if !s.unreadable_handles.is_empty() {
+                tbl.unreadable_handles
+                    .insert(s.session_id, s.unreadable_handles.into_iter().collect());
             }
             if !s.authorized_inodes.is_empty() {
                 let mut lru = LruInodeSet::new(MAX_AUTHORIZED_INODES_PER_SESSION);
@@ -391,12 +525,23 @@ impl UsrbioClientBridge {
         }
 
         let mut cur = InodeId::ROOT;
+        let mut cur_attr = if !ctx.bound_scope && !sub_segs.is_empty() {
+            Some(self.client.getattr(InodeId::ROOT).await?.attr)
+        } else {
+            None
+        };
         for seg in &sub_segs {
+            if let Some(ref attr) = cur_attr {
+                check_inode_access(ctx, attr, POSIX_X)?;
+            }
             let attr = self.client.lookup(cur, seg).await?;
             if attr.file_type != FileType::Directory {
                 return Err(ZulufsError::NotADirectory(seg.clone()));
             }
             cur = attr.inode_id;
+            if !ctx.bound_scope {
+                cur_attr = Some(attr);
+            }
         }
         {
             let mut t = self.tables.lock();
@@ -414,14 +559,12 @@ impl UsrbioClientBridge {
     ///   (triggering `< 2 ms` `FlushWriteBuffer`!) -> `pread` -> `close` (`R6 P2-1`).
     async fn read_inode_data_close_to_open(
         &self,
+        ctx: &SessionIsolationCtx,
         ino: InodeId,
         offset: u64,
         len: usize,
         force_refresh: bool,
     ) -> Result<Vec<u8>> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
         let cached = if force_refresh {
             None
         } else {
@@ -431,6 +574,13 @@ impl UsrbioClientBridge {
             && self.client.session().local_writer_count(ino) == 0
             && self.client.coherence().last_mutation_epoch(ino) <= meta.coherence_epoch
         {
+            if meta.attr.file_type == FileType::Directory {
+                return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+            }
+            check_inode_access(ctx, &meta.attr, POSIX_R)?;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
             return self
                 .client
                 .pread_sealed_with_l1(
@@ -446,6 +596,13 @@ impl UsrbioClientBridge {
 
         let coh_epoch = self.client.coherence().current_epoch();
         let ga = self.client.getattr(ino).await?;
+        if ga.attr.file_type == FileType::Directory {
+            return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+        }
+        check_inode_access(ctx, &ga.attr, POSIX_R)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         if ga.writer_count == 0 && self.client.session().local_writer_count(ino) == 0 {
             self.read_meta_cache
                 .lock()
@@ -484,14 +641,12 @@ impl UsrbioClientBridge {
     /// with `0` intermediate `Vec<u8>` copies on the primary replica path (`ADR-0004`, `ADR-0015`).
     async fn read_inode_data_close_to_open_dma(
         &self,
+        ctx: &SessionIsolationCtx,
         ino: InodeId,
         offset: u64,
         dst: ExternalRmaSlice,
         force_refresh: bool,
     ) -> Result<DmaReadOutcome> {
-        if dst.is_empty() {
-            return Ok(DmaReadOutcome::DirectInPlace(0));
-        }
         let cached = if force_refresh {
             None
         } else {
@@ -501,6 +656,13 @@ impl UsrbioClientBridge {
             && self.client.session().local_writer_count(ino) == 0
             && self.client.coherence().last_mutation_epoch(ino) <= meta.coherence_epoch
         {
+            if meta.attr.file_type == FileType::Directory {
+                return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+            }
+            check_inode_access(ctx, &meta.attr, POSIX_R)?;
+            if dst.is_empty() {
+                return Ok(DmaReadOutcome::DirectInPlace(0));
+            }
             return self
                 .client
                 .pread_sealed_with_l1_into_dma(
@@ -516,6 +678,13 @@ impl UsrbioClientBridge {
 
         let coh_epoch = self.client.coherence().current_epoch();
         let ga = self.client.getattr(ino).await?;
+        if ga.attr.file_type == FileType::Directory {
+            return Err(ZulufsError::IsADirectory(format!("inode {ino:?}")));
+        }
+        check_inode_access(ctx, &ga.attr, POSIX_R)?;
+        if dst.is_empty() {
+            return Ok(DmaReadOutcome::DirectInPlace(0));
+        }
         if ga.writer_count == 0 && self.client.session().local_writer_count(ino) == 0 {
             self.read_meta_cache
                 .lock()
@@ -613,6 +782,7 @@ impl UsrbioClientBridge {
     async fn handle_open_or_create(
         &self,
         session_id: u64,
+        readable: bool,
         fut_factory: impl Future<Output = Result<(FileHandle, InodeAttr)>> + Send + 'static,
     ) -> Result<(u64, InodeAttr)> {
         if !self.tables.lock().begin_in_flight(session_id) {
@@ -655,6 +825,12 @@ impl UsrbioClientBridge {
                                 .entry(session_id)
                                 .or_default()
                                 .insert(next_fh, fh.clone());
+                            if !readable {
+                                t.unreadable_handles
+                                    .entry(session_id)
+                                    .or_default()
+                                    .insert(next_fh);
+                            }
                             false
                         }
                     };
@@ -664,11 +840,13 @@ impl UsrbioClientBridge {
                     }
                     if tx.send(Ok((next_fh, attr))).is_err() {
                         // Outer receiver dropped right after insertion -> remove & close cleanly!
-                        let popped = tables
-                            .lock()
-                            .handles
-                            .get_mut(&session_id)
-                            .and_then(|m| m.remove(&next_fh));
+                        let popped = {
+                            let mut t = tables.lock();
+                            let _ = t.clear_handle_unreadable(session_id, next_fh);
+                            t.handles
+                                .get_mut(&session_id)
+                                .and_then(|m| m.remove(&next_fh))
+                        };
                         if let Some(leaked_fh) = popped {
                             let _ = client
                                 .close_with_origin(&leaked_fh, MutationOrigin::Usrbio)
@@ -697,7 +875,13 @@ impl UsrbioClientBridge {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let (ino, _attr, _) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        true,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
                 self.tables.lock().authorize(ctx.session_id, ino);
                 let coh_epoch = self.client.coherence().current_epoch();
@@ -715,13 +899,25 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Mkdir { path, mode } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, leaf, _) = self
+                let (parent_ino, parent_attr, leaf, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
+                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                let (uid, gid, new_mode) =
+                    derive_create_owner_and_mode(ctx, &parent_attr, mode, true);
                 let attr = self
                     .client
-                    .mkdir_as(parent_ino, &leaf, mode, 0, 0, MutationOrigin::Usrbio)
+                    .mkdir_as(
+                        parent_ino,
+                        &leaf,
+                        new_mode,
+                        uid,
+                        gid,
+                        MutationOrigin::Usrbio,
+                    )
                     .await?;
                 self.tables.lock().authorize(ctx.session_id, attr.inode_id);
                 Ok(UsrbioResponse::Attr(attr))
@@ -732,19 +928,24 @@ impl UsrbioClientBridge {
                 expected_size,
             } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, leaf, _) = self
+                let (parent_ino, parent_attr, leaf, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
+                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                let (uid, gid, new_mode) =
+                    derive_create_owner_and_mode(ctx, &parent_attr, mode, false);
                 let c = Arc::clone(&self.client);
                 let (handle_id, attr) = self
-                    .handle_open_or_create(ctx.session_id, async move {
+                    .handle_open_or_create(ctx.session_id, true, async move {
                         c.create_as(
                             parent_ino,
                             &leaf,
-                            mode,
-                            0,
-                            0,
+                            new_mode,
+                            uid,
+                            gid,
                             expected_size,
                             MutationOrigin::Usrbio,
                         )
@@ -755,14 +956,30 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Open { path, write, trunc } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (ino, _attr, _) = self
+                let (ino, attr, _) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        true,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
+                if attr.file_type == FileType::Directory && (write || trunc) {
+                    return Err(ZulufsError::IsADirectory(path));
+                }
+                if write || trunc {
+                    check_inode_access(ctx, &attr, POSIX_W)?;
+                }
+                if !write {
+                    check_inode_access(ctx, &attr, POSIX_R)?;
+                }
+                let readable = !write || check_inode_access(ctx, &attr, POSIX_R).is_ok();
                 let c = Arc::clone(&self.client);
                 let rmc = Arc::clone(&self.read_meta_cache);
                 let (handle_id, attr) = self
-                    .handle_open_or_create(ctx.session_id, async move {
+                    .handle_open_or_create(ctx.session_id, readable, async move {
                         let coh = c.coherence().current_epoch();
                         let (fh, resp) = c
                             .open_with_origin(ino, write, trunc, None, MutationOrigin::Usrbio)
@@ -780,12 +997,13 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Close { handle_id } => {
                 // Pop handle atomically + close inside un-aborted spawn (`R6 P2-1`).
-                let fh_opt = self
-                    .tables
-                    .lock()
-                    .handles
-                    .get_mut(&ctx.session_id)
-                    .and_then(|m| m.remove(&handle_id));
+                let fh_opt = {
+                    let mut t = self.tables.lock();
+                    let _ = t.clear_handle_unreadable(ctx.session_id, handle_id);
+                    t.handles
+                        .get_mut(&ctx.session_id)
+                        .and_then(|m| m.remove(&handle_id))
+                };
                 let Some(fh) = fh_opt else {
                     return Err(ZulufsError::StaleHandle(format!(
                         "unknown USRBIO handle {handle_id}"
@@ -824,14 +1042,25 @@ impl UsrbioClientBridge {
                 dst,
             } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (ino, _attr, _) = self
+                let (ino, attr, _) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        true,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
+                if attr.file_type == FileType::Directory {
+                    return Err(ZulufsError::IsADirectory(path));
+                }
+                check_inode_access(ctx, &attr, POSIX_R)?;
                 self.tables.lock().authorize(ctx.session_id, ino);
                 if let Some(target) = dst {
                     match self
                         .read_inode_data_close_to_open_dma(
+                            ctx,
                             ino,
                             offset,
                             target.into_dma_slice(),
@@ -847,7 +1076,7 @@ impl UsrbioClientBridge {
                     }
                 } else {
                     let data = self
-                        .read_inode_data_close_to_open(ino, offset, len, false)
+                        .read_inode_data_close_to_open(ctx, ino, offset, len, false)
                         .await?;
                     Ok(UsrbioResponse::Bytes(data))
                 }
@@ -858,15 +1087,20 @@ impl UsrbioClientBridge {
                 len,
                 dst,
             } => {
-                let fh = self
-                    .tables
-                    .lock()
-                    .handles
-                    .get(&ctx.session_id)
-                    .and_then(|m| m.get(&handle_id).cloned())
-                    .ok_or_else(|| {
-                        ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
-                    })?;
+                let fh = {
+                    let t = self.tables.lock();
+                    if t.is_handle_unreadable(ctx.session_id, handle_id) {
+                        return Err(ZulufsError::PermissionDenied(format!(
+                            "USRBIO handle {handle_id} was opened write-only"
+                        )));
+                    }
+                    t.handles
+                        .get(&ctx.session_id)
+                        .and_then(|m| m.get(&handle_id).cloned())
+                        .ok_or_else(|| {
+                            ZulufsError::StaleHandle(format!("unknown USRBIO handle {handle_id}"))
+                        })?
+                };
                 if let Some(target) = dst {
                     match self
                         .client
@@ -913,7 +1147,13 @@ impl UsrbioClientBridge {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let existing = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        true,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await;
                 let client = Arc::clone(&self.client);
                 let peer_rec = current_peer_recorder();
@@ -922,7 +1162,11 @@ impl UsrbioClientBridge {
                 let mut slice_opt = Some(data.into_dma_slice());
                 let (mut tx, rx) = oneshot::channel();
                 match existing {
-                    Ok((ino, _attr, _)) => {
+                    Ok((ino, attr, _)) => {
+                        if attr.file_type == FileType::Directory {
+                            return Err(ZulufsError::IsADirectory(path));
+                        }
+                        check_inode_access(ctx, &attr, POSIX_W)?;
                         self.tables.lock().authorize(ctx.session_id, ino);
                         let (dma_done_tx, dma_done_rx) = watch::channel(false);
                         register_active_dma_barrier(dma_done_rx);
@@ -998,10 +1242,18 @@ impl UsrbioClientBridge {
                         });
                     }
                     Err(ZulufsError::EntryNotFound(_)) => {
-                        let (parent_ino, leaf, _) = self
+                        let (parent_ino, parent_attr, leaf, _) = self
                             .client
-                            .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                            .resolve_parent_sandboxed_with_check(
+                                root_ino,
+                                &path,
+                                prefix.as_deref(),
+                                |d| check_inode_access(ctx, d, POSIX_X),
+                            )
                             .await?;
+                        check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                        let (uid, gid, new_mode) =
+                            derive_create_owner_and_mode(ctx, &parent_attr, 0o644, false);
                         let (dma_done_tx, dma_done_rx) = watch::channel(false);
                         register_active_dma_barrier(dma_done_rx);
                         let mut dma_signal = Some(DmaStoppedSignal(dma_done_tx));
@@ -1010,9 +1262,9 @@ impl UsrbioClientBridge {
                             let mut create_fut = std::pin::pin!(client.create_as(
                                 parent_ino,
                                 &leaf,
-                                0o644,
-                                0,
-                                0,
+                                new_mode,
+                                uid,
+                                gid,
                                 None,
                                 MutationOrigin::Usrbio,
                             ));
@@ -1099,10 +1351,20 @@ impl UsrbioClientBridge {
                         let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
                             cached_ino
                         } else {
-                            let (ino, _attr, _) = self
+                            let (ino, attr, _) = self
                                 .client
-                                .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
+                                .resolve_path_sandboxed_with_check(
+                                    root_ino,
+                                    &it.path,
+                                    prefix.as_deref(),
+                                    true,
+                                    |d| check_inode_access(ctx, d, POSIX_X),
+                                )
                                 .await?;
+                            if attr.file_type == FileType::Directory {
+                                return Err(ZulufsError::IsADirectory(it.path.clone()));
+                            }
+                            check_inode_access(ctx, &attr, POSIX_R)?;
                             self.tables.lock().authorize(ctx.session_id, ino);
                             resolved_cache.insert(it.path.clone(), ino);
                             ino
@@ -1111,7 +1373,7 @@ impl UsrbioClientBridge {
                         let req_len = it.len as usize;
                         if let Some(ref mut out) = fallback {
                             let got = self
-                                .read_inode_data_close_to_open(ino, it.offset, req_len, false)
+                                .read_inode_data_close_to_open(ctx, ino, it.offset, req_len, false)
                                 .await?;
                             let copy_len = got.len().min(req_len);
                             if dst_off + copy_len <= out.len() {
@@ -1122,6 +1384,7 @@ impl UsrbioClientBridge {
                         let sub = target.subslice(dst_off, req_len)?;
                         match self
                             .read_inode_data_close_to_open_dma(
+                                ctx,
                                 ino,
                                 it.offset,
                                 sub.into_dma_slice(),
@@ -1158,16 +1421,32 @@ impl UsrbioClientBridge {
                         let ino = if let Some(&cached_ino) = resolved_cache.get(&it.path) {
                             cached_ino
                         } else {
-                            let (ino, _attr, _) = self
+                            let (ino, attr, _) = self
                                 .client
-                                .resolve_path_sandboxed(root_ino, &it.path, prefix.as_deref(), true)
+                                .resolve_path_sandboxed_with_check(
+                                    root_ino,
+                                    &it.path,
+                                    prefix.as_deref(),
+                                    true,
+                                    |d| check_inode_access(ctx, d, POSIX_X),
+                                )
                                 .await?;
+                            if attr.file_type == FileType::Directory {
+                                return Err(ZulufsError::IsADirectory(it.path.clone()));
+                            }
+                            check_inode_access(ctx, &attr, POSIX_R)?;
                             self.tables.lock().authorize(ctx.session_id, ino);
                             resolved_cache.insert(it.path.clone(), ino);
                             ino
                         };
                         let got = self
-                            .read_inode_data_close_to_open(ino, it.offset, it.len as usize, false)
+                            .read_inode_data_close_to_open(
+                                ctx,
+                                ino,
+                                it.offset,
+                                it.len as usize,
+                                false,
+                            )
                             .await?;
                         let dst_off = it.dst_offset as usize;
                         let copy_len = got.len().min(it.len as usize);
@@ -1205,7 +1484,7 @@ impl UsrbioClientBridge {
                         let req_len = sp.len as usize;
                         if let Some(ref mut out) = fallback {
                             let got = self
-                                .read_inode_data_close_to_open(ino, sp.offset, req_len, false)
+                                .read_inode_data_close_to_open(ctx, ino, sp.offset, req_len, false)
                                 .await?;
                             let copy_len = got.len().min(req_len);
                             if dst_off + copy_len <= out.len() {
@@ -1216,6 +1495,7 @@ impl UsrbioClientBridge {
                         let sub = target.subslice(dst_off, req_len)?;
                         match self
                             .read_inode_data_close_to_open_dma(
+                                ctx,
                                 ino,
                                 sp.offset,
                                 sub.into_dma_slice(),
@@ -1251,7 +1531,13 @@ impl UsrbioClientBridge {
                     for sp in specs {
                         let ino = InodeId::from_raw(sp.inode_id);
                         let got = self
-                            .read_inode_data_close_to_open(ino, sp.offset, sp.len as usize, false)
+                            .read_inode_data_close_to_open(
+                                ctx,
+                                ino,
+                                sp.offset,
+                                sp.len as usize,
+                                false,
+                            )
                             .await?;
                         let dst_off = sp.dst_offset as usize;
                         let copy_len = got.len().min(sp.len as usize);
@@ -1268,16 +1554,40 @@ impl UsrbioClientBridge {
                 dst_path,
             } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (tmp_parent, tmp_name, _) = self
+                let (tmp_parent, tmp_parent_attr, tmp_name, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &tmp_path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(
+                        root_ino,
+                        &tmp_path,
+                        prefix.as_deref(),
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
-                let (dst_parent, dst_name, _) = self
+                let (dst_parent, dst_parent_attr, dst_name, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &dst_path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(
+                        root_ino,
+                        &dst_path,
+                        prefix.as_deref(),
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
+                check_inode_access(ctx, &tmp_parent_attr, POSIX_W | POSIX_X)?;
+                check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
+                let tmp_attr = self.client.lookup(tmp_parent, &tmp_name).await?;
+                check_sticky_delete(ctx, &tmp_parent_attr, &tmp_attr)?;
+                if (dst_parent_attr.mode & S_ISVTX) != 0
+                    && ctx.peer_uid != 0
+                    && ctx.peer_uid != dst_parent_attr.uid
+                {
+                    match self.client.lookup(dst_parent, &dst_name).await {
+                        Ok(dst_attr) => check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?,
+                        Err(ZulufsError::EntryNotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let sid = ctx.session_id;
-                let fh = {
+                let (fh, was_unreadable) = {
                     let mut t = self.tables.lock();
                     if !t.begin_in_flight(sid) {
                         return Err(ZulufsError::TransportClosed(format!(
@@ -1285,7 +1595,10 @@ impl UsrbioClientBridge {
                         )));
                     }
                     match t.handles.get_mut(&sid).and_then(|m| m.remove(&handle_id)) {
-                        Some(fh) => fh,
+                        Some(fh) => {
+                            let unreadable = t.clear_handle_unreadable(sid, handle_id);
+                            (fh, unreadable)
+                        }
                         None => {
                             t.finish_in_flight(sid);
                             return Err(ZulufsError::StaleHandle(format!(
@@ -1336,6 +1649,12 @@ impl UsrbioClientBridge {
                                     .entry(sid)
                                     .or_default()
                                     .insert(handle_id, fh.clone());
+                                if was_unreadable {
+                                    t.unreadable_handles
+                                        .entry(sid)
+                                        .or_default()
+                                        .insert(handle_id);
+                                }
                                 false
                             }
                         };
@@ -1355,49 +1674,77 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Unlink { path } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, leaf, _) = self
+                let (parent_ino, parent_attr, leaf, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
-                let removed_ino = self
-                    .client
-                    .lookup(parent_ino, &leaf)
-                    .await
-                    .ok()
-                    .map(|a| a.inode_id);
+                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                let target_attr = self.client.lookup(parent_ino, &leaf).await?;
+                check_sticky_delete(ctx, &parent_attr, &target_attr)?;
                 self.client
-                    .unlink_with_origin(parent_ino, &leaf, removed_ino, MutationOrigin::Usrbio)
+                    .unlink_with_origin(
+                        parent_ino,
+                        &leaf,
+                        Some(target_attr.inode_id),
+                        MutationOrigin::Usrbio,
+                    )
                     .await?;
                 Ok(UsrbioResponse::Empty)
             }
             UsrbioRequest::Rmdir { path } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, leaf, _) = self
+                let (parent_ino, parent_attr, leaf, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &path, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
-                let removed_ino = self
-                    .client
-                    .lookup(parent_ino, &leaf)
-                    .await
-                    .ok()
-                    .map(|a| a.inode_id);
+                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
+                let target_attr = self.client.lookup(parent_ino, &leaf).await?;
+                check_sticky_delete(ctx, &parent_attr, &target_attr)?;
                 self.client
-                    .rmdir_with_origin(parent_ino, &leaf, removed_ino, MutationOrigin::Usrbio)
+                    .rmdir_with_origin(
+                        parent_ino,
+                        &leaf,
+                        Some(target_attr.inode_id),
+                        MutationOrigin::Usrbio,
+                    )
                     .await?;
                 Ok(UsrbioResponse::Empty)
             }
             UsrbioRequest::Rename { src, dst } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (src_parent, src_name, _) = self
+                let (src_parent, src_parent_attr, src_name, _) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &src, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &src, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
-                let (dst_parent, dst_name, dst_depth) = self
+                let (dst_parent, dst_parent_attr, dst_name, dst_depth) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &dst, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &dst, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
+                check_inode_access(ctx, &src_parent_attr, POSIX_W | POSIX_X)?;
+                check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
                 let src_attr = self.client.lookup(src_parent, &src_name).await?;
+                check_sticky_delete(ctx, &src_parent_attr, &src_attr)?;
+                if src_attr.file_type == FileType::Directory && src_parent != dst_parent {
+                    check_inode_access(ctx, &src_attr, POSIX_W)?;
+                }
+                if (dst_parent_attr.mode & S_ISVTX) != 0
+                    && ctx.peer_uid != 0
+                    && ctx.peer_uid != dst_parent_attr.uid
+                {
+                    match self.client.lookup(dst_parent, &dst_name).await {
+                        Ok(dst_attr) => check_sticky_delete(ctx, &dst_parent_attr, &dst_attr)?,
+                        Err(ZulufsError::EntryNotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 if src_attr.file_type == FileType::Symlink {
                     let target = self.client.readlink(src_attr.inode_id).await?;
                     validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
@@ -1416,14 +1763,21 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Symlink { target, link_path } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (parent_ino, leaf, parent_depth) = self
+                let (parent_ino, parent_attr, leaf, parent_depth) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &link_path, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(
+                        root_ino,
+                        &link_path,
+                        prefix.as_deref(),
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
+                check_inode_access(ctx, &parent_attr, POSIX_W | POSIX_X)?;
                 validate_symlink_target(parent_depth, &target, prefix.as_deref())?;
+                let (uid, gid, _) = derive_create_owner_and_mode(ctx, &parent_attr, 0o777, false);
                 let attr = self
                     .client
-                    .symlink_as(parent_ino, &leaf, &target, 0, 0, MutationOrigin::Usrbio)
+                    .symlink_as(parent_ino, &leaf, &target, uid, gid, MutationOrigin::Usrbio)
                     .await?;
                 self.tables.lock().authorize(ctx.session_id, attr.inode_id);
                 Ok(UsrbioResponse::Attr(attr))
@@ -1432,7 +1786,13 @@ impl UsrbioClientBridge {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let (ino, attr, parts) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), false)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        false,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
                 if attr.file_type != FileType::Symlink {
                     return Err(ZulufsError::InvalidArgument(format!(
@@ -1448,12 +1808,22 @@ impl UsrbioClientBridge {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let (src_ino, src_attr, _) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &src, prefix.as_deref(), false)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &src,
+                        prefix.as_deref(),
+                        false,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
-                let (dst_parent, dst_leaf, dst_depth) = self
+                let (dst_parent, dst_parent_attr, dst_leaf, dst_depth) = self
                     .client
-                    .resolve_parent_sandboxed(root_ino, &dst, prefix.as_deref())
+                    .resolve_parent_sandboxed_with_check(root_ino, &dst, prefix.as_deref(), |d| {
+                        check_inode_access(ctx, d, POSIX_X)
+                    })
                     .await?;
+                check_inode_access(ctx, &dst_parent_attr, POSIX_W | POSIX_X)?;
+                check_protected_hardlink(ctx, &src_attr)?;
                 if src_attr.file_type == FileType::Symlink {
                     let target = self.client.readlink(src_ino).await?;
                     validate_symlink_target(dst_depth, &target, prefix.as_deref())?;
@@ -1467,10 +1837,20 @@ impl UsrbioClientBridge {
             }
             UsrbioRequest::Truncate { path, new_size } => {
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
-                let (ino, _attr, _) = self
+                let (ino, attr, _) = self
                     .client
-                    .resolve_path_sandboxed(root_ino, &path, prefix.as_deref(), true)
+                    .resolve_path_sandboxed_with_check(
+                        root_ino,
+                        &path,
+                        prefix.as_deref(),
+                        true,
+                        |d| check_inode_access(ctx, d, POSIX_X),
+                    )
                     .await?;
+                if attr.file_type == FileType::Directory {
+                    return Err(ZulufsError::IsADirectory(path));
+                }
+                check_inode_access(ctx, &attr, POSIX_W)?;
                 self.tables.lock().authorize(ctx.session_id, ino);
                 let _ = self
                     .client
@@ -1622,6 +2002,7 @@ impl UsrbioBackend for UsrbioClientBridge {
                 t.closed_sessions.insert(session_id);
                 t.root_ino.remove(&session_id);
                 t.authorized_inodes.remove(&session_id);
+                t.unreadable_handles.remove(&session_id);
                 let handles = t
                     .handles
                     .remove(&session_id)

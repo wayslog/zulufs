@@ -127,6 +127,20 @@ impl EmbeddedCluster {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         meta.namespace().bootstrap_root().await?;
+        // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let _ = meta
+            .namespace()
+            .setattr(zulufs_common::SetattrReq {
+                inode_id: zulufs_common::InodeId::ROOT,
+                mode: None,
+                uid: Some(euid),
+                gid: Some(egid),
+                atime_ns: None,
+                mtime_ns: None,
+                size: None,
+            })
+            .await?;
 
         let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
         tcfg.target_id = TargetId(1);

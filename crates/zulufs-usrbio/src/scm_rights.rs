@@ -60,9 +60,13 @@ pub struct HandshakeResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrewarmSessionMeta {
     pub session_id: u64,
+    pub peer_uid: u32,
+    pub peer_gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
     pub readonly: bool,
+    pub bound_scope: bool,
     pub ring_config: SessionRingConfig,
 }
 
@@ -97,10 +101,14 @@ pub struct SlabAllocatorSnapshot {
 pub struct HandoffSessionCursor {
     pub session_id: u64,
     pub client_pid: u32,
+    pub peer_uid: u32,
+    pub peer_gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub next_session_id: u64,
     pub mount_subpath: String,
     pub kv_namespace_id: u64,
     pub readonly: bool,
+    pub bound_scope: bool,
     pub ring_config: SessionRingConfig,
     pub sq_head: u64,
     pub cq_tail: u64,

@@ -69,9 +69,81 @@ async fn send_with_fd_async(
 pub struct SessionIsolationCtx {
     pub session_id: u64,
     pub client_pid: u32,
+    pub peer_uid: u32,
+    pub peer_gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub mount_subpath: String,
     pub kv_namespace_id: KvNamespaceId,
     pub readonly: bool,
+    pub bound_scope: bool,
+}
+
+impl SessionIsolationCtx {
+    /// Returns `true` if `gid` matches the peer's kernel-authenticated primary GID or any
+    /// captured supplementary GID (e.g. Kubernetes `fsGroup`).
+    #[inline]
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.peer_gid == gid || self.supplementary_gids.contains(&gid)
+    }
+}
+
+/// Captures kernel-authenticated supplementary GIDs via Linux `SO_PEERGROUPS`, failing closed
+/// to an empty list when unavailable so privileges are never escalated.
+#[cfg(target_os = "linux")]
+fn peer_supplementary_groups(fd: std::os::fd::RawFd) -> Vec<u32> {
+    const INITIAL_CAP: usize = 64;
+    const MAX_GROUPS: usize = 65_536;
+
+    let mut cap = INITIAL_CAP;
+    loop {
+        let mut buf: Vec<libc::gid_t> = vec![0; cap];
+        let mut optlen = match libc::socklen_t::try_from(
+            buf.len().saturating_mul(std::mem::size_of::<libc::gid_t>()),
+        ) {
+            Ok(len) => len,
+            Err(_) => return Vec::new(),
+        };
+        // SAFETY: `fd` is an open connected UNIX stream socket, `buf` provides `optlen` writable
+        // bytes properly aligned for `libc::gid_t`, and `optlen` is a valid in/out `socklen_t`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut optlen,
+            )
+        };
+        if rc == 0 {
+            let count = (optlen as usize) / std::mem::size_of::<libc::gid_t>();
+            buf.truncate(count.min(buf.len()));
+            buf.sort_unstable();
+            buf.dedup();
+            return buf;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ERANGE) {
+            let needed = (optlen as usize).div_ceil(std::mem::size_of::<libc::gid_t>());
+            let next_cap = needed.max(cap.saturating_mul(2));
+            if next_cap > MAX_GROUPS || next_cap <= cap {
+                tracing::warn!(
+                    needed,
+                    max = MAX_GROUPS,
+                    "SO_PEERGROUPS exceeded cap; failing closed to empty supplementary GIDs"
+                );
+                return Vec::new();
+            }
+            cap = next_cap;
+            continue;
+        }
+        tracing::debug!(error = %err, "SO_PEERGROUPS unavailable; failing closed to empty supplementary GIDs");
+        return Vec::new();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_supplementary_groups(_fd: std::os::fd::RawFd) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Request-scoped tracker recording every storage [`EndpointAddr`] touched BEFORE dispatching any
@@ -1281,9 +1353,13 @@ impl UsrbioDaemon {
         for sess in sessions {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -1315,9 +1391,13 @@ impl UsrbioDaemon {
         for sess in delta {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -1345,10 +1425,14 @@ impl UsrbioDaemon {
             let cursor = HandoffSessionCursor {
                 session_id: sess.ctx.session_id,
                 client_pid: sess.ctx.client_pid,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 next_session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
                 readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
                 ring_config: sess.ring_config,
                 sq_head: c.sq_head,
                 cq_tail: c.cq_tail,
@@ -1463,9 +1547,13 @@ impl UsrbioDaemon {
                 ctx: SessionIsolationCtx {
                     session_id: cursor.session_id,
                     client_pid: cursor.client_pid,
+                    peer_uid: cursor.peer_uid,
+                    peer_gid: cursor.peer_gid,
+                    supplementary_gids: cursor.supplementary_gids,
                     mount_subpath: cursor.mount_subpath,
                     kv_namespace_id: KvNamespaceId(cursor.kv_namespace_id),
                     readonly: cursor.readonly,
+                    bound_scope: cursor.bound_scope,
                 },
                 ring_config: cursor.ring_config,
                 shm: Arc::clone(&shm),
@@ -1643,6 +1731,14 @@ impl UsrbioDaemon {
     ) -> Result<()> {
         set_cloexec(stream.as_raw_fd())?;
         configure_socket_nosigpipe(stream.as_raw_fd());
+        let peer_cred = stream.peer_cred()?;
+        let peer_uid = peer_cred.uid();
+        let peer_gid = peer_cred.gid();
+        let peer_pid_from_kernel = peer_cred
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let supplementary_gids = peer_supplementary_groups(stream.as_raw_fd());
 
         // Receive handshake payload via `stream.try_io(Interest::READABLE, ...)` so Tokio's
         // edge-triggered readiness stays synchronized with `kqueue`/`epoll`.
@@ -1661,6 +1757,7 @@ impl UsrbioDaemon {
             }
         };
         let req: HandshakeReq = zulufs_common::decode_compact(&req_bytes)?;
+        let peer_pid = peer_pid_from_kernel.unwrap_or(req.client_pid);
 
         if self.upgrading.load(Ordering::Acquire) {
             let resp = HandshakeResp {
@@ -1712,6 +1809,7 @@ impl UsrbioDaemon {
             clamped_cfg.slab_size,
         )?;
         let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+        let bound_scope = enforced_scope.is_some();
         let (eff_mount_subpath, eff_kv_namespace_id, eff_readonly) = match enforced_scope {
             Some(scope) => (
                 scope.enforced_mount_subpath,
@@ -1769,10 +1867,14 @@ impl UsrbioDaemon {
         let session = Arc::new(ActiveSession {
             ctx: SessionIsolationCtx {
                 session_id,
-                client_pid: req.client_pid,
+                client_pid: peer_pid,
+                peer_uid,
+                peer_gid,
+                supplementary_gids,
                 mount_subpath: eff_mount_subpath,
                 kv_namespace_id: eff_kv_namespace_id,
                 readonly: eff_readonly,
+                bound_scope,
             },
             ring_config: clamped_cfg,
             shm: Arc::clone(&shm),

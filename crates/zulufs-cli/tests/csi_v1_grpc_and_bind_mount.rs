@@ -3107,10 +3107,23 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     // Seed a file over Pod RW's bound USRBIO listener hosted inside `cluster.daemon`!
     let rw_sock = pub_rw.pod_usrbio_sock.clone();
     tokio::task::spawn_blocking(move || {
+        // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let c = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock)).expect("connect rw");
-        let (fh, _) = c.create("/before-hup.txt", 0o644, None).expect("create");
+        let (fh, attr) = c.create("/before-hup.txt", 0o644, None).expect("create");
+        assert_eq!(attr.uid, euid, "USRBIO create must stamp kernel peer_uid");
+        assert_eq!(attr.gid, egid, "USRBIO create must stamp kernel peer_gid");
         c.pwrite_handle(fh, 0, b"survives-sighup").expect("pwrite");
         c.close(fh).expect("close");
+        let dir_attr = c.mkdir("/peer-owned-dir", 0o755).expect("mkdir");
+        assert_eq!(
+            dir_attr.uid, euid,
+            "USRBIO mkdir must stamp kernel peer_uid"
+        );
+        assert_eq!(
+            dir_attr.gid, egid,
+            "USRBIO mkdir must stamp kernel peer_gid"
+        );
     })
     .await
     .unwrap();
@@ -3369,6 +3382,8 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
     let rw_sock_post = pub_rw.pod_usrbio_sock.clone();
     let ro_sock_post = ro_host_sock.clone();
     tokio::task::spawn_blocking(move || {
+        // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let rw = UsrbioClient::connect(UsrbioClientConfig::new(rw_sock_post))
             .expect("connect rw post-handoff");
         let mut buf = vec![0u8; 15];
@@ -3376,6 +3391,18 @@ async fn csi_mount_control_socket_unified_daemon_and_sighup_handoff() {
             .pread_into("/before-hup.txt", 0, &mut buf)
             .expect("read post-handoff");
         assert_eq!(&buf[..n], b"survives-sighup");
+        let (post_fh, post_attr) = rw
+            .create("/after-hup.txt", 0o644, None)
+            .expect("create post-handoff");
+        assert_eq!(
+            post_attr.uid, euid,
+            "post-handoff create must stamp peer_uid"
+        );
+        assert_eq!(
+            post_attr.gid, egid,
+            "post-handoff create must stamp peer_gid"
+        );
+        rw.close(post_fh).expect("close post-handoff");
 
         let ro = UsrbioClient::connect(UsrbioClientConfig::new(ro_sock_post))
             .expect("connect ro post-handoff");

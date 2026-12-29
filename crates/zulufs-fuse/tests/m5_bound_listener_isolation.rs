@@ -73,11 +73,11 @@ async fn bound_listener_unconditionally_enforces_kv_namespace_and_mount_subpath_
         .await
         .expect("refresh");
     client
-        .mkdir(zulufs_common::InodeId::ROOT, "tenant_a", 0o755)
+        .mkdir(zulufs_common::InodeId::ROOT, "tenant_a", 0o1777)
         .await
         .expect("mkdir a");
     client
-        .mkdir(zulufs_common::InodeId::ROOT, "tenant_b", 0o755)
+        .mkdir(zulufs_common::InodeId::ROOT, "tenant_b", 0o1777)
         .await
         .expect("mkdir b");
 
@@ -155,6 +155,1014 @@ async fn bound_listener_unconditionally_enforces_kv_namespace_and_mount_subpath_
     .expect("blocking join");
 
     daemon.shutdown().await;
+    client.shutdown();
+    srv.shutdown();
+    meta.shutdown().await;
+}
+
+#[tokio::test]
+async fn usrbio_enforces_posix_credentials_across_uids_groups_modes_and_sticky_root() {
+    use zulufs_common::{InodeId, SetattrReq, ZulufsError};
+    use zulufs_usrbio::{
+        ActivePeersTracker, ReadRangeItem, ReadRangeSpec, SessionIsolationCtx, UsrbioBackend,
+        UsrbioRequest, UsrbioResponse, UsrbioWritePayload,
+    };
+
+    fn make_dma_payload(bytes: &[u8]) -> UsrbioWritePayload {
+        use zulufs_transport::{ExternalRmaSlice, UnregisteredExternalRegion};
+        let backing = Arc::new(parking_lot::Mutex::new(bytes.to_vec()));
+        let ptr = backing.lock().as_mut_ptr();
+        // SAFETY: `backing` is retained inside `UnregisteredExternalRegion` for the slice lifetime.
+        let reg = unsafe {
+            UnregisteredExternalRegion::new(
+                ptr,
+                bytes.len(),
+                Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+            )
+        };
+        UsrbioWritePayload::new(ExternalRmaSlice::new(reg, 0, bytes.len(), None).expect("slice"))
+    }
+
+    let tmp = TempDir::new().expect("tmp");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("init meta");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+
+    let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
+    tcfg.target_id = TargetId(1);
+    tcfg.direct_io = false;
+    let driver = IoDriver::with_default_portable().expect("driver");
+    let target = Arc::new(
+        StorageTarget::open_with_kv(tcfg, Arc::new(MemoryEngine::new()), driver)
+            .await
+            .expect("open target"),
+    );
+    let srv = StorageRpcServer::start(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+    )
+    .await
+    .expect("storage start");
+
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect");
+    let _ = client
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("refresh");
+
+    // Simulate a CSI-provisioned RWX PVC root owned by 0:0 with mode 0o1777 (sticky bit).
+    let _vol_root = client
+        .mkdir(InodeId::ROOT, "pvc_shared", 0o1777)
+        .await
+        .expect("mkdir pvc_shared");
+
+    let bridge: Arc<dyn UsrbioBackend> = UsrbioClientBridge::new(
+        Arc::clone(&client),
+        zulufs_fuse::UsrbioBridgeConfig::default(),
+    );
+
+    let uid1000 = SessionIsolationCtx {
+        session_id: 1001,
+        client_pid: 1001,
+        peer_uid: 1000,
+        peer_gid: 1000,
+        supplementary_gids: Vec::new(),
+        mount_subpath: "/pvc_shared".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: true,
+    };
+    let uid2000 = SessionIsolationCtx {
+        session_id: 2001,
+        client_pid: 2001,
+        peer_uid: 2000,
+        peer_gid: 2000,
+        supplementary_gids: Vec::new(),
+        mount_subpath: "/pvc_shared".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: true,
+    };
+    let uid2000_fsgroup = SessionIsolationCtx {
+        session_id: 2002,
+        client_pid: 2002,
+        peer_uid: 2000,
+        peer_gid: 2000,
+        supplementary_gids: vec![3000],
+        mount_subpath: "/pvc_shared".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: true,
+    };
+    let uid0 = SessionIsolationCtx {
+        session_id: 1,
+        client_pid: 1,
+        peer_uid: 0,
+        peer_gid: 0,
+        supplementary_gids: Vec::new(),
+        mount_subpath: "/pvc_shared".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: true,
+    };
+
+    // 1. Create / Mkdir / PwritePath(new) / Symlink stamp peer_uid/peer_gid and strip S_ISUID.
+    let (h_secret, secret_attr) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/secret.bin".into(),
+                mode: 0o4600,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("uid1000 create secret")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(secret_attr.uid, 1000);
+    assert_eq!(secret_attr.gid, 1000);
+    assert_eq!(
+        secret_attr.mode & 0o7777,
+        0o600,
+        "S_ISUID must be stripped for non-root create"
+    );
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: h_secret,
+                offset: 0,
+                data: make_dma_payload(b"top-secret"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write secret");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close {
+                handle_id: h_secret,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close secret");
+
+    // PwritePath creating a new file stamps peer uid/gid.
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwritePath {
+                path: "/via_pwrite.txt".into(),
+                offset: 0,
+                data: make_dma_payload(b"hello"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("pwrite new");
+    let pw_attr = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Stat {
+                path: "/via_pwrite.txt".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("stat via_pwrite")
+    {
+        UsrbioResponse::Attr(a) => a,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(pw_attr.uid, 1000);
+    assert_eq!(pw_attr.gid, 1000);
+
+    // Symlink stamps peer uid/gid.
+    let sym_attr = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Symlink {
+                target: "via_pwrite.txt".into(),
+                link_path: "/sym.txt".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("symlink")
+    {
+        UsrbioResponse::Attr(a) => a,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(sym_attr.uid, 1000);
+    assert_eq!(sym_attr.gid, 1000);
+
+    // 2. Setgid 0o2777 directory inherits parent gid and preserves S_ISGID on child dir.
+    let sgid_dir = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Mkdir {
+                path: "/sgid_dir".into(),
+                mode: 0o2777,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("mkdir sgid_dir")
+    {
+        UsrbioResponse::Attr(a) => a,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(sgid_dir.uid, 1000);
+    assert_eq!(sgid_dir.gid, 1000);
+    assert_eq!(sgid_dir.mode & 0o7777, 0o2777);
+    let sgid_child = match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Mkdir {
+                path: "/sgid_dir/sub".into(),
+                mode: 0o755,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("uid2000 mkdir in sgid_dir")
+    {
+        UsrbioResponse::Attr(a) => a,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(sgid_child.uid, 2000);
+    assert_eq!(sgid_child.gid, 1000);
+    assert_eq!(sgid_child.mode & 0o2000, 0o2000);
+
+    // 3. UID 2000 is denied every unauthorized operation on UID 1000's 0o600 /secret.bin.
+    for (label, req) in [
+        (
+            "open ro",
+            UsrbioRequest::Open {
+                path: "/secret.bin".into(),
+                write: false,
+                trunc: false,
+            },
+        ),
+        (
+            "open rw",
+            UsrbioRequest::Open {
+                path: "/secret.bin".into(),
+                write: true,
+                trunc: false,
+            },
+        ),
+        (
+            "open trunc",
+            UsrbioRequest::Open {
+                path: "/secret.bin".into(),
+                write: false,
+                trunc: true,
+            },
+        ),
+        (
+            "pread path",
+            UsrbioRequest::PreadPath {
+                path: "/secret.bin".into(),
+                offset: 0,
+                len: 10,
+                dst: None,
+            },
+        ),
+        (
+            "pwrite path",
+            UsrbioRequest::PwritePath {
+                path: "/secret.bin".into(),
+                offset: 0,
+                data: make_dma_payload(b"pwn"),
+            },
+        ),
+        (
+            "read ranges path",
+            UsrbioRequest::ReadRangesPath {
+                items: vec![ReadRangeItem {
+                    path: "/secret.bin".into(),
+                    offset: 0,
+                    len: 10,
+                    dst_offset: 0,
+                }],
+                total_slab_bytes: 10,
+                dst: None,
+            },
+        ),
+        (
+            "truncate",
+            UsrbioRequest::Truncate {
+                path: "/secret.bin".into(),
+                new_size: 0,
+            },
+        ),
+        (
+            "unlink (sticky)",
+            UsrbioRequest::Unlink {
+                path: "/secret.bin".into(),
+            },
+        ),
+        (
+            "rename src (sticky)",
+            UsrbioRequest::Rename {
+                src: "/secret.bin".into(),
+                dst: "/stolen.bin".into(),
+            },
+        ),
+        (
+            "link (protected hardlinks)",
+            UsrbioRequest::Link {
+                src: "/secret.bin".into(),
+                dst: "/hardlink.bin".into(),
+            },
+        ),
+    ] {
+        let res = bridge
+            .handle_op(&uid2000, req, ActivePeersTracker::new())
+            .await;
+        assert!(
+            matches!(res, Err(ZulufsError::PermissionDenied(_))),
+            "{label} must fail with PermissionDenied, got {res:?}"
+        );
+    }
+
+    // Stat succeeds (parent is searchable), but ReadRangesInode (including 0-byte read!) MUST fail!
+    let _ = bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Stat {
+                path: "/secret.bin".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("stat on 0600 file inside searchable dir succeeds");
+    for len in [10u32, 0u32] {
+        let res = bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::ReadRangesInode {
+                    specs: vec![ReadRangeSpec {
+                        inode_id: secret_attr.inode_id.as_raw(),
+                        offset: 0,
+                        len,
+                        dst_offset: 0,
+                    }],
+                    total_slab_bytes: len as usize,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(ZulufsError::PermissionDenied(_))),
+            "Stat + ReadRangesInode (len={len}) must deny 0600 file, got {res:?}"
+        );
+    }
+
+    // UID 2000 cannot overwrite UID 1000's /secret.bin via Rename or SealAndAtomicRename.
+    let (h_tmp, _) = match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Create {
+                path: "/u2000.tmp".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("uid2000 create tmp")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::Rename {
+                    src: "/u2000.tmp".into(),
+                    dst: "/secret.bin".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::SealAndAtomicRename {
+                    handle_id: h_tmp,
+                    tmp_path: "/u2000.tmp".into(),
+                    dst_path: "/secret.bin".into(),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    // Handle must remain usable (not lost) after rejected SealAndAtomicRename!
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::SealAndAtomicRename {
+                handle_id: h_tmp,
+                tmp_path: "/u2000.tmp".into(),
+                dst_path: "/u2000.final".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("seal to own path succeeds after rejected overwrite");
+
+    // 4. Directory traversal (+x) and sticky rmdir checks on 0o700 /private_dir.
+    let _priv_dir = bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Mkdir {
+                path: "/private_dir".into(),
+                mode: 0o700,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("mkdir private_dir");
+    let (hp, _) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/private_dir/file.txt".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create private file")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: hp },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Symlink {
+                target: "file.txt".into(),
+                link_path: "/private_dir/slink".into(),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("symlink in private_dir");
+    for req in [
+        UsrbioRequest::Stat {
+            path: "/private_dir/file.txt".into(),
+        },
+        UsrbioRequest::PreadPath {
+            path: "/private_dir/file.txt".into(),
+            offset: 0,
+            len: 4,
+            dst: None,
+        },
+        UsrbioRequest::Open {
+            path: "/private_dir/file.txt".into(),
+            write: false,
+            trunc: false,
+        },
+        UsrbioRequest::Readlink {
+            path: "/private_dir/slink".into(),
+        },
+        UsrbioRequest::Create {
+            path: "/private_dir/x".into(),
+            mode: 0o644,
+            expected_size: None,
+        },
+        UsrbioRequest::Unlink {
+            path: "/private_dir/file.txt".into(),
+        },
+        UsrbioRequest::Rmdir {
+            path: "/private_dir".into(),
+        },
+    ] {
+        assert!(
+            matches!(
+                bridge
+                    .handle_op(&uid2000, req, ActivePeersTracker::new())
+                    .await,
+                Err(ZulufsError::PermissionDenied(_))
+            ),
+            "UID 2000 must be denied traversing or deleting /private_dir"
+        );
+    }
+    // Unbound primary-socket session cannot bypass 0o700 via HandshakeReq.mount_subpath.
+    let unbound_bypass = SessionIsolationCtx {
+        session_id: 2099,
+        client_pid: 2099,
+        peer_uid: 2000,
+        peer_gid: 2000,
+        supplementary_gids: Vec::new(),
+        mount_subpath: "/pvc_shared/private_dir".into(),
+        kv_namespace_id: KvNamespaceId(1),
+        readonly: false,
+        bound_scope: false,
+    };
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &unbound_bypass,
+                UsrbioRequest::Stat {
+                    path: "/file.txt".into()
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 5. Read-only parent directory (0o755 owned by UID 1000).
+    let _ro_dir = bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Mkdir {
+                path: "/shared_ro".into(),
+                mode: 0o755,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("mkdir shared_ro");
+    let (hro, _) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/shared_ro/data.txt".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create shared_ro/data.txt")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: hro,
+                offset: 0,
+                data: make_dma_payload(b"readable"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write data.txt");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: hro },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close");
+    match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::PreadPath {
+                path: "/shared_ro/data.txt".into(),
+                offset: 0,
+                len: 8,
+                dst: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("uid2000 read shared_ro/data.txt")
+    {
+        UsrbioResponse::Bytes(b) => assert_eq!(&b, b"readable"),
+        other => panic!("unexpected: {other:?}"),
+    }
+    for req in [
+        UsrbioRequest::Create {
+            path: "/shared_ro/new".into(),
+            mode: 0o644,
+            expected_size: None,
+        },
+        UsrbioRequest::Mkdir {
+            path: "/shared_ro/dir".into(),
+            mode: 0o755,
+        },
+        UsrbioRequest::Symlink {
+            target: "data.txt".into(),
+            link_path: "/shared_ro/sym".into(),
+        },
+        UsrbioRequest::PwritePath {
+            path: "/shared_ro/new_pw".into(),
+            offset: 0,
+            data: make_dma_payload(b"x"),
+        },
+    ] {
+        assert!(matches!(
+            bridge
+                .handle_op(&uid2000, req, ActivePeersTracker::new())
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
+
+    // 6. Supplementary group (fsGroup=3000) allows reading 0o640 file owned by 1000:3000, denies write.
+    let (hgrp, grp_attr) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/group_only.bin".into(),
+                mode: 0o640,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create group_only")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: hgrp,
+                offset: 0,
+                data: make_dma_payload(b"fsgrp"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write group_only");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: hgrp },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close");
+    let _ = client
+        .setattr(SetattrReq {
+            inode_id: grp_attr.inode_id,
+            mode: None,
+            uid: None,
+            gid: Some(3000),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chgrp 3000");
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::PreadPath {
+                    path: "/group_only.bin".into(),
+                    offset: 0,
+                    len: 5,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    match bridge
+        .handle_op(
+            &uid2000_fsgroup,
+            UsrbioRequest::PreadPath {
+                path: "/group_only.bin".into(),
+                offset: 0,
+                len: 5,
+                dst: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("fsGroup read")
+    {
+        UsrbioResponse::Bytes(b) => assert_eq!(&b, b"fsgrp"),
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000_fsgroup,
+                UsrbioRequest::PwritePath {
+                    path: "/group_only.bin".into(),
+                    offset: 0,
+                    data: make_dma_payload(b"no"),
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 7. POSIX non-fallthrough class precedence: owner UID 1000 denied reading 0o044 owned by 1000:2000.
+    let (hprec, prec_attr) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/no_owner_read.bin".into(),
+                mode: 0o044,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create 0o044")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: hprec },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close");
+    let _ = client
+        .setattr(SetattrReq {
+            inode_id: prec_attr.inode_id,
+            mode: None,
+            uid: None,
+            gid: Some(2000),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chgrp 2000");
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid1000,
+                UsrbioRequest::PreadPath {
+                    path: "/no_owner_read.bin".into(),
+                    offset: 0,
+                    len: 1,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 8. Write-only 0o222 file allows Open(write=true)+PwriteHandle, denies PreadHandle.
+    let (hwo_seed, _) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/write_only.bin".into(),
+                mode: 0o222,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create 0o222")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close {
+                handle_id: hwo_seed,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close");
+    let (hwo, _) = match bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Open {
+                path: "/write_only.bin".into(),
+                write: true,
+                trunc: false,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("open 0o222 for write")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: hwo,
+                offset: 0,
+                data: make_dma_payload(b"blind"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("pwrite write-only handle");
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::PreadHandle {
+                    handle_id: hwo,
+                    offset: 0,
+                    len: 5,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::Close { handle_id: hwo },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close hwo");
+
+    // 9. Post-chmod revocation immediately denies ReadRangesInode and PreadPath for UID 2000.
+    let (hrev, rev_attr) = match bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Create {
+                path: "/revoke.bin".into(),
+                mode: 0o644,
+                expected_size: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("create revoke.bin")
+    {
+        UsrbioResponse::HandleAttr { handle_id, attr } => (handle_id, attr),
+        other => panic!("unexpected: {other:?}"),
+    };
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::PwriteHandle {
+                handle_id: hrev,
+                offset: 0,
+                data: make_dma_payload(b"temp"),
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("write revoke");
+    bridge
+        .handle_op(
+            &uid1000,
+            UsrbioRequest::Close { handle_id: hrev },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("close revoke");
+    let _ = bridge
+        .handle_op(
+            &uid2000,
+            UsrbioRequest::PreadPath {
+                path: "/revoke.bin".into(),
+                offset: 0,
+                len: 4,
+                dst: None,
+            },
+            ActivePeersTracker::new(),
+        )
+        .await
+        .expect("uid2000 reads revoke.bin before chmod");
+    let _ = client
+        .setattr(SetattrReq {
+            inode_id: rev_attr.inode_id,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chmod 0o600");
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::PreadPath {
+                    path: "/revoke.bin".into(),
+                    offset: 0,
+                    len: 4,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        bridge
+            .handle_op(
+                &uid2000,
+                UsrbioRequest::ReadRangesInode {
+                    specs: vec![ReadRangeSpec {
+                        inode_id: rev_attr.inode_id.as_raw(),
+                        offset: 0,
+                        len: 4,
+                        dst_offset: 0,
+                    }],
+                    total_slab_bytes: 4,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 10. Owner (UID 1000) and root (UID 0) succeed reading /secret.bin.
+    for (label, ctx) in [("owner", &uid1000), ("root", &uid0)] {
+        match bridge
+            .handle_op(
+                ctx,
+                UsrbioRequest::PreadPath {
+                    path: "/secret.bin".into(),
+                    offset: 0,
+                    len: 10,
+                    dst: None,
+                },
+                ActivePeersTracker::new(),
+            )
+            .await
+            .expect(label)
+        {
+            UsrbioResponse::Bytes(b) => assert_eq!(&b, b"top-secret"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
     client.shutdown();
     srv.shutdown();
     meta.shutdown().await;

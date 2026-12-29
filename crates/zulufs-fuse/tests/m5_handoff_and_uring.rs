@@ -63,6 +63,21 @@ async fn start_mini_cluster(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     meta.namespace().bootstrap_root().await.expect("root");
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let _ = meta
+        .namespace()
+        .setattr(zulufs_common::SetattrReq {
+            inode_id: zulufs_common::InodeId::ROOT,
+            mode: None,
+            uid: Some(euid),
+            gid: Some(egid),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chown root");
 
     let st_cfg = StorageTargetConfig::miniaturized_for_test(dir.join("st1"));
     let target = Arc::new(
@@ -1808,6 +1823,21 @@ async fn m5_three_replica_craq_usrbio_and_standby_handoff_with_auto_rdma() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     meta.namespace().bootstrap_root().await.expect("root");
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let _ = meta
+        .namespace()
+        .setattr(zulufs_common::SetattrReq {
+            inode_id: zulufs_common::InodeId::ROOT,
+            mode: None,
+            uid: Some(euid),
+            gid: Some(egid),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chown root");
 
     // Boot 3 StorageRpcServers on distinct hosts so PlacementGroup forms a 3-replica CRAQ chain
     // (`Head -> Mid -> Tail`), exercising BOTH `Client-Facing PD` and `Peer-Cluster PD` when
@@ -2097,10 +2127,20 @@ async fn usrbio_bridge_open_or_create_timeout_unblocks_dma_barrier_promptly_and_
         }
     };
 
-    // Seed `/p1_existing.bin` with 4 KiB of 0xAA.
+    // Seed `/p1_existing.bin` with 4 KiB of 0xAA owned by the current test UID/GID.
     let initial = vec![0xAAu8; 4096];
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let (seed_fh, seed_attr) = client
-        .create(InodeId::ROOT, "p1_existing.bin", 0o644, None)
+        .create_as(
+            InodeId::ROOT,
+            "p1_existing.bin",
+            0o644,
+            euid,
+            egid,
+            None,
+            zulufs_client::MutationOrigin::Usrbio,
+        )
         .await
         .unwrap();
     assert_eq!(client.pwrite(&seed_fh, 0, &initial).await.unwrap(), 4096);
@@ -2341,9 +2381,13 @@ async fn usrbio_bridge_open_or_create_timeout_unblocks_dma_barrier_promptly_and_
         let ctx = SessionIsolationCtx {
             session_id: 9999,
             client_pid: 1,
+            peer_uid: 0,
+            peer_gid: 0,
+            supplementary_gids: Vec::new(),
             mount_subpath: "/".into(),
             kv_namespace_id: KvNamespaceId(0),
             readonly: false,
+            bound_scope: false,
         };
         // Warm session `root_ino` cache AND `NegativeDentryCache` for `"p1_never_created.bin"` so
         // `PwritePath` reaches `tokio::spawn` + `rx.await` synchronously on its very first poll!

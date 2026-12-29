@@ -1688,6 +1688,29 @@ impl ZulufsClient {
         mountpoint_prefix: Option<&Path>,
         follow_last: bool,
     ) -> Result<(InodeId, InodeAttr, Vec<String>)> {
+        self.resolve_path_sandboxed_with_check(
+            root_ino,
+            rel_path,
+            mountpoint_prefix,
+            follow_last,
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// Resolves `rel_path` strictly within `root_ino`, invoking `check_dir_traverse` on every
+    /// directory traversed (including `..` transitions) before performing the next step.
+    pub async fn resolve_path_sandboxed_with_check<F>(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+        follow_last: bool,
+        mut check_dir_traverse: F,
+    ) -> Result<(InodeId, InodeAttr, Vec<String>)>
+    where
+        F: FnMut(&InodeAttr) -> Result<()>,
+    {
         let prefix_segs = match mountpoint_prefix {
             Some(p) => Some(normalize_abs_components(p)?),
             None => None,
@@ -1707,6 +1730,10 @@ impl ZulufsClient {
 
         while let Some(seg) = queue.pop_front() {
             if seg == ".." {
+                if cur_attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(seg));
+                }
+                check_dir_traverse(&cur_attr)?;
                 if let Some((parent_ino, parent_attr, _)) = dir_stack.pop() {
                     cur_ino = parent_ino;
                     cur_attr = parent_attr;
@@ -1719,6 +1746,7 @@ impl ZulufsClient {
             if cur_attr.file_type != FileType::Directory {
                 return Err(ZulufsError::NotADirectory(seg));
             }
+            check_dir_traverse(&cur_attr)?;
             let child_attr = self.lookup(cur_ino, &seg).await?;
             let is_last = queue.is_empty();
             if child_attr.file_type == FileType::Symlink && (follow_last || !is_last) {
@@ -1789,6 +1817,24 @@ impl ZulufsClient {
         rel_path: &str,
         mountpoint_prefix: Option<&Path>,
     ) -> Result<(InodeId, String, usize)> {
+        let (parent_ino, _parent_attr, leaf, depth) = self
+            .resolve_parent_sandboxed_with_check(root_ino, rel_path, mountpoint_prefix, |_| Ok(()))
+            .await?;
+        Ok((parent_ino, leaf, depth))
+    }
+
+    /// Resolves `(parent_ino, parent_attr, leaf_name, parent_depth)` strictly inside `root_ino`,
+    /// invoking `check_dir_traverse` on every directory traversed while locating the parent.
+    pub async fn resolve_parent_sandboxed_with_check<F>(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+        check_dir_traverse: F,
+    ) -> Result<(InodeId, InodeAttr, String, usize)>
+    where
+        F: FnMut(&InodeAttr) -> Result<()>,
+    {
         let trimmed = rel_path.trim_end_matches('/');
         if trimmed.is_empty() || trimmed == "/" {
             return Err(ZulufsError::InvalidArgument(
@@ -1805,12 +1851,18 @@ impl ZulufsClient {
             )));
         }
         let (parent_ino, parent_attr, parts) = self
-            .resolve_path_sandboxed(root_ino, parent_rel, mountpoint_prefix, true)
+            .resolve_path_sandboxed_with_check(
+                root_ino,
+                parent_rel,
+                mountpoint_prefix,
+                true,
+                check_dir_traverse,
+            )
             .await?;
         if parent_attr.file_type != FileType::Directory {
             return Err(ZulufsError::NotADirectory(parent_rel.to_owned()));
         }
-        Ok((parent_ino, leaf.to_owned(), parts.len()))
+        Ok((parent_ino, parent_attr, leaf.to_owned(), parts.len()))
     }
 
     // =========================================================================
