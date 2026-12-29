@@ -30,13 +30,13 @@ use zulufs_common::{
     CreateReq, DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, ExpectedDentry, FileType,
     FlockMode, FlockReq, GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId,
     InodeAttr, InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
-    ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp,
-    PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq, PurgeTrashReq,
-    PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
+    ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MAX_POSIX_PATH_COMPONENTS, MkdirReq,
+    OpenFileReq, OpenFileResp, PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq,
+    PurgeTrashReq, PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
     ReserveChunksReq, ReserveChunksResp, RestoreTrashReq, Result, RmdirReq, RpcOpCode,
     SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp,
     SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode,
-    ZulufsError,
+    ZulufsError, validate_posix_path,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{
@@ -60,6 +60,10 @@ pub use session_agent::{LocalInodeState, SessionAgent, SessionAgentSnapshot};
 
 /// Maximum symlink expansion depth (`POSIX SYMLOOP_MAX = 40`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Maximum total component walk steps permitted in a single path resolution.
+const MAX_PATH_RESOLUTION_STEPS: usize = 1024;
+/// Maximum pending components queued in `resolve_path_sandboxed_with_check` across symlink expansion.
+const MAX_PENDING_PATH_COMPONENTS: usize = MAX_POSIX_PATH_COMPONENTS * 2;
 
 /// Configuration for [`ZulufsClient`].
 #[derive(Debug, Clone)]
@@ -103,6 +107,7 @@ pub struct FileHandle {
 /// Normalizes a relative mount subpath (`""` / `"/"` -> empty vec, `"/a/b"` -> `["a", "b"]`),
 /// strictly rejecting `..` or OS path prefixes (`#D064`, `P1-3`).
 pub fn normalize_subpath(raw: &str) -> Result<Vec<String>> {
+    validate_posix_path(raw)?;
     let trimmed = raw.trim_start_matches('/');
     let mut parts = Vec::new();
     for comp in Path::new(trimmed).components() {
@@ -143,6 +148,7 @@ pub fn validate_symlink_target(
             "symlink target cannot be empty".into(),
         ));
     }
+    validate_posix_path(target)?;
     if target.starts_with('/') {
         let Some(prefix) = mountpoint_prefix else {
             return Err(ZulufsError::PermissionDenied(format!(
@@ -155,7 +161,7 @@ pub fn validate_symlink_target(
                 "absolute symlink '{target}' rejected when mountpoint prefix is root '/'"
             )));
         }
-        let mut cur: Vec<String> = Vec::new();
+        let mut cur: Vec<&str> = Vec::new();
         let mut saw_prefix = false;
         for seg in target.split('/') {
             match seg {
@@ -170,9 +176,13 @@ pub fn validate_symlink_target(
                     cur.pop();
                 }
                 normal => {
-                    cur.push(normal.to_owned());
+                    cur.push(normal);
                     if !saw_prefix && cur.len() == prefix_segs.len() {
-                        if cur == prefix_segs {
+                        if cur
+                            .iter()
+                            .zip(prefix_segs.iter())
+                            .all(|(a, b)| *a == b.as_str())
+                        {
                             saw_prefix = true;
                         } else {
                             return Err(ZulufsError::PermissionDenied(format!(
@@ -184,7 +194,12 @@ pub fn validate_symlink_target(
                 }
             }
         }
-        if cur.len() < prefix_segs.len() || cur[..prefix_segs.len()] != prefix_segs[..] {
+        if cur.len() < prefix_segs.len()
+            || !cur[..prefix_segs.len()]
+                .iter()
+                .zip(prefix_segs.iter())
+                .all(|(a, b)| *a == b.as_str())
+        {
             return Err(ZulufsError::PermissionDenied(format!(
                 "absolute symlink '{target}' escapes mount root {}",
                 prefix.display()
@@ -1953,6 +1968,7 @@ impl ZulufsClient {
     where
         F: FnMut(&InodeAttr) -> Result<()>,
     {
+        validate_posix_path(rel_path)?;
         let prefix_segs = match mountpoint_prefix {
             Some(p) => Some(normalize_abs_components(p)?),
             None => None,
@@ -1969,8 +1985,21 @@ impl ZulufsClient {
         let mut cur_ino = root_ino;
         let mut cur_attr = root_attr;
         let mut symlink_hops = 0usize;
+        let mut steps = 0usize;
 
         while let Some(seg) = queue.pop_front() {
+            steps += 1;
+            if steps > MAX_PATH_RESOLUTION_STEPS {
+                return if symlink_hops > 0 {
+                    Err(ZulufsError::SymlinkLoop(format!(
+                        "path resolution exceeded {MAX_PATH_RESOLUTION_STEPS} steps"
+                    )))
+                } else {
+                    Err(ZulufsError::InvalidArgument(format!(
+                        "path resolution exceeded {MAX_PATH_RESOLUTION_STEPS} steps"
+                    )))
+                };
+            }
             if seg == ".." {
                 if cur_attr.file_type != FileType::Directory {
                     return Err(ZulufsError::NotADirectory(seg));
@@ -2006,7 +2035,7 @@ impl ZulufsClient {
                             "absolute symlink '{target}' disallowed"
                         )));
                     };
-                    let mut norm_target = Vec::new();
+                    let mut norm_target: Vec<&str> = Vec::new();
                     for tseg in target.split('/') {
                         match tseg {
                             "" | "." => continue,
@@ -2018,29 +2047,47 @@ impl ZulufsClient {
                                 }
                                 norm_target.pop();
                             }
-                            n => norm_target.push(n.to_owned()),
+                            n => norm_target.push(n),
                         }
                     }
                     let rel_suffix = &norm_target[p_segs.len()..];
+                    if queue.len().saturating_add(rel_suffix.len()) > MAX_PENDING_PATH_COMPONENTS {
+                        return Err(ZulufsError::SymlinkLoop(format!(
+                            "symlink expansion exceeded {MAX_PENDING_PATH_COMPONENTS} pending components"
+                        )));
+                    }
                     // Reset walk to `root_ino` with the stripped in-mount suffix prepended.
                     dir_stack.clear();
                     cur_ino = root_ino;
                     cur_attr = self.getattr(root_ino).await?.attr;
                     for s in rel_suffix.iter().rev() {
-                        queue.push_front(s.clone());
+                        queue.push_front((*s).to_owned());
                     }
                 } else {
                     // Relative symlink evaluated in `cur_ino`: prepend segments onto front of `queue`.
-                    let target_segs: Vec<String> = target
+                    let added = target
                         .split('/')
                         .filter(|s| !s.is_empty() && *s != ".")
-                        .map(ToOwned::to_owned)
-                        .collect();
-                    for s in target_segs.into_iter().rev() {
-                        queue.push_front(s);
+                        .count();
+                    if queue.len().saturating_add(added) > MAX_PENDING_PATH_COMPONENTS {
+                        return Err(ZulufsError::SymlinkLoop(format!(
+                            "symlink expansion exceeded {MAX_PENDING_PATH_COMPONENTS} pending components"
+                        )));
+                    }
+                    for s in target
+                        .split('/')
+                        .rev()
+                        .filter(|s| !s.is_empty() && *s != ".")
+                    {
+                        queue.push_front(s.to_owned());
                     }
                 }
             } else {
+                if dir_stack.len() >= MAX_POSIX_PATH_COMPONENTS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "path depth exceeds maximum {MAX_POSIX_PATH_COMPONENTS} components"
+                    )));
+                }
                 dir_stack.push((cur_ino, cur_attr, seg));
                 cur_ino = child_attr.inode_id;
                 cur_attr = child_attr;
@@ -2077,6 +2124,7 @@ impl ZulufsClient {
     where
         F: FnMut(&InodeAttr) -> Result<()>,
     {
+        validate_posix_path(rel_path)?;
         let trimmed = rel_path.trim_end_matches('/');
         if trimmed.is_empty() || trimmed == "/" {
             return Err(ZulufsError::InvalidArgument(

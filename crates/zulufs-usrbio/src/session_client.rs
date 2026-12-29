@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{InodeAttr, InodeId, Result, ZulufsError};
 
 use crate::ring_abi::{
-    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_READ_RANGES_ITEMS, NO_SLAB_INDEX,
-    RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
-    ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_READ_RANGES_ITEMS,
+    MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
+    SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
 };
 use crate::scm_rights::{
     HandshakeReq, HandshakeResp, SessionRingConfig, configure_socket_nosigpipe,
@@ -1342,12 +1343,17 @@ impl UsrbioClient {
         }
 
         let slab_size = self.slab_size() as usize;
+        let max_req_payload = slab_size.min(MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
         let mut total_bytes = 0usize;
         let mut idx = 0usize;
         while idx < items.len() {
-            // Pack as many ranges into one Read slab as fit cleanly inside `slab_size`.
+            // Pack as many ranges into one Read slab as fit cleanly inside `slab_size`,
+            // the daemon's ReadRangesPath control-payload cap, and unique-component budget.
             let mut batch: Vec<ReadRangeItem> = Vec::new();
             let mut batch_dst_offsets: Vec<(usize, usize, usize)> = Vec::new(); // (slab_off, dst_off, len)
+            let mut unique_paths: HashSet<&str> = HashSet::new();
+            let mut unique_components = 0usize;
+            let mut est_payload_bytes = 8usize;
             let mut slab_cursor = 0usize;
 
             while idx < items.len() {
@@ -1364,12 +1370,25 @@ impl UsrbioClient {
                     }
                     break;
                 }
+                let added_comps = if unique_paths.contains(it.path.as_str()) {
+                    0
+                } else {
+                    it.path.split('/').filter(|s| !s.is_empty()).count()
+                };
+                let item_est_bytes = it.path.len().saturating_add(32);
                 if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
-                    || slab_cursor.saturating_add(len) > slab_size)
+                    || slab_cursor.saturating_add(len) > slab_size
+                    || est_payload_bytes.saturating_add(item_est_bytes) > max_req_payload
+                    || unique_components.saturating_add(added_comps)
+                        > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS)
                     && !batch.is_empty()
                 {
                     break;
                 }
+                if unique_paths.insert(it.path.as_str()) {
+                    unique_components = unique_components.saturating_add(added_comps);
+                }
+                est_payload_bytes = est_payload_bytes.saturating_add(item_est_bytes);
                 batch.push(ReadRangeItem {
                     path: it.path.clone(),
                     offset: it.offset,
@@ -1385,8 +1404,8 @@ impl UsrbioClient {
                 continue;
             }
             let req_bytes = zulufs_common::encode_compact(&batch)?;
-            if req_bytes.len() > slab_size {
-                // Fallback: issue each item individually if serialized metadata exceeds slab_size.
+            if req_bytes.len() > max_req_payload {
+                // Fallback: issue each item individually if serialized metadata exceeds cap.
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
                     let n =
                         self.pread_into(&it.path, it.offset, &mut dst[*dst_off..*dst_off + *len])?;
@@ -1819,11 +1838,15 @@ impl UsrbioClient {
         }
 
         let slab_size = self.slab_size() as usize;
+        let max_req_payload = slab_size.min(MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
         let mut total_bytes = 0usize;
         let mut idx = 0usize;
         while idx < items.len() {
             let mut batch: Vec<ReadRangeItem> = Vec::new();
             let mut batch_dst_offsets: Vec<(usize, usize, usize)> = Vec::new();
+            let mut unique_paths: HashSet<&str> = HashSet::new();
+            let mut unique_components = 0usize;
+            let mut est_payload_bytes = 8usize;
             let mut slab_cursor = 0usize;
 
             while idx < items.len() {
@@ -1841,12 +1864,25 @@ impl UsrbioClient {
                     }
                     break;
                 }
+                let added_comps = if unique_paths.contains(it.path.as_str()) {
+                    0
+                } else {
+                    it.path.split('/').filter(|s| !s.is_empty()).count()
+                };
+                let item_est_bytes = it.path.len().saturating_add(32);
                 if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
-                    || slab_cursor.saturating_add(len) > slab_size)
+                    || slab_cursor.saturating_add(len) > slab_size
+                    || est_payload_bytes.saturating_add(item_est_bytes) > max_req_payload
+                    || unique_components.saturating_add(added_comps)
+                        > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS)
                     && !batch.is_empty()
                 {
                     break;
                 }
+                if unique_paths.insert(it.path.as_str()) {
+                    unique_components = unique_components.saturating_add(added_comps);
+                }
+                est_payload_bytes = est_payload_bytes.saturating_add(item_est_bytes);
                 batch.push(ReadRangeItem {
                     path: it.path.clone(),
                     offset: it.offset,
@@ -1862,7 +1898,7 @@ impl UsrbioClient {
                 continue;
             }
             let req_bytes = zulufs_common::encode_compact(&batch)?;
-            if req_bytes.len() > slab_size {
+            if req_bytes.len() > max_req_payload {
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
                     // SAFETY: `*dst_off + *len <= dst_len` verified above.
                     let n = unsafe {

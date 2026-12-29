@@ -2155,3 +2155,144 @@ async fn atomic_sticky_bit_guards_reject_toctou_races_for_rename_unlink_rmdir_an
     srv.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_listener_rejects_oversized_and_deep_paths_without_starving_sibling() {
+    let tmp = TempDir::new().expect("tmp");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("init meta");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+
+    let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t_pathcap"));
+    tcfg.target_id = TargetId(1);
+    tcfg.direct_io = false;
+    let driver = IoDriver::with_default_portable().expect("driver");
+    let target = Arc::new(
+        StorageTarget::open_with_kv(tcfg, Arc::new(MemoryEngine::new()), driver)
+            .await
+            .expect("open target"),
+    );
+    let srv = StorageRpcServer::start_with_dram_ring(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+    )
+    .await
+    .expect("storage start");
+
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect");
+    let _ = client
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("refresh");
+    client
+        .mkdir(zulufs_common::InodeId::ROOT, "tenant_a", 0o1777)
+        .await
+        .expect("mkdir a");
+    let tb = client
+        .mkdir(zulufs_common::InodeId::ROOT, "tenant_b", 0o1777)
+        .await
+        .expect("mkdir b");
+    let (bfh, _) = client
+        .create(tb.inode_id, "ok.txt", 0o644, None)
+        .await
+        .expect("create ok.txt");
+    client.pwrite(&bfh, 0, b"sibling-ok").await.expect("pwrite");
+    client.close(&bfh).await.expect("close");
+
+    let bridge = UsrbioClientBridge::new(
+        Arc::clone(&client),
+        zulufs_fuse::UsrbioBridgeConfig::default(),
+    );
+    let mut dcfg = UsrbioDaemonConfig::new(tmp.path().join("default_pathcap.sock"));
+    dcfg.shm_dir = tmp.path().join("shm");
+    let daemon = UsrbioDaemon::start(dcfg, bridge, Arc::clone(client.router().transport()))
+        .await
+        .expect("start usrbio daemon");
+
+    let pod_a_sock = tmp.path().join("pod_a_0666.sock");
+    let pod_b_sock = tmp.path().join("pod_b_0666.sock");
+    daemon
+        .add_bound_listener_with_readonly(
+            pod_a_sock.clone(),
+            "/tenant_a".into(),
+            KvNamespaceId(110),
+            false,
+        )
+        .expect("bind pod_a");
+    daemon
+        .add_bound_listener_with_readonly(
+            pod_b_sock.clone(),
+            "/tenant_b".into(),
+            KvNamespaceId(120),
+            true,
+        )
+        .expect("bind pod_b");
+
+    tokio::task::spawn_blocking(move || {
+        let ca = UsrbioClient::connect(UsrbioClientConfig::new(pod_a_sock)).expect("connect a");
+        let cb = UsrbioClient::connect(UsrbioClientConfig::new(pod_b_sock)).expect("connect b");
+
+        let over_4096 = "x".repeat(zulufs_usrbio::MAX_USRBIO_PATH_BYTES + 1);
+        let over_comps = format!(
+            "{}a",
+            "a/".repeat(zulufs_usrbio::MAX_USRBIO_PATH_COMPONENTS)
+        );
+        let over_seg = "c".repeat(zulufs_usrbio::MAX_USRBIO_COMPONENT_BYTES + 1);
+
+        for bad in [
+            over_4096.as_str(),
+            over_comps.as_str(),
+            over_seg.as_str(),
+            "/a\0b",
+        ] {
+            assert!(matches!(
+                ca.stat(bad),
+                Err(zulufs_common::ZulufsError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                ca.mkdir(bad, 0o755),
+                Err(zulufs_common::ZulufsError::InvalidArgument(_))
+            ));
+            let mut out = [0u8; 10];
+            let n = cb
+                .pread_into("/ok.txt", 0, &mut out)
+                .expect("sibling listener remains healthy");
+            assert_eq!(&out[..n], b"sibling-ok");
+        }
+    })
+    .await
+    .expect("blocking task");
+
+    daemon.shutdown().await;
+    client.shutdown();
+    srv.shutdown();
+    meta.shutdown().await;
+}

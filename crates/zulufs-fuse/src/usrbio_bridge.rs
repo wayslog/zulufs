@@ -34,12 +34,12 @@ use zulufs_client::{
 };
 use zulufs_common::{
     DEFAULT_CHUNK_KV_MAX_TTL_MS, ExpectedDentry, FileType, InodeAttr, InodeId, InodeTruncateFence,
-    Result, ZulufsError,
+    Result, ZulufsError, validate_posix_path,
 };
 use zulufs_transport::ExternalRmaSlice;
 use zulufs_usrbio::{
-    ActivePeersTracker, MAX_USRBIO_READ_RANGES_ITEMS, SessionIsolationCtx, UsrbioBackend,
-    UsrbioRequest, UsrbioResponse,
+    ActivePeersTracker, MAX_USRBIO_READ_RANGES_ITEMS, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
 };
 
 struct DmaStoppedSignal(watch::Sender<bool>);
@@ -1378,6 +1378,19 @@ impl UsrbioClientBridge {
                         "ReadRangesPath count {} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}",
                         items.len()
                     )));
+                }
+                let mut seen_paths: HashSet<&str> = HashSet::new();
+                let mut unique_components = 0usize;
+                for it in &items {
+                    if seen_paths.insert(it.path.as_str()) {
+                        let comps = validate_posix_path(&it.path)?;
+                        unique_components = unique_components.saturating_add(comps);
+                        if unique_components > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS {
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "ReadRangesPath unique components {unique_components} exceeds maximum {MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS}"
+                            )));
+                        }
+                    }
                 }
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let mut resolved_cache: HashMap<String, InodeId> = HashMap::new();

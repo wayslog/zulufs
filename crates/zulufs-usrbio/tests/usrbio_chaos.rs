@@ -2325,3 +2325,439 @@ async fn usrbio_disconnects_malformed_sqe_flood_and_yields_without_starving_peer
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_rejects_oversized_and_deep_paths_before_spawning_without_starving_peers() {
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+    use zulufs_usrbio::session_client::{UsrbioOpenPayload, UsrbioTwoPathPayload};
+    use zulufs_usrbio::{
+        MAX_USRBIO_PATH_BYTES, MAX_USRBIO_PATH_COMPONENTS,
+        MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, RING_FLAG_SESSION_CLOSED, SqEntry, UsrbioOp,
+    };
+
+    struct CountingUsrbioBackend {
+        inner: Arc<InMemoryBackend>,
+        calls: AtomicU64,
+    }
+    impl UsrbioBackend for CountingUsrbioBackend {
+        fn handle_op<'a>(
+            &'a self,
+            ctx: &'a SessionIsolationCtx,
+            req: UsrbioRequest,
+            active_peers: ActivePeersTracker,
+        ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.handle_op(ctx, req, active_peers)
+        }
+        fn on_session_closed<'a>(
+            &'a self,
+            session_id: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.inner.on_session_closed(session_id)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-pathcap-primary.sock");
+    let sock_a = tmp.path().join("pathcap-a.sock");
+    let sock_b = tmp.path().join("pathcap-b.sock");
+    let slab_size = 128 * 1024u32;
+    let ring = SessionRingConfig {
+        sq_capacity: 32,
+        cq_capacity: 32,
+        read_slab_count: 4,
+        write_slab_count: 4,
+        slab_size,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_secs(2);
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let mut deep_paths = Vec::new();
+    for i in 0..12usize {
+        let p = format!("d{i:02}/{}leaf", "a/".repeat(198));
+        assert_eq!(p.split('/').filter(|s| !s.is_empty()).count(), 200);
+        mem.seed_file(&p, format!("val-{i:02}").into_bytes());
+        deep_paths.push(p);
+    }
+    let counting = Arc::new(CountingUsrbioBackend {
+        inner: Arc::clone(&mem),
+        calls: AtomicU64::new(0),
+    });
+
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(
+        dcfg,
+        Arc::clone(&counting) as Arc<dyn UsrbioBackend>,
+        transport,
+    )
+    .await
+    .expect("start pathcap daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(501))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(502))
+        .expect("bind listener B");
+
+    // 1. Handshake rejects oversized / overly deep mount_subpath on unbound primary listener.
+    let sp_hs = sock_primary.clone();
+    tokio::task::spawn_blocking(move || {
+        for bad_subpath in [
+            format!("/{}", "s".repeat(MAX_USRBIO_PATH_BYTES)),
+            format!("/{}", vec!["a"; MAX_USRBIO_PATH_COMPONENTS + 1].join("/")),
+        ] {
+            let stream = StdUnixStream::connect(&sp_hs).expect("connect primary");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: bad_subpath,
+                kv_namespace_id: 500,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode hs");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hs");
+            let (resp_bytes, fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hs");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(!resp.accepted, "bad mount_subpath must be rejected");
+            assert!(fd_opt.is_none());
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Single-session raw SQE rejection checks (14 invalid SQEs * 2 = 28 < MAX_MALFORMED_SQE_STRIKES).
+    let sa_raw = sock_a.clone();
+    tokio::task::spawn_blocking(move || {
+        let stream = StdUnixStream::connect(&sa_raw).expect("raw connect A");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode hs");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hs");
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hs");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode hs");
+        assert!(resp.accepted);
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .unwrap();
+        let shm = ShmRegion::from_fd(shm_fd_opt.unwrap(), layout).unwrap();
+
+        let submit_raw = |seq: u64, op: UsrbioOp, flags: u16, length: u64, payload: &[u8]| -> i32 {
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                assert!(std::time::Instant::now() < deadline, "free write timeout");
+                std::thread::yield_now();
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            if !payload.is_empty() {
+                shm.write_slab_bytes_volatile(tok.slab_index, 0, payload)
+                    .unwrap();
+            }
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id: seq + 1,
+                    op: op as u16,
+                    flags,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: payload.len() as u32,
+                    inode_id: 0,
+                    offset: 0,
+                    length,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                assert!(std::time::Instant::now() < deadline, "CQ timeout");
+                std::thread::yield_now();
+            }
+            let cqe = shm.read_cq_entry_volatile(cq_head);
+            shm.cq_head()
+                .store(cq_head.wrapping_add(1), Ordering::Release);
+            cqe.status_errno
+        };
+
+        let over_4096 = "x".repeat(MAX_USRBIO_PATH_BYTES + 1);
+        let over_comps = format!("{}a", "a/".repeat(MAX_USRBIO_PATH_COMPONENTS));
+        let over_seg = "c".repeat(256);
+        let mut seq = 0u64;
+        for (label, p) in [
+            ("stat >4096", over_4096.as_str()),
+            ("stat >256 comps", over_comps.as_str()),
+            ("stat >255 seg", over_seg.as_str()),
+            ("stat NUL", "/a\0b"),
+        ] {
+            assert_eq!(
+                submit_raw(seq, UsrbioOp::Stat, 0, 0, p.as_bytes()),
+                libc::EINVAL,
+                "{label}"
+            );
+            seq += 1;
+        }
+
+        let mut pwrite_payload = (4097u32).to_le_bytes().to_vec();
+        pwrite_payload.extend_from_slice(&vec![b'a'; 4097]);
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Pwrite, 0, 0, &pwrite_payload),
+            libc::EINVAL,
+            "PwritePath path_len=4097"
+        );
+        seq += 1;
+
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Open, 0, 0, &vec![0u8; 4161]),
+            libc::EINVAL,
+            "Open payload >4160"
+        );
+        seq += 1;
+
+        let open_deep = zulufs_common::encode_compact(&UsrbioOpenPayload {
+            path: over_comps.clone(),
+            write: false,
+            trunc: false,
+        })
+        .unwrap();
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Open, 0, 0, &open_deep),
+            libc::EINVAL,
+            "Open compact >256 comps"
+        );
+        seq += 1;
+
+        for (op, label) in [(UsrbioOp::Rename, "Rename"), (UsrbioOp::Symlink, "Symlink")] {
+            for (src, dst, side) in [
+                (over_comps.as_str(), "/ok", "src"),
+                ("/ok", over_comps.as_str(), "dst"),
+            ] {
+                let enc = zulufs_common::encode_compact(&UsrbioTwoPathPayload {
+                    src: src.into(),
+                    dst: dst.into(),
+                })
+                .unwrap();
+                assert_eq!(
+                    submit_raw(seq, op, 0, 0, &enc),
+                    libc::EINVAL,
+                    "{label} bad {side}"
+                );
+                seq += 1;
+            }
+        }
+
+        let rr_over_bytes = vec![0u8; MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES + 4096];
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::ReadRanges, 0, 0, &rr_over_bytes),
+            libc::EINVAL,
+            "ReadRangesPath >64 KiB payload"
+        );
+        seq += 1;
+
+        let rr_many_unique: Vec<ReadRangeItem> = (0..10usize)
+            .map(|i| ReadRangeItem {
+                path: format!("{}f{i}", "a/".repeat(255)),
+                offset: 0,
+                len: 0,
+                dst_offset: 0,
+            })
+            .collect();
+        let rr_unique_bytes = zulufs_common::encode_compact(&rr_many_unique).unwrap();
+        assert!(rr_unique_bytes.len() <= MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::ReadRanges, 0, 0, &rr_unique_bytes),
+            libc::EINVAL,
+            "ReadRangesPath >2048 unique components"
+        );
+        seq += 1;
+
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Ping, 0, 0, b"unexpected"),
+            libc::EINVAL,
+            "Ping with unexpected write slab"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        counting.calls.load(Ordering::Acquire),
+        0,
+        "all malformed path/payload SQEs must be rejected before spawning backend tasks"
+    );
+
+    // 3. Flooding 128 KiB `a/a/...` Stat SQEs disconnects attacker without starving listener B.
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b.clone());
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let sa_flood = sock_a.clone();
+    let flooder = tokio::task::spawn_blocking(move || {
+        let stream = StdUnixStream::connect(&sa_flood).expect("flood connect");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).unwrap();
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).unwrap();
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).unwrap();
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).unwrap();
+        assert!(resp.accepted);
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .unwrap();
+        let shm = ShmRegion::from_fd(shm_fd_opt.unwrap(), layout).unwrap();
+        let huge_path = "a/".repeat(64 * 1024);
+        assert_eq!(huge_path.len(), slab_size as usize);
+
+        let mut disconnected = false;
+        for seq in 0..32u64 {
+            if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0 {
+                disconnected = true;
+                break;
+            }
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0
+                    || std::time::Instant::now() >= deadline
+                {
+                    disconnected = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if disconnected {
+                break;
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            shm.write_slab_bytes_volatile(tok.slab_index, 0, huge_path.as_bytes())
+                .unwrap();
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id: seq + 1,
+                    op: UsrbioOp::Stat as u16,
+                    flags: 0,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: slab_size,
+                    inode_id: 0,
+                    offset: 0,
+                    length: 0,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0
+                    || std::time::Instant::now() >= deadline
+                {
+                    disconnected = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if !disconnected {
+                let cqe = shm.read_cq_entry_volatile(cq_head);
+                shm.cq_head()
+                    .store(cq_head.wrapping_add(1), Ordering::Release);
+                assert_eq!(cqe.status_errno, libc::EINVAL);
+            }
+        }
+        assert!(
+            disconnected || (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0,
+            "128 KiB deep-path flood must hit malformed budget and disconnect"
+        );
+    });
+
+    let cb_check = Arc::clone(&cb);
+    let peer_b = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_check
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("peer B unaffected by 128 KiB path flood");
+            assert_eq!(&dst[..n], b"fast-ok");
+            assert!(t0.elapsed() < Duration::from_millis(250));
+        }
+    });
+    peer_b.await.unwrap();
+    flooder.await.unwrap();
+    let calls_before_valid = counting.calls.load(Ordering::Acquire);
+    assert_eq!(
+        calls_before_valid, 8,
+        "only listener B's 8 reads should have reached backend"
+    );
+
+    // 4. Legitimate ReadRanges across 12 distinct 200-component paths (2400 > 2048 unique comps)
+    //    auto-splits batches in UsrbioClient and succeeds.
+    let cb_rr = Arc::clone(&cb);
+    tokio::task::spawn_blocking(move || {
+        let items: Vec<ReadRangeItem> = deep_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ReadRangeItem {
+                path: p.clone(),
+                offset: 0,
+                len: 6,
+                dst_offset: (i * 6) as u32,
+            })
+            .collect();
+        let mut out = vec![0u8; deep_paths.len() * 6];
+        let got = cb_rr
+            .read_ranges_into(&items, &mut out)
+            .expect("client auto-splits ReadRanges across unique-component budget");
+        assert_eq!(got, deep_paths.len() * 6);
+        for i in 0..deep_paths.len() {
+            assert_eq!(&out[i * 6..(i + 1) * 6], format!("val-{i:02}").as_bytes());
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        counting.calls.load(Ordering::Acquire) >= calls_before_valid + 2,
+        "12x200 unique components must split into at least 2 ReadRanges batches"
+    );
+
+    daemon.shutdown().await;
+}

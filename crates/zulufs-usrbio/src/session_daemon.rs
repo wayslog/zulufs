@@ -18,6 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use zulufs_common::{
     InodeAttr, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
+    validate_posix_path,
 };
 use zulufs_transport::{
     DualModeTransport, EndpointAddr, ExternalRmaSlice, RegisteredDmaRegion, UnfencedPeersHandle,
@@ -26,10 +27,11 @@ use zulufs_transport::{
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
-    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_READ_RANGES_ITEMS, NO_SLAB_INDEX,
-    RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
-    SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
-    default_shm_dir, error_to_errno,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_PATH_BYTES, MAX_USRBIO_READ_RANGES_ITEMS,
+    MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
+    SQE_FLAG_CHUNK_KV_HAS_TTL, SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken,
+    SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
     HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,
@@ -1437,6 +1439,7 @@ impl UsrbioDaemon {
         enforced_kv_namespace_id: KvNamespaceId,
         enforced_readonly: bool,
     ) -> Result<()> {
+        validate_posix_path(&enforced_mount_subpath)?;
         if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -2461,6 +2464,36 @@ impl UsrbioDaemon {
             clamped_cfg.write_slab_count,
             clamped_cfg.slab_size,
         )?;
+        let bound_scope = enforced_scope.is_some();
+        let (eff_mount_subpath, eff_kv_namespace_id, eff_readonly) = match enforced_scope {
+            Some(scope) => (
+                scope.enforced_mount_subpath,
+                scope.enforced_kv_namespace_id,
+                scope.enforced_readonly,
+            ),
+            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id), false),
+        };
+        if let Err(err) = validate_posix_path(&eff_mount_subpath) {
+            let resp = HandshakeResp {
+                accepted: false,
+                upgrading: false,
+                error_message: Some(err.to_string()),
+                session_id: 0,
+                daemon_epoch: 0,
+                ring_config: clamped_cfg,
+            };
+            if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
+                let _ = send_handshake_resp_timeout(
+                    &stream,
+                    &bytes,
+                    None,
+                    self.config.handshake_timeout,
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+            return Err(err);
+        }
         // Enforce active session and SHM byte quotas STRICTLY before allocating `/dev/shm` or
         // registering an RDMA memory region (`ibv_reg_mr`).
         let quota_guard =
@@ -2492,15 +2525,6 @@ impl UsrbioDaemon {
                 }
             };
         let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
-        let bound_scope = enforced_scope.is_some();
-        let (eff_mount_subpath, eff_kv_namespace_id, eff_readonly) = match enforced_scope {
-            Some(scope) => (
-                scope.enforced_mount_subpath,
-                scope.enforced_kv_namespace_id,
-                scope.enforced_readonly,
-            ),
-            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id), false),
-        };
         let mount_root_hash = ephemeral_block_xxh3_64(eff_mount_subpath.as_bytes());
         let shm = match ShmRegion::create_isolated(
             &self.config.shm_dir,
@@ -3691,6 +3715,56 @@ fn extract_write_unfenced_handle(req: &UsrbioRequest) -> Option<UnfencedPeersHan
     }
 }
 
+const MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES: usize = MAX_USRBIO_PATH_BYTES + 64;
+const MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES: usize = MAX_USRBIO_PATH_BYTES * 2 + 64;
+const MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES: usize = 4 + MAX_USRBIO_READ_RANGES_ITEMS * 24;
+const MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES: usize = 4 + MAX_USRBIO_CHUNK_KV_BATCH_ITEMS * 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlPayloadPolicy {
+    Forbidden,
+    Required { max_bytes: usize },
+}
+
+const fn control_payload_policy(op: UsrbioOp, flags: u16) -> ControlPayloadPolicy {
+    match op {
+        UsrbioOp::Ping
+        | UsrbioOp::Close
+        | UsrbioOp::Fsync
+        | UsrbioOp::ChunkKvGet
+        | UsrbioOp::ChunkKvDelete => ControlPayloadPolicy::Forbidden,
+        UsrbioOp::Pread if flags == 1 => ControlPayloadPolicy::Forbidden,
+        UsrbioOp::Stat
+        | UsrbioOp::Lookup
+        | UsrbioOp::Pread
+        | UsrbioOp::Unlink
+        | UsrbioOp::Rmdir
+        | UsrbioOp::Readlink => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_PATH_BYTES,
+        },
+        UsrbioOp::Mkdir | UsrbioOp::Create | UsrbioOp::Open | UsrbioOp::Truncate => {
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES,
+            }
+        }
+        UsrbioOp::SealAndAtomicRename | UsrbioOp::Rename | UsrbioOp::Symlink | UsrbioOp::Link => {
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES,
+            }
+        }
+        UsrbioOp::ReadRanges if flags == 1 => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES,
+        },
+        UsrbioOp::ReadRanges => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES,
+        },
+        UsrbioOp::ChunkKvBatchGet => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES,
+        },
+        UsrbioOp::Pwrite | UsrbioOp::ChunkKvPut => ControlPayloadPolicy::Forbidden,
+    }
+}
+
 fn decode_sqe_request_zero_copy(
     session: &ActiveSession,
     op: UsrbioOp,
@@ -3722,6 +3796,11 @@ fn decode_sqe_request_zero_copy(
                 .shm
                 .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut hdr_len)?;
             let path_len = u32::from_le_bytes(hdr_len) as usize;
+            if path_len > MAX_USRBIO_PATH_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "PwritePath length {path_len} exceeds maximum {MAX_USRBIO_PATH_BYTES} bytes"
+                )));
+            }
             let path_end = 4usize
                 .checked_add(path_len)
                 .filter(|&e| e <= plen)
@@ -3734,6 +3813,7 @@ fn decode_sqe_request_zero_copy(
             }
             let path = String::from_utf8(path_bytes)
                 .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 path: {e}")))?;
+            validate_posix_path(&path)?;
             let slice = session.slab_dma_slice(w_lease, path_end, plen - path_end)?;
             return Ok(UsrbioRequest::PwritePath {
                 path,
@@ -3759,36 +3839,55 @@ fn decode_sqe_request_zero_copy(
         _ => {}
     }
 
-    // Control/metadata ops carry tiny path/compact-binary payloads -> snapshot safely via volatile loads.
-    let payload_buf = if let Some((w_lease, plen)) = write_slab {
-        let mut buf = vec![0u8; plen];
-        if plen > 0 {
-            session
-                .shm
-                .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)?;
+    // Control/metadata ops carry bounded path/compact-binary payloads -> enforce per-op payload
+    // limits STRICTLY BEFORE allocating or volatile-copying from untrusted `/dev/shm`.
+    let payload_buf = match (control_payload_policy(op, sqe.flags), write_slab) {
+        (ControlPayloadPolicy::Forbidden, Some(_)) => {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op:?} does not accept payload slab"
+            )));
         }
-        Some(buf)
-    } else {
-        None
+        (ControlPayloadPolicy::Forbidden, None) => None,
+        (ControlPayloadPolicy::Required { .. }, None) => {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op:?} requires payload slab"
+            )));
+        }
+        (ControlPayloadPolicy::Required { max_bytes }, Some((w_lease, plen))) => {
+            if plen > max_bytes {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "{op:?} payload length {plen} exceeds maximum {max_bytes} bytes"
+                )));
+            }
+            let mut buf = vec![0u8; plen];
+            if plen > 0 {
+                session
+                    .shm
+                    .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)?;
+            }
+            Some(buf)
+        }
     };
     let payload = payload_buf.as_deref();
     let require_payload = || {
         payload.ok_or_else(|| ZulufsError::InvalidArgument(format!("{op:?} requires payload slab")))
     };
-    let require_str = || -> Result<String> {
+    let require_path = || -> Result<String> {
         let p = require_payload()?;
-        std::str::from_utf8(p)
-            .map(ToOwned::to_owned)
-            .map_err(|e| ZulufsError::InvalidArgument(format!("invalid UTF-8 path: {e}")))
+        let s = std::str::from_utf8(p)
+            .map_err(|e| ZulufsError::InvalidArgument(format!("invalid UTF-8 path: {e}")))?;
+        validate_posix_path(s)?;
+        Ok(s.to_owned())
     };
 
     match op {
         UsrbioOp::Ping => Ok(UsrbioRequest::Ping),
         UsrbioOp::Stat | UsrbioOp::Lookup => Ok(UsrbioRequest::Stat {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Mkdir => {
             let p: UsrbioMkdirPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Mkdir {
                 path: p.path,
                 mode: p.mode,
@@ -3796,6 +3895,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Create => {
             let p: UsrbioCreatePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Create {
                 path: p.path,
                 mode: p.mode,
@@ -3804,6 +3904,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Open => {
             let p: UsrbioOpenPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Open {
                 path: p.path,
                 write: p.write,
@@ -3833,7 +3934,7 @@ fn decode_sqe_request_zero_copy(
                 })
             } else {
                 Ok(UsrbioRequest::PreadPath {
-                    path: require_str()?,
+                    path: require_path()?,
                     offset: sqe.offset,
                     len,
                     dst: None,
@@ -3947,6 +4048,11 @@ fn decode_sqe_request_zero_copy(
                                             "ReadRangesPath count exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
                                         )));
                                     }
+                                    if let Err(err) = validate_posix_path(&it.path) {
+                                        return Err(serde::de::Error::custom(format!(
+                                            "ReadRangesPath invalid path: {err}"
+                                        )));
+                                    }
                                     items.push(it);
                                 }
                                 Ok(BoundedReadRangeItems(items))
@@ -3957,14 +4063,28 @@ fn decode_sqe_request_zero_copy(
                 }
                 let items = zulufs_common::decode_compact::<BoundedReadRangeItems>(p)
                     .map_err(|err| match err {
-                        ZulufsError::Codec(ref msg) if msg.contains("exceeds maximum") => {
+                        ZulufsError::Codec(ref msg)
+                            if msg.contains("exceeds maximum")
+                                || msg.contains("ReadRangesPath invalid path:") =>
+                        {
                             ZulufsError::InvalidArgument(msg.clone())
                         }
                         other => other,
                     })?
                     .0;
+                let mut seen_paths: HashSet<&str> = HashSet::new();
+                let mut unique_components = 0usize;
                 let mut total_requested_bytes = 0usize;
                 for it in &items {
+                    if seen_paths.insert(it.path.as_str()) {
+                        let comps = validate_posix_path(&it.path)?;
+                        unique_components = unique_components.saturating_add(comps);
+                        if unique_components > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS {
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "ReadRangesPath unique components {unique_components} exceeds maximum {MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS}"
+                            )));
+                        }
+                    }
                     let end = (it.dst_offset as usize)
                         .checked_add(it.len as usize)
                         .ok_or_else(|| {
@@ -3995,6 +4115,8 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::SealAndAtomicRename => {
             let p: UsrbioSealRenamePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.tmp_path)?;
+            validate_posix_path(&p.dst_path)?;
             Ok(UsrbioRequest::SealAndAtomicRename {
                 handle_id: p.handle_id,
                 tmp_path: p.tmp_path,
@@ -4002,13 +4124,15 @@ fn decode_sqe_request_zero_copy(
             })
         }
         UsrbioOp::Unlink => Ok(UsrbioRequest::Unlink {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Rmdir => Ok(UsrbioRequest::Rmdir {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Rename => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Rename {
                 src: p.src,
                 dst: p.dst,
@@ -4016,16 +4140,20 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Symlink => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Symlink {
                 target: p.src,
                 link_path: p.dst,
             })
         }
         UsrbioOp::Readlink => Ok(UsrbioRequest::Readlink {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Link => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Link {
                 src: p.src,
                 dst: p.dst,
@@ -4033,6 +4161,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Truncate => {
             let p: UsrbioTruncatePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Truncate {
                 path: p.path,
                 new_size: p.new_size,
@@ -4165,6 +4294,85 @@ fn decode_chunk_kv_flags(op: UsrbioOp, flags: u16, offset: u64) -> Result<(u8, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_payload_policy_bounds_every_op() {
+        for op in [
+            UsrbioOp::Ping,
+            UsrbioOp::Close,
+            UsrbioOp::Fsync,
+            UsrbioOp::ChunkKvGet,
+            UsrbioOp::ChunkKvDelete,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Forbidden
+            );
+        }
+        assert_eq!(
+            control_payload_policy(UsrbioOp::Pread, 1),
+            ControlPayloadPolicy::Forbidden
+        );
+        for op in [
+            UsrbioOp::Stat,
+            UsrbioOp::Lookup,
+            UsrbioOp::Pread,
+            UsrbioOp::Unlink,
+            UsrbioOp::Rmdir,
+            UsrbioOp::Readlink,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_PATH_BYTES,
+                }
+            );
+        }
+        for op in [
+            UsrbioOp::Mkdir,
+            UsrbioOp::Create,
+            UsrbioOp::Open,
+            UsrbioOp::Truncate,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES,
+                }
+            );
+        }
+        for op in [
+            UsrbioOp::SealAndAtomicRename,
+            UsrbioOp::Rename,
+            UsrbioOp::Symlink,
+            UsrbioOp::Link,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES,
+                }
+            );
+        }
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ReadRanges, 1),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES,
+            }
+        );
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ReadRanges, 0),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES,
+            }
+        );
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ChunkKvBatchGet, 0),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES,
+            }
+        );
+    }
 
     #[test]
     fn chunk_kv_batch_get_bounds_reject_oom_amplification_and_overflow() {
