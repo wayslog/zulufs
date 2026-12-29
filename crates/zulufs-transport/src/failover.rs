@@ -374,27 +374,34 @@ impl DualModeTransport {
         self: &Arc<Self>,
         peer: &EndpointAddr,
     ) -> Option<FallbackInFlightGuard> {
-        loop {
-            let wait_notify = {
-                let mut states = self.peer_states.lock();
-                let entry = states
-                    .entry(peer.clone())
-                    .or_insert_with(|| PeerCircuitEntry::new(PeerCircuitState::RdmaHealthy, 0));
-                if entry.rebuilding {
-                    Some(Arc::clone(&entry.fallback_notify))
-                } else if entry.state == PeerCircuitState::RdmaHealthy {
-                    return None;
-                } else {
-                    entry.in_flight_fallback = entry.in_flight_fallback.saturating_add(1);
-                    return Some(FallbackInFlightGuard {
-                        dual: Arc::clone(self),
-                        peer: peer.clone(),
-                    });
-                }
-            };
-            if let Some(n) = wait_notify {
-                n.notified().await;
+        let try_enter = || -> std::result::Result<Option<FallbackInFlightGuard>, Arc<Notify>> {
+            let mut states = self.peer_states.lock();
+            let entry = states
+                .entry(peer.clone())
+                .or_insert_with(|| PeerCircuitEntry::new(PeerCircuitState::RdmaHealthy, 0));
+            if entry.rebuilding {
+                Err(Arc::clone(&entry.fallback_notify))
+            } else if entry.state == PeerCircuitState::RdmaHealthy {
+                Ok(None)
+            } else {
+                entry.in_flight_fallback = entry.in_flight_fallback.saturating_add(1);
+                Ok(Some(FallbackInFlightGuard {
+                    dual: Arc::clone(self),
+                    peer: peer.clone(),
+                }))
             }
+        };
+        loop {
+            let n = match try_enter() {
+                Ok(res) => return res,
+                Err(n) => n,
+            };
+            let mut notified = std::pin::pin!(n.notified());
+            notified.as_mut().enable();
+            if let Ok(res) = try_enter() {
+                return res;
+            }
+            notified.await;
         }
     }
 
@@ -760,32 +767,40 @@ impl DualModeTransport {
                 // Wait until all in-flight `WIRE_FLAG_TCP_FALLBACK` RPCs drain to `0`, then gate
                 // new fallback dispatches (`rebuilding = true`) across `rma.rebuild_qp` so a
                 // delayed `WIRE_FLAG_TCP_FALLBACK` frame can NEVER fence the freshly rebuilt QP!
-                let acquired_rebuild = loop {
-                    let wait_notify = {
-                        let mut states = this.peer_states.lock();
-                        match states.get_mut(&peer) {
-                            Some(e)
-                                if e.generation == expected_gen
-                                    && e.state == PeerCircuitState::TcpFallback =>
-                            {
-                                if e.in_flight_fallback == 0 {
-                                    e.rebuilding = true;
-                                    break true;
-                                }
-                                Some(Arc::clone(&e.fallback_notify))
+                let try_acquire_rebuild = || -> std::result::Result<bool, Arc<Notify>> {
+                    let mut states = this.peer_states.lock();
+                    match states.get_mut(&peer) {
+                        Some(e)
+                            if e.generation == expected_gen
+                                && e.state == PeerCircuitState::TcpFallback =>
+                        {
+                            if e.in_flight_fallback == 0 {
+                                e.rebuilding = true;
+                                Ok(true)
+                            } else {
+                                Err(Arc::clone(&e.fallback_notify))
                             }
-                            Some(e) => {
-                                if e.rebuild_gen == Some(expected_gen) {
-                                    e.rebuild_gen = None;
-                                }
-                                break false;
-                            }
-                            None => break false,
                         }
-                    };
-                    if let Some(n) = wait_notify {
-                        n.notified().await;
+                        Some(e) => {
+                            if e.rebuild_gen == Some(expected_gen) {
+                                e.rebuild_gen = None;
+                            }
+                            Ok(false)
+                        }
+                        None => Ok(false),
                     }
+                };
+                let acquired_rebuild = loop {
+                    let n = match try_acquire_rebuild() {
+                        Ok(acquired) => break acquired,
+                        Err(n) => n,
+                    };
+                    let mut notified = std::pin::pin!(n.notified());
+                    notified.as_mut().enable();
+                    if let Ok(acquired) = try_acquire_rebuild() {
+                        break acquired;
+                    }
+                    notified.await;
                 };
                 if !acquired_rebuild {
                     return;
@@ -794,9 +809,13 @@ impl DualModeTransport {
                 struct RebuildGateGuard {
                     dual: Arc<DualModeTransport>,
                     peer: EndpointAddr,
+                    armed: bool,
                 }
                 impl Drop for RebuildGateGuard {
                     fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
                         let notify = {
                             let mut states = self.dual.peer_states.lock();
                             if let Some(e) = states.get_mut(&self.peer) {
@@ -811,9 +830,10 @@ impl DualModeTransport {
                         }
                     }
                 }
-                let gate_guard = RebuildGateGuard {
+                let mut gate_guard = RebuildGateGuard {
                     dual: Arc::clone(&this),
                     peer: peer.clone(),
+                    armed: true,
                 };
 
                 let rebuild_ok = rma.rebuild_qp(&peer).await.is_ok();
@@ -822,6 +842,7 @@ impl DualModeTransport {
                         let mut states = this.peer_states.lock();
                         if let Some(e) = states.get_mut(&peer) {
                             e.rebuilding = false;
+                            gate_guard.armed = false;
                             let n = Arc::clone(&e.fallback_notify);
                             if e.generation == expected_gen
                                 && e.state == PeerCircuitState::TcpFallback
@@ -837,6 +858,7 @@ impl DualModeTransport {
                                 Some((n, e.generation != expected_gen))
                             }
                         } else {
+                            gate_guard.armed = false;
                             None
                         }
                     };
@@ -863,4 +885,136 @@ fn is_transport_failover_error(err: &ZulufsError) -> bool {
         err,
         ZulufsError::TransportClosed(_) | ZulufsError::RdmaUnavailable(_) | ZulufsError::Io(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fallback_waiters_and_rebuild_gate_never_miss_notifications() {
+        let dual = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let peer = EndpointAddr::from("127.0.0.1:9999");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for round in 0..200u64 {
+                // Phase 1: enter_tcp_fallback_rpc racing against rebuilding = true -> false.
+                let notify = {
+                    let mut states = dual.peer_states.lock();
+                    let entry = states
+                        .entry(peer.clone())
+                        .or_insert_with(|| PeerCircuitEntry::new(PeerCircuitState::TcpFallback, 1));
+                    entry.state = PeerCircuitState::TcpFallback;
+                    entry.generation = 1;
+                    entry.in_flight_fallback = 0;
+                    entry.rebuilding = true;
+                    Arc::clone(&entry.fallback_notify)
+                };
+                let dual_w = Arc::clone(&dual);
+                let peer_w = peer.clone();
+                let waiter =
+                    tokio::spawn(async move { dual_w.enter_tcp_fallback_rpc(&peer_w).await });
+
+                let dual_r = Arc::clone(&dual);
+                let peer_r = peer.clone();
+                let stay_fallback = round.is_multiple_of(2);
+                let clearer = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    {
+                        let mut states = dual_r.peer_states.lock();
+                        if let Some(e) = states.get_mut(&peer_r) {
+                            e.rebuilding = false;
+                            if !stay_fallback {
+                                e.state = PeerCircuitState::RdmaHealthy;
+                            }
+                        }
+                    }
+                    notify.notify_waiters();
+                });
+
+                let (wait_res, clear_res) = tokio::join!(waiter, clearer);
+                clear_res.unwrap();
+                let guard = wait_res.unwrap();
+                if stay_fallback {
+                    assert!(guard.is_some(), "expected fallback guard on round {round}");
+                    drop(guard);
+                } else {
+                    assert!(
+                        guard.is_none(),
+                        "expected RdmaHealthy None on round {round}"
+                    );
+                }
+
+                // Phase 2: rebuild waiter racing against concurrent FallbackInFlightGuard drops.
+                {
+                    let mut states = dual.peer_states.lock();
+                    let entry = states.get_mut(&peer).expect("peer entry exists");
+                    entry.state = PeerCircuitState::TcpFallback;
+                    entry.generation = round + 2;
+                    entry.rebuilding = false;
+                    entry.in_flight_fallback = 2;
+                }
+                let g1 = FallbackInFlightGuard {
+                    dual: Arc::clone(&dual),
+                    peer: peer.clone(),
+                };
+                let g2 = FallbackInFlightGuard {
+                    dual: Arc::clone(&dual),
+                    peer: peer.clone(),
+                };
+                let dual_b = Arc::clone(&dual);
+                let peer_b = peer.clone();
+                let expected_gen = round + 2;
+                let rebuilder = tokio::spawn(async move {
+                    let try_acq = || -> std::result::Result<bool, Arc<Notify>> {
+                        let mut states = dual_b.peer_states.lock();
+                        match states.get_mut(&peer_b) {
+                            Some(e)
+                                if e.generation == expected_gen
+                                    && e.state == PeerCircuitState::TcpFallback =>
+                            {
+                                if e.in_flight_fallback == 0 {
+                                    e.rebuilding = true;
+                                    Ok(true)
+                                } else {
+                                    Err(Arc::clone(&e.fallback_notify))
+                                }
+                            }
+                            _ => Ok(false),
+                        }
+                    };
+                    loop {
+                        let n = match try_acq() {
+                            Ok(v) => return v,
+                            Err(n) => n,
+                        };
+                        let mut notified = std::pin::pin!(n.notified());
+                        notified.as_mut().enable();
+                        if let Ok(v) = try_acq() {
+                            return v;
+                        }
+                        notified.await;
+                    }
+                });
+                let d1 = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    drop(g1);
+                });
+                let d2 = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    drop(g2);
+                });
+                let (rb_res, d1_res, d2_res) = tokio::join!(rebuilder, d1, d2);
+                d1_res.unwrap();
+                d2_res.unwrap();
+                assert!(rb_res.unwrap(), "rebuild waiter must wake on round {round}");
+                let mut states = dual.peer_states.lock();
+                if let Some(e) = states.get_mut(&peer) {
+                    e.rebuilding = false;
+                }
+            }
+        })
+        .await
+        .expect("fallback_waiters_and_rebuild_gate_never_miss_notifications timed out");
+    }
 }

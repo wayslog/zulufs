@@ -1216,6 +1216,21 @@ pub trait ServerRmaResponder: Send + Sync + 'static {
         self.fence_peer_rdma(peer_instance_id);
     }
 
+    /// Binds this responder to the exact active RDMA QP generation currently installed for
+    /// `(peer_instance_id, control_stream_id, frame_seq)` at RPC dispatch time, returning a
+    /// request-scoped [`ServerRmaResponder`] that executes DMA strictly on that bound QP generation
+    /// and fails closed (`TransportClosed`) once fenced or replaced (`ADR-0004`).
+    ///
+    /// Returns `Ok(None)` when the responder does not maintain per-generation QPs (e.g. `TcpTransport`).
+    fn bind_request_responder(
+        &self,
+        _peer_instance_id: u128,
+        _control_stream_id: u64,
+        _frame_seq: u64,
+    ) -> Result<Option<Arc<dyn ServerRmaResponder>>> {
+        Ok(None)
+    }
+
     /// Invoked when the last active `Control` stream and all spawned in-flight RPC tasks for
     /// `peer_instance_id` have closed, allowing hardware RDMA servers to drain and free QPs.
     fn on_peer_disconnected(&self, _peer_instance_id: u128) {}

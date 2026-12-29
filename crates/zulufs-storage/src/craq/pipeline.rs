@@ -158,7 +158,12 @@ where
     let frozen = match data {
         PinnedWriteBuf::Pinned(buf) => buf.clone(),
         PinnedWriteBuf::Bytes(b) => {
-            let mut pinned = pool.alloc(hop, BufClass::for_len(b.len())?)?;
+            let mut pinned = crate::engine::segment::alloc_with_backpressure(
+                pool,
+                hop,
+                BufClass::for_len(b.len())?,
+            )
+            .await?;
             pinned[..b.len()].copy_from_slice(b);
             pinned.freeze_len(b.len())?
         }
@@ -200,7 +205,9 @@ where
             data.len()
         )));
     }
-    let mut pinned = pool.alloc(hop, BufClass::for_len(data.len())?)?;
+    let mut pinned =
+        crate::engine::segment::alloc_with_backpressure(pool, hop, BufClass::for_len(data.len())?)
+            .await?;
     pinned[..data.len()].copy_from_slice(data);
     let frozen = pinned.freeze_len(data.len())?;
     let (resp_bytes, _owner) = transport
@@ -560,7 +567,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         req: &StorageWriteChunkReq,
         base_offset: u32,
-        parts: &[(usize, PinnedWriteBuf, WriteChecksums)],
+        parts: &mut [(usize, PinnedWriteBuf, WriteChecksums)],
     ) -> Result<StorageWriteChunkResp> {
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         ensure_chain_spliced(self, req.chain_id, req.chain_epoch).await?;
@@ -589,7 +596,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
         let mut last_resp = None;
         let num_parts = parts.len();
-        for (idx, (rel_off, part, part_cs)) in parts.iter().enumerate() {
+        for (idx, (rel_off, part, part_cs)) in parts.iter_mut().enumerate() {
             let is_last_part = idx + 1 == num_parts;
             let part_off = base_offset.saturating_add(*rel_off as u32);
             let part_len = part.len();
@@ -598,8 +605,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             let sb_rem = SUBBLOCK_SIZE_BYTES - (part_off as usize % SUBBLOCK_SIZE_BYTES);
             if part_len <= sb_rem && part_len <= SUBBLOCK_SIZE_BYTES {
-                // Zero-copy fast path: forward `FixedBufSlice` directly without copying or
-                // recomputing CRC32C!
+                // Detach non-2MiB-aligned pinned stream segments before writing so partial
+                // overwrites never hold an extra ClientHop1 page ref while allocating a shadow
+                // buffer; full 2 MiB aligned segments remain zero-copy (`can_reuse_pinned`).
+                let is_full_aligned_2m = part_off.is_multiple_of(SUBBLOCK_SIZE_BYTES as u32)
+                    && part_len == SUBBLOCK_SIZE_BYTES;
+                if !is_full_aligned_2m && let PinnedWriteBuf::Pinned(slice) = part {
+                    *part = PinnedWriteBuf::Bytes(Bytes::copy_from_slice(slice));
+                }
                 let resp = self
                     .replicate_single_hop_write_as_head(
                         req.chain_id,
@@ -616,8 +629,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .await?;
                 last_resp = Some(resp);
             } else {
-                // Part straddles a 2 MiB boundary: split into aligned sub-block hops.
-                let bytes = part.to_bytes();
+                // Part straddles a 2 MiB boundary: detach into heap `Bytes` before splitting
+                // into aligned sub-block hops so no straddling slice retains a hidden pool pin.
+                let bytes = match part {
+                    PinnedWriteBuf::Pinned(slice) => {
+                        let detached = Bytes::copy_from_slice(slice);
+                        *part = PinnedWriteBuf::Bytes(detached.clone());
+                        detached
+                    }
+                    PinnedWriteBuf::Bytes(b) => b.clone(),
+                };
                 let mut cur = 0usize;
                 while cur < bytes.len() {
                     let cur_off = part_off.saturating_add(cur as u32);
@@ -675,6 +696,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let multi_hop = total > SUBBLOCK_SIZE_BYTES
             || (total > 0
                 && (req.offset as usize % SUBBLOCK_SIZE_BYTES) + total > SUBBLOCK_SIZE_BYTES);
+        let (mut single_data_opt, multi_bytes) = if multi_hop {
+            let detached = match data {
+                PinnedWriteBuf::Pinned(slice) => Bytes::copy_from_slice(&slice),
+                PinnedWriteBuf::Bytes(b) => b,
+            };
+            (None, Some(detached))
+        } else {
+            (Some(data), None)
+        };
         let _multi_hop_guard = if multi_hop && !already_locked_full {
             Some(
                 self.head_coord()
@@ -697,10 +727,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
             };
             let step_data = if step_len == 0 {
                 PinnedWriteBuf::Bytes(Bytes::new())
-            } else if cursor == 0 && step_len == total {
-                data.clone()
+            } else if !multi_hop {
+                single_data_opt.take().expect("single hop data present")
             } else {
-                PinnedWriteBuf::Bytes(data.to_bytes().slice(cursor..cursor + step_len))
+                let bytes = multi_bytes.as_ref().expect("multi hop bytes present");
+                PinnedWriteBuf::Bytes(bytes.slice(cursor..cursor + step_len))
             };
             let step_cs = if total <= SUBBLOCK_SIZE_BYTES && cursor == 0 {
                 checksums.clone()
@@ -803,6 +834,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let is_tiny_v1 =
             active_fresh.is_none() && (offset as usize + data.len()) <= TINY_KV_MAX_BYTES;
         let sb_mask = touched_subblock_mask(offset, data.len()).max(1);
+        let (members_pre, tail_learner_pre) =
+            self.chain_members_and_learner(chain_id, chain_epoch)?;
+        let retain_for_forward = members_pre.len() > 1 || tail_learner_pre.is_some();
 
         // 1. Persist local `Dirty(assigned_version)` on `Head` (`HopChannel::ClientHop1`), stamping
         //    `(assigned_version, prev_chunk_version)` strictly AFTER slot allocation and NVMe I/O
@@ -819,12 +853,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 min_valid_truncate_seq,
             )
         };
+        let (data_bytes, pinned_opt) = data.into_parts();
         let wreq = DurableWriteReq {
             chain_id,
             chunk_id,
             chain_epoch,
             offset,
-            data: data.to_bytes(),
+            data: data_bytes,
             truncate_seq,
             min_valid_truncate_seq,
             checksums: checksums.clone(),
@@ -832,11 +867,15 @@ impl<K: KvEngine> StorageRpcServer<K> {
             hop_channel: HopChannel::ClientHop1,
             assigned_version: None,
         };
-        let (local_dirty, prev_chunk_version) = self
+        let (local_dirty, prev_chunk_version, ret_bytes, ret_pinned) = self
             .target()
-            .write_durable_with_head_stamper(wreq, &stamper, data.as_pinned().cloned())
+            .write_durable_with_head_stamper(wreq, &stamper, pinned_opt, retain_for_forward)
             .await?;
         let assigned_version = local_dirty.version;
+        let data = match ret_pinned {
+            Some(p) => PinnedWriteBuf::Pinned(p),
+            None => PinnedWriteBuf::Bytes(ret_bytes),
+        };
 
         // 2. Forward to downstream peer (next member or `tail_learner` if Head == Tail).
         let (members, tail_learner) = self.chain_members_and_learner(chain_id, chain_epoch)?;
@@ -1177,7 +1216,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         // `write_durable_pinned` so `TailHop3` releases its `2 MiB` page immediately inside
         // `write_blocks_with_crcs` (preventing both single-page CRC starvation and out-of-order
         // `tail_queue` waiter deadlock!).
-        let (tail_learner_data, data_for_mid, wreq, pinned_opt) = if is_tail {
+        // On `Mid`, transfer ownership via `write_durable_pinned_returning` so shadow allocation
+        // can detach the pinned ingestion page under pressure without a duplicate stack ref.
+        let (tail_learner_data, data_for_mid, local_dirty) = if is_tail {
             let learner_copy = if tail_learner.is_some() {
                 Some(Bytes::copy_from_slice(data.as_slice()))
             } else {
@@ -1197,14 +1238,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 hop_channel: hop,
                 assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
             };
-            (learner_copy, None, wreq, pinned_opt)
+            let ld = self.target().write_durable_pinned(wreq, pinned_opt).await?;
+            (learner_copy, None, ld)
         } else {
+            let (data_bytes, pinned_opt) = data.into_parts();
             let wreq = DurableWriteReq {
                 chain_id: req.chain_id,
                 chunk_id: req.chunk_id,
                 chain_epoch: req.chain_epoch,
                 offset: req.offset,
-                data: data.to_bytes(),
+                data: data_bytes,
                 truncate_seq: req.truncate_seq,
                 min_valid_truncate_seq: req.min_valid_truncate_seq,
                 checksums: checksums.clone(),
@@ -1212,10 +1255,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 hop_channel: hop,
                 assigned_version: Some((req.assigned_version, req.prev_chunk_version)),
             };
-            let pinned_opt = data.as_pinned().cloned();
-            (None, Some(data), wreq, pinned_opt)
+            let (ld, ret_bytes, ret_pinned) = self
+                .target()
+                .write_durable_pinned_returning(wreq, pinned_opt)
+                .await?;
+            let retained = match ret_pinned {
+                Some(p) => PinnedWriteBuf::Pinned(p),
+                None => PinnedWriteBuf::Bytes(ret_bytes),
+            };
+            (None, Some(retained), ld)
         };
-        let local_dirty = self.target().write_durable_pinned(wreq, pinned_opt).await?;
 
         if is_tail {
             if !req.commit_immediately {

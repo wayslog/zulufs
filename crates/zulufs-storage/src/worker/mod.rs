@@ -221,9 +221,29 @@ impl<K: KvEngine> StorageTarget<K> {
         pinned_data: Option<zulufs_io::FixedBufSlice>,
     ) -> Result<DurableWriteResp> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        let (resp, _prev) =
-            slice_write::write_durable_inner(&self.shared, slice, req, None, pinned_data).await?;
+        let (resp, _prev, _bytes, _pinned) =
+            slice_write::write_durable_inner(&self.shared, slice, req, None, pinned_data, false)
+                .await?;
         Ok(resp)
+    }
+
+    /// Variant of [`Self::write_durable_pinned`] returning `(resp, detached_or_view_bytes,
+    /// optional_still_pinned_slice)` so forwarding hops (`Mid`) transfer ownership without
+    /// retaining a duplicate `FixedBufSlice` reference during shadow allocation/hydration.
+    pub(crate) async fn write_durable_pinned_returning(
+        &self,
+        req: DurableWriteReq,
+        pinned_data: Option<zulufs_io::FixedBufSlice>,
+    ) -> Result<(
+        DurableWriteResp,
+        bytes::Bytes,
+        Option<zulufs_io::FixedBufSlice>,
+    )> {
+        let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
+        let (resp, _prev, ret_bytes, ret_pinned) =
+            slice_write::write_durable_inner(&self.shared, slice, req, None, pinned_data, true)
+                .await?;
+        Ok((resp, ret_bytes, ret_pinned))
     }
 
     /// Performs a `Head` durable write where `(assigned_version, prev_version)` is stamped
@@ -233,9 +253,23 @@ impl<K: KvEngine> StorageTarget<K> {
         req: DurableWriteReq,
         stamper: &slice_write::HeadVersionStamper,
         pinned_data: Option<zulufs_io::FixedBufSlice>,
-    ) -> Result<(DurableWriteResp, ChunkVersion)> {
+        retain_pinned_for_caller: bool,
+    ) -> Result<(
+        DurableWriteResp,
+        ChunkVersion,
+        bytes::Bytes,
+        Option<zulufs_io::FixedBufSlice>,
+    )> {
         let slice = self.slice_runtime(self.slice_for_chunk(req.chunk_id))?;
-        slice_write::write_durable_inner(&self.shared, slice, req, Some(stamper), pinned_data).await
+        slice_write::write_durable_inner(
+            &self.shared,
+            slice,
+            req,
+            Some(stamper),
+            pinned_data,
+            retain_pinned_for_caller,
+        )
+        .await
     }
 
     /// Unconditionally replaces `(chain_id, chunk_id)` with an authoritative full-chunk snapshot

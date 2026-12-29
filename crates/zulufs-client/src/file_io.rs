@@ -403,6 +403,60 @@ pub(crate) async fn write_chunk_with_enospc_fallback(
         .await
 }
 
+enum RedirectRecoveryOutcome {
+    Committed(StorageWriteChunkResp),
+    Retry(ZulufsError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_redirect_recovery_attempt(
+    router: &Arc<RouterCache>,
+    pool: &Arc<AlignedBufferPool>,
+    attr: &mut InodeAttr,
+    fence: &mut InodeTruncateFence,
+    chunk_idx: u32,
+    chain_entry: &zulufs_common::ChainEntry,
+    head_ep: &EndpointAddr,
+    chunk_id: ChunkId,
+    offset: u32,
+    data: &[u8],
+    min_valid_truncate_seq: u32,
+    excluded_chains: &mut Vec<ChainId>,
+    seen_uncommitted_targets: &mut std::collections::HashSet<ChainId>,
+    do_freeze: bool,
+    fallback_err: ZulufsError,
+) -> Result<RedirectRecoveryOutcome> {
+    match execute_server_driven_redirect(
+        router,
+        pool,
+        attr,
+        fence,
+        chain_entry,
+        head_ep,
+        chunk_id,
+        offset,
+        data,
+        min_valid_truncate_seq,
+        excluded_chains,
+        seen_uncommitted_targets,
+        do_freeze,
+    )
+    .await
+    {
+        Ok(Some(resp)) => Ok(RedirectRecoveryOutcome::Committed(resp)),
+        Ok(None) => Ok(RedirectRecoveryOutcome::Retry(fallback_err)),
+        Err(err @ ZulufsError::StaleTruncateSeq { .. }) => {
+            refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
+            Ok(RedirectRecoveryOutcome::Retry(err))
+        }
+        Err(err @ ZulufsError::StaleChainEpoch { .. })
+        | Err(err @ ZulufsError::ChunkRedirectedRefreshMeta { .. })
+        | Err(err @ ZulufsError::TargetLeaseExpired { .. })
+        | Err(err @ ZulufsError::TransportClosed(_)) => Ok(RedirectRecoveryOutcome::Retry(err)),
+        Err(err) => Err(err),
+    }
+}
+
 /// Variant allowing `CheckpointWriter`'s shared `RwLock::read()` fast path to disable inline
 /// cross-chain redirects (`allow_redirect = false`) so it upgrades to `RwLock::write()` and
 /// drains sibling sub-block writes on `chunk_idx` BEFORE freezing/hydrating (`A-P0-2`)!
@@ -467,11 +521,12 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 // by a crashed/aborted prior redirect before CAS override), resume server-driven
                 // destination-Head `CraqHydrateRedirect` recovery!
                 if force_refresh && new_chain_id.is_none() {
-                    match execute_server_driven_redirect(
+                    match run_redirect_recovery_attempt(
                         router,
                         pool,
                         attr,
                         fence,
+                        chunk_idx,
                         &chain_entry,
                         &head_ep,
                         chunk_id,
@@ -481,31 +536,16 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                         &mut excluded_chains,
                         &mut seen_uncommitted_targets,
                         false, // already frozen
+                        e,
                     )
-                    .await
+                    .await?
                     {
-                        Ok(Some(resp)) => return Ok(resp),
-                        Ok(None) => {
-                            last_err = e;
-                            force_refresh = true;
-                            continue;
-                        }
-                        Err(err @ ZulufsError::StaleTruncateSeq { .. }) => {
-                            last_err = err;
-                            refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx)
-                                .await?;
-                            force_refresh = true;
-                            continue;
-                        }
-                        Err(err @ ZulufsError::StaleChainEpoch { .. })
-                        | Err(err @ ZulufsError::ChunkRedirectedRefreshMeta { .. })
-                        | Err(err @ ZulufsError::TargetLeaseExpired { .. })
-                        | Err(err @ ZulufsError::TransportClosed(_)) => {
+                        RedirectRecoveryOutcome::Committed(resp) => return Ok(resp),
+                        RedirectRecoveryOutcome::Retry(err) => {
                             last_err = err;
                             force_refresh = true;
                             continue;
                         }
-                        Err(err) => return Err(err),
                     }
                 }
                 last_err = e;
@@ -527,11 +567,12 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 // ALWAYS send `freeze_only = true` (even on `read_only_degraded` chains!) so if
                 // `old_chain` heals mid-redirect, concurrent writers still see `WRITE_FROZEN` and
                 // cannot lose acknowledged writes!
-                match execute_server_driven_redirect(
+                match run_redirect_recovery_attempt(
                     router,
                     pool,
                     attr,
                     fence,
+                    chunk_idx,
                     &chain_entry,
                     &head_ep,
                     chunk_id,
@@ -541,29 +582,16 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
+                    e,
                 )
-                .await
+                .await?
                 {
-                    Ok(Some(resp)) => return Ok(resp),
-                    Ok(None) => {
+                    RedirectRecoveryOutcome::Committed(resp) => return Ok(resp),
+                    RedirectRecoveryOutcome::Retry(err) => {
+                        last_err = err;
                         force_refresh = true;
                         continue;
                     }
-                    Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
-                        last_err = e;
-                        refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
-                        force_refresh = true;
-                        continue;
-                    }
-                    Err(e @ ZulufsError::StaleChainEpoch { .. })
-                    | Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { .. })
-                    | Err(e @ ZulufsError::TargetLeaseExpired { .. })
-                    | Err(e @ ZulufsError::TransportClosed(_)) => {
-                        last_err = e;
-                        force_refresh = true;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
                 }
             }
             Err(e) => return Err(e),
@@ -875,12 +903,40 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                 refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
                 force_refresh = true;
             }
-            Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }) => {
+            Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { new_chain_id, .. }) => {
                 if !allow_redirect {
                     return Err(e);
                 }
-                last_err = e;
-                force_refresh = true;
+                if force_refresh && new_chain_id.is_none() {
+                    match run_redirect_recovery_attempt(
+                        router,
+                        pool,
+                        attr,
+                        fence,
+                        chunk_idx,
+                        &chain_entry,
+                        &head_ep,
+                        chunk_id,
+                        offset,
+                        &data,
+                        min_seq,
+                        &mut excluded_chains,
+                        &mut seen_uncommitted_targets,
+                        false, // already frozen
+                        e,
+                    )
+                    .await?
+                    {
+                        RedirectRecoveryOutcome::Committed(resp) => return Ok(resp),
+                        RedirectRecoveryOutcome::Retry(err) => {
+                            last_err = err;
+                            force_refresh = true;
+                        }
+                    }
+                } else {
+                    last_err = e;
+                    force_refresh = true;
+                }
             }
             Err(e @ ZulufsError::StaleChainEpoch { .. })
             | Err(e @ ZulufsError::TransportClosed(_))
@@ -892,11 +948,12 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                 if !allow_redirect {
                     return Err(e);
                 }
-                if let Some(resp) = execute_server_driven_redirect(
+                match run_redirect_recovery_attempt(
                     router,
                     pool,
                     attr,
                     fence,
+                    chunk_idx,
                     &chain_entry,
                     &head_ep,
                     chunk_id,
@@ -906,13 +963,16 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
+                    e,
                 )
                 .await?
                 {
-                    return Ok(resp);
+                    RedirectRecoveryOutcome::Committed(resp) => return Ok(resp),
+                    RedirectRecoveryOutcome::Retry(err) => {
+                        last_err = err;
+                        force_refresh = true;
+                    }
                 }
-                force_refresh = true;
-                last_err = e;
             }
             Err(e) => return Err(e),
         }
@@ -1001,21 +1061,61 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                 refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
                 force_refresh = true;
             }
+            Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { new_chain_id, .. }) => {
+                if force_refresh && new_chain_id.is_none() {
+                    let bytes = data.to_vec_volatile();
+                    match run_redirect_recovery_attempt(
+                        router,
+                        pool,
+                        attr,
+                        fence,
+                        chunk_idx,
+                        &chain_entry,
+                        &head_ep,
+                        chunk_id,
+                        offset,
+                        &bytes,
+                        min_seq,
+                        &mut excluded_chains,
+                        &mut seen_uncommitted_targets,
+                        false, // already frozen
+                        e,
+                    )
+                    .await
+                    {
+                        Ok(RedirectRecoveryOutcome::Committed(resp)) => {
+                            drain_unfenced_if_direct_sdk(router.transport(), &data).await?;
+                            return Ok(resp);
+                        }
+                        Ok(RedirectRecoveryOutcome::Retry(err)) => {
+                            last_err = err;
+                            force_refresh = true;
+                        }
+                        Err(err) => {
+                            let _ = drain_unfenced_if_direct_sdk(router.transport(), &data).await;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    last_err = e;
+                    force_refresh = true;
+                }
+            }
             Err(e @ ZulufsError::StaleChainEpoch { .. })
-            | Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { .. })
             | Err(e @ ZulufsError::TransportClosed(_))
             | Err(e @ ZulufsError::TargetLeaseExpired { .. }) => {
                 last_err = e;
                 force_refresh = true;
             }
-            Err(ZulufsError::NoSpaceSoftWatermark { .. }) => {
+            Err(e @ ZulufsError::NoSpaceSoftWatermark { .. }) => {
                 // Rare ENOSPC redirect path: materialize once for cross-chain hydration.
                 let bytes = data.to_vec_volatile();
-                if let Some(resp) = execute_server_driven_redirect(
+                match run_redirect_recovery_attempt(
                     router,
                     pool,
                     attr,
                     fence,
+                    chunk_idx,
                     &chain_entry,
                     &head_ep,
                     chunk_id,
@@ -1025,18 +1125,23 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
+                    e,
                 )
-                .await?
+                .await
                 {
-                    drain_unfenced_if_direct_sdk(router.transport(), &data).await?;
-                    return Ok(resp);
+                    Ok(RedirectRecoveryOutcome::Committed(resp)) => {
+                        drain_unfenced_if_direct_sdk(router.transport(), &data).await?;
+                        return Ok(resp);
+                    }
+                    Ok(RedirectRecoveryOutcome::Retry(err)) => {
+                        last_err = err;
+                        force_refresh = true;
+                    }
+                    Err(err) => {
+                        let _ = drain_unfenced_if_direct_sdk(router.transport(), &data).await;
+                        return Err(err);
+                    }
                 }
-                force_refresh = true;
-                last_err = ZulufsError::NoSpaceSoftWatermark {
-                    slice_id: zulufs_common::SliceId(0),
-                    available_bytes: 0,
-                    required_bytes: data.len() as u64,
-                };
             }
             Err(e) => {
                 let _ = drain_unfenced_if_direct_sdk(router.transport(), &data).await;
@@ -2245,7 +2350,7 @@ mod tests {
             >::new()));
             let barriers_c = Arc::clone(&barriers);
             {
-                let mut fut = Box::pin(with_dma_barrier_registrar(
+                let mut fut = std::pin::pin!(with_dma_barrier_registrar(
                     Arc::new(move |rx| barriers_c.lock().push(rx)),
                     hedged_reader.read_chunk_hedged_into_dma(
                         &transport,

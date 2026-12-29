@@ -1732,3 +1732,440 @@ async fn linux_wire_level_dual_mode_rdma_transport_roundtrip_and_failover_rebuil
 
     srv_tcp.shutdown();
 }
+
+#[tokio::test]
+async fn wire_rkey_rpc_binds_responder_to_dispatch_qp_generation() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+    use zulufs_common::WIRE_FLAG_RDMA_RKEY;
+    use zulufs_transport::{RmaWriteSource, ServerRmaResponder};
+
+    struct GenBoundResponder {
+        current_gen: Arc<AtomicU64>,
+        bound_gen: Option<u64>,
+        accepted_writes: Arc<AtomicUsize>,
+        rejected_writes: Arc<AtomicUsize>,
+    }
+    impl ServerRmaResponder for GenBoundResponder {
+        fn rma_write_to_remote(
+            &self,
+            _peer_instance_id: u128,
+            _window: RmaWindowDesc,
+            _offset: u32,
+            _data: RmaWriteSource,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            let cur = self.current_gen.load(Ordering::Acquire);
+            if self.bound_gen.is_some_and(|g| g != cur) {
+                self.rejected_writes.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(ZulufsError::TransportClosed(
+                        "bound QP generation fenced".into(),
+                    ))
+                });
+            }
+            self.accepted_writes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn rma_read_into_pinned(
+            &self,
+            _peer_instance_id: u128,
+            _window: RmaWindowDesc,
+            _offset: u32,
+            dst: zulufs_io::FixedBufMut,
+            _len: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<zulufs_io::FixedBufMut>> + Send + '_>> {
+            Box::pin(async { Ok(dst) })
+        }
+        fn rma_read_from_remote(
+            &self,
+            _peer_instance_id: u128,
+            _window: RmaWindowDesc,
+            _offset: u32,
+            _len: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            Box::pin(async { Ok(Bytes::new()) })
+        }
+        fn bind_request_responder(
+            &self,
+            _peer_instance_id: u128,
+            _control_stream_id: u64,
+            _frame_seq: u64,
+        ) -> Result<Option<Arc<dyn ServerRmaResponder>>> {
+            let cur = self.current_gen.load(Ordering::Acquire);
+            Ok(Some(Arc::new(GenBoundResponder {
+                current_gen: Arc::clone(&self.current_gen),
+                bound_gen: Some(cur),
+                accepted_writes: Arc::clone(&self.accepted_writes),
+                rejected_writes: Arc::clone(&self.rejected_writes),
+            })))
+        }
+    }
+
+    struct SlowReadHandler {
+        entered_slow: Arc<Notify>,
+        release_slow: Arc<Notify>,
+    }
+    impl RpcHandler for SlowReadHandler {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            let entered = Arc::clone(&self.entered_slow);
+            let release = Arc::clone(&self.release_slow);
+            Box::pin(async move {
+                let desc: RmaWindowDesc = zulufs_common::decode_compact(&payload)?;
+                if ctx.header.request_id == 1 {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                ctx.rma
+                    .rma_write_to_remote(
+                        ctx.peer_instance_id,
+                        desc,
+                        0,
+                        RmaWriteSource::Inline(Bytes::from_static(b"ok")),
+                    )
+                    .await?;
+                Ok(Bytes::from_static(b"done"))
+            })
+        }
+    }
+
+    let current_gen = Arc::new(AtomicU64::new(1));
+    let accepted_writes = Arc::new(AtomicUsize::new(0));
+    let rejected_writes = Arc::new(AtomicUsize::new(0));
+    let responder = Arc::new(GenBoundResponder {
+        current_gen: Arc::clone(&current_gen),
+        bound_gen: None,
+        accepted_writes: Arc::clone(&accepted_writes),
+        rejected_writes: Arc::clone(&rejected_writes),
+    });
+    let entered_slow = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let srv = TcpTransport::new();
+    srv.set_rdma_responder(responder);
+    let addr = srv
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(SlowReadHandler {
+                entered_slow: Arc::clone(&entered_slow),
+                release_slow: Arc::clone(&release_slow),
+            }),
+            None,
+        )
+        .await
+        .expect("bind");
+
+    let cli = TcpTransport::new();
+    let desc = RmaWindowDesc {
+        iova: 0x1000,
+        rkey: 0x2000,
+        len: 4096,
+    };
+    let payload = zulufs_common::encode_compact_bytes(&desc).unwrap();
+    let hdr1 = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        WIRE_FLAG_RDMA_RKEY,
+        1,
+        ChainEpoch(1),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let cli_c = Arc::clone(&cli);
+    let addr_c = addr.clone();
+    let payload_c = payload.clone();
+    let slow_task = tokio::spawn(async move {
+        cli_c
+            .call_rpc_frame(&addr_c, hdr1, payload_c, Duration::from_secs(5))
+            .await
+    });
+
+    entered_slow.notified().await;
+    // Simulate QP fence + rebuild installing generation 2.
+    current_gen.store(2, Ordering::Release);
+
+    // Fresh RPC bound to generation 2 succeeds.
+    let hdr2 = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        WIRE_FLAG_RDMA_RKEY,
+        2,
+        ChainEpoch(1),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    cli.call_rpc_frame(&addr, hdr2, payload, Duration::from_secs(2))
+        .await
+        .expect("fresh RPC on generation 2 must succeed");
+
+    // Resume slow RPC bound to generation 1 -> MUST be rejected.
+    release_slow.notify_one();
+    let err = slow_task
+        .await
+        .unwrap()
+        .expect_err("stale generation 1 RPC must fail closed");
+    assert!(
+        matches!(err, ZulufsError::TransportClosed(_)),
+        "expected TransportClosed, got {err:?}"
+    );
+    assert_eq!(accepted_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(rejected_writes.load(Ordering::SeqCst), 1);
+    srv.shutdown();
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+#[tokio::test]
+async fn linux_hw_rdma_stale_handler_cannot_dma_over_rebuilt_qp() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use zulufs_common::{RdmaExchangeQpReq, WIRE_FLAG_RDMA_RKEY};
+    use zulufs_io::ChannelQuotas;
+    use zulufs_transport::rdma::{RdmaDualPdServer, RdmaMrRole, RdmaTransport};
+    use zulufs_transport::{PeerCircuitState, RmaWriteSource, ServerRmaResponder};
+
+    let small_cfg = || BufferPoolConfig {
+        super_region_bytes: 4 * 1024 * 1024,
+        super_region_count: 1,
+        num_cores: 1,
+        quotas: Some(ChannelQuotas {
+            client_hop1_pages: 1,
+            chain_hop2_pages: 0,
+            tail_hop3_pages: 0,
+            read_staging_pages: 1,
+            admin_bg_pages: 0,
+        }),
+    };
+    let srv_pool = AlignedBufferPool::new(small_cfg()).expect("srv pool");
+    let srv_tcp = TcpTransport::new();
+    let rdma_srv = match RdmaDualPdServer::try_open(&srv_pool, srv_tcp.instance_id(), 256) {
+        Ok(s) => s,
+        Err(ZulufsError::RdmaUnavailable(_)) => return,
+        Err(other) => panic!("unexpected RdmaDualPdServer error: {other}"),
+    };
+    srv_tcp.set_rdma_responder(Arc::clone(&rdma_srv) as Arc<dyn ServerRmaResponder>);
+
+    let entered_slow = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let stale_result: Arc<parking_lot::Mutex<Option<Result<()>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let stale_done = Arc::new(Notify::new());
+    let fresh_used_rdma = Arc::new(AtomicBool::new(false));
+
+    struct StaleReadHandler {
+        rdma: Arc<RdmaDualPdServer>,
+        entered_slow: Arc<Notify>,
+        release_slow: Arc<Notify>,
+        stale_result: Arc<parking_lot::Mutex<Option<Result<()>>>>,
+        stale_done: Arc<Notify>,
+        fresh_used_rdma: Arc<AtomicBool>,
+    }
+    impl RpcHandler for StaleReadHandler {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            let entered = Arc::clone(&self.entered_slow);
+            let release = Arc::clone(&self.release_slow);
+            let stale_res = Arc::clone(&self.stale_result);
+            let stale_done = Arc::clone(&self.stale_done);
+            let fresh_used_rdma = Arc::clone(&self.fresh_used_rdma);
+            Box::pin(async move {
+                match RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(RpcOpCode::RdmaExchangeQp) => {
+                        let req: RdmaExchangeQpReq = zulufs_common::decode_compact(&payload)?;
+                        let resp = self.rdma.accept_qp_exchange(
+                            &req,
+                            ctx.control_stream_id,
+                            ctx.frame_seq,
+                        )?;
+                        zulufs_common::encode_compact_bytes(&resp)
+                    }
+                    Some(RpcOpCode::StorageReadChunk) => {
+                        let desc: RmaWindowDesc = zulufs_common::decode_compact(&payload)?;
+                        let is_rdma = (ctx.header.flags & WIRE_FLAG_RDMA_RKEY) != 0;
+                        if ctx.header.request_id == 777 && is_rdma {
+                            entered.notify_one();
+                            release.notified().await;
+                            let res = ctx
+                                .rma
+                                .rma_write_to_remote(
+                                    ctx.peer_instance_id,
+                                    desc,
+                                    0,
+                                    RmaWriteSource::Inline(Bytes::from(vec![
+                                        0xDEu8;
+                                        desc.len as usize
+                                    ])),
+                                )
+                                .await;
+                            *stale_res.lock() = Some(res);
+                            stale_done.notify_one();
+                            Ok(Bytes::from_static(b"stale"))
+                        } else if ctx.header.request_id == 777 {
+                            ctx.rma
+                                .rma_write_to_remote(
+                                    ctx.peer_instance_id,
+                                    desc,
+                                    0,
+                                    RmaWriteSource::Inline(Bytes::from(vec![
+                                        0xBBu8;
+                                        desc.len as usize
+                                    ])),
+                                )
+                                .await?;
+                            Ok(Bytes::from_static(b"fallback"))
+                        } else {
+                            fresh_used_rdma.store(is_rdma, Ordering::Release);
+                            ctx.rma
+                                .rma_write_to_remote(
+                                    ctx.peer_instance_id,
+                                    desc,
+                                    0,
+                                    RmaWriteSource::Inline(Bytes::from(vec![
+                                        0xCCu8;
+                                        desc.len as usize
+                                    ])),
+                                )
+                                .await?;
+                            Ok(Bytes::from_static(b"fresh"))
+                        }
+                    }
+                    _ => Err(ZulufsError::InvalidArgument("unsupported test op".into())),
+                }
+            })
+        }
+    }
+
+    let addr = srv_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(StaleReadHandler {
+                rdma: Arc::clone(&rdma_srv),
+                entered_slow: Arc::clone(&entered_slow),
+                release_slow: Arc::clone(&release_slow),
+                stale_result: Arc::clone(&stale_result),
+                stale_done: Arc::clone(&stale_done),
+                fresh_used_rdma: Arc::clone(&fresh_used_rdma),
+            }),
+            None,
+        )
+        .await
+        .expect("bind");
+
+    let cli_pool = AlignedBufferPool::new(small_cfg()).expect("cli pool");
+    let cli_tcp = TcpTransport::new();
+    let cfg = DualModeConfig {
+        rdma_rpc_timeout: Duration::from_millis(200),
+        tcp_rpc_timeout: Duration::from_secs(2),
+        rebuild_interval: Duration::from_millis(40),
+    };
+    let rdma_cli = match RdmaTransport::open(
+        &cli_pool,
+        RdmaMrRole::Client,
+        None,
+        Arc::clone(&cli_tcp),
+        cfg.rdma_rpc_timeout,
+    ) {
+        Ok(r) => r,
+        Err(ZulufsError::RdmaUnavailable(_)) => {
+            srv_tcp.shutdown();
+            return;
+        }
+        Err(other) => panic!("unexpected RdmaTransport::open error: {other}"),
+    };
+    let dual = DualModeTransport::with_rma(cli_tcp, rdma_cli, cfg);
+    let backing = Arc::new(parking_lot::Mutex::new(vec![0x11u8; 64 * 1024]));
+    let ptr = backing.lock().as_mut_ptr();
+    // SAFETY: `backing` stays alive for the entire test.
+    let ext_reg = unsafe {
+        dual.register_external_dma_region(ptr, 64 * 1024, Arc::clone(&backing))
+            .expect("register external MR")
+    };
+    assert!(ext_reg.is_hw_registered());
+
+    let slow_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        777,
+        ChainEpoch(1),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let dual_c = Arc::clone(&dual);
+    let addr_c = addr.clone();
+    let slow_slice = ext_reg.slice(0, 64 * 1024, None).unwrap();
+    let slow_call = tokio::spawn(async move {
+        let _ = dual_c
+            .call_rpc_with_rma(
+                &addr_c,
+                slow_hdr,
+                RmaBufferOwner::ExternalWriteOnly(slow_slice),
+                64 * 1024,
+                |d| zulufs_common::encode_compact_bytes(&d),
+            )
+            .await;
+    });
+
+    entered_slow.notified().await;
+    // Wait for client's 200ms RDMA timeout to trip QP1 drain + TCP fallback fence (which fences QP1 on server).
+    let _ = slow_call.await;
+    for _ in 0..120 {
+        if dual.peer_state(&addr) == PeerCircuitState::RdmaHealthy
+            && dual.rebuild_success_count() >= 1
+            && rdma_srv.has_peer_rdma(dual.tcp().instance_id())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(dual.peer_state(&addr), PeerCircuitState::RdmaHealthy);
+    assert!(rdma_srv.has_peer_rdma(dual.tcp().instance_id()));
+
+    // Reuse the exact same registered MR backing buffer on QP2, pre-filled with a distinct byte (0x22).
+    backing.lock().fill(0x22);
+    let fresh_hdr = WireFrameHeader::new(
+        RpcOpCode::StorageReadChunk as u16,
+        0,
+        888,
+        ChainEpoch(1),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let fresh_slice = ext_reg.slice(0, 64 * 1024, None).unwrap();
+    let _ = dual
+        .call_rpc_with_rma(
+            &addr,
+            fresh_hdr,
+            RmaBufferOwner::ExternalWriteOnly(fresh_slice),
+            64 * 1024,
+            |d| zulufs_common::encode_compact_bytes(&d),
+        )
+        .await
+        .expect("fresh RPC on rebuilt QP2 must succeed");
+    assert!(
+        fresh_used_rdma.load(Ordering::Acquire),
+        "fresh RPC must run over rebuilt hardware RDMA QP2"
+    );
+    assert!(backing.lock().iter().all(|&b| b == 0xCC));
+
+    // Release slow handler bound to QP1 -> MUST fail with TransportClosed and NOT overwrite 0xCC!
+    release_slow.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), stale_done.notified())
+        .await
+        .expect("stale handler must complete promptly");
+    let res = stale_result.lock().take().expect("stale result recorded");
+    assert!(
+        matches!(res, Err(ZulufsError::TransportClosed(_))),
+        "expected TransportClosed from fenced QP1 handler, got {res:?}"
+    );
+    assert!(
+        backing.lock().iter().all(|&b| b == 0xCC),
+        "late QP1 handler overwrote reused buffer over rebuilt QP2!"
+    );
+    srv_tcp.shutdown();
+}

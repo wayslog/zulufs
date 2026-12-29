@@ -1768,8 +1768,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             req.stream_id,
         );
         let now = Instant::now();
-        type StreamCommitSnapshot = (u32, usize, Vec<(usize, PinnedWriteBuf, WriteChecksums)>);
-        let commit_snapshot: Option<StreamCommitSnapshot> = {
+        let commit_snapshot: Option<StagedStream> = {
             let mut map = self.stream_staging.lock();
             map.retain(|_, v| now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL);
 
@@ -1881,42 +1880,39 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             entry.last_touch = now;
             if req.commit_immediately {
-                Some((base_offset, entry.total_len, entry.parts.clone()))
+                map.remove(&key)
             } else {
                 None
             }
         };
 
-        if let Some((base_offset, total_len, parts)) = commit_snapshot {
+        if let Some(mut staged) = commit_snapshot {
             // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before
             // replicating across the chain so a deposed/lease-expired Head never commits stale data.
             if let Err(err) = self.validate_head_write(req.chain_id, req.chain_epoch) {
-                if let Some(entry) = self.stream_staging.lock().get_mut(&key) {
-                    let _ = entry.detach_pinned_to_bytes();
-                }
+                let _ = staged.detach_pinned_to_bytes();
+                self.stream_staging.lock().entry(key).or_insert(staged);
                 return Err(err);
             }
             let mut synth_req = req.clone();
-            synth_req.offset = base_offset;
-            synth_req.len = total_len as u32;
+            synth_req.offset = staged.base_offset;
+            synth_req.len = staged.total_len as u32;
             synth_req.commit_immediately = true;
             // Retain staged stream until replication succeeds so retrying the final subblock
             // after a transient error commits the complete chunk rather than only the tail, but
             // immediately detach its pinned `ClientHop1` pages on error so retries never exhaust
             // the DMA pool!
             let wresp = match self
-                .replicate_stream_parts_as_head(&synth_req, base_offset, &parts)
+                .replicate_stream_parts_as_head(&synth_req, staged.base_offset, &mut staged.parts)
                 .await
             {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if let Some(entry) = self.stream_staging.lock().get_mut(&key) {
-                        let _ = entry.detach_pinned_to_bytes();
-                    }
+                    let _ = staged.detach_pinned_to_bytes();
+                    self.stream_staging.lock().entry(key).or_insert(staged);
                     return Err(err);
                 }
             };
-            self.stream_staging.lock().remove(&key);
             return Ok(Bytes::from(zulufs_common::encode_compact(&wresp)?));
         }
         Ok(Bytes::new())
@@ -3814,5 +3810,333 @@ mod tests {
             start.elapsed()
         );
         srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn write_durable_pinned_non_reusable_partial_overwrite_never_self_starves() {
+        use crate::DurableWriteReq;
+        use zulufs_common::{HomeShardId, InodeId, StorageWriteChunkReq, WIRE_FLAG_MUTATING};
+        use zulufs_io::{AlignedBufferPool, BufferPoolConfig, ChannelQuotas};
+        use zulufs_transport::{DualModeConfig, DualModeTransport, RmaBufferOwner, TcpTransport};
+
+        let mib = 1024 * 1024usize;
+        let sb_len = zulufs_common::SUBBLOCK_SIZE_BYTES;
+        let make_tight_cfg = |root: std::path::PathBuf, tid: u32| {
+            let mut tcfg = StorageTargetConfig::miniaturized_for_test(root);
+            tcfg.target_id = TargetId(tid);
+            tcfg.virtual_slices = 2;
+            tcfg.workers = 2;
+            tcfg.direct_io = false;
+            tcfg.sync_wal = false;
+            tcfg.sync_data_on_write = false;
+            tcfg.buffer_pool_config = BufferPoolConfig {
+                super_region_bytes: 16 * 1024 * 1024,
+                super_region_count: 1,
+                num_cores: 2,
+                quotas: Some(ChannelQuotas {
+                    client_hop1_pages: 2,
+                    chain_hop2_pages: 2,
+                    tail_hop3_pages: 2,
+                    read_staging_pages: 1,
+                    admin_bg_pages: 1,
+                }),
+            };
+            tcfg
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                make_tight_cfg(tmp.path().join("single"), 1),
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // 1. Seed 2 MiB chunk on ClientHop1, then overwrite [0..1 MiB) with a pinned 1 MiB slice
+        //    under a tight 2-page ClientHop1 quota (previously starved hydrate_subblock_lockfree).
+        let cid1 = ChunkId::new(InodeId::new(HomeShardId(0), 1101).unwrap(), 0);
+        target
+            .write_durable(
+                DurableWriteReq::new(cid1, ChainEpoch(1), 0, vec![0xAAu8; sb_len])
+                    .with_hop_channel(HopChannel::ClientHop1),
+            )
+            .await
+            .unwrap();
+        let mut p1 = target
+            .pool()
+            .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+            .unwrap();
+        p1[..mib].fill(0x55);
+        let f1 = p1.freeze_len(mib).unwrap();
+        let start = Instant::now();
+        target
+            .write_durable_pinned(
+                DurableWriteReq::new(cid1, ChainEpoch(1), 0, Bytes::from_owner(f1.clone()))
+                    .with_hop_channel(HopChannel::ClientHop1),
+                Some(f1),
+            )
+            .await
+            .expect("2-page ClientHop1 partial pinned overwrite must succeed");
+        assert!(start.elapsed() < Duration::from_millis(400));
+        let rd1 = target
+            .read_range_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: cid1,
+                    offset: 0,
+                    len: sb_len as u32,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(rd1.data[..mib].iter().all(|&b| b == 0x55));
+        assert!(rd1.data[mib..].iter().all(|&b| b == 0xAA));
+
+        // 2. Tight 1-page AdminBg quota (4b learner): overwrite [0..1 MiB) with a pinned 1 MiB slice.
+        let cid_adm = ChunkId::new(InodeId::new(HomeShardId(0), 1102).unwrap(), 0);
+        target
+            .write_durable(
+                DurableWriteReq::new(cid_adm, ChainEpoch(1), 0, vec![0x11u8; sb_len])
+                    .with_hop_channel(HopChannel::AdminBg),
+            )
+            .await
+            .unwrap();
+        let mut pa = target
+            .pool()
+            .alloc(HopChannel::AdminBg, BufClass::Size2M)
+            .unwrap();
+        pa[..mib].fill(0x22);
+        let fa = pa.freeze_len(mib).unwrap();
+        let start_adm = Instant::now();
+        target
+            .write_durable_pinned(
+                DurableWriteReq::new(cid_adm, ChainEpoch(1), 0, Bytes::from_owner(fa.clone()))
+                    .with_hop_channel(HopChannel::AdminBg),
+                Some(fa),
+            )
+            .await
+            .expect("1-page AdminBg partial pinned overwrite must succeed via pressure fallback");
+        assert!(start_adm.elapsed() < Duration::from_millis(400));
+        let rd_adm = target
+            .read_range_scoped(
+                ChainId(0),
+                ReadRangeReq {
+                    chunk_id: cid_adm,
+                    offset: 0,
+                    len: sb_len as u32,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(rd_adm.data[..mib].iter().all(|&b| b == 0x22));
+        assert!(rd_adm.data[mib..].iter().all(|&b| b == 0x11));
+
+        // 3. Concurrent saturation: 2 concurrent 1 MiB pinned partial overwrites holding ALL 2
+        //    ClientHop1 pages simultaneously.
+        let cid_c1 = ChunkId::new(InodeId::new(HomeShardId(0), 1103).unwrap(), 0);
+        let cid_c2 = ChunkId::new(InodeId::new(HomeShardId(0), 1104).unwrap(), 0);
+        for (cid, fill) in [(cid_c1, 0x31u8), (cid_c2, 0x41u8)] {
+            target
+                .write_durable(
+                    DurableWriteReq::new(cid, ChainEpoch(1), 0, vec![fill; sb_len])
+                        .with_hop_channel(HopChannel::ClientHop1),
+                )
+                .await
+                .unwrap();
+        }
+        let mut pc1 = target
+            .pool()
+            .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+            .unwrap();
+        pc1[..mib].fill(0x39);
+        let fc1 = pc1.freeze_len(mib).unwrap();
+        let mut pc2 = target
+            .pool()
+            .alloc(HopChannel::ClientHop1, BufClass::Size2M)
+            .unwrap();
+        pc2[..mib].fill(0x49);
+        let fc2 = pc2.freeze_len(mib).unwrap();
+        let start_conc = Instant::now();
+        let (rc1, rc2) = tokio::join!(
+            target.write_durable_pinned(
+                DurableWriteReq::new(cid_c1, ChainEpoch(1), 0, Bytes::from_owner(fc1.clone()))
+                    .with_hop_channel(HopChannel::ClientHop1),
+                Some(fc1),
+            ),
+            target.write_durable_pinned(
+                DurableWriteReq::new(cid_c2, ChainEpoch(1), 0, Bytes::from_owner(fc2.clone()))
+                    .with_hop_channel(HopChannel::ClientHop1),
+                Some(fc2),
+            ),
+        );
+        rc1.expect("concurrent partial overwrite 1 must succeed");
+        rc2.expect("concurrent partial overwrite 2 must succeed");
+        assert!(start_conc.elapsed() < Duration::from_millis(400));
+
+        // 4. Multi-replica Head -> Mid -> Tail end-to-end StorageWriteChunk partial overwrites
+        //    under tight 2-page ClientHop1/ChainHop2/TailHop3 quotas.
+        let mut servers = Vec::new();
+        for tid in 1u32..=3 {
+            let t = Arc::new(
+                StorageTarget::open_with_kv(
+                    make_tight_cfg(tmp.path().join(format!("rep-{tid}")), tid),
+                    Arc::new(MemoryEngine::new()),
+                    IoDriver::with_default_portable().unwrap(),
+                )
+                .await
+                .unwrap(),
+            );
+            let s = StorageRpcServer::start(
+                StorageRpcServerConfig {
+                    target_id: TargetId(tid),
+                    host_id: zulufs_common::HostId(tid),
+                    bind_addr: "127.0.0.1:0".into(),
+                    meta_endpoints: Vec::new(),
+                    boot_instance_id: 200 + u64::from(tid),
+                    heartbeat_interval: Duration::from_secs(60),
+                },
+                t,
+            )
+            .await
+            .unwrap();
+            servers.push(s);
+        }
+        let mut ct = ChainTable {
+            table_epoch: 1,
+            ..ChainTable::default()
+        };
+        for (i, s) in servers.iter().enumerate() {
+            let tid = (i + 1) as u32;
+            ct.targets.insert(
+                TargetId(tid),
+                zulufs_common::TargetInfo {
+                    target_id: TargetId(tid),
+                    host_id: zulufs_common::HostId(tid),
+                    rack_id: zulufs_common::RackId(0),
+                    endpoint: s.endpoint().as_str().to_owned(),
+                    state: zulufs_common::TargetState::HealthyActive,
+                    free_bytes: 1 << 30,
+                    capacity_bytes: 2 << 30,
+                    boot_instance_id: 200 + u64::from(tid),
+                },
+            );
+        }
+        ct.chains.insert(
+            ChainId(7),
+            zulufs_common::ChainEntry {
+                chain_id: ChainId(7),
+                chain_epoch: ChainEpoch(1),
+                members: vec![TargetId(1), TargetId(2), TargetId(3)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: Vec::new(),
+            },
+        );
+        for s in &servers {
+            s.set_test_lease_and_table(ct.clone());
+        }
+
+        let cli_pool = AlignedBufferPool::new(BufferPoolConfig::default()).unwrap();
+        let client = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let send_write = |cid: ChunkId, fill: u8, len: usize| {
+            let client = Arc::clone(&client);
+            let ep = servers[0].endpoint().clone();
+            let cli_pool = cli_pool.clone();
+            async move {
+                let mut buf = cli_pool
+                    .alloc(HopChannel::ClientHop1, BufClass::for_len(len).unwrap())
+                    .unwrap();
+                buf[..len].fill(fill);
+                let frozen = buf.freeze_len(len).unwrap();
+                let cs = crate::rpc_server::local_to_wire_checksums(&WriteChecksums::compute(
+                    0, &frozen,
+                ));
+                let hdr = WireFrameHeader::new(
+                    RpcOpCode::StorageWriteChunk as u16,
+                    WIRE_FLAG_MUTATING,
+                    0,
+                    ChainEpoch(1),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                )
+                .with_chain_scope(ChainId(7), ChainEpoch(1), false);
+                client
+                    .call_rpc_with_rma(
+                        &ep,
+                        hdr,
+                        RmaBufferOwner::ReadOnly(frozen),
+                        len as u32,
+                        |win| {
+                            let req = StorageWriteChunkReq {
+                                chain_id: ChainId(7),
+                                chain_epoch: ChainEpoch(1),
+                                chunk_id: cid,
+                                offset: 0,
+                                len: len as u32,
+                                truncate_seq: 0,
+                                min_valid_truncate_seq: 0,
+                                commit_immediately: true,
+                                stream_id: 0,
+                                stream_base_offset: None,
+                                checksums: cs.clone(),
+                                inline_data: None,
+                                rma_window: Some(win),
+                            };
+                            zulufs_common::encode_compact_bytes(&req)
+                        },
+                    )
+                    .await
+                    .expect("CRAQ StorageWriteChunk must succeed")
+            }
+        };
+
+        let rcid1 = ChunkId::new(InodeId::new(HomeShardId(0), 1201).unwrap(), 0);
+        let rcid2 = ChunkId::new(InodeId::new(HomeShardId(0), 1202).unwrap(), 0);
+        send_write(rcid1, 0xAA, sb_len).await;
+        send_write(rcid2, 0xBB, sb_len).await;
+        let start_rep = Instant::now();
+        let _ = tokio::join!(send_write(rcid1, 0x66, mib), send_write(rcid2, 0x77, mib));
+        assert!(start_rep.elapsed() < Duration::from_secs(2));
+        for s in &servers {
+            let rd_r1 = s
+                .target()
+                .read_range_scoped(
+                    ChainId(7),
+                    ReadRangeReq {
+                        chunk_id: rcid1,
+                        offset: 0,
+                        len: sb_len as u32,
+                    },
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(rd_r1.data[..mib].iter().all(|&b| b == 0x66));
+            assert!(rd_r1.data[mib..].iter().all(|&b| b == 0xAA));
+            let rd_r2 = s
+                .target()
+                .read_range_scoped(
+                    ChainId(7),
+                    ReadRangeReq {
+                        chunk_id: rcid2,
+                        offset: 0,
+                        len: sb_len as u32,
+                    },
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(rd_r2.data[..mib].iter().all(|&b| b == 0x77));
+            assert!(rd_r2.data[mib..].iter().all(|&b| b == 0xBB));
+        }
+        for s in &servers {
+            s.shutdown();
+        }
     }
 }

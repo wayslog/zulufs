@@ -420,7 +420,21 @@ impl TcpTransport {
                     write_wire_frame(&mut *w, resp_hdr, &err_bytes).await?;
                     continue;
                 };
-                rdma
+                match rdma.bind_request_responder(
+                    peer_instance_id,
+                    control_stream_id,
+                    cur_frame_seq,
+                ) {
+                    Ok(Some(bound)) => bound,
+                    Ok(None) => rdma,
+                    Err(err) => {
+                        let err_bytes = encode_wire_error(&err);
+                        let resp_hdr = make_response_header(&header, true);
+                        let mut w = writer.lock().await;
+                        write_wire_frame(&mut *w, resp_hdr, &err_bytes).await?;
+                        continue;
+                    }
+                }
             } else if via_tcp_fallback {
                 if let Some(ref rdma) = rdma_opt {
                     rdma.fence_peer_rdma_ordered(

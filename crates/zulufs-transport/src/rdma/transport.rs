@@ -594,7 +594,16 @@ mod linux_impl {
         qp: Arc<RcQueuePair>,
         control_stream_id: u64,
         exchange_frame_seq: u64,
+        server_qp_gen: u64,
+        fenced: Arc<AtomicBool>,
         _qp_generation: u64,
+    }
+
+    impl ServerRdmaPeer {
+        fn mark_fenced(&self) {
+            self.fenced.store(true, Ordering::Release);
+            self.qp.mark_not_rts();
+        }
     }
 
     fn drain_server_peer_blocking(
@@ -602,6 +611,7 @@ mod linux_impl {
         disp: Arc<RdmaCqDispatcher>,
         reason: &'static str,
     ) {
+        peer.mark_fenced();
         let qpn = peer.qp.qpn();
         let (drain_res, drained_wr_ids) = peer.qp.transition_err_drain_and_reset_collecting();
         match drain_res {
@@ -640,14 +650,7 @@ mod linux_impl {
         }
     }
 
-    /// Dual Protection Domain RDMA server bound on `zulufs-storage` (`ADR-0015`):
-    /// - **`Client-Facing PD`** (`RdmaMrRole::StorageServer`): `IBV_ACCESS_LOCAL_WRITE` only;
-    ///   never exports remote `rkey`s and rejects any client attempt to access `Peer-Cluster PD`
-    ///   keys at NIC hardware level (`IBV_WC_REM_ACCESS_ERR`).
-    /// - **`Peer-Cluster PD`** (`RdmaMrRole::StoragePeer`): `IBV_ACCESS_LOCAL_WRITE |
-    ///   IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE` bound exclusively to storage-to-storage
-    ///   Queue Pairs for zero-copy `CRAQ Chain` forwarding and peer hydration.
-    pub struct RdmaDualPdServer {
+    struct RdmaDualPdServerCore {
         pool: AlignedBufferPool,
         peers: Mutex<HashMap<u128, ServerRdmaPeer>>,
         /// Highest `(control_stream_id, frame_seq)` TCP-fallback fence observed per peer so a
@@ -661,6 +664,772 @@ mod linux_impl {
         peer_ctx: Arc<RdmaContext>,
         server_instance_id: u128,
         next_psn: AtomicU64,
+        next_server_qp_gen: AtomicU64,
+    }
+
+    impl RdmaDualPdServerCore {
+        fn ensure_qp_not_fenced(qp: &RcQueuePair, fenced: Option<&AtomicBool>) -> Result<()> {
+            if fenced.is_some_and(|f| f.load(Ordering::Acquire)) || !qp.is_rts() {
+                return Err(ZulufsError::TransportClosed(
+                    "RDMA QP generation fenced before DMA post".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn lookup_peer(
+            &self,
+            peer_instance_id: u128,
+        ) -> Result<(RdmaProtectionDomain, Arc<RcQueuePair>, Arc<AtomicBool>)> {
+            let peers = self.peers.lock();
+            let entry = peers.get(&peer_instance_id).ok_or_else(|| {
+                ZulufsError::TransportClosed(format!(
+                    "no active RDMA QP registered for peer {peer_instance_id}"
+                ))
+            })?;
+            if entry.fenced.load(Ordering::Acquire) || !entry.qp.is_rts() {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA QP for peer {peer_instance_id} is not in RTS"
+                )));
+            }
+            Ok((
+                entry.domain,
+                Arc::clone(&entry.qp),
+                Arc::clone(&entry.fenced),
+            ))
+        }
+
+        fn has_peer_rdma(&self, peer_instance_id: u128) -> bool {
+            // Return `true` for ANY peer registered via `RdmaExchangeQp` until `fence_peer_rdma`
+            // clears it on `WIRE_FLAG_TCP_FALLBACK`, so a dead (`!is_rts()`) RDMA QP surfaces
+            // `TransportClosed` to trigger clean `< 500 ms` client failover rather than leaking
+            // hardware `ibv_mr->rkey`s into a stale TCP `BulkData` lane!
+            self.peers.lock().contains_key(&peer_instance_id)
+        }
+
+        fn fence_peer_rdma_ordered(
+            &self,
+            peer_instance_id: u128,
+            control_stream_id: u64,
+            frame_seq: u64,
+        ) {
+            let order = (control_stream_id, frame_seq);
+            let removed = {
+                let mut peers = self.peers.lock();
+                if order != (0, 0) {
+                    let mut fence_map = self.last_fence_order.lock();
+                    let entry = fence_map.entry(peer_instance_id).or_insert((0, 0));
+                    if order > *entry {
+                        *entry = order;
+                    }
+                }
+                let should_fence = peers.get(&peer_instance_id).is_some_and(|p| {
+                    order == (0, 0) || (p.control_stream_id, p.exchange_frame_seq) < order
+                });
+                if should_fence {
+                    let peer = peers.remove(&peer_instance_id);
+                    if let Some(ref p) = peer {
+                        p.mark_fenced();
+                    }
+                    peer
+                } else {
+                    None
+                }
+            };
+            if let Some(peer) = removed {
+                let disp = match peer.domain {
+                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
+                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
+                };
+                spawn_drain_server_peer(
+                    peer,
+                    disp,
+                    "fenced by TCP fallback",
+                    "zulufs-rdma-qp-fence",
+                );
+            }
+        }
+
+        fn on_peer_disconnected_stream(&self, peer_instance_id: u128, max_stream_id: u64) {
+            let removed = {
+                let mut peers = self.peers.lock();
+                let mut fence_map = self.last_fence_order.lock();
+                if max_stream_id == 0
+                    || fence_map
+                        .get(&peer_instance_id)
+                        .is_some_and(|(sid, _)| *sid <= max_stream_id)
+                {
+                    fence_map.remove(&peer_instance_id);
+                }
+                let should_remove = peers
+                    .get(&peer_instance_id)
+                    .is_some_and(|p| max_stream_id == 0 || p.control_stream_id <= max_stream_id);
+                if should_remove {
+                    let peer = peers.remove(&peer_instance_id);
+                    if let Some(ref p) = peer {
+                        p.mark_fenced();
+                    }
+                    peer
+                } else {
+                    None
+                }
+            };
+            if let Some(peer) = removed {
+                let disp = match peer.domain {
+                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
+                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
+                };
+                spawn_drain_server_peer(
+                    peer,
+                    disp,
+                    "peer disconnected from Control lane",
+                    "zulufs-rdma-qp-disc",
+                );
+            }
+        }
+
+        async fn exec_rma_write(
+            &self,
+            domain: RdmaProtectionDomain,
+            qp: Arc<RcQueuePair>,
+            fenced: Option<&AtomicBool>,
+            window: RmaWindowDesc,
+            offset: u32,
+            data: RmaWriteSource,
+        ) -> Result<()> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            Self::ensure_qp_not_fenced(&qp, fenced)?;
+            let (ctx, dispatcher) = match domain {
+                RdmaProtectionDomain::ClientFacing => (&self.client_ctx, &self.client_dispatcher),
+                RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
+            };
+
+            // Zero-copy fast paths: `PinnedPool` (registered on BOTH PDs!) and `External`
+            // with a hardware `lkey` registered on `ClientFacing`.
+            match data {
+                RmaWriteSource::PinnedPool {
+                    buf,
+                    offset: src_off,
+                    len,
+                } => {
+                    let len_u32 = u32::try_from(len).map_err(|_| {
+                        ZulufsError::InvalidArgument("RDMA write len exceeds u32".into())
+                    })?;
+                    let local_addr = (buf.as_ptr() as u64)
+                        .checked_add(src_off as u64)
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("RDMA local_addr overflow".into())
+                        })?;
+                    let lkey = ctx.validated_lkey_for_range(
+                        usize::from(buf.super_region_id()),
+                        local_addr,
+                        len_u32,
+                    )?;
+                    let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                    Self::ensure_qp_not_fenced(&qp, fenced)?;
+                    let wr_id = dispatcher.alloc_wr_id();
+                    let (tx, rx) = oneshot::channel();
+                    dispatcher.insert_pending(
+                        wr_id,
+                        PendingWr {
+                            qpn: qp.qpn(),
+                            qp: Arc::downgrade(&qp),
+                            tx: Some(PendingWrTx::Write(tx)),
+                            buf: PendingWrBuf::Write(RmaWriteSource::PinnedPool {
+                                buf,
+                                offset: src_off,
+                                len,
+                            }),
+                            _sq_permit: sq_permit,
+                            _cq_permit: cq_permit,
+                        },
+                    );
+                    // SAFETY: `buf` is owned inside `PendingWr` until its CQE or QP flush
+                    // completes, and `lkey` was bounds-validated against `ctx`'s MR table.
+                    let post_res = unsafe {
+                        post_rdma_write_with_lkey(
+                            &qp, wr_id, local_addr, lkey, len_u32, window, offset,
+                        )
+                    };
+                    if let Err(err) = post_res {
+                        let _ = dispatcher.remove_pending(wr_id);
+                        return Err(err);
+                    }
+                    rx.await.map_err(|_| {
+                        ZulufsError::TransportClosed("RDMA write completion channel dropped".into())
+                    })?
+                }
+                RmaWriteSource::External(slice)
+                    if domain == RdmaProtectionDomain::ClientFacing
+                        && slice.rdma_lkey().is_some() =>
+                {
+                    let len_u32 = u32::try_from(slice.len()).map_err(|_| {
+                        ZulufsError::InvalidArgument("RDMA external write exceeds u32".into())
+                    })?;
+                    let local_addr = slice.iova();
+                    let lkey = slice.rdma_lkey().expect("checked is_some");
+                    let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                    Self::ensure_qp_not_fenced(&qp, fenced)?;
+                    let wr_id = dispatcher.alloc_wr_id();
+                    let (tx, rx) = oneshot::channel();
+                    dispatcher.insert_pending(
+                        wr_id,
+                        PendingWr {
+                            qpn: qp.qpn(),
+                            qp: Arc::downgrade(&qp),
+                            tx: Some(PendingWrTx::Write(tx)),
+                            buf: PendingWrBuf::Write(RmaWriteSource::External(slice)),
+                            _sq_permit: sq_permit,
+                            _cq_permit: cq_permit,
+                        },
+                    );
+                    // SAFETY: `slice` pins its `RegisteredExternalMr` + backing memory inside
+                    // `PendingWr` until CQE completion or QP flush.
+                    let post_res = unsafe {
+                        post_rdma_write_with_lkey(
+                            &qp, wr_id, local_addr, lkey, len_u32, window, offset,
+                        )
+                    };
+                    if let Err(err) = post_res {
+                        let _ = dispatcher.remove_pending(wr_id);
+                        return Err(err);
+                    }
+                    rx.await.map_err(|_| {
+                        ZulufsError::TransportClosed("RDMA write completion channel dropped".into())
+                    })?
+                }
+                other => {
+                    // Validate total window bounds BEFORE allocating staging buffers.
+                    let total = other.len();
+                    let total_u32 = u32::try_from(total).map_err(|_| {
+                        ZulufsError::InvalidArgument("RDMA write len exceeds u32".into())
+                    })?;
+                    let write_end = offset.checked_add(total_u32).ok_or_else(|| {
+                        ZulufsError::InvalidArgument("RDMA remote offset overflow".into())
+                    })?;
+                    if write_end > window.len {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "RDMA staged write out of bounds: {write_end} > {}",
+                            window.len
+                        )));
+                    }
+                    // Stage small `Inline(Bytes)` or unregistered external data into
+                    // `AlignedBufferPool` in `<= 2 MiB` steps and post zero-copy from the pool MR.
+                    let mut sent = 0usize;
+                    while sent < total {
+                        Self::ensure_qp_not_fenced(&qp, fenced)?;
+                        let step = (total - sent).min(SUBBLOCK_SIZE_BYTES);
+                        let mut staged = self
+                            .pool
+                            .alloc(HopChannel::ReadStaging, BufClass::for_len(step)?)?;
+                        match &other {
+                            RmaWriteSource::Inline(b) => {
+                                staged[..step].copy_from_slice(&b[sent..sent + step]);
+                            }
+                            RmaWriteSource::External(s) => {
+                                s.read_volatile_into(sent, &mut staged[..step])?;
+                            }
+                            RmaWriteSource::PinnedPool { .. } => unreachable!(),
+                        }
+                        let frozen = staged.freeze_len(step)?;
+                        let local_addr = frozen.as_ptr() as u64;
+                        let step_u32 = step as u32;
+                        let sent_u32 = u32::try_from(sent).map_err(|_| {
+                            ZulufsError::InvalidArgument("RDMA write sent exceeds u32".into())
+                        })?;
+                        let remote_off = offset.checked_add(sent_u32).ok_or_else(|| {
+                            ZulufsError::InvalidArgument("RDMA remote offset overflow".into())
+                        })?;
+                        let lkey = ctx.validated_lkey_for_range(
+                            usize::from(frozen.super_region_id()),
+                            local_addr,
+                            step_u32,
+                        )?;
+                        let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                        Self::ensure_qp_not_fenced(&qp, fenced)?;
+                        let wr_id = dispatcher.alloc_wr_id();
+                        let (tx, rx) = oneshot::channel();
+                        dispatcher.insert_pending(
+                            wr_id,
+                            PendingWr {
+                                qpn: qp.qpn(),
+                                qp: Arc::downgrade(&qp),
+                                tx: Some(PendingWrTx::Write(tx)),
+                                buf: PendingWrBuf::Write(RmaWriteSource::PinnedPool {
+                                    buf: frozen,
+                                    offset: 0,
+                                    len: step,
+                                }),
+                                _sq_permit: sq_permit,
+                                _cq_permit: cq_permit,
+                            },
+                        );
+                        // SAFETY: `frozen` stays pinned inside `PendingWr` until CQE / QP flush.
+                        let post_res = unsafe {
+                            post_rdma_write_with_lkey(
+                                &qp, wr_id, local_addr, lkey, step_u32, window, remote_off,
+                            )
+                        };
+                        if let Err(err) = post_res {
+                            let _ = dispatcher.remove_pending(wr_id);
+                            return Err(err);
+                        }
+                        rx.await.map_err(|_| {
+                            ZulufsError::TransportClosed(
+                                "RDMA staged write completion channel dropped".into(),
+                            )
+                        })??;
+                        sent += step;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        async fn exec_rma_write_zeros(
+            &self,
+            domain: RdmaProtectionDomain,
+            qp: Arc<RcQueuePair>,
+            fenced: Option<&AtomicBool>,
+            window: RmaWindowDesc,
+            offset: u32,
+            len: u32,
+        ) -> Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            let write_end = offset.checked_add(len).ok_or_else(|| {
+                ZulufsError::InvalidArgument("RDMA zero-fill offset overflow".into())
+            })?;
+            if write_end > window.len {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "RDMA zero-fill out of bounds: {write_end} > {}",
+                    window.len
+                )));
+            }
+            Self::ensure_qp_not_fenced(&qp, fenced)?;
+            let (zero_mr, dispatcher) = match domain {
+                RdmaProtectionDomain::ClientFacing => {
+                    (&self.client_zero_mr, &self.client_dispatcher)
+                }
+                RdmaProtectionDomain::PeerCluster => (&self.peer_zero_mr, &self.peer_dispatcher),
+            };
+            let lkey = zero_mr.lkey();
+            let local_addr = zero_mr.base_ptr() as u64;
+            let mut rem = len as usize;
+            let mut cur_off = offset;
+            while rem > 0 {
+                Self::ensure_qp_not_fenced(&qp, fenced)?;
+                let step = rem.min(SUBBLOCK_SIZE_BYTES);
+                let zero_slice = ExternalRmaSlice::new(
+                    Arc::clone(zero_mr) as Arc<dyn ExternalDmaRegion>,
+                    0,
+                    step,
+                    None,
+                )?;
+                let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                Self::ensure_qp_not_fenced(&qp, fenced)?;
+                let wr_id = dispatcher.alloc_wr_id();
+                let (tx, rx) = oneshot::channel();
+                dispatcher.insert_pending(
+                    wr_id,
+                    PendingWr {
+                        qpn: qp.qpn(),
+                        qp: Arc::downgrade(&qp),
+                        tx: Some(PendingWrTx::Write(tx)),
+                        buf: PendingWrBuf::Write(RmaWriteSource::External(zero_slice)),
+                        _sq_permit: sq_permit,
+                        _cq_permit: cq_permit,
+                    },
+                );
+                // SAFETY: `zero_mr` is pinned inside `PendingWr` until CQE / QP flush.
+                let post_res = unsafe {
+                    post_rdma_write_with_lkey(
+                        &qp,
+                        wr_id,
+                        local_addr,
+                        lkey,
+                        step as u32,
+                        window,
+                        cur_off,
+                    )
+                };
+                if let Err(err) = post_res {
+                    let _ = dispatcher.remove_pending(wr_id);
+                    return Err(err);
+                }
+                rx.await.map_err(|_| {
+                    ZulufsError::TransportClosed("RDMA zero-fill completion channel dropped".into())
+                })??;
+                cur_off = cur_off.saturating_add(step as u32);
+                rem -= step;
+            }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn exec_rma_read_into_pinned(
+            &self,
+            domain: RdmaProtectionDomain,
+            qp: Arc<RcQueuePair>,
+            fenced: Option<&AtomicBool>,
+            window: RmaWindowDesc,
+            offset: u32,
+            mut dst: FixedBufMut,
+            len: u32,
+        ) -> Result<FixedBufMut> {
+            if len == 0 {
+                return Ok(dst);
+            }
+            if (len as usize) > dst.len() {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "rma_read_into_pinned len {len} exceeds FixedBufMut len {}",
+                    dst.len()
+                )));
+            }
+            Self::ensure_qp_not_fenced(&qp, fenced)?;
+            let (ctx, dispatcher) = match domain {
+                RdmaProtectionDomain::ClientFacing => (&self.client_ctx, &self.client_dispatcher),
+                RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
+            };
+            let local_addr = dst.as_mut_ptr() as u64;
+            let lkey =
+                ctx.validated_lkey_for_range(usize::from(dst.super_region_id()), local_addr, len)?;
+            let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+            Self::ensure_qp_not_fenced(&qp, fenced)?;
+            let wr_id = dispatcher.alloc_wr_id();
+            let (tx, rx) = oneshot::channel();
+            dispatcher.insert_pending(
+                wr_id,
+                PendingWr {
+                    qpn: qp.qpn(),
+                    qp: Arc::downgrade(&qp),
+                    tx: Some(PendingWrTx::ReadPinned(tx)),
+                    buf: PendingWrBuf::Read(dst),
+                    _sq_permit: sq_permit,
+                    _cq_permit: cq_permit,
+                },
+            );
+            // SAFETY: `dst` is moved into `PendingWr` and remains exclusively pinned until
+            // CQE completion or QP flush.
+            let post_res = unsafe {
+                post_rdma_read_with_lkey(&qp, wr_id, local_addr, lkey, len, window, offset)
+            };
+            if let Err(err) = post_res {
+                let _ = dispatcher.remove_pending(wr_id);
+                return Err(err);
+            }
+            rx.await.map_err(|_| {
+                ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
+            })?
+        }
+
+        async fn exec_rma_read_from_remote(
+            &self,
+            domain: RdmaProtectionDomain,
+            qp: Arc<RcQueuePair>,
+            fenced: Option<&AtomicBool>,
+            window: RmaWindowDesc,
+            offset: u32,
+            len: u32,
+        ) -> Result<Bytes> {
+            if len == 0 {
+                return Ok(Bytes::new());
+            }
+            let read_end = offset.checked_add(len).ok_or_else(|| {
+                ZulufsError::InvalidArgument("RDMA read remote offset overflow".into())
+            })?;
+            if read_end > window.len {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "RDMA read out of bounds: {read_end} > {}",
+                    window.len
+                )));
+            }
+            Self::ensure_qp_not_fenced(&qp, fenced)?;
+            let (ctx, dispatcher) = match domain {
+                RdmaProtectionDomain::ClientFacing => (&self.client_ctx, &self.client_dispatcher),
+                RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
+            };
+            if (len as usize) <= SUBBLOCK_SIZE_BYTES {
+                let mut dst = self
+                    .pool
+                    .alloc(HopChannel::ClientHop1, BufClass::for_len(len as usize)?)?;
+                let local_addr = dst.as_mut_ptr() as u64;
+                let lkey = ctx.validated_lkey_for_range(
+                    usize::from(dst.super_region_id()),
+                    local_addr,
+                    len,
+                )?;
+                let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                Self::ensure_qp_not_fenced(&qp, fenced)?;
+                let wr_id = dispatcher.alloc_wr_id();
+                let (tx, rx) = oneshot::channel();
+                dispatcher.insert_pending(
+                    wr_id,
+                    PendingWr {
+                        qpn: qp.qpn(),
+                        qp: Arc::downgrade(&qp),
+                        tx: Some(PendingWrTx::ReadBytes {
+                            len: len as usize,
+                            tx,
+                        }),
+                        buf: PendingWrBuf::Read(dst),
+                        _sq_permit: sq_permit,
+                        _cq_permit: cq_permit,
+                    },
+                );
+                // SAFETY: `dst` is owned inside `PendingWr` until CQE completion or QP flush.
+                let post_res = unsafe {
+                    post_rdma_read_with_lkey(&qp, wr_id, local_addr, lkey, len, window, offset)
+                };
+                if let Err(err) = post_res {
+                    let _ = dispatcher.remove_pending(wr_id);
+                    return Err(err);
+                }
+                return rx.await.map_err(|_| {
+                    ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
+                })?;
+            }
+
+            // Multi-step pull for `len > 2 MiB` bounded to `<= SUBBLOCK_SIZE_BYTES` pool pages.
+            let mut out = Vec::with_capacity(len as usize);
+            let mut done = 0u32;
+            while done < len {
+                Self::ensure_qp_not_fenced(&qp, fenced)?;
+                let step = (len - done).min(SUBBLOCK_SIZE_BYTES as u32);
+                let remote_off = offset.checked_add(done).ok_or_else(|| {
+                    ZulufsError::InvalidArgument("RDMA read remote offset overflow".into())
+                })?;
+                let mut dst = self
+                    .pool
+                    .alloc(HopChannel::ClientHop1, BufClass::for_len(step as usize)?)?;
+                let local_addr = dst.as_mut_ptr() as u64;
+                let lkey = ctx.validated_lkey_for_range(
+                    usize::from(dst.super_region_id()),
+                    local_addr,
+                    step,
+                )?;
+                let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
+                Self::ensure_qp_not_fenced(&qp, fenced)?;
+                let wr_id = dispatcher.alloc_wr_id();
+                let (tx, rx) = oneshot::channel();
+                dispatcher.insert_pending(
+                    wr_id,
+                    PendingWr {
+                        qpn: qp.qpn(),
+                        qp: Arc::downgrade(&qp),
+                        tx: Some(PendingWrTx::ReadPinned(tx)),
+                        buf: PendingWrBuf::Read(dst),
+                        _sq_permit: sq_permit,
+                        _cq_permit: cq_permit,
+                    },
+                );
+                // SAFETY: `dst` is owned inside `PendingWr` until CQE completion or QP flush.
+                let post_res = unsafe {
+                    post_rdma_read_with_lkey(&qp, wr_id, local_addr, lkey, step, window, remote_off)
+                };
+                if let Err(err) = post_res {
+                    let _ = dispatcher.remove_pending(wr_id);
+                    return Err(err);
+                }
+                let filled = rx.await.map_err(|_| {
+                    ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
+                })??;
+                out.extend_from_slice(&filled[..step as usize]);
+                done = done.saturating_add(step);
+            }
+            Ok(Bytes::from(out))
+        }
+    }
+
+    /// Request-scoped [`ServerRmaResponder`] pinned to the exact QP generation observed at RPC
+    /// dispatch time so late handlers can never issue DMA over a rebuilt QP (`ADR-0004`).
+    struct BoundRdmaRequestResponder {
+        core: Arc<RdmaDualPdServerCore>,
+        expected_peer_instance_id: u128,
+        domain: RdmaProtectionDomain,
+        qp: Arc<RcQueuePair>,
+        server_qp_gen: u64,
+        fenced: Arc<AtomicBool>,
+    }
+
+    impl BoundRdmaRequestResponder {
+        fn validate_bound_qp(&self, peer_instance_id: u128) -> Result<()> {
+            if peer_instance_id != self.expected_peer_instance_id {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "bound RDMA responder peer mismatch: expected {}, got {peer_instance_id}",
+                    self.expected_peer_instance_id
+                )));
+            }
+            if self.fenced.load(Ordering::Acquire) || !self.qp.is_rts() {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA QP generation {} for peer {peer_instance_id} is fenced or superseded",
+                    self.server_qp_gen
+                )));
+            }
+            let peers = self.core.peers.lock();
+            let still_current = peers.get(&peer_instance_id).is_some_and(|entry| {
+                entry.server_qp_gen == self.server_qp_gen
+                    && !entry.fenced.load(Ordering::Acquire)
+                    && entry.qp.is_rts()
+            });
+            if !still_current {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA QP generation {} for peer {peer_instance_id} is fenced or superseded",
+                    self.server_qp_gen
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl ServerRmaResponder for BoundRdmaRequestResponder {
+        fn rma_write_to_remote(
+            &self,
+            peer_instance_id: u128,
+            window: RmaWindowDesc,
+            offset: u32,
+            data: RmaWriteSource,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                self.validate_bound_qp(peer_instance_id)?;
+                self.core
+                    .exec_rma_write(
+                        self.domain,
+                        Arc::clone(&self.qp),
+                        Some(&self.fenced),
+                        window,
+                        offset,
+                        data,
+                    )
+                    .await
+            })
+        }
+
+        fn rma_write_zeros_to_remote(
+            &self,
+            peer_instance_id: u128,
+            window: RmaWindowDesc,
+            offset: u32,
+            len: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                self.validate_bound_qp(peer_instance_id)?;
+                self.core
+                    .exec_rma_write_zeros(
+                        self.domain,
+                        Arc::clone(&self.qp),
+                        Some(&self.fenced),
+                        window,
+                        offset,
+                        len,
+                    )
+                    .await
+            })
+        }
+
+        fn rma_read_into_pinned(
+            &self,
+            peer_instance_id: u128,
+            window: RmaWindowDesc,
+            offset: u32,
+            dst: FixedBufMut,
+            len: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<FixedBufMut>> + Send + '_>> {
+            Box::pin(async move {
+                self.validate_bound_qp(peer_instance_id)?;
+                self.core
+                    .exec_rma_read_into_pinned(
+                        self.domain,
+                        Arc::clone(&self.qp),
+                        Some(&self.fenced),
+                        window,
+                        offset,
+                        dst,
+                        len,
+                    )
+                    .await
+            })
+        }
+
+        fn rma_read_from_remote(
+            &self,
+            peer_instance_id: u128,
+            window: RmaWindowDesc,
+            offset: u32,
+            len: u32,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            Box::pin(async move {
+                self.validate_bound_qp(peer_instance_id)?;
+                self.core
+                    .exec_rma_read_from_remote(
+                        self.domain,
+                        Arc::clone(&self.qp),
+                        Some(&self.fenced),
+                        window,
+                        offset,
+                        len,
+                    )
+                    .await
+            })
+        }
+
+        fn has_peer_rdma(&self, peer_instance_id: u128) -> bool {
+            self.core.has_peer_rdma(peer_instance_id)
+        }
+
+        fn fence_peer_rdma(&self, peer_instance_id: u128) {
+            self.core.fence_peer_rdma_ordered(peer_instance_id, 0, 0);
+        }
+
+        fn fence_peer_rdma_ordered(
+            &self,
+            peer_instance_id: u128,
+            control_stream_id: u64,
+            frame_seq: u64,
+        ) {
+            self.core
+                .fence_peer_rdma_ordered(peer_instance_id, control_stream_id, frame_seq);
+        }
+
+        fn bind_request_responder(
+            &self,
+            peer_instance_id: u128,
+            _control_stream_id: u64,
+            _frame_seq: u64,
+        ) -> Result<Option<Arc<dyn ServerRmaResponder>>> {
+            self.validate_bound_qp(peer_instance_id)?;
+            Ok(Some(Arc::new(Self {
+                core: Arc::clone(&self.core),
+                expected_peer_instance_id: self.expected_peer_instance_id,
+                domain: self.domain,
+                qp: Arc::clone(&self.qp),
+                server_qp_gen: self.server_qp_gen,
+                fenced: Arc::clone(&self.fenced),
+            })))
+        }
+
+        fn on_peer_disconnected(&self, peer_instance_id: u128) {
+            self.core.on_peer_disconnected_stream(peer_instance_id, 0);
+        }
+
+        fn on_peer_disconnected_stream(&self, peer_instance_id: u128, max_stream_id: u64) {
+            self.core
+                .on_peer_disconnected_stream(peer_instance_id, max_stream_id);
+        }
+    }
+
+    /// Dual Protection Domain RDMA server bound on `zulufs-storage` (`ADR-0015`):
+    /// - **`Client-Facing PD`** (`RdmaMrRole::StorageServer`): `IBV_ACCESS_LOCAL_WRITE` only;
+    ///   never exports remote `rkey`s and rejects any client attempt to access `Peer-Cluster PD`
+    ///   keys at NIC hardware level (`IBV_WC_REM_ACCESS_ERR`).
+    /// - **`Peer-Cluster PD`** (`RdmaMrRole::StoragePeer`): `IBV_ACCESS_LOCAL_WRITE |
+    ///   IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE` bound exclusively to storage-to-storage
+    ///   Queue Pairs for zero-copy `CRAQ Chain` forwarding and peer hydration.
+    pub struct RdmaDualPdServer {
+        core: Arc<RdmaDualPdServerCore>,
     }
 
     impl Drop for RdmaDualPdServer {
@@ -668,12 +1437,17 @@ mod linux_impl {
             // Fence & drain ALL server QPs to `IBV_QPS_ERR -> drain -> IBV_QPS_RESET` BEFORE
             // dropping `client_dispatcher` / `peer_dispatcher`, retaining any unfenced QPs on the
             // dispatcher so `ibv_destroy_qp` executes strictly before freeing pinned buffers (`P0-6`)!
-            let active_peers: Vec<ServerRdmaPeer> =
-                self.peers.get_mut().drain().map(|(_, p)| p).collect();
+            let active_peers: Vec<ServerRdmaPeer> = {
+                let mut peers = self.core.peers.lock();
+                for p in peers.values() {
+                    p.mark_fenced();
+                }
+                peers.drain().map(|(_, p)| p).collect()
+            };
             for peer in active_peers {
                 let disp = match peer.domain {
-                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
-                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
+                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.core.client_dispatcher),
+                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.core.peer_dispatcher),
                 };
                 drain_server_peer_blocking(peer, disp, "RdmaDualPdServer shutting down");
             }
@@ -716,31 +1490,34 @@ mod linux_impl {
             let peer_dispatcher =
                 RdmaCqDispatcher::start(Arc::clone(&peer_ctx), "zulufs-rdma-peer-cq")?;
             Ok(Arc::new(Self {
-                pool: pool.clone(),
-                peers: Mutex::new(HashMap::new()),
-                last_fence_order: Mutex::new(HashMap::new()),
-                client_dispatcher,
-                peer_dispatcher,
-                client_zero_mr,
-                peer_zero_mr,
-                client_ctx,
-                peer_ctx,
-                server_instance_id,
-                next_psn: AtomicU64::new(1),
+                core: Arc::new(RdmaDualPdServerCore {
+                    pool: pool.clone(),
+                    peers: Mutex::new(HashMap::new()),
+                    last_fence_order: Mutex::new(HashMap::new()),
+                    client_dispatcher,
+                    peer_dispatcher,
+                    client_zero_mr,
+                    peer_zero_mr,
+                    client_ctx,
+                    peer_ctx,
+                    server_instance_id,
+                    next_psn: AtomicU64::new(1),
+                    next_server_qp_gen: AtomicU64::new(1),
+                }),
             }))
         }
 
         #[inline]
         pub fn client_facing_ctx(&self) -> &Arc<RdmaContext> {
-            &self.client_ctx
+            &self.core.client_ctx
         }
 
         #[inline]
         pub fn peer_cluster_ctx(&self) -> &Arc<RdmaContext> {
-            &self.peer_ctx
+            &self.core.peer_ctx
         }
 
-        /// Builds an outbound `Peer-Cluster PD` [`RdmaTransport`] sharing `self.peer_ctx` for
+        /// Builds an outbound `Peer-Cluster PD` [`RdmaTransport`] sharing `self.core.peer_ctx` for
         /// `Head -> Mid -> Tail` CRAQ forwarding and peer chunk hydration (`ADR-0015`).
         pub fn peer_cluster_transport(
             &self,
@@ -749,7 +1526,7 @@ mod linux_impl {
             rpc_timeout: Duration,
         ) -> Arc<RdmaTransport> {
             RdmaTransport::from_context(
-                Arc::clone(&self.peer_ctx),
+                Arc::clone(&self.core.peer_ctx),
                 RdmaProtectionDomain::PeerCluster,
                 Some(target_id),
                 peer_tcp,
@@ -771,7 +1548,8 @@ mod linux_impl {
         ) -> Result<Arc<dyn ExternalDmaRegion>> {
             // SAFETY: Forwarding caller's mapped lifetime invariant for `[base_ptr .. +len)`.
             let mr = unsafe {
-                self.client_ctx
+                self.core
+                    .client_ctx
                     .register_external_region(base_ptr, len, backing_owner)?
             };
             Ok(mr as Arc<dyn ExternalDmaRegion>)
@@ -787,18 +1565,18 @@ mod linux_impl {
             frame_seq: u64,
         ) -> Result<RdmaExchangeQpResp> {
             let ctx = match req.domain {
-                RdmaProtectionDomain::ClientFacing => &self.client_ctx,
-                RdmaProtectionDomain::PeerCluster => &self.peer_ctx,
+                RdmaProtectionDomain::ClientFacing => &self.core.client_ctx,
+                RdmaProtectionDomain::PeerCluster => &self.core.peer_ctx,
             };
-            let psn = (self.next_psn.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF) as u32;
+            let psn = (self.core.next_psn.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF) as u32;
             let label = EndpointAddr::from(format!("peer-{:032x}", req.peer_instance_id));
             let qp = Arc::new(RcQueuePair::create(Arc::clone(ctx), label, psn)?);
             qp.connect_to_rts(&req.connect_info)?;
             let local_info = qp.local_connect_info();
 
             let order = (control_stream_id, frame_seq);
-            let mut peers = self.peers.lock();
-            let fence_map = self.last_fence_order.lock();
+            let mut peers = self.core.peers.lock();
+            let fence_map = self.core.last_fence_order.lock();
             let superseded_by_fence = order != (0, 0)
                 && fence_map
                     .get(&req.peer_instance_id)
@@ -811,17 +1589,21 @@ mod linux_impl {
                 drop(fence_map);
                 drop(peers);
                 let disp = match req.domain {
-                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
-                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
+                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.core.client_dispatcher),
+                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.core.peer_dispatcher),
                 };
+                let stale = ServerRdmaPeer {
+                    domain: req.domain,
+                    qp,
+                    control_stream_id,
+                    exchange_frame_seq: frame_seq,
+                    server_qp_gen: 0,
+                    fenced: Arc::new(AtomicBool::new(true)),
+                    _qp_generation: req.qp_generation,
+                };
+                stale.mark_fenced();
                 spawn_drain_server_peer(
-                    ServerRdmaPeer {
-                        domain: req.domain,
-                        qp,
-                        control_stream_id,
-                        exchange_frame_seq: frame_seq,
-                        _qp_generation: req.qp_generation,
-                    },
+                    stale,
                     disp,
                     "discarded stale RdmaExchangeQp superseded by newer fence or handshake",
                     "zulufs-rdma-qp-stale",
@@ -831,6 +1613,7 @@ mod linux_impl {
                         .into(),
                 ));
             }
+            let server_qp_gen = self.core.next_server_qp_gen.fetch_add(1, Ordering::AcqRel);
             let prev = peers.insert(
                 req.peer_instance_id,
                 ServerRdmaPeer {
@@ -838,15 +1621,20 @@ mod linux_impl {
                     qp,
                     control_stream_id,
                     exchange_frame_seq: frame_seq,
+                    server_qp_gen,
+                    fenced: Arc::new(AtomicBool::new(false)),
                     _qp_generation: req.qp_generation,
                 },
             );
+            if let Some(ref old) = prev {
+                old.mark_fenced();
+            }
             drop(fence_map);
             drop(peers);
             if let Some(old) = prev {
                 let disp = match old.domain {
-                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
-                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
+                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.core.client_dispatcher),
+                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.core.peer_dispatcher),
                 };
                 spawn_drain_server_peer(
                     old,
@@ -857,28 +1645,10 @@ mod linux_impl {
             }
 
             Ok(RdmaExchangeQpResp {
-                server_instance_id: self.server_instance_id,
+                server_instance_id: self.core.server_instance_id,
                 domain: req.domain,
                 connect_info: local_info,
             })
-        }
-
-        fn lookup_peer(
-            &self,
-            peer_instance_id: u128,
-        ) -> Result<(RdmaProtectionDomain, Arc<RcQueuePair>)> {
-            let peers = self.peers.lock();
-            let entry = peers.get(&peer_instance_id).ok_or_else(|| {
-                ZulufsError::TransportClosed(format!(
-                    "no active RDMA QP registered for peer {peer_instance_id}"
-                ))
-            })?;
-            if !entry.qp.is_rts() {
-                return Err(ZulufsError::TransportClosed(format!(
-                    "RDMA QP for peer {peer_instance_id} is not in RTS"
-                )));
-            }
-            Ok((entry.domain, Arc::clone(&entry.qp)))
         }
     }
 
@@ -894,194 +1664,10 @@ mod linux_impl {
                 if data.is_empty() {
                     return Ok(());
                 }
-                let (domain, qp) = self.lookup_peer(peer_instance_id)?;
-                let (ctx, dispatcher) = match domain {
-                    RdmaProtectionDomain::ClientFacing => {
-                        (&self.client_ctx, &self.client_dispatcher)
-                    }
-                    RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
-                };
-
-                // Zero-copy fast paths: `PinnedPool` (registered on BOTH PDs!) and `External`
-                // with a hardware `lkey` registered on `ClientFacing`.
-                match data {
-                    RmaWriteSource::PinnedPool {
-                        buf,
-                        offset: src_off,
-                        len,
-                    } => {
-                        let len_u32 = u32::try_from(len).map_err(|_| {
-                            ZulufsError::InvalidArgument("RDMA write len exceeds u32".into())
-                        })?;
-                        let local_addr = (buf.as_ptr() as u64)
-                            .checked_add(src_off as u64)
-                            .ok_or_else(|| {
-                                ZulufsError::InvalidArgument("RDMA local_addr overflow".into())
-                            })?;
-                        let lkey = ctx.validated_lkey_for_range(
-                            usize::from(buf.super_region_id()),
-                            local_addr,
-                            len_u32,
-                        )?;
-                        let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                        let wr_id = dispatcher.alloc_wr_id();
-                        let (tx, rx) = oneshot::channel();
-                        dispatcher.insert_pending(
-                            wr_id,
-                            PendingWr {
-                                qpn: qp.qpn(),
-                                qp: Arc::downgrade(&qp),
-                                tx: Some(PendingWrTx::Write(tx)),
-                                buf: PendingWrBuf::Write(RmaWriteSource::PinnedPool {
-                                    buf,
-                                    offset: src_off,
-                                    len,
-                                }),
-                                _sq_permit: sq_permit,
-                                _cq_permit: cq_permit,
-                            },
-                        );
-                        // SAFETY: `buf` is owned inside `PendingWr` until its CQE or QP flush
-                        // completes, and `lkey` was bounds-validated against `ctx`'s MR table.
-                        let post_res = unsafe {
-                            post_rdma_write_with_lkey(
-                                &qp, wr_id, local_addr, lkey, len_u32, window, offset,
-                            )
-                        };
-                        if let Err(err) = post_res {
-                            let _ = dispatcher.remove_pending(wr_id);
-                            return Err(err);
-                        }
-                        rx.await.map_err(|_| {
-                            ZulufsError::TransportClosed(
-                                "RDMA write completion channel dropped".into(),
-                            )
-                        })?
-                    }
-                    RmaWriteSource::External(slice)
-                        if domain == RdmaProtectionDomain::ClientFacing
-                            && slice.rdma_lkey().is_some() =>
-                    {
-                        let len_u32 = u32::try_from(slice.len()).map_err(|_| {
-                            ZulufsError::InvalidArgument("RDMA external write exceeds u32".into())
-                        })?;
-                        let local_addr = slice.iova();
-                        let lkey = slice.rdma_lkey().expect("checked is_some");
-                        let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                        let wr_id = dispatcher.alloc_wr_id();
-                        let (tx, rx) = oneshot::channel();
-                        dispatcher.insert_pending(
-                            wr_id,
-                            PendingWr {
-                                qpn: qp.qpn(),
-                                qp: Arc::downgrade(&qp),
-                                tx: Some(PendingWrTx::Write(tx)),
-                                buf: PendingWrBuf::Write(RmaWriteSource::External(slice)),
-                                _sq_permit: sq_permit,
-                                _cq_permit: cq_permit,
-                            },
-                        );
-                        // SAFETY: `slice` pins its `RegisteredExternalMr` + backing memory inside
-                        // `PendingWr` until CQE completion or QP flush.
-                        let post_res = unsafe {
-                            post_rdma_write_with_lkey(
-                                &qp, wr_id, local_addr, lkey, len_u32, window, offset,
-                            )
-                        };
-                        if let Err(err) = post_res {
-                            let _ = dispatcher.remove_pending(wr_id);
-                            return Err(err);
-                        }
-                        rx.await.map_err(|_| {
-                            ZulufsError::TransportClosed(
-                                "RDMA write completion channel dropped".into(),
-                            )
-                        })?
-                    }
-                    other => {
-                        // Validate total window bounds BEFORE allocating staging buffers.
-                        let total = other.len();
-                        let total_u32 = u32::try_from(total).map_err(|_| {
-                            ZulufsError::InvalidArgument("RDMA write len exceeds u32".into())
-                        })?;
-                        let write_end = offset.checked_add(total_u32).ok_or_else(|| {
-                            ZulufsError::InvalidArgument("RDMA remote offset overflow".into())
-                        })?;
-                        if write_end > window.len {
-                            return Err(ZulufsError::InvalidArgument(format!(
-                                "RDMA staged write out of bounds: {write_end} > {}",
-                                window.len
-                            )));
-                        }
-                        // Stage small `Inline(Bytes)` or unregistered external data into
-                        // `AlignedBufferPool` in `<= 2 MiB` steps and post zero-copy from the pool MR.
-                        let mut sent = 0usize;
-                        while sent < total {
-                            let step = (total - sent).min(SUBBLOCK_SIZE_BYTES);
-                            let mut staged = self
-                                .pool
-                                .alloc(HopChannel::ReadStaging, BufClass::for_len(step)?)?;
-                            match &other {
-                                RmaWriteSource::Inline(b) => {
-                                    staged[..step].copy_from_slice(&b[sent..sent + step]);
-                                }
-                                RmaWriteSource::External(s) => {
-                                    s.read_volatile_into(sent, &mut staged[..step])?;
-                                }
-                                RmaWriteSource::PinnedPool { .. } => unreachable!(),
-                            }
-                            let frozen = staged.freeze_len(step)?;
-                            let local_addr = frozen.as_ptr() as u64;
-                            let step_u32 = step as u32;
-                            let sent_u32 = u32::try_from(sent).map_err(|_| {
-                                ZulufsError::InvalidArgument("RDMA write sent exceeds u32".into())
-                            })?;
-                            let remote_off = offset.checked_add(sent_u32).ok_or_else(|| {
-                                ZulufsError::InvalidArgument("RDMA remote offset overflow".into())
-                            })?;
-                            let lkey = ctx.validated_lkey_for_range(
-                                usize::from(frozen.super_region_id()),
-                                local_addr,
-                                step_u32,
-                            )?;
-                            let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                            let wr_id = dispatcher.alloc_wr_id();
-                            let (tx, rx) = oneshot::channel();
-                            dispatcher.insert_pending(
-                                wr_id,
-                                PendingWr {
-                                    qpn: qp.qpn(),
-                                    qp: Arc::downgrade(&qp),
-                                    tx: Some(PendingWrTx::Write(tx)),
-                                    buf: PendingWrBuf::Write(RmaWriteSource::PinnedPool {
-                                        buf: frozen,
-                                        offset: 0,
-                                        len: step,
-                                    }),
-                                    _sq_permit: sq_permit,
-                                    _cq_permit: cq_permit,
-                                },
-                            );
-                            // SAFETY: `frozen` stays pinned inside `PendingWr` until CQE / QP flush.
-                            let post_res = unsafe {
-                                post_rdma_write_with_lkey(
-                                    &qp, wr_id, local_addr, lkey, step_u32, window, remote_off,
-                                )
-                            };
-                            if let Err(err) = post_res {
-                                let _ = dispatcher.remove_pending(wr_id);
-                                return Err(err);
-                            }
-                            rx.await.map_err(|_| {
-                                ZulufsError::TransportClosed(
-                                    "RDMA staged write completion channel dropped".into(),
-                                )
-                            })??;
-                            sent += step;
-                        }
-                        Ok(())
-                    }
-                }
+                let (domain, qp, fenced) = self.core.lookup_peer(peer_instance_id)?;
+                self.core
+                    .exec_rma_write(domain, qp, Some(&fenced), window, offset, data)
+                    .await
             })
         }
 
@@ -1096,75 +1682,10 @@ mod linux_impl {
                 if len == 0 {
                     return Ok(());
                 }
-                let write_end = offset.checked_add(len).ok_or_else(|| {
-                    ZulufsError::InvalidArgument("RDMA zero-fill offset overflow".into())
-                })?;
-                if write_end > window.len {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "RDMA zero-fill out of bounds: {write_end} > {}",
-                        window.len
-                    )));
-                }
-                let (domain, qp) = self.lookup_peer(peer_instance_id)?;
-                let (zero_mr, dispatcher) = match domain {
-                    RdmaProtectionDomain::ClientFacing => {
-                        (&self.client_zero_mr, &self.client_dispatcher)
-                    }
-                    RdmaProtectionDomain::PeerCluster => {
-                        (&self.peer_zero_mr, &self.peer_dispatcher)
-                    }
-                };
-                let lkey = zero_mr.lkey();
-                let local_addr = zero_mr.base_ptr() as u64;
-                let mut rem = len as usize;
-                let mut cur_off = offset;
-                while rem > 0 {
-                    let step = rem.min(SUBBLOCK_SIZE_BYTES);
-                    let zero_slice = ExternalRmaSlice::new(
-                        Arc::clone(zero_mr) as Arc<dyn ExternalDmaRegion>,
-                        0,
-                        step,
-                        None,
-                    )?;
-                    let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                    let wr_id = dispatcher.alloc_wr_id();
-                    let (tx, rx) = oneshot::channel();
-                    dispatcher.insert_pending(
-                        wr_id,
-                        PendingWr {
-                            qpn: qp.qpn(),
-                            qp: Arc::downgrade(&qp),
-                            tx: Some(PendingWrTx::Write(tx)),
-                            buf: PendingWrBuf::Write(RmaWriteSource::External(zero_slice)),
-                            _sq_permit: sq_permit,
-                            _cq_permit: cq_permit,
-                        },
-                    );
-                    // SAFETY: `zero_mr` is pinned inside `PendingWr` until CQE / QP flush.
-                    let post_res = unsafe {
-                        post_rdma_write_with_lkey(
-                            &qp,
-                            wr_id,
-                            local_addr,
-                            lkey,
-                            step as u32,
-                            window,
-                            cur_off,
-                        )
-                    };
-                    if let Err(err) = post_res {
-                        let _ = dispatcher.remove_pending(wr_id);
-                        return Err(err);
-                    }
-                    rx.await.map_err(|_| {
-                        ZulufsError::TransportClosed(
-                            "RDMA zero-fill completion channel dropped".into(),
-                        )
-                    })??;
-                    cur_off = cur_off.saturating_add(step as u32);
-                    rem -= step;
-                }
-                Ok(())
+                let (domain, qp, fenced) = self.core.lookup_peer(peer_instance_id)?;
+                self.core
+                    .exec_rma_write_zeros(domain, qp, Some(&fenced), window, offset, len)
+                    .await
             })
         }
 
@@ -1173,58 +1694,17 @@ mod linux_impl {
             peer_instance_id: u128,
             window: RmaWindowDesc,
             offset: u32,
-            mut dst: FixedBufMut,
+            dst: FixedBufMut,
             len: u32,
         ) -> Pin<Box<dyn Future<Output = Result<FixedBufMut>> + Send + '_>> {
             Box::pin(async move {
                 if len == 0 {
                     return Ok(dst);
                 }
-                if (len as usize) > dst.len() {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "rma_read_into_pinned len {len} exceeds FixedBufMut len {}",
-                        dst.len()
-                    )));
-                }
-                let (domain, qp) = self.lookup_peer(peer_instance_id)?;
-                let (ctx, dispatcher) = match domain {
-                    RdmaProtectionDomain::ClientFacing => {
-                        (&self.client_ctx, &self.client_dispatcher)
-                    }
-                    RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
-                };
-                let local_addr = dst.as_mut_ptr() as u64;
-                let lkey = ctx.validated_lkey_for_range(
-                    usize::from(dst.super_region_id()),
-                    local_addr,
-                    len,
-                )?;
-                let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                let wr_id = dispatcher.alloc_wr_id();
-                let (tx, rx) = oneshot::channel();
-                dispatcher.insert_pending(
-                    wr_id,
-                    PendingWr {
-                        qpn: qp.qpn(),
-                        qp: Arc::downgrade(&qp),
-                        tx: Some(PendingWrTx::ReadPinned(tx)),
-                        buf: PendingWrBuf::Read(dst),
-                        _sq_permit: sq_permit,
-                        _cq_permit: cq_permit,
-                    },
-                );
-                // SAFETY: `dst` is moved into `PendingWr` and remains exclusively pinned until
-                // CQE completion or QP flush.
-                let post_res = unsafe {
-                    post_rdma_read_with_lkey(&qp, wr_id, local_addr, lkey, len, window, offset)
-                };
-                if let Err(err) = post_res {
-                    let _ = dispatcher.remove_pending(wr_id);
-                    return Err(err);
-                }
-                rx.await.map_err(|_| {
-                    ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
-                })?
+                let (domain, qp, fenced) = self.core.lookup_peer(peer_instance_id)?;
+                self.core
+                    .exec_rma_read_into_pinned(domain, qp, Some(&fenced), window, offset, dst, len)
+                    .await
             })
         }
 
@@ -1239,123 +1719,19 @@ mod linux_impl {
                 if len == 0 {
                     return Ok(Bytes::new());
                 }
-                let read_end = offset.checked_add(len).ok_or_else(|| {
-                    ZulufsError::InvalidArgument("RDMA read remote offset overflow".into())
-                })?;
-                if read_end > window.len {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "RDMA read out of bounds: {read_end} > {}",
-                        window.len
-                    )));
-                }
-                let (domain, qp) = self.lookup_peer(peer_instance_id)?;
-                let (ctx, dispatcher) = match domain {
-                    RdmaProtectionDomain::ClientFacing => {
-                        (&self.client_ctx, &self.client_dispatcher)
-                    }
-                    RdmaProtectionDomain::PeerCluster => (&self.peer_ctx, &self.peer_dispatcher),
-                };
-                if (len as usize) <= SUBBLOCK_SIZE_BYTES {
-                    let mut dst = self
-                        .pool
-                        .alloc(HopChannel::ClientHop1, BufClass::for_len(len as usize)?)?;
-                    let local_addr = dst.as_mut_ptr() as u64;
-                    let lkey = ctx.validated_lkey_for_range(
-                        usize::from(dst.super_region_id()),
-                        local_addr,
-                        len,
-                    )?;
-                    let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                    let wr_id = dispatcher.alloc_wr_id();
-                    let (tx, rx) = oneshot::channel();
-                    dispatcher.insert_pending(
-                        wr_id,
-                        PendingWr {
-                            qpn: qp.qpn(),
-                            qp: Arc::downgrade(&qp),
-                            tx: Some(PendingWrTx::ReadBytes {
-                                len: len as usize,
-                                tx,
-                            }),
-                            buf: PendingWrBuf::Read(dst),
-                            _sq_permit: sq_permit,
-                            _cq_permit: cq_permit,
-                        },
-                    );
-                    // SAFETY: `dst` is owned inside `PendingWr` until CQE completion or QP flush.
-                    let post_res = unsafe {
-                        post_rdma_read_with_lkey(&qp, wr_id, local_addr, lkey, len, window, offset)
-                    };
-                    if let Err(err) = post_res {
-                        let _ = dispatcher.remove_pending(wr_id);
-                        return Err(err);
-                    }
-                    return rx.await.map_err(|_| {
-                        ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
-                    })?;
-                }
-
-                // Multi-step pull for `len > 2 MiB` bounded to `<= SUBBLOCK_SIZE_BYTES` pool pages.
-                let mut out = Vec::with_capacity(len as usize);
-                let mut done = 0u32;
-                while done < len {
-                    let step = (len - done).min(SUBBLOCK_SIZE_BYTES as u32);
-                    let remote_off = offset.checked_add(done).ok_or_else(|| {
-                        ZulufsError::InvalidArgument("RDMA read remote offset overflow".into())
-                    })?;
-                    let mut dst = self
-                        .pool
-                        .alloc(HopChannel::ClientHop1, BufClass::for_len(step as usize)?)?;
-                    let local_addr = dst.as_mut_ptr() as u64;
-                    let lkey = ctx.validated_lkey_for_range(
-                        usize::from(dst.super_region_id()),
-                        local_addr,
-                        step,
-                    )?;
-                    let (sq_permit, cq_permit) = dispatcher.acquire_permits(&qp).await?;
-                    let wr_id = dispatcher.alloc_wr_id();
-                    let (tx, rx) = oneshot::channel();
-                    dispatcher.insert_pending(
-                        wr_id,
-                        PendingWr {
-                            qpn: qp.qpn(),
-                            qp: Arc::downgrade(&qp),
-                            tx: Some(PendingWrTx::ReadPinned(tx)),
-                            buf: PendingWrBuf::Read(dst),
-                            _sq_permit: sq_permit,
-                            _cq_permit: cq_permit,
-                        },
-                    );
-                    // SAFETY: `dst` is owned inside `PendingWr` until CQE completion or QP flush.
-                    let post_res = unsafe {
-                        post_rdma_read_with_lkey(
-                            &qp, wr_id, local_addr, lkey, step, window, remote_off,
-                        )
-                    };
-                    if let Err(err) = post_res {
-                        let _ = dispatcher.remove_pending(wr_id);
-                        return Err(err);
-                    }
-                    let filled = rx.await.map_err(|_| {
-                        ZulufsError::TransportClosed("RDMA read completion channel dropped".into())
-                    })??;
-                    out.extend_from_slice(&filled[..step as usize]);
-                    done = done.saturating_add(step);
-                }
-                Ok(Bytes::from(out))
+                let (domain, qp, fenced) = self.core.lookup_peer(peer_instance_id)?;
+                self.core
+                    .exec_rma_read_from_remote(domain, qp, Some(&fenced), window, offset, len)
+                    .await
             })
         }
 
         fn has_peer_rdma(&self, peer_instance_id: u128) -> bool {
-            // Return `true` for ANY peer registered via `RdmaExchangeQp` until `fence_peer_rdma`
-            // clears it on `WIRE_FLAG_TCP_FALLBACK`, so a dead (`!is_rts()`) RDMA QP surfaces
-            // `TransportClosed` to trigger clean `< 500 ms` client failover rather than leaking
-            // hardware `ibv_mr->rkey`s into a stale TCP `BulkData` lane!
-            self.peers.lock().contains_key(&peer_instance_id)
+            self.core.has_peer_rdma(peer_instance_id)
         }
 
         fn fence_peer_rdma(&self, peer_instance_id: u128) {
-            self.fence_peer_rdma_ordered(peer_instance_id, 0, 0);
+            self.core.fence_peer_rdma_ordered(peer_instance_id, 0, 0);
         }
 
         fn fence_peer_rdma_ordered(
@@ -1364,75 +1740,65 @@ mod linux_impl {
             control_stream_id: u64,
             frame_seq: u64,
         ) {
+            self.core
+                .fence_peer_rdma_ordered(peer_instance_id, control_stream_id, frame_seq);
+        }
+
+        fn bind_request_responder(
+            &self,
+            peer_instance_id: u128,
+            control_stream_id: u64,
+            frame_seq: u64,
+        ) -> Result<Option<Arc<dyn ServerRmaResponder>>> {
             let order = (control_stream_id, frame_seq);
-            let removed = {
-                let mut peers = self.peers.lock();
-                if order != (0, 0) {
-                    let mut fence_map = self.last_fence_order.lock();
-                    let entry = fence_map.entry(peer_instance_id).or_insert((0, 0));
-                    if order > *entry {
-                        *entry = order;
-                    }
-                }
-                let should_fence = peers.get(&peer_instance_id).is_some_and(|p| {
-                    order == (0, 0) || (p.control_stream_id, p.exchange_frame_seq) < order
-                });
-                if should_fence {
-                    peers.remove(&peer_instance_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(peer) = removed {
-                let disp = match peer.domain {
-                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
-                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
-                };
-                spawn_drain_server_peer(
-                    peer,
-                    disp,
-                    "fenced by TCP fallback",
-                    "zulufs-rdma-qp-fence",
-                );
+            let peers = self.core.peers.lock();
+            let fence_map = self.core.last_fence_order.lock();
+            if order != (0, 0)
+                && fence_map
+                    .get(&peer_instance_id)
+                    .is_some_and(|&fenced| order < fenced)
+            {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA RPC for peer {peer_instance_id} superseded by newer TCP fallback fence"
+                )));
             }
+            let entry = peers.get(&peer_instance_id).ok_or_else(|| {
+                ZulufsError::TransportClosed(format!(
+                    "no active RDMA QP registered for peer {peer_instance_id}"
+                ))
+            })?;
+            if entry.fenced.load(Ordering::Acquire) || !entry.qp.is_rts() {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA QP for peer {peer_instance_id} is not in RTS"
+                )));
+            }
+            if control_stream_id != 0
+                && entry.control_stream_id != 0
+                && (entry.control_stream_id != control_stream_id
+                    || (frame_seq != 0 && frame_seq < entry.exchange_frame_seq))
+            {
+                return Err(ZulufsError::TransportClosed(format!(
+                    "RDMA RPC stream/seq ({control_stream_id}, {frame_seq}) does not match active QP ({}, {}) for peer {peer_instance_id}",
+                    entry.control_stream_id, entry.exchange_frame_seq
+                )));
+            }
+            Ok(Some(Arc::new(BoundRdmaRequestResponder {
+                core: Arc::clone(&self.core),
+                expected_peer_instance_id: peer_instance_id,
+                domain: entry.domain,
+                qp: Arc::clone(&entry.qp),
+                server_qp_gen: entry.server_qp_gen,
+                fenced: Arc::clone(&entry.fenced),
+            })))
         }
 
         fn on_peer_disconnected(&self, peer_instance_id: u128) {
-            self.on_peer_disconnected_stream(peer_instance_id, 0);
+            self.core.on_peer_disconnected_stream(peer_instance_id, 0);
         }
 
         fn on_peer_disconnected_stream(&self, peer_instance_id: u128, max_stream_id: u64) {
-            let removed = {
-                let mut peers = self.peers.lock();
-                let mut fence_map = self.last_fence_order.lock();
-                if max_stream_id == 0
-                    || fence_map
-                        .get(&peer_instance_id)
-                        .is_some_and(|(sid, _)| *sid <= max_stream_id)
-                {
-                    fence_map.remove(&peer_instance_id);
-                }
-                let should_remove = peers
-                    .get(&peer_instance_id)
-                    .is_some_and(|p| max_stream_id == 0 || p.control_stream_id <= max_stream_id);
-                if should_remove {
-                    peers.remove(&peer_instance_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(peer) = removed {
-                let disp = match peer.domain {
-                    RdmaProtectionDomain::ClientFacing => Arc::clone(&self.client_dispatcher),
-                    RdmaProtectionDomain::PeerCluster => Arc::clone(&self.peer_dispatcher),
-                };
-                spawn_drain_server_peer(
-                    peer,
-                    disp,
-                    "peer disconnected from Control lane",
-                    "zulufs-rdma-qp-disc",
-                );
-            }
+            self.core
+                .on_peer_disconnected_stream(peer_instance_id, max_stream_id);
         }
     }
 }
