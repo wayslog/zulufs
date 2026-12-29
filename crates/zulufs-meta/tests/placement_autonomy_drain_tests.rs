@@ -1102,3 +1102,294 @@ async fn restarted_draining_member_is_fenced_without_lease_renewal_and_drain_wai
     );
     srv.shutdown().await;
 }
+
+#[test]
+fn draining_or_fencing_4a_4b_learner_clears_stages_queues_purges_and_survives_undrain() {
+    let fsm = PlacementFsm::new(PlacementConfig {
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    });
+    for i in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(i, i, i as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+
+    // 1. Evict `T3` via `ReportFatalIo`, then poll as `T4` so `T4` becomes `4a` learner on `ChainId(1..=3)`.
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ReportFatalIo(ReportFatalIoReq {
+            target_id: TargetId(3),
+            boot_instance_id: 1,
+            errno_code: 5,
+            reason: "EIO".into(),
+        }),
+        2_000,
+    )
+    .unwrap();
+    let poll_t4_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            2_500,
+        )
+        .unwrap();
+    let poll_t4: PollHealingTasksResp = zulufs_common::decode_compact(&poll_t4_raw).unwrap();
+    assert_eq!(poll_t4.tasks.len(), 3);
+
+    // Advance `ChainId(1)` on `T4` to `4b. TailSyncing` while `ChainId(2..=3)` remain in `4a`.
+    let cp_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                chain_id: ChainId(1),
+                target_id: TargetId(4),
+                residual_delta_bytes: 0,
+            }),
+            2_800,
+        )
+        .unwrap();
+    let cp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
+    assert!(cp.attached);
+    let ep_before_drain = cp.chain_table.chains[&ChainId(1)].chain_epoch;
+
+    // Add spare `T5`, then drain `T4` while it is acting as `4b` `tail_learner` on `ChainId(1)`
+    // and `4a` learner on `ChainId(2..=3)`!
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(reg_req(5, 5, 5, 1)), 2_900)
+        .unwrap();
+    let drain_t4_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+                target_id: TargetId(4),
+                force: false,
+            }),
+            3_000,
+        )
+        .unwrap();
+    let drain_t4: TargetDrainStatusResp = zulufs_common::decode_compact(&drain_t4_raw).unwrap();
+    assert_eq!(drain_t4.phase, TargetDrainPhase::Completed);
+
+    let st_after_drain = fsm.snapshot_state();
+    assert_eq!(
+        st_after_drain.chain_table.chains[&ChainId(1)].tail_learner,
+        None,
+        "draining 4b learner must detach tail_learner"
+    );
+    assert!(
+        st_after_drain.chain_table.chains[&ChainId(1)].chain_epoch > ep_before_drain,
+        "detaching draining 4b tail_learner must bump ChainEpoch"
+    );
+    for raw_cid in 1..=3u32 {
+        let cid = ChainId(raw_cid);
+        assert_eq!(
+            st_after_drain.fault.chain_stage(cid, TargetId(4)),
+            None,
+            "draining learner T4 must clear recovery stage on {cid:?}"
+        );
+        assert!(
+            st_after_drain.ext.has_pending_purge(TargetId(4), cid),
+            "draining learner T4 must queue pending_purge on {cid:?} before discarding healing plan"
+        );
+        assert_eq!(
+            st_after_drain.ext.healing_plans[&raw_cid].learner_target,
+            TargetId(5),
+            "another healthy spare T5 must immediately take over rebuilding {cid:?}"
+        );
+    }
+
+    // 3. Undrain `T4` BEFORE `T5` finishes rebuilding `ChainId(1..=3)`:
+    //    `T4` re-enters `HealthyActive` with zero stale stages, and its `pending_purges` remain intact
+    //    (waiting until `ChainId(1..=3)` are restored to full `RF = 3` before emitting `PurgeRetiredChain`).
+    let undrain_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CancelTargetDrain(CancelTargetDrainReq {
+                target_id: TargetId(4),
+            }),
+            3_200,
+        )
+        .unwrap();
+    let undrain_resp: TargetDrainStatusResp = zulufs_common::decode_compact(&undrain_raw).unwrap();
+    assert_eq!(undrain_resp.phase, TargetDrainPhase::NotDraining);
+    assert_eq!(
+        fsm.snapshot_state().chain_table.targets[&TargetId(4)].state,
+        TargetState::HealthyActive
+    );
+
+    let pre_rf_poll_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            3_300,
+        )
+        .unwrap();
+    let pre_rf_poll: PollHealingTasksResp =
+        zulufs_common::decode_compact(&pre_rf_poll_raw).unwrap();
+    assert!(
+        pre_rf_poll.tasks.is_empty(),
+        "PurgeRetiredChain must wait until T5 restores chains to full RF=3"
+    );
+
+    // 4. `T5` completes `4a -> 4b -> PromoteTailLearner` on `ChainId(1..=3)`:
+    //    Now `PollHealingTasks(T4)` MUST emit `PurgeRetiredChain` for all 3 retired learner chains!
+    for raw_cid in 1..=3u32 {
+        let cid = ChainId(raw_cid);
+        let cp5_raw = fsm
+            .apply_cmd_for_test(
+                PlacementCmd::CompleteProbation(CompleteProbationReq {
+                    chain_id: cid,
+                    target_id: TargetId(5),
+                    residual_delta_bytes: 0,
+                }),
+                4_000 + u64::from(raw_cid) * 10,
+            )
+            .unwrap();
+        let cp5: CompleteProbationResp = zulufs_common::decode_compact(&cp5_raw).unwrap();
+        assert!(cp5.attached);
+        let ep5 = cp5.chain_table.chains[&cid].chain_epoch;
+        fsm.apply_cmd_for_test(
+            PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+                chain_id: cid,
+                replace_member: TargetId(3),
+                expected_chain_epoch: Some(ep5),
+            }),
+            4_005 + u64::from(raw_cid) * 10,
+        )
+        .unwrap();
+    }
+
+    let purge_poll_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            4_500,
+        )
+        .unwrap();
+    let purge_poll: PollHealingTasksResp = zulufs_common::decode_compact(&purge_poll_raw).unwrap();
+    let mut purge_cids: Vec<ChainId> = purge_poll
+        .tasks
+        .iter()
+        .filter_map(|t| match t {
+            HealingTask::PurgeRetiredChain { chain_id, .. } => Some(*chain_id),
+            _ => None,
+        })
+        .collect();
+    purge_cids.sort_by_key(|c| c.0);
+    assert_eq!(
+        purge_cids,
+        vec![ChainId(1), ChainId(2), ChainId(3)],
+        "undrained T4 must receive PurgeRetiredChain for every discarded 4a/4b learner chain once RF=3 is restored"
+    );
+
+    // Acknowledge purges -> `pending_purges` cleared cleanly.
+    let ack_poll_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(4),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: vec![ChainId(1), ChainId(2), ChainId(3)],
+            }),
+            4_600,
+        )
+        .unwrap();
+    let ack_poll: PollHealingTasksResp = zulufs_common::decode_compact(&ack_poll_raw).unwrap();
+    assert!(ack_poll.tasks.is_empty());
+
+    // 5. Verify a bounced original member (`T1` on `ChainId(1)`) suffering a second `TransientSuspect`
+    //    blip while in `CatchUp4a` preserves its `CatchUp4a` stage and resumes catch-up on recovery!
+    fsm.apply_cmd_for_test(
+        PlacementCmd::FenceExpiredTargets {
+            target_ids: vec![TargetId(1)],
+        },
+        5_000,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(
+        PlacementCmd::UpdateTargetCapacity {
+            target_id: TargetId(1),
+            boot_instance_id: 1,
+            free_bytes: 800_000_000_000,
+            total_bytes: 1_000_000_000_000,
+        },
+        5_200,
+    )
+    .unwrap();
+    let _ = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(1),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            5_300,
+        )
+        .unwrap();
+    // Second transient blip on `T1` while `T1` has an active `CatchUp4a` healing plan, followed by
+    // reconciliation from peer `T2` while `T1` is `TransientSuspect`:
+    fsm.apply_cmd_for_test(
+        PlacementCmd::FenceExpiredTargets {
+            target_ids: vec![TargetId(1)],
+        },
+        5_500,
+    )
+    .unwrap();
+    let _ = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(2),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            5_600,
+        )
+        .unwrap();
+    // `T1` returns within 10 minutes -> must resume `RunCatchUp4a` on `ChainId(1..=3)`!
+    fsm.apply_cmd_for_test(
+        PlacementCmd::UpdateTargetCapacity {
+            target_id: TargetId(1),
+            boot_instance_id: 1,
+            free_bytes: 800_000_000_000,
+            total_bytes: 1_000_000_000_000,
+        },
+        5_800,
+    )
+    .unwrap();
+    let resume_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+                target_id: TargetId(1),
+                boot_instance_id: 1,
+                progress_reports: Vec::new(),
+                delta_reports: Vec::new(),
+                purged_chains: Vec::new(),
+            }),
+            6_000,
+        )
+        .unwrap();
+    let resume_poll: PollHealingTasksResp = zulufs_common::decode_compact(&resume_raw).unwrap();
+    assert_eq!(
+        resume_poll.tasks.len(),
+        3,
+        "bounced member T1 recovering from second transient blip must resume CatchUp4a on all 3 chains"
+    );
+}

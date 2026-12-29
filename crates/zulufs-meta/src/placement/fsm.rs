@@ -482,6 +482,7 @@ impl PlacementFsm {
                     && info.state != TargetState::EvictedRebuilding
                     && check_min_in_ratio(&active_fleet, req.target_id, &fcfg)
                 {
+                    let rf = self.config.replication_factor.max(1);
                     let mut affected_cids: Vec<ChainId> = st
                         .chain_table
                         .chains
@@ -489,10 +490,54 @@ impl PlacementFsm {
                         .filter(|c| c.members.contains(&req.target_id))
                         .map(|c| c.chain_id)
                         .collect();
-                    for (&raw_cid, m) in &st.fault.chain_stages {
-                        let cid = ChainId(raw_cid);
-                        if m.contains_key(&req.target_id.0) && !affected_cids.contains(&cid) {
-                            affected_cids.push(cid);
+                    let mut spare_learner_cids: Vec<ChainId> = Vec::new();
+                    for (&cid, chain) in &st.chain_table.chains {
+                        if chain.members.contains(&req.target_id) {
+                            continue;
+                        }
+                        let plan_for_target = st
+                            .ext
+                            .healing_plans
+                            .get(&cid.0)
+                            .filter(|p| p.learner_target == req.target_id);
+                        let has_stage = st
+                            .fault
+                            .chain_stages
+                            .get(&cid.0)
+                            .is_some_and(|m| m.contains_key(&req.target_id.0));
+                        let is_tail = chain.tail_learner == Some(req.target_id);
+                        let is_standby = st
+                            .fault
+                            .chain_pivots
+                            .get(&cid.0)
+                            .is_some_and(|pv| pv.standby_replacement == Some(req.target_id));
+                        if let Some(plan) = plan_for_target {
+                            if plan.replace_member == req.target_id && chain.members.len() < rf {
+                                affected_cids.push(cid);
+                            } else {
+                                spare_learner_cids.push(cid);
+                            }
+                        } else if has_stage || is_tail || is_standby {
+                            let other_missing =
+                                st.ext.evicted_missing.get(&cid.0).is_some_and(|v| {
+                                    v.iter()
+                                        .any(|&t| t != req.target_id && !chain.members.contains(&t))
+                                }) || st.fault.chain_stages.get(&cid.0).is_some_and(|m| {
+                                    m.keys().any(|&raw_t| {
+                                        let t = TargetId(raw_t);
+                                        t != req.target_id && !chain.members.contains(&t)
+                                    })
+                                });
+                            if has_stage
+                                && !is_standby
+                                && chain.members.len() < rf
+                                && !st.ext.healing_plans.contains_key(&cid.0)
+                                && !other_missing
+                            {
+                                affected_cids.push(cid);
+                            } else {
+                                spare_learner_cids.push(cid);
+                            }
                         }
                     }
                     if let Some(tmut) = st.chain_table.targets.get_mut(&req.target_id) {
@@ -505,10 +550,28 @@ impl PlacementFsm {
                         .entry(req.target_id.0)
                         .or_default()
                         .soak_healthy_since_ms = None;
+                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                    let min_safe_ep = st.chain_table.table_epoch;
                     for cid in affected_cids {
                         st.ext.record_evicted_from_chain(cid, req.target_id);
                     }
-                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                    for cid in spare_learner_cids {
+                        if st
+                            .ext
+                            .healing_plans
+                            .get(&cid.0)
+                            .is_some_and(|p| p.learner_target == req.target_id)
+                        {
+                            st.ext.healing_plans.remove(&cid.0);
+                        }
+                        st.fault.remove_chain_stage(cid, req.target_id);
+                        if let Some(pv) = st.fault.chain_pivots.get_mut(&cid.0)
+                            && pv.standby_replacement == Some(req.target_id)
+                        {
+                            pv.standby_replacement = None;
+                        }
+                        st.ext.queue_pending_purge(req.target_id, cid, min_safe_ep);
+                    }
                     fenced = true;
                 }
                 let resp = ReportFatalIoResp {
@@ -996,27 +1059,90 @@ impl PlacementFsm {
             }
             PlacementCmd::DecommissionTarget(req) => {
                 if st.chain_table.targets.contains_key(&req.target_id) {
-                    let affected: Vec<ChainId> = st
+                    let rf = self.config.replication_factor.max(1);
+                    let mut evicted_member_cids: Vec<ChainId> = st
                         .chain_table
                         .chains
                         .values()
                         .filter(|c| c.members.contains(&req.target_id))
                         .map(|c| c.chain_id)
                         .collect();
+                    let mut all_purge_cids: Vec<ChainId> = evicted_member_cids.clone();
+                    for (&cid, chain) in &st.chain_table.chains {
+                        if chain.members.contains(&req.target_id) {
+                            continue;
+                        }
+                        let plan_for_target = st
+                            .ext
+                            .healing_plans
+                            .get(&cid.0)
+                            .filter(|p| p.learner_target == req.target_id);
+                        let has_stage = st
+                            .fault
+                            .chain_stages
+                            .get(&cid.0)
+                            .is_some_and(|m| m.contains_key(&req.target_id.0));
+                        let is_tail = chain.tail_learner == Some(req.target_id);
+                        let is_standby = st
+                            .fault
+                            .chain_pivots
+                            .get(&cid.0)
+                            .is_some_and(|pv| pv.standby_replacement == Some(req.target_id));
+                        if plan_for_target.is_some() || has_stage || is_tail || is_standby {
+                            all_purge_cids.push(cid);
+                            let other_missing =
+                                st.ext.evicted_missing.get(&cid.0).is_some_and(|v| {
+                                    v.iter()
+                                        .any(|&t| t != req.target_id && !chain.members.contains(&t))
+                                }) || st.fault.chain_stages.get(&cid.0).is_some_and(|m| {
+                                    m.keys().any(|&raw_t| {
+                                        let t = TargetId(raw_t);
+                                        t != req.target_id && !chain.members.contains(&t)
+                                    })
+                                });
+                            let is_bounced_member = if let Some(plan) = plan_for_target {
+                                plan.replace_member == req.target_id && chain.members.len() < rf
+                            } else {
+                                has_stage
+                                    && !is_standby
+                                    && chain.members.len() < rf
+                                    && !st.ext.healing_plans.contains_key(&cid.0)
+                                    && !other_missing
+                            };
+                            if is_bounced_member {
+                                evicted_member_cids.push(cid);
+                            }
+                        }
+                    }
                     if let Some(info) = st.chain_table.targets.get_mut(&req.target_id) {
                         info.state = TargetState::EvictedRebuilding;
                     }
                     st.fault.perseus.remove(&req.target_id.0);
                     remove_target_from_chains(st, req.target_id, self.config.replication_factor);
+                    st.ext
+                        .healing_plans
+                        .retain(|_, p| p.learner_target != req.target_id);
+                    for stage_map in st.fault.chain_stages.values_mut() {
+                        stage_map.remove(&req.target_id.0);
+                    }
+                    for pv in st.fault.chain_pivots.values_mut() {
+                        if pv.standby_replacement == Some(req.target_id) {
+                            pv.standby_replacement = None;
+                        }
+                    }
                     st.fault
                         .flap
                         .entry(req.target_id.0)
                         .or_default()
                         .soak_healthy_since_ms = None;
-                    for cid in affected {
+                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                    let min_safe_ep = st.chain_table.table_epoch;
+                    for cid in evicted_member_cids {
                         st.ext.record_evicted_from_chain(cid, req.target_id);
                     }
-                    st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
+                    for cid in all_purge_cids {
+                        st.ext.queue_pending_purge(req.target_id, cid, min_safe_ep);
+                    }
                     newly_minted_view = crate::placement::autonomy::mint_alloc_view_drain_aware(
                         st,
                         proposed_ts_ms,
