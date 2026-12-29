@@ -15,8 +15,7 @@ use zulufs_kv::{
 
 use crate::namespace::dir_partition::validate_partition_writable;
 use crate::namespace::fsm::{
-    DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, check_fsm_sticky_delete,
-    validate_name,
+    DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, validate_name,
 };
 use crate::namespace::m5_enterprise::{
     check_and_charge_quota, check_and_charge_quota_cached, retired_quota_bytes, stage_outbox_item,
@@ -232,6 +231,8 @@ pub(crate) struct RenameGuard {
     pub caller_uid: u32,
     pub expected_src_inode: InodeId,
     pub expected_dst: ExpectedDentry,
+    pub remote_src_uid: Option<(InodeId, u32)>,
+    pub remote_dst_uid: Option<(InodeId, u32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,7 +242,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: UnlinkReq,
-    checked_guard: Option<(u32, InodeId)>,
+    checked_guard: Option<crate::namespace::fsm::CheckedEntryGuard>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -257,13 +258,16 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
-    if let Some((caller_uid, expected_inode)) = checked_guard {
-        if let Some(parent_attr) = fsm.load_inode(kv, cfs, req.parent).await?
-            && entry.inode_id.home_shard() == fsm.config().home_shard
-            && let Some(target_attr) = fsm.load_inode(kv, cfs, entry.inode_id).await?
-        {
-            check_fsm_sticky_delete(caller_uid, &parent_attr, &target_attr)?;
-        }
+    if let Some((caller_uid, expected_inode, remote_target_uid)) = checked_guard {
+        fsm.check_fsm_sticky_checked(
+            kv,
+            cfs,
+            caller_uid,
+            req.parent,
+            entry.inode_id,
+            remote_target_uid,
+        )
+        .await?;
         if entry.inode_id != expected_inode {
             return Err(ZulufsError::LockConflict(format!(
                 "{DENTRY_GUARD_MISMATCH_PREFIX} unlink '{}' inode changed ({:?} != {:?})",
@@ -405,7 +409,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     if let Some(src_dm) = fsm.load_dir_meta(kv, cfs, req.src_parent).await? {
         validate_partition_writable(fsm.config().home_shard, &src_dm, src_h16, ts_ms)?;
     }
-    let dst_parent_attr_opt = if req.dst_parent != req.src_parent {
+    if req.dst_parent != req.src_parent {
         let dst_parent_attr = fsm
             .load_inode(kv, cfs, req.dst_parent)
             .await?
@@ -413,10 +417,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         if dst_parent_attr.file_type != FileType::Directory {
             return Err(ZulufsError::NotADirectory(format!("{:?}", req.dst_parent)));
         }
-        Some(dst_parent_attr)
-    } else {
-        None
-    };
+    }
     if let Some(dst_dm) = fsm.load_dir_meta(kv, cfs, req.dst_parent).await? {
         validate_partition_writable(fsm.config().home_shard, &dst_dm, dst_h16, ts_ms)?;
     }
@@ -434,25 +435,32 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         .get_dentry(cfs.dir_cf, req.dst_parent, dst_h16, req.dst_name.as_bytes())
         .await?;
     if let Some(g) = guard {
-        check_fsm_sticky_delete(g.caller_uid, &src_parent_attr, &src_attr)?;
+        fsm.check_fsm_sticky_checked(
+            kv,
+            cfs,
+            g.caller_uid,
+            req.src_parent,
+            src_entry.inode_id,
+            g.remote_src_uid,
+        )
+        .await?;
         if src_entry.inode_id != g.expected_src_inode {
             return Err(ZulufsError::LockConflict(format!(
                 "{DENTRY_GUARD_MISMATCH_PREFIX} rename src '{}' inode changed ({:?} != {:?})",
                 req.src_name, src_entry.inode_id, g.expected_src_inode
             )));
         }
-        let dst_parent_attr_ref = if req.dst_parent == req.src_parent {
-            &src_parent_attr
-        } else {
-            dst_parent_attr_opt
-                .as_ref()
-                .expect("dst_parent_attr loaded when parents differ")
-        };
         match (&dst_entry, g.expected_dst) {
             (Some(de), expected) => {
-                if let Some(dst_attr) = fsm.load_inode(kv, cfs, de.inode_id).await? {
-                    check_fsm_sticky_delete(g.caller_uid, dst_parent_attr_ref, &dst_attr)?;
-                }
+                fsm.check_fsm_sticky_checked(
+                    kv,
+                    cfs,
+                    g.caller_uid,
+                    req.dst_parent,
+                    de.inode_id,
+                    g.remote_dst_uid,
+                )
+                .await?;
                 if expected != ExpectedDentry::Inode(de.inode_id) {
                     return Err(ZulufsError::LockConflict(format!(
                         "{DENTRY_GUARD_MISMATCH_PREFIX} rename dst '{}' changed (actual={:?}, expected={expected:?})",
@@ -528,6 +536,10 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &encode_ino_key(b"D/", de.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"O/", de.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", de.inode_id));
+                batch.delete(
+                    cfs.state_cf,
+                    &encode_ino_key(PREFIX_DIR_OWNER_MODE, de.inode_id),
+                );
                 check_and_charge_quota_cached(
                     fsm,
                     kv,
@@ -1340,7 +1352,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
         NamespaceCmd::SealAndAtomicRename(req) => {
             apply_seal_and_atomic_rename(fsm, kv, cfs, batch, req, None, ts_ms, now_ns).await
         }
-        NamespaceCmd::SealAndAtomicRenameChecked(c) => {
+        NamespaceCmd::SealAndAtomicRenameChecked {
+            req: c,
+            remote_tmp_uid,
+            remote_dst_uid,
+        } => {
             apply_seal_and_atomic_rename(
                 fsm,
                 kv,
@@ -1351,6 +1367,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     caller_uid: c.caller_uid,
                     expected_src_inode: c.expected_tmp_inode,
                     expected_dst: c.expected_dst,
+                    remote_src_uid: remote_tmp_uid,
+                    remote_dst_uid,
                 }),
                 ts_ms,
                 now_ns,
@@ -1692,9 +1710,15 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.tmp_name.clone()))?;
     if let Some(ref g) = checked {
-        if let Some(tmp_parent_attr) = fsm.load_inode(kv, cfs, req.tmp_parent).await? {
-            check_fsm_sticky_delete(g.caller_uid, &tmp_parent_attr, &attr)?;
-        }
+        fsm.check_fsm_sticky_checked(
+            kv,
+            cfs,
+            g.caller_uid,
+            req.tmp_parent,
+            src_entry.inode_id,
+            g.remote_src_uid,
+        )
+        .await?;
         if src_entry.inode_id != g.expected_src_inode {
             return Err(ZulufsError::LockConflict(format!(
                 "{DENTRY_GUARD_MISMATCH_PREFIX} seal tmp '{}' inode changed ({:?} != {:?})",

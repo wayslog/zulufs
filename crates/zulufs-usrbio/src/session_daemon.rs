@@ -1122,8 +1122,8 @@ impl ActiveSession {
     }
 
     fn drain_return_read_ring(&self) -> std::result::Result<usize, u64> {
-        let rr_tail = self.shm.return_read_tail().load(Ordering::Acquire);
         let mut c = self.cursors.lock();
+        let rr_tail = self.shm.return_read_tail().load(Ordering::Acquire);
         let avail = rr_tail.wrapping_sub(c.return_read_head);
         let max_rr = u64::from(self.shm.layout().return_read_ring_cap);
         if avail > max_rr {
@@ -1880,6 +1880,11 @@ impl UsrbioDaemon {
                 for sess in map.values() {
                     if !sess.handoff_paused.load(Ordering::Acquire) {
                         sess.handoff_paused.store(true, Ordering::Release);
+                    }
+                    if sess.protocol_violated.load(Ordering::Acquire) {
+                        sess.ring_notify.notify_waiters();
+                        all_paused = false;
+                        continue;
                     }
                     if let Err(avail) = sess.drain_return_read_ring() {
                         tracing::warn!(
@@ -2702,9 +2707,13 @@ impl UsrbioDaemon {
                     break;
                 }
                 let sq_tail = session.shm.sq_tail().load(Ordering::Acquire);
-                let (sq_head, cq_tail) = {
+                let (sq_head, cq_tail, cq_head) = {
                     let c = session.cursors.lock();
-                    (c.sq_head, c.cq_tail)
+                    (
+                        c.sq_head,
+                        c.cq_tail,
+                        session.shm.cq_head().load(Ordering::Acquire),
+                    )
                 };
                 let avail = sq_tail.wrapping_sub(sq_head);
                 if avail == 0 {
@@ -2721,7 +2730,6 @@ impl UsrbioDaemon {
                     break;
                 }
                 // Bound `unconsumed_cq + in_flight < cq_capacity` so `cq_ring` can NEVER overflow!
-                let cq_head = session.shm.cq_head().load(Ordering::Acquire);
                 let cq_unconsumed = cq_tail.wrapping_sub(cq_head);
                 if cq_unconsumed > u64::from(layout.cq_capacity) {
                     tracing::warn!(

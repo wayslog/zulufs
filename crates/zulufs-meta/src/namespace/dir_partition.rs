@@ -11,9 +11,7 @@ use zulufs_common::{
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
-use crate::namespace::fsm::{
-    DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, check_fsm_sticky_delete, validate_name,
-};
+use crate::namespace::fsm::{DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, validate_name};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
     check_and_charge_quota, mark_rename_dedup_done, rename_dedup_key, retired_quota_bytes,
@@ -426,7 +424,7 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
     target_dir_ino: InodeId,
     partition_shards: Vec<HomeShardId>,
     expected_partition_epoch: u64,
-    caller_uid: Option<u32>,
+    checked: Option<(u32, Option<(InodeId, u32)>)>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -441,13 +439,9 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
         .get_dentry(cfs.dir_cf, parent, h16, name.as_bytes())
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(name.to_owned()))?;
-    if let Some(uid) = caller_uid {
-        if let Some(parent_attr) = fsm.load_inode(kv, cfs, parent).await?
-            && entry.inode_id.home_shard() == fsm.config().home_shard
-            && let Some(entry_attr) = fsm.load_inode(kv, cfs, entry.inode_id).await?
-        {
-            check_fsm_sticky_delete(uid, &parent_attr, &entry_attr)?;
-        }
+    if let Some((uid, remote_target_uid)) = checked {
+        fsm.check_fsm_sticky_checked(kv, cfs, uid, parent, entry.inode_id, remote_target_uid)
+            .await?;
         if entry.inode_id != target_dir_ino {
             return Err(ZulufsError::LockConflict(format!(
                 "{DENTRY_GUARD_MISMATCH_PREFIX} split rmdir '{name}' target changed ({:?} != {:?})",
@@ -495,6 +489,10 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
             batch.delete(cfs.state_cf, &encode_ino_key(b"D/", target_dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"O/", target_dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"L/", target_dir_ino));
+            batch.delete(
+                cfs.state_cf,
+                &encode_ino_key(PREFIX_DIR_OWNER_MODE, target_dir_ino),
+            );
         } else {
             stage_outbox_item(
                 self_shard,
@@ -526,12 +524,14 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
 
 /// Applies one idempotent step of a cross-shard rename or hard-link on a partition shard
 /// (`R1 P0-4`, `R1 P0-5`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: CrossShardRenameCommitReq,
+    remote_target_uid: Option<(InodeId, u32)>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -564,7 +564,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 dst_parent,
                 dst_name,
                 entry,
-                Some((caller_uid, expected_dst)),
+                Some((caller_uid, expected_dst, remote_target_uid)),
                 ts_ms,
                 now_ns,
             )
@@ -576,35 +576,40 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             src_name,
             expected_inode,
         } => {
-            validate_name(&src_name)?;
-            if kv
-                .get(cfs.state_cf, &rename_dedup_key(true, intent_id))
-                .await?
-                .is_some()
-            {
-                let resp = CrossShardRenameCommitResp { overwritten: None };
-                return zulufs_common::encode_compact(&resp);
-            }
-            let h16 = dir_name_hash16(src_name.as_bytes());
-            if let Some(cur) = kv
-                .get_dentry(cfs.dir_cf, src_parent, h16, src_name.as_bytes())
-                .await?
-                && cur.inode_id == expected_inode
-            {
-                fsm.stage_delete_dentry(cfs, batch, src_parent, &src_name);
-                if let Some(mut sdm) = fsm.load_dir_meta(kv, cfs, src_parent).await? {
-                    sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
-                    fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
-                }
-                if let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await? {
-                    sattr.mtime_ns = now_ns;
-                    sattr.ctime_ns = now_ns;
-                    fsm.stage_inode(cfs, batch, &sattr)?;
-                }
-            }
-            mark_rename_dedup_done(cfs, batch, true, intent_id);
-            let resp = CrossShardRenameCommitResp { overwritten: None };
-            zulufs_common::encode_compact(&resp)
+            apply_remove_src(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                None,
+                now_ns,
+            )
+            .await
+        }
+        CrossShardRenameAction::RemoveSrcChecked {
+            intent_id,
+            src_parent,
+            src_name,
+            expected_inode,
+            caller_uid,
+        } => {
+            apply_remove_src(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                Some((caller_uid, remote_target_uid)),
+                now_ns,
+            )
+            .await
         }
         CrossShardRenameAction::InsertLink {
             dst_parent,
@@ -647,6 +652,63 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn apply_remove_src<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    intent_id: u64,
+    src_parent: InodeId,
+    src_name: String,
+    expected_inode: InodeId,
+    guard: Option<(u32, Option<(InodeId, u32)>)>,
+    now_ns: i64,
+) -> Result<Vec<u8>> {
+    validate_name(&src_name)?;
+    if kv
+        .get(cfs.state_cf, &rename_dedup_key(true, intent_id))
+        .await?
+        .is_some()
+    {
+        let resp = CrossShardRenameCommitResp { overwritten: None };
+        return zulufs_common::encode_compact(&resp);
+    }
+    let h16 = dir_name_hash16(src_name.as_bytes());
+    if let Some(cur) = kv
+        .get_dentry(cfs.dir_cf, src_parent, h16, src_name.as_bytes())
+        .await?
+        && cur.inode_id == expected_inode
+    {
+        if let Some((caller_uid, remote_target_uid)) = guard {
+            fsm.check_fsm_sticky_checked(
+                kv,
+                cfs,
+                caller_uid,
+                src_parent,
+                cur.inode_id,
+                remote_target_uid,
+            )
+            .await?;
+        }
+        fsm.stage_delete_dentry(cfs, batch, src_parent, &src_name);
+        if let Some(mut sdm) = fsm.load_dir_meta(kv, cfs, src_parent).await? {
+            sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
+            fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
+        }
+        if let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await? {
+            sattr.mtime_ns = now_ns;
+            sattr.ctime_ns = now_ns;
+            fsm.stage_inode(cfs, batch, &sattr)?;
+        }
+    }
+    mark_rename_dedup_done(cfs, batch, true, intent_id);
+    let resp = CrossShardRenameCommitResp { overwritten: None };
+    zulufs_common::encode_compact(&resp)
+}
+
+type InstallDstGuard = (u32, ExpectedDentry, Option<(InodeId, u32)>);
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_install_dst<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -656,7 +718,7 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
     dst_parent: InodeId,
     dst_name: String,
     entry: zulufs_common::DirEntry,
-    guard: Option<(u32, ExpectedDentry)>,
+    guard: Option<InstallDstGuard>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
@@ -681,15 +743,18 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
     let existing = kv
         .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())
         .await?;
-    if let Some((caller_uid, expected_dst)) = guard {
+    if let Some((caller_uid, expected_dst, remote_target_uid)) = guard {
         match (&existing, expected_dst) {
             (Some(ov), expected) => {
-                if let Some(dst_parent_attr) = fsm.load_inode(kv, cfs, dst_parent).await?
-                    && ov.inode_id.home_shard() == fsm.config().home_shard
-                    && let Some(ov_attr) = fsm.load_inode(kv, cfs, ov.inode_id).await?
-                {
-                    check_fsm_sticky_delete(caller_uid, &dst_parent_attr, &ov_attr)?;
-                }
+                fsm.check_fsm_sticky_checked(
+                    kv,
+                    cfs,
+                    caller_uid,
+                    dst_parent,
+                    ov.inode_id,
+                    remote_target_uid,
+                )
+                .await?;
                 if expected != ExpectedDentry::Inode(ov.inode_id) {
                     return Err(ZulufsError::LockConflict(format!(
                         "{DENTRY_GUARD_MISMATCH_PREFIX} cross-shard rename dst '{dst_name}' changed (actual={:?}, expected={expected:?})",
@@ -736,6 +801,10 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &encode_ino_key(b"D/", ov.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"O/", ov.inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", ov.inode_id));
+                batch.delete(
+                    cfs.state_cf,
+                    &encode_ino_key(PREFIX_DIR_OWNER_MODE, ov.inode_id),
+                );
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, 0, -1).await?;
                 fsm.stage_counters(cfs, batch, &counters)?;

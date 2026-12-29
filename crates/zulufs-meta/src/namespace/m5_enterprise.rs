@@ -344,6 +344,10 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             batch.delete(cfs.state_cf, &encode_ino_key(b"D/", dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
+            batch.delete(
+                cfs.state_cf,
+                &encode_ino_key(PREFIX_DIR_OWNER_MODE, dir_ino),
+            );
         }
         CrossShardOutboxOp::AdjustQuota {
             quota_root_ino,

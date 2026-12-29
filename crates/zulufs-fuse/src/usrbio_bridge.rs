@@ -1601,7 +1601,6 @@ impl UsrbioClientBridge {
                 tmp_path,
                 dst_path,
             } => {
-                let mut sealed_res = None;
                 for attempt in 0..4u8 {
                     let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                     let (tmp_parent, tmp_parent_attr, tmp_name, _) = self
@@ -1744,20 +1743,18 @@ impl UsrbioClientBridge {
                         .map_err(|_| ZulufsError::TransportClosed("seal task dropped".into()))?
                     {
                         Ok(attr) => {
-                            sealed_res = Some(attr);
-                            break;
+                            return Ok(UsrbioResponse::Sealed {
+                                inode_id: attr.inode_id,
+                                size: attr.size,
+                            });
                         }
                         Err(e) if is_dentry_guard_mismatch(&e) && attempt + 1 < 4 => continue,
                         Err(e) => return Err(e),
                     }
                 }
-                let attr = sealed_res.ok_or_else(|| {
-                    ZulufsError::LockConflict("seal retry budget exhausted".into())
-                })?;
-                Ok(UsrbioResponse::Sealed {
-                    inode_id: attr.inode_id,
-                    size: attr.size,
-                })
+                Err(ZulufsError::LockConflict(
+                    "seal retry budget exhausted".into(),
+                ))
             }
             UsrbioRequest::Unlink { path } => {
                 for attempt in 0..4u8 {

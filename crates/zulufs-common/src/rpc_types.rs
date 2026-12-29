@@ -85,6 +85,7 @@ pub enum RpcOpCode {
     NsRmdirChecked = 0x0332,
     NsRenameChecked = 0x0333,
     NsSealAndAtomicRenameChecked = 0x0334,
+    NsSyncDirOwnerMode = 0x0335,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -187,6 +188,7 @@ impl RpcOpCode {
             0x0332 => Some(Self::NsRmdirChecked),
             0x0333 => Some(Self::NsRenameChecked),
             0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
+            0x0335 => Some(Self::NsSyncDirOwnerMode),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1086,6 +1088,13 @@ pub struct CheckedSealAndAtomicRenameReq {
     pub expected_dst: ExpectedDentry,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SyncDirOwnerModeReq {
+    pub dir_ino: InodeId,
+    pub uid: u32,
+    pub mode: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportedInodeSize {
     pub inode_id: InodeId,
@@ -1969,6 +1978,13 @@ pub enum CrossShardRenameAction {
         entry: DirEntry,
         caller_uid: u32,
         expected_dst: ExpectedDentry,
+    },
+    RemoveSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
     },
 }
 

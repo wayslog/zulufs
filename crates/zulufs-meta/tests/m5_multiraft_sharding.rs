@@ -520,16 +520,65 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .await
         .expect_err("direct InstallDstChecked must reject stale ExpectedDentry::Absent");
     assert!(
-        matches!(
-            &direct_err,
-            ZulufsError::LockConflict(m) if m.starts_with("DENTRY_GUARD_MISMATCH:")
-        ) || matches!(&direct_err, ZulufsError::PermissionDenied(_)),
-        "expected guard mismatch or PermissionDenied, got {direct_err:?}"
+        matches!(&direct_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for direct InstallDstChecked (Absent), got {direct_err:?}"
+    );
+    let direct_inode_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDstChecked {
+                intent_id: 999_002,
+                dst_parent: hot,
+                dst_name: xs_dst_right.clone(),
+                entry: zulufs_common::DirEntry {
+                    inode_id: attacker_s0.inode_id,
+                    file_type: zulufs_common::FileType::Regular,
+                    name: xs_dst_right.clone().into(),
+                },
+                caller_uid: 2000,
+                expected_dst: ExpectedDentry::Inode(victim_s1.inode_id),
+            },
+        })
+        .await
+        .expect_err("direct InstallDstChecked with matching victim inode must deny uid 2000");
+    assert!(
+        matches!(&direct_inode_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for direct InstallDstChecked (Inode), got {direct_inode_err:?}"
+    );
+    let rm_src_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::RemoveSrcChecked {
+                intent_id: 999_003,
+                src_parent: hot,
+                src_name: xs_dst_right.clone(),
+                expected_inode: victim_s1.inode_id,
+                caller_uid: 2000,
+            },
+        })
+        .await
+        .expect_err("direct RemoveSrcChecked must deny uid 2000 removing victim on sticky dir");
+    assert!(
+        matches!(&rm_src_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for direct RemoveSrcChecked, got {rm_src_err:?}"
+    );
+    let unlink_s1_err = s1
+        .unlink_checked(zulufs_common::CheckedUnlinkReq {
+            req: zulufs_common::UnlinkReq {
+                parent: hot,
+                name: xs_dst_right.clone(),
+            },
+            caller_uid: 2000,
+            expected_inode: victim_s1.inode_id,
+        })
+        .await
+        .expect_err("shard 1 unlink_checked must deny uid 2000 removing victim on sticky dir");
+    assert!(
+        matches!(&unlink_s1_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for shard 1 unlink_checked (uid 2000), got {unlink_s1_err:?}"
     );
     assert_eq!(
         s1.lookup_dentry(LookupReq {
             parent: hot,
-            name: xs_dst_right,
+            name: xs_dst_right.clone(),
         })
         .await
         .expect("lookup untouched victim")
@@ -537,6 +586,27 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .expect("victim still present")
         .inode_id,
         victim_s1.inode_id
+    );
+    s1.unlink_checked(zulufs_common::CheckedUnlinkReq {
+        req: zulufs_common::UnlinkReq {
+            parent: hot,
+            name: xs_dst_right.clone(),
+        },
+        caller_uid: 1000,
+        expected_inode: victim_s1.inode_id,
+    })
+    .await
+    .expect("shard 1 unlink_checked must allow owner uid 1000");
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: hot,
+            name: xs_dst_right,
+        })
+        .await
+        .expect("lookup deleted victim")
+        .attr
+        .is_none(),
+        "victim must be gone after owner unlink_checked"
     );
 
     // 7. Cross-shard `link` of Shard 1 inode into Shard 0 partition!

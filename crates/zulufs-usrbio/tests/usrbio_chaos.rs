@@ -2012,7 +2012,13 @@ async fn usrbio_disconnects_on_oversized_return_read_tail_without_starving_peers
         .unwrap();
 
         match attacker.0 {
-            Ok(0) | Err(_) => {}
+            Ok(0) => {}
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("timed out waiting for attacker ({label}) disconnect: {e}"),
             Ok(n) => panic!("expected attacker ({label}) disconnect, read {n} bytes"),
         }
         // Keep `shm` alive briefly while verifying daemon session cleanup finishes promptly.
@@ -2050,6 +2056,77 @@ async fn usrbio_disconnects_on_oversized_return_read_tail_without_starving_peers
         let _ = &mut attacker.1;
         drop(attacker.1);
     }
+
+    // Exact boundary: `avail == layout.return_read_ring_cap` is legal and must NOT disconnect.
+    let sa = sock_a.clone();
+    let cb_conc = Arc::clone(&cb);
+    let peer_task = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let n = cb_conc
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B concurrent read during boundary test");
+            assert_eq!(&dst[..n], b"fast-ok");
+        }
+    });
+    let boundary = tokio::task::spawn_blocking(move || {
+        let mut stream = StdUnixStream::connect(&sa).expect("boundary connect");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .expect("set boundary read timeout");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+        assert!(resp.accepted, "boundary handshake rejected: {resp:?}");
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .expect("layout");
+        let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+        let cap = u64::from(layout.return_read_ring_cap);
+        shm.return_read_tail().store(cap, Ordering::Release);
+        ring_doorbell_nonblocking(stream.as_raw_fd());
+
+        let mut buf = [0u8; 16];
+        let read_res = stream.read(&mut buf);
+        let head_after = shm.return_read_head().load(Ordering::Acquire);
+        (read_res, head_after, cap, shm, stream)
+    })
+    .await
+    .unwrap();
+    peer_task.await.unwrap();
+    match &boundary.0 {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => {
+            panic!("exact boundary return_read_tail == cap must stay connected, got {other:?}")
+        }
+    }
+    assert_eq!(
+        daemon.active_session_count(),
+        2,
+        "exact boundary session must remain active"
+    );
+    assert_eq!(
+        boundary.1, boundary.2,
+        "daemon must drain exact cap return-read entries without disconnecting"
+    );
+    drop(boundary.3);
+    drop(boundary.4);
 
     daemon.shutdown().await;
 }

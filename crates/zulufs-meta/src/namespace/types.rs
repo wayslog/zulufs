@@ -15,12 +15,15 @@ use zulufs_common::{
     FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
     LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
     ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq,
-    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq, UnfreezePartitionReq,
-    UnlinkReq, WriteBufferMode,
+    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, SyncDirOwnerModeReq, TruncateReq,
+    UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
 pub const PREFIX_DIR_META: &[u8] = b"D/";
+/// Replicated parent directory `(uid, mode)` on non-home partition shards for fail-closed
+/// sticky-bit enforcement (`b"A/{dir_ino_be8}"`, strictly avoids `b'S'`).
+pub const PREFIX_DIR_OWNER_MODE: &[u8; 2] = b"A/";
 pub const PREFIX_TRUNC_FENCE: &[u8] = b"T/";
 pub const PREFIX_OPEN_STATE: &[u8] = b"O/";
 pub const PREFIX_LOCK_STATE: &[u8] = b"L/";
@@ -43,6 +46,12 @@ pub const PREFIX_QUOTA: &[u8] = b"K/";
 pub const PREFIX_TRASH: &[u8] = b"H/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirOwnerMode {
+    pub uid: u32,
+    pub mode: u32,
+}
 
 #[inline]
 pub fn encode_ino_key(prefix: &[u8; 2], ino: InodeId) -> [u8; 10] {
@@ -341,8 +350,14 @@ pub enum NamespaceCmd {
         expected_partition_epoch: u64,
     },
     /// Appended at end to preserve positional compact codec compatibility for existing Raft logs.
-    UnlinkChecked(CheckedUnlinkReq),
-    RmdirChecked(CheckedRmdirReq),
+    UnlinkChecked {
+        req: CheckedUnlinkReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RmdirChecked {
+        req: CheckedRmdirReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
     RmdirSplitDirChecked {
         parent: InodeId,
         name: String,
@@ -350,7 +365,21 @@ pub enum NamespaceCmd {
         partition_shards: Vec<HomeShardId>,
         expected_partition_epoch: u64,
         caller_uid: u32,
+        remote_target_uid: Option<(InodeId, u32)>,
     },
-    RenameChecked(CheckedRenameReq),
-    SealAndAtomicRenameChecked(CheckedSealAndAtomicRenameReq),
+    RenameChecked {
+        req: CheckedRenameReq,
+        remote_src_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SealAndAtomicRenameChecked {
+        req: CheckedSealAndAtomicRenameReq,
+        remote_tmp_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SyncDirOwnerMode(SyncDirOwnerModeReq),
+    CrossShardRenameCommitChecked {
+        req: CrossShardRenameCommitReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
 }

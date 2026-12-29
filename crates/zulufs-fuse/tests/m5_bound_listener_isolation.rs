@@ -1972,6 +1972,27 @@ async fn atomic_sticky_bit_guards_reject_toctou_races_for_rename_unlink_rmdir_an
         client.lookup(sticky, "target").await.unwrap().inode_id,
         victim_dst
     );
+    let rename_stale_ino_err = client
+        .rename_checked_with_origin(
+            sticky,
+            "src_2000",
+            sticky,
+            "target",
+            2000,
+            attacker_src,
+            ExpectedDentry::Inode(stale_file_ino),
+            MutationOrigin::Usrbio,
+        )
+        .await
+        .expect_err("sticky rename with stale ExpectedDentry::Inode must be denied");
+    assert!(
+        matches!(rename_stale_ino_err, ZulufsError::PermissionDenied(_)),
+        "expected PermissionDenied for sticky rename with stale ExpectedDentry::Inode, got {rename_stale_ino_err:?}"
+    );
+    assert_eq!(
+        client.lookup(sticky, "target").await.unwrap().inode_id,
+        victim_dst
+    );
 
     // 4. Rmdir TOCTOU: UID 2000 passes stale inode after UID 1000 owns directory.
     let victim_dir = client

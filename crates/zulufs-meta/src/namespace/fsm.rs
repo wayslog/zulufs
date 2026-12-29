@@ -725,7 +725,39 @@ impl NamespaceFsm {
                 apply_purge_trash(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
             NamespaceCmd::CrossShardRenameCommit(req) => {
-                apply_cross_shard_rename_commit(self, kv, cfs, batch, req, ts_ms, now_ns).await
+                apply_cross_shard_rename_commit(self, kv, cfs, batch, req, None, ts_ms, now_ns)
+                    .await
+            }
+            NamespaceCmd::CrossShardRenameCommitChecked {
+                req,
+                remote_target_uid,
+            } => {
+                apply_cross_shard_rename_commit(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    req,
+                    remote_target_uid,
+                    ts_ms,
+                    now_ns,
+                )
+                .await
+            }
+            NamespaceCmd::SyncDirOwnerMode(req) => {
+                if req.dir_ino.home_shard() != self.config().home_shard {
+                    let rec = DirOwnerMode {
+                        uid: req.uid,
+                        mode: req.mode,
+                    };
+                    let raw = zulufs_common::encode_compact(&rec)?;
+                    batch.put(
+                        cfs.state_cf,
+                        &encode_ino_key(PREFIX_DIR_OWNER_MODE, req.dir_ino),
+                        &raw,
+                    );
+                }
+                Ok(Vec::new())
             }
             NamespaceCmd::RecordRenameIntent(rec) => {
                 let raw = zulufs_common::encode_compact(&rec)?;
@@ -759,26 +791,32 @@ impl NamespaceFsm {
                 )
                 .await
             }
-            NamespaceCmd::UnlinkChecked(c) => {
+            NamespaceCmd::UnlinkChecked {
+                req: c,
+                remote_target_uid,
+            } => {
                 fsm_leases::apply_unlink(
                     self,
                     kv,
                     cfs,
                     batch,
                     c.req,
-                    Some((c.caller_uid, c.expected_inode)),
+                    Some((c.caller_uid, c.expected_inode, remote_target_uid)),
                     ts_ms,
                     now_ns,
                 )
                 .await
             }
-            NamespaceCmd::RmdirChecked(c) => {
+            NamespaceCmd::RmdirChecked {
+                req: c,
+                remote_target_uid,
+            } => {
                 self.apply_rmdir_inner(
                     kv,
                     cfs,
                     batch,
                     c.req,
-                    Some((c.caller_uid, c.expected_inode)),
+                    Some((c.caller_uid, c.expected_inode, remote_target_uid)),
                     ts_ms,
                     now_ns,
                 )
@@ -791,6 +829,7 @@ impl NamespaceFsm {
                 partition_shards,
                 expected_partition_epoch,
                 caller_uid,
+                remote_target_uid,
             } => {
                 apply_rmdir_split_dir(
                     self,
@@ -802,13 +841,17 @@ impl NamespaceFsm {
                     target_dir_ino,
                     partition_shards,
                     expected_partition_epoch,
-                    Some(caller_uid),
+                    Some((caller_uid, remote_target_uid)),
                     ts_ms,
                     now_ns,
                 )
                 .await
             }
-            NamespaceCmd::RenameChecked(c) => {
+            NamespaceCmd::RenameChecked {
+                req: c,
+                remote_src_uid,
+                remote_dst_uid,
+            } => {
                 fsm_leases::apply_rename(
                     self,
                     kv,
@@ -819,6 +862,8 @@ impl NamespaceFsm {
                         caller_uid: c.caller_uid,
                         expected_src_inode: c.expected_src_inode,
                         expected_dst: c.expected_dst,
+                        remote_src_uid,
+                        remote_dst_uid,
                     }),
                     ts_ms,
                     now_ns,
@@ -832,6 +877,78 @@ impl NamespaceFsm {
         }
     }
 
+    pub(crate) async fn load_parent_owner_mode_checked<K: KvEngine>(
+        &self,
+        kv: &K,
+        cfs: GroupCfHandles,
+        parent_ino: InodeId,
+    ) -> Result<DirOwnerMode> {
+        if parent_ino.home_shard() == self.config().home_shard {
+            let attr = self
+                .load_inode(kv, cfs, parent_ino)
+                .await?
+                .ok_or_else(|| {
+                    ZulufsError::PermissionDenied(format!(
+                        "sticky-bit guard failed closed: parent inode {parent_ino:?} missing on home shard"
+                    ))
+                })?;
+            return Ok(DirOwnerMode {
+                uid: attr.uid,
+                mode: attr.mode,
+            });
+        }
+        let key = encode_ino_key(PREFIX_DIR_OWNER_MODE, parent_ino);
+        match kv.get(cfs.state_cf, &key).await? {
+            Some(raw) => zulufs_common::decode_compact::<DirOwnerMode>(&raw),
+            None => Err(ZulufsError::PermissionDenied(format!(
+                "sticky-bit guard failed closed: replicated owner/mode for remote parent {parent_ino:?} missing on shard {:?}",
+                self.config().home_shard
+            ))),
+        }
+    }
+
+    pub(crate) async fn check_fsm_sticky_checked<K: KvEngine>(
+        &self,
+        kv: &K,
+        cfs: GroupCfHandles,
+        caller_uid: u32,
+        parent_ino: InodeId,
+        target_ino: InodeId,
+        remote_target_uid: Option<(InodeId, u32)>,
+    ) -> Result<()> {
+        let parent = self
+            .load_parent_owner_mode_checked(kv, cfs, parent_ino)
+            .await?;
+        if (parent.mode & 0o1000) == 0 || caller_uid == 0 || caller_uid == parent.uid {
+            return Ok(());
+        }
+        let target_uid = if target_ino.home_shard() == self.config().home_shard {
+            self.load_inode(kv, cfs, target_ino)
+                .await?
+                .ok_or_else(|| {
+                    ZulufsError::PermissionDenied(format!(
+                        "sticky-bit guard failed closed: target inode {target_ino:?} missing on home shard"
+                    ))
+                })?
+                .uid
+        } else {
+            match remote_target_uid {
+                Some((ino, uid)) if ino == target_ino => uid,
+                _ => {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "sticky-bit guard failed closed: unverified uid for remote target inode {target_ino:?}"
+                    )));
+                }
+            }
+        };
+        if caller_uid != target_uid {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "sticky bit on directory {parent_ino:?} denies UID {caller_uid} removing inode {target_ino:?} owned by UID {target_uid}"
+            )));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn apply_rmdir_inner<K: KvEngine + DirIndexStore>(
         &self,
@@ -839,7 +956,7 @@ impl NamespaceFsm {
         cfs: GroupCfHandles,
         batch: &mut K::Batch,
         req: zulufs_common::RmdirReq,
-        checked_guard: Option<(u32, InodeId)>,
+        checked_guard: Option<CheckedEntryGuard>,
         ts_ms: u64,
         now_ns: i64,
     ) -> Result<Vec<u8>> {
@@ -853,10 +970,16 @@ impl NamespaceFsm {
             .load_inode(kv, cfs, entry.inode_id)
             .await?
             .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
-        if let Some((caller_uid, expected_inode)) = checked_guard {
-            if let Some(parent_attr) = self.load_inode(kv, cfs, req.parent).await? {
-                check_fsm_sticky_delete(caller_uid, &parent_attr, &target_attr)?;
-            }
+        if let Some((caller_uid, expected_inode, remote_target_uid)) = checked_guard {
+            self.check_fsm_sticky_checked(
+                kv,
+                cfs,
+                caller_uid,
+                req.parent,
+                entry.inode_id,
+                remote_target_uid,
+            )
+            .await?;
             if entry.inode_id != expected_inode {
                 return Err(ZulufsError::LockConflict(format!(
                     "{DENTRY_GUARD_MISMATCH_PREFIX} rmdir '{}' inode changed ({:?} != {:?})",
@@ -895,6 +1018,10 @@ impl NamespaceFsm {
         batch.delete(cfs.state_cf, &encode_ino_key(b"D/", entry.inode_id));
         batch.delete(cfs.state_cf, &encode_ino_key(b"O/", entry.inode_id));
         batch.delete(cfs.state_cf, &encode_ino_key(b"L/", entry.inode_id));
+        batch.delete(
+            cfs.state_cf,
+            &encode_ino_key(PREFIX_DIR_OWNER_MODE, entry.inode_id),
+        );
         if let Some(mut parent_attr) = self.load_inode(kv, cfs, req.parent).await? {
             parent_attr.nlink = parent_attr.nlink.saturating_sub(1);
             parent_attr.mtime_ns = now_ns;
@@ -920,6 +1047,7 @@ impl NamespaceFsm {
 }
 
 pub(crate) const DENTRY_GUARD_MISMATCH_PREFIX: &str = "DENTRY_GUARD_MISMATCH:";
+pub(crate) type CheckedEntryGuard = (u32, InodeId, Option<(InodeId, u32)>);
 
 /// Enforces POSIX sticky-bit (`S_ISVTX = 0o1000`) deletion/replacement checks atomically inside
 /// the Namespace Raft FSM.
