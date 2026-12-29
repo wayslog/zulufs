@@ -293,6 +293,11 @@ impl SessionAgent {
         }
     }
 
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
     pub fn is_locally_writable(&self) -> bool {
         self.is_locally_writable_for(HomeShardId(0))
     }

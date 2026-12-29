@@ -16963,12 +16963,14 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
     struct PaginatedTrashCountingProxy {
         fwd_tcp: Arc<zulufs_transport::TcpTransport>,
         real_ep: zulufs_transport::EndpointAddr,
+        shard_ns: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
         ns_getattr_calls: AtomicU64,
         list_page1_calls: AtomicU64,
         list_page2_plus_calls: AtomicU64,
         max_seen_limit: AtomicU64,
         fail_page2_once: AtomicBool,
         fail_page2_always: AtomicBool,
+        purge_on_page2_op_ids: parking_lot::Mutex<Vec<u64>>,
     }
     impl zulufs_transport::RpcHandler for PaginatedTrashCountingProxy {
         fn handle_rpc(
@@ -16995,6 +16997,14 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
                     );
                     if req.after.is_some() {
                         self.list_page2_plus_calls.fetch_add(1, Ordering::SeqCst);
+                        let ops_to_purge: Vec<u64> =
+                            std::mem::take(&mut *self.purge_on_page2_op_ids.lock());
+                        for pid in ops_to_purge {
+                            let _ = self
+                                .shard_ns
+                                .purge_trash(PurgeTrashReq { op_id: Some(pid) })
+                                .await;
+                        }
                         if self.fail_page2_always.load(Ordering::SeqCst)
                             || self.fail_page2_once.swap(false, Ordering::SeqCst)
                         {
@@ -17017,12 +17027,14 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
     let proxy_s1 = Arc::new(PaginatedTrashCountingProxy {
         fwd_tcp: Arc::clone(&proxy_tcp),
         real_ep: srv_s1.endpoint().clone(),
+        shard_ns: Arc::clone(s1),
         ns_getattr_calls: AtomicU64::new(0),
         list_page1_calls: AtomicU64::new(0),
         list_page2_plus_calls: AtomicU64::new(0),
         max_seen_limit: AtomicU64::new(0),
         fail_page2_once: AtomicBool::new(false),
         fail_page2_always: AtomicBool::new(false),
+        purge_on_page2_op_ids: parking_lot::Mutex::new(Vec::new()),
     });
     let proxy_s1_ep = proxy_tcp
         .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy_s1) as _, None)
@@ -17031,12 +17043,14 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
     let proxy_s2 = Arc::new(PaginatedTrashCountingProxy {
         fwd_tcp: Arc::clone(&proxy_tcp),
         real_ep: srv_s2.endpoint().clone(),
+        shard_ns: Arc::clone(s2),
         ns_getattr_calls: AtomicU64::new(0),
         list_page1_calls: AtomicU64::new(0),
         list_page2_plus_calls: AtomicU64::new(0),
         max_seen_limit: AtomicU64::new(0),
         fail_page2_once: AtomicBool::new(false),
         fail_page2_always: AtomicBool::new(false),
+        purge_on_page2_op_ids: parking_lot::Mutex::new(Vec::new()),
     });
     let proxy_s2_ep = proxy_tcp
         .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy_s2) as _, None)
@@ -17716,6 +17730,299 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
             .count(),
         48,
         "Shard 0 must supply the remaining 52 items (leaving 48 of 100)"
+    );
+    proxy_s1.fail_page2_always.store(false, Ordering::SeqCst);
+
+    // -------------------------------------------------------------------------
+    // Part D: Cross-shard `3`-hardlink & `2`-hardlink `pending_hardlinks` across `> 2,048`
+    //         cursor pages when concurrent `purge_trash` purges a sibling link mid-pagination!
+    // -------------------------------------------------------------------------
+    let qdir_hl_race = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qdir_cross_page_hl_purge_race".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // `[0x0000..=0x7FFF]` (Shard 0), `[0x8000..=0xBFFF]` (Shard 1), `[0xC000..=0xFFFF]` (Shard 2).
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_hl_race,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s1.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_hl_race,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+    // Quota = `3,000 B (3-hardlink) + 2,000 B (2-hardlink) + 2,050 * 100 B = 210,000 B`.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_hl_race,
+        max_bytes: 210_000,
+        max_inodes: 2_200,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // 1) `3`-hardlink file (`3,000 B`, born on `Shard 1`):
+    //    - Link A trashed on `Shard 2` (`verified_nlink == None`, oldest `#0`, caches `nlink = 3`),
+    //    - Link B & Link C trashed on `Shard 1` Page 2 (`#2,052` & `#2,053`), where Link C is
+    //      concurrently purged right before `Shard 1` Page 2 `NsListQuotaTrash` runs so Link B
+    //      arrives with fresher `verified_nlink == Some(2)`!
+    let hl3_s1_b = find_name_in_range("hl3_b_s1", 0x8000, 0xBFFF, 0);
+    let hl3_s1_c = find_name_in_range("hl3_c_s1", 0x8000, 0xBFFF, 1);
+    let hl3_s2_a = find_name_in_range("hl3_a_s2", 0xC000, 0xFFFF, 0);
+    let hl3_attr = s1
+        .create(CreateReq {
+            parent: qdir_hl_race,
+            name: hl3_s1_b.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 15_001,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: hl3_attr.inode_id,
+        session_id: 15_001,
+        min_size: 3_000,
+        observed_truncate_seq: hl3_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: hl3_attr.inode_id,
+        session_id: 15_001,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: hl3_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: hl3_attr.inode_id,
+        new_parent: qdir_hl_race,
+        new_name: hl3_s1_c.clone(),
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: hl3_attr.inode_id,
+        new_parent: qdir_hl_race,
+        new_name: hl3_s2_a.clone(),
+    })
+    .await
+    .unwrap();
+    // Unlink Link A on `Shard 2` FIRST!
+    s2.unlink(UnlinkReq {
+        parent: qdir_hl_race,
+        name: hl3_s2_a,
+    })
+    .await
+    .unwrap();
+
+    // 2) `2`-hardlink file (`2,000 B`, born on `Shard 1`):
+    //    - Link 1 trashed on `Shard 1` Page 1 (`#0`, `verified_nlink == Some(2)`),
+    //    - Link 2 trashed on `Shard 1` Page 2 (`#2,054`), concurrently purged right before Page 2
+    //      `NsListQuotaTrash` runs so Link 2 is absent from Page 2 (`pending_hardlinks` holds only
+    //      `[Link 1]` at stream exhaustion and MUST re-verify live `attr.nlink == 1` to evict!).
+    let hl2_p1 = find_name_in_range("hl2_p1_s1", 0x8000, 0xBFFF, 0);
+    let hl2_p2 = find_name_in_range("hl2_p2_s1", 0x8000, 0xBFFF, 1);
+    let hl2_attr = s1
+        .create(CreateReq {
+            parent: qdir_hl_race,
+            name: hl2_p1.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 15_002,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: hl2_attr.inode_id,
+        session_id: 15_002,
+        min_size: 2_000,
+        observed_truncate_seq: hl2_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: hl2_attr.inode_id,
+        session_id: 15_002,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: hl2_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: hl2_attr.inode_id,
+        new_parent: qdir_hl_race,
+        new_name: hl2_p2.clone(),
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qdir_hl_race,
+        name: hl2_p1,
+    })
+    .await
+    .unwrap();
+
+    // 3) `2,050` single-link `100 B` files on `Shard 1` pushing remaining links onto Page 2!
+    for i in 0..2_050usize {
+        let nm = find_name_in_range("hl_race_pg", 0x8000, 0xBFFF, i + 10);
+        let a = s1
+            .create(CreateReq {
+                parent: qdir_hl_race,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 15_100 + (i % 16) as u64,
+                handle_id: (i + 1) as u64,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s1.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 15_100 + (i % 16) as u64,
+            min_size: 100,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 15_100 + (i % 16) as u64,
+            handle_id: (i + 1) as u64,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: qdir_hl_race,
+            name: nm,
+        })
+        .await
+        .unwrap();
+    }
+
+    // 4) Unlink `hl3_s1_b`, `hl3_s1_c`, and `hl2_p2` onto `Shard 1` Page 2, and schedule
+    //    `hl3_s1_c` + `hl2_p2` to be concurrently purged right as Page 2 is fetched!
+    s1.unlink(UnlinkReq {
+        parent: qdir_hl_race,
+        name: hl3_s1_b.clone(),
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qdir_hl_race,
+        name: hl3_s1_c.clone(),
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qdir_hl_race,
+        name: hl2_p2.clone(),
+    })
+    .await
+    .unwrap();
+    let s1_trash_before = s1.list_trash().await.unwrap().items;
+    let op_hl3_c = s1_trash_before
+        .iter()
+        .find(|r| r.original_parent == qdir_hl_race && r.original_name == hl3_s1_c)
+        .unwrap()
+        .op_id;
+    let op_hl2_p2 = s1_trash_before
+        .iter()
+        .find(|r| r.original_parent == qdir_hl_race && r.original_name == hl2_p2)
+        .unwrap()
+        .op_id;
+    *proxy_s1.purge_on_page2_op_ids.lock() = vec![op_hl3_c, op_hl2_p2];
+
+    let race_nm = find_name_in_range("hl_race_full_reclaim", 0x0000, 0x7FFF, 0);
+    let race_a = s0
+        .create(CreateReq {
+            parent: qdir_hl_race,
+            name: race_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 15_999,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: race_a.inode_id,
+        session_id: 15_999,
+        min_size: 210_000,
+        observed_truncate_seq: race_a.truncate_seq,
+    })
+    .await
+    .expect("concurrent mid-pagination purge_trash on cross-page 3-hardlink & 2-hardlink groups must not trigger spurious EDQUOT");
+    s0.close_file(CloseFileReq {
+        inode_id: race_a.inode_id,
+        session_id: 15_999,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: race_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_hl_race)
+            .count(),
+        0
+    );
+    assert_eq!(
+        s2.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qdir_hl_race)
+            .count(),
+        0
     );
 
     proxy_tcp.shutdown();

@@ -598,41 +598,47 @@ impl CheckpointWriter {
                 }
             }
         }
-        if actually_unlinked
-            && (self.reserved_chunks > 0 || self.total_written > 0)
-            && self
-                .session
-                .is_locally_writable_for(self.inode_id.home_shard())
-        {
+        if !self.session.is_paused() {
+            if actually_unlinked && (self.reserved_chunks > 0 || self.total_written > 0) {
+                if !self
+                    .session
+                    .is_locally_writable_for(self.inode_id.home_shard())
+                {
+                    let _ = self
+                        .session
+                        .ensure_shard_lease(self.inode_id.home_shard())
+                        .await;
+                }
+                let _ = self
+                    .router
+                    .call_meta_shard::<_, InodeAttr>(
+                        self.inode_id.home_shard(),
+                        RpcOpCode::NsTruncate,
+                        true,
+                        &TruncateReq {
+                            inode_id: self.inode_id,
+                            new_size: 0,
+                        },
+                    )
+                    .await;
+            }
             let _ = self
                 .router
-                .call_meta_shard::<_, InodeAttr>(
+                .call_meta_shard::<_, ()>(
                     self.inode_id.home_shard(),
-                    RpcOpCode::NsTruncate,
+                    RpcOpCode::NsCloseFile,
                     true,
-                    &TruncateReq {
+                    &CloseFileReq {
                         inode_id: self.inode_id,
-                        new_size: 0,
+                        session_id: self.session.session_id(),
+                        handle_id: self.handle_id,
+                        write: true,
+                        final_size: None,
+                        observed_truncate_seq: obs_tseq,
                     },
                 )
                 .await;
         }
-        let _ = self
-            .router
-            .call_meta_shard::<_, ()>(
-                self.inode_id.home_shard(),
-                RpcOpCode::NsCloseFile,
-                true,
-                &CloseFileReq {
-                    inode_id: self.inode_id,
-                    session_id: self.session.session_id(),
-                    handle_id: self.handle_id,
-                    write: true,
-                    final_size: None,
-                    observed_truncate_seq: obs_tseq,
-                },
-            )
-            .await;
         self.session.release_inode_handle(self.inode_id, true);
         if unlinked {
             self.coherence

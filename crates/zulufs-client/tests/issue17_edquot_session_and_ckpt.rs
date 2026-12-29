@@ -30,6 +30,10 @@ struct EdquotE2eCluster {
 
 impl EdquotE2eCluster {
     async fn start() -> Self {
+        Self::start_with_options(750, 0).await
+    }
+
+    async fn start_with_options(session_grace_ms: u64, trash_retention_ms: u64) -> Self {
         let kv = Arc::new(MemoryEngine::new());
         let shards = vec![HomeShardId(0), HomeShardId(1)];
         let cfg = MetaServerConfig {
@@ -43,11 +47,9 @@ impl EdquotE2eCluster {
             },
             namespace: NamespaceConfig {
                 home_shard: HomeShardId(0),
-                // Tight `750 ms` coordinator session grace so any failed `SessionHeartbeat` under
-                // `EDQUOT` would evict the session and drop `flock`s within `< 900 ms`!
-                session_grace_ms: 750,
+                session_grace_ms,
                 split_threshold: 65_536,
-                trash_retention_ms: 0,
+                trash_retention_ms,
             },
             election_timeout_min_ms: 150,
             election_timeout_max_ms: 300,
@@ -734,5 +736,493 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
 
     client_a.shutdown();
     client_b.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Regression test covering:
+/// 1. `FinishBufferRevoke` committing valid within-quota flushed bytes from `holder_session` when
+///    another client's `Truncate`/`Setattr(size)` fails with `EDQUOT`, plus cleaning up
+///    `WriteBufferMode::Revoking` when `OpenWrite` fails with a non-`QuotaExceeded` error
+///    (`ClientLeaseExpired`) after `BeginBufferRevoke`.
+/// 2. Multi-inode `SessionHeartbeat` deduplicating duplicate `(inode_id, observed_truncate_seq)`
+///    reports across remote `DirQuota` grants AND surviving remote quota-root shard `TransportClosed`
+///    unavailability without dropping healthy-shard `flock` locks or evicting the session.
+/// 3. `ZulufsClient::close` releasing both `SessionAgent` and Meta writer handles / `OrphanInode`s
+///    even when `flush_local_small_buffer` fails (`ClientLeaseExpired` after a `> 2.5 s` shard hiccup),
+///    and `CheckpointWriter` auto-`abort` reclaiming `2 MiB` storage chunks on all 3 CRAQ replicas
+///    under `--trash-hours > 0` (`trash_retention_ms > 0`) after local `2.5 s` write-lease expiry.
+#[tokio::test]
+async fn edquot_revoking_within_quota_commit_remote_root_outage_flush_fail_close_and_trash_ckpt_abort()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_common::{
+        OpenFileReq, PurgeTrashReq, ReportedInodeSize, RpcOpCode, SessionHeartbeatReq,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    // Enable delayed Trash (`1 hour`) + `6 s` coordinator grace (`> 2.6 s` client hiccup window).
+    let cluster = EdquotE2eCluster::start_with_options(6_000, 3_600_000).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = cluster.meta.namespace_shard(HomeShardId(1)).unwrap();
+
+    // Front Meta with a `TcpTransport` proxy that can selectively block `NsSessionHeartbeat` to
+    // expire a client's local `2.5 s` write self-lock without killing its callback listener.
+    struct HeartbeatGateProxy {
+        fwd_tcp: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        block_heartbeats: AtomicBool,
+    }
+    impl RpcHandler for HeartbeatGateProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsSessionHeartbeat as u16
+                    && self.block_heartbeats.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected heartbeat hiccup".into(),
+                    ));
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = TcpTransport::new();
+    let gate = Arc::new(HeartbeatGateProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: cluster.meta.endpoint().clone(),
+        block_heartbeats: AtomicBool::new(false),
+    });
+    let gated_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&gate) as _, None)
+        .await
+        .unwrap();
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![gated_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let mut cfg_a = ZulufsClientConfig::new(vec![gated_ep.clone()]);
+    cfg_a.heartbeat_interval = Duration::from_millis(100);
+    let mut cfg_b = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg_b.heartbeat_interval = Duration::from_millis(100);
+
+    let client_a = ZulufsClient::connect(cfg_a).await.unwrap();
+    let client_b = ZulufsClient::connect(cfg_b).await.unwrap();
+
+    // -------------------------------------------------------------------------
+    // 1. `FinishBufferRevoke` commits valid within-quota flushed bytes (`16 KiB <= 48 KiB`)
+    //    when `client_b`'s `truncate(128 KiB)` fails with `EDQUOT`, and `OpenWrite` with an
+    //    evicted session ID (`Z/{sid}`) cleans up `WriteBufferMode::Revoking` on error!
+    // -------------------------------------------------------------------------
+    let rev_q = client_a
+        .mkdir(InodeId::ROOT, "rev_within_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: rev_q,
+        max_bytes: 48 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+
+    let (fh_fit_buf, fit_buf_attr) = client_a
+        .create(rev_q, "holder_fits.bin", 0o644, None)
+        .await
+        .unwrap();
+    client_a
+        .pwrite(&fh_fit_buf, 0, &vec![0x42; 16 * 1024])
+        .await
+        .unwrap();
+
+    let trunc_over = client_b
+        .truncate(fit_buf_attr.inode_id, 128 * 1024)
+        .await
+        .expect_err("truncate(128 KiB > 48 KiB) must fail with EDQUOT");
+    assert_eq!(trunc_over.posix_error_kind(), PosixErrorKind::Edquot);
+
+    let after_rev_ga = s0
+        .getattr(zulufs_common::GetattrReq {
+            inode_id: fit_buf_attr.inode_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after_rev_ga.attr.size,
+        16 * 1024,
+        "FinishBufferRevoke must commit holder_session's valid within-quota 16 KiB flush"
+    );
+    use zulufs_meta::namespace::types::InodeOpenState;
+    let load_write_mode = |ino: InodeId| {
+        let s0 = Arc::clone(s0);
+        async move {
+            let raw = s0
+                .kv()
+                .get(s0.cfs().state_cf, &encode_ino_key(b"O/", ino))
+                .await
+                .unwrap()
+                .expect("InodeOpenState present");
+            zulufs_common::decode_compact::<InodeOpenState>(&raw)
+                .unwrap()
+                .write_mode
+        }
+    };
+    assert_eq!(
+        load_write_mode(fit_buf_attr.inode_id).await,
+        WriteBufferMode::DirectUnbuffered
+    );
+    assert_eq!(
+        client_b
+            .pread(fit_buf_attr.inode_id, 0, 16 * 1024)
+            .await
+            .unwrap(),
+        vec![0x42; 16 * 1024]
+    );
+    client_a.close(&fh_fit_buf).await.unwrap();
+
+    // Evict a synthetic session `999_888`, then try `OpenWrite` with `session_id = 999_888` on a
+    // fresh `ExclusiveBuffered` file held by `client_a`: `BeginBufferRevoke` runs, `OpenWrite`
+    // fails with `ClientLeaseExpired`, and `finish_revoked_buffer_on_error` MUST clear `Revoking`!
+    let _ = s0
+        .session_heartbeat(SessionHeartbeatReq {
+            session_id: 999_888,
+            heartbeat_seq: 1,
+            callback_endpoint: Some("127.0.0.1:9".into()),
+            reported_sizes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    s0.raft()
+        .client_write(zulufs_meta::MetaRaftRequest {
+            proposed_ts_ms: 1,
+            payload: zulufs_common::encode_compact(
+                &zulufs_meta::namespace::types::NamespaceCmd::ExpireClientSession {
+                    session_id: 999_888,
+                },
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    let (fh_ev_target, ev_target_attr) = client_a
+        .create(rev_q, "openwrite_err_cleanup.bin", 0o644, None)
+        .await
+        .unwrap();
+    client_a
+        .pwrite(&fh_ev_target, 0, &vec![0x55; 8 * 1024])
+        .await
+        .unwrap();
+    let evicted_open_err = s0
+        .open_file(OpenFileReq {
+            inode_id: ev_target_attr.inode_id,
+            session_id: 999_888,
+            handle_id: 1,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .expect_err("evicted session OpenWrite must return ClientLeaseExpired");
+    assert!(matches!(
+        evicted_open_err,
+        ZulufsError::ClientLeaseExpired {
+            session_id: 999_888
+        }
+    ));
+    let ev_target_ga = s0
+        .getattr(zulufs_common::GetattrReq {
+            inode_id: ev_target_attr.inode_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        load_write_mode(ev_target_attr.inode_id).await,
+        WriteBufferMode::DirectUnbuffered,
+        "failed OpenWrite after BeginBufferRevoke must never leave inode in WriteBufferMode::Revoking"
+    );
+    assert_eq!(ev_target_ga.attr.size, 8 * 1024);
+    client_a.close(&fh_ev_target).await.unwrap();
+
+    // -------------------------------------------------------------------------
+    // 2. Multi-inode `SessionHeartbeat` on `Shard 1` with duplicate `inode_id` entries
+    //    against remote `Shard 0` `DirQuota`, PLUS remote `Shard 0` unreachable isolation!
+    // -------------------------------------------------------------------------
+    let remote_q = client_b
+        .mkdir(InodeId::ROOT, "remote_hb_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: remote_q,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: remote_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let dup_fit_nm = find_name_for_upper_half("hb_s1_fit", true, 1);
+    let big_over_nm = find_name_for_upper_half("hb_s1_over", true, 2);
+    let out_file_nm = find_name_for_upper_half("hb_s1_outage", true, 3);
+    let (fh_s1_fit, s1_fit_attr) = client_b
+        .create(remote_q, &dup_fit_nm, 0o644, None)
+        .await
+        .unwrap();
+    let (fh_s1_over, s1_over_attr) = client_b
+        .create(remote_q, &big_over_nm, 0o644, None)
+        .await
+        .unwrap();
+    let (fh_s1_out, s1_out_attr) = client_b
+        .create(remote_q, &out_file_nm, 0o644, None)
+        .await
+        .unwrap();
+    assert_eq!(s1_fit_attr.inode_id.home_shard(), HomeShardId(1));
+
+    // Duplicate entries `(s1_fit, 48 KiB)` + `(s1_fit, 72 KiB)` + over-quota `(s1_over, 160 KiB)`:
+    // coalesced delta for `s1_fit` is `72 KiB <= 96 KiB` (NOT `48 + 72 = 120 KiB > 96 KiB`!).
+    s1.session_heartbeat(SessionHeartbeatReq {
+        session_id: client_b.session().session_id(),
+        heartbeat_seq: 777,
+        callback_endpoint: None,
+        reported_sizes: vec![
+            ReportedInodeSize {
+                inode_id: s1_over_attr.inode_id,
+                size: 160 * 1024,
+                observed_truncate_seq: s1_over_attr.truncate_seq,
+            },
+            ReportedInodeSize {
+                inode_id: s1_fit_attr.inode_id,
+                size: 48 * 1024,
+                observed_truncate_seq: s1_fit_attr.truncate_seq,
+            },
+            ReportedInodeSize {
+                inode_id: s1_fit_attr.inode_id,
+                size: 72 * 1024,
+                observed_truncate_seq: s1_fit_attr.truncate_seq,
+            },
+        ],
+    })
+    .await
+    .expect("multi-inode SessionHeartbeat with duplicate inode reports must succeed");
+    assert_eq!(
+        s1.getattr(zulufs_common::GetattrReq {
+            inode_id: s1_fit_attr.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        72 * 1024,
+        "coalesced 72 KiB report must acquire remote grant and commit without double-counting"
+    );
+    assert_eq!(
+        s1.getattr(zulufs_common::GetattrReq {
+            inode_id: s1_over_attr.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        0
+    );
+
+    // Temporarily point `Shard 0` route in Placement to a dead port so `Shard 1` hits
+    // `TransportClosed` when trying `acquire_remote_quota_grant` for `s1_out` (`40 KiB > 24 KiB` local grant):
+    // `Shard 1` MUST still return `Ok(SessionHeartbeatResp)` and preserve `flock`s on `Shard 1`!
+    client_b
+        .flock(s1_fit_attr.inode_id, 501, FlockMode::Exclusive, true)
+        .await
+        .unwrap();
+    let dead_ep = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![dead_ep],
+        })
+        .await
+        .unwrap();
+    s1.session_heartbeat(SessionHeartbeatReq {
+        session_id: client_b.session().session_id(),
+        heartbeat_seq: 778,
+        callback_endpoint: None,
+        reported_sizes: vec![ReportedInodeSize {
+            inode_id: s1_out_attr.inode_id,
+            size: 64 * 1024,
+            observed_truncate_seq: s1_out_attr.truncate_seq,
+        }],
+    })
+    .await
+    .expect("healthy Shard 1 SessionHeartbeat must survive remote Shard 0 outage");
+    // Restore `Shard 0` route in Placement (via `gated_ep` so Section 3 can gate heartbeats):
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![gated_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+    let lock_still_held = client_a
+        .flock(s1_fit_attr.inode_id, 502, FlockMode::Exclusive, true)
+        .await
+        .expect_err("Shard 1 flock must survive remote Shard 0 outage during SessionHeartbeat");
+    assert!(matches!(lock_still_held, ZulufsError::LockConflict(_)));
+    client_b
+        .flock(s1_fit_attr.inode_id, 501, FlockMode::Unlock, true)
+        .await
+        .unwrap();
+    client_b.close(&fh_s1_fit).await.unwrap();
+    client_b.close(&fh_s1_over).await.unwrap();
+    client_b.close(&fh_s1_out).await.unwrap();
+
+    // -------------------------------------------------------------------------
+    // 3. `ZulufsClient::close` handle cleanup on `flush_local_small_buffer` error
+    //    AND `CheckpointWriter` auto-`abort` `2 MiB` chunk reclaim under `--trash-hours > 0`
+    //    when local `2.5 s` shard write lease expired!
+    // -------------------------------------------------------------------------
+    let hiccup_dir = client_a
+        .mkdir(InodeId::ROOT, "hiccup_trash_dir", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    let (fh_buf_fail, buf_fail_attr) = client_a
+        .create(hiccup_dir, "small_unflushed.bin", 0o644, None)
+        .await
+        .unwrap();
+    client_a
+        .pwrite(&fh_buf_fail, 0, &vec![0x77; 4096])
+        .await
+        .unwrap();
+
+    let mut cw_trash = client_a
+        .create_checkpoint_writer(
+            hiccup_dir,
+            "hiccup_step.pt.tmp",
+            0o644,
+            Some(SUBBLOCK_SIZE_BYTES as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw_trash_ino = cw_trash.inode_id();
+    cw_trash
+        .write(&vec![0x6B; SUBBLOCK_SIZE_BYTES])
+        .await
+        .unwrap();
+
+    // Block `client_a` heartbeats for `2.65 s` (`> 2.5 s` client write self-lock, `< 6.0 s` Meta grace):
+    gate.block_heartbeats.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_650)).await;
+    assert!(
+        !client_a.session().is_locally_writable_for(HomeShardId(0)),
+        "client_a local 2.5s write self-lock must have expired during heartbeat hiccup"
+    );
+    // Network recovers right as `client_a` invokes `close(&fh_buf_fail)` and `cw_trash.seal_and_atomic_rename(...)`!
+    gate.block_heartbeats.store(false, Ordering::SeqCst);
+
+    let close_lease_err = client_a
+        .close(&fh_buf_fail)
+        .await
+        .expect_err("close flushing buffered_small with expired 2.5s write lease must fail");
+    assert!(matches!(
+        close_lease_err,
+        ZulufsError::ClientLeaseExpired { .. }
+    ));
+    assert!(
+        client_a
+            .session()
+            .get_inode_state(buf_fail_attr.inode_id)
+            .is_none(),
+        "close must release SessionAgent handle state even when flush_local_small_buffer fails"
+    );
+    assert_eq!(
+        s0.getattr(zulufs_common::GetattrReq {
+            inode_id: buf_fail_attr.inode_id,
+        })
+        .await
+        .unwrap()
+        .writer_count,
+        0,
+        "close must release Meta writer_handles even when flush_local_small_buffer fails"
+    );
+
+    // Block heartbeats again briefly so `cw_trash.seal_and_atomic_rename` sees `!is_locally_writable_for`,
+    // then unblock immediately as `seal_and_atomic_rename` triggers `self.abort().await`!
+    gate.block_heartbeats.store(true, Ordering::SeqCst);
+    while client_a.session().is_locally_writable_for(HomeShardId(0)) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gate.block_heartbeats.store(false, Ordering::SeqCst);
+
+    let cw_err = cw_trash
+        .seal_and_atomic_rename(hiccup_dir, "hiccup_step.pt")
+        .await
+        .expect_err("seal_and_atomic_rename with expired 2.5s self-lock must fail and auto-abort");
+    assert!(matches!(cw_err, ZulufsError::ClientLeaseExpired { .. }));
+    assert!(
+        client_a.session().get_inode_state(cw_trash_ino).is_none(),
+        "auto-aborted CheckpointWriter must release SessionAgent state"
+    );
+
+    // `.tmp` was moved into Trash (`--trash-hours > 0`), AND `NsTruncate(0)` before `NsCloseFile`
+    // MUST already have staged `DeleteChunkIfSeqLt` for the `2 MiB` storage chunk!
+    let _ = s0.run_graveyard_pass().await.unwrap();
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(cw_trash_ino, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(
+            matches!(r, Err(ZulufsError::ChunkNotFound(_))),
+            "aborted CheckpointWriter 2 MiB chunk must NOT leak under --trash-hours > 0 after 2.5s lease hiccup: got {r:?}"
+        );
+    }
+    // Even after purging Trash + Graveyard, `0` leaked chunks or inodes remain:
+    let trash_items = s0.list_trash().await.unwrap().items;
+    for tr in trash_items {
+        let _ = s0
+            .purge_trash(PurgeTrashReq {
+                op_id: Some(tr.op_id),
+            })
+            .await
+            .unwrap();
+    }
+    let _ = s0.run_graveyard_pass().await.unwrap();
+
+    client_a.shutdown();
+    client_b.shutdown();
+    proxy_tcp.shutdown();
     cluster.shutdown().await;
 }

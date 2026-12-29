@@ -405,6 +405,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
+    #[inline]
+    fn is_local_not_leader(&self, err: &ZulufsError) -> bool {
+        matches!(
+            err,
+            ZulufsError::NotLeader { group_id, .. }
+                if *group_id == namespace_group_id(self.fsm.config().home_shard)
+        )
+    }
+
     async fn ensure_term_seeded(&self) -> zulufs_common::Result<u64> {
         let term = self.raft.metrics().borrow().current_term;
         let needs_seed = self.leases.lock().seeded_term != term;
@@ -592,10 +601,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(bytes) => bytes,
-                Err(ZulufsError::QuotaExceeded(_)) if flushed_barrier.is_some() => {
+                Err(err)
+                    if flushed_barrier.is_some()
+                        && !matches!(
+                            err,
+                            ZulufsError::ClientLeaseExpired { .. } | ZulufsError::EntryNotFound(_)
+                        )
+                        && !self.is_local_not_leader(&err) =>
+                {
                     // Innocent reader open (`O_RDONLY`) must succeed at committed `attr.size`
-                    // (`0` overdraft) while marking `crashed_writer_pending_trim` for the
-                    // over-quota writer's flushed tail chunks!
+                    // (`0` overdraft) even if the dirty writer exceeded quota or a remote quota
+                    // root shard is unreachable, marking `crashed_writer_pending_trim` for
+                    // uncharged flushed tail chunks!
                     self.propose_internal(NamespaceCmd::OpenRead {
                         inode_id: req.inode_id,
                         session_id: req.session_id,
@@ -679,23 +696,62 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if let Some(sid_str) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = sid_str.parse::<u64>()
                     {
-                        let _ = self
+                        if let Err(e) = self
                             .propose_internal(NamespaceCmd::BeginBufferRevoke {
                                 inode_id: req.inode_id,
                                 holder_session,
                             })
-                            .await?;
-                        revoked_flushed = self
+                            .await
+                        {
+                            self.finish_revoked_buffer_on_error(
+                                req.inode_id,
+                                revoked_holder,
+                                revoked_flushed,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                        match self
                             .flush_or_expire_holder(req.inode_id, holder_session, true)
-                            .await?;
-                        revoked_holder = Some(holder_session);
-                        continue;
+                            .await
+                        {
+                            Ok(flushed) => {
+                                revoked_flushed = flushed;
+                                revoked_holder = Some(holder_session);
+                                continue;
+                            }
+                            Err(e) => {
+                                self.finish_revoked_buffer_on_error(
+                                    req.inode_id,
+                                    Some(holder_session),
+                                    None,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
                     }
+                    self.finish_revoked_buffer_on_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
                     return Err(ZulufsError::LockConflict(msg));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.finish_revoked_buffer_on_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
+                    return Err(e);
+                }
             }
         }
+        self.finish_revoked_buffer_on_error(req.inode_id, revoked_holder, revoked_flushed)
+            .await;
         Err(ZulufsError::LockConflict(
             "exceeded OpenWrite buffer revocation retries".into(),
         ))
@@ -878,7 +934,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
-    async fn finish_revoked_buffer_after_quota_error(
+    async fn finish_revoked_buffer_on_error(
         &self,
         inode_id: InodeId,
         revoked_holder: Option<u64>,
@@ -887,7 +943,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let Some(holder_session) = revoked_holder else {
             return;
         };
-        if let Err(ZulufsError::QuotaExceeded(_)) = self
+        if self
             .propose_quota_aware(NamespaceCmd::FinishBufferRevoke {
                 inode_id,
                 holder_session,
@@ -895,6 +951,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 skip_over_quota: false,
             })
             .await
+            .is_err()
         {
             let _ = self
                 .propose_internal(NamespaceCmd::FinishBufferRevoke {
@@ -1106,32 +1163,62 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = rest.parse::<u64>()
                     {
-                        let _ = self
+                        if let Err(e) = self
                             .propose_internal(NamespaceCmd::BeginBufferRevoke {
                                 inode_id: req.inode_id,
                                 holder_session,
                             })
-                            .await?;
-                        revoked_flushed = self
+                            .await
+                        {
+                            self.finish_revoked_buffer_on_error(
+                                req.inode_id,
+                                revoked_holder,
+                                revoked_flushed,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                        match self
                             .flush_or_expire_holder(req.inode_id, holder_session, true)
-                            .await?;
-                        revoked_holder = Some(holder_session);
-                        continue;
+                            .await
+                        {
+                            Ok(flushed) => {
+                                revoked_flushed = flushed;
+                                revoked_holder = Some(holder_session);
+                                continue;
+                            }
+                            Err(e) => {
+                                self.finish_revoked_buffer_on_error(
+                                    req.inode_id,
+                                    Some(holder_session),
+                                    None,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
                     }
-                    return Err(ZulufsError::LockConflict(msg));
-                }
-                Err(ZulufsError::QuotaExceeded(msg)) => {
-                    self.finish_revoked_buffer_after_quota_error(
+                    self.finish_revoked_buffer_on_error(
                         req.inode_id,
                         revoked_holder,
                         revoked_flushed,
                     )
                     .await;
-                    return Err(ZulufsError::QuotaExceeded(msg));
+                    return Err(ZulufsError::LockConflict(msg));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.finish_revoked_buffer_on_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
+                    return Err(e);
+                }
             }
         }
+        self.finish_revoked_buffer_on_error(req.inode_id, revoked_holder, revoked_flushed)
+            .await;
         Err(ZulufsError::LockConflict(
             "exceeded Setattr buffer revocation retries".into(),
         ))
@@ -1403,32 +1490,62 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     if let Some(rest) = msg.strip_prefix("BUFFER_REVOKE_REQUIRED:")
                         && let Ok(holder_session) = rest.parse::<u64>()
                     {
-                        let _ = self
+                        if let Err(e) = self
                             .propose_internal(NamespaceCmd::BeginBufferRevoke {
                                 inode_id: req.inode_id,
                                 holder_session,
                             })
-                            .await?;
-                        revoked_flushed = self
+                            .await
+                        {
+                            self.finish_revoked_buffer_on_error(
+                                req.inode_id,
+                                revoked_holder,
+                                revoked_flushed,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                        match self
                             .flush_or_expire_holder(req.inode_id, holder_session, true)
-                            .await?;
-                        revoked_holder = Some(holder_session);
-                        continue;
+                            .await
+                        {
+                            Ok(flushed) => {
+                                revoked_flushed = flushed;
+                                revoked_holder = Some(holder_session);
+                                continue;
+                            }
+                            Err(e) => {
+                                self.finish_revoked_buffer_on_error(
+                                    req.inode_id,
+                                    Some(holder_session),
+                                    None,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
                     }
-                    return Err(ZulufsError::LockConflict(msg));
-                }
-                Err(ZulufsError::QuotaExceeded(msg)) => {
-                    self.finish_revoked_buffer_after_quota_error(
+                    self.finish_revoked_buffer_on_error(
                         req.inode_id,
                         revoked_holder,
                         revoked_flushed,
                     )
                     .await;
-                    return Err(ZulufsError::QuotaExceeded(msg));
+                    return Err(ZulufsError::LockConflict(msg));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.finish_revoked_buffer_on_error(
+                        req.inode_id,
+                        revoked_holder,
+                        revoked_flushed,
+                    )
+                    .await;
+                    return Err(e);
+                }
             }
         }
+        self.finish_revoked_buffer_on_error(req.inode_id, revoked_holder, revoked_flushed)
+            .await;
         Err(ZulufsError::LockConflict(
             "exceeded Truncate buffer revocation retries".into(),
         ))
@@ -2867,77 +2984,118 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: SessionHeartbeatReq,
     ) -> zulufs_common::Result<SessionHeartbeatResp> {
-        let _op_guard = self.lease_op_lock.lock().await;
-        let t_recv = self.ensure_linearizable_leader().await?;
-        // Reject zombie sessions whose lease was already expired & evicted (`ADR-0006` `R4 P0-1`,
-        // `R6 P1-1`): check both Raft-replicated eviction tombstone `Z/{sid}` and active lease map.
-        if self
-            .kv
-            .get(self.cfs.state_cf, &encode_u64_key(b"Z/", req.session_id))
-            .await?
-            .is_some()
-            || (req.callback_endpoint.is_none()
-                && !self.leases.lock().expiries_ms.contains_key(&req.session_id))
-        {
-            return Err(ZulufsError::ClientLeaseExpired {
-                session_id: req.session_id,
-            });
-        }
-        let cb_changed = if let Some(ref ep) = req.callback_endpoint {
-            let sess = self
-                .fsm
-                .load_session(self.kv.as_ref(), self.cfs, req.session_id)
-                .await?;
-            sess.callback_endpoint.as_deref() != Some(ep.as_str())
-        } else {
-            false
+        let (t_recv, cb_changed) = {
+            let _op_guard = self.lease_op_lock.lock().await;
+            let t_recv = self.ensure_linearizable_leader().await?;
+            // Reject zombie sessions whose lease was already expired & evicted (`ADR-0006` `R4 P0-1`,
+            // `R6 P1-1`): check both Raft-replicated eviction tombstone `Z/{sid}` and active lease map.
+            if self
+                .kv
+                .get(self.cfs.state_cf, &encode_u64_key(b"Z/", req.session_id))
+                .await?
+                .is_some()
+                || (req.callback_endpoint.is_none()
+                    && !self.leases.lock().expiries_ms.contains_key(&req.session_id))
+            {
+                return Err(ZulufsError::ClientLeaseExpired {
+                    session_id: req.session_id,
+                });
+            }
+            let cb_changed = if let Some(ref ep) = req.callback_endpoint {
+                let sess = self
+                    .fsm
+                    .load_session(self.kv.as_ref(), self.cfs, req.session_id)
+                    .await?;
+                sess.callback_endpoint.as_deref() != Some(ep.as_str())
+            } else {
+                false
+            };
+            self.touch_session_lease(req.session_id, t_recv);
+            if req.reported_sizes.is_empty() && !cb_changed {
+                return Ok(SessionHeartbeatResp {
+                    heartbeat_seq: req.heartbeat_seq,
+                });
+            }
+            (t_recv, cb_changed)
         };
-        if !req.reported_sizes.is_empty() || cb_changed {
+
+        // Coalesce duplicate `(inode_id, observed_truncate_seq)` entries to their maximum reported
+        // `size` outside `lease_op_lock` so slow remote `Quota Grant` / Trash eviction RPCs never
+        // head-of-line block sibling nodes' `SessionHeartbeat`s or double-count per-inode deltas.
+        let mut coalesced_sizes: Vec<zulufs_common::ReportedInodeSize> =
+            Vec::with_capacity(req.reported_sizes.len());
+        let mut pos_by_ino_seq: HashMap<(InodeId, u32), usize> = HashMap::new();
+        for rep in req.reported_sizes {
+            let key = (rep.inode_id, rep.observed_truncate_seq);
+            if let Some(&idx) = pos_by_ino_seq.get(&key) {
+                coalesced_sizes[idx].size = coalesced_sizes[idx].size.max(rep.size);
+            } else {
+                pos_by_ino_seq.insert(key, coalesced_sizes.len());
+                coalesced_sizes.push(rep);
+            }
+        }
+
+        if !coalesced_sizes.is_empty() || cb_changed {
             match self
                 .propose_quota_aware(NamespaceCmd::ReportSessionState {
                     session_id: req.session_id,
                     callback_endpoint: req.callback_endpoint.clone(),
-                    reported_sizes: req.reported_sizes.clone(),
+                    reported_sizes: coalesced_sizes.clone(),
                     skip_over_quota: false,
                 })
                 .await
             {
                 Ok(_) => {}
-                Err(ZulufsError::QuotaExceeded(_)) => {
-                    // Genuine `EDQUOT` on one or more dirty open files must NEVER kill the
-                    // compute node's `ClientSessionLease` (which would drop healthy files and
-                    // `flock` locks across the entire node!). Order multi-inode reports by delta
-                    // ascending, pre-fetch fitting grants/trash headroom per quota root, and
-                    // commit `skip_over_quota: true` so `callback_endpoint` and within-quota
-                    // sizes persist while over-quota files stay at committed `attr.size` (`0`
-                    // overdraft) with `crashed_writer_pending_trim = true` (explicit `fsync` /
-                    // `close` still surface deterministic `EDQUOT`).
-                    let mut fallback_sizes = req.reported_sizes;
+                Err(e @ ZulufsError::ClientLeaseExpired { .. }) => return Err(e),
+                Err(e) if self.is_local_not_leader(&e) => return Err(e),
+                Err(_) => {
+                    // Genuine `EDQUOT` or remote quota-root shard unavailability on one or more
+                    // dirty open files must NEVER kill the compute node's `ClientSessionLease` on
+                    // a healthy shard (which would drop healthy files and `flock` locks across the
+                    // entire node!). Order multi-inode reports by progressive delta ascending,
+                    // opportunistically pre-fetch fitting grants/trash headroom per quota root,
+                    // and commit `skip_over_quota: true` so `callback_endpoint` and within-quota
+                    // sizes persist while over-quota/ungranted files stay at committed `attr.size`
+                    // (`0` overdraft) with `crashed_writer_pending_trim = true`.
+                    let mut fallback_sizes = coalesced_sizes;
                     if fallback_sizes.len() > 1 {
                         let self_shard = self.fsm.config().home_shard;
+                        // Sort same-inode reports by `size` ascending first so progressive deltas
+                        // across multiple reports of the same `inode_id` never double-count.
+                        fallback_sizes.sort_by_key(|r| (r.inode_id.as_raw(), r.size));
+                        let mut sim_base: HashMap<InodeId, (u64, u32, Option<InodeId>)> =
+                            HashMap::new();
                         let mut annotated: Vec<(
                             u64,
                             Option<InodeId>,
                             zulufs_common::ReportedInodeSize,
                         )> = Vec::with_capacity(fallback_sizes.len());
                         for rep in fallback_sizes {
-                            let (delta, qroot) = match self
-                                .fsm
-                                .load_inode(self.kv.as_ref(), self.cfs, rep.inode_id)
-                                .await?
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                sim_base.entry(rep.inode_id)
+                                && let Some(attr) = self
+                                    .fsm
+                                    .load_inode(self.kv.as_ref(), self.cfs, rep.inode_id)
+                                    .await?
                             {
-                                Some(attr)
-                                    if rep.observed_truncate_seq == attr.truncate_seq
-                                        && rep.size > attr.size =>
+                                e.insert((attr.size, attr.truncate_seq, attr.quota_root_ino));
+                            }
+                            let (delta, qroot) = match sim_base.get_mut(&rep.inode_id) {
+                                Some((cur_sz, tseq, qr))
+                                    if rep.observed_truncate_seq == *tseq && rep.size > *cur_sz =>
                                 {
-                                    (rep.size - attr.size, attr.quota_root_ino)
+                                    let d = rep.size - *cur_sz;
+                                    *cur_sz = rep.size;
+                                    (d, *qr)
                                 }
-                                Some(attr) => (0, attr.quota_root_ino),
+                                Some((_, _, qr)) => (0, *qr),
                                 None => (0, None),
                             };
                             annotated.push((delta, qroot, rep));
                         }
-                        annotated.sort_by_key(|(delta, _, rep)| (*delta, rep.inode_id.as_raw()));
+                        annotated.sort_by_key(|(delta, _, rep)| {
+                            (*delta, rep.inode_id.as_raw(), rep.size)
+                        });
                         let mut deltas_by_root: HashMap<InodeId, Vec<u64>> = HashMap::new();
                         for &(delta, qroot_opt, _) in &annotated {
                             if delta > 0
@@ -2958,13 +3116,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             for d in deltas {
                                 cum = cum.saturating_add(d);
                                 if qr.home_shard() != self_shard {
-                                    match self
+                                    if self
                                         .acquire_remote_quota_grant(qr, cum, 0, &probe_cmd)
                                         .await
+                                        .is_err()
                                     {
-                                        Ok(()) => {}
-                                        Err(ZulufsError::QuotaExceeded(_)) => break,
-                                        Err(other) => return Err(other),
+                                        break;
                                     }
                                 } else {
                                     let fits = match m5_enterprise::load_dir_quota(
@@ -2978,11 +3135,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                             if q.used_bytes.saturating_add(cum) <= q.max_bytes {
                                                 true
                                             } else {
-                                                self.reclaim_home_quota_headroom(qr, cum, 0).await?
+                                                self.reclaim_home_quota_headroom(qr, cum, 0)
+                                                    .await
+                                                    .unwrap_or(false)
                                             }
                                         }
                                         Ok(_) => true,
-                                        Err(other) => return Err(other),
+                                        Err(_) => false,
                                     };
                                     if !fits {
                                         break;
@@ -3000,10 +3159,24 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         })
                         .await?;
                 }
-                Err(other) => return Err(other),
             }
         }
-        self.touch_session_lease(req.session_id, t_recv);
+
+        {
+            let _op_guard = self.lease_op_lock.lock().await;
+            if self
+                .kv
+                .get(self.cfs.state_cf, &encode_u64_key(b"Z/", req.session_id))
+                .await?
+                .is_some()
+            {
+                return Err(ZulufsError::ClientLeaseExpired {
+                    session_id: req.session_id,
+                });
+            }
+            let post_ms = self.leases.lock().now_mono_ms().max(t_recv);
+            self.touch_session_lease(req.session_id, post_ms);
+        }
         Ok(SessionHeartbeatResp {
             heartbeat_seq: req.heartbeat_seq,
         })
@@ -5332,6 +5505,97 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break plan;
                         }
                     }
+                    // If concurrent TTL/manual `purge_trash` purged a sibling hardlink mid-scan,
+                    // re-verify any buffered `pending_hardlinks` groups against live `attr.nlink`
+                    // before giving up so completable hardlink groups never trigger spurious `EDQUOT`.
+                    if !pending_hardlinks.is_empty() {
+                        let mut cand_inos: Vec<(u64, u16, u64, InodeId)> = pending_hardlinks
+                            .iter()
+                            .filter_map(|(&ino, grp)| {
+                                grp.first()
+                                    .map(|f| (f.expires_at_ms, f.trash_shard.0, f.op_id, ino))
+                            })
+                            .collect();
+                        cand_inos.sort_unstable();
+                        for (_, _, _, ino) in cand_inos {
+                            let approx_b = pending_hardlinks
+                                .get(&ino)
+                                .and_then(|g| g.last())
+                                .map_or(0, |x| x.quota_bytes);
+                            let fresh_meta = if ino.home_shard() == self_shard {
+                                match self.fsm.load_inode(self.kv.as_ref(), self.cfs, ino).await {
+                                    Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
+                                        let sz = if attr.file_type == FileType::Regular {
+                                            attr.size
+                                        } else {
+                                            0
+                                        };
+                                        Some((sz, attr.nlink.max(1)))
+                                    }
+                                    Ok(Some(_)) | Ok(None) => None,
+                                    Err(_) => Some((approx_b, 1)),
+                                }
+                            } else {
+                                match self
+                                    .call_remote_shard::<_, GetattrResp>(
+                                        ino.home_shard(),
+                                        RpcOpCode::NsGetattr,
+                                        false,
+                                        &GetattrReq { inode_id: ino },
+                                    )
+                                    .await
+                                {
+                                    Ok(ga) => {
+                                        if ga.attr.quota_root_ino != Some(qroot) {
+                                            None
+                                        } else {
+                                            let sz = if ga.attr.file_type == FileType::Regular {
+                                                ga.attr.size
+                                            } else {
+                                                0
+                                            };
+                                            Some((sz, ga.attr.nlink.max(1)))
+                                        }
+                                    }
+                                    Err(ZulufsError::EntryNotFound(ref msg))
+                                        if !Self::is_shard_routing_not_found(msg) =>
+                                    {
+                                        None
+                                    }
+                                    Err(_) => Some((approx_b, 1)),
+                                }
+                            };
+                            inode_meta.insert(ino, fresh_meta);
+                            match fresh_meta {
+                                None => {
+                                    pending_hardlinks.remove(&ino);
+                                }
+                                Some((sz, live_nlink)) => {
+                                    let ready = pending_hardlinks
+                                        .get(&ino)
+                                        .is_some_and(|g| g.len() as u32 >= live_nlink);
+                                    if ready {
+                                        let complete =
+                                            pending_hardlinks.remove(&ino).unwrap_or_default();
+                                        let last_pos = complete.len().saturating_sub(1);
+                                        for (pos, link_it) in complete.into_iter().enumerate() {
+                                            let (fb, fi) =
+                                                if pos == last_pos { (sz, 1u64) } else { (0, 0) };
+                                            plan.push((link_it, fb, fi));
+                                        }
+                                        plan_free_b = plan_free_b.saturating_add(sz);
+                                        plan_free_i = plan_free_i.saturating_add(1);
+                                        if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
+                            break plan;
+                        }
+                    }
                     return Ok(false);
                 };
 
@@ -5341,12 +5605,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
 
                 // Lazy FIFO candidate resolution:
-                // 1) `verified_nlink.is_some()`: pre-verified on `trash_shard == home_shard` (`0` RPCs);
+                // 1) `verified_nlink.is_some()`: pre-verified on `trash_shard == home_shard` (`0` RPCs,
+                //    refreshing `inode_meta` if a concurrent sibling purge lowered `attr.nlink`!);
                 // 2) `home == self_shard`: direct local KV `load_inode` (`0` extra `ensure_linearizable()`);
                 // 3) `verified_nlink.is_none() && home != self_shard`: on-demand remote `NsGetattr`.
-                let meta_opt = if let Some(&cached) = inode_meta.get(&it.inode_id) {
-                    cached
-                } else if let Some(nlink) = it.verified_nlink {
+                let meta_opt = if let Some(nlink) = it.verified_nlink {
                     let sz = if it.file_type == FileType::Regular {
                         it.quota_bytes
                     } else {
@@ -5355,6 +5618,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let m = Some((sz, nlink.max(1)));
                     inode_meta.insert(it.inode_id, m);
                     m
+                } else if let Some(&cached) = inode_meta.get(&it.inode_id) {
+                    cached
                 } else if it.inode_id.home_shard() == self_shard {
                     let m = match self
                         .fsm
@@ -5486,7 +5751,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 break;
             }
             let any_stream_remaining = streams.iter().any(|s| !s.buf.is_empty() || !s.exhausted);
-            if any_stream_remaining || !did_fallback_recall {
+            if any_stream_remaining || !pending_hardlinks.is_empty() || !did_fallback_recall {
                 continue;
             }
             break;

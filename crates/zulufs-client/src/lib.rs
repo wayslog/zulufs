@@ -835,16 +835,83 @@ impl ZulufsClient {
         handle: &FileHandle,
         origin: MutationOrigin,
     ) -> Result<()> {
+        let clamp_remaining_reader_state = || async {
+            if handle.writable
+                && self.session.get_inode_state(handle.inode_id).is_some()
+                && self.session.local_writer_count(handle.inode_id) == 0
+            {
+                if !self.session.is_paused()
+                    && let Ok(ga) = self
+                        .router
+                        .call_meta_shard::<_, GetattrResp>(
+                            handle.inode_id.home_shard(),
+                            RpcOpCode::NsGetattr,
+                            false,
+                            &GetattrReq {
+                                inode_id: handle.inode_id,
+                            },
+                        )
+                        .await
+                {
+                    self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        st.attr = ga.attr.clone();
+                        st.truncate_fence = ga.truncate_fence;
+                        st.persisted_size = ga.attr.size;
+                        st.dirty_size_reported = true;
+                        st.buffered_small = None;
+                    });
+                } else {
+                    self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        st.dirty_size_reported = true;
+                        st.buffered_small = None;
+                    });
+                }
+            }
+        };
+
         let (final_size, obs_seq) = if handle.writable {
-            let (sz, seq) = file_io::flush_local_small_buffer(
+            match file_io::flush_local_small_buffer(
                 &self.router,
                 &self.session,
                 &self.pool,
                 handle.inode_id,
                 false,
             )
-            .await?;
-            (Some(sz), seq)
+            .await
+            {
+                Ok((sz, seq)) => (Some(sz), seq),
+                Err(flush_err) => {
+                    let seq = self
+                        .session
+                        .get_inode_state(handle.inode_id)
+                        .map_or(0, |s| s.attr.truncate_seq);
+                    if !self.session.is_paused() {
+                        let _ = self
+                            .router
+                            .call_meta_shard::<_, ()>(
+                                handle.inode_id.home_shard(),
+                                RpcOpCode::NsCloseFile,
+                                true,
+                                &CloseFileReq {
+                                    inode_id: handle.inode_id,
+                                    session_id: self.session.session_id(),
+                                    handle_id: handle.handle_id,
+                                    write: true,
+                                    final_size: None,
+                                    observed_truncate_seq: seq,
+                                },
+                            )
+                            .await;
+                    }
+                    self.coherence
+                        .on_data_mutated(origin, handle.inode_id)
+                        .await;
+                    self.session
+                        .release_inode_handle(handle.inode_id, handle.writable);
+                    clamp_remaining_reader_state().await;
+                    return Err(flush_err);
+                }
+            }
         } else {
             let seq = self
                 .session
@@ -868,62 +935,22 @@ impl ZulufsClient {
                 },
             )
             .await;
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
+        if handle.writable {
+            self.coherence
+                .on_data_mutated(origin, handle.inode_id)
+                .await;
+        }
+        self.session
+            .release_inode_handle(handle.inode_id, handle.writable);
         match close_res {
-            Ok(()) => {
-                // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
-                if handle.writable {
-                    self.coherence
-                        .on_data_mutated(origin, handle.inode_id)
-                        .await;
-                }
-                self.session
-                    .release_inode_handle(handle.inode_id, handle.writable);
-                Ok(())
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Single-shot POSIX `close(2)`: release local handle refcount and clamp any
+                // remaining open sibling reader handle's cached EOF to committed `Getattr`.
+                clamp_remaining_reader_state().await;
+                Err(err)
             }
-            Err(ZulufsError::QuotaExceeded(msg)) => {
-                // Meta already closed `handle.handle_id` at committed `attr.size` and fenced
-                // uncharged tail chunks; release local handle refcount (and clamp any remaining
-                // open sibling reader handle's cached EOF to committed `Getattr`) before returning `EDQUOT`.
-                if handle.writable {
-                    self.coherence
-                        .on_data_mutated(origin, handle.inode_id)
-                        .await;
-                }
-                self.session
-                    .release_inode_handle(handle.inode_id, handle.writable);
-                if handle.writable
-                    && self.session.get_inode_state(handle.inode_id).is_some()
-                    && self.session.local_writer_count(handle.inode_id) == 0
-                {
-                    if let Ok(ga) = self
-                        .router
-                        .call_meta_shard::<_, GetattrResp>(
-                            handle.inode_id.home_shard(),
-                            RpcOpCode::NsGetattr,
-                            false,
-                            &GetattrReq {
-                                inode_id: handle.inode_id,
-                            },
-                        )
-                        .await
-                    {
-                        self.session.with_inode_state_mut(handle.inode_id, |st| {
-                            st.attr = ga.attr.clone();
-                            st.truncate_fence = ga.truncate_fence;
-                            st.persisted_size = ga.attr.size;
-                            st.dirty_size_reported = true;
-                            st.buffered_small = None;
-                        });
-                    } else {
-                        self.session.with_inode_state_mut(handle.inode_id, |st| {
-                            st.dirty_size_reported = true;
-                            st.buffered_small = None;
-                        });
-                    }
-                }
-                Err(ZulufsError::QuotaExceeded(msg))
-            }
-            Err(other) => Err(other),
         }
     }
 
