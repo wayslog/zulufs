@@ -14581,3 +14581,792 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
     srv_s1.shutdown().await;
     srv.shutdown().await;
 }
+
+/// Regression covering:
+/// 1. Shared `DirMeta.freeze_lease_expires_ms` hygiene across natural lease expiry:
+///    - After an ambiguous `FreezeEmptyPartition` lease expires naturally without `unfreeze_partition`
+///      (`dm.deleting == true && ts_ms >= dm.freeze_lease_expires_ms`), a subsequent `FreezeSubrange`
+///      / `split_dir_subrange` MUST clear `dm.deleting = false` instead of resurrecting a whole-dir
+///      `rmdir` freeze that blocks writes to the unfrozen lower hash subrange `[0..=32767]`.
+///    - Conversely, `FreezeEmptyPartition` clears any expired `dm.frozen_subrange` so post-freeze
+///      `split_in_flight` checks never spuriously abort `rmdir` / directory-overwrite `rename`.
+/// 2. Concurrent `rmdir(dst_parent, dst_name)` retiring `ov_ino` between `NamespaceService::rename`'s
+///    `existing_dst` lookup and `FreezeEmptyPartition`: `rename` retries `ov_attempt` and succeeds
+///    instead of failing with spurious `EntryNotFound` (`ENOENT`).
+/// 3. `NamespaceService::lookup_dentry` returning `Ok(LookupDentryResp { attr: None, .. })` (not
+///    `Err(EntryNotFound)`) when a remote-home dentry's inode was retired concurrently.
+/// 4. Non-home partition-shard `expected_partitions` epoch verification in `InstallDst`, plus
+///    `NamespaceCmd::Rmdir` / `NamespaceService::rmdir` `StaleDirPartitionEpoch` fallback and
+///    immediate `DropEmptyPartition` outbox flush on home-born `K >= 2` split directories.
+/// 5. Directory-overwrite `rename` where `dst_part_shard != ov_ino.home_shard()` for an emptied
+///    `K = 2` split target directory while an unrelated sibling subrange `[32768..=65535]` of
+///    `dst_parent` is actively frozen (`FreezeSubrange`).
+/// 6. `seal_and_atomic_rename` retry idempotency when `CloseFile` (`Step 2`) commits on remote
+///    `tmp_ino.home_shard()` and `Step 3` (`rename`) hits a mid-flight `StaleDirPartitionEpoch`:
+///    retrying with the now-closed `handle_id` succeeds with single quota charge and single
+///    `data_generation` bump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_retry_idempotency() {
+    use std::sync::atomic::AtomicBool;
+    use zulufs_common::{
+        DirectoryPartitionRange, FileType, FreezeEmptyPartitionReq, FreezeSubrangeReq,
+        OverwrittenDirFreeze, RmdirReq, SealAndAtomicRenameReq,
+    };
+    use zulufs_kv::KvWriteBatch;
+    use zulufs_meta::MetaRaftResponse;
+    use zulufs_meta::namespace::types::encode_ino_key;
+
+    let srv = start_manual_sweep_meta(&[0, 2], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s2 = srv.namespace_shard(HomeShardId(2)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    struct ReviewEdgeProxy {
+        fwd_tcp: Arc<zulufs_transport::TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        s1_ns: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+        rmdir_before_freeze_parent: AtomicU64,
+        rmdir_before_freeze_name: parking_lot::Mutex<String>,
+        rmdir_before_freeze_once: AtomicBool,
+        stale_epoch_on_install_dst_once: AtomicBool,
+    }
+    impl zulufs_transport::RpcHandler for ReviewEdgeProxy {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == zulufs_common::RpcOpCode::NsFreezeEmptyPartition as u16
+                    && self.rmdir_before_freeze_once.swap(false, Ordering::SeqCst)
+                {
+                    let parent =
+                        InodeId::from_raw(self.rmdir_before_freeze_parent.load(Ordering::SeqCst));
+                    let name = self.rmdir_before_freeze_name.lock().clone();
+                    // Concurrently retire `ov_ino` via `rmdir` right after coordinator resolved
+                    // `existing_dst` and right before `NsFreezeEmptyPartition` executes!
+                    self.s1_ns.rmdir(RmdirReq { parent, name }).await?;
+                }
+                if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
+                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    if matches!(req.action, CrossShardRenameAction::InstallDst { .. })
+                        && self
+                            .stale_epoch_on_install_dst_once
+                            .swap(false, Ordering::SeqCst)
+                    {
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 99,
+                            actual: 1,
+                        });
+                    }
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(3))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = zulufs_transport::TcpTransport::new();
+    let proxy = Arc::new(ReviewEdgeProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        s1_ns: Arc::clone(s1),
+        rmdir_before_freeze_parent: AtomicU64::new(0),
+        rmdir_before_freeze_name: parking_lot::Mutex::new(String::new()),
+        rmdir_before_freeze_once: AtomicBool::new(false),
+        stale_epoch_on_install_dst_once: AtomicBool::new(false),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_shard(zulufs_common::PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let low_name = |prefix: &str| -> String {
+        (0..2000u32)
+            .map(|i| format!("{prefix}_{i}"))
+            .find(|n| dir_name_hash16(n.as_bytes()) < 32_768)
+            .unwrap()
+    };
+    let high_name = |prefix: &str| -> String {
+        (0..2000u32)
+            .map(|i| format!("{prefix}_{i}"))
+            .find(|n| dir_name_hash16(n.as_bytes()) >= 32_768)
+            .unwrap()
+    };
+
+    // --- 1) Expired `FreezeEmptyPartition` (`dm.deleting == true`) MUST NOT resurrect on `FreezeSubrange` ---
+    let ov_survivor = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "ov_survivor_split".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.freeze_empty_partition(FreezeEmptyPartitionReq {
+        dir_ino: ov_survivor,
+        lease_ms: 1_000,
+        expected_partitions: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s0.get_dir_meta(GetDirMetaReq {
+            dir_ino: ov_survivor
+        })
+        .await
+        .unwrap()
+        .dir_meta
+        .deleting
+    );
+    // Let the 1s `FreezeEmptyPartition` lease expire naturally WITHOUT calling `unfreeze_partition`!
+    tokio::time::sleep(Duration::from_millis(1_060)).await;
+    let l_pre = low_name("low_pre");
+    let h_pre = high_name("high_pre");
+    let _ = s0
+        .create(CreateReq {
+            parent: ov_survivor,
+            name: l_pre,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9901,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+    let _ = s0
+        .create(CreateReq {
+            parent: ov_survivor,
+            name: h_pre,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9902,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap();
+
+    // Freeze upper half `[32768..=65535]` for 15s: MUST clear stale `dm.deleting = false` so writes
+    // to the unfrozen lower half `[0..=32767]` SUCCEED and `split_dir_subrange` completes!
+    s0.freeze_subrange(FreezeSubrangeReq {
+        dir_ino: ov_survivor,
+        freeze_start: 32_768,
+        freeze_end: u16::MAX,
+        dest_shard: HomeShardId(2),
+        lease_ms: 15_000,
+    })
+    .await
+    .unwrap();
+    let after_subrange_dm = s0
+        .get_dir_meta(GetDirMetaReq {
+            dir_ino: ov_survivor,
+        })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert!(
+        !after_subrange_dm.deleting,
+        "FreezeSubrange must clear expired dm.deleting so narrow-range freeze does not become whole-dir Busy"
+    );
+    let l_during = low_name("low_during_split");
+    s0.create(CreateReq {
+        parent: ov_survivor,
+        name: l_during,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 9903,
+        handle_id: 1,
+        callback_endpoint: None,
+        expected_size: None,
+        alloc_view_id: 1,
+    })
+    .await
+    .expect("foreground create in unfrozen lower subrange [0..=32767] must succeed during split");
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: ov_survivor,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .expect("split_dir_subrange must resume and complete cleanly after expired deleting lease");
+
+    // Mirror check: expired `dm.frozen_subrange` (after `b"W/"` is absent) is cleared by
+    // `FreezeEmptyPartition` so `rmdir` does not trip `split_in_flight`!
+    let mirror_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "mirror_expired_subrange".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.freeze_subrange(FreezeSubrangeReq {
+        dir_ino: mirror_dir,
+        freeze_start: 32_768,
+        freeze_end: u16::MAX,
+        dest_shard: HomeShardId(2),
+        lease_ms: 500,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(560)).await;
+    let mut wb = srv.kv().write_batch();
+    wb.delete(s0.cfs().state_cf, &encode_ino_key(b"W/", mirror_dir));
+    srv.kv().commit_batch(wb, true).await.unwrap();
+    let mirror_f_dm = s0
+        .get_dir_meta(GetDirMetaReq {
+            dir_ino: mirror_dir,
+        })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert!(mirror_f_dm.frozen_subrange.is_some());
+    s0.freeze_empty_partition(FreezeEmptyPartitionReq {
+        dir_ino: mirror_dir,
+        lease_ms: 2_000,
+        expected_partitions: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s0.get_dir_meta(GetDirMetaReq {
+            dir_ino: mirror_dir
+        })
+        .await
+        .unwrap()
+        .dir_meta
+        .frozen_subrange
+        .is_none(),
+        "FreezeEmptyPartition must clear expired dm.frozen_subrange"
+    );
+    s0.unfreeze_partition(zulufs_common::UnfreezePartitionReq {
+        dir_ino: mirror_dir,
+    })
+    .await
+    .unwrap();
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "mirror_expired_subrange".into(),
+    })
+    .await
+    .unwrap();
+
+    // --- 2) Concurrent `rmdir(dst_parent, dst_name)` retiring `ov_ino` before `FreezeEmptyPartition` ---
+    let s1_host = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "s1_host_race".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: s1_host,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let _vanishing_ov = s1
+        .mkdir(MkdirReq {
+            parent: s1_host,
+            name: "vanishing_ov".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let src_for_vanishing = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "src_for_vanishing".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    proxy
+        .rmdir_before_freeze_parent
+        .store(s1_host.as_raw(), Ordering::SeqCst);
+    *proxy.rmdir_before_freeze_name.lock() = "vanishing_ov".into();
+    proxy.rmdir_before_freeze_once.store(true, Ordering::SeqCst);
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: "src_for_vanishing".into(),
+        dst_parent: s1_host,
+        dst_name: "vanishing_ov".into(),
+    })
+    .await
+    .expect("concurrent rmdir of target directory during rename pre-freeze must retry and succeed");
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: s1_host,
+            name: "vanishing_ov".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        src_for_vanishing
+    );
+
+    // --- 3) `lookup_dentry` on a remote-home dentry whose inode was retired concurrently ---
+    let orphan_dentry_file = s1
+        .create(CreateReq {
+            parent: s1_host,
+            name: "temp_born_s1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9904,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: orphan_dentry_file.inode_id,
+        session_id: 9904,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: orphan_dentry_file.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.rename(RenameReq {
+        src_parent: s1_host,
+        src_name: "temp_born_s1.bin".into(),
+        dst_parent: InodeId::ROOT,
+        dst_name: "remote_on_s0.bin".into(),
+    })
+    .await
+    .unwrap();
+    // Simulate the mid-unlink race window where `I/{ino}` on `Shard 1` was already retired right
+    // before `s0.lookup_dentry(ROOT, "remote_on_s0.bin")` sends `NsGetattr` to `Shard 1`:
+    let mut wb_retire = srv_s1.kv().write_batch();
+    wb_retire.delete(
+        s1.cfs().state_cf,
+        &encode_ino_key(b"I/", orphan_dentry_file.inode_id),
+    );
+    srv_s1.kv().commit_batch(wb_retire, true).await.unwrap();
+    let ld_resp = s0
+        .lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: "remote_on_s0.bin".into(),
+        })
+        .await
+        .expect("lookup_dentry must return Ok(attr: None) on retired remote inode");
+    assert!(ld_resp.attr.is_none());
+    assert!(
+        matches!(
+            s0.lookup(LookupReq {
+                parent: InodeId::ROOT,
+                name: "remote_on_s0.bin".into(),
+            })
+            .await,
+            Err(ZulufsError::EntryNotFound(_))
+        ),
+        "lookup() must still map attr == None to EntryNotFound"
+    );
+    s0.unlink(UnlinkReq {
+        parent: InodeId::ROOT,
+        name: "remote_on_s0.bin".into(),
+    })
+    .await
+    .unwrap();
+
+    // --- 4) `NamespaceCmd::Rmdir` split/remote-home `StaleDirPartitionEpoch` + immediate `K=2` flush
+    //        + non-home partition-shard `InstallDst` `expected_partitions` epoch verification ---
+    let k2_rmdir_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "k2_home_rmdir_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: k2_rmdir_dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(2)],
+    })
+    .await
+    .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let direct_rmdir_k2 = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: now_ms,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::Rmdir(RmdirReq {
+                parent: InodeId::ROOT,
+                name: "k2_home_rmdir_dir".into(),
+            }))
+            .unwrap(),
+        })
+        .await
+        .unwrap()
+        .data;
+    assert!(
+        matches!(
+            direct_rmdir_k2,
+            MetaRaftResponse::Err(zulufs_common::WireRpcError::StaleDirPartitionEpoch { .. })
+        ),
+        "NamespaceCmd::Rmdir on empty split directory must return StaleDirPartitionEpoch (not DirectoryNotEmpty), got {:?}",
+        direct_rmdir_k2
+    );
+    // `s0.rmdir` on home-born `K=2` split directory MUST flush `DropEmptyPartition` to `Shard 2` immediately!
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "k2_home_rmdir_dir".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s2.get_dir_meta(GetDirMetaReq {
+            dir_ino: k2_rmdir_dir
+        })
+        .await
+        .is_err(),
+        "home-born K=2 split rmdir must immediately flush DropEmptyPartition outbox to remote partition shards"
+    );
+
+    // --- 5) Edge Case 1: Directory-overwrite `rename` where `dst_part_shard != ov_ino.home_shard()`
+    //        for an emptied `K = 2` split directory while an unrelated sibling subrange of `dst_parent`
+    //        is actively frozen via `FreezeSubrange` (+ non-home `InstallDst` stale epoch check) ---
+    let ov_s0_on_s1_name = low_name("ov_k2_in_low_range");
+    let ov_s0_born = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "ov_s0_born_tmp".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    assert_eq!(ov_s0_born.home_shard(), HomeShardId(0));
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: ov_s0_born,
+        shard_ids: vec![HomeShardId(1), HomeShardId(2)],
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: "ov_s0_born_tmp".into(),
+        dst_parent: s1_host,
+        dst_name: ov_s0_on_s1_name.clone(),
+    })
+    .await
+    .unwrap();
+
+    // Non-home partition shard (`Shard 1`) `InstallDst` MUST reject stale `expected_partitions` epoch!
+    s1.freeze_empty_partition(FreezeEmptyPartitionReq {
+        dir_ino: ov_s0_born,
+        lease_ms: 3_000,
+        expected_partitions: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let stale_nonhome_install = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: (1u64 << 47) | 991_111,
+                dst_parent: s1_host,
+                dst_name: ov_s0_on_s1_name.clone(),
+                entry: DirEntry {
+                    inode_id: src_for_vanishing,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from(ov_s0_on_s1_name.clone()),
+                },
+                overwritten_dir_freeze: Some(OverwrittenDirFreeze {
+                    ov_ino: ov_s0_born,
+                    partition_shards: vec![HomeShardId(0), HomeShardId(1), HomeShardId(2)],
+                    expected_partitions: vec![
+                        DirectoryPartitionRange {
+                            start_hash: 0,
+                            end_hash: 32_767,
+                            owner_shard: HomeShardId(1),
+                            partition_epoch: 999, // Stale/mismatched epoch on non-home Shard 1!
+                        },
+                        DirectoryPartitionRange {
+                            start_hash: 32_768,
+                            end_hash: u16::MAX,
+                            owner_shard: HomeShardId(2),
+                            partition_epoch: 999,
+                        },
+                    ],
+                    freeze_expires_at_ms: u64::MAX,
+                }),
+            },
+        })
+        .await
+        .expect_err(
+            "non-home partition shard InstallDst must reject mismatched expected_partitions",
+        );
+    assert!(matches!(
+        stale_nonhome_install,
+        ZulufsError::StaleDirPartitionEpoch { .. }
+    ));
+    s1.unfreeze_partition(zulufs_common::UnfreezePartitionReq {
+        dir_ino: ov_s0_born,
+    })
+    .await
+    .unwrap();
+
+    // Freeze unrelated sibling subrange `[32_768..=65_535]` of `s1_host` on `Shard 1` while
+    // `ov_s0_on_s1_name` lives in `[0..=32_767]`, and overwrite `ov_s0_born` (`home == Shard 0`,
+    // partitions on `[Shard 1, Shard 2]`, hosted on `dst_part_shard == Shard 1 != Shard 0`)!
+    s1.freeze_subrange(FreezeSubrangeReq {
+        dir_ino: s1_host,
+        freeze_start: 32_768,
+        freeze_end: u16::MAX,
+        dest_shard: HomeShardId(2),
+        lease_ms: 10_000,
+    })
+    .await
+    .unwrap();
+    let repl_from_s2 = s2
+        .mkdir(MkdirReq {
+            parent: ov_survivor,
+            name: high_name("repl_born_s2"),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let repl_s2_name = high_name("repl_born_s2");
+    s2.rename(RenameReq {
+        src_parent: ov_survivor,
+        src_name: repl_s2_name,
+        dst_parent: s1_host,
+        dst_name: ov_s0_on_s1_name.clone(),
+    })
+    .await
+    .expect("directory-overwrite rename into unfrozen lower subrange must succeed while upper sibling subrange is frozen");
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s2.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: s1_host,
+            name: ov_s0_on_s1_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        repl_from_s2.inode_id
+    );
+    assert!(
+        s0.get_dir_meta(GetDirMetaReq {
+            dir_ino: ov_s0_born
+        })
+        .await
+        .is_err(),
+        "ov_s0_born home shard (Shard 0) must be retired via DropEmptyPartition from dst_part_shard (Shard 1)"
+    );
+    assert!(
+        s1.get_dir_meta(GetDirMetaReq {
+            dir_ino: ov_s0_born
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        s2.get_dir_meta(GetDirMetaReq {
+            dir_ino: ov_s0_born
+        })
+        .await
+        .is_err()
+    );
+
+    // --- 6) Edge Case 2: `seal_and_atomic_rename` retry idempotency after `CloseFile` (`Step 2`)
+    //        commits on remote `tmp_ino.home_shard()` and `Step 3` (`rename`) hits `StaleDirPartitionEpoch` ---
+    let q_seal_retry = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q_seal_retry_idemp".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_seal_retry,
+        max_bytes: 5_000, // Tight quota: double-charging `4_000` bytes on retry would hit `EDQUOT` (`8_000 > 5_000`)!
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let s1_ckpt_dst = s0
+        .mkdir(MkdirReq {
+            parent: q_seal_retry,
+            name: "s1_ckpt_dst".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: s1_ckpt_dst,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let dst_low_ckpt = low_name("final_ckpt");
+    let tmp_low_ckpt = low_name("tmp_ckpt");
+    let remote_writer_tmp = s1
+        .create(CreateReq {
+            parent: s1_ckpt_dst,
+            name: tmp_low_ckpt.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9905,
+            handle_id: 77,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let init_gen = remote_writer_tmp.data_generation;
+
+    // Attempt 1 on `s0`: `Step 2` (`NsCloseFile` on `Shard 1`) SUCCEEDS (charging `4_000` bytes and
+    // bumping `data_generation` to `init_gen + 1`), then `Step 3` (`InstallDst` on `Shard 1`) hits
+    // mid-flight `StaleDirPartitionEpoch`!
+    proxy
+        .stale_epoch_on_install_dst_once
+        .store(true, Ordering::SeqCst);
+    let seal_req = SealAndAtomicRenameReq {
+        session_id: 9905,
+        handle_id: 77,
+        tmp_parent: s1_ckpt_dst,
+        tmp_name: tmp_low_ckpt,
+        dst_parent: s1_ckpt_dst,
+        dst_name: dst_low_ckpt.clone(),
+        final_size: 4_000,
+        observed_truncate_seq: remote_writer_tmp.truncate_seq,
+    };
+    let mid_split_err = s0
+        .seal_and_atomic_rename(seal_req.clone())
+        .await
+        .expect_err("injected mid-flight StaleDirPartitionEpoch in Step 3 rename");
+    assert!(matches!(
+        mid_split_err,
+        ZulufsError::StaleDirPartitionEpoch { .. }
+    ));
+
+    // Attempt 2 (retry with the SAME now-closed `handle_id = 77` and `final_size = 4_000`):
+    // MUST succeed idempotently without `EDQUOT` (no double `4_000`-byte charge) and without
+    // double-bumping `data_generation`!
+    let sealed_retry_attr = s0.seal_and_atomic_rename(seal_req).await.expect(
+        "retrying seal_and_atomic_rename after Step-2 CloseFile commit must succeed idempotently",
+    );
+    assert_eq!(sealed_retry_attr.inode_id, remote_writer_tmp.inode_id);
+    assert_eq!(sealed_retry_attr.size, 4_000);
+    assert_eq!(
+        sealed_retry_attr.data_generation,
+        init_gen + 1,
+        "idempotent CloseFile retry must bump data_generation exactly once"
+    );
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: s1_ckpt_dst,
+            name: dst_low_ckpt,
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        4_000
+    );
+
+    proxy_tcp.shutdown();
+    srv_s1.shutdown().await;
+    srv.shutdown().await;
+}

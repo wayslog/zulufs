@@ -849,6 +849,15 @@ impl NamespaceFsm {
                     .get_dentry(cfs.dir_cf, req.parent, h16, req.name.as_bytes())
                     .await?
                     .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+                if entry.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(req.name));
+                }
+                if entry.inode_id.home_shard() != self.config.home_shard {
+                    return Err(ZulufsError::StaleDirPartitionEpoch {
+                        expected: parent_dm.max_partition_epoch().saturating_add(1),
+                        actual: parent_dm.max_partition_epoch(),
+                    });
+                }
                 let target_attr = self
                     .load_inode(kv, cfs, entry.inode_id)
                     .await?
@@ -884,13 +893,18 @@ impl NamespaceFsm {
                             "directory has an active partition installation in progress".into(),
                         ));
                     }
-                    if d.local_dentry_count > 0
-                        || d.partitions.len() > 1
+                    if d.local_dentry_count > 0 {
+                        return Err(ZulufsError::DirectoryNotEmpty(req.name));
+                    }
+                    if d.partitions.len() > 1
                         || d.partitions
                             .iter()
                             .any(|p| p.owner_shard != self.config().home_shard)
                     {
-                        return Err(ZulufsError::DirectoryNotEmpty(req.name));
+                        return Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: parent_dm.max_partition_epoch().saturating_add(1),
+                            actual: parent_dm.max_partition_epoch(),
+                        });
                     }
                 }
                 parent_dm.local_dentry_count = parent_dm.local_dentry_count.saturating_sub(1);

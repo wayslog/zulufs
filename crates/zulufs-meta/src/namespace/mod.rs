@@ -921,8 +921,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .load_inode(self.kv.as_ref(), self.cfs, entry.inode_id)
                 .await?
         } else {
-            let ga: GetattrResp = self
-                .call_remote_shard(
+            match self
+                .call_remote_shard::<_, GetattrResp>(
                     entry.inode_id.home_shard(),
                     RpcOpCode::NsGetattr,
                     false,
@@ -930,8 +930,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         inode_id: entry.inode_id,
                     },
                 )
-                .await?;
-            Some(ga.attr)
+                .await
+            {
+                Ok(ga) => Some(ga.attr),
+                Err(ZulufsError::EntryNotFound(ref msg))
+                    if !Self::is_shard_routing_not_found(msg) =>
+                {
+                    None
+                }
+                Err(other) => return Err(other),
+            }
         };
         Ok(LookupDentryResp {
             attr,
@@ -1016,6 +1024,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn unlink(&self, req: UnlinkReq) -> zulufs_common::Result<()> {
+        fsm::validate_name(&req.name)?;
         let trash_retention_ms = self.fsm.config().trash_retention_ms;
         let mut resolved_for_inode = None;
         let mut resolved_quota_root_ino = None;
@@ -1072,7 +1081,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
             .await?;
         dir_partition::validate_partition_writable(self_shard, &parent_dm, h16, now_wall_ms())?;
-        let entry = self
+        let mut entry = self
             .kv
             .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
             .await?
@@ -1081,24 +1090,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             return Err(ZulufsError::NotADirectory(req.name));
         }
 
-        let target_dm: DirMeta = if entry.inode_id.home_shard() == self_shard {
-            self.fsm
-                .load_dir_meta(self.kv.as_ref(), self.cfs, entry.inode_id)
-                .await?
-                .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?
-        } else {
-            let resp: zulufs_common::GetDirMetaResp = self
-                .call_remote_shard(
-                    entry.inode_id.home_shard(),
-                    RpcOpCode::NsGetDirMeta,
-                    false,
-                    &zulufs_common::GetDirMetaReq {
-                        dir_ino: entry.inode_id,
-                    },
-                )
-                .await?;
-            resp.dir_meta
-        };
+        let mut target_dm: DirMeta = self
+            .fetch_dir_meta_any_shard(entry.inode_id)
+            .await
+            .map_err(|e| match e {
+                ZulufsError::EntryNotFound(ref msg) if !Self::is_shard_routing_not_found(msg) => {
+                    ZulufsError::EntryNotFound(req.name.clone())
+                }
+                other => other,
+            })?;
 
         if entry.inode_id.home_shard() == self_shard
             && target_dm.partitions.len() <= 1
@@ -1107,8 +1107,44 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .iter()
                 .all(|p| p.owner_shard == self_shard)
         {
-            let _ = self.propose_internal(NamespaceCmd::Rmdir(req)).await?;
-            return Ok(());
+            match self
+                .propose_internal(NamespaceCmd::Rmdir(req.clone()))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
+                    let refreshed_parent_dm = self
+                        .fsm
+                        .load_existing_parent_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+                        .await?;
+                    dir_partition::validate_partition_writable(
+                        self_shard,
+                        &refreshed_parent_dm,
+                        h16,
+                        now_wall_ms(),
+                    )?;
+                    entry = self
+                        .kv
+                        .get_dentry(self.cfs.dir_cf, req.parent, h16, req.name.as_bytes())
+                        .await?
+                        .ok_or_else(|| ZulufsError::EntryNotFound(req.name.clone()))?;
+                    if entry.file_type != FileType::Directory {
+                        return Err(ZulufsError::NotADirectory(req.name));
+                    }
+                    target_dm = self
+                        .fetch_dir_meta_any_shard(entry.inode_id)
+                        .await
+                        .map_err(|e| match e {
+                            ZulufsError::EntryNotFound(ref msg)
+                                if !Self::is_shard_routing_not_found(msg) =>
+                            {
+                                ZulufsError::EntryNotFound(req.name.clone())
+                            }
+                            other => other,
+                        })?;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let expected_partition_epoch = target_dm.max_partition_epoch();
@@ -1213,6 +1249,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             ));
         }
 
+        let has_remote_drop_shard = shards.iter().any(|&sh| sh != self_shard);
         if let Err(err) = self
             .propose_internal(NamespaceCmd::RmdirSplitDir {
                 parent: req.parent,
@@ -1227,7 +1264,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             unfreeze_all(frozen_shards).await;
             return Err(err);
         }
-        if entry.inode_id.home_shard() != self_shard {
+        if has_remote_drop_shard {
             self.flush_pending_outbox_best_effort().await;
         }
         Ok(())
@@ -1663,7 +1700,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
                 match (src_entry.file_type, ov_ft) {
                     (FileType::Directory, FileType::Directory) => {
-                        let ov_dm = self.fetch_dir_meta_any_shard(ov_ino).await?;
+                        let ov_dm = match self.fetch_dir_meta_any_shard(ov_ino).await {
+                            Ok(dm) => dm,
+                            Err(ZulufsError::EntryNotFound(ref msg))
+                                if !Self::is_shard_routing_not_found(msg)
+                                    && ov_attempt + 1 < MAX_OV_ATTEMPTS =>
+                            {
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if ov_dm.local_dentry_count > 0 {
                             return Err(ZulufsError::DirectoryNotEmpty(req.dst_name));
                         }
@@ -1680,6 +1726,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         let start_ms = now_wall_ms();
                         let mut frozen_shards: Vec<zulufs_common::HomeShardId> = Vec::new();
                         let mut min_until_ms = u64::MAX;
+                        let mut ov_disappeared = false;
 
                         for &sh in &freeze_shards {
                             let mut expected_for_shard: Vec<
@@ -1716,15 +1763,33 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     frozen_shards.push(sh);
                                     min_until_ms = min_until_ms.min(resp.frozen_until_ms);
                                 }
+                                Err(ZulufsError::EntryNotFound(ref msg))
+                                    if !Self::is_shard_routing_not_found(msg)
+                                        && ov_attempt + 1 < MAX_OV_ATTEMPTS =>
+                                {
+                                    unfreeze_ov_dir(ov_ino, frozen_shards.clone()).await;
+                                    ov_disappeared = true;
+                                    break;
+                                }
                                 Err(err) => {
                                     unfreeze_ov_dir(ov_ino, frozen_shards).await;
                                     return Err(err);
                                 }
                             }
                         }
+                        if ov_disappeared {
+                            continue;
+                        }
 
                         let latest_ov_dm = match self.fetch_dir_meta_any_shard(ov_ino).await {
                             Ok(dm) => dm,
+                            Err(ZulufsError::EntryNotFound(ref msg))
+                                if !Self::is_shard_routing_not_found(msg)
+                                    && ov_attempt + 1 < MAX_OV_ATTEMPTS =>
+                            {
+                                unfreeze_ov_dir(ov_ino, frozen_shards).await;
+                                continue;
+                            }
                             Err(err) => {
                                 unfreeze_ov_dir(ov_ino, frozen_shards).await;
                                 return Err(err);
@@ -3139,7 +3204,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .await?
                     .and_then(|raw| zulufs_common::decode_compact::<SplitIntentRecord>(&raw).ok());
                 if let (Some(cur_dm), Some(intent)) = (cur_dm_opt, intent_opt)
-                    && !cur_dm.deleting
+                    && !(cur_dm.deleting && now_ms < cur_dm.freeze_lease_expires_ms)
                     && !(cur_dm.installing_subrange.is_some()
                         && now_ms < cur_dm.installing_expires_ms)
                     && cur_dm.frozen_subrange == Some((freeze_start, freeze_end))

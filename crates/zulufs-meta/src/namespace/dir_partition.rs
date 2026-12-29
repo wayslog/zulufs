@@ -251,6 +251,7 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
 
     let lease_ms = req.lease_ms.clamp(500, 30_000);
     let expires_at_ms = ts_ms.saturating_add(lease_ms);
+    dm.deleting = false;
     dm.frozen_subrange = Some((req.freeze_start, req.freeze_end));
     dm.freeze_lease_expires_ms = expires_at_ms;
     // Bump epoch on the frozen local partition strictly above `dm.max_partition_epoch()` AND any
@@ -974,6 +975,7 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
         }
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_sub(removed);
+    dm.deleting = false;
     dm.frozen_subrange = None;
     dm.freeze_lease_expires_ms = 0;
 
@@ -1234,6 +1236,7 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
     }
     let lease_ms = req.lease_ms.clamp(1_000, 10_000);
     let frozen_until_ms = ts_ms.saturating_add(lease_ms);
+    dm.frozen_subrange = None;
     dm.deleting = true;
     dm.freeze_lease_expires_ms = frozen_until_ms;
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
@@ -1459,6 +1462,12 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                             "{RENAME_OV_TARGET_MISMATCH_PREFIX} overwritten directory inode changed concurrently"
                         )));
                     }
+                    if freeze.partition_shards.is_empty() || freeze.expected_partitions.is_empty() {
+                        return Err(ZulufsError::InvalidArgument(
+                            "overwritten directory freeze metadata must include non-empty partition table"
+                                .into(),
+                        ));
+                    }
                     if ts_ms >= freeze.freeze_expires_at_ms {
                         return Err(ZulufsError::Busy(
                             "cross-shard rename target directory freeze lease expired before Raft commit"
@@ -1554,6 +1563,35 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                             return Err(ZulufsError::Busy(
                                 "overwritten directory partition is not actively frozen".into(),
                             ));
+                        }
+                        let mut expected_self: Vec<DirectoryPartitionRange> = freeze
+                            .expected_partitions
+                            .iter()
+                            .copied()
+                            .filter(|p| p.owner_shard == self_shard)
+                            .collect();
+                        expected_self.sort_by_key(|p| p.start_hash);
+                        let mut actual_self: Vec<DirectoryPartitionRange> = local_ov_dm
+                            .partitions
+                            .iter()
+                            .copied()
+                            .filter(|p| p.owner_shard == self_shard)
+                            .collect();
+                        actual_self.sort_by_key(|p| p.start_hash);
+                        if expected_self != actual_self {
+                            let exp_max = freeze
+                                .expected_partitions
+                                .iter()
+                                .map(|p| p.partition_epoch)
+                                .max()
+                                .unwrap_or(0);
+                            return Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: local_ov_dm
+                                    .max_partition_epoch()
+                                    .max(exp_max)
+                                    .saturating_add(1),
+                                actual: exp_max,
+                            });
                         }
                     }
 
