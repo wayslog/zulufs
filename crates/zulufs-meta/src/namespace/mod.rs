@@ -713,18 +713,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
                     if (req.mode.is_some() || req.uid.is_some())
                         && attr.file_type == FileType::Directory
-                    {
-                        let (uid, mode, version) = self
+                        && let Some(d) = self
                             .fsm
                             .load_dir_owner_mode(self.kv.as_ref(), self.cfs, attr.inode_id)
                             .await?
-                            .map_or((attr.uid, attr.mode, 0), |d| (d.uid, d.mode, d.version));
+                    {
                         let _ = self
                             .sync_dir_owner_mode_to_remote_partitions(
                                 attr.inode_id,
-                                uid,
-                                mode,
-                                version,
+                                d.uid,
+                                d.mode,
+                                d.version,
                             )
                             .await;
                     }
@@ -783,6 +782,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::GetDirOwnerModeReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirOwnerModeResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        if let Some(dom) = self
+            .fsm
+            .load_dir_owner_mode(self.kv.as_ref(), self.cfs, req.dir_ino)
+            .await?
+        {
+            return Ok(zulufs_common::GetDirOwnerModeResp {
+                uid: dom.uid,
+                mode: dom.mode,
+                version: dom.version,
+            });
+        }
+        // Legacy fallback for directories created before `BootstrapRoot`/`Mkdir` staged `A/`:
+        // re-check `A/` after `I/` so a concurrent `Setattr` can never pair old `(uid, mode)`
+        // with a newly incremented version.
         let attr = self
             .fsm
             .load_inode(self.kv.as_ref(), self.cfs, req.dir_ino)
@@ -790,15 +803,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .ok_or_else(|| {
                 ZulufsError::EntryNotFound(format!("dir inode {:?} not found", req.dir_ino))
             })?;
-        let version = self
+        if let Some(dom) = self
             .fsm
             .load_dir_owner_mode(self.kv.as_ref(), self.cfs, req.dir_ino)
             .await?
-            .map_or(0, |d| d.version);
+        {
+            return Ok(zulufs_common::GetDirOwnerModeResp {
+                uid: dom.uid,
+                mode: dom.mode,
+                version: dom.version,
+            });
+        }
         Ok(zulufs_common::GetDirOwnerModeResp {
             uid: attr.uid,
             mode: attr.mode,
-            version,
+            version: 0,
         })
     }
 

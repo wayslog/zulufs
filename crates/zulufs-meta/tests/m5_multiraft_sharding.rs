@@ -926,6 +926,17 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         matches!(&chown_back_err, ZulufsError::PermissionDenied(_)),
         "expected PermissionDenied after sticky dir chown back to uid 0, got {chown_back_err:?}"
     );
+    let hot_dom = s0
+        .get_dir_owner_mode(zulufs_common::GetDirOwnerModeReq { dir_ino: hot })
+        .await
+        .expect("get_dir_owner_mode hot");
+    assert_eq!(hot_dom.uid, 0);
+    assert_eq!(hot_dom.mode, 0o1777);
+    assert!(
+        hot_dom.version >= 3,
+        "expected version >= 3 after chmod + 2x chown, got {}",
+        hot_dom.version
+    );
 
     // 7. Cross-shard `link` of Shard 1 inode into Shard 0 partition!
     let mut link_left = "hl_left_0".to_owned();
@@ -957,6 +968,13 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
         .expect("mkdir preshard")
         .attr
         .inode_id;
+    let preshard_dom = s0
+        .get_dir_owner_mode(zulufs_common::GetDirOwnerModeReq { dir_ino: preshard })
+        .await
+        .expect("get_dir_owner_mode preshard");
+    assert_eq!(preshard_dom.uid, 0);
+    assert_eq!(preshard_dom.mode, 0o755);
+    assert_eq!(preshard_dom.version, 0);
     let dm = s0
         .pre_shard_dir(PreShardDirReq {
             dir_ino: preshard,

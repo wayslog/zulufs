@@ -2663,13 +2663,17 @@ impl UsrbioDaemon {
         stream: UnixStream,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        const MAX_SQ_DRAIN_BATCH: usize = 64;
+        const MAX_MALFORMED_SQE_STRIKES: u32 = 32;
+
         let session_id = session.ctx.session_id;
         let layout = session.shm.layout();
         let in_flight_tasks = Arc::clone(&session.in_flight_tasks);
+        let mut malformed_sqe_strikes: u32 = 0;
 
         // Main per-session polling & `EPOLLHUP`/EOF crash-detection loop.
         loop {
-            if session.protocol_violated.load(Ordering::Acquire) {
+            if session.protocol_violated.load(Ordering::Acquire) || *shutdown_rx.borrow() {
                 break;
             }
             // Drain `return_read_ring` while active or draining so in-flight read tasks awaiting
@@ -2702,8 +2706,14 @@ impl UsrbioDaemon {
 
             let mut protocol_violation = false;
             let mut cq_backpressured = false;
+            let mut drained_sqes = 0usize;
+            let mut batch_limit_reached = false;
             loop {
                 if session.handoff_paused.load(Ordering::Acquire) {
+                    break;
+                }
+                if drained_sqes >= MAX_SQ_DRAIN_BATCH {
+                    batch_limit_reached = true;
                     break;
                 }
                 let sq_tail = session.shm.sq_tail().load(Ordering::Acquire);
@@ -2753,13 +2763,35 @@ impl UsrbioDaemon {
                     session.shm.sq_head().store(c.sq_head, Ordering::Release);
                 }
 
-                self.spawn_sqe_task(Arc::clone(&session), sqe, Arc::clone(&in_flight_tasks));
+                drained_sqes += 1;
+                let valid_sqe =
+                    self.spawn_sqe_task(Arc::clone(&session), sqe, Arc::clone(&in_flight_tasks));
+                if valid_sqe {
+                    malformed_sqe_strikes = malformed_sqe_strikes.saturating_sub(1);
+                } else {
+                    malformed_sqe_strikes = malformed_sqe_strikes.saturating_add(2);
+                    if malformed_sqe_strikes >= MAX_MALFORMED_SQE_STRIKES {
+                        tracing::warn!(
+                            session_id,
+                            malformed_sqe_strikes,
+                            max_strikes = MAX_MALFORMED_SQE_STRIKES,
+                            "untrusted client exceeded malformed SQE budget; disconnecting session safely"
+                        );
+                        protocol_violation = true;
+                        break;
+                    }
+                }
             }
             if protocol_violation {
+                session.protocol_violated.store(true, Ordering::Release);
                 break;
             }
             if (session.shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0 {
                 break;
+            }
+            if batch_limit_reached {
+                tokio::task::yield_now().await;
+                continue;
             }
             if cq_backpressured {
                 let sock_eof = tokio::select! {
@@ -2903,7 +2935,7 @@ impl UsrbioDaemon {
         session: Arc<ActiveSession>,
         sqe: SqEntry,
         in_flight_tasks: InFlightTasksMap,
-    ) {
+    ) -> bool {
         let Some(op) = UsrbioOp::from_u16(sqe.op) else {
             session.post_cq_entry(CqEntry {
                 req_id: sqe.req_id,
@@ -2911,7 +2943,7 @@ impl UsrbioDaemon {
                 slab_index: NO_SLAB_INDEX,
                 ..CqEntry::default()
             });
-            return;
+            return false;
         };
 
         // Validate write slab ownership strictly against daemon RAM state (`P0-1`, `P0-2`)!
@@ -2928,7 +2960,7 @@ impl UsrbioDaemon {
                         slab_index: NO_SLAB_INDEX,
                         ..CqEntry::default()
                     });
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -2952,7 +2984,7 @@ impl UsrbioDaemon {
                     slab_index: NO_SLAB_INDEX,
                     ..CqEntry::default()
                 });
-                return;
+                return false;
             }
             decode_sqe_request_zero_copy(&session, op, &sqe, Some((w_lease, plen)), slab_size)
         } else {
@@ -2972,7 +3004,7 @@ impl UsrbioDaemon {
                     slab_index: NO_SLAB_INDEX,
                     ..CqEntry::default()
                 });
-                return;
+                return false;
             }
         };
 
@@ -3384,6 +3416,7 @@ impl UsrbioDaemon {
         });
 
         tasks_guard.insert(task_id, (handle, w_lease_for_map, None, peers_tracker));
+        true
     }
 
     async fn send_success_cqe(&self, sess: &Arc<ActiveSession>, req_id: u64, resp: UsrbioResponse) {

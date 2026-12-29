@@ -292,6 +292,16 @@ impl NamespaceFsm {
                         DirMeta::single_partition(InodeId::ROOT, self.default_partition());
                     self.stage_inode(cfs, batch, &root_attr)?;
                     self.stage_dir_meta(cfs, batch, InodeId::ROOT, &root_dir)?;
+                    self.stage_dir_owner_mode(
+                        cfs,
+                        batch,
+                        InodeId::ROOT,
+                        &DirOwnerMode {
+                            uid: root_attr.uid,
+                            mode: root_attr.mode,
+                            version: 0,
+                        },
+                    )?;
                 }
                 Ok(Vec::new())
             }
@@ -383,6 +393,16 @@ impl NamespaceFsm {
                 self.stage_counters(cfs, batch, &counters)?;
                 self.stage_inode(cfs, batch, &attr)?;
                 self.stage_dir_meta(cfs, batch, ino, &dm)?;
+                self.stage_dir_owner_mode(
+                    cfs,
+                    batch,
+                    ino,
+                    &DirOwnerMode {
+                        uid: attr.uid,
+                        mode: attr.mode,
+                        version: 0,
+                    },
+                )?;
                 self.stage_dir_meta(cfs, batch, req.parent, &parent_dm)?;
                 self.stage_dentry(cfs, batch, req.parent, &req.name, &dentry);
 

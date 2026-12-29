@@ -2130,3 +2130,198 @@ async fn usrbio_disconnects_on_oversized_return_read_tail_without_starving_peers
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_disconnects_malformed_sqe_flood_and_yields_without_starving_peers() {
+    use std::io::Read;
+    use zulufs_usrbio::ring_abi::{NO_SLAB_INDEX, SqEntry};
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-sq-primary.sock");
+    let sock_a = tmp.path().join("sq-listener-a.sock");
+    let sock_b = tmp.path().join("sq-listener-b.sock");
+
+    let ring = SessionRingConfig {
+        sq_capacity: 64,
+        cq_capacity: 64,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(601))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(602))
+        .expect("bind listener B");
+
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b);
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(daemon.active_session_count(), 1);
+
+    // Spawn 2 attackers matching the 2 Tokio runtime workers to verify unknown `sqe.op` floods
+    // yield and hit the malformed-SQE disconnect budget without starving peer B.
+    let mut attackers = Vec::new();
+    for attacker_idx in 0..2u64 {
+        let sa = sock_a.clone();
+        attackers.push(tokio::task::spawn_blocking(move || {
+            let mut stream = StdUnixStream::connect(&sa).expect("attacker connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: "/tenant-a".into(),
+                kv_namespace_id: 601,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+            let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(resp.accepted, "attacker handshake rejected: {resp:?}");
+            let layout = ShmLayout::compute(
+                resp.ring_config.sq_capacity,
+                resp.ring_config.cq_capacity,
+                resp.ring_config.read_slab_count,
+                resp.ring_config.write_slab_count,
+                resp.ring_config.slab_size,
+            )
+            .expect("layout");
+            let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+            stream
+                .set_nonblocking(true)
+                .expect("set attacker stream nonblocking");
+
+            let sq_cap = u64::from(layout.sq_capacity);
+            let mut seq = 0u64;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut disconnected = false;
+            let mut buf = [0u8; 16];
+            while std::time::Instant::now() < deadline {
+                let cq_tail = shm.cq_tail().load(Ordering::Acquire);
+                let cq_head = shm.cq_head().load(Ordering::Acquire);
+                if cq_tail != cq_head {
+                    shm.cq_head().store(cq_tail, Ordering::Release);
+                }
+                let sq_head = shm.sq_head().load(Ordering::Acquire);
+                let mut sq_tail = shm.sq_tail().load(Ordering::Acquire);
+                let mut pushed = false;
+                while sq_tail.wrapping_sub(sq_head) < sq_cap && seq < 10_000 {
+                    shm.write_sq_entry_volatile(
+                        sq_tail,
+                        SqEntry {
+                            req_id: (attacker_idx << 32) | (seq + 1),
+                            op: 0xFFFF,
+                            flags: 0,
+                            slab_index: NO_SLAB_INDEX,
+                            slab_generation: 0,
+                            payload_len: 0,
+                            inode_id: 0,
+                            offset: 0,
+                            length: 0,
+                            aux_u64: 0,
+                            aux2_u64: 0,
+                        },
+                    );
+                    sq_tail = sq_tail.wrapping_add(1);
+                    seq += 1;
+                    pushed = true;
+                }
+                if pushed {
+                    shm.sq_tail().store(sq_tail, Ordering::Release);
+                    ring_doorbell_nonblocking(stream.as_raw_fd());
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => panic!("unexpected data from daemon on attacker socket: {n} bytes"),
+                }
+            }
+            assert!(
+                disconnected,
+                "malformed SQE flood attacker {attacker_idx} must be disconnected before timeout (sent {seq})"
+            );
+            drop(shm);
+            drop(stream);
+        }));
+    }
+
+    let cb_conc = Arc::clone(&cb);
+    let peer_check = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_conc
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B remains responsive during malformed SQE flood");
+            assert_eq!(&dst[..n], b"fast-ok");
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "listener B read took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+    });
+    peer_check.await.unwrap();
+    for a in attackers {
+        a.await.unwrap();
+    }
+
+    let mut dropped = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if daemon.active_session_count() == 1 {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dropped,
+        "malformed SQE flood sessions must be cleaned up promptly"
+    );
+
+    // Burst of 80 valid reads (> MAX_SQ_DRAIN_BATCH = 64) succeeds cleanly without disconnecting.
+    let cb_burst = Arc::clone(&cb);
+    tokio::task::spawn_blocking(move || {
+        for i in 0..80 {
+            let mut dst = [0u8; 7];
+            let n = cb_burst
+                .pread_into("/fast.bin", 0, &mut dst)
+                .unwrap_or_else(|e| panic!("valid burst read {i} failed: {e}"));
+            assert_eq!(&dst[..n], b"fast-ok");
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.active_session_count(), 1);
+
+    daemon.shutdown().await;
+}
