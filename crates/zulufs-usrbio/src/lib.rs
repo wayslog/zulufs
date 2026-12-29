@@ -20,9 +20,9 @@ pub mod slab_lease;
 
 pub use ring_abi::{
     CqEntry, DEFAULT_CQ_CAPACITY, DEFAULT_READ_SLABS, DEFAULT_SLAB_SIZE, DEFAULT_SQ_CAPACITY,
-    DEFAULT_WRITE_SLABS, RING_ABI_VERSION, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED,
-    RING_MAGIC, ReadRangeSpec, RingHeader, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
-    errno_to_error, error_to_errno,
+    DEFAULT_WRITE_SLABS, MAX_USRBIO_READ_RANGES_ITEMS, RING_ABI_VERSION,
+    RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, RING_MAGIC, ReadRangeSpec, RingHeader,
+    ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error, error_to_errno,
 };
 pub use scm_rights::{
     HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,

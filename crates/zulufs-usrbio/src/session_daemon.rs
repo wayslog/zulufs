@@ -7,14 +7,14 @@ use std::future::Future;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use zulufs_common::{
     InodeAttr, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
@@ -26,8 +26,8 @@ use zulufs_transport::{
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
-    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
-    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_READ_RANGES_ITEMS, NO_SLAB_INDEX,
+    RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
     SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
     default_shm_dir, error_to_errno,
 };
@@ -618,6 +618,12 @@ pub struct UsrbioDaemonConfig {
     pub max_total_shm_bytes_per_listener: usize,
     /// Per-UID limit on total allocated SHM bytes across active/quarantined sessions.
     pub max_total_shm_bytes_per_uid: usize,
+    /// Per-session weighted in-flight USRBIO work budget (caps concurrent heavy ops per client).
+    pub max_inflight_work_per_session: usize,
+    /// Per-listener weighted in-flight USRBIO work budget (isolates tenants on separate sockets).
+    pub max_inflight_work_per_listener: usize,
+    /// Global weighted in-flight USRBIO work budget across the Mount Daemon.
+    pub max_inflight_work_global: usize,
 }
 
 impl UsrbioDaemonConfig {
@@ -639,6 +645,9 @@ impl UsrbioDaemonConfig {
             max_total_shm_bytes_global: 4 * 1024 * 1024 * 1024,
             max_total_shm_bytes_per_listener: 512 * 1024 * 1024,
             max_total_shm_bytes_per_uid: 2 * 1024 * 1024 * 1024,
+            max_inflight_work_per_session: 64,
+            max_inflight_work_per_listener: 128,
+            max_inflight_work_global: 512,
         }
     }
 }
@@ -676,6 +685,9 @@ struct QuotaLimits {
     shm_global: usize,
     shm_per_listener: usize,
     shm_per_uid: usize,
+    work_per_session: usize,
+    work_per_listener: usize,
+    work_global: usize,
 }
 
 impl From<&UsrbioDaemonConfig> for QuotaLimits {
@@ -690,6 +702,9 @@ impl From<&UsrbioDaemonConfig> for QuotaLimits {
             shm_global: cfg.max_total_shm_bytes_global,
             shm_per_listener: cfg.max_total_shm_bytes_per_listener,
             shm_per_uid: cfg.max_total_shm_bytes_per_uid,
+            work_per_session: cfg.max_inflight_work_per_session,
+            work_per_listener: cfg.max_inflight_work_per_listener,
+            work_global: cfg.max_inflight_work_global,
         }
     }
 }
@@ -697,14 +712,48 @@ impl From<&UsrbioDaemonConfig> for QuotaLimits {
 struct SessionQuotaTracker {
     limits: QuotaLimits,
     counters: Mutex<QuotaCounters>,
+    global_work_semaphore: Arc<Semaphore>,
+    listener_work_semaphores: Mutex<HashMap<PathBuf, Weak<Semaphore>>>,
 }
 
 impl SessionQuotaTracker {
     fn new(cfg: &UsrbioDaemonConfig) -> Arc<Self> {
+        let limits = QuotaLimits::from(cfg);
         Arc::new(Self {
-            limits: QuotaLimits::from(cfg),
+            limits,
             counters: Mutex::new(QuotaCounters::default()),
+            global_work_semaphore: Arc::new(Semaphore::new(limits.work_global.max(1))),
+            listener_work_semaphores: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn listener_work_semaphore(&self, listener_key: &Path) -> Arc<Semaphore> {
+        let mut map = self.listener_work_semaphores.lock();
+        if let Some(existing) = map.get(listener_key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let sem = Arc::new(Semaphore::new(self.limits.work_per_listener.max(1)));
+        map.insert(listener_key.to_path_buf(), Arc::downgrade(&sem));
+        sem
+    }
+
+    fn global_work_semaphore(&self) -> &Arc<Semaphore> {
+        &self.global_work_semaphore
+    }
+
+    fn new_session_work_semaphore(&self) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(self.limits.work_per_session.max(1)))
+    }
+
+    fn max_acquirable_work_weight(&self) -> u32 {
+        let cap = self
+            .limits
+            .work_per_session
+            .min(self.limits.work_per_listener)
+            .min(self.limits.work_global)
+            .max(1);
+        u32::try_from(cap).unwrap_or(u32::MAX)
     }
 
     fn try_acquire_pending(
@@ -949,6 +998,51 @@ type InFlightTaskEntry = (
 );
 type InFlightTasksMap = Arc<Mutex<HashMap<u64, InFlightTaskEntry>>>;
 
+struct WorkPermitsGuard {
+    _global: OwnedSemaphorePermit,
+    _listener: Option<OwnedSemaphorePermit>,
+    _session: OwnedSemaphorePermit,
+}
+
+async fn acquire_work_permits(
+    session: &ActiveSession,
+    global_sem: &Arc<Semaphore>,
+    weight: u32,
+) -> Result<WorkPermitsGuard> {
+    // Acquire strictly in monotonic hierarchy order: session -> listener -> global.
+    let session_permit = Arc::clone(&session.work_semaphore)
+        .acquire_many_owned(weight)
+        .await
+        .map_err(|_| ZulufsError::TransportClosed("USRBIO session work semaphore closed".into()))?;
+    let listener_permit =
+        match session.listener_work_semaphore {
+            Some(ref sem) => Some(Arc::clone(sem).acquire_many_owned(weight).await.map_err(
+                |_| ZulufsError::TransportClosed("USRBIO listener work semaphore closed".into()),
+            )?),
+            None => None,
+        };
+    let global_permit = Arc::clone(global_sem)
+        .acquire_many_owned(weight)
+        .await
+        .map_err(|_| ZulufsError::TransportClosed("USRBIO global work semaphore closed".into()))?;
+    Ok(WorkPermitsGuard {
+        _global: global_permit,
+        _listener: listener_permit,
+        _session: session_permit,
+    })
+}
+
+fn request_work_weight(req: &UsrbioRequest) -> u32 {
+    match req {
+        UsrbioRequest::ReadRangesPath { items, .. } => items.len().max(1).div_ceil(4) as u32,
+        UsrbioRequest::ReadRangesInode { specs, .. } => specs.len().max(1).div_ceil(4) as u32,
+        UsrbioRequest::ChunkKvBatchGet { prefix_hashes, .. } => {
+            prefix_hashes.len().max(1).div_ceil(16) as u32
+        }
+        _ => 1,
+    }
+}
+
 struct ActiveSession {
     ctx: SessionIsolationCtx,
     ring_config: SessionRingConfig,
@@ -957,6 +1051,8 @@ struct ActiveSession {
     registered_shm: RegisteredDmaRegion,
     allocator: Arc<SlabAllocator>,
     quota_guard: ActiveSessionGuard,
+    work_semaphore: Arc<Semaphore>,
+    listener_work_semaphore: Option<Arc<Semaphore>>,
     cursors: Mutex<DaemonCursors>,
     in_flight_tasks: InFlightTasksMap,
     alive: AtomicBool,
@@ -2018,6 +2114,10 @@ impl UsrbioDaemon {
             shm.flags()
                 .fetch_and(!RING_FLAG_DAEMON_UPGRADING, Ordering::AcqRel);
 
+            let listener_work_semaphore = cursor
+                .listener_key
+                .as_deref()
+                .map(|k| self.quotas.listener_work_semaphore(k));
             let quota_guard = self.quotas.record_adopted(
                 cursor.listener_key,
                 cursor.peer_uid,
@@ -2040,6 +2140,8 @@ impl UsrbioDaemon {
                 registered_shm,
                 allocator,
                 quota_guard,
+                work_semaphore: self.quotas.new_session_work_semaphore(),
+                listener_work_semaphore,
                 cursors: Mutex::new(DaemonCursors {
                     sq_head: cursor.sq_head,
                     cq_tail: cursor.cq_tail,
@@ -2419,6 +2521,7 @@ impl UsrbioDaemon {
         };
         let allocator = Arc::new(SlabAllocator::new(session_id, Arc::clone(&shm)));
 
+        let listener_work_semaphore = Some(self.quotas.listener_work_semaphore(&listener_key));
         let session = Arc::new(ActiveSession {
             ctx: SessionIsolationCtx {
                 session_id,
@@ -2436,6 +2539,8 @@ impl UsrbioDaemon {
             registered_shm,
             allocator: Arc::clone(&allocator),
             quota_guard,
+            work_semaphore: self.quotas.new_session_work_semaphore(),
+            listener_work_semaphore,
             cursors: Mutex::new(DaemonCursors {
                 sq_head: 0,
                 cq_tail: 0,
@@ -2848,6 +2953,55 @@ impl UsrbioDaemon {
                     "USRBIO session is bound to a read-only volume".into(),
                 )))
             } else {
+                let deadline = tokio::time::Instant::now() + daemon.config.op_timeout;
+                let weight = request_work_weight(&decoded)
+                    .clamp(1, daemon.quotas.max_acquirable_work_weight());
+                let _work_permits = match tokio::time::timeout_at(
+                    deadline,
+                    acquire_work_permits(&sess, daemon.quotas.global_work_semaphore(), weight),
+                )
+                .await
+                {
+                    Ok(Ok(guard)) => guard,
+                    Ok(Err(err)) => {
+                        drop(decoded);
+                        let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                        if let Some(ref wl) = claimed_w
+                            && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
+                            && sess.alive.load(Ordering::Acquire)
+                        {
+                            sess.push_free_write_token(tok);
+                        }
+                        if sess.alive.load(Ordering::Acquire) {
+                            sess.post_cq_entry(CqEntry {
+                                req_id,
+                                status_errno: error_to_errno(&err),
+                                slab_index: NO_SLAB_INDEX,
+                                ..CqEntry::default()
+                            });
+                        }
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        drop(decoded);
+                        let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                        if let Some(ref wl) = claimed_w
+                            && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
+                            && sess.alive.load(Ordering::Acquire)
+                        {
+                            sess.push_free_write_token(tok);
+                        }
+                        if sess.alive.load(Ordering::Acquire) {
+                            sess.post_cq_entry(CqEntry {
+                                req_id,
+                                status_errno: libc::ETIMEDOUT,
+                                slab_index: NO_SLAB_INDEX,
+                                ..CqEntry::default()
+                            });
+                        }
+                        return;
+                    }
+                };
                 // Pre-acquire a `/dev/shm` Read slab for zero-copy read operations (`Pread*`,
                 // `ReadRanges*`, `ChunkKvGet`) and register it in `in_flight_tasks` BEFORE invoking
                 // `backend.handle_op` so timeout/crash cleanup quarantines it until `QpDrainFenceToken`!
@@ -2894,14 +3048,17 @@ impl UsrbioDaemon {
                     }
                 }
 
-                let timeout = daemon.config.op_timeout;
-                tokio::time::timeout(
-                    timeout,
+                let res = tokio::time::timeout_at(
+                    deadline,
                     daemon
                         .backend
                         .handle_op(&sess.ctx, decoded, peers_for_task.clone()),
                 )
-                .await
+                .await;
+                // Keep weighted permits held until any detached bridge DMA task has stopped.
+                peers_for_task.wait_dma_stopped().await;
+                drop(_work_permits);
+                res
             };
 
             // P0-5: Ensure any spawned bridge task has stopped its DMA future before we inspect
@@ -3525,6 +3682,11 @@ fn decode_sqe_request_zero_copy(
                     ));
                 }
                 let count = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
+                if count > MAX_USRBIO_READ_RANGES_ITEMS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ReadRangesInode count {count} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                    )));
+                }
                 let expected = 4usize
                     .checked_add(count.saturating_mul(24))
                     .ok_or_else(|| {
@@ -3537,6 +3699,7 @@ fn decode_sqe_request_zero_copy(
                     )));
                 }
                 let mut specs = Vec::with_capacity(count);
+                let mut total_requested_bytes = 0usize;
                 for i in 0..count {
                     let b = &p[4 + i * 24..4 + (i + 1) * 24];
                     let sp = ReadRangeSpec {
@@ -3555,6 +3718,16 @@ fn decode_sqe_request_zero_copy(
                             "ReadRangeSpec end {end} exceeds total_slab_bytes {total_slab_bytes}"
                         )));
                     }
+                    total_requested_bytes = total_requested_bytes
+                        .checked_add(sp.len as usize)
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("ReadRangesInode byte sum overflow".into())
+                        })?;
+                    if total_requested_bytes > slab_size {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ReadRangesInode aggregate bytes {total_requested_bytes} exceeds slab_size {slab_size}"
+                        )));
+                    }
                     specs.push(sp);
                 }
                 Ok(UsrbioRequest::ReadRangesInode {
@@ -3563,7 +3736,59 @@ fn decode_sqe_request_zero_copy(
                     dst: None,
                 })
             } else {
-                let items: Vec<ReadRangeItem> = zulufs_common::decode_compact(p)?;
+                struct BoundedReadRangeItems(Vec<ReadRangeItem>);
+                impl<'de> serde::Deserialize<'de> for BoundedReadRangeItems {
+                    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+                    where
+                        D: serde::Deserializer<'de>,
+                    {
+                        struct BoundedVisitor;
+                        impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
+                            type Value = BoundedReadRangeItems;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                write!(f, "at most {MAX_USRBIO_READ_RANGES_ITEMS} ReadRangeItems")
+                            }
+                            fn visit_seq<A>(
+                                self,
+                                mut seq: A,
+                            ) -> std::result::Result<Self::Value, A::Error>
+                            where
+                                A: serde::de::SeqAccess<'de>,
+                            {
+                                let hint = seq.size_hint().unwrap_or(0);
+                                if hint > MAX_USRBIO_READ_RANGES_ITEMS {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "ReadRangesPath count {hint} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                                    )));
+                                }
+                                let mut items =
+                                    Vec::with_capacity(hint.min(MAX_USRBIO_READ_RANGES_ITEMS));
+                                while let Some(it) = seq.next_element::<ReadRangeItem>()? {
+                                    if items.len() >= MAX_USRBIO_READ_RANGES_ITEMS {
+                                        return Err(serde::de::Error::custom(format!(
+                                            "ReadRangesPath count exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                                        )));
+                                    }
+                                    items.push(it);
+                                }
+                                Ok(BoundedReadRangeItems(items))
+                            }
+                        }
+                        deserializer.deserialize_seq(BoundedVisitor)
+                    }
+                }
+                let items = zulufs_common::decode_compact::<BoundedReadRangeItems>(p)
+                    .map_err(|err| match err {
+                        ZulufsError::Codec(ref msg) if msg.contains("exceeds maximum") => {
+                            ZulufsError::InvalidArgument(msg.clone())
+                        }
+                        other => other,
+                    })?
+                    .0;
+                let mut total_requested_bytes = 0usize;
                 for it in &items {
                     let end = (it.dst_offset as usize)
                         .checked_add(it.len as usize)
@@ -3573,6 +3798,16 @@ fn decode_sqe_request_zero_copy(
                     if end > total_slab_bytes {
                         return Err(ZulufsError::InvalidArgument(format!(
                             "ReadRangeItem end {end} exceeds total_slab_bytes {total_slab_bytes}"
+                        )));
+                    }
+                    total_requested_bytes = total_requested_bytes
+                        .checked_add(it.len as usize)
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("ReadRangesPath byte sum overflow".into())
+                        })?;
+                    if total_requested_bytes > slab_size {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ReadRangesPath aggregate bytes {total_requested_bytes} exceeds slab_size {slab_size}"
                         )));
                     }
                 }

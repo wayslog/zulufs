@@ -31,6 +31,8 @@ pub const DEFAULT_WRITE_SLABS: u32 = 16;
 pub const DEFAULT_SLAB_SIZE: u32 = 256 * 1024;
 /// Maximum number of items allowed in a single `UsrbioOp::ChunkKvBatchGet` SQE.
 pub const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
+/// Maximum number of range items/specs allowed in a single `UsrbioOp::ReadRanges` SQE.
+pub const MAX_USRBIO_READ_RANGES_ITEMS: usize = 256;
 
 /// USRBIO submission opcode (`u16`).
 #[repr(u16)]

@@ -5148,6 +5148,25 @@ async fn csi_control_server_stays_live_during_handoff_prewarm_and_drains_in_phas
     let meta_ep = cluster.meta.endpoint().clone();
     let standby_primary = cluster.root.join("usrbio-standby-phase2.sock");
     let standby_task = tokio::spawn(async move {
+        let sock_hello_rx = sock_in.try_clone()?;
+        let hello = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let (bytes, _) = recv_framed_with_fd(sock_hello_rx.as_raw_fd(), 64)?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+        assert_eq!(hello.as_slice(), zulufs_fuse::HANDOFF_PROTO_V2_HELLO);
+        let sock_hello_tx = sock_in.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            send_framed_with_fd(
+                sock_hello_tx.as_raw_fd(),
+                zulufs_fuse::HANDOFF_PROTO_V2_OK,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+
         let sock_pw = sock_in.try_clone()?;
         let prewarm_count = tokio::task::spawn_blocking(move || -> Result<usize> {
             let (cnt_bytes, _) = recv_framed_with_fd(sock_pw.as_raw_fd(), 64)?;

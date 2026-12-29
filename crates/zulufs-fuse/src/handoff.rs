@@ -27,6 +27,14 @@ const OP_REGISTER_FUSE: u8 = 1;
 const OP_MARK_GRACEFUL: u8 = 2;
 const OP_CLAIM_FUSE: u8 = 3;
 
+/// Explicit Phase-0 handoff protocol version hello sent BEFORE Phase 1 prewarm.
+/// Length is intentionally != 4 bytes so legacy unversioned `v1` standbys (expecting a
+/// 4-byte `u32` prewarm count) immediately reject the upgrade before outgoing detaches FUSE.
+pub const HANDOFF_PROTO_V2_HELLO: &[u8] = b"ZULUFS_HANDOFF_V2";
+/// Phase-0 acknowledgement returned by a `v2` standby before entering Phase 1 prewarm.
+pub const HANDOFF_PROTO_V2_OK: &[u8] = b"ZULUFS_HANDOFF_V2_OK";
+const HANDOFF_PROTO_ERR_INCOMPATIBLE: &[u8] = b"HANDOFF_ERR_INCOMPATIBLE";
+
 /// CRC32C-verified marker written atomically during planned `SIGHUP` handoff and unlinked by
 /// `zulufs-fd-holder` upon successful standby claim (`ADR-0007`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +303,17 @@ impl MountUpgradeCoordinator {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        // Phase 0: Explicit version negotiation BEFORE Phase 1 prewarm or any FUSE detach so
+        // mismatched legacy `v1` daemons abort cleanly while outgoing keeps serving traffic.
+        send_framed_async(outgoing_sock, HANDOFF_PROTO_V2_HELLO.to_vec(), None).await?;
+        let (hello_ack, _) = recv_framed_async(outgoing_sock, 64).await?;
+        if hello_ack.as_slice() != HANDOFF_PROTO_V2_OK {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "incompatible standby handoff protocol response ({} bytes; v2 required)",
+                hello_ack.len()
+            )));
+        }
+
         // Phase 1 (0 ms pause): Pre-warm standby with all active `shm_fd`s.
         let sock_pw = outgoing_sock.try_clone()?;
         let d_pw = Arc::clone(daemon);
@@ -439,6 +458,20 @@ impl MountUpgradeCoordinator {
         Arc<UsrbioDaemon>,
         usize,
     )> {
+        // Phase 0: Verify explicit `v2` protocol hello BEFORE Phase 1 prewarm so legacy `v1`
+        // outgoing daemons never detach FUSE against an incompatible snapshot schema.
+        let (hello, _) = recv_framed_async(standby_sock, 64).await?;
+        if hello.as_slice() != HANDOFF_PROTO_V2_HELLO {
+            let _ = send_framed_async(standby_sock, HANDOFF_PROTO_ERR_INCOMPATIBLE.to_vec(), None)
+                .await;
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(ZulufsError::InvalidArgument(
+                "incompatible outgoing handoff protocol version (legacy v1 or unknown; v2 required)"
+                    .into(),
+            ));
+        }
+        send_framed_async(standby_sock, HANDOFF_PROTO_V2_OK.to_vec(), None).await?;
+
         // Phase 1 (0 ms pause): Receive, `mmap`, AND `ibv_reg_mr`-pin EVERY active `shm_fd`
         // BEFORE sending `PREWARM_OK` (`ADR-0007`)!
         let sock_pw = standby_sock.try_clone()?;

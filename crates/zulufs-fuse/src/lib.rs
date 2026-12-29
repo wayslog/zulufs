@@ -18,8 +18,8 @@ pub mod fuse_uring;
 
 pub use handle_table::{HandleTable, HandleTableSnapshot, OpenDirEntry, OpenFileEntry};
 pub use handoff::{
-    DaemonHandoffSnapshot, FdHolderClient, GracefulHandoffMarker, HandoffCutoverReport,
-    MountUpgradeCoordinator,
+    DaemonHandoffSnapshot, FdHolderClient, GracefulHandoffMarker, HANDOFF_PROTO_V2_HELLO,
+    HANDOFF_PROTO_V2_OK, HandoffCutoverReport, MountUpgradeCoordinator,
 };
 pub use notify_wire::{
     FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE, encode_fuse_notify_inval_entry,

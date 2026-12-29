@@ -2472,3 +2472,117 @@ async fn usrbio_bridge_open_or_create_timeout_unblocks_dma_barrier_promptly_and_
     st_srv.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test]
+async fn handoff_rejects_legacy_v1_peers_in_phase0_before_detaching_fuse() {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_fuse::HANDOFF_PROTO_V2_HELLO;
+    use zulufs_usrbio::{recv_framed_with_fd, send_framed_with_fd};
+
+    let tmp = TempDir::new().unwrap();
+    let (meta, st_srv) = start_mini_cluster(tmp.path()).await;
+
+    // 1. Legacy v1 outgoing (sends 4-byte prewarm count 0) -> v2 standby:
+    //    Standby MUST reject with InvalidArgument and send HANDOFF_ERR_INCOMPATIBLE (not PREWARM_OK).
+    let (legacy_out, v2_in) = std::os::unix::net::UnixStream::pair().unwrap();
+    let meta_ep = meta.endpoint().clone();
+    let standby_sock_path = tmp.path().join("standby-reject-legacy.sock");
+    let standby_task = tokio::spawn(async move {
+        MountUpgradeCoordinator::execute_standby_adopt(
+            &v2_in,
+            ZulufsClientConfig::new(vec![meta_ep]),
+            ZulufsVfsConfig::default(),
+            UsrbioBridgeConfig::default(),
+            UsrbioDaemonConfig::new(standby_sock_path),
+        )
+        .await
+    });
+    let reply = tokio::task::spawn_blocking(move || {
+        send_framed_with_fd(legacy_out.as_raw_fd(), &0u32.to_le_bytes(), None)
+            .expect("send legacy v1 count");
+        let (bytes, _) =
+            recv_framed_with_fd(legacy_out.as_raw_fd(), 64).expect("receive incompatibility reply");
+        bytes
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.as_slice(), b"HANDOFF_ERR_INCOMPATIBLE");
+    let standby_err = standby_task
+        .await
+        .unwrap()
+        .err()
+        .expect("v2 standby must reject legacy v1 outgoing");
+    assert!(matches!(standby_err, ZulufsError::InvalidArgument(_)));
+
+    // 2. v2 outgoing -> legacy v1 standby (reads first frame, rejects len != 4, closes socket):
+    //    Outgoing MUST fail in Phase 0 WITHOUT invoking pre_snapshot_hook and stay connectable.
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
+        .await
+        .expect("connect outgoing client");
+    let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+    let bridge = UsrbioClientBridge::new(Arc::clone(&client), UsrbioBridgeConfig::default());
+    let out_sock_path = tmp.path().join("outgoing-v2-live.sock");
+    let mut dcfg = UsrbioDaemonConfig::new(out_sock_path.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    let daemon = UsrbioDaemon::start(
+        dcfg,
+        Arc::clone(&bridge) as Arc<dyn zulufs_usrbio::UsrbioBackend>,
+        Arc::clone(client.router().transport()),
+    )
+    .await
+    .expect("start outgoing daemon");
+
+    let (v2_out, legacy_in) = std::os::unix::net::UnixStream::pair().unwrap();
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_called);
+    let legacy_standby = tokio::task::spawn_blocking(move || {
+        let (first_frame, _) = recv_framed_with_fd(legacy_in.as_raw_fd(), 64)
+            .expect("legacy standby reads first frame");
+        assert_eq!(first_frame.as_slice(), HANDOFF_PROTO_V2_HELLO);
+        assert_ne!(
+            first_frame.len(),
+            4,
+            "v2 hello must never be mistaken for legacy 4-byte prewarm count"
+        );
+        // Simulate legacy v1 standby rejecting non-4-byte count and closing the socket.
+        drop(legacy_in);
+    });
+    let out_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+        &v2_out,
+        &client,
+        &vfs,
+        &bridge,
+        &daemon,
+        Duration::from_secs(1),
+        move || {
+            hook_flag.store(true, Ordering::Release);
+            Ok(())
+        },
+    )
+    .await;
+    legacy_standby.await.unwrap();
+    assert!(
+        out_res.is_err(),
+        "v2 outgoing must fail cleanly in Phase 0 against legacy standby"
+    );
+    assert!(
+        !hook_called.load(Ordering::Acquire),
+        "Phase 0 mismatch must abort BEFORE invoking pre_snapshot_hook / FUSE detach"
+    );
+
+    // Outgoing daemon must remain live and accept new USRBIO connections.
+    let sp = out_sock_path;
+    tokio::task::spawn_blocking(move || {
+        let uc = UsrbioClient::connect(UsrbioClientConfig::new(sp))
+            .expect("outgoing daemon must stay connectable after Phase 0 abort");
+        uc.close_session();
+    })
+    .await
+    .unwrap();
+
+    daemon.shutdown().await;
+    client.shutdown();
+    st_srv.shutdown();
+    meta.shutdown().await;
+}

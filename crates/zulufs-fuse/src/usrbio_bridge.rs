@@ -38,7 +38,8 @@ use zulufs_common::{
 };
 use zulufs_transport::ExternalRmaSlice;
 use zulufs_usrbio::{
-    ActivePeersTracker, SessionIsolationCtx, UsrbioBackend, UsrbioRequest, UsrbioResponse,
+    ActivePeersTracker, MAX_USRBIO_READ_RANGES_ITEMS, SessionIsolationCtx, UsrbioBackend,
+    UsrbioRequest, UsrbioResponse,
 };
 
 struct DmaStoppedSignal(watch::Sender<bool>);
@@ -1368,6 +1369,12 @@ impl UsrbioClientBridge {
                 total_slab_bytes,
                 dst,
             } => {
+                if items.len() > MAX_USRBIO_READ_RANGES_ITEMS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ReadRangesPath count {} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}",
+                        items.len()
+                    )));
+                }
                 let (root_ino, prefix) = self.resolve_session_scope(ctx).await?;
                 let mut resolved_cache: HashMap<String, InodeId> = HashMap::new();
                 if let Some(target) = dst {
@@ -1488,11 +1495,22 @@ impl UsrbioClientBridge {
                 total_slab_bytes,
                 dst,
             } => {
-                // Enforce strict per-session raw `InodeId` authorization (`P1-2`)!
+                if specs.len() > MAX_USRBIO_READ_RANGES_ITEMS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ReadRangesInode count {} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}",
+                        specs.len()
+                    )));
+                }
+                // Enforce strict per-session raw `InodeId` authorization (`P1-2`), deduplicating
+                // repeated inode specs so `self.tables` stays locked only once per unique inode.
                 {
+                    let mut checked_inodes = HashSet::with_capacity(specs.len().min(64));
                     let t = self.tables.lock();
                     for sp in &specs {
                         let ino = InodeId::from_raw(sp.inode_id);
+                        if !checked_inodes.insert(ino) {
+                            continue;
+                        }
                         if !t.is_authorized(ctx.session_id, ino) {
                             return Err(ZulufsError::PermissionDenied(format!(
                                 "inode {ino:?} not authorized for USRBIO session {}",
