@@ -9547,3 +9547,731 @@ async fn quota_pressure_trash_eviction_handles_concurrent_floor_consumption_filt
     srv_s1.shutdown().await;
     srv.shutdown().await;
 }
+
+/// Regression test covering cascading split back onto `dir_ino.home_shard()` superseded by a
+/// narrower multi-page split before out-of-order `UpdateDirPartitionTable` and `AbortPartitionSplit`,
+/// un-expired `restore_trash` retries + `ClearTrashRestoreIntent` CAS fencing, cross-shard `2`-of-`2`
+/// multi-hardlink trash eviction alongside `1`-of-`2` live hardlinks, and unretired `b"W/"` `rmdir` fencing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_shard_cascading_split_revert_unexpired_trash_restore_retry_and_cross_shard_hardlink_eviction()
+ {
+    use std::sync::atomic::AtomicBool;
+    use zulufs_common::{
+        DirectoryPartitionRange, FileType, FreezeSubrangeReq, InstallPartitionEntriesReq, RmdirReq,
+    };
+    use zulufs_meta::MetaRaftResponse;
+    use zulufs_meta::namespace::types::{
+        TrashRestoreIntentRecord, encode_ino_key, encode_u64_key3,
+    };
+
+    let srv = start_manual_sweep_meta(&[0, 2], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s2 = srv.namespace_shard(HomeShardId(2)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    struct RestoreRetryProxy {
+        fwd_tcp: Arc<zulufs_transport::TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        drop_restore_resp: AtomicBool,
+        forwarded_restore_once: AtomicBool,
+        fail_abort_trash_restore: AtomicBool,
+    }
+    impl zulufs_transport::RpcHandler for RestoreRetryProxy {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
+                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    match req.action {
+                        CrossShardRenameAction::RestoreTrashDentry { .. }
+                            if self.drop_restore_resp.load(Ordering::SeqCst) =>
+                        {
+                            if !self.forwarded_restore_once.swap(true, Ordering::SeqCst) {
+                                let _ = self
+                                    .fwd_tcp
+                                    .call_rpc_frame(
+                                        &self.real_ep,
+                                        ctx.header,
+                                        payload,
+                                        Duration::from_secs(3),
+                                    )
+                                    .await?;
+                            }
+                            return Err(ZulufsError::TransportClosed(
+                                "simulated socket drop after RestoreTrashDentry committed [1u8]"
+                                    .into(),
+                            ));
+                        }
+                        CrossShardRenameAction::AbortTrashRestore { .. }
+                            if self.fail_abort_trash_restore.load(Ordering::SeqCst) =>
+                        {
+                            return Err(ZulufsError::TransportClosed(
+                                "simulated unreachable target shard during AbortTrashRestore"
+                                    .into(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(3))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = zulufs_transport::TcpTransport::new();
+    let proxy = Arc::new(RestoreRetryProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        drop_restore_resp: AtomicBool::new(false),
+        forwarded_restore_once: AtomicBool::new(false),
+        fail_abort_trash_restore: AtomicBool::new(false),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_shard(zulufs_common::PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    // --- 1) Cascading split back onto `dir_ino.home_shard()` (`Shard 0`):
+    //        Attempt 1 (`[0xC000..=0xFFFF, ep=4, final_batch=true]`) aborts, and Attempt 2
+    //        (`[0xE000..=0xFFFF, ep=6, final_batch=false]` multi-page) arrives BEFORE
+    //        `UpdateDirPartitionTable` and `AbortPartitionSplit` arrive out of order! ---
+    let hdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "home_cascade_revert_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let s0_low_name = find_name_in_range("hc_low", 0x0000, 0x7FFF, 0);
+    let s1_mid_name = find_name_in_range("hc_mid", 0xC000, 0xDFFF, 0);
+    let s1_hi_p1 = find_name_in_range("hc_hi_p1", 0xE000, 0xFFFF, 0);
+    let s1_hi_p2 = find_name_in_range("hc_hi_p2", 0xE000, 0xFFFF, 1);
+
+    let low_attr = s0
+        .create(CreateReq {
+            parent: hdir,
+            name: s0_low_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9100,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let mid_attr = s0
+        .create(CreateReq {
+            parent: hdir,
+            name: s1_mid_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9101,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+
+    // Split `[0x8000..=0xFFFF]` -> `Shard 1`:
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: hdir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+
+    // Attempt 1 from Shard 1 -> Shard 0 installs `[0xC000..=0xFFFF, owner=Shard 0, ep=4]` (`final_batch=true`) and aborts:
+    let att1_part = DirectoryPartitionRange::new(0xC000, 0xFFFF, HomeShardId(0), 4).unwrap();
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: hdir,
+        parent_ino: InodeId::ROOT,
+        partition: att1_part,
+        quota_root_ino: None,
+        entries: vec![DirEntry {
+            inode_id: mid_attr.inode_id,
+            file_type: FileType::Regular,
+            name: bytes::Bytes::from(s1_mid_name.clone()),
+        }],
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+
+    // Attempt 2 from Shard 1 -> Shard 0 installs narrower `[0xE000..=0xFFFF, owner=Shard 0, ep=6]`
+    // multi-page (`Page 1: final_batch=false`) BEFORE `AbortPartitionSplit(ep=4)` arrives!
+    let att2_part = DirectoryPartitionRange::new(0xE000, 0xFFFF, HomeShardId(0), 6).unwrap();
+    let dm_after_p1 = s0
+        .install_partition_entries(InstallPartitionEntriesReq {
+            dir_ino: hdir,
+            parent_ino: InodeId::ROOT,
+            partition: att2_part,
+            quota_root_ino: None,
+            entries: vec![DirEntry {
+                inode_id: low_attr.inode_id,
+                file_type: FileType::Regular,
+                name: bytes::Bytes::from(s1_hi_p1.clone()),
+            }],
+            append_batch: false,
+            final_batch: false,
+        })
+        .await
+        .unwrap();
+    // `[0xC000..=0xDFFF]` (and `[0xE000..=0xFFFF]` while staged) MUST immediately revert to `Shard 1`
+    // in `Shard 0`'s `dm.partitions`, `installing_subrange` must only fence `(0xE000, 0xFFFF)`, and
+    // `Shard 0`'s live `s0_low_name` MUST remain intact!
+    assert_eq!(dm_after_p1.installing_subrange, Some((0xE000, 0xFFFF)));
+    assert_eq!(
+        dm_after_p1.shard_for_hash16(dir_name_hash16(s1_mid_name.as_bytes())),
+        Some(HomeShardId(1)),
+        "uncovered [0xC000..=0xDFFF] must immediately route back to Shard 1 instead of stalling on Shard 0"
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: hdir,
+            name: s0_low_name.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some(),
+        "Shard 0's committed [0x0000..=0x7FFF] dentry must never be touched"
+    );
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: hdir,
+            name: s1_mid_name.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some()
+    );
+
+    // Deliver Page 2 (`append_batch=true, final_batch=true`), then deliver `UpdateDirPartitionTable(ep=6)`
+    // OUT OF ORDER BEFORE `AbortPartitionSplit(0xC000..=0xFFFF, ep=4)`!
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: hdir,
+        parent_ino: InodeId::ROOT,
+        partition: att2_part,
+        quota_root_ino: None,
+        entries: vec![DirEntry {
+            inode_id: mid_attr.inode_id,
+            file_type: FileType::Regular,
+            name: bytes::Bytes::from(s1_hi_p2.clone()),
+        }],
+        append_batch: true,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    let att2_left = DirectoryPartitionRange::new(0x8000, 0xDFFF, HomeShardId(1), 6).unwrap();
+    s0.apply_outbox_op(ApplyOutboxOpReq {
+        item: CrossShardOutboxItem {
+            op_id: (1u64 << 48) | 910_001,
+            target_shard: HomeShardId(0),
+            op: CrossShardOutboxOp::UpdateDirPartitionTable {
+                dir_ino: hdir,
+                old_range_start: 0x8000,
+                old_range_end: 0xFFFF,
+                new_left: att2_left,
+                new_right: att2_part,
+            },
+        },
+        sender_acked_watermark: None,
+    })
+    .await
+    .unwrap();
+    s0.apply_outbox_op(ApplyOutboxOpReq {
+        item: CrossShardOutboxItem {
+            op_id: (1u64 << 48) | 910_002,
+            target_shard: HomeShardId(0),
+            op: CrossShardOutboxOp::AbortPartitionSplit {
+                dir_ino: hdir,
+                start_hash: 0xC000,
+                end_hash: 0xFFFF,
+                shipped_epoch: 4,
+                restore_owner_shard: HomeShardId(1),
+            },
+        },
+        sender_acked_watermark: None,
+    })
+    .await
+    .unwrap();
+
+    let hdm_final = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: hdir })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert_eq!(hdm_final.installing_subrange, None);
+    assert_eq!(hdm_final.local_dentry_count, 3);
+    assert_eq!(hdm_final.partitions.len(), 3);
+    assert_eq!(hdm_final.partitions[1], att2_left);
+    assert_eq!(hdm_final.partitions[2], att2_part);
+    for nm in [&s0_low_name, &s1_hi_p1, &s1_hi_p2] {
+        assert!(
+            s0.lookup_dentry(LookupReq {
+                parent: hdir,
+                name: (*nm).clone(),
+            })
+            .await
+            .unwrap()
+            .attr
+            .is_some()
+        );
+    }
+
+    // --- 2) `restore_trash` un-expired retry after post-commit `TransportClosed`, `AbortTrashRestore`
+    //        failure preserving `prev.intent_id`, and `ClearTrashRestoreIntent` CAS protection ---
+    let rdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "unexpired_restore_retry_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let rfile = find_name_in_range("urr_file", 0x8000, 0xFFFF, 0);
+    let rfile_attr = s0
+        .create(CreateReq {
+            parent: rdir,
+            name: rfile.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9110,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.unlink(UnlinkReq {
+        parent: rdir,
+        name: rfile.clone(),
+    })
+    .await
+    .unwrap();
+    let rop_id = s0.list_trash().await.unwrap().items[0].op_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: rdir,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+
+    // Attempt 0 commits `[1u8]` on Shard 1, then drops response with `TransportClosed` (leaving
+    // un-expired `b"HI/{rop_id}"` with `expires_at_ms = now + 5000ms`!):
+    proxy.drop_restore_resp.store(true, Ordering::SeqCst);
+    let err0 = s0
+        .restore_trash(RestoreTrashReq { op_id: rop_id })
+        .await
+        .expect_err("simulated socket drop must fail Attempt 0");
+    proxy.drop_restore_resp.store(false, Ordering::SeqCst);
+    assert!(matches!(err0, ZulufsError::TransportClosed(_)));
+    let hi_before: TrashRestoreIntentRecord = zulufs_common::decode_compact(
+        &srv.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key3(b"HI/", rop_id))
+            .await
+            .unwrap()
+            .expect("b\"HI/\" must remain persisted"),
+    )
+    .unwrap();
+    assert!(hi_before.intent_id > 0);
+
+    // Stale `ClearTrashRestoreIntent` with a mismatched `expected_intent_id` MUST NOT delete `b"HI/{rop_id}"`!
+    s0.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 10_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ClearTrashRestoreIntent {
+                op_id: rop_id,
+                expected_intent_id: Some(hi_before.intent_id + 999),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        srv.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key3(b"HI/", rop_id))
+            .await
+            .unwrap()
+            .is_some(),
+        "ClearTrashRestoreIntent with mismatched expected_intent_id must not clobber active intent"
+    );
+
+    // Even if `ts_ms >= expires_at_ms`, `RecordTrashRestoreIntent` with a DIFFERENT `intent_id` MUST
+    // reject with `Busy` until `b"HI/{rop_id}"` is explicitly fenced & cleared!
+    let mut overwrite_attempt = hi_before.clone();
+    overwrite_attempt.intent_id = hi_before.intent_id + 555;
+    let ow_res = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: u64::MAX / 2,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecordTrashRestoreIntent(
+                overwrite_attempt,
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(ow_res.data, MetaRaftResponse::Err(_)),
+        "RecordTrashRestoreIntent must never overwrite an unfenced different intent_id"
+    );
+
+    // Immediate foreground retry while Shard 1 is unreachable (`AbortTrashRestore` fails):
+    // MUST fail cleanly AND preserve original `hi_before.intent_id` in `b"HI/{rop_id}"`!
+    proxy.fail_abort_trash_restore.store(true, Ordering::SeqCst);
+    let err_unreachable = s0
+        .restore_trash(RestoreTrashReq { op_id: rop_id })
+        .await
+        .expect_err("retry while target shard unreachable must return error");
+    assert!(matches!(err_unreachable, ZulufsError::TransportClosed(_)));
+    proxy
+        .fail_abort_trash_restore
+        .store(false, Ordering::SeqCst);
+    let hi_preserved: TrashRestoreIntentRecord = zulufs_common::decode_compact(
+        &srv.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key3(b"HI/", rop_id))
+            .await
+            .unwrap()
+            .expect("b\"HI/\" must still exist after failed AbortTrashRestore"),
+    )
+    .unwrap();
+    assert_eq!(hi_preserved.intent_id, hi_before.intent_id);
+
+    // Immediate foreground retry (STILL within the 5s un-expired window!) once Shard 1 recovers:
+    // MUST probe `AbortTrashRestore(hi_before.intent_id)`, detect `[1u8]`, roll forward
+    // `CompleteCrossShardTrashRestore`, and succeed immediately without false `AlreadyExists` or `Busy`!
+    let restored_rec = s0
+        .restore_trash(RestoreTrashReq { op_id: rop_id })
+        .await
+        .expect("immediate retry within 5s lease must reconcile [1u8] via AbortTrashRestore and succeed");
+    assert_eq!(restored_rec.inode_id, rfile_attr.inode_id);
+    assert!(s0.list_trash().await.unwrap().items.is_empty());
+    assert!(
+        srv.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key3(b"HI/", rop_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // --- 3) Cross-shard `2`-of-`2` trashed multi-hardlink eviction alongside `1`-of-`2` partially
+    //        trashed hardlink (`Untested Edge Case #3`) ---
+    let qdir_xhl = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "cross_shard_2of2_hardlink_qdir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: qdir_xhl,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir_xhl,
+        max_bytes: 10_000,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // 1-of-2 partially trashed hardlink (`4_000` bytes, oldest trash item -> MUST be skipped!):
+    let partial_keep = find_name_in_range("xhl_keep", 0x0000, 0x7FFF, 0);
+    let partial_trash = find_name_in_range("xhl_partial_tr", 0x0000, 0x7FFF, 1);
+    let partial_attr = s0
+        .create(CreateReq {
+            parent: qdir_xhl,
+            name: partial_keep,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9120,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: partial_attr.inode_id,
+        session_id: 9120,
+        min_size: 4_000,
+        observed_truncate_seq: partial_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: partial_attr.inode_id,
+        session_id: 9120,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: partial_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.link(LinkReq {
+        inode_id: partial_attr.inode_id,
+        new_parent: qdir_xhl,
+        new_name: partial_trash.clone(),
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: qdir_xhl,
+        name: partial_trash,
+    })
+    .await
+    .unwrap();
+    let partial_trash_op = s0.list_trash().await.unwrap().items[0].op_id;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // 2-of-2 fully trashed multi-hardlink (`6_000` bytes, born on Shard 1, Link 1 on Shard 0 & Link 2 on Shard 1!):
+    let full_s1_name = find_name_in_range("xhl_full_s1", 0x8000, 0xFFFF, 0);
+    let full_s0_name = find_name_in_range("xhl_full_s0", 0x0000, 0x7FFF, 2);
+    let full_attr = s1
+        .create(CreateReq {
+            parent: qdir_xhl,
+            name: full_s1_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9121,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: full_attr.inode_id,
+        session_id: 9121,
+        min_size: 6_000,
+        observed_truncate_seq: full_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: full_attr.inode_id,
+        session_id: 9121,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: full_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.link(LinkReq {
+        inode_id: full_attr.inode_id,
+        new_parent: qdir_xhl,
+        new_name: full_s0_name.clone(),
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: qdir_xhl,
+        name: full_s0_name,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    s1.unlink(UnlinkReq {
+        parent: qdir_xhl,
+        name: full_s1_name,
+    })
+    .await
+    .unwrap();
+
+    // Writing a new `6_000`-byte file on Shard 0 (`4_000 + 6_000 = 10_000`) MUST evict BOTH cross-shard
+    // trashed links of `full_attr` (`Shard 0` + `Shard 1`), recall `6_000` bytes from `Shard 1`, and
+    // preserve `partial_trash_op`!
+    let new_s0_name = find_name_in_range("xhl_new_s0", 0x0000, 0x7FFF, 3);
+    let new_s0_attr = s0
+        .create(CreateReq {
+            parent: qdir_xhl,
+            name: new_s0_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 9122,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: new_s0_attr.inode_id,
+        session_id: 9122,
+        min_size: 6_000,
+        observed_truncate_seq: new_s0_attr.truncate_seq,
+    })
+    .await
+    .expect("2-of-2 cross-shard trashed hardlinks must be evicted and recalled without EDQUOT");
+    s0.close_file(CloseFileReq {
+        inode_id: new_s0_attr.inode_id,
+        session_id: 9122,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: new_s0_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert!(s1.list_trash().await.unwrap().items.is_empty());
+    let s0_rem_trash = s0.list_trash().await.unwrap().items;
+    assert_eq!(s0_rem_trash.len(), 1);
+    assert_eq!(s0_rem_trash[0].op_id, partial_trash_op);
+
+    // --- 4) Unretired expired `SplitIntentRecord` (`b"W/"`) blocks `rmdir` (`Busy`) until
+    //        `ExpireSplitFreeze` stages `AbortPartitionSplit` to clean uncommitted `dest_shard` ---
+    let wdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "unretired_split_intent_rmdir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let fdm_w = s0
+        .freeze_subrange(FreezeSubrangeReq {
+            dir_ino: wdir,
+            freeze_start: 0x8000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(2),
+            lease_ms: 500,
+        })
+        .await
+        .unwrap();
+    let ep_w = fdm_w.max_partition_epoch() + 1;
+    s2.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: wdir,
+        parent_ino: InodeId::ROOT,
+        partition: DirectoryPartitionRange::new(0x8000, 0xFFFF, HomeShardId(2), ep_w).unwrap(),
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    // Freeze timestamp expired, but `b"W/{wdir}"` has NOT been swept yet: `rmdir` MUST reject with `Busy`!
+    let rmdir_unretired = s0
+        .rmdir(RmdirReq {
+            parent: InodeId::ROOT,
+            name: "unretired_split_intent_rmdir".into(),
+        })
+        .await
+        .expect_err("rmdir with unretired b\"W/\" split intent must return Busy");
+    assert!(matches!(rmdir_unretired, ZulufsError::Busy(_)));
+    assert!(
+        srv.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"W/", wdir))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Sweep `ExpireSplitFreeze` -> delivers `AbortPartitionSplit` removing `Shard 2`'s orphaned `DirMeta`,
+    // after which `rmdir` succeeds cleanly!
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s2.get_dir_meta(GetDirMetaReq { dir_ino: wdir })
+            .await
+            .is_err(),
+        "ExpireSplitFreeze + AbortPartitionSplit must clean uncommitted DirMeta on Shard 2"
+    );
+    s0.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: "unretired_split_intent_rmdir".into(),
+    })
+    .await
+    .unwrap();
+
+    proxy_tcp.shutdown();
+    srv_s1.shutdown().await;
+    srv.shutdown().await;
+}

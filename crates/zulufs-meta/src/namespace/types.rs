@@ -250,7 +250,6 @@ pub struct TrashExpiryIndexVal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRestoreIntentRecord {
     pub op_id: u64,
-    #[serde(default)]
     pub intent_id: u64,
     pub target_partition_shard: HomeShardId,
     pub original_parent: InodeId,
@@ -293,7 +292,6 @@ pub struct QuotaGrantRecord {
     pub net_used_inodes: i64,
     pub pending_confirm_grant_ids: Vec<u64>,
     pub pending_ack_recalls: BTreeMap<u64, zulufs_common::PendingRecalledDelta>,
-    #[serde(default)]
     pub tracked_grant_dedup_ids: Vec<u64>,
 }
 
@@ -547,9 +545,11 @@ pub enum NamespaceCmd {
     CompleteCrossShardTrashRestore {
         op_id: u64,
     },
-    /// Clears an aborted cross-shard `Trash Entry` restore intent.
+    /// Clears an aborted cross-shard `Trash Entry` restore intent (if `expected_intent_id` is
+    /// `Some`, deletes `b"HI/{op_id}"` only when the stored intent still matches that ID).
     ClearTrashRestoreIntent {
         op_id: u64,
+        expected_intent_id: Option<u64>,
     },
     /// Reserves a persisted monotonic batch of coordinator saga sequence IDs in `NamespaceCounters` (`b"X/meta"`).
     ReserveSagaSeqBatch {

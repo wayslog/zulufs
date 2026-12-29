@@ -107,11 +107,13 @@ impl NegativeDentryState {
         if self.ttl.is_zero() {
             return false;
         }
+        let Some(exp_sh) = expected_shard else {
+            return false;
+        };
         let key = (parent, name.to_owned());
         if let Some(&ent) = self.entries.get(&key) {
-            let shard_matches = expected_shard.is_none_or(|sh| sh == ent.shard);
             let cur_epoch = self.current_shard_epoch(parent, ent.shard);
-            if shard_matches
+            if exp_sh == ent.shard
                 && Instant::now() < ent.expires_at
                 && ent.dir_partition_epoch == cur_epoch
             {
@@ -120,6 +122,11 @@ impl NegativeDentryState {
             self.entries.remove(&key);
         }
         false
+    }
+
+    fn evict_unowned_shards(&mut self, parent: InodeId, active_shards: &[HomeShardId]) {
+        self.entries
+            .retain(|(p, _), ent| *p != parent || active_shards.contains(&ent.shard));
     }
 
     fn insert_negative(&mut self, parent: InodeId, shard: HomeShardId, name: &str, epoch: u64) {
@@ -323,6 +330,17 @@ impl RouterCache {
         hit
     }
 
+    /// Returns `true` if `dir_partition_cache` currently holds [`DirMeta`] for `parent` AND a
+    /// negative dentry candidate exists when `DirMeta` is absent (so `lookup` can refresh `DirMeta`
+    /// without burning a `NsLookupDentry` RPC on untouched sibling shards).
+    pub fn needs_dir_meta_for_negative_candidate(&self, parent: InodeId, name: &str) -> bool {
+        if self.state.read().dir_partition_cache.contains_key(&parent) {
+            return false;
+        }
+        let neg = self.neg_dentry.lock();
+        !neg.ttl.is_zero() && neg.entries.contains_key(&(parent, name.to_owned()))
+    }
+
     pub fn record_lookup_meta_rpc(&self) {
         self.lookup_meta_rpcs.fetch_add(1, Ordering::Relaxed);
     }
@@ -380,23 +398,26 @@ impl RouterCache {
             .observe_shard_epoch(parent, shard, epoch);
         if epoch > 0 {
             let mut st = self.state.write();
-            let stale_cached = st.dir_partition_cache.get(&parent).is_some_and(|dm| {
-                let cached_shard_ep = if shard == parent.home_shard() {
-                    dm.max_partition_epoch()
-                } else {
-                    dm.partitions
-                        .iter()
-                        .filter(|p| p.owner_shard == shard)
-                        .map(|p| p.partition_epoch)
-                        .max()
-                        .unwrap_or(0)
-                };
-                cached_shard_ep < epoch
-            });
+            let stale_cached = st
+                .dir_partition_cache
+                .get(&parent)
+                .is_some_and(|dm| dm.shard_max_partition_epoch(shard) < epoch);
             if stale_cached {
                 st.dir_partition_cache.remove(&parent);
             }
         }
+    }
+
+    /// Returns `true` when `dir_partition_cache` lacks `dir_ino` or has a global max epoch `< observed_max_epoch`.
+    pub fn needs_dir_meta_refresh(&self, dir_ino: InodeId, observed_max_epoch: u64) -> bool {
+        if observed_max_epoch == 0 {
+            return false;
+        }
+        self.state
+            .read()
+            .dir_partition_cache
+            .get(&dir_ino)
+            .is_none_or(|dm| dm.max_partition_epoch() < observed_max_epoch)
     }
 
     /// Inserts a negative dentry ONLY if `mutation_seq` has not changed since before `NsLookupDentry`.
@@ -751,14 +772,22 @@ impl RouterCache {
                 &GetDirMetaReq { dir_ino },
             )
             .await?;
-        let ep = resp.dir_meta.max_partition_epoch();
         {
-            let mut neg = self.neg_dentry.lock();
-            neg.observe_shard_epoch(dir_ino, dir_ino.home_shard(), ep);
+            let mut active_shards: Vec<HomeShardId> = Vec::new();
             for p in &resp.dir_meta.partitions {
-                if p.owner_shard != dir_ino.home_shard() {
-                    neg.observe_shard_epoch(dir_ino, p.owner_shard, p.partition_epoch);
+                if !active_shards.contains(&p.owner_shard) {
+                    active_shards.push(p.owner_shard);
                 }
+            }
+            let mut neg = self.neg_dentry.lock();
+            if active_shards.is_empty() {
+                neg.observe_shard_epoch(dir_ino, dir_ino.home_shard(), 1);
+            } else {
+                for &sh in &active_shards {
+                    let sh_ep = resp.dir_meta.shard_max_partition_epoch(sh);
+                    neg.observe_shard_epoch(dir_ino, sh, sh_ep);
+                }
+                neg.evict_unowned_shards(dir_ino, &active_shards);
             }
         }
         self.state

@@ -530,27 +530,104 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             dm.staging_partition = None;
         }
     }
-    for p in &dm.partitions {
-        if p.owner_shard == self_shard
-            && p.partition_epoch < nep
-            && p.start_hash <= ne
-            && p.end_hash >= ns
-        {
-            cleanup_ranges.push((p.start_hash, p.end_hash));
-            fence_bounds.0 = fence_bounds.0.min(p.start_hash);
-            fence_bounds.1 = fence_bounds.1.max(p.end_hash);
-        }
-    }
     if !is_dir_home {
         // On non-home shards, any overlapping `p` owned by `self_shard` with `epoch < nep` is an
-        // uncommitted installation from an aborted earlier split attempt; remove it completely so
-        // uncovered subranges never claim ghost ownership ahead of `AbortPartitionSplit`.
+        // uncommitted installation from an aborted earlier split attempt; clean its ghost dentries
+        // and remove it completely so uncovered subranges never claim ghost ownership ahead of
+        // `AbortPartitionSplit`.
+        for p in &dm.partitions {
+            if p.owner_shard == self_shard
+                && p.partition_epoch < nep
+                && p.start_hash <= ne
+                && p.end_hash >= ns
+            {
+                cleanup_ranges.push((p.start_hash, p.end_hash));
+            }
+        }
         dm.partitions.retain(|p| {
             !(p.owner_shard == self_shard
                 && p.partition_epoch < nep
                 && p.start_hash <= ne
                 && p.end_hash >= ns)
         });
+    } else if let Some((oi_s, oi_e)) = dm.installing_subrange
+        && oi_s <= ne
+        && oi_e >= ns
+    {
+        // On `dir_ino.home_shard()`, `dm.installing_subrange` marks the exact subrange of any
+        // earlier pre-installed cascading split whose `UpdateDirPartitionTable` / `AbortPartitionSplit`
+        // has not arrived yet. Revert any superseded `< nep` pre-installed subrange back to its
+        // adjacent remote source owner so uncovered live subranges remain routable without stalling
+        // clients while `installing_subrange` fences only `(ns, ne)`.
+        let mut reverted_any = false;
+        let snapshot = dm.partitions.clone();
+        let mut rebuilt: Vec<DirectoryPartitionRange> = Vec::with_capacity(snapshot.len() + 2);
+        for p in snapshot {
+            if p.owner_shard == self_shard
+                && p.partition_epoch < nep
+                && p.start_hash <= oi_e
+                && p.end_hash >= oi_s
+            {
+                let sub_s = p.start_hash.max(oi_s);
+                let sub_e = p.end_hash.min(oi_e);
+                cleanup_ranges.push((sub_s, sub_e));
+                let neighbor = dm
+                    .partitions
+                    .iter()
+                    .find(|q| {
+                        q.owner_shard != self_shard && q.end_hash.checked_add(1) == Some(sub_s)
+                    })
+                    .or_else(|| {
+                        dm.partitions.iter().find(|q| {
+                            q.owner_shard != self_shard
+                                && sub_e.checked_add(1) == Some(q.start_hash)
+                        })
+                    })
+                    .map(|q| (q.owner_shard, q.partition_epoch));
+                if let Some((restore_owner, restore_ep)) = neighbor {
+                    reverted_any = true;
+                    if p.start_hash < sub_s {
+                        let mut left = p;
+                        left.end_hash = sub_s - 1;
+                        rebuilt.push(left);
+                    }
+                    rebuilt.push(DirectoryPartitionRange {
+                        start_hash: sub_s,
+                        end_hash: sub_e,
+                        owner_shard: restore_owner,
+                        partition_epoch: restore_ep,
+                    });
+                    if p.end_hash > sub_e {
+                        let mut right = p;
+                        right.start_hash = sub_e + 1;
+                        rebuilt.push(right);
+                    }
+                } else {
+                    fence_bounds.0 = fence_bounds.0.min(sub_s);
+                    fence_bounds.1 = fence_bounds.1.max(sub_e);
+                    rebuilt.push(p);
+                }
+            } else {
+                rebuilt.push(p);
+            }
+        }
+        if reverted_any {
+            rebuilt.sort_by_key(|p| p.start_hash);
+            let mut merged: Vec<DirectoryPartitionRange> = Vec::with_capacity(rebuilt.len());
+            for p in rebuilt {
+                if let Some(last) = merged.last_mut()
+                    && last.owner_shard != self_shard
+                    && last.owner_shard == p.owner_shard
+                    && last.end_hash.checked_add(1) == Some(p.start_hash)
+                {
+                    last.end_hash = p.end_hash;
+                    last.partition_epoch = last.partition_epoch.max(p.partition_epoch);
+                } else {
+                    merged.push(p);
+                }
+            }
+            dm.partitions = merged;
+        }
     }
 
     let mut stale_removed = 0u64;
@@ -603,10 +680,14 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     }
 
     let mut newly_added = 0u64;
+    let mut seen_names: std::collections::HashSet<&[u8]> =
+        std::collections::HashSet::with_capacity(req.entries.len());
     for entry in &req.entries {
         let name = std::str::from_utf8(&entry.name)
             .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 dentry: {e}")))?;
-        newly_added = newly_added.saturating_add(1);
+        if seen_names.insert(name.as_bytes()) {
+            newly_added = newly_added.saturating_add(1);
+        }
         fsm.stage_dentry(cfs, batch, req.dir_ino, name, entry);
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
@@ -865,6 +946,25 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
             fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
         }
     } else if intent_expired {
+        if let Some(intent) = decoded_intent {
+            let shipped_epoch = intent.shipped_epoch.max(1);
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            stage_outbox_item(
+                self_shard,
+                cfs,
+                batch,
+                &mut counters,
+                intent.dest_shard,
+                CrossShardOutboxOp::AbortPartitionSplit {
+                    dir_ino,
+                    start_hash: intent.freeze_start,
+                    end_hash: intent.freeze_end,
+                    shipped_epoch,
+                    restore_owner_shard: self_shard,
+                },
+            )?;
+            fsm.stage_counters(cfs, batch, &counters)?;
+        }
         batch.delete(cfs.state_cf, &intent_key);
     }
     Ok(Vec::new())
@@ -886,6 +986,15 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
     if dm.frozen_subrange.is_some() && ts_ms < dm.freeze_lease_expires_ms {
         return Err(ZulufsError::Busy(
             "directory is undergoing dynamic split".into(),
+        ));
+    }
+    if kv
+        .get(cfs.state_cf, &encode_ino_key(b"W/", req.dir_ino))
+        .await?
+        .is_some()
+    {
+        return Err(ZulufsError::Busy(
+            "directory has an unretired split intent".into(),
         ));
     }
     if (dm.installing_subrange.is_some() || dm.staging_partition.is_some())
@@ -996,30 +1105,39 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
     }
     // Verify `target_dir_ino`'s full partition table and active split/installing fences on home shard.
     let self_shard = fsm.config().home_shard;
-    if target_dir_ino.home_shard() == self_shard
-        && let Some(tdm) = fsm.load_dir_meta(kv, cfs, target_dir_ino).await?
-    {
-        if (tdm.frozen_subrange.is_some() && ts_ms < tdm.freeze_lease_expires_ms)
-            || ((tdm.installing_subrange.is_some() || tdm.staging_partition.is_some())
-                && ts_ms < tdm.installing_expires_ms)
+    if target_dir_ino.home_shard() == self_shard {
+        if kv
+            .get(cfs.state_cf, &encode_ino_key(b"W/", target_dir_ino))
+            .await?
+            .is_some()
         {
             return Err(ZulufsError::Busy(
-                "split rmdir target has an active partition split or installation".into(),
+                "split rmdir target has an unretired split intent".into(),
             ));
         }
-        if tdm.partitions != expected_partitions {
-            let exp_max = expected_partitions
-                .iter()
-                .map(|p| p.partition_epoch)
-                .max()
-                .unwrap_or(0);
-            return Err(ZulufsError::StaleDirPartitionEpoch {
-                expected: tdm.max_partition_epoch().max(exp_max).saturating_add(1),
-                actual: exp_max,
-            });
-        }
-        if tdm.local_dentry_count > 0 {
-            return Err(ZulufsError::DirectoryNotEmpty(name.to_owned()));
+        if let Some(tdm) = fsm.load_dir_meta(kv, cfs, target_dir_ino).await? {
+            if (tdm.frozen_subrange.is_some() && ts_ms < tdm.freeze_lease_expires_ms)
+                || ((tdm.installing_subrange.is_some() || tdm.staging_partition.is_some())
+                    && ts_ms < tdm.installing_expires_ms)
+            {
+                return Err(ZulufsError::Busy(
+                    "split rmdir target has an active partition split or installation".into(),
+                ));
+            }
+            if tdm.partitions != expected_partitions {
+                let exp_max = expected_partitions
+                    .iter()
+                    .map(|p| p.partition_epoch)
+                    .max()
+                    .unwrap_or(0);
+                return Err(ZulufsError::StaleDirPartitionEpoch {
+                    expected: tdm.max_partition_epoch().max(exp_max).saturating_add(1),
+                    actual: exp_max,
+                });
+            }
+            if tdm.local_dentry_count > 0 {
+                return Err(ZulufsError::DirectoryNotEmpty(name.to_owned()));
+            }
         }
     }
 

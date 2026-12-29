@@ -578,6 +578,16 @@ impl DirMeta {
             .unwrap_or(1)
     }
 
+    /// Returns the highest active partition epoch owned by `shard` (defaults to `1`).
+    pub fn shard_max_partition_epoch(&self, shard: HomeShardId) -> u64 {
+        self.partitions
+            .iter()
+            .filter(|p| p.owner_shard == shard)
+            .map(|p| p.partition_epoch)
+            .max()
+            .unwrap_or(1)
+    }
+
     /// Resolves the [`HomeShardId`] owning `hash16` in `self.partitions`.
     pub fn shard_for_hash16(&self, hash16: u16) -> Option<HomeShardId> {
         self.partitions
@@ -1849,7 +1859,6 @@ pub struct ApplyOutboxOpReq {
 pub struct FreezeEmptyPartitionReq {
     pub dir_ino: InodeId,
     pub lease_ms: u64,
-    #[serde(default)]
     pub expected_partitions: Vec<DirectoryPartitionRange>,
 }
 
@@ -1970,24 +1979,10 @@ pub enum CrossShardRenameAction {
     RestoreTrashDentry {
         trash_shard: HomeShardId,
         op_id: u64,
-        #[serde(default)]
         intent_id: u64,
         parent: InodeId,
         name: String,
         entry: DirEntry,
-    },
-    /// Fences an expired/aborted cross-shard `RestoreTrashDentry`: returns `overwritten: Some(_)`
-    /// if `b"HR/{trash_shard}{eff_id}" == [1u8]` (already committed — even if `name` was
-    /// subsequently renamed, unlinked, or migrated), otherwise writes `b"HR/{trash_shard}{eff_id}" = [2u8]`.
-    AbortTrashRestore {
-        trash_shard: HomeShardId,
-        op_id: u64,
-        #[serde(default)]
-        intent_id: u64,
-        parent: InodeId,
-        name: String,
-        expected_inode: InodeId,
-        expected_file_type: FileType,
     },
     /// Fences an expired/aborted cross-shard `InsertLink(intent_id)`: returns `overwritten: Some(_)`
     /// if `b"NL/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NL/{intent_id}" = [2u8]`.
@@ -2005,6 +2000,18 @@ pub enum CrossShardRenameAction {
         dst_parent: InodeId,
         dst_name: String,
         expected_inode: InodeId,
+    },
+    /// Fences an expired/aborted cross-shard `RestoreTrashDentry`: returns `overwritten: Some(_)`
+    /// if `b"HR/{trash_shard}{eff_id}" == [1u8]` (already committed — even if `name` was
+    /// subsequently renamed, unlinked, or migrated), otherwise writes `b"HR/{trash_shard}{eff_id}" = [2u8]`.
+    AbortTrashRestore {
+        trash_shard: HomeShardId,
+        op_id: u64,
+        intent_id: u64,
+        parent: InodeId,
+        name: String,
+        expected_inode: InodeId,
+        expected_file_type: FileType,
     },
 }
 

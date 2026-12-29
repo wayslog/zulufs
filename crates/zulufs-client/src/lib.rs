@@ -884,6 +884,12 @@ impl ZulufsClient {
     /// with `mutation_seq` anti-TOCTOU protection (`P1-5`).
     pub async fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr> {
         loop {
+            if self
+                .router
+                .needs_dir_meta_for_negative_candidate(parent, name)
+            {
+                let _ = self.router.get_or_fetch_dir_meta(parent, false).await;
+            }
             if self.router.check_negative_dentry(parent, name) {
                 return Err(ZulufsError::EntryNotFound(name.to_owned()));
             }
@@ -990,12 +996,12 @@ impl ZulufsClient {
                 &GetattrReq { inode_id },
             )
             .await?;
-        if resp.attr.file_type == FileType::Directory && resp.dir_partition_epoch > 0 {
-            self.router.observe_shard_dir_partition_epoch(
-                inode_id,
-                inode_id.home_shard(),
-                resp.dir_partition_epoch,
-            );
+        if resp.attr.file_type == FileType::Directory
+            && self
+                .router
+                .needs_dir_meta_refresh(inode_id, resp.dir_partition_epoch)
+        {
+            let _ = self.router.get_or_fetch_dir_meta(inode_id, true).await;
         }
         Ok(resp)
     }

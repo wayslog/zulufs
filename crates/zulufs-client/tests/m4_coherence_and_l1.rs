@@ -622,6 +622,93 @@ async fn negative_dentry_tracks_per_shard_epochs_across_unbalanced_3_way_split()
         "directory-wide observe_dir_partition_epoch must invalidate all shards including Shard 1"
     );
 
+    // Symmetric unbalanced `K = 3` split where non-home `Shard 1` cascade-splits to `Shard 2`
+    // while `dir.home_shard()` (`Shard 0`) remains at lower `partition_epoch == 2`:
+    // `Shard 0`'s negative dentries MUST survive `Shard 1 -> Shard 2`'s split, `getattr(dir)`,
+    // `get_or_fetch_dir_meta`, `create` on `Shard 0`, and `readdir(dir)`!
+    let dir_sym = client
+        .mkdir(InodeId::ROOT, "unbalanced_k3_remote_cascade", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dir_sym,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    let sym_miss_s0 = (0u32..)
+        .map(|i| format!("sym_miss_s0_{i}.so"))
+        .find(|n| dir_name_hash16(n.as_bytes()) < 0x8000)
+        .unwrap();
+    let sym_miss_s1 = (0u32..)
+        .map(|i| format!("sym_miss_s1_{i}.so"))
+        .find(|n| {
+            let h = dir_name_hash16(n.as_bytes());
+            (0x8000..0xC000).contains(&h)
+        })
+        .unwrap();
+    let sym_miss_s2 = (0u32..)
+        .map(|i| format!("sym_miss_s2_{i}.so"))
+        .find(|n| dir_name_hash16(n.as_bytes()) >= 0xC000)
+        .unwrap();
+
+    // Cache negative dentries on `Shard 0` (`ep = 2`) and `Shard 1` (`ep = 2`) BEFORE `Shard 1 -> Shard 2` split:
+    assert!(matches!(
+        client.lookup(dir_sym, &sym_miss_s0).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    assert!(matches!(
+        client.lookup(dir_sym, &sym_miss_s1).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+
+    // Now `Shard 1` cascade-splits `[0xC000..=0xFFFF]` -> `Shard 2` (`ep = 3`, while `Shard 0` stays `ep = 2`!):
+    let s1 = meta.namespace_shard(HomeShardId(1)).unwrap();
+    s1.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: dir_sym,
+        dest_shard: HomeShardId(2),
+    })
+    .await
+    .unwrap();
+
+    // Refresh via `getattr(dir_sym)` (`dir_partition_epoch == 3`), `lookup(&sym_miss_s2)`, and `readdir(dir_sym)`:
+    let _ = client.getattr(dir_sym).await.unwrap();
+    assert!(matches!(
+        client.lookup(dir_sym, &sym_miss_s2).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    let _ = client.readdir(dir_sym, None, 64).await.unwrap();
+
+    // `sym_miss_s0` on `Shard 0` (`partition_epoch == 2`) MUST still be a negative-dentry HIT (`0` RPCs),
+    // whereas `sym_miss_s1` on `Shard 1` (`2 -> 3`) MUST revalidate (`+1` RPC)!
+    let rpcs_pre_s0 = client.router().negative_dentry_stats().lookup_meta_rpcs;
+    assert!(matches!(
+        client.lookup(dir_sym, &sym_miss_s0).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_pre_s0,
+        "home_shard (Shard 0) negative dentry must NOT be evicted when Shard 1 splits to Shard 2"
+    );
+    assert!(matches!(
+        client.lookup(dir_sym, &sym_miss_s1).await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    assert_eq!(
+        client.router().negative_dentry_stats().lookup_meta_rpcs,
+        rpcs_pre_s0 + 1,
+        "Shard 1 negative dentry must revalidate after Shard 1 -> Shard 2 split"
+    );
+
+    // Explicit `invalidate_dir_meta(dir_sym)` must prevent serving negative dentries without cached `DirMeta`:
+    client.router().invalidate_dir_meta(dir_sym);
+    assert!(
+        !client.router().check_negative_dentry(dir_sym, &sym_miss_s0),
+        "check_negative_dentry must return false when DirMeta is uncached after invalidate_dir_meta"
+    );
+
     client.shutdown();
     meta.shutdown().await;
 }

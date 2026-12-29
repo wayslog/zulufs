@@ -532,7 +532,8 @@ impl NamespaceFsm {
                 let resp = InodeAttrResp {
                     file_type: attr.file_type,
                     attr,
-                    parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
+                    parent_dir_partition_epoch: parent_dm
+                        .shard_max_partition_epoch(self.config.home_shard),
                 };
                 zulufs_common::encode_compact(&resp)
             }
@@ -668,7 +669,8 @@ impl NamespaceFsm {
                     truncate_fence: InodeTruncateFence::default(),
                     write_mode: open_st.write_mode,
                     writer_count: open_st.total_writer_handles().min(u32::MAX as usize) as u32,
-                    dir_partition_epoch: parent_dm.max_partition_epoch(),
+                    dir_partition_epoch: parent_dm
+                        .shard_max_partition_epoch(self.config.home_shard),
                 };
                 zulufs_common::encode_compact(&resp)
             }
@@ -763,7 +765,8 @@ impl NamespaceFsm {
                 let resp = InodeAttrResp {
                     file_type: attr.file_type,
                     attr,
-                    parent_dir_partition_epoch: parent_dm.max_partition_epoch(),
+                    parent_dir_partition_epoch: parent_dm
+                        .shard_max_partition_epoch(self.config.home_shard),
                 };
                 zulufs_common::encode_compact(&resp)
             }
@@ -854,6 +857,15 @@ impl NamespaceFsm {
                     return Err(ZulufsError::NotADirectory(req.name));
                 }
                 let target_dm = self.load_dir_meta(kv, cfs, entry.inode_id).await?;
+                if kv
+                    .get(cfs.state_cf, &encode_ino_key(b"W/", entry.inode_id))
+                    .await?
+                    .is_some()
+                {
+                    return Err(ZulufsError::Busy(
+                        "directory has an unretired split intent".into(),
+                    ));
+                }
                 if let Some(ref d) = target_dm {
                     if d.frozen_subrange.is_some() && ts_ms < d.freeze_lease_expires_ms {
                         return Err(ZulufsError::Busy(
@@ -1054,7 +1066,7 @@ impl NamespaceFsm {
                 if let Some(existing_raw) = kv.get(cfs.state_cf, &intent_key).await?
                     && let Ok(existing) =
                         zulufs_common::decode_compact::<TrashRestoreIntentRecord>(&existing_raw)
-                    && ts_ms < existing.expires_at_ms
+                    && (ts_ms < existing.expires_at_ms || existing.intent_id != rec.intent_id)
                 {
                     return Err(ZulufsError::Busy(format!(
                         "trash item {} restore already in progress",
@@ -1068,8 +1080,24 @@ impl NamespaceFsm {
             NamespaceCmd::CompleteCrossShardTrashRestore { op_id } => {
                 apply_complete_cross_shard_trash_restore(self, kv, cfs, batch, op_id).await
             }
-            NamespaceCmd::ClearTrashRestoreIntent { op_id } => {
-                batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", op_id));
+            NamespaceCmd::ClearTrashRestoreIntent {
+                op_id,
+                expected_intent_id,
+            } => {
+                let key = encode_u64_key3(b"HI/", op_id);
+                let should_delete = match expected_intent_id {
+                    None => true,
+                    Some(exp_id) => match kv.get(cfs.state_cf, &key).await? {
+                        Some(raw) => {
+                            zulufs_common::decode_compact::<TrashRestoreIntentRecord>(&raw)
+                                .is_ok_and(|rec| rec.intent_id == exp_id)
+                        }
+                        None => false,
+                    },
+                };
+                if should_delete {
+                    batch.delete(cfs.state_cf, &key);
+                }
                 Ok(Vec::new())
             }
             NamespaceCmd::ReserveSagaSeqBatch { count } => {

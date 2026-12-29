@@ -971,7 +971,7 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     zulufs_common::encode_compact(&resp)
 }
 
-const MAX_PENDING_CONFIRM_GRANT_IDS: usize = 128;
+const MAX_PENDING_CONFIRM_GRANT_IDS: usize = 1024;
 const MAX_TRACKED_GRANT_DEDUP_IDS: usize = 256;
 
 fn track_grant_dedup_id(grant: &mut QuotaGrantRecord, gid: u64) -> bool {
@@ -1197,6 +1197,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         flushed_ui = std::mem::take(&mut grant.net_used_inodes);
     }
     if req.expected_quota_epoch >= grant.quota_epoch {
+        // Root's `req.unconfirmed_grants` reconciled every grant that `home_shard` still treated
+        // as unconfirmed for this shard, so any residual confirmed IDs can be cleared cleanly.
+        grant.pending_confirm_grant_ids.clear();
         grant.quota_epoch = req.expected_quota_epoch;
         if req.has_quota {
             grant.initialized = true;
