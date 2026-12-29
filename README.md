@@ -285,7 +285,7 @@ zulufs-mount \
   --ready-file /var/run/zulufs/mount.ready
 ```
 
-> **`< 50 ms` `SIGHUP` Hitless Live Upgrade**: Launch the new binary as a standby instance with `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` and the same `--fd-holder-sock` / `--handoff-marker`, then send `kill -HUP <old_pid>` to the running daemon to hand off `/dev/fuse` and active `USRBIO Session` connections via Start-Before-Drain + `SCM_RIGHTS`.
+> **`< 50 ms` `SIGHUP` Hitless Live Upgrade**: Send `kill -HUP <old_pid>` to the running daemon first, wait for `/var/run/zulufs/upgrade.sock` to appear, and then within the outgoing daemon's 30-second accept window launch the new binary as a standby instance with `--standby-upgrade-sock /var/run/zulufs/upgrade.sock` and the same `--fd-holder-sock` / `--handoff-marker` to hand off `/dev/fuse` and active `USRBIO Session` connections via Start-Before-Drain + `SCM_RIGHTS`.
 
 On Linux `>= 6.14` hosts (`CONFIG_FUSE_IO_URING=y` and `/sys/module/fuse/parameters/enable_uring=Y`), enable native per-core `FUSE_OVER_IO_URING` high-IOPS mode (mutually exclusive with `--fd-holder-sock` and live-upgrade sockets, `ADR-0007`):
 
