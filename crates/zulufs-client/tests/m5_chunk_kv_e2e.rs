@@ -2447,9 +2447,29 @@ async fn chunk_kv_put_multi_window_final_replay_returns_cached_resp() {
     .await
     .expect("start server");
 
-    let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta.endpoint().clone()]))
-        .await
-        .expect("connect");
+    let pool = Arc::new(
+        zulufs_io::AlignedBufferPool::new(zulufs_io::BufferPoolConfig {
+            super_region_bytes: 16 * 1024 * 1024,
+            super_region_count: 1,
+            num_cores: 1,
+            quotas: None,
+        })
+        .expect("pool"),
+    );
+    let transport = zulufs_transport::DualModeTransport::auto_with_pool(
+        zulufs_transport::TcpTransport::new(),
+        &pool,
+        zulufs_transport::RdmaMrRole::Client,
+        None,
+        zulufs_transport::DualModeConfig::default(),
+    );
+    let client = ZulufsClient::connect_with_transport_and_pool(
+        ZulufsClientConfig::new(vec![meta.endpoint().clone()]),
+        Arc::clone(&transport),
+        Arc::clone(&pool),
+    )
+    .await
+    .expect("connect");
     let _ = client
         .router()
         .refresh_chain_table()
@@ -2461,17 +2481,7 @@ async fn chunk_kv_put_multi_window_final_replay_returns_cached_resp() {
     let data = vec![0x5Au8; total];
     let whole_digest = ephemeral_block_xxh3_64(&data);
     let stream_id = 4242u64;
-    let transport = client.router().transport();
-
-    let pool = Arc::new(
-        zulufs_io::AlignedBufferPool::new(zulufs_io::BufferPoolConfig {
-            super_region_bytes: 16 * 1024 * 1024,
-            super_region_count: 1,
-            num_cores: 1,
-            quotas: None,
-        })
-        .expect("pool"),
-    );
+    let transport = &transport;
 
     let send_window = |off: usize, is_final: bool, req_id: u64| {
         let transport = Arc::clone(transport);

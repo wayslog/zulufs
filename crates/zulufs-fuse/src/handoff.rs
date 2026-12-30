@@ -328,6 +328,11 @@ impl MountUpgradeCoordinator {
             )));
         }
 
+        if let Err(err) = client.session().drain_pending_closes(drain_timeout).await {
+            let _ = outgoing_sock.shutdown(std::net::Shutdown::Both);
+            return Err(err);
+        }
+
         // Phase 2 (< 50 ms cutover window): Reject new handshakes, pause & drain, transfer state!
         let cutover_start = Instant::now();
         daemon.set_reject_new_handshakes(true);
@@ -335,13 +340,16 @@ impl MountUpgradeCoordinator {
             .pause_and_drain_for_handoff(Instant::now() + drain_timeout)
             .await
         {
+            let _ = outgoing_sock.shutdown(std::net::Shutdown::Both);
             daemon.resume_after_aborted_handoff();
             return Err(err);
         }
 
         let phase2_res: Result<(usize, usize)> = async {
+            client.session().drain_pending_closes(drain_timeout).await?;
             pre_snapshot_hook().await?;
             client.flush_all_buffered_writes().await?;
+            client.session().drain_pending_closes(drain_timeout).await?;
             // Stop outgoing bound-listener accept loops WITHOUT closing the retained listening
             // socket FDs so the kernel listen queue stays open while `SCM_RIGHTS` transfers each
             // `S_IFSOCK` listener inode intact to standby.
@@ -383,6 +391,7 @@ impl MountUpgradeCoordinator {
         let (delta_sessions, adopted_sessions) = match phase2_res {
             Ok(v) => v,
             Err(err) => {
+                let _ = outgoing_sock.shutdown(std::net::Shutdown::Both);
                 daemon.resume_after_aborted_handoff();
                 return Err(err);
             }

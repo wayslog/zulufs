@@ -2153,6 +2153,9 @@ pub enum CrossShardRenameAction {
         expected_inode: InodeId,
         expected_file_type: FileType,
     },
+    /// Best-effort cleanup of a `RenameSrcAuthRecord` (`b"NA/{intent_id}"`) on the source
+    /// partition shard when a checked cross-shard rename aborts or no-ops before `RemoveSrc`.
+    ClearSrcAuth { intent_id: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

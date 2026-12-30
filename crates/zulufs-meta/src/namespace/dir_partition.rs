@@ -1654,6 +1654,11 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             let resp = CrossShardRenameCommitResp { overwritten: None };
             zulufs_common::encode_compact(&resp)
         }
+        CrossShardRenameAction::ClearSrcAuth { intent_id } => {
+            batch.delete(cfs.state_cf, &rename_src_auth_key(intent_id));
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
         CrossShardRenameAction::RestoreTrashDentry {
             trash_shard,
             op_id,

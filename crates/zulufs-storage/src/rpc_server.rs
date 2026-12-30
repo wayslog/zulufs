@@ -269,6 +269,7 @@ pub struct StorageRpcServer<K: KvEngine> {
     peer_client: Arc<DualModeTransport>,
     state: Arc<RwLock<LeaseAndTopology>>,
     dedup: Arc<RpcDedupCache>,
+    chunk_kv_dedup: Arc<RpcDedupCache>,
     head_coord: Arc<ChunkHeadCoordinator>,
     tail_queue: Arc<TailCommitQueue>,
     splice_gate: Arc<SpliceGate>,
@@ -381,6 +382,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let dram_spill_handle = dram_ring.spawn_bg_spill_worker(Arc::clone(&target));
         let state = Arc::new(RwLock::new(LeaseAndTopology::new()));
         let dedup = Arc::new(RpcDedupCache::new(4096));
+        let chunk_kv_dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
         let server = Arc::new(Self {
@@ -393,6 +395,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             peer_client,
             state,
             dedup,
+            chunk_kv_dedup,
             head_coord: Arc::new(ChunkHeadCoordinator::new()),
             tail_queue: Arc::new(TailCommitQueue::new()),
             splice_gate: Arc::new(SpliceGate::new()),
@@ -1336,7 +1339,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             RpcOpCode::ChunkKvPut => {
                 if ctx.header.request_id != 0 {
                     let guard = match self
-                        .dedup
+                        .chunk_kv_dedup
                         .begin(ctx.peer_instance_id, ctx.header.request_id)
                         .await
                     {
@@ -2204,6 +2207,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         ));
                     }
                 } else if let Some(entry) = staging.get_mut(&stage_key) {
+                    if entry.total_len != total_len || entry.expected_next_offset != off {
+                        let exp = entry.expected_next_offset;
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvPut out-of-order stream offset {off} (expected {exp}, total={total_len})"
+                        )));
+                    }
                     entry.last_touch = now;
                 } else {
                     return Err(ZulufsError::InvalidArgument(format!(

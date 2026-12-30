@@ -374,6 +374,7 @@ fn write_ready_file_atomic(ready_path: &std::path::Path, content: &[u8]) -> std:
         .tempfile_in(parent)?;
     tmp.write_all(content)?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     tmp.persist(ready_path).map_err(|e| e.error)?;
     Ok(())
 }

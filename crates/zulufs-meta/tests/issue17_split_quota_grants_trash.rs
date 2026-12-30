@@ -21090,3 +21090,280 @@ async fn cycle2_quota_grant_pin_drop_empty_guard_and_same_inode_rename_noop() {
 
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 3 P1:
+/// 1. Same-slot cross-shard `rename(d/f, d/f)` / `rename(d/sub, d/sub)` on `nlink == 1` file and
+///    directory hashing to a remote shard (`Shard 1 != coordinator Shard 0`) returns `Ok(())`
+///    without creating any `b"M/"` intent; `rename(d/missing, d/missing)` returns `EntryNotFound`;
+///    `rename_checked` honors `expected_dst`.
+/// 2. Even if expired same-slot `RenameIntentRecord`s reach `sweep_expired_freezes_and_trash`
+///    (with `b"NI/" = [3u8]` on `nlink == 1` file or absent `b"NI/"` on a non-empty directory),
+///    sweep always probes/fences `b"NI/"` first and NEVER deletes the sole dentry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_shard_same_slot_rename_noop_and_sweep_never_deletes_sole_dentry() {
+    use zulufs_common::{CheckedRenameReq, ExpectedDentry, FileType};
+    use zulufs_meta::namespace::types::{PREFIX_RENAME_INTENT, RenameIntentRecord, encode_u64_key};
+
+    let srv = start_sharded_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c3_same_slot".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    let f_name = find_name_for_half("c3_file", true, 0);
+    let sub_name = find_name_for_half("c3_sub", true, 0);
+    let missing_name = find_name_for_half("c3_missing", true, 0);
+
+    let f_attr = s1
+        .create(CreateReq {
+            parent: dir,
+            name: f_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 981,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: f_attr.inode_id,
+        session_id: 981,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: f_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(f_attr.nlink, 1);
+
+    let sub_attr = s1
+        .mkdir(MkdirReq {
+            parent: dir,
+            name: sub_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let child_attr = s1
+        .create(CreateReq {
+            parent: sub_attr.inode_id,
+            name: "child.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 981,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: child_attr.inode_id,
+        session_id: 981,
+        handle_id: 2,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: child_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // 1. Same-slot renames via coordinator Shard 0 (where `src_part_shard == dst_part_shard == 1`).
+    s0.rename(RenameReq {
+        src_parent: dir,
+        src_name: f_name.clone(),
+        dst_parent: dir,
+        dst_name: f_name.clone(),
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: dir,
+        src_name: sub_name.clone(),
+        dst_parent: dir,
+        dst_name: sub_name.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        s0.rename(RenameReq {
+            src_parent: dir,
+            src_name: missing_name.clone(),
+            dst_parent: dir,
+            dst_name: missing_name,
+        })
+        .await,
+        Err(ZulufsError::EntryNotFound(_))
+    ));
+    s0.rename_checked(CheckedRenameReq {
+        req: RenameReq {
+            src_parent: dir,
+            src_name: f_name.clone(),
+            dst_parent: dir,
+            dst_name: f_name.clone(),
+        },
+        caller_uid: 0,
+        expected_src_inode: f_attr.inode_id,
+        expected_dst: ExpectedDentry::Inode(f_attr.inode_id),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        s0.rename_checked(CheckedRenameReq {
+            req: RenameReq {
+                src_parent: dir,
+                src_name: f_name.clone(),
+                dst_parent: dir,
+                dst_name: f_name.clone(),
+            },
+            caller_uid: 0,
+            expected_src_inode: f_attr.inode_id,
+            expected_dst: ExpectedDentry::Absent,
+        })
+        .await,
+        Err(ZulufsError::LockConflict(_))
+    ));
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, PREFIX_RENAME_INTENT)
+            .await
+            .unwrap()
+            .is_empty(),
+        "same-slot cross-shard rename must not record any b\"M/\" intent"
+    );
+
+    // 2. Synthetic expired same-slot RenameIntentRecords reaching sweep:
+    //    (a) nlink == 1 file with b"NI/" = [3u8] on Shard 1
+    //    (b) non-empty directory with absent b"NI/" on Shard 1
+    let file_intent_id = 950_001u64;
+    let dir_intent_id = 950_002u64;
+    let mut ni_file_key = [0u8; 11];
+    ni_file_key[0..3].copy_from_slice(b"NI/");
+    ni_file_key[3..11].copy_from_slice(&file_intent_id.to_be_bytes());
+    s1.kv()
+        .put(s1.cfs().state_cf, &ni_file_key, &[3u8])
+        .await
+        .unwrap();
+
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_RENAME_INTENT.try_into().unwrap(), file_intent_id),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: file_intent_id,
+                src_parent: dir,
+                src_name: f_name.clone(),
+                src_partition_shard: HomeShardId(1),
+                dst_parent: dir,
+                dst_name: f_name.clone(),
+                dst_partition_shard: HomeShardId(1),
+                moved_inode: f_attr.inode_id,
+                moved_file_type: FileType::Regular,
+                expires_at_ms: 1,
+                observed_parent: Some(dir),
+                observed_parent_gen: Some(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_RENAME_INTENT.try_into().unwrap(), dir_intent_id),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: dir_intent_id,
+                src_parent: dir,
+                src_name: sub_name.clone(),
+                src_partition_shard: HomeShardId(1),
+                dst_parent: dir,
+                dst_name: sub_name.clone(),
+                dst_partition_shard: HomeShardId(1),
+                moved_inode: sub_attr.inode_id,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(dir),
+                observed_parent_gen: Some(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, PREFIX_RENAME_INTENT)
+            .await
+            .unwrap()
+            .is_empty(),
+        "sweep must clear both synthetic same-slot intents after fencing NI/"
+    );
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: dir,
+            name: f_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        f_attr.inode_id,
+        "sweep must NEVER delete sole nlink==1 dentry for same-slot intent"
+    );
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: dir,
+            name: sub_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        sub_attr.inode_id,
+        "sweep must NEVER delete directory dentry for same-slot intent"
+    );
+    assert_eq!(
+        s1.lookup(LookupReq {
+            parent: sub_attr.inode_id,
+            name: "child.bin".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id,
+        child_attr.inode_id,
+        "directory subtree must remain intact after same-slot intent sweep"
+    );
+
+    srv.shutdown().await;
+}

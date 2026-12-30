@@ -1350,10 +1350,13 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         batch.delete(cfs.state_cf, &encode_u64_key3(b"KR/", ack_id));
     }
 
+    let self_acked = req.acked_recall_ids.contains(&req.recall_id);
     let recall_dedup = encode_u64_key3(b"KR/", req.recall_id);
     if let Some(cached) = kv.get(cfs.state_cf, &recall_dedup).await? {
         let mut replay_dirty = pruned_acked;
-        replay_dirty |= track_recall_dedup_id(&mut grant, req.recall_id);
+        if !self_acked {
+            replay_dirty |= track_recall_dedup_id(&mut grant, req.recall_id);
+        }
         replay_dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
         if replay_dirty {
             stage_quota_grant(cfs, batch, &grant)?;
@@ -1363,7 +1366,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         {
             resp.pending_recalls = grant.pending_ack_recalls.values().cloned().collect();
             let encoded = zulufs_common::encode_compact(&resp)?;
-            batch.put(cfs.state_cf, &recall_dedup, &encoded);
+            if !self_acked {
+                batch.put(cfs.state_cf, &recall_dedup, &encoded);
+            }
             return Ok(encoded);
         }
         return Ok(cached.to_vec());

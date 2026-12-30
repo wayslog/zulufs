@@ -25,6 +25,8 @@ use crate::router_cache::RouterCache;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_PENDING_CLOSES_PER_HEARTBEAT: usize = 32;
+const MAX_PENDING_CLOSES: usize = 65_536;
+const PENDING_CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 struct PendingClose {
@@ -85,6 +87,8 @@ pub struct SessionAgent {
     /// Failed close RPCs retained for background reconciliation so server handles and unlinked
     /// `OrphanInode`s never stay pinned after transient outages (`PR #29 Codex P2`).
     pending_closes: Mutex<Vec<PendingClose>>,
+    /// Shards with an active background pending-close reconciler task (at most 1 per shard).
+    reconciling_shards: Mutex<HashSet<HomeShardId>>,
     /// Records `ClientRevokeWriteBuffer` callbacks that arrived before a concurrent first
     /// `create()`/`open()` finished inserting `LocalInodeState`, so buffering is never re-armed.
     pending_revocations: Mutex<HashSet<InodeId>>,
@@ -142,6 +146,7 @@ impl SessionAgent {
             }),
             inodes: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(Vec::new()),
+            reconciling_shards: Mutex::new(HashSet::new()),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -204,6 +209,7 @@ impl SessionAgent {
             }),
             inodes: Mutex::new(inodes),
             pending_closes: Mutex::new(Vec::new()),
+            reconciling_shards: Mutex::new(HashSet::new()),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -254,6 +260,9 @@ impl SessionAgent {
     }
 
     /// Exports a serializable snapshot of this compute node's session state for live upgrade (`ADR-0007`).
+    /// `SessionAgentSnapshot` remains wire-compatible with `HANDOFF_PROTO_V2` (`ADR-0014`);
+    /// `MountUpgradeCoordinator` enforces `drain_pending_closes` before snapshot export so no
+    /// pending close is silently dropped across graceful handoff.
     pub fn export_snapshot(&self) -> SessionAgentSnapshot {
         let active_shards: Vec<HomeShardId> = self.active_shards.lock().iter().copied().collect();
         let inodes: Vec<LocalInodeState> = self.inodes.lock().values().cloned().collect();
@@ -361,6 +370,16 @@ impl SessionAgent {
                 .max(req.observed_truncate_seq);
             return;
         }
+        if q.len() >= MAX_PENDING_CLOSES {
+            tracing::warn!(
+                session_id = self.session_id,
+                inode_id = ?req.inode_id,
+                handle_id = req.handle_id,
+                max_pending_closes = MAX_PENDING_CLOSES,
+                "dropping pending close reconciliation entry because queue is full"
+            );
+            return;
+        }
         q.push(PendingClose { req, pending_trim });
     }
 
@@ -383,9 +402,9 @@ impl SessionAgent {
         }
     }
 
-    async fn reconcile_pending_closes_for_shard(&self, shard: HomeShardId) {
-        if self.paused.load(Ordering::Acquire) {
-            return;
+    async fn reconcile_pending_closes_for_shard(&self, shard: HomeShardId) -> usize {
+        if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
+            return 0;
         }
         let batch: Vec<PendingClose> = {
             let q = self.pending_closes.lock();
@@ -395,46 +414,132 @@ impl SessionAgent {
                 .cloned()
                 .collect()
         };
+        let mut reconciled = 0usize;
         for pc in batch {
-            if self.paused.load(Ordering::Acquire) {
+            if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
                 break;
             }
-            let res: Result<()> = if pc.pending_trim {
-                let r = self
-                    .router
-                    .call_meta_shard::<_, ()>(
-                        shard,
-                        RpcOpCode::NsCloseFilePendingTrim,
-                        true,
-                        &pc.req,
-                    )
-                    .await;
-                if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+            let rpc_fut = async {
+                if pc.pending_trim {
+                    let r = self
+                        .router
+                        .call_meta_shard::<_, ()>(
+                            shard,
+                            RpcOpCode::NsCloseFilePendingTrim,
+                            true,
+                            &pc.req,
+                        )
+                        .await;
+                    if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                        self.router
+                            .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
+                            .await
+                    } else {
+                        r
+                    }
+                } else {
                     self.router
                         .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
                         .await
-                } else {
-                    r
                 }
-            } else {
-                self.router
-                    .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
-                    .await
             };
+            let res: Result<()> =
+                match tokio::time::timeout(PENDING_CLOSE_RPC_TIMEOUT, rpc_fut).await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                };
             match res {
                 Ok(()) => {
                     self.pending_closes.lock().retain(|item| {
                         !(item.req.inode_id == pc.req.inode_id
                             && item.req.handle_id == pc.req.handle_id)
                     });
+                    reconciled += 1;
                 }
                 Err(ref err) if Self::is_terminal_close_error(err) => {
                     self.pending_closes.lock().retain(|item| {
                         !(item.req.inode_id == pc.req.inode_id
                             && item.req.handle_id == pc.req.handle_id)
                     });
+                    reconciled += 1;
                 }
                 Err(_) => break,
+            }
+        }
+        reconciled
+    }
+
+    fn spawn_pending_close_reconciler(self: &Arc<Self>, shard: HomeShardId) {
+        if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
+            return;
+        }
+        let has_pending = self
+            .pending_closes
+            .lock()
+            .iter()
+            .any(|pc| pc.req.inode_id.home_shard() == shard);
+        if !has_pending {
+            return;
+        }
+        if !self.reconciling_shards.lock().insert(shard) {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            struct ShardReconcileGuard<'a>(&'a SessionAgent, HomeShardId);
+            impl Drop for ShardReconcileGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.reconciling_shards.lock().remove(&self.1);
+                }
+            }
+            let _guard = ShardReconcileGuard(&me, shard);
+            let _ = me.reconcile_pending_closes_for_shard(shard).await;
+        });
+    }
+
+    /// Attempts to reconcile all queued `pending_closes` before `timeout` elapses.
+    /// Used by `MountUpgradeCoordinator` before Phase 2 cutover and snapshot export so no
+    /// pending close is silently dropped across graceful handoff (`PR #29 Codex P2`).
+    pub async fn drain_pending_closes(&self, timeout: Duration) -> Result<()> {
+        if self.pending_closes.lock().is_empty() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let shards: Vec<HomeShardId> = {
+                let q = self.pending_closes.lock();
+                if q.is_empty() {
+                    return Ok(());
+                }
+                let set: HashSet<HomeShardId> =
+                    q.iter().map(|pc| pc.req.inode_id.home_shard()).collect();
+                set.into_iter().collect()
+            };
+            let mut drained = 0usize;
+            for shard in shards {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Ok(n) =
+                    tokio::time::timeout(remaining, self.reconcile_pending_closes_for_shard(shard))
+                        .await
+                {
+                    drained += n;
+                }
+            }
+            let left = self.pending_closes.lock().len();
+            if left == 0 {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ZulufsError::Busy(format!(
+                    "cannot complete graceful handoff with {left} unreconciled pending close(s)"
+                )));
+            }
+            if drained == 0 {
+                tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
             }
         }
     }
@@ -496,7 +601,6 @@ impl SessionAgent {
                     }
                 }
             }
-            self.reconcile_pending_closes_for_shard(shard).await;
         }
         Ok(())
     }
@@ -525,7 +629,9 @@ impl SessionAgent {
         }
         if target_shards.len() == 1 {
             let shard = target_shards.into_iter().next().unwrap();
-            return self.send_heartbeat_to_shard(shard).await;
+            self.send_heartbeat_to_shard(shard).await?;
+            self.spawn_pending_close_reconciler(shard);
+            return Ok(());
         }
         let mut join_set = tokio::task::JoinSet::new();
         for shard in target_shards {
@@ -537,7 +643,11 @@ impl SessionAgent {
                 )
                 .await
                 {
-                    Ok(res) => res,
+                    Ok(Ok(())) => {
+                        me.spawn_pending_close_reconciler(shard);
+                        Ok(())
+                    }
+                    Ok(Err(err)) => Err(err),
                     Err(_) => Err(ZulufsError::TransportClosed(format!(
                         "SessionHeartbeat to shard {} timed out",
                         shard.0

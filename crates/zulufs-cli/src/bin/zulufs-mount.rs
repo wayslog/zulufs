@@ -202,6 +202,7 @@ fn write_ready_file_atomic(path: &Path) -> std::io::Result<()> {
         .tempfile_in(parent)?;
     tmp.write_all(b"READY\n")?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

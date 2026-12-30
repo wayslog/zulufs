@@ -2344,6 +2344,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 None
             };
 
+            if req.src_parent == req.dst_parent && req.src_name == req.dst_name {
+                if let Some(ref g) = checked
+                    && g.expected_dst != ExpectedDentry::Inode(src_entry.inode_id)
+                {
+                    return Err(ZulufsError::LockConflict(format!(
+                        "{} rename dst '{}' changed (actual={:?}, expected={:?})",
+                        fsm::DENTRY_GUARD_MISMATCH_PREFIX,
+                        req.dst_name,
+                        src_entry.inode_id,
+                        g.expected_dst
+                    )));
+                }
+                return Ok(());
+            }
+
             let intent_id = self.alloc_saga_id().await?;
             let mut locked_dirs: Vec<InodeId> = Vec::new();
             let (observed_parent, observed_parent_gen) = if src_entry.file_type
@@ -2732,6 +2747,32 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
 
+            let is_checked = checked.is_some();
+            let clear_src_auth = |intent_id: u64, src_shard: zulufs_common::HomeShardId| async move {
+                if !is_checked {
+                    return;
+                }
+                if src_shard == self_shard {
+                    if self.is_leader() {
+                        let _ = self
+                            .propose_internal(NamespaceCmd::ClearRenameSrcAuth { intent_id })
+                            .await;
+                    }
+                } else {
+                    let clear_req = zulufs_common::CrossShardRenameCommitReq {
+                        action: zulufs_common::CrossShardRenameAction::ClearSrcAuth { intent_id },
+                    };
+                    let _: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> = self
+                        .call_remote_shard(
+                            src_shard,
+                            RpcOpCode::NsCrossShardRenameCommit,
+                            true,
+                            &clear_req,
+                        )
+                        .await;
+                }
+            };
+
             let intent = RenameIntentRecord {
                 intent_id,
                 src_parent: req.src_parent,
@@ -2750,11 +2791,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .propose_internal(NamespaceCmd::RecordRenameIntent(intent))
                 .await
             {
-                if checked.is_some() && src_part_shard == self_shard && self.is_leader() {
-                    let _ = self
-                        .propose_internal(NamespaceCmd::ClearRenameSrcAuth { intent_id })
-                        .await;
-                }
+                clear_src_auth(intent_id, src_part_shard).await;
                 if let Some((ov_ino, frozen_shards)) = frozen_ov_state {
                     unfreeze_ov_dir(ov_ino, frozen_shards).await;
                 }
@@ -2808,6 +2845,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 stage_parent_update_outbox: false,
                             })
                             .await;
+                    }
+                    if src_part_shard != self_shard {
+                        clear_src_auth(intent_id, src_part_shard).await;
                     }
                     if let Some((ov_ino, frozen_shards)) = frozen_ov_state {
                         unfreeze_ov_dir(ov_ino, frozen_shards).await;
@@ -2876,6 +2916,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                             stage_parent_update_outbox: false,
                                         })
                                         .await;
+                                }
+                                if src_part_shard != self_shard {
+                                    clear_src_auth(intent_id, src_part_shard).await;
                                 }
                                 if let Some((ov_ino, frozen_shards)) = frozen_ov_state {
                                     unfreeze_ov_dir(ov_ino, frozen_shards).await;
@@ -7164,6 +7207,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             | zulufs_common::CrossShardRenameAction::RestoreTrashDentry { .. }
             | zulufs_common::CrossShardRenameAction::AbortLink { .. }
             | zulufs_common::CrossShardRenameAction::AbortRenameInstall { .. }
+            | zulufs_common::CrossShardRenameAction::ClearSrcAuth { .. }
             | zulufs_common::CrossShardRenameAction::AbortTrashRestore { .. } => {
                 NamespaceCmd::CrossShardRenameCommit(req)
             }
@@ -7404,10 +7448,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                         .as_ref()
                                         .is_some_and(|a| a.inode_id == intent.moved_inode) =>
                                 {
+                                    let same_slot = intent.src_parent == intent.dst_parent
+                                        && intent.src_name == intent.dst_name;
                                     let could_be_hardlink = resp.attr.as_ref().is_some_and(|a| {
                                         a.file_type != FileType::Directory && a.nlink >= 2
                                     });
-                                    if could_be_hardlink {
+                                    if same_slot || could_be_hardlink {
                                         match probe_dst_dedup_and_fence().await {
                                             Some(committed) => (committed, committed),
                                             None => continue,

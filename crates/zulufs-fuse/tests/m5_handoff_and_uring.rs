@@ -2586,3 +2586,281 @@ async fn handoff_rejects_legacy_v1_peers_in_phase0_before_detaching_fuse() {
     st_srv.shutdown();
     meta.shutdown().await;
 }
+
+#[tokio::test]
+async fn handoff_blocks_on_unreconciled_pending_closes_and_drains_on_recovery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_common::{GetattrReq, InodeId, PlacementRegisterShardReq, RpcOpCode};
+    use zulufs_kv::KvEngine;
+    use zulufs_meta::namespace::types::encode_ino_key;
+    use zulufs_transport::{EndpointAddr, RpcContext};
+
+    struct CloseFaultProxy {
+        fwd: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        fail_close: AtomicBool,
+    }
+
+    impl zulufs_transport::RpcHandler for CloseFaultProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<bytes::Bytes>> + Send + '_>> {
+            Box::pin(async move {
+                if (ctx.header.op_code == RpcOpCode::NsCloseFile as u16
+                    || ctx.header.op_code == RpcOpCode::NsCloseFilePendingTrim as u16)
+                    && self.fail_close.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected close failure for handoff test".into(),
+                    ));
+                }
+                self.fwd
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let kv = Arc::new(MemoryEngine::new());
+    let meta = MetaServer::start(
+        MetaServerConfig {
+            placement: PlacementConfig {
+                replication_factor: 1,
+                target_grace_ms: 60_000,
+                ..PlacementConfig::default()
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        kv,
+    )
+    .await
+    .expect("start meta");
+    let mut members = BTreeMap::new();
+    members.insert(1u64, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("init meta");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    meta.namespace().bootstrap_root().await.expect("root");
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let _ = meta
+        .namespace()
+        .setattr(zulufs_common::SetattrReq {
+            inode_id: zulufs_common::InodeId::ROOT,
+            mode: None,
+            uid: Some(euid),
+            gid: Some(egid),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await
+        .expect("chown root");
+    let st_cfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("st1"));
+    let target = Arc::new(
+        StorageTarget::open_with_kv(
+            st_cfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().unwrap(),
+        )
+        .await
+        .expect("open storage"),
+    );
+    let st_srv = StorageRpcServer::start_with_dram_ring(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+        zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+    )
+    .await
+    .expect("start storage");
+    st_srv.refresh_chain_table().await.expect("refresh ct");
+    let s0 = meta.namespace();
+
+    let proxy_tcp = TcpTransport::new();
+    let proxy = Arc::new(CloseFaultProxy {
+        fwd: Arc::clone(&proxy_tcp),
+        real_ep: meta.endpoint().clone(),
+        fail_close: AtomicBool::new(false),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", proxy.clone(), None)
+        .await
+        .unwrap();
+    meta.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: zulufs_common::HomeShardId(0),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let mut cfg = ZulufsClientConfig::new(vec![proxy_ep.clone()]);
+    cfg.heartbeat_interval = Duration::from_millis(80);
+    let client = ZulufsClient::connect(cfg.clone()).await.expect("connect");
+    let vfs = ZulufsVfs::new(Arc::clone(&client), ZulufsVfsConfig::default());
+    let bridge = UsrbioClientBridge::new(Arc::clone(&client), UsrbioBridgeConfig::default());
+    let out_sock_path = tmp.path().join("outgoing-pc.sock");
+    let mut dcfg = UsrbioDaemonConfig::new(out_sock_path.clone());
+    dcfg.shm_dir = tmp.path().join("shm-out");
+    let daemon = UsrbioDaemon::start(
+        dcfg,
+        Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
+        Arc::clone(client.router().transport()),
+    )
+    .await
+    .expect("start outgoing daemon");
+
+    let dir = client
+        .mkdir(InodeId::ROOT, "handoff_pc_dir", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    let (fh_dirty, dirty_attr) = client.create(dir, "dirty.bin", 0o644, None).await.unwrap();
+    let dirty_bytes = vec![0x42u8; 24 * 1024];
+    client.pwrite(&fh_dirty, 0, &dirty_bytes).await.unwrap();
+
+    let (fh_orphan, orphan_attr) = client.create(dir, "orphan.bin", 0o644, None).await.unwrap();
+    client
+        .pwrite(&fh_orphan, 0, &vec![0x7Au8; 128 * 1024])
+        .await
+        .unwrap();
+    client.unlink(dir, "orphan.bin").await.unwrap();
+
+    proxy.fail_close.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.close(&fh_dirty).await.unwrap_err(),
+        ZulufsError::TransportClosed(_)
+    ));
+    assert!(matches!(
+        client.close(&fh_orphan).await.unwrap_err(),
+        ZulufsError::TransportClosed(_)
+    ));
+    assert_eq!(client.session().pending_close_count(), 2);
+
+    // 1. Handoff MUST fail with Busy before invoking pre_snapshot_hook while close RPCs fail.
+    let (out_sock_1, stby_sock_1) = UnixStream::pair().unwrap();
+    let hook_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_called);
+    let standby_cfg_1 = cfg.clone();
+    let standby_sock_path_1 = tmp.path().join("standby-pc-1.sock");
+    let standby_task_1 = tokio::spawn(async move {
+        let mut scfg = UsrbioDaemonConfig::new(standby_sock_path_1);
+        scfg.shm_dir = scfg.socket_path.parent().unwrap().join("shm-stby-1");
+        MountUpgradeCoordinator::execute_standby_adopt(
+            &stby_sock_1,
+            standby_cfg_1,
+            ZulufsVfsConfig::default(),
+            UsrbioBridgeConfig::default(),
+            scfg,
+        )
+        .await
+    });
+    let out_err = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+        &out_sock_1,
+        &client,
+        &vfs,
+        &bridge,
+        &daemon,
+        Duration::from_millis(250),
+        move || {
+            hook_flag.store(true, Ordering::Release);
+            Ok(())
+        },
+    )
+    .await
+    .expect_err("handoff must abort with Busy when pending closes remain unreconciled");
+    assert!(
+        matches!(out_err, ZulufsError::Busy(_)),
+        "expected Busy, got {out_err:?}"
+    );
+    assert!(
+        !hook_called.load(Ordering::Acquire),
+        "pre_snapshot_hook must not run when pending closes fail to drain"
+    );
+    assert_eq!(client.session().pending_close_count(), 2);
+    assert!(standby_task_1.await.unwrap().is_err());
+
+    // Outgoing daemon must remain live and accept new USRBIO connections.
+    let sp = out_sock_path;
+    tokio::task::spawn_blocking(move || {
+        let uc = UsrbioClient::connect(UsrbioClientConfig::new(sp))
+            .expect("outgoing daemon must stay connectable after pending-close abort");
+        uc.close_session();
+    })
+    .await
+    .unwrap();
+
+    // 2. Once fault clears, handoff drains pending closes, reconciles Meta, and cuts over cleanly.
+    proxy.fail_close.store(false, Ordering::SeqCst);
+    let (out_sock_2, stby_sock_2) = UnixStream::pair().unwrap();
+    let standby_cfg_2 = cfg;
+    let standby_sock_path_2 = tmp.path().join("standby-pc-2.sock");
+    let standby_task_2 = tokio::spawn(async move {
+        let mut scfg = UsrbioDaemonConfig::new(standby_sock_path_2);
+        scfg.shm_dir = scfg.socket_path.parent().unwrap().join("shm-stby-2");
+        MountUpgradeCoordinator::execute_standby_adopt(
+            &stby_sock_2,
+            standby_cfg_2,
+            ZulufsVfsConfig::default(),
+            UsrbioBridgeConfig::default(),
+            scfg,
+        )
+        .await
+    });
+    let _report = MountUpgradeCoordinator::execute_outgoing_handoff(
+        &out_sock_2,
+        &client,
+        &vfs,
+        &bridge,
+        &daemon,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("handoff must succeed after pending closes can drain");
+    let (stby_client, _stby_vfs, _stby_bridge, stby_daemon, _) =
+        standby_task_2.await.unwrap().expect("standby adopt");
+
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(stby_client.session().pending_close_count(), 0);
+
+    let dirty_ga = s0
+        .getattr(GetattrReq {
+            inode_id: dirty_attr.inode_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dirty_ga.writer_count, 0);
+    assert_eq!(dirty_ga.attr.size, dirty_bytes.len() as u64);
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_ino_key(b"R/", orphan_attr.inode_id)
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "OrphanInode must be retired before cutover completes"
+    );
+
+    stby_daemon.shutdown().await;
+    stby_client.shutdown();
+    proxy_tcp.shutdown();
+    st_srv.shutdown();
+    meta.shutdown().await;
+}
