@@ -5735,7 +5735,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     // shortfall `need - cur.avail_*`!), then recall idle grants + flush outboxes
                     // across all other peer shards!
                     let self_shard = self.fsm.config().home_shard;
-                    let requester_floor: (u64, u64) = if req.requester_shard != self_shard {
+                    let mut requester_floor: (u64, u64) = if req.requester_shard != self_shard {
                         match self
                             .call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
                                 req.requester_shard,
@@ -5872,6 +5872,25 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 {
                                     self.sync_quota_epoch_for_root_locked(req.quota_root_ino)
                                         .await?;
+                                }
+                                if req.requester_shard != self_shard
+                                    && let Ok(st) = self
+                                        .call_remote_shard::<_, zulufs_common::GetQuotaGrantStatusResp>(
+                                            req.requester_shard,
+                                            RpcOpCode::NsGetQuotaGrantStatus,
+                                            false,
+                                            &zulufs_common::GetQuotaGrantStatusReq {
+                                                quota_root_ino: req.quota_root_ino,
+                                            },
+                                        )
+                                        .await
+                                {
+                                    if st.initialized {
+                                        requester_floor.0 = requester_floor.0.min(st.avail_bytes);
+                                        requester_floor.1 = requester_floor.1.min(st.avail_inodes);
+                                    } else {
+                                        requester_floor = (0, 0);
+                                    }
                                 }
                                 let Some(q_next) = m5_enterprise::load_dir_quota(
                                     self.kv.as_ref(),

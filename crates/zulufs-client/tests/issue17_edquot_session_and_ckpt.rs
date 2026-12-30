@@ -1852,3 +1852,143 @@ async fn failed_close_reconciles_in_background_and_replay_is_idempotent() {
     proxy_tcp.shutdown();
     cluster.shutdown().await;
 }
+
+/// Verifies `PRRT_kwDOWc4Yj87KXsrl`: when a checkpoint's temporary dentry is unlinked and reused
+/// by another file or directory while the `CheckpointWriter` remains open, neither a failed
+/// `seal_and_atomic_rename()` (which automatically calls `abort()`) nor an explicit `abort()`
+/// removes the replacement dentry, while the aborted writer's open handle is still cleanly closed.
+#[tokio::test]
+async fn checkpoint_abort_and_failed_finish_never_unlink_replaced_tmp_name() {
+    use zulufs_kv::KvEngine;
+    use zulufs_meta::namespace::types::encode_ino_key;
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    let client = ZulufsClient::connect(cfg).await.unwrap();
+
+    let dir = client
+        .mkdir(InodeId::ROOT, "ckpt_guard_dir", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+
+    // 1. Replace `ckpt_guard.tmp` with a new file; failed `seal_and_atomic_rename()` must leave
+    //    the replacement file and its data intact.
+    let mut cw_file = client
+        .create_checkpoint_writer(
+            dir,
+            "ckpt_guard.tmp",
+            0o644,
+            Some(64 * 1024),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let old_file_ino = cw_file.inode_id();
+    cw_file.write(b"stale-checkpoint-data").await.unwrap();
+
+    client.unlink(dir, "ckpt_guard.tmp").await.unwrap();
+    let (repl_fh, repl_attr) = client
+        .create(dir, "ckpt_guard.tmp", 0o644, None)
+        .await
+        .unwrap();
+    assert_ne!(repl_attr.inode_id, old_file_ino);
+    let repl_payload = b"REPLACEMENT_FILE_DATA";
+    client.pwrite(&repl_fh, 0, repl_payload).await.unwrap();
+    client.close(&repl_fh).await.unwrap();
+
+    let _finish_err = cw_file
+        .seal_and_atomic_rename(dir, "final.ckpt")
+        .await
+        .expect_err("seal_and_atomic_rename must fail when tmp dentry was replaced");
+    let after_file_attr = client
+        .lookup(dir, "ckpt_guard.tmp")
+        .await
+        .expect("replacement file at ckpt_guard.tmp must NOT be unlinked by automatic abort");
+    assert_eq!(after_file_attr.inode_id, repl_attr.inode_id);
+    let read_back = client
+        .pread(repl_attr.inode_id, 0, repl_payload.len())
+        .await
+        .unwrap();
+    assert_eq!(read_back.as_slice(), repl_payload);
+    let old_file_open: zulufs_meta::namespace::types::InodeOpenState =
+        zulufs_common::decode_compact(
+            &s0.kv()
+                .get(s0.cfs().state_cf, &encode_ino_key(b"O/", old_file_ino))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !old_file_open.has_any_open(),
+        "aborted writer inode must have zero open handles on server"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"R/", old_file_ino))
+            .await
+            .unwrap()
+            .is_none(),
+        "aborted unlinked writer inode must retire from OrphanInode to GraveyardInode"
+    );
+
+    // 2. Replace `ckpt_guard_dir.tmp` with a directory; explicit `abort()` must succeed cleanly
+    //    without touching the replacement directory and still close the writer's open handle.
+    let mut cw_dir = client
+        .create_checkpoint_writer(
+            dir,
+            "ckpt_guard_dir.tmp",
+            0o644,
+            Some(64 * 1024),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let old_dir_ino = cw_dir.inode_id();
+    cw_dir.write(b"stale-checkpoint-dir-data").await.unwrap();
+
+    client.unlink(dir, "ckpt_guard_dir.tmp").await.unwrap();
+    let repl_dir_attr = client
+        .mkdir(dir, "ckpt_guard_dir.tmp", 0o755)
+        .await
+        .unwrap();
+    assert_ne!(repl_dir_attr.inode_id, old_dir_ino);
+
+    cw_dir
+        .abort()
+        .await
+        .expect("abort() must succeed cleanly when tmp dentry was replaced by a directory");
+    let after_dir_attr = client
+        .lookup(dir, "ckpt_guard_dir.tmp")
+        .await
+        .expect("replacement directory at ckpt_guard_dir.tmp must remain intact");
+    assert_eq!(after_dir_attr.inode_id, repl_dir_attr.inode_id);
+    assert_eq!(after_dir_attr.file_type, zulufs_common::FileType::Directory);
+    let old_dir_open: zulufs_meta::namespace::types::InodeOpenState =
+        zulufs_common::decode_compact(
+            &s0.kv()
+                .get(s0.cfs().state_cf, &encode_ino_key(b"O/", old_dir_ino))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !old_dir_open.has_any_open(),
+        "aborted writer inode must have zero open handles on server"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"R/", old_dir_ino))
+            .await
+            .unwrap()
+            .is_none(),
+        "aborted unlinked writer inode must retire from OrphanInode to GraveyardInode"
+    );
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

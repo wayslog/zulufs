@@ -380,7 +380,7 @@ impl SessionAgent {
             return;
         }
         if q.len() >= MAX_PENDING_CLOSES {
-            self.dropped_pending_closes.fetch_add(1, Ordering::Relaxed);
+            self.dropped_pending_closes.fetch_add(1, Ordering::Release);
             tracing::warn!(
                 session_id = self.session_id,
                 inode_id = ?req.inode_id,
@@ -400,7 +400,7 @@ impl SessionAgent {
 
     /// Returns the cumulative number of pending close entries dropped due to queue overflow.
     pub fn dropped_pending_close_count(&self) -> u64 {
-        self.dropped_pending_closes.load(Ordering::Relaxed)
+        self.dropped_pending_closes.load(Ordering::Acquire)
     }
 
     fn shard_reconcile_lock(&self, shard: HomeShardId) -> Arc<tokio::sync::Mutex<()>> {
@@ -530,7 +530,7 @@ impl SessionAgent {
     /// Used by `MountUpgradeCoordinator` before Phase 2 cutover and snapshot export so no
     /// pending close is silently dropped across graceful handoff (`PR #29 Codex P2`).
     pub async fn drain_pending_closes(&self, timeout: Duration) -> Result<()> {
-        let dropped = self.dropped_pending_closes.load(Ordering::Relaxed);
+        let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
         if dropped > 0 {
             return Err(ZulufsError::Busy(format!(
                 "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"
@@ -544,7 +544,7 @@ impl SessionAgent {
             let shards: Vec<HomeShardId> = {
                 let q = self.pending_closes.lock();
                 if q.is_empty() {
-                    let dropped = self.dropped_pending_closes.load(Ordering::Relaxed);
+                    let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
                     if dropped > 0 {
                         return Err(ZulufsError::Busy(format!(
                             "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"
@@ -571,7 +571,7 @@ impl SessionAgent {
             }
             let left = self.pending_closes.lock().len();
             if left == 0 {
-                let dropped = self.dropped_pending_closes.load(Ordering::Relaxed);
+                let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
                 if dropped > 0 {
                     return Err(ZulufsError::Busy(format!(
                         "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"

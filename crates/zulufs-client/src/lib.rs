@@ -3775,6 +3775,17 @@ mod split_retry_tests {
                             })
                         }
                     }
+                    Some(RpcOpCode::NsUnlinkChecked) => {
+                        let req: CheckedUnlinkReq = zulufs_common::decode_compact(&_payload)?;
+                        if req.req.name == "fail_perm.tmp" {
+                            Err(ZulufsError::PermissionDenied("unlink denied".into()))
+                        } else {
+                            Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: 2,
+                                actual: 1,
+                            })
+                        }
+                    }
                     Some(RpcOpCode::NsRmdir | RpcOpCode::NsRename) => {
                         Err(ZulufsError::StaleDirPartitionEpoch {
                             expected: 2,

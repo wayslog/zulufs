@@ -13,9 +13,9 @@ use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
 use tokio::task::JoinSet;
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId, InodeTruncateFence,
-    ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
-    SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
+    CHUNK_SIZE_BYTES, CheckedUnlinkReq, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId,
+    InodeTruncateFence, ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode,
+    SUBBLOCK_SIZE_BYTES, SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, FixedBufSlice, HopChannel};
 
@@ -573,12 +573,17 @@ impl CheckpointWriter {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
-        let unlink_req = UnlinkReq {
-            parent: self.tmp_parent,
-            name: self.tmp_name.clone(),
+        let unlink_req = CheckedUnlinkReq {
+            req: UnlinkReq {
+                parent: self.tmp_parent,
+                name: self.tmp_name.clone(),
+            },
+            caller_uid: 0,
+            expected_inode: self.inode_id,
         };
         let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut unlinked = false;
+        let mut dentry_removed = false;
+        let mut cleanup_ok = false;
         let mut last_unlink_err: Option<ZulufsError> = None;
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -592,16 +597,28 @@ impl CheckpointWriter {
                 .unwrap_or_else(|_| self.tmp_parent.home_shard());
             match self
                 .router
-                .call_meta_shard::<_, ()>(unlink_shard, RpcOpCode::NsUnlink, true, &unlink_req)
+                .call_meta_shard::<_, ()>(
+                    unlink_shard,
+                    RpcOpCode::NsUnlinkChecked,
+                    true,
+                    &unlink_req,
+                )
                 .await
             {
-                Ok(()) => {
-                    unlinked = true;
+                Ok(()) | Err(ZulufsError::EntryNotFound(_)) => {
+                    dentry_removed = true;
+                    cleanup_ok = true;
                     last_unlink_err = None;
                     break;
                 }
-                Err(ZulufsError::EntryNotFound(_)) => {
-                    unlinked = true;
+                Err(ZulufsError::LockConflict(ref msg))
+                    if msg.starts_with("DENTRY_GUARD_MISMATCH:") =>
+                {
+                    // The temporary dentry was replaced by a different inode while this writer
+                    // remained open; leave the replacement untouched and do not emit an eviction
+                    // event for its name.
+                    dentry_removed = false;
+                    cleanup_ok = true;
                     last_unlink_err = None;
                     break;
                 }
@@ -676,7 +693,7 @@ impl CheckpointWriter {
             }
         }
         self.session.release_inode_handle(self.inode_id, true);
-        if unlinked {
+        if dentry_removed {
             self.coherence
                 .on_entry_removed(
                     self.origin,
@@ -686,6 +703,8 @@ impl CheckpointWriter {
                     false,
                 )
                 .await;
+        }
+        if cleanup_ok {
             Ok(())
         } else {
             Err(last_unlink_err.unwrap_or_else(|| {

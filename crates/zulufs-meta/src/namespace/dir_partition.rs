@@ -1166,8 +1166,7 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
             },
         )?;
         counters_opt = Some(counters);
-        if self_shard == req.dir_ino.home_shard()
-            && dm.quota_root_ino == Some(req.dir_ino)
+        if dm.quota_root_ino == Some(req.dir_ino)
             && load_dir_quota(kv, cfs, req.dir_ino).await?.is_some()
         {
             let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;

@@ -4405,18 +4405,26 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
         .elect()
         .await;
     let _ = n1.placement().raft().trigger().elect().await;
+    let mut last_n1_elect = Instant::now();
     let dl_n1 = Instant::now() + Duration::from_secs(8);
     while !n1.namespace_shard(HomeShardId(0)).unwrap().is_leader() || !n1.placement().is_leader() {
         assert!(Instant::now() < dl_n1);
+        if last_n1_elect.elapsed() >= Duration::from_millis(350) {
+            if !n1.namespace_shard(HomeShardId(0)).unwrap().is_leader() {
+                let _ = n1
+                    .namespace_shard(HomeShardId(0))
+                    .unwrap()
+                    .raft()
+                    .trigger()
+                    .elect()
+                    .await;
+            }
+            if !n1.placement().is_leader() {
+                let _ = n1.placement().raft().trigger().elect().await;
+            }
+            last_n1_elect = Instant::now();
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    for peer in [&n2, &n3] {
-        peer.namespace_shard(HomeShardId(0))
-            .unwrap()
-            .raft()
-            .runtime_config()
-            .elect(true);
-        peer.placement().raft().runtime_config().elect(true);
     }
     let ns1_0 = n1.namespace_shard(HomeShardId(0)).unwrap();
     ns1_0.bootstrap_root().await.unwrap();
@@ -4620,6 +4628,7 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
         n1_chk: Arc<MetaServer<MemoryEngine>>,
         n2_elect: Arc<MetaServer<MemoryEngine>>,
         link_ino: InodeId,
+        stepped_down: std::sync::atomic::AtomicBool,
     }
     impl zulufs_transport::RpcHandler for StepDownBeforeInsertLinkProxy {
         fn handle_rpc(
@@ -4635,6 +4644,7 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
                         .is_ok_and(|r| {
                             matches!(r.action, CrossShardRenameAction::InsertLink { .. })
                         })
+                    && !self.stepped_down.swap(true, Ordering::SeqCst)
                 {
                     let mid_attr = self
                         .n1_chk
@@ -4651,9 +4661,18 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
                         "IncrementNlink must have committed nlink=2 before InsertLink interceptor fires"
                     );
                     let r1 = self.n1_chk.namespace_shard(HomeShardId(0)).unwrap().raft();
+                    let r2 = self
+                        .n2_elect
+                        .namespace_shard(HomeShardId(0))
+                        .unwrap()
+                        .raft();
                     r1.runtime_config().heartbeat(false);
                     r1.runtime_config().elect(false);
-                    let dl = Instant::now() + Duration::from_secs(5);
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    r2.runtime_config().elect(true);
+                    let _ = r2.trigger().elect().await;
+                    let mut last_elect = Instant::now();
+                    let dl = Instant::now() + Duration::from_secs(4);
                     while !self
                         .n2_elect
                         .namespace_shard(HomeShardId(0))
@@ -4665,16 +4684,12 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
                             .unwrap()
                             .is_leader()
                     {
-                        let _ = self
-                            .n2_elect
-                            .namespace_shard(HomeShardId(0))
-                            .unwrap()
-                            .raft()
-                            .trigger()
-                            .elect()
-                            .await;
+                        if last_elect.elapsed() >= Duration::from_millis(350) {
+                            let _ = r2.trigger().elect().await;
+                            last_elect = Instant::now();
+                        }
                         assert!(Instant::now() < dl, "timed out electing n2 on Shard 0");
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
                 self.fwd_tcp
@@ -4690,6 +4705,7 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
         n1_chk: Arc::clone(&n1),
         n2_elect: Arc::clone(&n2),
         link_ino: link_target.inode_id,
+        stepped_down: std::sync::atomic::AtomicBool::new(false),
     });
     let trap_ep = trap_tcp
         .bind_and_serve("127.0.0.1:0", trap_handler, None)

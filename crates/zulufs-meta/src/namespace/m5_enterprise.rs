@@ -1419,6 +1419,17 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             }
             return Ok(encoded);
         }
+        if self_acked {
+            let resp = RecallQuotaGrantResp {
+                recalled_bytes: 0,
+                recalled_inodes: 0,
+                net_unlimited_bytes: 0,
+                net_unlimited_inodes: 0,
+                pending_recalls: grant.pending_ack_recalls.values().cloned().collect(),
+                flushed_outbox_items: 0,
+            };
+            return zulufs_common::encode_compact(&resp);
+        }
         return Ok(cached.to_vec());
     }
     if self_acked {
