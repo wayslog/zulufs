@@ -175,9 +175,13 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     in_flight_trash_restores: Mutex<HashSet<u64>>,
     /// Per-pass item budget for quota-pressure trash scans (`DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS`).
     quota_trash_scan_item_budget: AtomicUsize,
+    /// Per-quota-root cap on checkpointed pending hardlink groups (`MAX_CHECKPOINT_HARDLINK_INODES`).
+    quota_trash_checkpoint_hardlink_cap: AtomicUsize,
     /// Per-quota-root resumable scan checkpoints so non-evictable hardlink prefixes never starve
     /// younger evictable Trash Entries across bounded scan passes (`PRRT_kwDOWc4Yj87KaBO3`).
     quota_trash_scan_checkpoints: Mutex<HashMap<InodeId, QuotaTrashScanCheckpoint>>,
+    /// Cluster-internal HMAC secret used to authenticate shard-to-shard Namespace RPCs (`ADR-0015`).
+    node_secret: [u8; 32],
 }
 
 type TrashCursorKey = (u64, u64);
@@ -211,7 +215,9 @@ enum VerifiedHardlinkGroup {
 
 struct QuotaTrashScanCheckpoint {
     term: u64,
-    cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)>,
+    cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey>,
+    wave_start_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey>,
+    overflow_oldest_key: Option<(u64, u16, u64)>,
     pending_hardlinks: HashMap<InodeId, PendingHardlinkGroup>,
     updated_at: Instant,
 }
@@ -236,6 +242,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         fsm: Arc<NamespaceFsm>,
         transport: Arc<DualModeTransport>,
         placement: Arc<PlacementService>,
+    ) -> Arc<Self> {
+        Self::new_with_auth(
+            raft,
+            kv,
+            cfs,
+            fsm,
+            transport,
+            placement,
+            zulufs_common::default_node_auth_secret(),
+        )
+    }
+
+    pub fn new_with_auth(
+        raft: Raft<MetaTypeConfig>,
+        kv: Arc<K>,
+        cfs: GroupCfHandles,
+        fsm: Arc<NamespaceFsm>,
+        transport: Arc<DualModeTransport>,
+        placement: Arc<PlacementService>,
+        node_secret: [u8; 32],
     ) -> Arc<Self> {
         Arc::new(Self {
             raft,
@@ -266,7 +292,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
+            quota_trash_checkpoint_hardlink_cap: AtomicUsize::new(MAX_CHECKPOINT_HARDLINK_INODES),
             quota_trash_scan_checkpoints: Mutex::new(HashMap::new()),
+            node_secret,
         })
     }
 
@@ -274,6 +302,35 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     pub fn set_quota_trash_scan_item_budget(&self, max_items: usize) {
         self.quota_trash_scan_item_budget
             .store(max_items.max(1), Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn set_quota_trash_checkpoint_hardlink_cap_for_test(&self, cap: usize) {
+        self.quota_trash_checkpoint_hardlink_cap
+            .store(cap.max(1), Ordering::Relaxed);
+    }
+
+    fn prev_trash_cursor_key(k: TrashCursorKey) -> Option<TrashCursorKey> {
+        if k.1 > 0 {
+            Some((k.0, k.1 - 1))
+        } else if k.0 > 0 {
+            Some((k.0 - 1, u64::MAX))
+        } else {
+            None
+        }
+    }
+
+    fn wave_cursor_before_global_key(
+        shard: zulufs_common::HomeShardId,
+        global_key: (u64, u16, u64),
+    ) -> Option<TrashCursorKey> {
+        if shard.0 < global_key.1 {
+            Some((global_key.0, u64::MAX))
+        } else if shard.0 == global_key.1 {
+            Self::prev_trash_cursor_key((global_key.0, global_key.2))
+        } else {
+            Self::prev_trash_cursor_key((global_key.0, 0))
+        }
     }
 
     async fn alloc_persisted_saga_seq(
@@ -4681,6 +4738,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             })?
             .clone();
         let payload = Bytes::from(zulufs_common::encode_compact(req)?);
+        let use_cluster_auth = crate::server::is_cluster_node_ns_rpc(op);
         let flags = if mutating {
             zulufs_common::WIRE_FLAG_MUTATING
         } else {
@@ -4712,19 +4770,50 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
             for ep in candidates {
+                let (frame_flags, frame_payload, req_nonce_opt) = if use_cluster_auth {
+                    let req_nonce = zulufs_common::random_auth_nonce();
+                    let req_ts_ms = zulufs_common::current_wall_ms();
+                    let sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+                        zulufs_common::ControlAuthRole::ClusterNode,
+                        &self.node_secret,
+                        op as u16,
+                        req_ts_ms,
+                        req_nonce,
+                        &payload,
+                    ));
+                    (
+                        flags | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                        sealed,
+                        Some(req_nonce),
+                    )
+                } else {
+                    (flags, payload.clone(), None)
+                };
                 let hdr = WireFrameHeader::new(
                     op as u16,
-                    flags,
+                    frame_flags,
                     self.transport.tcp().next_request_id(),
                     ChainEpoch(0),
                     ChunkVersion::ZERO,
-                    payload.len() as u32,
+                    frame_payload.len() as u32,
                     0,
                 )
                 .with_target_shard(target_shard);
-                match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
+                match self.transport.call_rpc(&ep, hdr, frame_payload).await {
                     Ok(bytes) => {
-                        return zulufs_common::decode_compact_or_empty_unit(&bytes);
+                        return if let Some(req_nonce) = req_nonce_opt {
+                            let (_responder_id, inner) =
+                                zulufs_common::open_authenticated_admin_response(
+                                    &bytes,
+                                    &self.node_secret,
+                                    zulufs_common::ControlAuthRole::ClusterNode,
+                                    op as u16,
+                                    &req_nonce,
+                                )?;
+                            zulufs_common::decode_compact_or_empty_unit(inner)
+                        } else {
+                            zulufs_common::decode_compact_or_empty_unit(&bytes)
+                        };
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),
@@ -5832,12 +5921,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 let acked_for_sh = ledger.acked_recalls_by_shard.get(&sh);
+                let applied_seq = ledger
+                    .applied_recall_seq_by_shard
+                    .get(&sh)
+                    .copied()
+                    .unwrap_or(0);
                 let mut unapplied_rec_b = 0u64;
                 let mut unapplied_rec_i = 0u64;
                 let mut unapplied_ub: i128 = 0;
                 let mut unapplied_ui: i128 = 0;
                 for d in &st.pending_recalls {
-                    let already_applied = acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
+                    let already_applied = (d.recall_seq > 0 && d.recall_seq <= applied_seq)
+                        || acked_for_sh.is_some_and(|v| v.contains(&d.recall_id));
                     if !already_applied {
                         unapplied_rec_b = unapplied_rec_b.saturating_add(d.recalled_bytes);
                         unapplied_rec_i = unapplied_rec_i.saturating_add(d.recalled_inodes);
@@ -5933,6 +6028,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::CloseFile { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Setattr { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
+            NamespaceCmd::ReserveChunks(r) => inodes.push(r.inode_id),
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReportSessionState { reported_sizes, .. } => {
                 for rep in reported_sizes {
@@ -6738,6 +6834,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         keep_max_inodes: u64,
         strict: bool,
     ) -> zulufs_common::Result<(u64, u64, u64)> {
+        let start_term = self.raft.metrics().borrow().current_term;
         let cur_quota = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await?;
         let has_quota = cur_quota.is_some();
         let max_bytes_unlimited = cur_quota.is_none_or(|q| q.max_bytes == 0);
@@ -6748,6 +6845,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut total_flushed_outbox = 0u64;
         let mut first_err: Option<ZulufsError> = None;
         for &sh in targets {
+            if self.raft.metrics().borrow().current_term != start_term {
+                return Err(self.not_leader_err());
+            }
             let unconfirmed: Vec<zulufs_common::UnconfirmedGrantSpec> = ledger
                 .unconfirmed_grants
                 .iter()
@@ -6765,6 +6865,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .get(&sh)
                 .cloned()
                 .unwrap_or_default();
+            let applied_seq = ledger
+                .applied_recall_seq_by_shard
+                .get(&sh)
+                .copied()
+                .unwrap_or(0);
             let epoch_unsynced =
                 ledger.synced_epoch_by_shard.get(&sh).copied().unwrap_or(0) < ledger.quota_epoch;
             let recall_id = self.alloc_saga_id().await?;
@@ -6790,12 +6895,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(rresp) => {
+                    if self.raft.metrics().borrow().current_term != start_term {
+                        return Err(self.not_leader_err());
+                    }
                     total_flushed_outbox =
                         total_flushed_outbox.saturating_add(rresp.flushed_outbox_items);
-                    let has_unapplied_pending = rresp
-                        .pending_recalls
-                        .iter()
-                        .any(|d| !acked_recall_ids.contains(&d.recall_id));
+                    let is_unapplied = |d: &zulufs_common::PendingRecalledDelta| {
+                        !(d.recall_seq > 0 && d.recall_seq <= applied_seq)
+                            && !acked_recall_ids.contains(&d.recall_id)
+                    };
+                    let has_unapplied_pending = rresp.pending_recalls.iter().any(is_unapplied);
                     if epoch_unsynced
                         || has_unapplied_pending
                         || rresp.recalled_bytes > 0
@@ -6810,7 +6919,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             rresp
                                 .pending_recalls
                                 .iter()
-                                .filter(|d| !acked_recall_ids.contains(&d.recall_id))
+                                .filter(|d| is_unapplied(d))
                                 .fold(0u64, |acc, d| acc.saturating_add(d.recalled_bytes))
                         } else {
                             rresp.recalled_bytes
@@ -6819,7 +6928,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             rresp
                                 .pending_recalls
                                 .iter()
-                                .filter(|d| !acked_recall_ids.contains(&d.recall_id))
+                                .filter(|d| is_unapplied(d))
                                 .fold(0u64, |acc, d| acc.saturating_add(d.recalled_inodes))
                         } else {
                             rresp.recalled_inodes
@@ -6836,6 +6945,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 flushed_unlimited_inodes: rresp.net_unlimited_inodes,
                                 uninstalled_grant_ids: uninstalled_ids,
                                 pending_recalls: rresp.pending_recalls,
+                                response_seq: rresp.response_seq,
                             })
                             .await?;
                         total_b = total_b.saturating_add(newly_recalled_b);
@@ -7371,6 +7481,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .quota_trash_scan_item_budget
             .load(Ordering::Relaxed)
             .max(1);
+        let checkpoint_hardlink_cap = self
+            .quota_trash_checkpoint_hardlink_cap
+            .load(Ordering::Relaxed)
+            .max(1);
         let inline_budget = max_scan_items;
         let (per_shard_page_limit, max_scan_pages) =
             Self::quota_trash_scan_page_budget(all_shards.len(), max_scan_items);
@@ -7384,10 +7498,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 cp.term == cur_term && cp.updated_at.elapsed() < QUOTA_TRASH_SCAN_CHECKPOINT_TTL
             })
         };
-        let initial_saved_cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)> = checkpoint
+        let initial_saved_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey> = checkpoint
             .as_ref()
             .map(|cp| cp.cursors.clone())
             .unwrap_or_default();
+        let wave_start_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey> = checkpoint
+            .as_ref()
+            .map(|cp| cp.wave_start_cursors.clone())
+            .unwrap_or_default();
+        let overflow_oldest_key: Option<(u64, u16, u64)> =
+            checkpoint.as_ref().and_then(|cp| cp.overflow_oldest_key);
         let scan_start = Instant::now();
         let mut scanned_items: usize = 0;
         let mut fetched_pages: usize = 0;
@@ -7428,7 +7548,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .collect();
         let save_checkpoint =
             |streams: &[ShardTrashStream], pending: &HashMap<InodeId, PendingHardlinkGroup>| {
-                let cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)> = streams
+                let cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey> = streams
                     .iter()
                     .filter_map(|s| s.consumed_cursor.map(|c| (s.shard, c)))
                     .collect();
@@ -7440,10 +7560,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 sorted_groups.sort_by_key(|(ino, g)| (g.oldest_key, ino.as_raw()));
                 let mut capped_pending: HashMap<InodeId, PendingHardlinkGroup> = HashMap::new();
                 let mut remaining_inline = inline_budget;
-                for (ino, grp) in sorted_groups
-                    .into_iter()
-                    .take(MAX_CHECKPOINT_HARDLINK_INODES)
-                {
+                let mut next_overflow_oldest = overflow_oldest_key;
+                for (idx, (ino, grp)) in sorted_groups.into_iter().enumerate() {
+                    if idx >= checkpoint_hardlink_cap {
+                        next_overflow_oldest = Some(
+                            next_overflow_oldest
+                                .map_or(grp.oldest_key, |cur| cur.min(grp.oldest_key)),
+                        );
+                        continue;
+                    }
                     let inline_links = match grp.inline_links {
                         Some(ref links) if links.len() <= remaining_inline => {
                             remaining_inline -= links.len();
@@ -7471,6 +7596,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     QuotaTrashScanCheckpoint {
                         term: cur_term,
                         cursors,
+                        wave_start_cursors: wave_start_cursors.clone(),
+                        overflow_oldest_key: next_overflow_oldest,
                         pending_hardlinks: capped_pending,
                         updated_at: Instant::now(),
                     },
@@ -7721,6 +7848,45 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break plan;
                         }
                     }
+                    if let Some(ov_key) = overflow_oldest_key {
+                        let mut next_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey> =
+                            HashMap::new();
+                        for st in &streams {
+                            let rewound = Self::wave_cursor_before_global_key(st.shard, ov_key);
+                            let eff = match (rewound, wave_start_cursors.get(&st.shard).copied()) {
+                                (Some(r), Some(w)) => Some(r.max(w)),
+                                (Some(r), None) => Some(r),
+                                (None, w) => w,
+                            };
+                            if let Some(c) = eff {
+                                next_cursors.insert(st.shard, c);
+                            }
+                        }
+                        if next_cursors != wave_start_cursors {
+                            let mut guard = self.quota_trash_scan_checkpoints.lock();
+                            if guard.len() >= 64 {
+                                guard.retain(|_, cp| {
+                                    cp.updated_at.elapsed() < QUOTA_TRASH_SCAN_CHECKPOINT_TTL
+                                });
+                            }
+                            guard.insert(
+                                qroot,
+                                QuotaTrashScanCheckpoint {
+                                    term: cur_term,
+                                    cursors: next_cursors.clone(),
+                                    wave_start_cursors: next_cursors,
+                                    overflow_oldest_key: None,
+                                    pending_hardlinks: HashMap::new(),
+                                    updated_at: Instant::now(),
+                                },
+                            );
+                            return Ok(if freed_any {
+                                TrashReclaimOutcome::MadePartialProgress
+                            } else {
+                                TrashReclaimOutcome::ScannedPrefix
+                            });
+                        }
+                    }
                     return Ok(if freed_any {
                         TrashReclaimOutcome::MadePartialProgress
                     } else {
@@ -7967,7 +8133,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 });
             }
             let any_stream_remaining = streams.iter().any(|s| !s.buf.is_empty() || !s.exhausted);
-            if any_stream_remaining || !pending_hardlinks.is_empty() || !did_fallback_recall {
+            if any_stream_remaining
+                || !pending_hardlinks.is_empty()
+                || !did_fallback_recall
+                || overflow_oldest_key.is_some()
+            {
                 continue;
             }
             break;

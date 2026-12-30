@@ -147,19 +147,39 @@ pub(crate) fn stage_dedup_watermark<B: KvWriteBatch>(
     Ok(())
 }
 
-/// Monotonically advances `b"VW/{sender_shard}"` and prunes all acknowledged `b"V/{op_id}"` keys
-/// whose sequence `<= watermark` (`ADR-0016`).
-pub(crate) async fn prune_dedup_up_to_watermark<K: KvEngine>(
+pub(crate) const MAX_SCOPED_OP_SEQ: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+fn validate_outbox_ack_watermark(wm: OutboxAckWatermark) -> Result<()> {
+    if wm.acked_outbox_seq > MAX_SCOPED_OP_SEQ || wm.acked_saga_seq > MAX_SCOPED_OP_SEQ {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "outbox ack watermark exceeds 47-bit sequence bound ({MAX_SCOPED_OP_SEQ}): outbox={}, saga={}",
+            wm.acked_outbox_seq, wm.acked_saga_seq
+        )));
+    }
+    Ok(())
+}
+
+/// Monotonically advances `b"VW/{sender_shard}"` bounded by receiver-observed `(max_seen_outbox_seq,
+/// max_seen_saga_seq)` and prunes all acknowledged `b"V/{op_id}"` keys whose sequence `<= watermark`
+/// (`ADR-0016`).
+pub(crate) async fn prune_dedup_up_to_watermark_with_wm<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
+    wm: &mut OutboxDedupWatermarkRecord,
     incoming: OutboxAckWatermark,
-) -> Result<(OutboxDedupWatermarkRecord, u64)> {
-    let mut wm = load_dedup_watermark(kv, cfs, incoming.sender_shard).await?;
-    let next_outbox = wm.acked_outbox_seq.max(incoming.acked_outbox_seq);
-    let next_saga = wm.acked_saga_seq.max(incoming.acked_saga_seq);
+    force_stage_wm: bool,
+) -> Result<u64> {
+    validate_outbox_ack_watermark(incoming)?;
+    let bounded_outbox = incoming.acked_outbox_seq.min(wm.max_seen_outbox_seq);
+    let bounded_saga = incoming.acked_saga_seq.min(wm.max_seen_saga_seq);
+    let next_outbox = wm.acked_outbox_seq.max(bounded_outbox);
+    let next_saga = wm.acked_saga_seq.max(bounded_saga);
     if next_outbox == wm.acked_outbox_seq && next_saga == wm.acked_saga_seq {
-        return Ok((wm, 0));
+        if force_stage_wm {
+            stage_dedup_watermark(cfs, batch, incoming.sender_shard, wm)?;
+        }
+        return Ok(0);
     }
     let sender_prefix = encode_outbox_dedup_sender_prefix(incoming.sender_shard);
     let mut pruned = 0u64;
@@ -180,7 +200,19 @@ pub(crate) async fn prune_dedup_up_to_watermark<K: KvEngine>(
     }
     wm.acked_outbox_seq = next_outbox;
     wm.acked_saga_seq = next_saga;
-    stage_dedup_watermark(cfs, batch, incoming.sender_shard, &wm)?;
+    stage_dedup_watermark(cfs, batch, incoming.sender_shard, wm)?;
+    Ok(pruned)
+}
+
+pub(crate) async fn prune_dedup_up_to_watermark<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    incoming: OutboxAckWatermark,
+) -> Result<(OutboxDedupWatermarkRecord, u64)> {
+    let mut wm = load_dedup_watermark(kv, cfs, incoming.sender_shard).await?;
+    let pruned =
+        prune_dedup_up_to_watermark_with_wm(kv, cfs, batch, &mut wm, incoming, false).await?;
     Ok((wm, pruned))
 }
 
@@ -1521,6 +1553,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     let recall_dedup = encode_u64_key3(b"KR/", req.recall_id);
     if let Some(cached) = kv.get(cfs.state_cf, &recall_dedup).await? {
         let mut replay_dirty = pruned_acked;
+        if pruned_acked {
+            grant.recall_seq = grant.recall_seq.saturating_add(1);
+        }
         if !self_acked {
             replay_dirty |= track_recall_dedup_id(&mut grant, req.recall_id);
         }
@@ -1532,6 +1567,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             && let Ok(mut resp) = zulufs_common::decode_compact::<RecallQuotaGrantResp>(&cached)
         {
             resp.pending_recalls = grant.pending_ack_recalls.values().cloned().collect();
+            resp.response_seq = grant.recall_seq;
             let encoded = zulufs_common::encode_compact(&resp)?;
             if !self_acked {
                 batch.put(cfs.state_cf, &recall_dedup, &encoded);
@@ -1546,6 +1582,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
                 net_unlimited_inodes: 0,
                 pending_recalls: grant.pending_ack_recalls.values().cloned().collect(),
                 flushed_outbox_items: 0,
+                response_seq: grant.recall_seq,
             };
             return zulufs_common::encode_compact(&resp);
         }
@@ -1553,6 +1590,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     }
     if self_acked {
         let mut dirty = pruned_acked;
+        if pruned_acked {
+            grant.recall_seq = grant.recall_seq.saturating_add(1);
+        }
         dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
         if dirty {
             stage_quota_grant(cfs, batch, &grant)?;
@@ -1564,6 +1604,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             net_unlimited_inodes: 0,
             pending_recalls: grant.pending_ack_recalls.values().cloned().collect(),
             flushed_outbox_items: 0,
+            response_seq: grant.recall_seq,
         };
         return zulufs_common::encode_compact(&resp);
     }
@@ -1624,6 +1665,8 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     //    delayed recall from an older epoch or stepped-down leader NEVER drains fresh grants
     //    installed at a newer epoch!
     if req.expected_quota_epoch > 0 && grant.quota_epoch > req.expected_quota_epoch {
+        grant.recall_seq = grant.recall_seq.saturating_add(1);
+        let this_seq = grant.recall_seq;
         if recalled_bytes > 0 || recalled_inodes > 0 || !refunded_grant_ids.is_empty() {
             grant.pending_ack_recalls.insert(
                 req.recall_id,
@@ -1634,6 +1677,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
                     net_unlimited_bytes: 0,
                     net_unlimited_inodes: 0,
                     refunded_grant_ids,
+                    recall_seq: this_seq,
                 },
             );
         }
@@ -1649,6 +1693,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             net_unlimited_inodes: 0,
             pending_recalls,
             flushed_outbox_items: 0,
+            response_seq: this_seq,
         };
         let encoded = zulufs_common::encode_compact(&resp)?;
         batch.put(cfs.state_cf, &recall_dedup, &encoded);
@@ -1699,6 +1744,8 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             grant.avail_inodes = 0;
         }
     }
+    grant.recall_seq = grant.recall_seq.saturating_add(1);
+    let this_seq = grant.recall_seq;
     if recalled_bytes > 0
         || recalled_inodes > 0
         || flushed_ub != 0
@@ -1714,6 +1761,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
                 net_unlimited_bytes: flushed_ub,
                 net_unlimited_inodes: flushed_ui,
                 refunded_grant_ids,
+                recall_seq: this_seq,
             },
         );
     }
@@ -1730,6 +1778,7 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         net_unlimited_inodes: flushed_ui,
         pending_recalls,
         flushed_outbox_items: 0,
+        response_seq: this_seq,
     };
     let encoded = zulufs_common::encode_compact(&resp)?;
     batch.put(cfs.state_cf, &recall_dedup, &encoded);
@@ -1759,6 +1808,7 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
     flushed_unlimited_inodes: i64,
     uninstalled_grant_ids: &[u64],
     pending_recalls: &[zulufs_common::PendingRecalledDelta],
+    response_seq: u64,
 ) -> Result<Vec<u8>> {
     let fallback_single;
     let deltas: &[zulufs_common::PendingRecalledDelta] = if !pending_recalls.is_empty() {
@@ -1775,6 +1825,7 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
             net_unlimited_bytes: flushed_unlimited_bytes,
             net_unlimited_inodes: flushed_unlimited_inodes,
             refunded_grant_ids: Vec::new(),
+            recall_seq: 0,
         }];
         &fallback_single
     } else {
@@ -1798,6 +1849,15 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
         return Ok(Vec::new());
     }
 
+    let last_rel = ledger
+        .last_release_seq_by_shard
+        .get(&shard_id)
+        .copied()
+        .unwrap_or(0);
+    if (response_seq > 0 && response_seq <= last_rel) || (response_seq == 0 && last_rel > 0) {
+        return Ok(Vec::new());
+    }
+
     // Prune previously acknowledged `recall_id`s that the remote shard has already dropped from
     // `pending_recalls` (including when `pending_recalls` drains completely empty!), keeping both
     // `acked_recalls_by_shard` and `b"KRR/"` strictly bounded to `0` at steady state.
@@ -1815,10 +1875,19 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
         *acked_vec = kept;
     }
 
+    let mut sorted_deltas: Vec<&zulufs_common::PendingRecalledDelta> = deltas.iter().collect();
+    sorted_deltas.sort_by_key(|d| (d.recall_seq, d.recall_id));
+    let mut applied_seq = ledger
+        .applied_recall_seq_by_shard
+        .get(&shard_id)
+        .copied()
+        .unwrap_or(0);
+
     let mut quota_dirty = false;
-    for delta in deltas {
+    for delta in sorted_deltas {
         let rkey = encode_recall_release_dedup_key(delta.recall_id);
-        if kv.get(cfs.state_cf, &rkey).await?.is_none() {
+        let already_fenced = delta.recall_seq > 0 && delta.recall_seq <= applied_seq;
+        if !already_fenced && kv.get(cfs.state_cf, &rkey).await?.is_none() {
             if let Some(ref mut quota) = quota_opt {
                 quota.used_bytes = quota.used_bytes.saturating_sub(delta.recalled_bytes);
                 quota.used_inodes = quota.used_inodes.saturating_sub(delta.recalled_inodes);
@@ -1849,6 +1918,9 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
                 ledger.unconfirmed_grants.remove(gid);
             }
             batch.put(cfs.state_cf, &rkey, &[1u8]);
+            if delta.recall_seq > 0 {
+                applied_seq = applied_seq.max(delta.recall_seq);
+            }
         }
         let acked_list = ledger.acked_recalls_by_shard.entry(shard_id).or_default();
         if !acked_list.contains(&delta.recall_id) {
@@ -1865,6 +1937,16 @@ pub(crate) async fn apply_release_recalled_quota<K: KvEngine>(
     ledger.grants_by_shard.entry(shard_id).or_insert((0, 0));
     let ep = ledger.synced_epoch_by_shard.entry(shard_id).or_insert(0);
     *ep = (*ep).max(quota_epoch);
+    if applied_seq > 0 {
+        ledger
+            .applied_recall_seq_by_shard
+            .insert(shard_id, applied_seq);
+    }
+    if response_seq > 0 {
+        ledger
+            .last_release_seq_by_shard
+            .insert(shard_id, last_rel.max(response_seq));
+    }
     stage_quota_ledger(cfs, batch, quota_root_ino, &ledger)?;
     Ok(Vec::new())
 }
@@ -1882,17 +1964,20 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
 ) -> Result<Vec<u8>> {
     let op_id = req.item.op_id;
     let (op_sender, is_saga, seq) = decode_scoped_op_id(op_id);
-    let persisted_wm = load_dedup_watermark(kv, cfs, op_sender).await?;
+    if let Some(in_wm) = req.sender_acked_watermark {
+        validate_outbox_ack_watermark(in_wm)?;
+    }
+    let mut persisted_wm = load_dedup_watermark(kv, cfs, op_sender).await?;
     let eff_acked_outbox = match req.sender_acked_watermark {
-        Some(in_wm) if in_wm.sender_shard == op_sender => {
-            persisted_wm.acked_outbox_seq.max(in_wm.acked_outbox_seq)
-        }
+        Some(in_wm) if in_wm.sender_shard == op_sender => persisted_wm
+            .acked_outbox_seq
+            .max(in_wm.acked_outbox_seq.min(persisted_wm.max_seen_outbox_seq)),
         _ => persisted_wm.acked_outbox_seq,
     };
     let eff_acked_saga = match req.sender_acked_watermark {
-        Some(in_wm) if in_wm.sender_shard == op_sender => {
-            persisted_wm.acked_saga_seq.max(in_wm.acked_saga_seq)
-        }
+        Some(in_wm) if in_wm.sender_shard == op_sender => persisted_wm
+            .acked_saga_seq
+            .max(in_wm.acked_saga_seq.min(persisted_wm.max_seen_saga_seq)),
         _ => persisted_wm.acked_saga_seq,
     };
     let already_pruned_by_wm = if is_saga {
@@ -1909,8 +1994,37 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         ));
     }
     if already_pruned_by_wm || existing_dedup.is_some() {
+        let mut seen_dirty = false;
+        if existing_dedup.is_some() && seq > 0 && seq <= MAX_SCOPED_OP_SEQ {
+            if is_saga {
+                if seq > persisted_wm.max_seen_saga_seq {
+                    persisted_wm.max_seen_saga_seq = seq;
+                    seen_dirty = true;
+                }
+            } else if seq > persisted_wm.max_seen_outbox_seq {
+                persisted_wm.max_seen_outbox_seq = seq;
+                seen_dirty = true;
+            }
+        }
         if let Some(incoming_wm) = req.sender_acked_watermark {
-            let _ = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
+            if incoming_wm.sender_shard == op_sender {
+                let _ = prune_dedup_up_to_watermark_with_wm(
+                    kv,
+                    cfs,
+                    batch,
+                    &mut persisted_wm,
+                    incoming_wm,
+                    seen_dirty,
+                )
+                .await?;
+            } else {
+                if seen_dirty {
+                    stage_dedup_watermark(cfs, batch, op_sender, &persisted_wm)?;
+                }
+                let _ = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
+            }
+        } else if seen_dirty {
+            stage_dedup_watermark(cfs, batch, op_sender, &persisted_wm)?;
         }
         return Ok(Vec::new());
     }
@@ -2701,20 +2815,63 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
 
     mark_dedup_done(cfs, batch, op_id);
 
-    // Prune acknowledged `b"V/"` dedup keys AFTER executing `req.item.op` so `RollbackIncrementNlink`
-    // always inspects unpruned `b"V/{inc_op_id}" = [1u8]` first, and any staged `[3u8]`/`[2u8]`/`[1u8]`
-    // key whose sequence is already `<= final_wm` is deleted cleanly without leaving sub-watermark residue!
-    let mut updated_wm_for_sender: Option<(HomeShardId, OutboxDedupWatermarkRecord)> = None;
-    if let Some(incoming_wm) = req.sender_acked_watermark {
+    // Record receiver-observed `(max_seen_outbox_seq, max_seen_saga_seq)` AND prune acknowledged
+    // `b"V/"` dedup keys AFTER executing `req.item.op` so `RollbackIncrementNlink` always inspects
+    // unpruned `b"V/{inc_op_id}" = [1u8]` first, incoming watermarks can never jump past unseen
+    // sender sequences, and any staged `[3u8]`/`[2u8]`/`[1u8]` key `<= acked` is deleted cleanly!
+    let mut seen_by_sender: std::collections::BTreeMap<HomeShardId, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for &tid in &touched_dedup_op_ids {
+        let (t_sender, t_is_saga, t_seq) = decode_scoped_op_id(tid);
+        if t_seq > 0 && t_seq <= MAX_SCOPED_OP_SEQ {
+            let entry = seen_by_sender.entry(t_sender).or_insert((0, 0));
+            if t_is_saga {
+                entry.1 = entry.1.max(t_seq);
+            } else {
+                entry.0 = entry.0.max(t_seq);
+            }
+        }
+    }
+    let mut final_wms: std::collections::BTreeMap<HomeShardId, OutboxDedupWatermarkRecord> =
+        std::collections::BTreeMap::new();
+    for (sender, (seen_outbox, seen_saga)) in seen_by_sender {
+        let mut wm = if sender == op_sender {
+            persisted_wm
+        } else {
+            load_dedup_watermark(kv, cfs, sender).await?
+        };
+        let mut dirty = false;
+        if seen_outbox > wm.max_seen_outbox_seq {
+            wm.max_seen_outbox_seq = seen_outbox;
+            dirty = true;
+        }
+        if seen_saga > wm.max_seen_saga_seq {
+            wm.max_seen_saga_seq = seen_saga;
+            dirty = true;
+        }
+        if let Some(incoming_wm) = req.sender_acked_watermark
+            && incoming_wm.sender_shard == sender
+        {
+            let _ =
+                prune_dedup_up_to_watermark_with_wm(kv, cfs, batch, &mut wm, incoming_wm, dirty)
+                    .await?;
+        } else if dirty {
+            stage_dedup_watermark(cfs, batch, sender, &wm)?;
+        }
+        final_wms.insert(sender, wm);
+    }
+    if let Some(incoming_wm) = req.sender_acked_watermark
+        && !final_wms.contains_key(&incoming_wm.sender_shard)
+    {
         let (wm, _pruned) = prune_dedup_up_to_watermark(kv, cfs, batch, incoming_wm).await?;
-        updated_wm_for_sender = Some((incoming_wm.sender_shard, wm));
+        final_wms.insert(incoming_wm.sender_shard, wm);
     }
     for tid in touched_dedup_op_ids {
         let (t_sender, t_is_saga, t_seq) = decode_scoped_op_id(tid);
-        let final_wm = match updated_wm_for_sender {
-            Some((sh, wm)) if sh == t_sender => wm,
-            _ if t_sender == op_sender => persisted_wm,
-            _ => load_dedup_watermark(kv, cfs, t_sender).await?,
+        let final_wm = match final_wms.get(&t_sender).copied() {
+            Some(wm) => wm,
+            None if t_sender == op_sender => persisted_wm,
+            None => load_dedup_watermark(kv, cfs, t_sender).await?,
         };
         let covered = if t_is_saga {
             t_seq > 0 && t_seq <= final_wm.acked_saga_seq

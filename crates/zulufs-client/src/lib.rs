@@ -2076,7 +2076,8 @@ impl ZulufsClient {
             Ok(a) => {
                 if a.truncate_seq == obs_seq
                     && u64::from(a.alloc_map.reserved_upper_bound())
-                        <= a.size.div_ceil(CHUNK_SIZE_BYTES as u64)
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                        <= a.size
                 {
                     self.session.clear_quota_fenced(handle.inode_id);
                 }
@@ -2671,6 +2672,12 @@ impl ZulufsClient {
 
         let mut written = 0usize;
         while written < data.len() {
+            if self.session.is_quota_fenced(ino) {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                    ino
+                )));
+            }
             let file_off = offset + written as u64;
             let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
             let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
@@ -2881,6 +2888,12 @@ impl ZulufsClient {
 
         let mut written = 0usize;
         while written < total_len {
+            if self.session.is_quota_fenced(ino) {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                    ino
+                )));
+            }
             let file_off = offset + written as u64;
             let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
             let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;

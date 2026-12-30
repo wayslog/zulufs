@@ -274,6 +274,8 @@ pub struct LinkIntentRecord {
 pub struct OutboxDedupWatermarkRecord {
     pub acked_outbox_seq: u64,
     pub acked_saga_seq: u64,
+    pub max_seen_outbox_seq: u64,
+    pub max_seen_saga_seq: u64,
 }
 
 /// Value payload stored under expiration-indexed trash keys (`b"HE/{expires_at_ms_be8}{op_id_be8}"`).
@@ -321,6 +323,10 @@ pub struct QuotaRootLedger {
     pub synced_epoch_by_shard: BTreeMap<HomeShardId, u64>,
     /// Highest shard-scoped `grant_id` allocated per requester shard so stale out-of-order grants are fenced.
     pub max_grant_id_by_shard: BTreeMap<HomeShardId, u64>,
+    /// Highest remote `PendingRecalledDelta.recall_seq` durably applied per shard (survives `b"KRR/"` pruning).
+    pub applied_recall_seq_by_shard: BTreeMap<HomeShardId, u64>,
+    /// Highest remote `RecallQuotaGrantResp.response_seq` committed per shard (fences stale `ReleaseRecalledQuota`).
+    pub last_release_seq_by_shard: BTreeMap<HomeShardId, u64>,
 }
 
 /// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).
@@ -349,6 +355,8 @@ pub struct QuotaGrantRecord {
     /// Monotonic high-water mark of evicted `b"KG/{grant_id}"` dedup keys so a delayed grant
     /// refunded at the same `quota_epoch` can never be resurrected after `b"KG/"` eviction.
     pub evicted_grant_watermark: u64,
+    /// Monotonic sequence incremented for every remote recall / ack-prune state transition.
+    pub recall_seq: u64,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -655,6 +663,7 @@ pub enum NamespaceCmd {
         flushed_unlimited_inodes: i64,
         uninstalled_grant_ids: Vec<u64>,
         pending_recalls: Vec<zulufs_common::PendingRecalledDelta>,
+        response_seq: u64,
     },
     /// Records a crash-safe cross-shard `Trash Entry` restore intent before installing remote dentry.
     RecordTrashRestoreIntent(TrashRestoreIntentRecord),

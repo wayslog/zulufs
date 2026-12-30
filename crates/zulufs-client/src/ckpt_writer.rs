@@ -463,11 +463,10 @@ impl CheckpointWriter {
         {
             Ok(attr) => attr,
             Err(e) => {
+                self.poisoned = true;
                 if matches!(e, ZulufsError::QuotaExceeded(_)) {
                     self.session.mark_quota_fenced(self.inode_id);
-                }
-                self.poisoned = true;
-                if let Some((prev_sz, prev_rep)) = prev_persisted {
+                } else if let Some((prev_sz, prev_rep)) = prev_persisted {
                     self.session.with_inode_state_mut(self.inode_id, |st| {
                         if st.persisted_size == max_end {
                             st.persisted_size = prev_sz;

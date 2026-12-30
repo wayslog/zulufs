@@ -28,6 +28,16 @@ use zulufs_meta::namespace::types::{
 };
 use zulufs_meta::{MetaRaftRequest, MetaServer, MetaServerConfig, NamespaceConfig};
 
+fn strip_auth_envelope<'a>(hdr: &zulufs_common::WireFrameHeader, payload: &'a [u8]) -> &'a [u8] {
+    if (hdr.flags & zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0
+        && payload.len() >= zulufs_common::CONTROL_AUTH_ENVELOPE_LEN
+    {
+        &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..]
+    } else {
+        payload
+    }
+}
+
 async fn start_sharded_meta(
     shard_raw_ids: &[u16],
     split_threshold: u64,
@@ -4644,10 +4654,10 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16
-                    && zulufs_common::decode_compact::<CrossShardRenameCommitReq>(&payload)
-                        .is_ok_and(|r| {
-                            matches!(r.action, CrossShardRenameAction::InsertLink { .. })
-                        })
+                    && zulufs_common::decode_compact::<CrossShardRenameCommitReq>(
+                        strip_auth_envelope(&ctx.header, &payload),
+                    )
+                    .is_ok_and(|r| matches!(r.action, CrossShardRenameAction::InsertLink { .. }))
                     && !self.stepped_down.swap(true, Ordering::SeqCst)
                 {
                     let mid_attr = self
@@ -5417,7 +5427,8 @@ async fn adversarial_outbox_dq_ordering_stale_recall_fence_link_idempotency_and_
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     if matches!(req.action, CrossShardRenameAction::InsertLink { .. }) {
                         let attempt = self.insert_attempts.fetch_add(1, Ordering::SeqCst);
                         if attempt == 0 {
@@ -6554,7 +6565,8 @@ async fn post_commit_dropped_response_preserves_restore_and_rename_intents_and_s
                     }
                 }
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     match req.action {
                         CrossShardRenameAction::RestoreTrashDentry { .. }
                             if self.drop_restore_resp.load(Ordering::SeqCst) =>
@@ -8717,7 +8729,8 @@ async fn abort_trash_restore_and_abort_rename_install_fence_delayed_commits_and_
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     match req.action {
                         CrossShardRenameAction::RestoreTrashDentry { intent_id, .. } => {
                             self.last_restore_intent_id
@@ -9751,7 +9764,8 @@ async fn home_shard_cascading_split_revert_unexpired_trash_restore_retry_and_cro
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     match req.action {
                         CrossShardRenameAction::RestoreTrashDentry { .. }
                             if self.drop_restore_resp.load(Ordering::SeqCst) =>
@@ -11389,7 +11403,8 @@ async fn chained_dir_rename_sweep_outbox_per_target_fifo_link_abort_fence_and_ho
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsApplyOutboxOp as u16 {
-                    let req: ApplyOutboxOpReq = zulufs_common::decode_compact(&payload)?;
+                    let req: ApplyOutboxOpReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     self.attempted_outbox_ops.lock().push(req.item.op_id);
                     let blocked = self.fail_for_op_id.load(Ordering::SeqCst);
                     if blocked != 0 && req.item.op_id == blocked {
@@ -11407,7 +11422,8 @@ async fn chained_dir_rename_sweep_outbox_per_target_fifo_link_abort_fence_and_ho
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16
                     && self.stale_epoch_next_insert_link.load(Ordering::SeqCst)
                 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     if matches!(req.action, CrossShardRenameAction::InsertLink { .. })
                         && self
                             .stale_epoch_next_insert_link
@@ -13606,7 +13622,8 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
         > {
             Box::pin(async move {
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     match req.action {
                         CrossShardRenameAction::InstallDst {
                             dst_parent,
@@ -14828,7 +14845,8 @@ async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_re
                     self.s1_ns.rmdir(RmdirReq { parent, name }).await?;
                 }
                 if ctx.header.op_code == zulufs_common::RpcOpCode::NsCrossShardRenameCommit as u16 {
-                    let req: CrossShardRenameCommitReq = zulufs_common::decode_compact(&payload)?;
+                    let req: CrossShardRenameCommitReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     if matches!(req.action, CrossShardRenameAction::InstallDst { .. })
                         && self
                             .stale_epoch_on_install_dst_once
@@ -17162,7 +17180,8 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
                     self.ns_getattr_calls.fetch_add(1, Ordering::SeqCst);
                 } else if op == zulufs_common::RpcOpCode::NsListQuotaTrash as u16 {
                     let req: ListQuotaTrashReq =
-                        zulufs_common::decode_compact(&payload).expect("decode ListQuotaTrashReq");
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))
+                            .expect("decode ListQuotaTrashReq");
                     self.max_seen_limit
                         .fetch_max(req.limit as u64, Ordering::SeqCst);
                     assert!(
@@ -19804,7 +19823,8 @@ async fn quota_grant_evicted_watermark_anti_resurrection_and_chunked_confirm_ids
         > {
             Box::pin(async move {
                 if ctx.header.op_code == RpcOpCode::NsAcquireQuotaGrant as u16 {
-                    let req: AcquireQuotaGrantReq = zulufs_common::decode_compact(&payload)?;
+                    let req: AcquireQuotaGrantReq =
+                        zulufs_common::decode_compact(strip_auth_envelope(&ctx.header, &payload))?;
                     self.saw_confirm_rpc.fetch_add(1, Ordering::SeqCst);
                     self.max_confirmed_seen
                         .fetch_max(req.confirmed_grant_ids.len(), Ordering::SeqCst);
@@ -23538,8 +23558,9 @@ async fn cycle7_rename_lock_strict_renewal_expiry_fencing_and_post_expiry_cycle_
                     .unwrap()
                     .as_millis() as u64;
                 if ctx.header.op_code == RpcOpCode::NsCrossShardRenameCommit as u16
-                    && let Ok(req) =
-                        zulufs_common::decode_compact::<CrossShardRenameCommitReq>(&payload)
+                    && let Ok(req) = zulufs_common::decode_compact::<CrossShardRenameCommitReq>(
+                        strip_auth_envelope(&ctx.header, &payload),
+                    )
                     && matches!(req.action, CrossShardRenameAction::RemoveSrc { .. })
                     && now_ms < self.stall_rm_until_ms.load(Ordering::SeqCst)
                 {
@@ -23549,7 +23570,9 @@ async fn cycle7_rename_lock_strict_renewal_expiry_fencing_and_post_expiry_cycle_
                     });
                 }
                 if ctx.header.op_code == RpcOpCode::NsDirRenameLock as u16
-                    && let Ok(lreq) = zulufs_common::decode_compact::<DirRenameLockReq>(&payload)
+                    && let Ok(lreq) = zulufs_common::decode_compact::<DirRenameLockReq>(
+                        strip_auth_envelope(&ctx.header, &payload),
+                    )
                     && matches!(lreq.action, DirRenameLockAction::Renew { .. })
                     && lreq.dir_ino == self.dir_a
                 {
@@ -28567,5 +28590,1125 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
 
     clean_cb_tcp.shutdown();
     cb_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Cycle 14 meta regression:
+/// (a) Durable `applied_recall_seq_by_shard` & `last_release_seq_by_shard` fence stale/pruned
+///     `ReleaseRecalledQuota` replays even after `b"KRR/"` pruning (`PRRT_kwDOWc4Yj87KefnY`).
+/// (b) Wave-based overflow checkpointing retains scan coverage for hardlink groups beyond the
+///     checkpoint cap and guarantees termination on all-non-evictable prefixes (`PRRT_kwDOWc4Yj87Kefnd`).
+/// (c) `ReserveChunks` detaches orphaned remote `quota_root_ino` when the quota root is deleted.
+/// (d) Same-chunk partial-tail fencing refuses to clear `crashed_writer_pending_trim` until
+///     `reserved_upper_bound * 64 MiB <= attr.size` (or truncate/close), oversized heartbeat sizes
+///     do not fail the batch, and `OpenWrite(trunc=true)` clears a fenced 0-byte 0-reserved inode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle14_recall_seq_fences_pruned_replay_overflow_hardlink_wave_and_reserve_detach() {
+    use zulufs_common::{
+        ChunkAllocMap, CloseFileReq, CommitWriteBarrierReq, CreateReq, FencedInodeNotice,
+        GetDirQuotaReq, GetattrReq, LinkReq, MkdirReq, OpenFileReq, PendingRecalledDelta,
+        PreShardDirReq, ReportedInodeSize, ReserveChunksReq, SessionHeartbeatReq, SetDirQuotaReq,
+        TruncateReq, UnlinkReq,
+    };
+    use zulufs_meta::namespace::types::{
+        InodeOpenState, NamespaceCmd, QuotaRootLedger, encode_ino_key, encode_ino_key3,
+    };
+    use zulufs_meta::{MetaRaftRequest, MetaRaftResponse};
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    // -------------------------------------------------------------------------
+    // (a) Recall-sequence fence survives KRR/ pruning.
+    // -------------------------------------------------------------------------
+    let qrec = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c14_qrec".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qrec,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qrec,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let s1_rec_file = find_name_for_half("c14_rec_s1", true, 0);
+    let rf = s1
+        .create(CreateReq {
+            parent: qrec,
+            name: s1_rec_file,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1401,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: rf.inode_id,
+        session_id: 1401,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: rf.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.truncate(TruncateReq {
+        inode_id: rf.inode_id,
+        new_size: 4_000,
+    })
+    .await
+    .unwrap();
+
+    // Two recall rounds ensure ACK + KRR/ pruning completes cleanly.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qrec,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qrec,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, b"KRR/")
+            .await
+            .unwrap()
+            .is_empty(),
+        "steady-state KRR/ dedup keys must be pruned to 0"
+    );
+    let ledger_before: QuotaRootLedger = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KL/", qrec))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let q_before = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qrec })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    let last_rel = ledger_before
+        .last_release_seq_by_shard
+        .get(&HomeShardId(1))
+        .copied()
+        .unwrap_or(0);
+    let applied_seq = ledger_before
+        .applied_recall_seq_by_shard
+        .get(&HomeShardId(1))
+        .copied()
+        .unwrap_or(0);
+    assert!(last_rel > 0, "expected last_release_seq_by_shard > 0");
+    assert!(applied_seq > 0, "expected applied_recall_seq_by_shard > 0");
+
+    // Stale response_seq replay must be ignored completely.
+    let stale_rid = (1u64 << 47) | 999_001;
+    let wr_stale = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ReleaseRecalledQuota {
+                recall_id: stale_rid,
+                shard_id: HomeShardId(1),
+                quota_root_ino: qrec,
+                quota_epoch: ledger_before.quota_epoch,
+                recalled_bytes: 3_000,
+                recalled_inodes: 1,
+                flushed_unlimited_bytes: 0,
+                flushed_unlimited_inodes: 0,
+                uninstalled_grant_ids: Vec::new(),
+                pending_recalls: vec![PendingRecalledDelta {
+                    recall_id: stale_rid,
+                    recalled_bytes: 3_000,
+                    recalled_inodes: 1,
+                    net_unlimited_bytes: 0,
+                    net_unlimited_inodes: 0,
+                    refunded_grant_ids: Vec::new(),
+                    recall_seq: applied_seq + 5,
+                }],
+                response_seq: last_rel,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wr_stale.data, MetaRaftResponse::Ok(_)));
+
+    // Newer response_seq carrying an already-applied delta.recall_seq must also be fenced.
+    let pruned_rid = (1u64 << 47) | 999_002;
+    let wr_pruned = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_001,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ReleaseRecalledQuota {
+                recall_id: pruned_rid,
+                shard_id: HomeShardId(1),
+                quota_root_ino: qrec,
+                quota_epoch: ledger_before.quota_epoch,
+                recalled_bytes: 3_000,
+                recalled_inodes: 1,
+                flushed_unlimited_bytes: 0,
+                flushed_unlimited_inodes: 0,
+                uninstalled_grant_ids: Vec::new(),
+                pending_recalls: vec![PendingRecalledDelta {
+                    recall_id: pruned_rid,
+                    recalled_bytes: 3_000,
+                    recalled_inodes: 1,
+                    net_unlimited_bytes: 0,
+                    net_unlimited_inodes: 0,
+                    refunded_grant_ids: Vec::new(),
+                    recall_seq: applied_seq,
+                }],
+                response_seq: last_rel + 10,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wr_pruned.data, MetaRaftResponse::Ok(_)));
+
+    let q_after = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qrec })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    let ledger_after: QuotaRootLedger = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KL/", qrec))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_after.used_bytes, q_before.used_bytes);
+    assert_eq!(q_after.used_inodes, q_before.used_inodes);
+    assert_eq!(
+        ledger_after.grants_by_shard.get(&HomeShardId(1)),
+        ledger_before.grants_by_shard.get(&HomeShardId(1))
+    );
+
+    // -------------------------------------------------------------------------
+    // (b) Wave-based overflow hardlink checkpointing.
+    // -------------------------------------------------------------------------
+    let qwave = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c14_qwave".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qwave,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qwave,
+        max_bytes: 60_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let live_hold_name = find_name_for_half("c14_live_hold", false, 0);
+    let live_hold = s0
+        .mkdir(MkdirReq {
+            parent: qwave,
+            name: live_hold_name,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+
+    // Helper closure-style macro for creating a 1 KiB non-evictable hardlink pair.
+    let mut h_names = Vec::new();
+    for idx in 0..6usize {
+        let name = find_name_for_half("c14_hl", false, idx as u32);
+        let f = s0
+            .create(CreateReq {
+                parent: qwave,
+                name: name.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 1402,
+                handle_id: idx as u64 + 1,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s0.close_file(CloseFileReq {
+            inode_id: f.inode_id,
+            session_id: 1402,
+            handle_id: idx as u64 + 1,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: f.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s0.truncate(TruncateReq {
+            inode_id: f.inode_id,
+            new_size: 1_000,
+        })
+        .await
+        .unwrap();
+        s0.link(LinkReq {
+            inode_id: f.inode_id,
+            new_parent: live_hold,
+            new_name: format!("keep_{idx}"),
+        })
+        .await
+        .unwrap();
+        h_names.push(name);
+    }
+
+    // Evictable cross-shard hardlink E (40 KiB): link1 on Shard 0, link2 on Shard 1.
+    let e_s0_name = find_name_for_half("c14_ev0", false, 0);
+    let e_s1_name = find_name_for_half("c14_ev1", true, 0);
+    let e_attr = s0
+        .create(CreateReq {
+            parent: qwave,
+            name: e_s0_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1403,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: e_attr.inode_id,
+        session_id: 1403,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: e_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: e_attr.inode_id,
+        new_size: 40_000,
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: e_attr.inode_id,
+        new_parent: qwave,
+        new_name: e_s1_name.clone(),
+    })
+    .await
+    .unwrap();
+
+    // Unlink order with monotonic timestamps: H0, H1, H2, E.link1, H3, H4, H5, E.link2.
+    for name in &h_names[0..3] {
+        s0.unlink(UnlinkReq {
+            parent: qwave,
+            name: name.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    s0.unlink(UnlinkReq {
+        parent: qwave,
+        name: e_s0_name,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    for name in &h_names[3..6] {
+        s0.unlink(UnlinkReq {
+            parent: qwave,
+            name: name.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    s1.unlink(UnlinkReq {
+        parent: qwave,
+        name: e_s1_name,
+    })
+    .await
+    .unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+
+    let wave_new_name = find_name_for_half("c14_trigger", false, 0);
+    let wave_new = s0
+        .create(CreateReq {
+            parent: qwave,
+            name: wave_new_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1404,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: wave_new.inode_id,
+        session_id: 1404,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: wave_new.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    s0.set_quota_trash_scan_item_budget(4);
+    s0.set_quota_trash_checkpoint_hardlink_cap_for_test(2);
+    s0.truncate(TruncateReq {
+        inode_id: wave_new.inode_id,
+        new_size: 20_000,
+    })
+    .await
+    .expect("wave-based overflow checkpointing must evict cross-shard hardlink E past cap");
+    assert!(
+        s0.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|t| t.inode_id != e_attr.inode_id)
+            && s1
+                .list_trash()
+                .await
+                .unwrap()
+                .items
+                .iter()
+                .all(|t| t.inode_id != e_attr.inode_id),
+        "both links of E must be evicted across Wave 1 -> Wave 2"
+    );
+
+    // All-non-evictable >cap prefix must terminate cleanly with QuotaExceeded.
+    let ex_err = s0
+        .truncate(TruncateReq {
+            inode_id: wave_new.inode_id,
+            new_size: 60_000,
+        })
+        .await
+        .expect_err("all-non-evictable >cap prefix must return EDQUOT cleanly");
+    assert!(matches!(ex_err, ZulufsError::QuotaExceeded(_)));
+    s0.set_quota_trash_scan_item_budget(8_192);
+    s0.set_quota_trash_checkpoint_hardlink_cap_for_test(65_536);
+
+    // -------------------------------------------------------------------------
+    // (c) ReserveChunks detaches orphaned remote quota_root_ino.
+    // -------------------------------------------------------------------------
+    let mib = 1024u64 * 1024;
+    let qdel = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c14_qdel".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qdel,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdel,
+        max_bytes: 64 * mib - 1,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let f_del_name = find_name_for_half("c14_rdel", true, 0);
+    let f_del = s1
+        .create(CreateReq {
+            parent: qdel,
+            name: f_del_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1405,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_del.quota_root_ino, Some(qdel));
+
+    // Simulate quota root deleted on Shard 0.
+    s0.kv()
+        .delete(s0.cfs().state_cf, &encode_ino_key(b"K/", qdel))
+        .await
+        .unwrap();
+    s0.kv()
+        .delete(s0.cfs().state_cf, &encode_ino_key(b"I/", qdel))
+        .await
+        .unwrap();
+
+    let r_del = s1
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_del.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect("ReserveChunks must detach deleted remote quota root and succeed");
+    assert!(r_del.alloc_map.is_allocated(1));
+    assert!(
+        s1.getattr(GetattrReq {
+            inode_id: f_del.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .quota_root_ino
+        .is_none(),
+        "ReserveChunks must clear orphaned quota_root_ino"
+    );
+
+    // -------------------------------------------------------------------------
+    // (d) Same-chunk partial-tail fencing, oversized heartbeat, and OpenWrite(trunc=true).
+    // -------------------------------------------------------------------------
+    let qtail = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c14_qtail".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qtail,
+        max_bytes: 32 * mib,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::FlushWriteBufferResp;
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+    let cb_tcp14 = TcpTransport::new();
+    let cb_ep14 = cb_tcp14
+        .bind_and_serve("127.0.0.1:0", Arc::new(CleanRevokeStub14), None)
+        .await
+        .unwrap();
+    struct CleanRevokeStub14;
+    impl RpcHandler for CleanRevokeStub14 {
+        fn handle_rpc(
+            &self,
+            _ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let req: zulufs_common::RevokeWriteBufferReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let resp = FlushWriteBufferResp {
+                    inode_id: req.inode_id,
+                    flushed_size: 0,
+                    observed_truncate_seq: 0,
+                };
+                zulufs_common::encode_compact_bytes(&resp)
+            })
+        }
+    }
+    let ftail = s0
+        .create(CreateReq {
+            parent: qtail,
+            name: "partial_tail.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1406,
+            handle_id: 1,
+            callback_endpoint: Some(cb_ep14.as_str().to_owned()),
+            expected_size: Some(64 * mib),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let ft_ino = ftail.inode_id;
+    assert_eq!(ftail.alloc_map, ChunkAllocMap::Dense { chunk_count: 1 });
+    let ft_seq = s0
+        .truncate(TruncateReq {
+            inode_id: ft_ino,
+            new_size: 4_096,
+        })
+        .await
+        .unwrap()
+        .truncate_seq;
+
+    let hb_over = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1406,
+            heartbeat_seq: 1,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: ft_ino,
+                size: 50 * mib,
+                observed_truncate_seq: ft_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hb_over.fenced_inodes,
+        vec![FencedInodeNotice {
+            inode_id: ft_ino,
+            truncate_seq: ft_seq,
+        }]
+    );
+
+    // Same-chunk heartbeat(4 KiB) & commit_write_barrier(4 KiB) keep fence set.
+    let hb_same4 = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1406,
+            heartbeat_seq: 2,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: ft_ino,
+                size: 4_096,
+                observed_truncate_seq: ft_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(hb_same4.fenced_inodes.len(), 1);
+    let _ = s0
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: ft_ino,
+            session_id: 1406,
+            min_size: 4_096,
+            observed_truncate_seq: ft_seq,
+        })
+        .await
+        .unwrap();
+    let open_after_4k: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", ft_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(open_after_4k.crashed_writer_pending_trim);
+
+    // Advancing to 8 KiB (< 64 MiB chunk) via heartbeat or barrier still keeps fence set.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qtail,
+        max_bytes: 40 * mib,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let hb_same8 = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1406,
+            heartbeat_seq: 3,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: ft_ino,
+                size: 8_192,
+                observed_truncate_seq: ft_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(hb_same8.fenced_inodes.len(), 1);
+    let _ = s0
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: ft_ino,
+            session_id: 1406,
+            min_size: 8_192,
+            observed_truncate_seq: ft_seq,
+        })
+        .await
+        .unwrap();
+    let open_after_8k: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", ft_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        open_after_8k.crashed_writer_pending_trim,
+        "same-chunk advance to 8 KiB must keep crashed_writer_pending_trim until full chunk or trim"
+    );
+
+    // Oversized reported size does not abort the heartbeat batch.
+    let hb_huge = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1406,
+            heartbeat_seq: 4,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: ft_ino,
+                size: i64::MAX as u64 + 2,
+                observed_truncate_seq: ft_seq,
+            }],
+        })
+        .await
+        .expect("oversized heartbeat size must not fail entire SessionHeartbeatV2 batch");
+    assert_eq!(hb_huge.fenced_inodes.len(), 1);
+
+    // Closing the last writer schedules TruncateBoundaryChunk (`pending_zero_offset == Some(8192)`).
+    s0.close_file(CloseFileReq {
+        inode_id: ft_ino,
+        session_id: 1406,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: ft_seq,
+    })
+    .await
+    .unwrap();
+    // Closing the last writer advances truncate_seq and schedules TruncateBoundaryChunk
+    // preserving min(prev_pz = 4096, attr.size = 8192) == Some(4096).
+    let ga_closed = s0
+        .getattr(GetattrReq { inode_id: ft_ino })
+        .await
+        .unwrap()
+        .attr;
+    assert!(
+        ga_closed.truncate_seq > ft_seq,
+        "CloseFile on fenced partial-tail inode must advance truncate_seq to schedule tail trim"
+    );
+    assert_eq!(ga_closed.pending_zero_offset, Some(4_096));
+
+    // OpenWrite(trunc=true) clears crashed_writer_pending_trim on a 0-byte 0-reserved inode.
+    let fzero = s0
+        .create(CreateReq {
+            parent: qtail,
+            name: "fzero.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1407,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let fz_ino = fzero.inode_id;
+    let mut fz_open: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", fz_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    fz_open.crashed_writer_pending_trim = true;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_ino_key(b"O/", fz_ino),
+            &zulufs_common::encode_compact(&fz_open).unwrap(),
+        )
+        .await
+        .unwrap();
+    s0.open_file(OpenFileReq {
+        inode_id: fz_ino,
+        session_id: 1407,
+        handle_id: 2,
+        write: true,
+        trunc: true,
+        callback_endpoint: None,
+        expected_size: None,
+    })
+    .await
+    .unwrap();
+    let fz_open_after: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", fz_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !fz_open_after.crashed_writer_pending_trim,
+        "OpenWrite(trunc=true) must clear crashed_writer_pending_trim even at size=0, reserved=0"
+    );
+
+    cb_tcp14.shutdown();
+    srv.shutdown().await;
+}
+
+/// Cycle 14 security regression (`PRRT_kwDOWc4Yj87Keqtd`, `ADR-0015`):
+/// 1. Unauthenticated `NsPruneOutboxDedup` and `NsApplyOutboxOp` frames are rejected with `PermissionDenied`.
+/// 2. `NsPruneOutboxDedup` signed with `OperatorAdmin` role or wrong `ClusterNode` secret is rejected.
+/// 3. Replaying a valid `ClusterNode`-signed `NsPruneOutboxDedup` frame (same nonce) is rejected.
+/// 4. Authenticated `NsPruneOutboxDedup` with `u64::MAX` watermarks is rejected with `InvalidArgument`.
+/// 5. Authenticated `NsPruneOutboxDedup` with `MAX_SCOPED_OP_SEQ` is clamped strictly to receiver-observed
+///    `(max_seen_outbox_seq, max_seen_saga_seq)`, so subsequent cross-shard `link()` (`IncrementNlink`)
+///    still executes (`nlink == 2`) and unlinking the original preserves the surviving link (`nlink == 1`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regression() {
+    use bytes::Bytes;
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, ControlAuthRole, CreateReq, CrossShardOutboxItem,
+        CrossShardOutboxOp, GetattrReq, LinkReq, MkdirReq, OutboxAckWatermark, PreShardDirReq,
+        PruneOutboxDedupReq, RpcOpCode, UnlinkReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING,
+        WireFrameHeader, ZulufsError, current_wall_ms, random_auth_nonce,
+        seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_transport::TcpTransport;
+
+    const MAX_SCOPED_OP_SEQ: u64 = 0x0000_7FFF_FFFF_FFFF;
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let ep = srv.endpoint().clone();
+    let node_secret = srv.auth_config().node_secret;
+    let admin_secret = srv.auth_config().admin_secret;
+    let raw_tcp = TcpTransport::new();
+
+    let send_raw = |op: RpcOpCode, target_shard: HomeShardId, flags: u32, payload: Bytes| {
+        let raw_tcp = Arc::clone(&raw_tcp);
+        let ep = ep.clone();
+        async move {
+            let hdr = WireFrameHeader::new(
+                op as u16,
+                flags | WIRE_FLAG_MUTATING,
+                raw_tcp.next_request_id(),
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                payload.len() as u32,
+                0,
+            )
+            .with_target_shard(target_shard);
+            raw_tcp
+                .call_rpc_frame(&ep, hdr, payload, Duration::from_secs(5))
+                .await
+        }
+    };
+
+    // 1. Unauthenticated NsPruneOutboxDedup with u64::MAX is rejected and leaves VW/ empty.
+    let huge_prune = zulufs_common::encode_compact(&PruneOutboxDedupReq {
+        watermark: OutboxAckWatermark {
+            sender_shard: HomeShardId(1),
+            acked_outbox_seq: u64::MAX,
+            acked_saga_seq: u64::MAX,
+        },
+    })
+    .unwrap();
+    let err_unauth = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        0,
+        Bytes::from(huge_prune.clone()),
+    )
+    .await
+    .expect_err("unauthenticated NsPruneOutboxDedup must be rejected");
+    assert!(matches!(err_unauth, ZulufsError::PermissionDenied(_)));
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_shard_watermark_key(HomeShardId(1)),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. OperatorAdmin role and wrong ClusterNode secret are rejected.
+    let admin_env = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::NsPruneOutboxDedup as u16,
+        current_wall_ms(),
+        random_auth_nonce(),
+        &huge_prune,
+    );
+    let err_admin = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(admin_env),
+    )
+    .await
+    .expect_err("OperatorAdmin must be rejected for NsPruneOutboxDedup");
+    assert!(matches!(err_admin, ZulufsError::PermissionDenied(_)));
+
+    let wrong_secret = [0xABu8; 32];
+    let wrong_env = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::ClusterNode,
+        &wrong_secret,
+        RpcOpCode::NsPruneOutboxDedup as u16,
+        current_wall_ms(),
+        random_auth_nonce(),
+        &huge_prune,
+    );
+    let err_wrong = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(wrong_env),
+    )
+    .await
+    .expect_err("wrong ClusterNode secret must be rejected for NsPruneOutboxDedup");
+    assert!(matches!(err_wrong, ZulufsError::PermissionDenied(_)));
+
+    // 3. Replaying a valid ClusterNode-signed NsPruneOutboxDedup frame is rejected.
+    let bounded_prune = zulufs_common::encode_compact(&PruneOutboxDedupReq {
+        watermark: OutboxAckWatermark {
+            sender_shard: HomeShardId(1),
+            acked_outbox_seq: MAX_SCOPED_OP_SEQ,
+            acked_saga_seq: MAX_SCOPED_OP_SEQ,
+        },
+    })
+    .unwrap();
+    let replay_nonce = random_auth_nonce();
+    let valid_env = Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::NsPruneOutboxDedup as u16,
+        current_wall_ms(),
+        replay_nonce,
+        &bounded_prune,
+    ));
+    let _ = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        valid_env.clone(),
+    )
+    .await
+    .expect("valid ClusterNode-signed NsPruneOutboxDedup must succeed");
+    let err_replay = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        valid_env,
+    )
+    .await
+    .expect_err("replayed ClusterNode auth nonce must be rejected");
+    assert!(matches!(err_replay, ZulufsError::PermissionDenied(_)));
+
+    // 4. Unauthenticated NsApplyOutboxOp carrying u64::MAX watermark is rejected.
+    let spoof_outbox = zulufs_common::encode_compact(&ApplyOutboxOpReq {
+        item: CrossShardOutboxItem {
+            op_id: (1u64 << 48) | 1,
+            target_shard: HomeShardId(0),
+            op: CrossShardOutboxOp::DecrementNlink {
+                inode_id: InodeId::ROOT,
+                quota_root_ino: None,
+            },
+        },
+        sender_acked_watermark: Some(OutboxAckWatermark {
+            sender_shard: HomeShardId(1),
+            acked_outbox_seq: u64::MAX,
+            acked_saga_seq: u64::MAX,
+        }),
+    })
+    .unwrap();
+    let err_outbox = send_raw(
+        RpcOpCode::NsApplyOutboxOp,
+        HomeShardId(0),
+        0,
+        Bytes::from(spoof_outbox),
+    )
+    .await
+    .expect_err("unauthenticated NsApplyOutboxOp must be rejected");
+    assert!(matches!(err_outbox, ZulufsError::PermissionDenied(_)));
+
+    // 5. Authenticated NsPruneOutboxDedup with u64::MAX is rejected with InvalidArgument.
+    let huge_signed = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::NsPruneOutboxDedup as u16,
+        current_wall_ms(),
+        random_auth_nonce(),
+        &huge_prune,
+    );
+    let err_huge = send_raw(
+        RpcOpCode::NsPruneOutboxDedup,
+        HomeShardId(0),
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(huge_signed),
+    )
+    .await
+    .expect_err("u64::MAX outbox watermark must be rejected even with ClusterNode auth");
+    assert!(matches!(err_huge, ZulufsError::InvalidArgument(_)));
+
+    // 6. Verify step 3's MAX_SCOPED_OP_SEQ prune was clamped to max_seen=(0, 0), so a subsequent
+    //    cross-shard hard link still executes IncrementNlink (nlink == 2) and survives unlink!
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_shard_watermark_key(HomeShardId(1)),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "MAX_SCOPED_OP_SEQ prune before any seen ops must not advance VW/"
+    );
+    let sdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c14_sec_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sdir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let src_name = find_name_for_half("c14_sec_src", false, 0);
+    let lnk_name = find_name_for_half("c14_sec_lnk", true, 0);
+    let src = s0
+        .create(CreateReq {
+            parent: sdir,
+            name: src_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1410,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: src.inode_id,
+        session_id: 1410,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: src.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: src.inode_id,
+        new_parent: sdir,
+        new_name: lnk_name,
+    })
+    .await
+    .unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: src.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .nlink,
+        2,
+        "cross-shard IncrementNlink must execute instead of being skipped by spoofed/clamped watermark"
+    );
+    s0.unlink(UnlinkReq {
+        parent: sdir,
+        name: src_name,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: src.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .nlink,
+        1,
+        "unlinking original name must leave hard-linked inode live with nlink == 1"
+    );
+
+    raw_tcp.shutdown();
     srv.shutdown().await;
 }

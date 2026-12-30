@@ -2397,3 +2397,253 @@ async fn cycle13_heartbeat_v2_fencing_guards_stale_responses_and_legacy_fallback
     session.shutdown();
     tcp.shutdown();
 }
+
+/// Cycle 14 client regression:
+/// 1. Legacy `NsSessionHeartbeat` fallback preserves active client quota fences and keeps
+///    `dirty_size_reported == false` on fenced inodes while still marking healthy siblings reported.
+/// 2. Unsolicited `FencedInodeNotice` for an unreported inode does NOT fence it.
+/// 3. Same-chunk `fsync` on a fenced inode (`reserved_upper_bound == 1`, `size < 64 MiB`) does NOT
+///    clear the client fence.
+/// 4. `CheckpointWriter::flush_chain` hitting `QuotaExceeded` keeps `persisted_size == max_end`,
+///    `dirty_size_reported == false`, and `is_quota_fenced(ino) == true` until `abort()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_preserves_trim() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zulufs_common::{
+        FencedInodeNotice, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp,
+        SessionHeartbeatV2Resp,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    #[derive(Clone, Copy)]
+    enum HbMode14 {
+        LegacyOnly,
+        UnsolicitedFence(InodeId, u32),
+    }
+
+    struct HbMock14 {
+        mode: parking_lot::Mutex<HbMode14>,
+        v2_hits: AtomicUsize,
+        legacy_hits: AtomicUsize,
+    }
+    impl RpcHandler for HbMock14 {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let mode = *self.mode.lock();
+            Box::pin(async move {
+                match RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(RpcOpCode::PlacementGetShardMap) => zulufs_common::encode_compact_bytes(
+                        &zulufs_common::PlacementGetShardMapResp {
+                            shard_routes: std::collections::BTreeMap::new(),
+                        },
+                    ),
+                    Some(RpcOpCode::NsSessionHeartbeatV2) => {
+                        self.v2_hits.fetch_add(1, Ordering::AcqRel);
+                        let req: SessionHeartbeatReq = zulufs_common::decode_compact(&payload)?;
+                        match mode {
+                            HbMode14::LegacyOnly => {
+                                Err(ZulufsError::InvalidArgument("unknown op_code 833".into()))
+                            }
+                            HbMode14::UnsolicitedFence(ino, tseq) => {
+                                zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                                    heartbeat_seq: req.heartbeat_seq,
+                                    fenced_inodes: vec![FencedInodeNotice {
+                                        inode_id: ino,
+                                        truncate_seq: tseq,
+                                    }],
+                                })
+                            }
+                        }
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeat) => {
+                        self.legacy_hits.fetch_add(1, Ordering::AcqRel);
+                        let req: SessionHeartbeatReq = zulufs_common::decode_compact(&payload)?;
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
+                            heartbeat_seq: req.heartbeat_seq,
+                        })
+                    }
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected HbMock14 op {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    let fenced_ino = InodeId::new(HomeShardId(0), 601).unwrap();
+    let healthy_ino = InodeId::new(HomeShardId(0), 602).unwrap();
+    let mock = Arc::new(HbMock14 {
+        mode: parking_lot::Mutex::new(HbMode14::LegacyOnly),
+        v2_hits: AtomicUsize::new(0),
+        legacy_hits: AtomicUsize::new(0),
+    });
+    let tcp = TcpTransport::new();
+    let ep = tcp
+        .bind_and_serve("127.0.0.1:0", mock.clone(), None)
+        .await
+        .unwrap();
+    let router = zulufs_client::RouterCache::new(
+        zulufs_transport::DualModeTransport::tcp_only(
+            TcpTransport::new(),
+            zulufs_transport::DualModeConfig::default(),
+        ),
+        vec![ep],
+    );
+    let session = zulufs_client::SessionAgent::start(router, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mk_state = |ino: InodeId, size: u64, dirty_reported: bool| zulufs_client::LocalInodeState {
+        attr: zulufs_common::InodeAttr {
+            inode_id: ino,
+            file_type: zulufs_common::FileType::Regular,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            size,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+            data_generation: 1,
+            truncate_seq: 0,
+            pending_zero_offset: None,
+            stripe_seed: zulufs_common::StripeSeed::default(),
+            has_stripe_overrides: false,
+            symlink_target: None,
+            quota_root_ino: None,
+            alloc_map: zulufs_common::ChunkAllocMap::Dense { chunk_count: 1 },
+        },
+        truncate_fence: zulufs_common::InodeTruncateFence::default(),
+        write_mode: zulufs_common::WriteBufferMode::DirectUnbuffered,
+        buffered_small: None,
+        persisted_size: size,
+        dirty_size_reported: dirty_reported,
+        open_handles: 1,
+        writer_handles: 1,
+    };
+
+    // 1. Legacy fallback preserves active fence & dirty_size_reported=false, while healthy sibling commits.
+    session.upsert_inode_state(mk_state(fenced_ino, 4096, false));
+    session.upsert_inode_state(mk_state(healthy_ino, 4096, false));
+    session.mark_quota_fenced(fenced_ino);
+    session
+        .send_heartbeat_to_shard(HomeShardId(0))
+        .await
+        .unwrap();
+    assert!(mock.v2_hits.load(Ordering::Acquire) >= 1);
+    assert!(mock.legacy_hits.load(Ordering::Acquire) >= 1);
+    assert!(
+        session.is_quota_fenced(fenced_ino),
+        "legacy heartbeat fallback must never clear an active quota fence"
+    );
+    assert!(
+        !session
+            .get_inode_state(fenced_ino)
+            .unwrap()
+            .dirty_size_reported,
+        "legacy heartbeat fallback must keep dirty_size_reported=false on fenced inode"
+    );
+    assert!(
+        session
+            .get_inode_state(healthy_ino)
+            .unwrap()
+            .dirty_size_reported,
+        "legacy heartbeat fallback must still mark unfenced sibling dirty_size_reported=true"
+    );
+
+    // 2. Unsolicited FencedInodeNotice for an inode not included in reported_sizes is ignored.
+    session.clear_quota_fenced(healthy_ino);
+    *mock.mode.lock() = HbMode14::UnsolicitedFence(healthy_ino, 0);
+    session
+        .send_heartbeat_to_shard(HomeShardId(0))
+        .await
+        .unwrap();
+    assert!(
+        !session.is_quota_fenced(healthy_ino),
+        "unsolicited FencedInodeNotice for unreported inode must not fence it"
+    );
+
+    session.shutdown();
+    tcp.shutdown();
+
+    // 3 & 4. Real cluster: same-chunk fsync keeps fence, and CheckpointWriter QuotaExceeded retains dirty size.
+    let cluster = EdquotE2eCluster::start_with_options(5_000, 0).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_secs(60);
+    let client = ZulufsClient::connect(cfg).await.unwrap();
+
+    let qdir = client
+        .mkdir(InodeId::ROOT, "c14_same_chunk_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 512 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+
+    // Same-chunk fsync on a fenced inode (size = 4 KiB, chunk 0 reserved = 64 MiB) must not clear fence.
+    let (fh_f, f_attr) = client
+        .create(qdir, "fenced.bin", 0o644, None)
+        .await
+        .unwrap();
+    client.pwrite(&fh_f, 0, &vec![0x42; 4096]).await.unwrap();
+    let synced = client.fsync(&fh_f).await.unwrap();
+    assert_eq!(synced.size, 4096);
+    client.session().mark_quota_fenced(f_attr.inode_id);
+    let synced2 = client.fsync(&fh_f).await.unwrap();
+    assert_eq!(synced2.size, 4096);
+    assert!(
+        client.session().is_quota_fenced(f_attr.inode_id),
+        "same-chunk fsync with partial chunk tail (< 64 MiB) must not clear client quota fence"
+    );
+    client.close(&fh_f).await.unwrap();
+
+    // CheckpointWriter::flush_chain QuotaExceeded keeps persisted_size == max_end, dirty_size_reported == false, and fenced.
+    let mut cw = client
+        .create_checkpoint_writer(
+            qdir,
+            "over_same_chunk.pt.tmp",
+            0o644,
+            Some(SUBBLOCK_SIZE_BYTES as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw_ino = cw.inode_id();
+    cw.write(&vec![0x55; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+    let flush_err = cw
+        .flush_chain()
+        .await
+        .expect_err("flush_chain exceeding 512 KiB quota must fail with EDQUOT");
+    assert_eq!(flush_err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(
+        client.session().is_quota_fenced(cw_ino),
+        "flush_chain QuotaExceeded must fence CheckpointWriter inode"
+    );
+    let cw_st = client.session().get_inode_state(cw_ino).unwrap();
+    assert_eq!(
+        cw_st.persisted_size, SUBBLOCK_SIZE_BYTES as u64,
+        "flush_chain QuotaExceeded must NOT roll back persisted_size"
+    );
+    assert!(
+        !cw_st.dirty_size_reported,
+        "flush_chain QuotaExceeded must keep dirty_size_reported=false so heartbeat sets crashed_writer_pending_trim"
+    );
+    cw.abort().await.unwrap();
+    assert!(client.session().get_inode_state(cw_ino).is_none());
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

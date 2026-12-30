@@ -6807,7 +6807,7 @@ mod tests {
         .unwrap();
         let s2_ep = s2.endpoint().as_str().to_owned();
 
-        let make_ct = |table_epoch: u64, chain_epoch: u64| {
+        let make_ct = |table_epoch: u64, chain_epoch: u64, s1_ep: &str| {
             let mut chains = BTreeMap::new();
             chains.insert(
                 ChainId(1),
@@ -6827,7 +6827,7 @@ mod tests {
                     target_id: TargetId(1),
                     host_id: zulufs_common::HostId(1),
                     rack_id: RackId(1),
-                    endpoint: "127.0.0.1:1".into(),
+                    endpoint: s1_ep.to_owned(),
                     state: zulufs_common::TargetState::HealthyActive,
                     capacity_bytes: 1024 * 1024,
                     free_bytes: 1024 * 1024,
@@ -6857,6 +6857,7 @@ mod tests {
 
         struct EpochLagMeta {
             target_keys: Arc<Mutex<HashMap<TargetId, [u8; 32]>>>,
+            t1_endpoint: Arc<Mutex<String>>,
             polls: Arc<AtomicUsize>,
             stale: ChainTable,
             fresh: ChainTable,
@@ -6868,9 +6869,18 @@ mod tests {
                 payload: Bytes,
             ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
                 let target_keys = Arc::clone(&self.target_keys);
+                let t1_endpoint = Arc::clone(&self.t1_endpoint);
+                let t1_endpoint_reg = Arc::clone(&self.t1_endpoint);
                 let polls = Arc::clone(&self.polls);
                 let stale = self.stale.clone();
                 let fresh = self.fresh.clone();
+                let patch_t1 = move |mut ct: ChainTable| {
+                    let ep = t1_endpoint.lock().clone();
+                    if let Some(ti) = ct.targets.get_mut(&TargetId(1)) {
+                        ti.endpoint = ep;
+                    }
+                    ct
+                };
                 Box::pin(async move {
                     let op = RpcOpCode::from_u16(ctx.header.op_code)
                         .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
@@ -6887,8 +6897,11 @@ mod tests {
                                 &req.endpoint,
                             );
                             target_keys.lock().insert(req.target_id, key);
+                            if req.target_id == TargetId(1) {
+                                *t1_endpoint_reg.lock() = req.endpoint.clone();
+                            }
                             let raw = zulufs_common::encode_compact(&RegisterTargetResp {
-                                chain_table: stale,
+                                chain_table: patch_t1(stale),
                                 active_alloc_view_id: 1,
                             })?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
@@ -6904,7 +6917,7 @@ mod tests {
                             let key = *target_keys.lock().get(&req.target_id).unwrap();
                             let raw = zulufs_common::encode_compact(&TargetHeartbeatResp {
                                 heartbeat_seq: req.heartbeat_seq,
-                                chain_table: stale,
+                                chain_table: patch_t1(stale),
                                 active_alloc_view_id: 1,
                                 lease_renewed: true,
                                 coordinator_grace_ms: 1500,
@@ -6922,7 +6935,11 @@ mod tests {
                                 zulufs_common::decode_compact(inner)?;
                             let key = *target_keys.lock().get(&req.target_id).unwrap();
                             let n = polls.fetch_add(1, Ordering::AcqRel);
-                            let ct = if n == 0 { stale } else { fresh };
+                            let ct = if n == 0 {
+                                patch_t1(stale)
+                            } else {
+                                patch_t1(fresh)
+                            };
                             let raw = zulufs_common::encode_compact(
                                 &zulufs_common::PollHealingTasksResp {
                                     tasks: Vec::new(),
@@ -6947,6 +6964,7 @@ mod tests {
         }
 
         let target_keys = Arc::new(Mutex::new(HashMap::new()));
+        let t1_endpoint = Arc::new(Mutex::new("127.0.0.1:1".to_owned()));
         let polls_ref = Arc::new(AtomicUsize::new(0));
         let meta_tcp = TcpTransport::new();
         let meta_ep = meta_tcp
@@ -6954,9 +6972,10 @@ mod tests {
                 "127.0.0.1:0",
                 Arc::new(EpochLagMeta {
                     target_keys,
+                    t1_endpoint,
                     polls: Arc::clone(&polls_ref),
-                    stale: make_ct(10, 2),
-                    fresh: make_ct(12, 3),
+                    stale: make_ct(10, 2, "127.0.0.1:1"),
+                    fresh: make_ct(12, 3, "127.0.0.1:1"),
                 }),
                 None,
             )
@@ -6983,7 +7002,7 @@ mod tests {
         .unwrap();
 
         // Install T2's lease at table_epoch=12, chain_epoch=3 (serving_since=3) right before scrub.
-        s2.set_test_lease_and_table(make_ct(12, 3));
+        s2.set_test_lease_and_table(make_ct(12, 3, s1.endpoint().as_str()));
 
         let report = s1.run_scrubber_pass(Duration::ZERO).await.unwrap();
         assert!(report.bitmap_report.is_consistent());

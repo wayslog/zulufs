@@ -2350,6 +2350,7 @@ pub struct PendingRecalledDelta {
     pub net_unlimited_bytes: i64,
     pub net_unlimited_inodes: i64,
     pub refunded_grant_ids: Vec<u64>,
+    pub recall_seq: u64,
 }
 
 /// Recalls idle `Quota Grant` allowance from a remote `Namespace Group` when root headroom `< 10%`
@@ -2376,6 +2377,7 @@ pub struct RecallQuotaGrantResp {
     pub net_unlimited_inodes: i64,
     pub pending_recalls: Vec<PendingRecalledDelta>,
     pub flushed_outbox_items: u64,
+    pub response_seq: u64,
 }
 
 /// Queries a remote shard's local `Quota Grant` status for exact multi-shard `get_dir_quota` (`0x033B`).

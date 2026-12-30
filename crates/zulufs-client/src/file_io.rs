@@ -357,6 +357,12 @@ pub(crate) async fn flush_local_small_buffer_locked(
                     },
                 )
                 .await?;
+            if !res.alloc_map.is_allocated(0) {
+                return Err(ZulufsError::Codec(format!(
+                    "NsReserveChunks response omitted requested chunk 0 for {:?}",
+                    inode_id
+                )));
+            }
             attr.alloc_map = res.alloc_map;
         }
         write_chunk_with_enospc_fallback(router, pool, &mut attr, &mut fence, 0, 0, &buf).await?;

@@ -734,7 +734,7 @@ impl SessionAgent {
             callback_endpoint: cb_ep,
             reported_sizes,
         };
-        let resp: SessionHeartbeatV2Resp = match self
+        let (resp, used_v2): (SessionHeartbeatV2Resp, bool) = match self
             .router
             .call_meta_shard::<_, SessionHeartbeatV2Resp>(
                 shard,
@@ -744,16 +744,19 @@ impl SessionAgent {
             )
             .await
         {
-            Ok(v2) => v2,
+            Ok(v2) => (v2, true),
             Err(ZulufsError::UnsupportedOperation(_)) => {
                 let legacy: SessionHeartbeatResp = self
                     .router
                     .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
                     .await?;
-                SessionHeartbeatV2Resp {
-                    heartbeat_seq: legacy.heartbeat_seq,
-                    fenced_inodes: Vec::new(),
-                }
+                (
+                    SessionHeartbeatV2Resp {
+                        heartbeat_seq: legacy.heartbeat_seq,
+                        fenced_inodes: Vec::new(),
+                    },
+                    false,
+                )
             }
             Err(ZulufsError::InvalidArgument(ref msg))
                 if msg.contains("unknown op_code")
@@ -763,10 +766,13 @@ impl SessionAgent {
                     .router
                     .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
                     .await?;
-                SessionHeartbeatV2Resp {
-                    heartbeat_seq: legacy.heartbeat_seq,
-                    fenced_inodes: Vec::new(),
-                }
+                (
+                    SessionHeartbeatV2Resp {
+                        heartbeat_seq: legacy.heartbeat_seq,
+                        fenced_inodes: Vec::new(),
+                    },
+                    false,
+                )
             }
             Err(e) => return Err(e),
         };
@@ -779,31 +785,36 @@ impl SessionAgent {
                     ClientSessionLeaseAnchor::with_defaults(self.session_id, t_send),
                 );
             }
-            let fenced_map: HashMap<InodeId, u32> = resp
-                .fenced_inodes
-                .into_iter()
-                .map(|n| (n.inode_id, n.truncate_seq))
-                .collect();
+            let fenced_map: HashMap<InodeId, u32> = if used_v2 {
+                resp.fenced_inodes
+                    .into_iter()
+                    .map(|n| (n.inode_id, n.truncate_seq))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let snap_gen_by_ino: HashMap<InodeId, u64> = reported_snapshots
                 .iter()
                 .map(|(r, g)| (r.inode_id, *g))
                 .collect();
             let mut map = self.inodes.lock();
             let mut fences = self.quota_fences.lock();
-            for (&ino, &fenced_seq) in &fenced_map {
-                let gen_matches = snap_gen_by_ino
-                    .get(&ino)
-                    .is_none_or(|&sg| fences.open_gen.get(&ino).copied().unwrap_or(0) == sg);
-                if gen_matches
-                    && map.get(&ino).is_some_and(|st| {
-                        st.writer_handles > 0 && st.attr.truncate_seq == fenced_seq
-                    })
-                {
-                    fences.fenced.insert(ino);
+            if used_v2 {
+                for (&ino, &fenced_seq) in &fenced_map {
+                    let gen_matches = snap_gen_by_ino
+                        .get(&ino)
+                        .is_some_and(|&sg| fences.open_gen.get(&ino).copied().unwrap_or(0) == sg);
+                    if gen_matches
+                        && map.get(&ino).is_some_and(|st| {
+                            st.writer_handles > 0 && st.attr.truncate_seq == fenced_seq
+                        })
+                    {
+                        fences.fenced.insert(ino);
+                    }
                 }
             }
             for (r, snap_gen) in reported_snapshots {
-                if fenced_map.contains_key(&r.inode_id) {
+                if used_v2 && fenced_map.contains_key(&r.inode_id) {
                     continue;
                 }
                 if let Some(st) = map.get_mut(&r.inode_id)
@@ -811,8 +822,12 @@ impl SessionAgent {
                     && st.persisted_size == r.size
                     && st.attr.truncate_seq == r.observed_truncate_seq
                 {
-                    fences.fenced.remove(&r.inode_id);
-                    st.dirty_size_reported = true;
+                    if used_v2 {
+                        fences.fenced.remove(&r.inode_id);
+                        st.dirty_size_reported = true;
+                    } else if !fences.fenced.contains(&r.inode_id) {
+                        st.dirty_size_reported = true;
+                    }
                 }
             }
         }

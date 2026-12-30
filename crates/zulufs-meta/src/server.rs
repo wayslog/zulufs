@@ -248,13 +248,14 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             let n_raft = Raft::new(config.node_id, Arc::clone(&raft_cfg), n_net, n_log, n_sm)
                 .await
                 .map_err(|e| ZulufsError::Kv(format!("NamespaceGroup Raft::new failed: {e}")))?;
-            let ns = NamespaceService::new(
+            let ns = NamespaceService::new_with_auth(
                 n_raft,
                 Arc::clone(&kv),
                 n_cfs,
                 n_fsm,
                 Arc::clone(&transport),
                 Arc::clone(&placement),
+                config.auth.node_secret,
             );
             gid_to_shard.insert(ns_gid, shard_id);
             shards.insert(shard_id, ns);
@@ -269,6 +270,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             default_shard,
             auth: config.auth.clone(),
             dedup: Arc::new(RpcDedupCache::new(4096)),
+            ns_cluster_nonces: parking_lot::Mutex::new(std::collections::HashMap::new()),
         });
         let endpoint = tcp.bind_and_serve(&config.bind_addr, handler, None).await?;
 
@@ -457,6 +459,27 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
     }
 }
 
+pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
+    matches!(
+        op,
+        RpcOpCode::NsFreezeSubrange
+            | RpcOpCode::NsInstallPartitionEntries
+            | RpcOpCode::NsCommitPartitionSplit
+            | RpcOpCode::NsConfirmPartitionSplit
+            | RpcOpCode::NsApplyOutboxOp
+            | RpcOpCode::NsFreezeEmptyPartition
+            | RpcOpCode::NsUnfreezePartition
+            | RpcOpCode::NsCrossShardRenameCommit
+            | RpcOpCode::NsSyncDirOwnerMode
+            | RpcOpCode::NsPruneOutboxDedup
+            | RpcOpCode::NsAcquireQuotaGrant
+            | RpcOpCode::NsRecallQuotaGrant
+            | RpcOpCode::NsGetQuotaGrantStatus
+            | RpcOpCode::NsListQuotaTrash
+            | RpcOpCode::NsDirRenameLock
+    )
+}
+
 struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     node_id: u64,
     placement: Arc<PlacementService>,
@@ -465,6 +488,7 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     default_shard: HomeShardId,
     auth: MetaAuthConfig,
     dedup: Arc<RpcDedupCache>,
+    ns_cluster_nonces: parking_lot::Mutex<std::collections::HashMap<[u8; 16], u64>>,
 }
 
 struct VerifiedAuth {
@@ -577,30 +601,32 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         payload: Bytes,
     ) -> Result<VerifiedAuth> {
         let has_env = (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0;
-        let requires_auth = matches!(
-            op,
-            RpcOpCode::RaftAppendEntries
-                | RpcOpCode::RaftVote
-                | RpcOpCode::RaftInstallSnapshot
-                | RpcOpCode::PlacementRegisterTarget
-                | RpcOpCode::PlacementTargetHeartbeat
-                | RpcOpCode::PlacementBeginTailLearnerSync
-                | RpcOpCode::PlacementPromoteTailLearner
-                | RpcOpCode::PlacementDecommissionTarget
-                | RpcOpCode::PlacementReportHealthAndWitness
-                | RpcOpCode::PlacementReportFatalIo
-                | RpcOpCode::PlacementTryPivotRebuild
-                | RpcOpCode::PlacementCompleteProbation
-                | RpcOpCode::PlacementDetachTailLearner
-                | RpcOpCode::PlacementRegisterShard
-                | RpcOpCode::PlacementPollHealingTasks
-                | RpcOpCode::PlacementStartTargetDrain
-                | RpcOpCode::PlacementCancelTargetDrain
-                | RpcOpCode::PlacementGetDrainStatus
-                | RpcOpCode::PlacementGetClusterStatus
-                | RpcOpCode::PlacementEnrollTarget
-                | RpcOpCode::PlacementVerifyRetirementFence
-        );
+        let is_cluster_ns = is_cluster_node_ns_rpc(op);
+        let requires_auth = is_cluster_ns
+            || matches!(
+                op,
+                RpcOpCode::RaftAppendEntries
+                    | RpcOpCode::RaftVote
+                    | RpcOpCode::RaftInstallSnapshot
+                    | RpcOpCode::PlacementRegisterTarget
+                    | RpcOpCode::PlacementTargetHeartbeat
+                    | RpcOpCode::PlacementBeginTailLearnerSync
+                    | RpcOpCode::PlacementPromoteTailLearner
+                    | RpcOpCode::PlacementDecommissionTarget
+                    | RpcOpCode::PlacementReportHealthAndWitness
+                    | RpcOpCode::PlacementReportFatalIo
+                    | RpcOpCode::PlacementTryPivotRebuild
+                    | RpcOpCode::PlacementCompleteProbation
+                    | RpcOpCode::PlacementDetachTailLearner
+                    | RpcOpCode::PlacementRegisterShard
+                    | RpcOpCode::PlacementPollHealingTasks
+                    | RpcOpCode::PlacementStartTargetDrain
+                    | RpcOpCode::PlacementCancelTargetDrain
+                    | RpcOpCode::PlacementGetDrainStatus
+                    | RpcOpCode::PlacementGetClusterStatus
+                    | RpcOpCode::PlacementEnrollTarget
+                    | RpcOpCode::PlacementVerifyRetirementFence
+            );
 
         if !requires_auth && !has_env {
             return Ok(VerifiedAuth {
@@ -621,7 +647,10 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             op,
             RpcOpCode::RaftAppendEntries | RpcOpCode::RaftVote | RpcOpCode::RaftInstallSnapshot
         );
-        if !is_raft && payload.len() > MAX_CONTROL_AUTH_FRAME_BYTES {
+        if !is_raft
+            && op != RpcOpCode::NsInstallPartitionEntries
+            && payload.len() > MAX_CONTROL_AUTH_FRAME_BYTES
+        {
             return Err(ZulufsError::InvalidArgument(format!(
                 "authenticated control-plane RPC {op:?} payload ({} bytes) exceeds {} byte limit",
                 payload.len(),
@@ -701,6 +730,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     RpcOpCode::RaftAppendEntries
                     | RpcOpCode::RaftVote
                     | RpcOpCode::RaftInstallSnapshot => match role {
+                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
+                        _ => Err(ZulufsError::PermissionDenied(format!(
+                            "{op:?} requires ClusterNode authorization"
+                        ))),
+                    },
+                    op if is_cluster_node_ns_rpc(op) => match role {
                         ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(format!(
                             "{op:?} requires ClusterNode authorization"
@@ -979,7 +1014,19 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         let exp_wall = ts_ms
             .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
-        let auth_nonce = (!is_raft).then_some((scope, nonce, exp_wall));
+        if is_cluster_ns {
+            let mut nonces = self.ns_cluster_nonces.lock();
+            if nonces.len() >= 4096 {
+                nonces.retain(|_, exp| *exp > now_ms);
+            }
+            if nonces.get(&nonce).is_some_and(|&exp| exp > now_ms) {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "{op:?} rejected replayed ClusterNode auth nonce"
+                )));
+            }
+            nonces.insert(nonce, exp_wall);
+        }
+        let auth_nonce = (!is_raft && !is_cluster_ns).then_some((scope, nonce, exp_wall));
         let peer_resp_seal = is_raft.then_some((self.auth.node_secret, self.node_id, nonce));
         let target_resp_seal = resolved_target_seal.map(|(k, tid)| (k, tid, nonce));
         let admin_resp_seal = (!is_raft && target_resp_seal.is_none()).then_some((

@@ -147,6 +147,12 @@ fn stage_deferred_task<B: KvWriteBatch>(
     Ok(())
 }
 
+#[inline]
+fn reserved_bytes_fully_charged(attr: &InodeAttr) -> bool {
+    u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(CHUNK_SIZE_BYTES as u64)
+        <= attr.size
+}
+
 /// Applies an `O(1)` shrink or expand on `attr` (`0` foreground storage RPCs, `ADR-0009`),
 /// trimming `alloc_map` on shrink, preserving `pending_zero_offset` across expand, and staging
 /// async `Graveyard` `DeleteChunkIfSeqLt` + boundary `TruncateBoundaryChunk` tasks.
@@ -1113,7 +1119,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             let mut updated_fence = None;
             let mut _open_st_dirty = false;
-            if trunc && (attr.size > 0 || attr.alloc_map.reserved_upper_bound() > 0) {
+            if trunc
+                && (attr.size > 0
+                    || attr.alloc_map.reserved_upper_bound() > 0
+                    || open_st.crashed_writer_pending_trim)
+            {
                 updated_fence = Some(
                     apply_truncate_inner(
                         fsm,
@@ -1733,7 +1743,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     attr.ctime_ns = now_ns;
                     fsm.stage_inode(cfs, batch, &attr)?;
                 }
-                if attr.alloc_map.reserved_upper_bound() <= aligned_chunks_ceil(attr.size) {
+                if reserved_bytes_fully_charged(&attr) {
                     let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
                     if open_st.crashed_writer_pending_trim {
                         open_st.crashed_writer_pending_trim = false;
@@ -1810,44 +1820,72 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && rep.observed_truncate_seq == attr.truncate_seq
                 {
                     if rep.size > attr.size {
-                        let delta = checked_quota_size_increase(attr.size, rep.size)?;
-                        match check_and_charge_quota_cached(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            &mut quota_cache,
-                            attr.quota_root_ino,
-                            delta,
-                            0,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                attr.size = rep.size;
-                                attr.mtime_ns = now_ns;
-                                fsm.stage_inode(cfs, batch, attr)?;
-                                any_updated = true;
-                                let mut open_st =
-                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
-                                if open_st.crashed_writer_pending_trim {
-                                    if attr.alloc_map.reserved_upper_bound()
-                                        <= aligned_chunks_ceil(attr.size)
-                                    {
-                                        open_st.crashed_writer_pending_trim = false;
-                                        fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
-                                        fenced_inodes.retain(|n| n.inode_id != rep.inode_id);
-                                    } else {
+                        match checked_quota_size_increase(attr.size, rep.size) {
+                            Ok(delta) => {
+                                match check_and_charge_quota_cached(
+                                    fsm,
+                                    kv,
+                                    cfs,
+                                    batch,
+                                    &mut counters,
+                                    &mut quota_cache,
+                                    attr.quota_root_ino,
+                                    delta,
+                                    0,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        attr.size = rep.size;
+                                        attr.mtime_ns = now_ns;
+                                        fsm.stage_inode(cfs, batch, attr)?;
+                                        any_updated = true;
+                                        let mut open_st =
+                                            fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                        if open_st.crashed_writer_pending_trim {
+                                            if reserved_bytes_fully_charged(attr) {
+                                                open_st.crashed_writer_pending_trim = false;
+                                                fsm.stage_open_state(
+                                                    cfs,
+                                                    batch,
+                                                    rep.inode_id,
+                                                    &open_st,
+                                                )?;
+                                                fenced_inodes
+                                                    .retain(|n| n.inode_id != rep.inode_id);
+                                            } else {
+                                                upsert_fence_notice(
+                                                    &mut fenced_inodes,
+                                                    rep.inode_id,
+                                                    attr.truncate_seq,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                                        let mut open_st =
+                                            fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                        if open_st.total_writer_handles() > 0
+                                            && !open_st.crashed_writer_pending_trim
+                                        {
+                                            open_st.crashed_writer_pending_trim = true;
+                                            fsm.stage_open_state(
+                                                cfs,
+                                                batch,
+                                                rep.inode_id,
+                                                &open_st,
+                                            )?;
+                                        }
                                         upsert_fence_notice(
                                             &mut fenced_inodes,
                                             rep.inode_id,
                                             attr.truncate_seq,
                                         );
                                     }
+                                    Err(e) => return Err(e),
                                 }
                             }
-                            Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                            Err(ZulufsError::InvalidArgument(_)) if skip_over_quota => {
                                 let mut open_st =
                                     fsm.load_open_state(kv, cfs, rep.inode_id).await?;
                                 if open_st.total_writer_handles() > 0
@@ -1867,9 +1905,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     } else {
                         let mut open_st = fsm.load_open_state(kv, cfs, rep.inode_id).await?;
                         if open_st.crashed_writer_pending_trim {
-                            if attr.alloc_map.reserved_upper_bound()
-                                <= aligned_chunks_ceil(attr.size)
-                            {
+                            if reserved_bytes_fully_charged(attr) {
                                 open_st.crashed_writer_pending_trim = false;
                                 fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
                                 fenced_inodes.retain(|n| n.inode_id != rep.inode_id);

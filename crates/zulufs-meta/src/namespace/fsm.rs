@@ -1232,6 +1232,7 @@ impl NamespaceFsm {
                 flushed_unlimited_inodes,
                 uninstalled_grant_ids,
                 pending_recalls,
+                response_seq,
             } => {
                 apply_release_recalled_quota(
                     kv,
@@ -1247,6 +1248,7 @@ impl NamespaceFsm {
                     flushed_unlimited_inodes,
                     &uninstalled_grant_ids,
                     &pending_recalls,
+                    response_seq,
                 )
                 .await
             }
