@@ -1435,3 +1435,385 @@ async fn unauthenticated_or_forged_retirement_fence_ack_is_rejected_and_falls_ba
     srv_fast.shutdown().await;
     mitm_tcp.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tracks_reregistration()
+{
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                replication_factor: 3,
+                chains_per_target: 1,
+                auto_expand_chains: false,
+                target_grace_ms: 5_000,
+                ..PlacementConfig::default()
+            },
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    for tid in 1..=4u32 {
+        srv.placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: format!("127.0.0.1:{}", 29800 + tid),
+                boot_instance_id: 700 + u64::from(tid),
+                total_bytes: 1_000_000_000,
+                free_bytes: 900_000_000,
+            })
+            .await
+            .unwrap();
+    }
+    srv.placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: ChainId(1),
+            learner_target: TargetId(4),
+        })
+        .await
+        .unwrap();
+
+    let tcp = zulufs_transport::DualModeTransport::tcp_only(
+        TcpTransport::new(),
+        zulufs_transport::DualModeConfig::default(),
+    );
+    let ep = srv.endpoint().clone();
+    let bad_key = [0xABu8; 32];
+    let now_ms = current_wall_ms();
+
+    // Warm the generation-synced key cache once and capture baseline full-state clone counter.
+    let node_secret = default_node_auth_secret();
+    let old_t1_key = zulufs_common::derive_target_node_key(
+        &node_secret,
+        TargetId(1),
+        HostId(1),
+        RackId(1),
+        "127.0.0.1:29801",
+    );
+    assert_eq!(
+        srv.placement().lookup_registered_target_key(TargetId(1)),
+        Some(old_t1_key)
+    );
+    let clones_before = srv.placement().fsm().debug_snapshot_state_calls();
+
+    let call_raw = |op: RpcOpCode, flags: u32, payload: Bytes| {
+        let tcp = Arc::clone(&tcp);
+        let ep = ep.clone();
+        async move {
+            let hdr = zulufs_common::WireFrameHeader::new(
+                op as u16,
+                flags,
+                tcp.tcp().next_request_id(),
+                ChainEpoch(0),
+                zulufs_common::ChunkVersion::ZERO,
+                payload.len() as u32,
+                0,
+            );
+            tcp.call_rpc(&ep, hdr, payload).await
+        }
+    };
+
+    let send_forged = |op: RpcOpCode, inner: Vec<u8>| async move {
+        let sealed = zulufs_common::seal_authenticated_payload(
+            ControlAuthRole::TargetNode,
+            &bad_key,
+            op as u16,
+            now_ms,
+            &inner,
+        );
+        call_raw(op, WIRE_FLAG_HAS_AUTH_ENVELOPE, Bytes::from(sealed)).await
+    };
+
+    // 1. Forged heartbeats (including huge trailing vectors and adversarial trailing length varints).
+    for _ in 0..8 {
+        let hb_inner = zulufs_common::encode_compact(&TargetHeartbeatReq {
+            target_id: TargetId(1),
+            boot_instance_id: 701,
+            heartbeat_seq: 99,
+            free_bytes: 900_000_000,
+            total_bytes: 1_000_000_000,
+            worker_progress_tickets: vec![42u64; 16_384],
+        })
+        .unwrap();
+        let err = send_forged(RpcOpCode::PlacementTargetHeartbeat, hb_inner)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZulufsError::PermissionDenied(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+    let mut corrupt_tail = zulufs_common::encode_compact(&TargetId(1)).unwrap();
+    corrupt_tail.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F, 0xDE, 0xAD]);
+    let err = send_forged(RpcOpCode::PlacementTargetHeartbeat, corrupt_tail)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ZulufsError::PermissionDenied(_)));
+
+    // 2. Forged health/witness, fatal-IO, poll-healing, complete-probation, verify-fence, detach, promote.
+    let witness_inner = zulufs_common::encode_compact(&zulufs_common::ReportHealthAndWitnessReq {
+        reporter_target_id: TargetId(1),
+        reporter_rack_id: RackId(1),
+        boot_instance_id: 701,
+        p99_local_us: 500,
+        queue_depth: 4,
+        worker_progress_tickets: vec![1; 4096],
+        peer_witnesses: Vec::new(),
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementReportHealthAndWitness, witness_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let fatal_inner = zulufs_common::encode_compact(&zulufs_common::ReportFatalIoReq {
+        target_id: TargetId(1),
+        boot_instance_id: 701,
+        errno_code: 5,
+        reason: "x".repeat(32_768),
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementReportFatalIo, fatal_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let poll_inner = zulufs_common::encode_compact(&zulufs_common::PollHealingTasksReq {
+        target_id: TargetId(1),
+        boot_instance_id: 701,
+        progress_reports: Vec::new(),
+        purged_chains: vec![ChainId(1); 4096],
+        delta_reports: Vec::new(),
+        capacity_failed_chains: Vec::new(),
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementPollHealingTasks, poll_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let prob_inner = zulufs_common::encode_compact(&zulufs_common::CompleteProbationReq {
+        chain_id: ChainId(1),
+        target_id: TargetId(4),
+        residual_delta_bytes: 0,
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementCompleteProbation, prob_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let fence_inner = zulufs_common::encode_compact(&zulufs_common::VerifyRetirementFenceReq {
+        chain_id: ChainId(1),
+        target_id: TargetId(1),
+        boot_instance_id: 701,
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementVerifyRetirementFence, fence_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let detach_inner = zulufs_common::encode_compact(&zulufs_common::DetachTailLearnerReq {
+        chain_id: ChainId(1),
+        learner_target: TargetId(4),
+        reason: "y".repeat(32_768),
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementDetachTailLearner, detach_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let promote_inner = zulufs_common::encode_compact(&PromoteTailLearnerReq {
+        chain_id: ChainId(1),
+        replace_member: TargetId(1),
+        expected_chain_epoch: None,
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementPromoteTailLearner, promote_inner)
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // 3. Forged RegisterTarget with oversized endpoint (> 512 B) and oversized (> 1 MiB) auth frame.
+    let huge_ep_reg = zulufs_common::encode_compact(&RegisterTargetReq {
+        target_id: TargetId(99),
+        host_id: HostId(99),
+        rack_id: RackId(9),
+        endpoint: format!("127.0.0.1:{}", "9".repeat(600)),
+        boot_instance_id: 1,
+        total_bytes: 1_000,
+        free_bytes: 1_000,
+    })
+    .unwrap();
+    assert!(matches!(
+        send_forged(RpcOpCode::PlacementRegisterTarget, huge_ep_reg)
+            .await
+            .unwrap_err(),
+        ZulufsError::InvalidArgument(_)
+    ));
+
+    let oversized_frame = vec![ControlAuthRole::TargetNode as u8; 1024 * 1024 + 128];
+    let err = call_raw(
+        RpcOpCode::PlacementTargetHeartbeat,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(oversized_frame),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ZulufsError::InvalidArgument(_)));
+
+    // 4. Unauthenticated PlacementGetShardMap must also avoid cloning PlacementState.
+    let shard_req = zulufs_common::encode_compact_bytes(&()).unwrap();
+    let _shard_raw = call_raw(RpcOpCode::PlacementGetShardMap, 0, shard_req)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        srv.placement().fsm().debug_snapshot_state_calls(),
+        clones_before,
+        "forged TargetNode frames and shard-map queries must perform ZERO PlacementState clones"
+    );
+
+    // 5. Re-enrolling & re-registering TargetId(1) at a new endpoint must immediately invalidate
+    // the precomputed TargetNode key cache via PlacementFsm::state_generation().
+    srv.placement()
+        .enroll_target(zulufs_common::EnrollTargetReq {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            rack_id: RackId(1),
+            endpoint: "127.0.0.1:29899".into(),
+        })
+        .await
+        .unwrap();
+    let new_t1_key = zulufs_common::derive_target_node_key(
+        &node_secret,
+        TargetId(1),
+        HostId(1),
+        RackId(1),
+        "127.0.0.1:29899",
+    );
+    let rereg_inner = zulufs_common::encode_compact(&RegisterTargetReq {
+        target_id: TargetId(1),
+        host_id: HostId(1),
+        rack_id: RackId(1),
+        endpoint: "127.0.0.1:29899".into(),
+        boot_instance_id: 702,
+        total_bytes: 1_000_000_000,
+        free_bytes: 900_000_000,
+    })
+    .unwrap();
+    let rereg_nonce = zulufs_common::random_auth_nonce();
+    let rereg_sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &new_t1_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        current_wall_ms(),
+        rereg_nonce,
+        &rereg_inner,
+    );
+    let rereg_resp = call_raw(
+        RpcOpCode::PlacementRegisterTarget,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(rereg_sealed),
+    )
+    .await
+    .unwrap();
+    zulufs_common::open_authenticated_response(
+        &rereg_resp,
+        &new_t1_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        &rereg_nonce,
+        TargetId(1),
+    )
+    .unwrap();
+
+    // Old TargetId(1) key must now be rejected immediately; new key must succeed!
+    let hb_payload = zulufs_common::encode_compact(&TargetHeartbeatReq {
+        target_id: TargetId(1),
+        boot_instance_id: 702,
+        heartbeat_seq: 1,
+        free_bytes: 900_000_000,
+        total_bytes: 1_000_000_000,
+        worker_progress_tickets: Vec::new(),
+    })
+    .unwrap();
+    let stale_hb = zulufs_common::seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &old_t1_key,
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        current_wall_ms(),
+        &hb_payload,
+    );
+    let stale_err = call_raw(
+        RpcOpCode::PlacementTargetHeartbeat,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(stale_hb),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(stale_err, ZulufsError::PermissionDenied(_)),
+        "stale TargetNode key must fail closed after endpoint rotation: {stale_err:?}"
+    );
+
+    let fresh_nonce = zulufs_common::random_auth_nonce();
+    let fresh_hb = zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &new_t1_key,
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        current_wall_ms(),
+        fresh_nonce,
+        &hb_payload,
+    );
+    let fresh_resp_raw = call_raw(
+        RpcOpCode::PlacementTargetHeartbeat,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        Bytes::from(fresh_hb),
+    )
+    .await
+    .unwrap();
+    let fresh_inner = zulufs_common::open_authenticated_response(
+        &fresh_resp_raw,
+        &new_t1_key,
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        &fresh_nonce,
+        TargetId(1),
+    )
+    .unwrap();
+    let hb_resp: zulufs_common::TargetHeartbeatResp =
+        zulufs_common::decode_compact(fresh_inner).unwrap();
+    assert!(hb_resp.lease_renewed);
+
+    srv.shutdown().await;
+}

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use openraft::{BasicNode, Raft};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
     BeginTailLearnerSyncReq, CancelTargetDrainReq, ChainEpoch, ChainId, ChunkVersion,
     CompleteProbationReq, CompleteProbationResp, ControlAuthRole, DecommissionTargetReq,
@@ -26,7 +26,7 @@ use zulufs_common::{
     TargetId, TargetInfo, TargetState, TryPivotRebuildReq, TryPivotRebuildResp,
     VerifyRetirementFenceReq, VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE,
     WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms, default_node_auth_secret,
-    derive_target_fence_key,
+    derive_target_fence_key, derive_target_node_key,
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
@@ -170,6 +170,9 @@ pub struct PlacementService {
     fsm: Arc<PlacementFsm>,
     transport: Arc<DualModeTransport>,
     node_secret: [u8; 32],
+    /// Precomputed `TargetId -> [u8; 32]` `TargetNode` auth keys synced monotonically with
+    /// `PlacementFsm::state_generation()` so pre-MAC verification is `O(1)` with zero state cloning.
+    target_auth_keys: RwLock<(u64, HashMap<TargetId, [u8; 32]>)>,
     leases: Mutex<LeaderTargetLeases>,
     /// Leader-local per-scope replay cache for read-only / non-mutating authenticated control RPCs.
     seen_nonces: Mutex<LocalNonceCache>,
@@ -196,6 +199,7 @@ impl PlacementService {
             fsm,
             transport,
             node_secret,
+            target_auth_keys: RwLock::new((0, HashMap::new())),
             leases: Mutex::new(LeaderTargetLeases::new()),
             seen_nonces: Mutex::new(LocalNonceCache::default()),
             lease_op_lock: tokio::sync::Mutex::new(()),
@@ -212,6 +216,43 @@ impl PlacementService {
 
     pub(crate) const fn node_secret(&self) -> &[u8; 32] {
         &self.node_secret
+    }
+
+    /// Resolves a registered target's precomputed `TargetNode` `HMAC-SHA256` key in `O(1)` from a
+    /// generation-synced auth-key map without cloning `PlacementState`.
+    pub fn lookup_registered_target_key(&self, target_id: TargetId) -> Option<[u8; 32]> {
+        let cur_gen = self.fsm.state_generation();
+        {
+            let r = self.target_auth_keys.read();
+            if r.0 == cur_gen {
+                return r.1.get(&target_id).copied();
+            }
+        }
+        let mut w = self.target_auth_keys.write();
+        let cur_gen = self.fsm.state_generation();
+        if w.0 != cur_gen {
+            let (exact_gen, next_map) = self.fsm.with_state(|st| {
+                let exact = self.fsm.state_generation();
+                let mut map = HashMap::with_capacity(st.chain_table.targets.len());
+                for (&tid, info) in &st.chain_table.targets {
+                    map.insert(
+                        tid,
+                        derive_target_node_key(
+                            &self.node_secret,
+                            info.target_id,
+                            info.host_id,
+                            info.rack_id,
+                            &info.endpoint,
+                        ),
+                    );
+                }
+                (exact, map)
+            });
+            if exact_gen >= w.0 {
+                *w = (exact_gen, next_map);
+            }
+        }
+        w.1.get(&target_id).copied()
     }
 
     /// Returns the currently known PlacementGroup Leader network endpoint, if elected.
@@ -260,23 +301,30 @@ impl PlacementService {
             .map_err(|_| self.not_leader_err())?;
         let term = self.raft.metrics().borrow().current_term;
         let grace = self.fsm.config().target_grace_ms;
-        let st = self.fsm.snapshot_state();
-        let mut leases = self.leases.lock();
-        let now_ms = leases.now_mono_ms();
-        if leases.seeded_term != term {
-            leases.seeded_term = term;
-            leases.expiries_ms.clear();
-            for (&tid, info) in &st.chain_table.targets {
-                if !matches!(
-                    info.state,
-                    TargetState::TransientSuspect | TargetState::EvictedRebuilding
-                ) && !st.ext.has_lease_withholding_retirement(tid)
-                {
-                    leases.expiries_ms.insert(tid, now_ms.saturating_add(grace));
-                }
+        {
+            let leases = self.leases.lock();
+            if leases.seeded_term == term {
+                return Ok(leases.now_mono_ms());
             }
         }
-        Ok(now_ms)
+        self.fsm.with_state(|st| {
+            let mut leases = self.leases.lock();
+            let now_ms = leases.now_mono_ms();
+            if leases.seeded_term != term {
+                leases.seeded_term = term;
+                leases.expiries_ms.clear();
+                for (&tid, info) in &st.chain_table.targets {
+                    if !matches!(
+                        info.state,
+                        TargetState::TransientSuspect | TargetState::EvictedRebuilding
+                    ) && !st.ext.has_lease_withholding_retirement(tid)
+                    {
+                        leases.expiries_ms.insert(tid, now_ms.saturating_add(grace));
+                    }
+                }
+            }
+            Ok(now_ms)
+        })
     }
 
     async fn propose(&self, cmd: PlacementCmd) -> Result<Vec<u8>> {
@@ -288,6 +336,19 @@ impl PlacementService {
         cmd: PlacementCmd,
         auth_nonce: Option<AuthNonce>,
     ) -> Result<Vec<u8>> {
+        if let Some((scope, ref nonce, _)) = auth_nonce {
+            let seen_locally = self
+                .seen_nonces
+                .lock()
+                .scopes
+                .get(&scope)
+                .is_some_and(|b| b.nonces.contains_key(nonce));
+            if seen_locally {
+                return Err(ZulufsError::PermissionDenied(
+                    "replayed control-plane auth nonce rejected".into(),
+                ));
+            }
+        }
         let wrapped = match auth_nonce {
             Some((scope, nonce, expires_at_wall_ms)) => PlacementCmd::WithAuthNonce {
                 scope,
@@ -1247,17 +1308,15 @@ impl PlacementService {
     ) -> Result<zulufs_common::PlacementGetShardMapResp> {
         let _ = self.ensure_linearizable_leader().await?;
         self.consume_local_auth_nonce(auth_nonce)?;
-        let st = self.fsm.snapshot_state();
-        Ok(zulufs_common::PlacementGetShardMapResp {
-            shard_routes: st.shard_routes,
-        })
+        let shard_routes = self.fsm.with_state(|st| st.shard_routes.clone());
+        Ok(zulufs_common::PlacementGetShardMapResp { shard_routes })
     }
 
     /// Returns a lock-free snapshot of `shard_routes` for intra-cluster Meta routing.
     pub fn snapshot_shard_routes(
         &self,
     ) -> std::collections::BTreeMap<zulufs_common::HomeShardId, Vec<String>> {
-        self.fsm.snapshot_state().shard_routes
+        self.fsm.with_state(|st| st.shard_routes.clone())
     }
 
     /// Sweeps any `StorageTarget` whose Leader-anchored `2.5 s` coordinator grace window elapsed,

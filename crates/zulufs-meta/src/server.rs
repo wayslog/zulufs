@@ -14,13 +14,11 @@ use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use openraft::{BasicNode, Config as RaftConfig, Raft};
 use parking_lot::RwLock;
 use roaring::RoaringTreemap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    CONTROL_AUTH_ENVELOPE_LEN, CompleteProbationReq, ControlAuthRole, DEFAULT_AUTH_MAX_SKEW_MS,
-    DetachTailLearnerReq, HomeShardId, HostId, PollHealingTasksReq, PromoteTailLearnerReq, RackId,
-    RegisterTargetReq, ReportFatalIoReq, ReportHealthAndWitnessReq, Result, RpcOpCode,
-    StartTargetDrainReq, TargetHeartbeatReq, TargetId, VerifyRetirementFenceReq,
-    WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError, ct_eq_32, current_wall_ms, default_admin_auth_secret,
+    CONTROL_AUTH_ENVELOPE_LEN, ChainId, ControlAuthRole, DEFAULT_AUTH_MAX_SKEW_MS, HomeShardId,
+    HostId, RackId, Result, RpcOpCode, StartTargetDrainReq, TargetId, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    ZulufsError, ct_eq_32, current_wall_ms, decode_compact_prefix, default_admin_auth_secret,
     default_break_glass_auth_secret, default_node_auth_secret, derive_target_node_key,
     endpoint_host_part, format_target_node_token, open_authenticated_admin_response,
     random_auth_nonce, seal_authenticated_admin_response, seal_authenticated_payload_with_nonce,
@@ -32,7 +30,7 @@ use zulufs_transport::{
 };
 
 use crate::namespace::{NamespaceConfig, NamespaceFsm, NamespaceService};
-use crate::placement::{PlacementConfig, PlacementFsm, PlacementService, PlacementState};
+use crate::placement::{PlacementConfig, PlacementFsm, PlacementService};
 use crate::raft_adaptor::{
     KvRaftLogStore, KvRaftStateMachine, MetaTypeConfig, PLACEMENT_GROUP_ID, RaftGroupWireReq,
     TransportRaftNetworkFactory, namespace_group_id, open_group_cfs,
@@ -549,20 +547,34 @@ fn verify_peer_matches_advertised_endpoint(
     Ok(())
 }
 
+/// Maximum frame size accepted for non-Raft authenticated control-plane RPCs (`1 MiB`) so forged
+/// frames cannot trigger multi-megabyte `HMAC-SHA256` hashing before rejection.
+const MAX_CONTROL_AUTH_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum advertised endpoint byte length accepted during zero-copy `PlacementRegisterTarget`
+/// prefix decoding before MAC verification.
+const MAX_REGISTER_ENDPOINT_BYTES: usize = 512;
+
+#[derive(Deserialize)]
+struct RegisterTargetAuthPrefix<'a> {
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    #[serde(borrow)]
+    endpoint: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum PromoteAuthCheck {
+    Authorized(TargetId),
+    NotAuthorized,
+    NoActiveLearner,
+}
+
 impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
-    fn resolve_registered_target_key(
-        &self,
-        st: &PlacementState,
-        target_id: TargetId,
-    ) -> Result<[u8; 32]> {
-        if let Some(info) = st.chain_table.targets.get(&target_id) {
-            return Ok(derive_target_node_key(
-                &self.auth.node_secret,
-                info.target_id,
-                info.host_id,
-                info.rack_id,
-                &info.endpoint,
-            ));
+    fn resolve_registered_target_key(&self, target_id: TargetId) -> Result<[u8; 32]> {
+        if let Some(key) = self.placement.lookup_registered_target_key(target_id) {
+            return Ok(key);
         }
         if !self.placement.is_leader() {
             return Err(self.placement.not_leader_err());
@@ -627,44 +639,45 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             )));
         }
 
-        let now_ms = current_wall_ms();
         let is_raft = matches!(
             op,
             RpcOpCode::RaftAppendEntries | RpcOpCode::RaftVote | RpcOpCode::RaftInstallSnapshot
         );
+        if !is_raft && payload.len() > MAX_CONTROL_AUTH_FRAME_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "authenticated control-plane RPC {op:?} payload ({} bytes) exceeds {} byte limit",
+                payload.len(),
+                MAX_CONTROL_AUTH_FRAME_BYTES
+            )));
+        }
+
+        let now_ms = current_wall_ms();
 
         // `PlacementDetachTailLearner` may be invoked under `TargetNode` either by `learner_target`
         // (self-detach on log expiry / capacity failure) or by the chain's `Tail` (detaching a
-        // stalled `4b` learner).
+        // stalled `4b` learner). Decode only the fixed 8-byte `(ChainId, TargetId)` prefix and use
+        // the `O(1)` precomputed auth-key cache without cloning `PlacementState` or allocating `reason`.
         if op == RpcOpCode::PlacementDetachTailLearner
             && payload.len() >= CONTROL_AUTH_ENVELOPE_LEN
             && ControlAuthRole::from_u8(payload[0]) == Some(ControlAuthRole::TargetNode)
         {
-            let req: DetachTailLearnerReq =
-                zulufs_common::decode_compact(&payload[CONTROL_AUTH_ENVELOPE_LEN..])?;
-            let st = self.placement.fsm().snapshot_state();
-            let mut candidates = vec![req.learner_target];
-            if let Some(tail) = st
-                .chain_table
-                .chains
-                .get(&req.chain_id)
-                .and_then(|c| c.tail())
-                && !candidates.contains(&tail)
+            let (chain_id, learner_target): (ChainId, TargetId) =
+                decode_compact_prefix(&payload[CONTROL_AUTH_ENVELOPE_LEN..])?;
+            let tail_opt = self
+                .placement
+                .fsm()
+                .with_state(|st| st.chain_table.chains.get(&chain_id).and_then(|c| c.tail()));
+            let mut candidates = [Some(learner_target), None];
+            if let Some(tail) = tail_opt
+                && tail != learner_target
             {
-                candidates.push(tail);
+                candidates[1] = Some(tail);
             }
             let mut saw_known_target = false;
-            for cand in candidates {
-                if let Some(info) = st.chain_table.targets.get(&cand) {
+            for cand in candidates.into_iter().flatten() {
+                if let Some(key) = self.placement.lookup_registered_target_key(cand) {
                     saw_known_target = true;
-                    let key = derive_target_node_key(
-                        &self.auth.node_secret,
-                        info.target_id,
-                        info.host_id,
-                        info.rack_id,
-                        &info.endpoint,
-                    );
-                    if let Ok((_role, ts_ms, nonce, inner)) =
+                    if let Ok((_role, ts_ms, nonce, _inner)) =
                         zulufs_common::open_authenticated_payload_with_meta(
                             &payload,
                             ctx.header.op_code,
@@ -677,7 +690,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
                             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
                         return Ok(VerifiedAuth {
-                            inner_payload: Bytes::copy_from_slice(inner),
+                            inner_payload: payload.slice(CONTROL_AUTH_ENVELOPE_LEN..),
                             auth_nonce: Some((
                                 crate::placement::AuthNonceScope::Target(cand),
                                 nonce,
@@ -698,7 +711,6 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             ));
         }
 
-        let mut post_check_endpoint: Option<String> = None;
         let mut resolved_target_seal: Option<([u8; 32], TargetId)> = None;
         let mut resolved_key_out = [0u8; 32];
         let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
@@ -716,178 +728,171 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             "{op:?} requires ClusterNode authorization"
                         ))),
                     },
-                    RpcOpCode::PlacementRegisterTarget => {
-                        let req: RegisterTargetReq = zulufs_common::decode_compact(inner_bytes)?;
-                        post_check_endpoint = Some(req.endpoint.clone());
-                        match role {
+                    RpcOpCode::PlacementRegisterTarget => match role {
                         ControlAuthRole::TargetNode => {
+                            let prefix: RegisterTargetAuthPrefix<'_> =
+                                decode_compact_prefix(inner_bytes)?;
+                            if prefix.endpoint.len() > MAX_REGISTER_ENDPOINT_BYTES {
+                                return Err(ZulufsError::InvalidArgument(format!(
+                                    "PlacementRegisterTarget endpoint length ({}) exceeds {} byte limit",
+                                    prefix.endpoint.len(),
+                                    MAX_REGISTER_ENDPOINT_BYTES
+                                )));
+                            }
                             let key = derive_target_node_key(
                                 &self.auth.node_secret,
-                                req.target_id,
-                                req.host_id,
-                                req.rack_id,
-                                &req.endpoint,
+                                prefix.target_id,
+                                prefix.host_id,
+                                prefix.rack_id,
+                                prefix.endpoint,
                             );
-                            resolved_target_seal = Some((key, req.target_id));
+                            resolved_target_seal = Some((key, prefix.target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementRegisterTarget requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementTargetHeartbeat => {
-                        let req: TargetHeartbeatReq = zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementTargetHeartbeat => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
-                            resolved_target_seal = Some((key, req.target_id));
+                            let target_id: TargetId = decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementTargetHeartbeat requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementReportHealthAndWitness => {
-                        let req: ReportHealthAndWitnessReq =
-                            zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementReportHealthAndWitness => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self
-                                .resolve_registered_target_key(&st, req.reporter_target_id)?;
-                            resolved_target_seal = Some((key, req.reporter_target_id));
+                            let reporter_target_id: TargetId = decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(reporter_target_id)?;
+                            resolved_target_seal = Some((key, reporter_target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementReportHealthAndWitness requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementReportFatalIo => {
-                        let req: ReportFatalIoReq = zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementReportFatalIo => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
-                            resolved_target_seal = Some((key, req.target_id));
+                            let target_id: TargetId = decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementReportFatalIo requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementPollHealingTasks => {
-                        let req: PollHealingTasksReq = zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementPollHealingTasks => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
-                            resolved_target_seal = Some((key, req.target_id));
+                            let target_id: TargetId = decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementPollHealingTasks requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementCompleteProbation => {
-                        let req: CompleteProbationReq = zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementCompleteProbation => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
-                            resolved_target_seal = Some((key, req.target_id));
+                            let (_chain_id, target_id): (ChainId, TargetId) =
+                                decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementCompleteProbation requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementVerifyRetirementFence => {
-                        let req: VerifyRetirementFenceReq =
-                            zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
+                    },
+                    RpcOpCode::PlacementVerifyRetirementFence => match role {
                         ControlAuthRole::TargetNode => {
-                            let st = self.placement.fsm().snapshot_state();
-                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
-                            resolved_target_seal = Some((key, req.target_id));
+                            let (_chain_id, target_id): (ChainId, TargetId) =
+                                decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
                             Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementVerifyRetirementFence requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
-                    }
-                    }
-                    RpcOpCode::PlacementPromoteTailLearner => {
-                        let req: PromoteTailLearnerReq =
-                            zulufs_common::decode_compact(inner_bytes)?;
-                        match role {
-                            ControlAuthRole::TargetNode => {
-                                let st = self.placement.fsm().snapshot_state();
-                                if let Some(chain) = st.chain_table.chains.get(&req.chain_id)
+                    },
+                    RpcOpCode::PlacementPromoteTailLearner => match role {
+                        ControlAuthRole::TargetNode => {
+                            let (chain_id, replace_member): (ChainId, TargetId) =
+                                decode_compact_prefix(inner_bytes)?;
+                            let check = self.placement.fsm().with_state(|st| {
+                                if let Some(chain) = st.chain_table.chains.get(&chain_id)
                                     && let Some(learner_tid) = chain.tail_learner
                                 {
                                     let evicting_live_member =
-                                        chain.members.contains(&req.replace_member);
+                                        chain.members.contains(&replace_member);
                                     let plan_matches =
-                                        st.ext.healing_plans.get(&req.chain_id.0).is_some_and(
-                                            |p| {
-                                                p.learner_target == learner_tid
-                                                    && p.replace_member == req.replace_member
-                                            },
-                                        );
+                                        st.ext.healing_plans.get(&chain_id.0).is_some_and(|p| {
+                                            p.learner_target == learner_tid
+                                                && p.replace_member == replace_member
+                                        });
                                     let plan_mismatches =
-                                        st.ext.healing_plans.get(&req.chain_id.0).is_some_and(
-                                            |p| {
-                                                p.learner_target != learner_tid
-                                                    || p.replace_member != req.replace_member
-                                            },
-                                        );
+                                        st.ext.healing_plans.get(&chain_id.0).is_some_and(|p| {
+                                            p.learner_target != learner_tid
+                                                || p.replace_member != replace_member
+                                        });
                                     if plan_mismatches || (evicting_live_member && !plan_matches) {
-                                        if !self.placement.is_leader() {
-                                            return Err(self.placement.not_leader_err());
-                                        }
-                                        return Err(ZulufsError::PermissionDenied(format!(
-                                            "TargetNode tail_learner {:?} is not authorized to evict {:?} on {:?}",
-                                            learner_tid, req.replace_member, req.chain_id
-                                        )));
+                                        PromoteAuthCheck::NotAuthorized
+                                    } else {
+                                        PromoteAuthCheck::Authorized(learner_tid)
                                     }
-                                    let key =
-                                        self.resolve_registered_target_key(&st, learner_tid)?;
+                                } else {
+                                    PromoteAuthCheck::NoActiveLearner
+                                }
+                            });
+                            match check {
+                                PromoteAuthCheck::Authorized(learner_tid) => {
+                                    let key = self.resolve_registered_target_key(learner_tid)?;
                                     resolved_target_seal = Some((key, learner_tid));
                                     Ok(key)
-                                } else if !self.placement.is_leader() {
-                                    Err(self.placement.not_leader_err())
-                                } else {
-                                    Err(ZulufsError::PermissionDenied(format!(
-                                        "no active tail_learner authorized to promote on {:?}",
-                                        req.chain_id
-                                    )))
+                                }
+                                PromoteAuthCheck::NotAuthorized => {
+                                    if !self.placement.is_leader() {
+                                        Err(self.placement.not_leader_err())
+                                    } else {
+                                        Err(ZulufsError::PermissionDenied(format!(
+                                            "TargetNode tail_learner on {chain_id:?} is not authorized to evict {replace_member:?}"
+                                        )))
+                                    }
+                                }
+                                PromoteAuthCheck::NoActiveLearner => {
+                                    if !self.placement.is_leader() {
+                                        Err(self.placement.not_leader_err())
+                                    } else {
+                                        Err(ZulufsError::PermissionDenied(format!(
+                                            "no active tail_learner authorized to promote on {chain_id:?}"
+                                        )))
+                                    }
                                 }
                             }
-                            ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
-                            ControlAuthRole::BreakGlassAdmin => {
-                                self.require_break_glass_key("PlacementPromoteTailLearner")
-                            }
-                            ControlAuthRole::OperatorAdmin | ControlAuthRole::CoordinatorFence => {
-                                Err(ZulufsError::PermissionDenied(format!(
-                                    "PlacementPromoteTailLearner does not accept {role:?} credentials"
-                                )))
-                            }
                         }
-                    }
+                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
+                        ControlAuthRole::BreakGlassAdmin => {
+                            self.require_break_glass_key("PlacementPromoteTailLearner")
+                        }
+                        ControlAuthRole::OperatorAdmin | ControlAuthRole::CoordinatorFence => {
+                            Err(ZulufsError::PermissionDenied(format!(
+                                "PlacementPromoteTailLearner does not accept {role:?} credentials"
+                            )))
+                        }
+                    },
                     RpcOpCode::PlacementDetachTailLearner
                     | RpcOpCode::PlacementBeginTailLearnerSync => match role {
                         ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
@@ -912,31 +917,30 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             )))
                         }
                     },
-                    RpcOpCode::PlacementStartTargetDrain => {
-                        let req: StartTargetDrainReq = zulufs_common::decode_compact(inner_bytes)?;
-                        if req.force {
-                            match role {
-                            ControlAuthRole::BreakGlassAdmin => {
-                                self.require_break_glass_key("PlacementStartTargetDrain(force=true)")
-                            }
-                            _ => Err(ZulufsError::PermissionDenied(
-                                "PlacementStartTargetDrain(force=true) requires BreakGlassAdmin authorization"
-                                    .into(),
-                            )),
-                        }
-                        } else {
-                            match role {
-                            ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
-                            ControlAuthRole::BreakGlassAdmin => {
+                    RpcOpCode::PlacementStartTargetDrain => match role {
+                        ControlAuthRole::OperatorAdmin | ControlAuthRole::BreakGlassAdmin => {
+                            let req: StartTargetDrainReq = decode_compact_prefix(inner_bytes)?;
+                            if req.force {
+                                match role {
+                                    ControlAuthRole::BreakGlassAdmin => self.require_break_glass_key(
+                                        "PlacementStartTargetDrain(force=true)",
+                                    ),
+                                    _ => Err(ZulufsError::PermissionDenied(
+                                        "PlacementStartTargetDrain(force=true) requires BreakGlassAdmin authorization"
+                                            .into(),
+                                    )),
+                                }
+                            } else if role == ControlAuthRole::OperatorAdmin {
+                                Ok(self.auth.admin_secret)
+                            } else {
                                 self.require_break_glass_key("PlacementStartTargetDrain")
                             }
-                            _ => Err(ZulufsError::PermissionDenied(
-                                "PlacementStartTargetDrain requires OperatorAdmin authorization (node credentials rejected)"
-                                    .into(),
-                            )),
                         }
-                        }
-                    }
+                        _ => Err(ZulufsError::PermissionDenied(
+                            "PlacementStartTargetDrain requires OperatorAdmin authorization (node credentials rejected)"
+                                .into(),
+                        )),
+                    },
                     RpcOpCode::PlacementDecommissionTarget => match role {
                         ControlAuthRole::BreakGlassAdmin => {
                             self.require_break_glass_key("PlacementDecommissionTarget")
@@ -982,8 +986,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             },
         )?;
 
-        if let Some(ep) = post_check_endpoint {
-            verify_peer_matches_advertised_endpoint(ctx.peer_addr, &ep)?;
+        if op == RpcOpCode::PlacementRegisterTarget {
+            let prefix: RegisterTargetAuthPrefix<'_> = decode_compact_prefix(inner)?;
+            verify_peer_matches_advertised_endpoint(ctx.peer_addr, prefix.endpoint)?;
         }
 
         let scope = match resolved_target_seal {
@@ -1006,7 +1011,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             nonce,
         ));
         Ok(VerifiedAuth {
-            inner_payload: Bytes::copy_from_slice(inner),
+            inner_payload: payload.slice(CONTROL_AUTH_ENVELOPE_LEN..),
             auth_nonce,
             target_resp_seal,
             peer_resp_seal,

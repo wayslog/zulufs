@@ -33,8 +33,8 @@ pub use checksum::{
     dir_name_hash16, ephemeral_block_xxh3_64, verify_ephemeral_block_xxh3_64, verify_subblock_crcs,
 };
 pub use codec::{
-    COMPACT_CODEC_VERSION_V1, decode_compact, decode_compact_or_empty_unit, encode_compact,
-    encode_compact_bytes, encode_compact_into,
+    COMPACT_CODEC_VERSION_V1, decode_compact, decode_compact_or_empty_unit, decode_compact_prefix,
+    encode_compact, encode_compact_bytes, encode_compact_into,
 };
 pub use error::{PosixErrorKind, Result, ZulufsError};
 pub use ids::{

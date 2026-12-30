@@ -354,6 +354,7 @@ pub struct StorageRpcServer<K: KvEngine> {
     /// `E_4b` epochs sealed on `Tail` during final `4b -> Serving` promotion handoff (`B-P0-2`).
     sealed_4b_epochs: Arc<RwLock<HashSet<(ChainId, ChainEpoch)>>>,
     heartbeat_seq: AtomicU64,
+    heartbeat_lock: tokio::sync::Mutex<()>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     refresh_lock: tokio::sync::Mutex<()>,
     /// Active multi-subblock streaming chunk assemblies keyed by `(peer_instance_id, chain_id, chunk_id, stream_id)`.
@@ -644,6 +645,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             chain_read_gates: Mutex::new(HashMap::new()),
             sealed_4b_epochs: Arc::new(RwLock::new(HashSet::new())),
             heartbeat_seq: AtomicU64::new(1),
+            heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
             refresh_lock: tokio::sync::Mutex::new(()),
             stream_staging: Mutex::new(HashMap::new()),
@@ -1339,6 +1341,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     /// Sends one node-local `CLOCK_MONOTONIC`-anchored `TargetHeartbeat` to `PlacementGroup` Leader.
     pub async fn send_heartbeat_once(&self) -> Result<()> {
+        let _hb_guard = self.heartbeat_lock.lock().await;
         if self.autonomy.is_fenced_for_fatal_io() {
             self.state.write().lease = None;
             return Ok(());

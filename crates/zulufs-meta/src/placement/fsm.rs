@@ -5,6 +5,7 @@
 //! - Gated content-immutable `2,048`-slot `AllocView` minting (`>= 20%` skew + `>= 1 h` cooldown)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
@@ -149,6 +150,10 @@ fn stage_nonce_delta_in_batch<B: KvWriteBatch>(
 pub struct PlacementFsm {
     config: PlacementConfig,
     state: RwLock<PlacementState>,
+    /// Monotonic generation bumped under `state.write()` whenever `PlacementState` changes.
+    state_gen: AtomicU64,
+    /// Diagnostic counter tracking full `snapshot_state()` clones for DoS regression verification.
+    snapshot_clone_count: AtomicU64,
     /// Per-scope cluster-wide single-use auth nonces persisted under `PREFIX_AUTH_NONCE`.
     nonces: RwLock<AuthNonceLedger>,
     /// Candidate state staged during `apply_command()` and swapped into `state` strictly in
@@ -166,6 +171,8 @@ impl PlacementFsm {
                 next_chain_id: 1,
                 ..PlacementState::default()
             }),
+            state_gen: AtomicU64::new(1),
+            snapshot_clone_count: AtomicU64::new(0),
             nonces: RwLock::new(AuthNonceLedger::default()),
             staged: Mutex::new(None),
             staged_nonce: Mutex::new(None),
@@ -174,6 +181,24 @@ impl PlacementFsm {
 
     pub fn config(&self) -> PlacementConfig {
         self.config
+    }
+
+    #[inline]
+    pub fn state_generation(&self) -> u64 {
+        self.state_gen.load(Ordering::Acquire)
+    }
+
+    /// Runs `f` against a shared `&PlacementState` read guard with zero heap cloning.
+    #[inline]
+    pub fn with_state<R>(&self, f: impl FnOnce(&PlacementState) -> R) -> R {
+        let g = self.state.read();
+        f(&g)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn debug_snapshot_state_calls(&self) -> u64 {
+        self.snapshot_clone_count.load(Ordering::Relaxed)
     }
 
     pub fn snapshot_chain_table(&self) -> (ChainTable, u32) {
@@ -257,6 +282,7 @@ impl PlacementFsm {
     }
 
     pub fn snapshot_state(&self) -> PlacementState {
+        self.snapshot_clone_count.fetch_add(1, Ordering::Relaxed);
         self.state.read().clone()
     }
 
@@ -284,7 +310,11 @@ impl PlacementFsm {
                 let mut candidate = self.state.read().clone();
                 match self.apply_inner(&mut candidate, *inner, proposed_ts_ms) {
                     Ok((resp, _)) => {
-                        *self.state.write() = candidate;
+                        {
+                            let mut w = self.state.write();
+                            *w = candidate;
+                            self.state_gen.fetch_add(1, Ordering::Release);
+                        }
                         apply_staged_nonce_delta(&mut self.nonces.write(), delta);
                         Ok(resp)
                     }
@@ -297,7 +327,11 @@ impl PlacementFsm {
             other => {
                 let mut candidate = self.state.read().clone();
                 let (resp, _) = self.apply_inner(&mut candidate, other, proposed_ts_ms)?;
-                *self.state.write() = candidate;
+                {
+                    let mut w = self.state.write();
+                    *w = candidate;
+                    self.state_gen.fetch_add(1, Ordering::Release);
+                }
                 Ok(resp)
             }
         }
@@ -2323,7 +2357,9 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
 
     fn post_commit(&self) {
         if let Some(committed) = self.staged.lock().take() {
-            *self.state.write() = committed;
+            let mut w = self.state.write();
+            *w = committed;
+            self.state_gen.fetch_add(1, Ordering::Release);
         }
         if let Some(delta) = self.staged_nonce.lock().take() {
             apply_staged_nonce_delta(&mut self.nonces.write(), delta);
@@ -2375,7 +2411,11 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
             }
             bucket.by_expiry.insert((exp_wall, nonce));
         }
-        *self.state.write() = loaded;
+        {
+            let mut w = self.state.write();
+            *w = loaded;
+            self.state_gen.fetch_add(1, Ordering::Release);
+        }
         *self.nonces.write() = loaded_nonces;
         Ok(())
     }
