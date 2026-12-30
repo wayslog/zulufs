@@ -630,9 +630,23 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
 
-    // 3. Token parsing, minimum length enforcement, and target-scoped identity binding.
+    // 3. Token parsing, high-entropy 256-bit hex enforcement, and target-scoped identity binding.
     assert!(secret_from_token_str("too-short").is_err());
-    let cluster_key = secret_from_token_str("cluster-node-secret-passphrase-2026").unwrap();
+    assert!(
+        secret_from_token_str("cluster-node-secret-passphrase-2026").is_err(),
+        "human-memorable passphrases must be rejected"
+    );
+    assert!(
+        secret_from_token_str(&"00".repeat(32)).is_err(),
+        "all-zero 64-hex key must be rejected"
+    );
+    assert!(
+        secret_from_token_str(&"aa".repeat(32)).is_err(),
+        "uniform-byte 64-hex key must be rejected"
+    );
+    let cluster_key =
+        secret_from_token_str("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+            .unwrap();
     assert_eq!(
         hex_decode_32(&hex_encode_32(&cluster_key)).unwrap(),
         cluster_key
@@ -697,7 +711,9 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
 
     // 4. Replay-bounded v2 nonce-bound HMAC-SHA256 envelope verification and tamper rejection.
     assert_eq!(zulufs_common::CONTROL_AUTH_ENVELOPE_LEN, 57);
-    let admin_key = secret_from_token_str("operator-admin-secret-passphrase-2026").unwrap();
+    let admin_key =
+        secret_from_token_str("4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a")
+            .unwrap();
     let body = b"drain-target-3";
     let nonce = [0x42u8; 16];
     let sealed = zulufs_common::seal_authenticated_payload_with_nonce(

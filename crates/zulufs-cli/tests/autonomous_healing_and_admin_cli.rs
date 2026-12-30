@@ -530,9 +530,16 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     use zulufs_meta::MetaAuthConfig;
     use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
 
-    let node_secret = secret_from_token_str("test-cluster-node-secret-2026-abcdef").unwrap();
-    let admin_secret = secret_from_token_str("test-operator-admin-secret-2026-abcdef").unwrap();
-    let break_glass_secret = secret_from_token_str("test-break-glass-secret-2026-abcdef").unwrap();
+    assert!(secret_from_token_str("test-cluster-node-secret-2026-abcdef").is_err());
+    let node_secret =
+        secret_from_token_str("1a2b3c4d5e6f708192a3b4c5d6e7f809102132435465768798a9bacbdcedfe0f")
+            .unwrap();
+    let admin_secret =
+        secret_from_token_str("2b3c4d5e6f708192a3b4c5d6e7f809102132435465768798a9bacbdcedfe0f1a")
+            .unwrap();
+    let break_glass_secret =
+        secret_from_token_str("3c4d5e6f708192a3b4c5d6e7f809102132435465768798a9bacbdcedfe0f1a2b")
+            .unwrap();
 
     // 1. Start `MetaServer` with `require_target_enrollment: true` and `break_glass_secret: None`
     //    (secure-by-default: un-enrolled targets cannot auto-expand chains, and `--force` drain is closed!).

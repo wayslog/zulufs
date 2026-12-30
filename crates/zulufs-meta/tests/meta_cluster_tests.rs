@@ -1450,6 +1450,7 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
                 target_grace_ms: 5_000,
                 ..PlacementConfig::default()
             },
+            background_sweep_interval: Duration::from_secs(3600),
             ..MetaServerConfig::default()
         },
         Arc::new(MemoryEngine::new()),

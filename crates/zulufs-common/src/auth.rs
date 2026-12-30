@@ -27,8 +27,8 @@ pub const CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN: usize = 8 + 32;
 /// Default maximum allowed wall-clock skew (`5 min`) for replay-bounded control-plane frames.
 pub const DEFAULT_AUTH_MAX_SKEW_MS: u64 = 300_000;
 
-/// Minimum length in characters for human-supplied secret tokens.
-pub const MIN_AUTH_TOKEN_CHARS: usize = 16;
+/// Required character length for high-entropy 256-bit hexadecimal control-plane secret tokens (`64` hex chars = `32` bytes).
+pub const MIN_AUTH_TOKEN_CHARS: usize = 64;
 
 /// Prefix identifying a per-target derived admission credential (`zulufs-target-v1:<64-hex>`).
 pub const TARGET_SCOPED_TOKEN_PREFIX: &str = "zulufs-target-v1:";
@@ -358,23 +358,27 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Derives a 32-byte secret key from a human-configured token string (`>= 16` chars, or exact
-/// 64-char hex key).
+/// Parses a high-entropy 256-bit control-plane secret from an exact 64-character hexadecimal
+/// string (`32` random bytes, e.g. `openssl rand -hex 32`).
+///
+/// Human-memorable passphrases, non-hex strings, and trivial uniform-byte keys (such as all-zero
+/// `00..00` or repeated single bytes `aa..aa`) are strictly rejected so captured wire MACs can
+/// never be used as an offline password verifier.
 pub fn secret_from_token_str(raw: &str) -> Result<[u8; 32]> {
     let trimmed = raw.trim();
-    if trimmed.len() < MIN_AUTH_TOKEN_CHARS {
-        return Err(ZulufsError::InvalidArgument(format!(
-            "auth token must be at least {MIN_AUTH_TOKEN_CHARS} characters (got {})",
+    let exact = hex_decode_32(trimmed).ok_or_else(|| {
+        ZulufsError::InvalidArgument(format!(
+            "control-plane auth token must be a high-entropy {MIN_AUTH_TOKEN_CHARS}-character hexadecimal 256-bit key (got {} chars; passphrases are rejected)",
             trimmed.len()
-        )));
+        ))
+    })?;
+    if exact.iter().all(|&b| b == exact[0]) {
+        return Err(ZulufsError::InvalidArgument(
+            "control-plane auth token must not be a trivial uniform-byte key (generate 256-bit random hex, e.g. 'openssl rand -hex 32')"
+                .into(),
+        ));
     }
-    if let Some(exact) = hex_decode_32(trimmed) {
-        return Ok(exact);
-    }
-    let mut h = Sha256::new();
-    h.update(b"zulufs-secret-kdf-v1:");
-    h.update(trimmed.as_bytes());
-    Ok(h.finalize())
+    Ok(exact)
 }
 
 /// Credential held by a `StorageTarget` for authenticating with `PlacementGroup` and verifying
@@ -398,13 +402,14 @@ impl std::fmt::Debug for NodeAuthCredential {
 }
 
 impl NodeAuthCredential {
-    /// Parses either a `zulufs-target-v1:<64-hex>` target-scoped token or a cluster node token.
+    /// Parses either a `zulufs-target-v1:<64-hex>` target-scoped token or a 64-hex 256-bit cluster
+    /// node secret.
     pub fn parse_token(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         if let Some(rest) = trimmed.strip_prefix(TARGET_SCOPED_TOKEN_PREFIX) {
-            let key = hex_decode_32(rest).ok_or_else(|| {
+            let key = secret_from_token_str(rest).map_err(|_| {
                 ZulufsError::InvalidArgument(
-                    "invalid zulufs-target-v1 token: expected 64 hex chars".into(),
+                    "invalid zulufs-target-v1 token: expected high-entropy 64 hex chars".into(),
                 )
             })?;
             Ok(Self::TargetScoped(key))
@@ -513,8 +518,10 @@ pub fn parse_target_scrub_token(raw: &str) -> Result<[u8; 32]> {
                 .into(),
         ));
     };
-    hex_decode_32(rest).ok_or_else(|| {
-        ZulufsError::InvalidArgument("invalid zulufs-scrub-v1 token: expected 64 hex chars".into())
+    secret_from_token_str(rest).map_err(|_| {
+        ZulufsError::InvalidArgument(
+            "invalid zulufs-scrub-v1 token: expected high-entropy 64 hex chars".into(),
+        )
     })
 }
 
