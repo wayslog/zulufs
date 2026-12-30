@@ -1973,6 +1973,18 @@ async fn apply_authorize_src_checked<K: KvEngine + DirIndexStore>(
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
     validate_name(&src_name)?;
+    if let Some(existing_state) = kv
+        .get(cfs.state_cf, &rename_dedup_key(true, intent_id))
+        .await?
+    {
+        if existing_state.as_ref() == [2u8] {
+            return Err(ZulufsError::StaleHandle(
+                "cross-shard rename AuthorizeSrc fenced by prior abort".into(),
+            ));
+        }
+        let resp = CrossShardRenameCommitResp { overwritten: None };
+        return zulufs_common::encode_compact(&resp);
+    }
     let auth_key = rename_src_auth_key(intent_id);
     if let Some(raw) = kv.get(cfs.state_cf, &auth_key).await? {
         let rec: RenameSrcAuthRecord = zulufs_common::decode_compact(&raw)?;
@@ -1988,14 +2000,6 @@ async fn apply_authorize_src_checked<K: KvEngine + DirIndexStore>(
         return Err(ZulufsError::InvalidArgument(
             "conflicting AuthorizeSrcChecked intent_id".into(),
         ));
-    }
-    if kv
-        .get(cfs.state_cf, &rename_dedup_key(true, intent_id))
-        .await?
-        .is_some()
-    {
-        let resp = CrossShardRenameCommitResp { overwritten: None };
-        return zulufs_common::encode_compact(&resp);
     }
     let src_dm = fsm
         .load_existing_parent_dir_meta(kv, cfs, src_parent)

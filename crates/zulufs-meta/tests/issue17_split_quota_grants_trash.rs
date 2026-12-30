@@ -24284,6 +24284,50 @@ async fn cycle8_fenced_remove_src_abort_intent_renew_outbox_livelock_and_parent_
         .is_some(),
         "ROOT/a must remain intact after fenced delayed RemoveSrc"
     );
+    let delayed_checked_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::RemoveSrcChecked {
+                intent_id: sw_intent,
+                src_parent: InodeId::ROOT,
+                src_name: a_name.clone(),
+                expected_inode: dir_a,
+                caller_uid: 0,
+                dir_lock_expires_at_ms: None,
+            },
+        })
+        .await
+        .expect_err("delayed RemoveSrcChecked after AbortRenameSrc must fail with StaleHandle");
+    assert!(
+        matches!(delayed_checked_err, ZulufsError::StaleHandle(_)),
+        "expected StaleHandle, got {delayed_checked_err:?}"
+    );
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: a_name.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some(),
+        "ROOT/a must remain intact after fenced delayed RemoveSrcChecked"
+    );
+    let delayed_auth_err = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::AuthorizeSrcChecked {
+                intent_id: sw_intent,
+                src_parent: InodeId::ROOT,
+                src_name: a_name.clone(),
+                expected_inode: dir_a,
+                caller_uid: 0,
+            },
+        })
+        .await
+        .expect_err("delayed AuthorizeSrcChecked after AbortRenameSrc must fail with StaleHandle");
+    assert!(
+        matches!(delayed_auth_err, ZulufsError::StaleHandle(_)),
+        "expected StaleHandle, got {delayed_auth_err:?}"
+    );
 
     // -------------------------------------------------------------------------
     // Scenario 2: Atomic `RenewRenameIntent` extends live intent & never resurrects cleared intent
@@ -24335,6 +24379,31 @@ async fn cycle8_fenced_remove_src_abort_intent_renew_outbox_livelock_and_parent_
     .unwrap();
     assert_eq!(live_after.expires_at_ms, extended_ms);
     assert_eq!(live_after.locked_dirs, vec![dir_a, dir_b]);
+
+    s0.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: now_ms,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RenewRenameIntent {
+                intent_id: ren_intent,
+                new_expires_at_ms: now_ms + 500,
+                locked_dirs: None,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let live_monotonic: RenameIntentRecord = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", ren_intent))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        live_monotonic.expires_at_ms, extended_ms,
+        "RenewRenameIntent must be monotonic and never shrink expires_at_ms"
+    );
 
     s0.raft()
         .client_write(MetaRaftRequest {
@@ -24758,6 +24827,790 @@ async fn cycle8_fenced_remove_src_abort_intent_renew_outbox_livelock_and_parent_
     })
     .await
     .unwrap();
+
+    srv_s1.shutdown().await;
+    srv_s0.shutdown().await;
+}
+
+/// Regression tests for Cycle 9 review findings:
+/// 1. Sweep `RemoveSrc` returning `Err(StaleHandle)` after partial cycle-abort clears `b"M/"`
+///    without leaking (both when `dst` was already reverted and when duplicate `dst` remains).
+/// 2. Sweep `RemoveSrc` probes `intent.src_partition_shard` when `src_parent` split after
+///    `AbortRenameSrc` wrote `b"NR/" = [2u8]` so the post-split shard never deletes `src/a`.
+/// 3. Cycle-abort probes `orig_src_shard` when `src_parent` was rmdir'd or split after
+///    `RemoveSrc` committed `b"NR/" = [1u8]` so `dst/a` (the sole link) is never reverted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle9_sweep_stale_handle_recovery_and_abort_src_probe_after_rmdir_or_split() {
+    use zulufs_common::{
+        CrossShardRenameAction, CrossShardRenameCommitReq, DirEntry, DirRenameLockAction,
+        DirRenameLockReq, FileType, RmdirReq, SplitDirSubrangeReq,
+    };
+    use zulufs_meta::namespace::types::{
+        RenameIntentRecord, encode_ino_key3, encode_u64_key, encode_u64_key3,
+    };
+
+    let srv_s0 = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv_s0.namespace_shard(HomeShardId(0)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv_s0.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    s0.bootstrap_root().await.unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: InodeId::ROOT,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    // -------------------------------------------------------------------------
+    // Case 1: Sweep `StaleHandle` Variant A — `dst` already reverted, `b"NR/" = [2u8]`
+    // -------------------------------------------------------------------------
+    let c1_src_name = find_name_for_half("c9_c1_src", true, 1);
+    let c1_dst_name = find_name_for_half("c9_c1_dst", false, 1);
+    let c1_dst_child = find_name_for_half("c9_c1_mv", false, 2);
+    let c1_src_dir = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c1_src_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c1_dst_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c1_dst_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c1_meta = s1
+        .get_dir_meta(GetDirMetaReq {
+            dir_ino: c1_src_dir,
+        })
+        .await
+        .unwrap();
+    let c1_intent = 900_001_001u64;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key3(b"NI/", c1_intent),
+            &[1u8],
+        )
+        .await
+        .unwrap();
+    s1.kv()
+        .put(
+            s1.cfs().state_cf,
+            &encode_u64_key3(b"NR/", c1_intent),
+            &[2u8],
+        )
+        .await
+        .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", c1_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: c1_intent,
+                src_parent: InodeId::ROOT,
+                src_name: c1_src_name.clone(),
+                src_partition_shard: HomeShardId(1),
+                dst_parent: c1_dst_dir,
+                dst_name: c1_dst_child.clone(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: c1_src_dir,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(InodeId::ROOT),
+                observed_parent_gen: Some(c1_meta.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let swept1 = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        swept1 >= 1,
+        "sweep Variant A must clear previously aborted intent"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", c1_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "Variant A must clear b\"M/\" without leaking"
+    );
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: c1_src_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some(),
+        "Variant A must keep source intact"
+    );
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq {
+            dir_ino: c1_src_dir
+        })
+        .await
+        .unwrap()
+        .dir_meta
+        .parent_ino,
+        InodeId::ROOT,
+        "Variant A must NOT update parent_ino"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 2: Sweep `StaleHandle` Variant B — duplicate `dst` remains, `b"NR/" = [2u8]`, acyclic
+    // -------------------------------------------------------------------------
+    let c2_src_name = find_name_for_half("c9_c2_src", true, 3);
+    let c2_dst_name = find_name_for_half("c9_c2_dst", false, 3);
+    let c2_dst_child = find_name_for_half("c9_c2_mv", false, 4);
+    let c2_src_dir = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c2_src_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c2_dst_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c2_dst_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c2_meta = s1
+        .get_dir_meta(GetDirMetaReq {
+            dir_ino: c2_src_dir,
+        })
+        .await
+        .unwrap();
+    let c2_intent = 900_002_001u64;
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::InstallDst {
+            intent_id: c2_intent,
+            dst_parent: c2_dst_dir,
+            dst_name: c2_dst_child.clone(),
+            entry: DirEntry {
+                inode_id: c2_src_dir,
+                file_type: FileType::Directory,
+                name: bytes::Bytes::from(c2_dst_child.clone()),
+            },
+            overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    s1.kv()
+        .put(
+            s1.cfs().state_cf,
+            &encode_u64_key3(b"NR/", c2_intent),
+            &[2u8],
+        )
+        .await
+        .unwrap();
+    s1.dir_rename_lock(DirRenameLockReq {
+        dir_ino: c2_src_dir,
+        intent_id: c2_intent,
+        action: DirRenameLockAction::Acquire { lease_ms: 10_000 },
+    })
+    .await
+    .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", c2_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: c2_intent,
+                src_parent: InodeId::ROOT,
+                src_name: c2_src_name.clone(),
+                src_partition_shard: HomeShardId(1),
+                dst_parent: c2_dst_dir,
+                dst_name: c2_dst_child.clone(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: c2_src_dir,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(InodeId::ROOT),
+                observed_parent_gen: Some(c2_meta.parent_gen),
+                locked_dirs: vec![c2_src_dir],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let swept2 = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        swept2 >= 1,
+        "sweep Variant B must revert duplicate dst and clear intent"
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: c2_dst_dir,
+            name: c2_dst_child,
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "Variant B must revert duplicate dst dentry"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", c2_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "Variant B must clear b\"M/\""
+    );
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: c2_src_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some(),
+        "Variant B must keep source intact"
+    );
+    for (ns, ino) in [(s0, c2_dst_dir), (s1, c2_src_dir)] {
+        assert!(
+            ns.kv()
+                .get(ns.cfs().state_cf, &encode_ino_key3(b"DL/", ino))
+                .await
+                .unwrap()
+                .is_none(),
+            "Variant B must release b\"DL/\" locks"
+        );
+    }
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq {
+            dir_ino: c2_src_dir
+        })
+        .await
+        .unwrap()
+        .dir_meta
+        .parent_ino,
+        InodeId::ROOT,
+        "Variant B must NOT update parent_ino"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 3: `b"NR/" = [2u8]` on `s0`, `dst` reverted, then `src_parent` splits `s0 -> s1`
+    // -------------------------------------------------------------------------
+    let c3_src_parent = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c9_c3_sp", false, 5),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let _c3_keep = s0
+        .mkdir(MkdirReq {
+            parent: c3_src_parent,
+            name: find_name_for_half("c9_c3_keep", false, 6),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap();
+    let c3_child_name = find_name_for_half("c9_c3_hi", true, 6);
+    let c3_child_dir = s0
+        .mkdir(MkdirReq {
+            parent: c3_src_parent,
+            name: c3_child_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c3_dst_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c9_c3_dst", false, 7),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c3_meta = s0
+        .get_dir_meta(GetDirMetaReq {
+            dir_ino: c3_child_dir,
+        })
+        .await
+        .unwrap();
+    let c3_intent = 900_003_001u64;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key3(b"NI/", c3_intent),
+            &[1u8],
+        )
+        .await
+        .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key3(b"NR/", c3_intent),
+            &[2u8],
+        )
+        .await
+        .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", c3_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: c3_intent,
+                src_parent: c3_src_parent,
+                src_name: c3_child_name.clone(),
+                src_partition_shard: HomeShardId(0),
+                dst_parent: c3_dst_dir,
+                dst_name: find_name_for_half("c9_c3_dname", false, 8),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: c3_child_dir,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(c3_src_parent),
+                observed_parent_gen: Some(c3_meta.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: c3_src_parent,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: c3_src_parent,
+            name: c3_child_name.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some(),
+        "split must migrate upper-half child_a to s1"
+    );
+
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", c3_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "Case 3 must clear b\"M/\" after probing original shard s0"
+    );
+    assert_eq!(
+        s1.lookup_dentry(LookupReq {
+            parent: c3_src_parent,
+            name: c3_child_name,
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(c3_child_dir),
+        "Case 3 must NOT delete split_src/child_a on s1 after s0 already aborted"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 4a: Cycle-abort probes `orig_src_shard` after `RemoveSrc` [1u8] + `rmdir(src_parent)`
+    // -------------------------------------------------------------------------
+    let c4a_ephem_name = find_name_for_half("c9_c4a_ephem", true, 9);
+    let c4a_ephem = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c4a_ephem_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c4a_mv_name = "mv_d".to_owned();
+    let c4a_mv = s1
+        .mkdir(MkdirReq {
+            parent: c4a_ephem,
+            name: c4a_mv_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c4a_dst_b_name = find_name_for_half("c9_c4a_b", false, 9);
+    let c4a_dst_b = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c4a_dst_b_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s1.pre_shard_dir(PreShardDirReq {
+        dir_ino: c4a_mv,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: c4a_dst_b,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: c4a_dst_b_name,
+        dst_parent: c4a_mv,
+        dst_name: find_name_for_half("c9_c4a_b_in_mv", false, 10),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: c4a_dst_b })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        c4a_mv,
+        "Case 4a cycle setup requires dst_b.parent_ino == mv_d"
+    );
+
+    let c4a_intent = 900_004_001u64;
+    let c4a_mv_in_b = find_name_for_half("c9_c4a_mv_in_b", false, 11);
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::InstallDst {
+            intent_id: c4a_intent,
+            dst_parent: c4a_dst_b,
+            dst_name: c4a_mv_in_b.clone(),
+            entry: DirEntry {
+                inode_id: c4a_mv,
+                file_type: FileType::Directory,
+                name: bytes::Bytes::from(c4a_mv_in_b.clone()),
+            },
+            overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    let c4a_mv_meta = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: c4a_mv })
+        .await
+        .unwrap();
+    s1.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::RemoveSrc {
+            intent_id: c4a_intent,
+            src_parent: c4a_ephem,
+            src_name: c4a_mv_name.clone(),
+            expected_inode: c4a_mv,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    s1.rmdir(RmdirReq {
+        parent: InodeId::ROOT,
+        name: c4a_ephem_name,
+    })
+    .await
+    .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", c4a_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: c4a_intent,
+                src_parent: c4a_ephem,
+                src_name: c4a_mv_name,
+                src_partition_shard: HomeShardId(1),
+                dst_parent: c4a_dst_b,
+                dst_name: c4a_mv_in_b.clone(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: c4a_mv,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(c4a_ephem),
+                observed_parent_gen: Some(c4a_mv_meta.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", c4a_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "Case 4a must clear b\"M/\""
+    );
+    assert_eq!(
+        s0.lookup_dentry(LookupReq {
+            parent: c4a_dst_b,
+            name: c4a_mv_in_b,
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(c4a_mv),
+        "Case 4a must NOT revert sole remaining dst_b/mv_d after RemoveSrc [1u8] + rmdir"
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 4b: Cycle-abort probes `orig_src_shard` after `RemoveSrc` [1u8] + `split(src_parent)`
+    // -------------------------------------------------------------------------
+    let c4b_sp = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c9_c4b_sp", false, 12),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let _c4b_keep = s0
+        .mkdir(MkdirReq {
+            parent: c4b_sp,
+            name: find_name_for_half("c9_c4b_keep", false, 12),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap();
+    let c4b_mv_name = find_name_for_half("c9_c4b_mv", true, 12);
+    let c4b_mv = s0
+        .mkdir(MkdirReq {
+            parent: c4b_sp,
+            name: c4b_mv_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let c4b_dst_b_name = find_name_for_half("c9_c4b_b", false, 13);
+    let c4b_dst_b = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: c4b_dst_b_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: c4b_mv,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: c4b_dst_b,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: c4b_dst_b_name,
+        dst_parent: c4b_mv,
+        dst_name: find_name_for_half("c9_c4b_b_in_mv", false, 14),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: c4b_dst_b })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        c4b_mv,
+        "Case 4b cycle setup requires dst_b2.parent_ino == mv_d2"
+    );
+
+    let c4b_intent = 900_004_002u64;
+    let c4b_mv_in_b = find_name_for_half("c9_c4b_mv_in_b", false, 15);
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::InstallDst {
+            intent_id: c4b_intent,
+            dst_parent: c4b_dst_b,
+            dst_name: c4b_mv_in_b.clone(),
+            entry: DirEntry {
+                inode_id: c4b_mv,
+                file_type: FileType::Directory,
+                name: bytes::Bytes::from(c4b_mv_in_b.clone()),
+            },
+            overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    let c4b_mv_meta = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: c4b_mv })
+        .await
+        .unwrap();
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::RemoveSrc {
+            intent_id: c4b_intent,
+            src_parent: c4b_sp,
+            src_name: c4b_mv_name.clone(),
+            expected_inode: c4b_mv,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    s0.split_dir_subrange(SplitDirSubrangeReq {
+        dir_ino: c4b_sp,
+        dest_shard: HomeShardId(1),
+    })
+    .await
+    .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", c4b_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: c4b_intent,
+                src_parent: c4b_sp,
+                src_name: c4b_mv_name,
+                src_partition_shard: HomeShardId(0),
+                dst_parent: c4b_dst_b,
+                dst_name: c4b_mv_in_b.clone(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: c4b_mv,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(c4b_sp),
+                observed_parent_gen: Some(c4b_mv_meta.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", c4b_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "Case 4b must clear b\"M/\""
+    );
+    assert_eq!(
+        s0.lookup_dentry(LookupReq {
+            parent: c4b_dst_b,
+            name: c4b_mv_in_b,
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(c4b_mv),
+        "Case 4b must NOT revert sole remaining dst_b2/mv_d2 after RemoveSrc [1u8] + split"
+    );
 
     srv_s1.shutdown().await;
     srv_s0.shutdown().await;

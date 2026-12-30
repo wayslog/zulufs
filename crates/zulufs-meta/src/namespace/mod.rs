@@ -70,6 +70,12 @@ enum DirLockVerify {
     ParentGone,
 }
 
+enum SrcPresenceCheck {
+    PresentOnFencedShard,
+    Absent,
+    ShardChanged,
+}
+
 struct LeaderSessionLeases {
     epoch_origin: Instant,
     seeded_term: u64,
@@ -3039,49 +3045,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             | DirLockVerify::DepthExceeded
                             | DirLockVerify::ParentGone),
                         ) => {
-                            let src_already_removed = self
-                                .abort_rename_src(
+                            return self
+                                .abort_cyclic_dir_rename_in_coordinator(
                                     intent_id,
-                                    req.src_parent,
-                                    &req.src_name,
+                                    &req,
                                     src_entry.inode_id,
-                                )
-                                .await?;
-                            if !src_already_removed {
-                                self.revert_cyclic_rename_dst(
-                                    req.dst_parent,
-                                    &req.dst_name,
-                                    src_entry.inode_id,
-                                )
-                                .await?;
-                            }
-                            if self.is_leader() {
-                                let _ = self
-                                    .propose_internal(NamespaceCmd::ClearRenameIntent {
-                                        intent_id,
-                                        stage_parent_update_outbox: false,
-                                    })
-                                    .await;
-                            }
-                            if checked.is_some() {
-                                self.clear_remote_src_auth(
-                                    intent_id,
                                     &[orig_src_shard, cur_src_shard],
+                                    checked.is_some(),
+                                    outcome,
                                 )
                                 .await;
-                            }
-                            return match outcome {
-                                DirLockVerify::ParentGone => {
-                                    Err(ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))
-                                }
-                                DirLockVerify::Cycle | DirLockVerify::DepthExceeded => {
-                                    Err(ZulufsError::InvalidArgument(
-                                        "cross-shard rename cycle detected after lock expiry"
-                                            .into(),
-                                    ))
-                                }
-                                DirLockVerify::Locked(_) => unreachable!(),
-                            };
                         }
                         Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
                             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3127,45 +3100,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         | DirLockVerify::DepthExceeded
                         | DirLockVerify::ParentGone),
                     ) => {
-                        let src_already_removed = self
-                            .abort_rename_src(
+                        return self
+                            .abort_cyclic_dir_rename_in_coordinator(
                                 intent_id,
-                                req.src_parent,
-                                &req.src_name,
+                                &req,
                                 src_entry.inode_id,
+                                &[orig_src_shard, cur_src_shard],
+                                checked.is_some(),
+                                outcome,
                             )
-                            .await?;
-                        if !src_already_removed {
-                            self.revert_cyclic_rename_dst(
-                                req.dst_parent,
-                                &req.dst_name,
-                                src_entry.inode_id,
-                            )
-                            .await?;
-                        }
-                        if self.is_leader() {
-                            let _ = self
-                                .propose_internal(NamespaceCmd::ClearRenameIntent {
-                                    intent_id,
-                                    stage_parent_update_outbox: false,
-                                })
-                                .await;
-                        }
-                        if checked.is_some() {
-                            self.clear_remote_src_auth(intent_id, &[orig_src_shard, cur_src_shard])
-                                .await;
-                        }
-                        return match outcome {
-                            DirLockVerify::ParentGone => {
-                                Err(ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))
-                            }
-                            DirLockVerify::Cycle | DirLockVerify::DepthExceeded => {
-                                Err(ZulufsError::InvalidArgument(
-                                    "cross-shard rename cycle detected after lock expiry".into(),
-                                ))
-                            }
-                            DirLockVerify::Locked(_) => unreachable!(),
-                        };
+                            .await;
                     }
                     Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3224,14 +3168,25 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     continue;
                 }
                 Err(ZulufsError::StaleHandle(_)) => {
+                    if !locked_dirs.is_empty() {
+                        self.release_dir_rename_locks(intent_id, &locked_dirs).await;
+                    }
                     return Err(ZulufsError::Busy(
                         "cross-shard rename aborted concurrently by recovery sweep".into(),
                     ));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if !locked_dirs.is_empty() {
+                        self.release_dir_rename_locks(intent_id, &locked_dirs).await;
+                    }
+                    return Err(e);
+                }
             }
         }
         if !removed_src {
+            if !locked_dirs.is_empty() {
+                self.release_dir_rename_locks(intent_id, &locked_dirs).await;
+            }
             return Err(ZulufsError::Busy(
                 "cross-shard rename RemoveSrc exceeded partition split retries".into(),
             ));
@@ -7671,16 +7626,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 dir_lock_expires_at_ms: _,
             } => {
                 let _ = self.ensure_linearizable_leader().await?;
-                if self
+                if let Some(existing_state) = self
                     .kv
                     .get(
                         self.cfs.state_cf,
                         &m5_enterprise::rename_dedup_key(true, *intent_id),
                     )
                     .await?
-                    .is_some()
                 {
-                    return Ok(zulufs_common::CrossShardRenameCommitResp { overwritten: None });
+                    if existing_state.as_ref() == [1u8] {
+                        return Ok(zulufs_common::CrossShardRenameCommitResp { overwritten: None });
+                    }
+                    if existing_state.as_ref() == [2u8] {
+                        return Err(ZulufsError::StaleHandle(
+                            "cross-shard rename RemoveSrc fenced by prior abort".into(),
+                        ));
+                    }
                 }
                 let pre_authorized = match self
                     .kv
@@ -7729,16 +7690,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 ..
             } => {
                 let _ = self.ensure_linearizable_leader().await?;
-                if self
+                if let Some(existing_state) = self
                     .kv
                     .get(
                         self.cfs.state_cf,
                         &m5_enterprise::rename_dedup_key(true, *intent_id),
                     )
                     .await?
-                    .is_some()
                 {
-                    return Ok(zulufs_common::CrossShardRenameCommitResp { overwritten: None });
+                    if existing_state.as_ref() == [1u8] {
+                        return Ok(zulufs_common::CrossShardRenameCommitResp { overwritten: None });
+                    }
+                    if existing_state.as_ref() == [2u8] {
+                        return Err(ZulufsError::StaleHandle(
+                            "cross-shard rename AuthorizeSrc fenced by prior abort".into(),
+                        ));
+                    }
                 }
                 self.ensure_remote_dir_owner_mode_synced(*src_parent)
                     .await?;
@@ -8016,15 +7983,44 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         ))
     }
 
+    async fn send_abort_rename_src_to_shard(
+        &self,
+        target_shard: zulufs_common::HomeShardId,
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: &str,
+        moved_inode: InodeId,
+    ) -> zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> {
+        let abort_req = zulufs_common::CrossShardRenameCommitReq {
+            action: zulufs_common::CrossShardRenameAction::AbortRenameSrc {
+                intent_id,
+                src_parent,
+                src_name: src_name.to_owned(),
+                expected_inode: moved_inode,
+            },
+        };
+        if target_shard == self.fsm.config().home_shard {
+            self.cross_shard_rename_commit(abort_req).await
+        } else {
+            self.call_remote_shard(
+                target_shard,
+                RpcOpCode::NsCrossShardRenameCommit,
+                true,
+                &abort_req,
+            )
+            .await
+        }
+    }
+
     async fn abort_rename_src(
         &self,
         intent_id: u64,
         src_parent: InodeId,
         src_name: &str,
         moved_inode: InodeId,
-    ) -> zulufs_common::Result<bool> {
+        known_src_shards: &[zulufs_common::HomeShardId],
+    ) -> zulufs_common::Result<(bool, Option<zulufs_common::HomeShardId>)> {
         let src_h16 = dir_name_hash16(src_name.as_bytes());
-        let self_shard = self.fsm.config().home_shard;
         for attempt in 0..16u16 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8034,39 +8030,84 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 Err(ZulufsError::EntryNotFound(ref msg))
                     if !Self::is_shard_routing_not_found(msg) =>
                 {
-                    return Ok(false);
+                    let mut seen: Vec<zulufs_common::HomeShardId> = Vec::new();
+                    for &probe_shard in known_src_shards {
+                        if seen.contains(&probe_shard) {
+                            continue;
+                        }
+                        seen.push(probe_shard);
+                        match self
+                            .send_abort_rename_src_to_shard(
+                                probe_shard,
+                                intent_id,
+                                src_parent,
+                                src_name,
+                                moved_inode,
+                            )
+                            .await
+                        {
+                            Ok(resp) if resp.overwritten.is_some() => {
+                                return Ok((true, Some(probe_shard)));
+                            }
+                            Ok(_) | Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {}
+                            Err(ZulufsError::EntryNotFound(ref m))
+                                if !Self::is_shard_routing_not_found(m) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok((false, None));
                 }
                 Err(e) => return Err(e),
             };
             let src_shard = src_dm
                 .shard_for_hash16(src_h16)
                 .unwrap_or(src_parent.home_shard());
-            let abort_req = zulufs_common::CrossShardRenameCommitReq {
-                action: zulufs_common::CrossShardRenameAction::AbortRenameSrc {
-                    intent_id,
-                    src_parent,
-                    src_name: src_name.to_owned(),
-                    expected_inode: moved_inode,
-                },
-            };
-            let res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
-                if src_shard == self_shard {
-                    self.cross_shard_rename_commit(abort_req).await
-                } else {
-                    self.call_remote_shard(
-                        src_shard,
-                        RpcOpCode::NsCrossShardRenameCommit,
-                        true,
-                        &abort_req,
+            let mut probe_shards: Vec<zulufs_common::HomeShardId> = Vec::new();
+            for &s in known_src_shards {
+                if s != src_shard && !probe_shards.contains(&s) {
+                    probe_shards.push(s);
+                }
+            }
+            for p in &src_dm.partitions {
+                if p.owner_shard != src_shard && !probe_shards.contains(&p.owner_shard) {
+                    probe_shards.push(p.owner_shard);
+                }
+            }
+            for probe_shard in probe_shards {
+                match self
+                    .send_abort_rename_src_to_shard(
+                        probe_shard,
+                        intent_id,
+                        src_parent,
+                        src_name,
+                        moved_inode,
                     )
                     .await
-                };
-            match res {
-                Ok(resp) => return Ok(resp.overwritten.is_some()),
+                {
+                    Ok(resp) if resp.overwritten.is_some() => {
+                        return Ok((true, Some(probe_shard)));
+                    }
+                    Ok(_) | Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {}
+                    Err(ZulufsError::EntryNotFound(ref m))
+                        if !Self::is_shard_routing_not_found(m) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match self
+                .send_abort_rename_src_to_shard(
+                    src_shard,
+                    intent_id,
+                    src_parent,
+                    src_name,
+                    moved_inode,
+                )
+                .await
+            {
+                Ok(resp) => return Ok((resp.overwritten.is_some(), Some(src_shard))),
                 Err(ZulufsError::EntryNotFound(ref msg))
                     if !Self::is_shard_routing_not_found(msg) =>
                 {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt + 1 < 16 => continue,
                 Err(e) => return Err(e),
@@ -8075,6 +8116,133 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Err(ZulufsError::Busy(
             "abort_rename_src exceeded partition split retries".into(),
         ))
+    }
+
+    async fn check_src_still_has_moved_on_fenced_shard(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        moved_inode: InodeId,
+        fallback_shard: zulufs_common::HomeShardId,
+        fenced_shard: Option<zulufs_common::HomeShardId>,
+    ) -> zulufs_common::Result<SrcPresenceCheck> {
+        let Some(f_shard) = fenced_shard else {
+            return Ok(SrcPresenceCheck::Absent);
+        };
+        let src_h16 = dir_name_hash16(src_name.as_bytes());
+        let sdm = match self.fetch_dir_meta_any_shard(src_parent).await {
+            Ok(dm) => dm,
+            Err(ZulufsError::EntryNotFound(ref msg)) if !Self::is_shard_routing_not_found(msg) => {
+                return Ok(SrcPresenceCheck::Absent);
+            }
+            Err(e) => return Err(e),
+        };
+        let eff_src_shard = sdm.shard_for_hash16(src_h16).unwrap_or(fallback_shard);
+        if eff_src_shard != f_shard {
+            return Ok(SrcPresenceCheck::ShardChanged);
+        }
+        let lreq = LookupReq {
+            parent: src_parent,
+            name: src_name.to_owned(),
+        };
+        let lres = if eff_src_shard == self.fsm.config().home_shard {
+            self.lookup_dentry(lreq).await
+        } else {
+            self.call_remote_shard::<_, LookupDentryResp>(
+                eff_src_shard,
+                RpcOpCode::NsLookupDentry,
+                false,
+                &lreq,
+            )
+            .await
+        };
+        match lres {
+            Ok(resp)
+                if resp
+                    .attr
+                    .as_ref()
+                    .is_some_and(|a| a.inode_id == moved_inode) =>
+            {
+                Ok(SrcPresenceCheck::PresentOnFencedShard)
+            }
+            Ok(_) => Ok(SrcPresenceCheck::Absent),
+            Err(ZulufsError::EntryNotFound(ref msg)) if !Self::is_shard_routing_not_found(msg) => {
+                Ok(SrcPresenceCheck::Absent)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn abort_cyclic_dir_rename_in_coordinator(
+        &self,
+        intent_id: u64,
+        req: &RenameReq,
+        moved_inode: InodeId,
+        src_shards: &[zulufs_common::HomeShardId; 2],
+        has_checked_guard: bool,
+        outcome: DirLockVerify,
+    ) -> zulufs_common::Result<()> {
+        for abort_attempt in 0..4u8 {
+            let (src_already_removed, fenced_shard) = self
+                .abort_rename_src(
+                    intent_id,
+                    req.src_parent,
+                    &req.src_name,
+                    moved_inode,
+                    src_shards,
+                )
+                .await?;
+            if src_already_removed {
+                break;
+            }
+            match self
+                .check_src_still_has_moved_on_fenced_shard(
+                    req.src_parent,
+                    &req.src_name,
+                    moved_inode,
+                    src_shards[1],
+                    fenced_shard,
+                )
+                .await?
+            {
+                SrcPresenceCheck::PresentOnFencedShard => {
+                    self.revert_cyclic_rename_dst(req.dst_parent, &req.dst_name, moved_inode)
+                        .await?;
+                    break;
+                }
+                SrcPresenceCheck::Absent => break,
+                SrcPresenceCheck::ShardChanged => {
+                    if abort_attempt + 1 < 4 {
+                        continue;
+                    }
+                    return Err(ZulufsError::Busy(
+                        "cross-shard rename abort interrupted by concurrent partition split".into(),
+                    ));
+                }
+            }
+        }
+        if self.is_leader() {
+            let _ = self
+                .propose_internal(NamespaceCmd::ClearRenameIntent {
+                    intent_id,
+                    stage_parent_update_outbox: false,
+                })
+                .await;
+        }
+        if has_checked_guard {
+            self.clear_remote_src_auth(intent_id, src_shards).await;
+        }
+        match outcome {
+            DirLockVerify::ParentGone => {
+                Err(ZulufsError::EntryNotFound(format!("{:?}", req.dst_parent)))
+            }
+            DirLockVerify::Cycle | DirLockVerify::DepthExceeded => {
+                Err(ZulufsError::InvalidArgument(
+                    "cross-shard rename cycle detected after lock expiry".into(),
+                ))
+            }
+            DirLockVerify::Locked(_) => unreachable!(),
+        }
     }
 
     async fn clear_remote_src_auth(&self, intent_id: u64, shards: &[zulufs_common::HomeShardId]) {
@@ -8539,73 +8707,45 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             | DirLockVerify::DepthExceeded
                             | DirLockVerify::ParentGone,
                         ) => {
-                            let Ok(src_already_removed) = self
+                            let Ok((src_already_removed, fenced_shard)) = self
                                 .abort_rename_src(
                                     intent.intent_id,
                                     intent.src_parent,
                                     &intent.src_name,
                                     intent.moved_inode,
+                                    &[intent.src_partition_shard],
                                 )
                                 .await
                             else {
                                 continue;
                             };
-                            let src_still_has_moved = if src_already_removed {
-                                false
-                            } else {
-                                match self.fetch_dir_meta_any_shard(intent.src_parent).await {
-                                    Ok(sdm) => {
-                                        let eff_src_shard = sdm
-                                            .shard_for_hash16(src_h16)
-                                            .unwrap_or(intent.src_partition_shard);
-                                        let lreq = LookupReq {
-                                            parent: intent.src_parent,
-                                            name: intent.src_name.clone(),
-                                        };
-                                        let lres = if eff_src_shard == self_shard {
-                                            self.lookup_dentry(lreq).await
-                                        } else {
-                                            self.call_remote_shard::<_, LookupDentryResp>(
-                                                eff_src_shard,
-                                                RpcOpCode::NsLookupDentry,
-                                                false,
-                                                &lreq,
-                                            )
-                                            .await
-                                        };
-                                        match lres {
-                                            Ok(resp) => resp
-                                                .attr
-                                                .as_ref()
-                                                .is_some_and(|a| a.inode_id == intent.moved_inode),
-                                            Err(ZulufsError::EntryNotFound(ref msg))
-                                                if !Self::is_shard_routing_not_found(msg) =>
-                                            {
-                                                false
-                                            }
-                                            Err(_) => continue,
-                                        }
-                                    }
-                                    Err(ZulufsError::EntryNotFound(ref msg))
-                                        if !Self::is_shard_routing_not_found(msg) =>
-                                    {
-                                        false
-                                    }
-                                    Err(_) => continue,
-                                }
-                            };
-                            if !src_already_removed
-                                && src_still_has_moved
-                                && self
-                                    .revert_cyclic_rename_dst(
-                                        intent.dst_parent,
-                                        &intent.dst_name,
+                            if !src_already_removed {
+                                match self
+                                    .check_src_still_has_moved_on_fenced_shard(
+                                        intent.src_parent,
+                                        &intent.src_name,
                                         intent.moved_inode,
+                                        intent.src_partition_shard,
+                                        fenced_shard,
                                     )
                                     .await
-                                    .is_err()
-                            {
-                                continue;
+                                {
+                                    Ok(SrcPresenceCheck::PresentOnFencedShard) => {
+                                        if self
+                                            .revert_cyclic_rename_dst(
+                                                intent.dst_parent,
+                                                &intent.dst_name,
+                                                intent.moved_inode,
+                                            )
+                                            .await
+                                            .is_err()
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    Ok(SrcPresenceCheck::Absent) => {}
+                                    Ok(SrcPresenceCheck::ShardChanged) | Err(_) => continue,
+                                }
                             }
                             if self
                                 .propose_internal(NamespaceCmd::ClearRenameIntent {
@@ -8652,26 +8792,166 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             }
                         };
                     let rm_ok = if let Some(eff_src_shard) = eff_src_shard_opt {
-                        let rm_req = zulufs_common::CrossShardRenameCommitReq {
-                            action: zulufs_common::CrossShardRenameAction::RemoveSrc {
-                                intent_id: intent.intent_id,
-                                src_parent: intent.src_parent,
-                                src_name: intent.src_name.clone(),
-                                expected_inode: intent.moved_inode,
-                                dir_lock_expires_at_ms: sweep_lock_exp_ms,
-                            },
-                        };
-                        if eff_src_shard == self_shard {
-                            self.cross_shard_rename_commit(rm_req).await.is_ok()
+                        let pre_probe_res: Option<
+                            zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp>,
+                        > = if intent.moved_file_type == FileType::Directory
+                            && intent.src_parent != intent.dst_parent
+                            && eff_src_shard != intent.src_partition_shard
+                        {
+                            match self
+                                .send_abort_rename_src_to_shard(
+                                    intent.src_partition_shard,
+                                    intent.intent_id,
+                                    intent.src_parent,
+                                    &intent.src_name,
+                                    intent.moved_inode,
+                                )
+                                .await
+                            {
+                                Ok(resp) if resp.overwritten.is_some() => Some(Ok(resp)),
+                                Ok(_) => Some(Err(ZulufsError::StaleHandle(
+                                    "cross-shard rename RemoveSrc fenced by prior abort on original shard"
+                                        .into(),
+                                ))),
+                                Err(ZulufsError::StaleDirPartitionEpoch { .. }) => None,
+                                Err(ZulufsError::EntryNotFound(ref msg))
+                                    if !Self::is_shard_routing_not_found(msg) =>
+                                {
+                                    None
+                                }
+                                Err(_) => {
+                                    if !sweep_acquired_locks.is_empty() {
+                                        self.release_dir_rename_locks(
+                                            intent.intent_id,
+                                            &sweep_acquired_locks,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                            }
                         } else {
-                            self.call_remote_shard::<_, zulufs_common::CrossShardRenameCommitResp>(
-                                eff_src_shard,
-                                RpcOpCode::NsCrossShardRenameCommit,
-                                true,
-                                &rm_req,
-                            )
-                            .await
-                            .is_ok()
+                            None
+                        };
+                        let rm_res = if let Some(probed) = pre_probe_res {
+                            probed
+                        } else {
+                            let rm_req = zulufs_common::CrossShardRenameCommitReq {
+                                action: zulufs_common::CrossShardRenameAction::RemoveSrc {
+                                    intent_id: intent.intent_id,
+                                    src_parent: intent.src_parent,
+                                    src_name: intent.src_name.clone(),
+                                    expected_inode: intent.moved_inode,
+                                    dir_lock_expires_at_ms: sweep_lock_exp_ms,
+                                },
+                            };
+                            if eff_src_shard == self_shard {
+                                self.cross_shard_rename_commit(rm_req).await
+                            } else {
+                                self.call_remote_shard::<_, zulufs_common::CrossShardRenameCommitResp>(
+                                    eff_src_shard,
+                                    RpcOpCode::NsCrossShardRenameCommit,
+                                    true,
+                                    &rm_req,
+                                )
+                                .await
+                            }
+                        };
+                        match rm_res {
+                            Ok(_) => true,
+                            Err(ZulufsError::StaleHandle(_)) => {
+                                if dst_still_matches {
+                                    let Ok((src_already_removed, fenced_shard)) = self
+                                        .abort_rename_src(
+                                            intent.intent_id,
+                                            intent.src_parent,
+                                            &intent.src_name,
+                                            intent.moved_inode,
+                                            &[intent.src_partition_shard],
+                                        )
+                                        .await
+                                    else {
+                                        if !sweep_acquired_locks.is_empty() {
+                                            self.release_dir_rename_locks(
+                                                intent.intent_id,
+                                                &sweep_acquired_locks,
+                                            )
+                                            .await;
+                                        }
+                                        continue;
+                                    };
+                                    if !src_already_removed {
+                                        match self
+                                            .check_src_still_has_moved_on_fenced_shard(
+                                                intent.src_parent,
+                                                &intent.src_name,
+                                                intent.moved_inode,
+                                                intent.src_partition_shard,
+                                                fenced_shard,
+                                            )
+                                            .await
+                                        {
+                                            Ok(SrcPresenceCheck::PresentOnFencedShard) => {
+                                                if self
+                                                    .revert_cyclic_rename_dst(
+                                                        intent.dst_parent,
+                                                        &intent.dst_name,
+                                                        intent.moved_inode,
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    if !sweep_acquired_locks.is_empty() {
+                                                        self.release_dir_rename_locks(
+                                                            intent.intent_id,
+                                                            &sweep_acquired_locks,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            Ok(SrcPresenceCheck::Absent) => {}
+                                            Ok(SrcPresenceCheck::ShardChanged) | Err(_) => {
+                                                if !sweep_acquired_locks.is_empty() {
+                                                    self.release_dir_rename_locks(
+                                                        intent.intent_id,
+                                                        &sweep_acquired_locks,
+                                                    )
+                                                    .await;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                if self
+                                    .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                        intent_id: intent.intent_id,
+                                        stage_parent_update_outbox: false,
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    let mut all_locks = intent.locked_dirs;
+                                    all_locks.extend(sweep_acquired_locks.iter().copied());
+                                    all_locks.sort_by_key(|ino| ino.as_raw());
+                                    all_locks.dedup();
+                                    if !all_locks.is_empty() {
+                                        self.release_dir_rename_locks(intent.intent_id, &all_locks)
+                                            .await;
+                                    }
+                                    swept += 1;
+                                } else if !sweep_acquired_locks.is_empty() {
+                                    self.release_dir_rename_locks(
+                                        intent.intent_id,
+                                        &sweep_acquired_locks,
+                                    )
+                                    .await;
+                                }
+                                continue;
+                            }
+                            Err(_) => false,
                         }
                     } else {
                         true
