@@ -27628,3 +27628,483 @@ async fn cycle11_quota_trash_checkpoint_spilled_hardlinks_restore_validation_and
 
     srv2.shutdown().await;
 }
+
+/// Cycle 12 regression:
+/// - `Create` and `OpenWrite` reject oversized `expected_size` before mutating state or creating
+///   `Dense { chunk_count: u32::MAX }`.
+/// - `ReserveChunks` rejects `u32::MAX` and promotes large non-sparse jumps to `Sparse`.
+/// - `Setattr` validates `req.size` before revoking active buffer holders, and both `Setattr` and
+///   `Truncate` validate `revoked_flushed` size before mutating `attr.size` or `truncate_seq`.
+/// - Truncating a dense multi-chunk reservation stages a single `DeleteChunkRangeIfSeqLt` task
+///   (no per-chunk KV batch / `Vec<u32>` expansion) and cleans up cleanly via `run_graveyard_pass`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle12_bounded_dense_reservation_flushed_size_validation_and_range_reclaim() {
+    use zulufs_common::{
+        ChunkAllocMap, OpenFileReq, ReserveChunksReq, SetattrReq, TruncateReq, WriteBufferMode,
+    };
+    use zulufs_meta::namespace::types::{DeferredReclaimTask, PREFIX_RECLAIM_TASK};
+    use zulufs_meta::raft_adaptor::MetaRaftResponse;
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+
+    // 1. Create rejects both u64::MAX and i64::MAX (exceeds MAX_DENSE_RESERVATION_CHUNKS).
+    for bad_exp in [u64::MAX, i64::MAX as u64, (4_097u64) * 64 * 1024 * 1024] {
+        let err = s0
+            .create(CreateReq {
+                parent: InodeId::ROOT,
+                name: "bad_create".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 1201,
+                handle_id: 1,
+                callback_endpoint: None,
+                expected_size: Some(bad_exp),
+                alloc_view_id: 1,
+            })
+            .await
+            .expect_err("Create must reject oversized expected_size");
+        assert!(
+            matches!(err, ZulufsError::InvalidArgument(_)),
+            "expected InvalidArgument for expected_size={bad_exp}, got {err:?}"
+        );
+    }
+
+    // 2. Valid create (64-chunk = 4 GiB dense reservation) succeeds.
+    let dense_ino = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "dense_64".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1201,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(64 * 64 * 1024 * 1024),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let attr_before = s0
+        .getattr(GetattrReq {
+            inode_id: dense_ino,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(
+        attr_before.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 64 }
+    );
+
+    // 3. OpenWrite rejects expected_size = i64::MAX (exceeds MAX_DENSE_RESERVATION_CHUNKS).
+    let ow_err = s0
+        .open_file(OpenFileReq {
+            inode_id: dense_ino,
+            session_id: 1201,
+            handle_id: 3,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: Some(i64::MAX as u64),
+        })
+        .await
+        .expect_err("OpenWrite must reject expected_size exceeding dense limit");
+    assert!(matches!(ow_err, ZulufsError::InvalidArgument(_)));
+
+    // 4. Close the unclosed buffered handle (avoids waiting 60s session_grace_ms on revoke),
+    //    re-reserve 64 dense chunks, and verify Truncate(0) stages ONE DeleteChunkRangeIfSeqLt [0..64).
+    s0.close_file(CloseFileReq {
+        inode_id: dense_ino,
+        session_id: 1201,
+        handle_id: 2,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: attr_before.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let res64 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: dense_ino,
+            target_chunk_idx: 63,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res64.alloc_map, ChunkAllocMap::Dense { chunk_count: 64 });
+    s0.truncate(TruncateReq {
+        inode_id: dense_ino,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+    let tasks = s0
+        .kv()
+        .scan_prefix(s0.cfs().state_cf, PREFIX_RECLAIM_TASK)
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "dense truncate must stage a single range task instead of 64 per-chunk tasks"
+    );
+    let task: DeferredReclaimTask = zulufs_common::decode_compact(&tasks[0].1).unwrap();
+    assert!(matches!(
+        task,
+        DeferredReclaimTask::DeleteChunkRangeIfSeqLt {
+            inode_id,
+            start_chunk_idx: 0,
+            end_chunk_idx_exclusive: 64,
+            ..
+        } if inode_id == dense_ino
+    ));
+    let _ = s0.run_graveyard_pass().await.unwrap();
+
+    // 5. ReserveChunks rejects u32::MAX (sparse and non-sparse) and promotes large jumps to Sparse.
+    let sparse_attr = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "sparse_jump".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1202,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let sparse_ino = sparse_attr.inode_id;
+    s0.close_file(CloseFileReq {
+        inode_id: sparse_ino,
+        session_id: 1202,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: sparse_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    for sparse in [false, true] {
+        let err = s0
+            .reserve_chunks(ReserveChunksReq {
+                inode_id: sparse_ino,
+                target_chunk_idx: u32::MAX,
+                sparse,
+            })
+            .await
+            .expect_err("ReserveChunks must reject target_chunk_idx u32::MAX");
+        assert!(matches!(err, ZulufsError::InvalidArgument(_)));
+    }
+    let jump_resp = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: sparse_ino,
+            target_chunk_idx: 100_000,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    match jump_resp.alloc_map {
+        ChunkAllocMap::Sparse(bm) => {
+            assert_eq!(bm.len(), 1);
+            assert!(bm.contains(100_000));
+        }
+        other => panic!("expected Sparse promotion on large jump, got {other:?}"),
+    }
+    // Truncate(0) completes instantaneously without enumerating 100,000 dense entries.
+    s0.truncate(TruncateReq {
+        inode_id: sparse_ino,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+
+    // 6. Setattr rejects oversized size BEFORE revoking active ExclusiveBuffered holder, and both
+    //    Setattr and Truncate reject oversized revoked_flushed without bumping truncate_seq.
+    let held_ino = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "held".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1203,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    use zulufs_meta::namespace::types::{InodeOpenState, encode_ino_key};
+    let open_before: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", held_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_before.write_mode,
+        WriteBufferMode::ExclusiveBuffered {
+            holder_session: 1203
+        }
+    );
+    let oversized = i64::MAX as u64 + 2;
+    let sa_err = s0
+        .setattr(SetattrReq {
+            inode_id: held_ino,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(oversized),
+            atime_ns: None,
+            mtime_ns: None,
+        })
+        .await
+        .expect_err("Setattr must reject oversized size");
+    assert!(matches!(sa_err, ZulufsError::InvalidArgument(_)));
+    let open_after: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", held_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_after.write_mode,
+        WriteBufferMode::ExclusiveBuffered {
+            holder_session: 1203
+        },
+        "oversized Setattr must fail before revoking ExclusiveBuffered holder"
+    );
+
+    let seq_before = s0
+        .getattr(GetattrReq { inode_id: held_ino })
+        .await
+        .unwrap()
+        .attr
+        .truncate_seq;
+    for raw_cmd in [
+        NamespaceCmd::Setattr {
+            req: SetattrReq {
+                inode_id: held_ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: Some(0),
+                atime_ns: None,
+                mtime_ns: None,
+            },
+            revoked_flushed: Some((oversized, seq_before)),
+            revoked_holder: Some(1203),
+        },
+        NamespaceCmd::Truncate {
+            req: TruncateReq {
+                inode_id: held_ino,
+                new_size: 0,
+            },
+            revoked_flushed: Some((oversized, seq_before)),
+            revoked_holder: Some(1203),
+        },
+    ] {
+        let wr = s0
+            .raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1_000,
+                payload: zulufs_common::encode_compact(&raw_cmd).unwrap(),
+            })
+            .await
+            .unwrap();
+        match wr.data {
+            MetaRaftResponse::Err(werr) => {
+                assert!(matches!(
+                    ZulufsError::from(werr),
+                    ZulufsError::InvalidArgument(_)
+                ));
+            }
+            MetaRaftResponse::Ok(_) => {
+                panic!("oversized revoked_flushed must be rejected")
+            }
+        }
+    }
+    let attr_after = s0
+        .getattr(GetattrReq { inode_id: held_ino })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(attr_after.truncate_seq, seq_before);
+    assert_eq!(attr_after.size, 0);
+
+    srv.shutdown().await;
+}
+
+/// Cycle 12 regression:
+/// Unauthenticated `NotLeader` hints never poison `remote_leader_hint`, invalid-auth responses
+/// invalidate the existing hint, and redirect chasing is strictly bounded by hop cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle12_placement_redirect_hints_require_auth_and_are_bounded() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zulufs_common::PlacementRegisterShardReq;
+    use zulufs_meta::{MetaServer, MetaServerConfig};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct RedirectStub {
+        next_addr: parking_lot::RwLock<Option<String>>,
+        hits: Arc<AtomicUsize>,
+        return_bad_auth_ok: bool,
+    }
+    impl RpcHandler for RedirectStub {
+        fn handle_rpc(
+            &self,
+            _ctx: RpcContext,
+            _payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let next = self.next_addr.read().clone();
+            let bad_ok = self.return_bad_auth_ok;
+            Box::pin(async move {
+                if bad_ok {
+                    return Ok(bytes::Bytes::from_static(b"unauthenticated-bogus-ok"));
+                }
+                Err(ZulufsError::NotLeader {
+                    group_id: 0,
+                    leader_id: Some(99),
+                    leader_addr: next,
+                })
+            })
+        }
+    }
+
+    // Build a 10-node redirect chain (longer than MAX_PLACEMENT_REDIRECT_HOPS = 4).
+    let mut transports = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut stubs = Vec::new();
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    for _ in 0..10 {
+        let tcp = TcpTransport::new();
+        let stub = Arc::new(RedirectStub {
+            next_addr: parking_lot::RwLock::new(None),
+            hits: Arc::clone(&total_hits),
+            return_bad_auth_ok: false,
+        });
+        let ep = tcp
+            .bind_and_serve("127.0.0.1:0", stub.clone(), None)
+            .await
+            .unwrap();
+        transports.push(tcp);
+        endpoints.push(ep);
+        stubs.push(stub);
+    }
+    for i in 0..9 {
+        *stubs[i].next_addr.write() = Some(endpoints[i + 1].as_str().to_owned());
+    }
+
+    let bad_tcp = TcpTransport::new();
+    let bad_hits = Arc::new(AtomicUsize::new(0));
+    let bad_ep = bad_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(RedirectStub {
+                next_addr: parking_lot::RwLock::new(None),
+                hits: Arc::clone(&bad_hits),
+                return_bad_auth_ok: true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let kv = Arc::new(MemoryEngine::new());
+    let shard_only = MetaServer::start(
+        MetaServerConfig {
+            node_id: 50,
+            bind_addr: "127.0.0.1:0".into(),
+            host_placement: false,
+            placement_endpoints: vec![endpoints[0].clone()],
+            shards: vec![HomeShardId(0)],
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        kv,
+    )
+    .await
+    .unwrap();
+
+    let reg_err = shard_only
+        .placement()
+        .register_shard_anywhere(
+            PlacementRegisterShardReq {
+                shard_id: HomeShardId(0),
+                endpoints: vec!["127.0.0.1:1".into()],
+            },
+            1,
+        )
+        .await
+        .expect_err("unauthenticated redirect chain must not succeed");
+    let _ = reg_err;
+    let hits = total_hits.load(Ordering::Relaxed);
+    assert!(
+        hits <= 5,
+        "redirect chain must stop at 1 seed + MAX_PLACEMENT_REDIRECT_HOPS (4) = 5 hits, got {hits}"
+    );
+    let cands_after_redirect = shard_only.placement().placement_rpc_candidates();
+    assert_eq!(
+        cands_after_redirect,
+        vec![endpoints[0].clone()],
+        "unauthenticated NotLeader hints must not poison remote_leader_hint: {cands_after_redirect:?}"
+    );
+
+    // Seed a bogus remote_leader_hint pointing at `bad_ep`, verify invalid-auth Ok clears it.
+    shard_only
+        .placement()
+        .observe_remote_leader(bad_ep.as_str());
+    assert!(
+        shard_only
+            .placement()
+            .placement_rpc_candidates()
+            .contains(&bad_ep)
+    );
+    let _ = shard_only
+        .placement()
+        .register_shard_anywhere(
+            PlacementRegisterShardReq {
+                shard_id: HomeShardId(0),
+                endpoints: vec!["127.0.0.1:1".into()],
+            },
+            1,
+        )
+        .await;
+    assert!(
+        bad_hits.load(Ordering::Relaxed) >= 1,
+        "seeded bad_ep should have been dialed"
+    );
+    assert!(
+        !shard_only
+            .placement()
+            .placement_rpc_candidates()
+            .contains(&bad_ep),
+        "invalid-auth Ok response must invalidate remote_leader_hint"
+    );
+
+    shard_only.shutdown().await;
+    bad_tcp.shutdown();
+    for tcp in transports {
+        tcp.shutdown();
+    }
+}

@@ -428,6 +428,26 @@ pub(crate) fn validate_file_size_limit(size: u64) -> Result<()> {
     Ok(())
 }
 
+/// Ceiling for contiguous `ChunkAllocMap::Dense` chunk reservations (`256 GiB`).
+pub(crate) const MAX_DENSE_RESERVATION_CHUNKS: u32 = 4_096;
+
+/// Maximum single contiguous jump allowed before promoting a reservation to `Sparse` (`16 GiB`).
+pub(crate) const MAX_DENSE_STEP_CHUNKS: u32 = 256;
+
+/// Validates an `expected_size` hint against both [`MAX_QUOTA_FILE_SIZE_BYTES`] and
+/// [`MAX_DENSE_RESERVATION_CHUNKS`], returning the exact chunk count (never silently clamping).
+#[inline]
+pub(crate) fn validate_expected_size_chunks(size: u64) -> Result<u32> {
+    validate_file_size_limit(size)?;
+    let chunks = size.div_ceil(zulufs_common::CHUNK_SIZE_BYTES as u64);
+    if chunks > u64::from(MAX_DENSE_RESERVATION_CHUNKS) {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "expected_size {size} requires {chunks} chunks, exceeding dense reservation limit {MAX_DENSE_RESERVATION_CHUNKS}"
+        )));
+    }
+    Ok(chunks as u32)
+}
+
 /// Computes a checked non-negative signed quota byte increase from `old_size` to `new_size`.
 #[inline]
 pub(crate) fn checked_quota_size_increase(old_size: u64, new_size: u64) -> Result<i64> {
@@ -452,6 +472,75 @@ pub(crate) fn retired_quota_bytes(attr: &InodeAttr) -> i64 {
     } else {
         0
     }
+}
+
+/// Checks whether reserving `target_chunk_idx` fits within remaining `DirQuota` (home shard) or
+/// `QuotaGrant` (remote shard) headroom, returning an optional dense reservation ceiling.
+pub(crate) async fn check_reserve_chunks_quota_headroom<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    quota_root_ino: Option<InodeId>,
+    attr_size: u64,
+    target_chunk_idx: u32,
+) -> Result<Option<u32>> {
+    let Some(qroot) = quota_root_ino else {
+        return Ok(None);
+    };
+    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+    let min_write_end = u64::from(target_chunk_idx)
+        .saturating_mul(chunk_bytes)
+        .saturating_add(1);
+    let min_delta = min_write_end.saturating_sub(attr_size);
+
+    if qroot.home_shard() == fsm.config().home_shard {
+        if let Some(q) = load_dir_quota(kv, cfs, qroot).await?
+            && q.max_bytes > 0
+        {
+            let rem = q.max_bytes.saturating_sub(q.used_bytes);
+            if min_delta > rem {
+                return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
+                    qroot,
+                    min_delta,
+                    0,
+                    &format!(
+                        "directory quota exceeded reserving chunk {target_chunk_idx} for {qroot:?}"
+                    ),
+                )));
+            }
+            let max_dense = attr_size
+                .saturating_add(rem)
+                .div_ceil(chunk_bytes)
+                .max(1)
+                .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
+            return Ok(Some(max_dense));
+        }
+        return Ok(None);
+    }
+
+    let grant = load_quota_grant(kv, cfs, qroot).await?;
+    if !grant.initialized {
+        if min_delta > 0 {
+            return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
+                qroot, min_delta, 0,
+            )));
+        }
+        return Ok(Some(1));
+    }
+    if grant.unquoted || grant.max_bytes_unlimited {
+        return Ok(None);
+    }
+    if min_delta > grant.avail_bytes {
+        return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
+            qroot, min_delta, 0,
+        )));
+    }
+    let max_dense = attr_size
+        .saturating_add(grant.avail_bytes)
+        .div_ceil(chunk_bytes)
+        .max(1)
+        .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
+    Ok(Some(max_dense))
 }
 
 /// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` locally (home `DirQuota`

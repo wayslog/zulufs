@@ -988,13 +988,55 @@ impl ZulufsClient {
                 &close_req,
             )
             .await;
-        if !self.session.is_paused()
-            && let Err(ref err) = close_res
-            && !SessionAgent::is_terminal_close_error(err)
-        {
-            self.session
-                .enqueue_pending_close_async(close_req, false)
-                .await;
+        if !self.session.is_paused() {
+            match close_res {
+                Err(ZulufsError::QuotaExceeded(_))
+                    if handle.writable && close_req.final_size.is_some() =>
+                {
+                    let pending_trim_req = CloseFileReq {
+                        final_size: None,
+                        ..close_req.clone()
+                    };
+                    let (fb_res, used_pending_trim) = {
+                        let r = self
+                            .router
+                            .call_meta_shard::<_, ()>(
+                                handle.inode_id.home_shard(),
+                                RpcOpCode::NsCloseFilePendingTrim,
+                                true,
+                                &pending_trim_req,
+                            )
+                            .await;
+                        if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                            let r2 = self
+                                .router
+                                .call_meta_shard::<_, ()>(
+                                    handle.inode_id.home_shard(),
+                                    RpcOpCode::NsCloseFile,
+                                    true,
+                                    &pending_trim_req,
+                                )
+                                .await;
+                            (r2, false)
+                        } else {
+                            (r, true)
+                        }
+                    };
+                    if let Err(ref fb_err) = fb_res
+                        && !SessionAgent::is_terminal_close_error(fb_err)
+                    {
+                        self.session
+                            .enqueue_pending_close_async(pending_trim_req, used_pending_trim)
+                            .await;
+                    }
+                }
+                Err(ref err) if !SessionAgent::is_terminal_close_error(err) => {
+                    self.session
+                        .enqueue_pending_close_async(close_req, false)
+                        .await;
+                }
+                _ => {}
+            }
         }
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
         if handle.writable {
@@ -1170,6 +1212,9 @@ impl ZulufsClient {
             .router
             .call_meta_shard(ino.home_shard(), RpcOpCode::NsSetattr, true, &req)
             .await?;
+        if has_size {
+            self.session.clear_quota_fenced(ino);
+        }
         if has_size && let Ok(ga) = self.getattr(ino).await {
             let io_lock = self.session.inode_io_lock(ino);
             let _io_guard = io_lock.lock().await;
@@ -1460,6 +1505,7 @@ impl ZulufsClient {
                 &TruncateReq { inode_id, new_size },
             )
             .await?;
+        self.session.clear_quota_fenced(inode_id);
         if let Ok(ga) = self.getattr(inode_id).await {
             let io_lock = self.session.inode_io_lock(inode_id);
             let _io_guard = io_lock.lock().await;
@@ -2012,7 +2058,7 @@ impl ZulufsClient {
             false,
         )
         .await?;
-        let attr: InodeAttr = self
+        let attr: InodeAttr = match self
             .router
             .call_meta_shard(
                 handle.inode_id.home_shard(),
@@ -2025,7 +2071,18 @@ impl ZulufsClient {
                     observed_truncate_seq: obs_seq,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(a) => {
+                self.session.clear_quota_fenced(handle.inode_id);
+                a
+            }
+            Err(e @ ZulufsError::QuotaExceeded(_)) => {
+                self.session.mark_quota_fenced(handle.inode_id);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.session.with_inode_state_mut(handle.inode_id, |st| {
             st.attr.size = st.attr.size.max(attr.size);
             st.dirty_size_reported = true;
@@ -2485,6 +2542,12 @@ impl ZulufsClient {
                 session_id: self.session.session_id(),
             });
         }
+        if self.session.is_quota_fenced(handle.inode_id) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                handle.inode_id
+            )));
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -2701,6 +2764,12 @@ impl ZulufsClient {
             return Err(ZulufsError::ClientLeaseExpired {
                 session_id: self.session.session_id(),
             });
+        }
+        if self.session.is_quota_fenced(handle.inode_id) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                handle.inode_id
+            )));
         }
         if data.is_empty() {
             return Ok(0);
@@ -3746,6 +3815,7 @@ mod split_retry_tests {
                     Some(RpcOpCode::NsSessionHeartbeat) => {
                         zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
                             heartbeat_seq: 1,
+                            over_quota_inodes: Vec::new(),
                         })
                     }
                     Some(RpcOpCode::NsGetDirMeta) => {

@@ -18,13 +18,78 @@ use crate::namespace::fsm::{
     DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, validate_name,
 };
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached,
+    MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, QuotaBatchCache, check_and_charge_quota,
+    check_and_charge_quota_cached, check_reserve_chunks_quota_headroom,
     checked_quota_size_increase, load_dir_parent_gen, retire_deleted_directory,
     retired_quota_bytes, stage_dir_parent_gen, stage_outbox_item, stage_trash_move,
-    validate_file_size_limit,
+    validate_expected_size_chunks, validate_file_size_limit,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
+
+#[inline]
+fn has_tail_over_reserved(alloc_map: &ChunkAllocMap, kept: u32) -> bool {
+    match alloc_map {
+        ChunkAllocMap::Dense { chunk_count } => *chunk_count > kept,
+        ChunkAllocMap::Sparse(bm) => bm.iter().any(|c| c >= kept),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_tail_chunk_reclaims<K: KvEngine>(
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    inode_id: InodeId,
+    stripe_seed: zulufs_common::StripeSeed,
+    alloc_map: &ChunkAllocMap,
+    kept: u32,
+    cutoff_truncate_seq: u32,
+) -> Result<bool> {
+    match alloc_map {
+        ChunkAllocMap::Dense { chunk_count } => {
+            if *chunk_count > kept {
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+                stage_deferred_task(
+                    cfs,
+                    batch,
+                    &DeferredReclaimTask::DeleteChunkRangeIfSeqLt {
+                        task_id: tid,
+                        inode_id,
+                        stripe_seed,
+                        start_chunk_idx: kept,
+                        end_chunk_idx_exclusive: *chunk_count,
+                        cutoff_truncate_seq,
+                    },
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        ChunkAllocMap::Sparse(bm) => {
+            let mut staged = false;
+            for chunk_idx in bm.iter().filter(|&c| c >= kept) {
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+                stage_deferred_task(
+                    cfs,
+                    batch,
+                    &DeferredReclaimTask::DeleteChunkIfSeqLt {
+                        task_id: tid,
+                        inode_id,
+                        stripe_seed,
+                        chunk_idx,
+                        cutoff_truncate_seq,
+                    },
+                )?;
+                staged = true;
+            }
+            Ok(staged)
+        }
+    }
+}
 
 /// Moves an `nlink == 0` inode into either `OrphanInode` (if ANY reader OR writer handle is open)
 /// or `GraveyardInode` (if `0` handles remain).
@@ -133,27 +198,18 @@ async fn apply_truncate_inner<K: KvEngine>(
             }
         };
 
-        let mut scheduled_tail_delete = false;
-        let tail_chunks: Vec<u32> = match &old_alloc {
-            ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
-            ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
-        };
-        for chunk_idx in tail_chunks {
-            let tid = counters.next_reclaim_task_id;
-            counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
+        let scheduled_tail_delete = stage_tail_chunk_reclaims::<K>(
+            cfs,
+            batch,
+            &mut counters,
+            attr.inode_id,
+            attr.stripe_seed,
+            &old_alloc,
+            kept,
+            new_seq,
+        )?;
+        if scheduled_tail_delete {
             counters_dirty = true;
-            stage_deferred_task(
-                cfs,
-                batch,
-                &DeferredReclaimTask::DeleteChunkIfSeqLt {
-                    task_id: tid,
-                    inode_id: attr.inode_id,
-                    stripe_seed: attr.stripe_seed,
-                    chunk_idx,
-                    cutoff_truncate_seq: new_seq,
-                },
-            )?;
-            scheduled_tail_delete = true;
         }
         // Record whole-tail cutoff `(kept, new_seq)` even if `old_alloc` was sparse/dense so
         // pre-truncate chunks >= `kept` read as empty zero-holes until Graveyard drains them!
@@ -194,6 +250,11 @@ async fn apply_truncate_inner<K: KvEngine>(
                     },
                 )?;
             }
+        }
+        if open_st.crashed_writer_pending_trim {
+            let mut open_st = open_st;
+            open_st.crashed_writer_pending_trim = false;
+            fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
         }
     }
     // On expand (`new_size > old_size`): preserve `fence.pending_zero_offset` unchanged and leave
@@ -1005,6 +1066,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             mark_over_quota_pending_trim,
         } => {
             ensure_session_not_evicted(kv, cfs, session_id).await?;
+            let expected_chunks = match expected_size {
+                Some(exp) => Some(validate_expected_size_chunks(exp)?),
+                None => None,
+            };
             let mut attr = fsm
                 .load_inode(kv, cfs, inode_id)
                 .await?
@@ -1064,16 +1129,13 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .await?;
                 fsm.stage_counters(cfs, batch, &counters)?;
             }
-            if let Some(exp) = expected_size {
-                validate_file_size_limit(exp)?;
-                let need = aligned_chunks_ceil(exp);
-                if need > attr.alloc_map.reserved_upper_bound()
-                    && let ChunkAllocMap::Dense {
-                        ref mut chunk_count,
-                    } = attr.alloc_map
-                {
-                    *chunk_count = (*chunk_count).max(need);
-                }
+            if let Some(need) = expected_chunks
+                && need > attr.alloc_map.reserved_upper_bound()
+                && let ChunkAllocMap::Dense {
+                    ref mut chunk_count,
+                } = attr.alloc_map
+            {
+                *chunk_count = (*chunk_count).max(need);
             }
 
             let prev_writers = open_st.total_writer_handles();
@@ -1239,17 +1301,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         if open_st.crashed_writer_pending_trim {
                             open_st.crashed_writer_pending_trim = false;
                             fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
-                            let over: Vec<u32> = match &attr.alloc_map {
-                                ChunkAllocMap::Dense { chunk_count } => {
-                                    (kept..*chunk_count).collect()
-                                }
-                                ChunkAllocMap::Sparse(bm) => {
-                                    bm.iter().filter(|&c| c >= kept).collect()
-                                }
-                            };
+                            let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
                             let has_partial_tail =
                                 attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
-                            if !over.is_empty() || has_partial_tail {
+                            if has_over || has_partial_tail {
                                 let cutoff_seq = attr.truncate_seq.saturating_add(1);
                                 attr.truncate_seq = cutoff_seq;
                                 let mut fence =
@@ -1258,24 +1313,18 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                     Some(c) => c,
                                     None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
                                 };
-                                if !over.is_empty() {
+                                if has_over {
                                     fence.cutoffs.push((kept, cutoff_seq));
-                                    for chunk_idx in over {
-                                        let tid = counters.next_reclaim_task_id;
-                                        counters.next_reclaim_task_id =
-                                            counters.next_reclaim_task_id.saturating_add(1);
-                                        stage_deferred_task(
-                                            cfs,
-                                            batch,
-                                            &DeferredReclaimTask::DeleteChunkIfSeqLt {
-                                                task_id: tid,
-                                                inode_id: req.inode_id,
-                                                stripe_seed: attr.stripe_seed,
-                                                chunk_idx,
-                                                cutoff_truncate_seq: cutoff_seq,
-                                            },
-                                        )?;
-                                    }
+                                    let _ = stage_tail_chunk_reclaims::<K>(
+                                        cfs,
+                                        batch,
+                                        counters,
+                                        req.inode_id,
+                                        attr.stripe_seed,
+                                        &attr.alloc_map,
+                                        kept,
+                                        cutoff_seq,
+                                    )?;
                                 }
                                 if has_partial_tail {
                                     let pz = fence
@@ -1371,6 +1420,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && obs_seq == attr.truncate_seq
                     && flushed_sz > attr.size
                 {
+                    validate_file_size_limit(flushed_sz)?;
                     attr.size = flushed_sz;
                 }
                 if let Some(holder) = revoked_holder
@@ -1441,6 +1491,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
+                validate_file_size_limit(flushed_sz)?;
                 attr.size = flushed_sz;
             }
             if let Some(holder) = revoked_holder
@@ -1489,24 +1540,53 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             Ok(Vec::new())
         }
         NamespaceCmd::ReserveChunks(req) => {
+            let Some(required_chunks) = req.target_chunk_idx.checked_add(1) else {
+                return Err(ZulufsError::InvalidArgument(
+                    "target_chunk_idx u32::MAX is not addressable".into(),
+                ));
+            };
             let mut attr = fsm
                 .load_inode(kv, cfs, req.inode_id)
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+            let open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+            if open_st.crashed_writer_pending_trim {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before reserving additional chunks",
+                    req.inode_id
+                )));
+            }
+            let quota_max_dense = check_reserve_chunks_quota_headroom(
+                fsm,
+                kv,
+                cfs,
+                attr.quota_root_ino,
+                attr.size,
+                req.target_chunk_idx,
+            )
+            .await?;
             if req.sparse {
                 attr.alloc_map.mark_allocated(req.target_chunk_idx);
             } else {
                 let current_res = attr.alloc_map.reserved_upper_bound();
-                let target_watermark = ChunkAllocMap::next_reservation_watermark(
-                    current_res,
-                    req.target_chunk_idx.saturating_add(1),
-                );
-                match &mut attr.alloc_map {
-                    ChunkAllocMap::Dense { chunk_count } => {
-                        *chunk_count = (*chunk_count).max(target_watermark);
-                    }
-                    ChunkAllocMap::Sparse(bm) => {
-                        bm.insert(req.target_chunk_idx);
+                let target_watermark =
+                    ChunkAllocMap::next_reservation_watermark(current_res, required_chunks);
+                let dense_ceiling = quota_max_dense.map_or(MAX_DENSE_RESERVATION_CHUNKS, |m| {
+                    m.max(required_chunks).min(MAX_DENSE_RESERVATION_CHUNKS)
+                });
+                let clamped_watermark = target_watermark.min(dense_ceiling);
+                if clamped_watermark > MAX_DENSE_RESERVATION_CHUNKS
+                    || req.target_chunk_idx > current_res.saturating_add(MAX_DENSE_STEP_CHUNKS)
+                {
+                    attr.alloc_map.mark_allocated_sparse(req.target_chunk_idx);
+                } else {
+                    match &mut attr.alloc_map {
+                        ChunkAllocMap::Dense { chunk_count } => {
+                            *chunk_count = (*chunk_count).max(clamped_watermark);
+                        }
+                        ChunkAllocMap::Sparse(bm) => {
+                            bm.insert(req.target_chunk_idx);
+                        }
                     }
                 }
             }
@@ -1622,6 +1702,13 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 attr.mtime_ns = now_ns;
                 attr.ctime_ns = now_ns;
                 fsm.stage_inode(cfs, batch, &attr)?;
+                if attr.alloc_map.reserved_upper_bound() <= aligned_chunks_ceil(attr.size) {
+                    let mut open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+                    if open_st.crashed_writer_pending_trim {
+                        open_st.crashed_writer_pending_trim = false;
+                        fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+                    }
+                }
             }
             zulufs_common::encode_compact(&attr)
         }
@@ -1668,6 +1755,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let mut inode_cache: std::collections::HashMap<InodeId, Option<InodeAttr>> =
                 std::collections::HashMap::new();
             let mut any_updated = false;
+            let mut over_quota_inodes: Vec<InodeId> = Vec::new();
             for rep in reported_sizes {
                 if let std::collections::hash_map::Entry::Vacant(e) =
                     inode_cache.entry(rep.inode_id)
@@ -1698,6 +1786,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             attr.mtime_ns = now_ns;
                             fsm.stage_inode(cfs, batch, attr)?;
                             any_updated = true;
+                            if attr.alloc_map.reserved_upper_bound()
+                                <= aligned_chunks_ceil(attr.size)
+                            {
+                                let mut open_st =
+                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                if open_st.crashed_writer_pending_trim {
+                                    open_st.crashed_writer_pending_trim = false;
+                                    fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                }
+                                over_quota_inodes.retain(|&id| id != rep.inode_id);
+                            }
                         }
                         Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
                             let mut open_st = fsm.load_open_state(kv, cfs, rep.inode_id).await?;
@@ -1707,6 +1806,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 open_st.crashed_writer_pending_trim = true;
                                 fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
                             }
+                            if !over_quota_inodes.contains(&rep.inode_id) {
+                                over_quota_inodes.push(rep.inode_id);
+                            }
                         }
                         Err(e) => return Err(e),
                     }
@@ -1715,7 +1817,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if any_updated {
                 fsm.stage_counters(cfs, batch, &counters)?;
             }
-            Ok(Vec::new())
+            if over_quota_inodes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                zulufs_common::encode_compact(&over_quota_inodes)
+            }
         }
         NamespaceCmd::Flock(req) => {
             if !matches!(req.mode, FlockMode::Unlock) {
@@ -1848,23 +1954,19 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         enqueue_graveyard(cfs, batch, &attr)?;
                     } else if had_writer && remaining_writers == 0 {
                         let kept = aligned_chunks_ceil(attr.size);
-                        // Sparse-safe tail enumeration (`ADR-0009`): iterate ONLY allocated bits
-                        // `>= kept` in `RoaringBitmap` — NEVER dense `0..max_chunk` sweep!
-                        let over: Vec<u32> = match &attr.alloc_map {
-                            ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
-                            ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
-                        };
+                        let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
                         let has_partial_tail =
                             attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
                         attr.data_generation = attr.data_generation.saturating_add(1);
 
-                        if !over.is_empty() || has_partial_tail {
+                        if has_over || has_partial_tail {
                             // Bump `truncate_seq` so delayed `FreeChunkIfExists` / boundary trim
                             // can NEVER wipe a subsequent Writer 2.
                             let cutoff_seq = attr.truncate_seq.saturating_add(1);
                             attr.truncate_seq = cutoff_seq;
                             let mut fence = fsm.load_truncate_fence(kv, cfs, *ino).await?;
-                            if !over.is_empty() {
+                            if has_over {
+                                let old_alloc = attr.alloc_map.clone();
                                 match &mut attr.alloc_map {
                                     ChunkAllocMap::Dense { chunk_count } => {
                                         *chunk_count = (*chunk_count).min(kept);
@@ -1876,22 +1978,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                     }
                                 }
                                 fence.cutoffs.push((kept, cutoff_seq));
-                                for chunk_idx in over {
-                                    let tid = counters.next_reclaim_task_id;
-                                    counters.next_reclaim_task_id =
-                                        counters.next_reclaim_task_id.saturating_add(1);
+                                if stage_tail_chunk_reclaims::<K>(
+                                    cfs,
+                                    batch,
+                                    &mut counters,
+                                    *ino,
+                                    attr.stripe_seed,
+                                    &old_alloc,
+                                    kept,
+                                    cutoff_seq,
+                                )? {
                                     counters_dirty = true;
-                                    stage_deferred_task(
-                                        cfs,
-                                        batch,
-                                        &DeferredReclaimTask::DeleteChunkIfSeqLt {
-                                            task_id: tid,
-                                            inode_id: *ino,
-                                            stripe_seed: attr.stripe_seed,
-                                            chunk_idx,
-                                            cutoff_truncate_seq: cutoff_seq,
-                                        },
-                                    )?;
                                 }
                             }
                             if has_partial_tail {
@@ -2107,33 +2204,24 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
         if open_st.crashed_writer_pending_trim {
             open_st.crashed_writer_pending_trim = false;
             fsm.stage_open_state(cfs, batch, attr.inode_id, &open_st)?;
-            let over: Vec<u32> = match &attr.alloc_map {
-                ChunkAllocMap::Dense { chunk_count } => (kept..*chunk_count).collect(),
-                ChunkAllocMap::Sparse(bm) => bm.iter().filter(|&c| c >= kept).collect(),
-            };
+            let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
             let has_partial_tail = attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
-            if !over.is_empty() || has_partial_tail {
+            if has_over || has_partial_tail {
                 let cutoff_seq = attr.truncate_seq.saturating_add(1);
                 attr.truncate_seq = cutoff_seq;
                 let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
-                if !over.is_empty() {
+                if has_over {
                     fence.cutoffs.push((kept, cutoff_seq));
-                    for chunk_idx in over {
-                        let tid = counters.next_reclaim_task_id;
-                        counters.next_reclaim_task_id =
-                            counters.next_reclaim_task_id.saturating_add(1);
-                        stage_deferred_task(
-                            cfs,
-                            batch,
-                            &DeferredReclaimTask::DeleteChunkIfSeqLt {
-                                task_id: tid,
-                                inode_id: attr.inode_id,
-                                stripe_seed: attr.stripe_seed,
-                                chunk_idx,
-                                cutoff_truncate_seq: cutoff_seq,
-                            },
-                        )?;
-                    }
+                    let _ = stage_tail_chunk_reclaims::<K>(
+                        cfs,
+                        batch,
+                        &mut counters,
+                        attr.inode_id,
+                        attr.stripe_seed,
+                        &attr.alloc_map,
+                        kept,
+                        cutoff_seq,
+                    )?;
                 }
                 if has_partial_tail {
                     let pz = fence

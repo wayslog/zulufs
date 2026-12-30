@@ -1241,52 +1241,84 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// Runs one full throttled `BackgroundScrubber` pass (snapshot bitmap verification + `4 KiB` /
     /// `TinyKV` CRC sweep + automatic silent bit-rot repair from healthy CRAQ peers).
     pub async fn run_scrubber_pass(&self, throttle_per_chunk: Duration) -> Result<ScrubReport> {
+        const MAX_SCRUB_PEER_FETCH_ATTEMPTS: usize = 6;
+        if self.has_meta_endpoints() {
+            let _ = self.refresh_chain_table().await;
+        }
         let scrubber = BackgroundScrubber::new(Arc::clone(&self.target), throttle_per_chunk);
         scrubber
             .run_full_scrub(|chain_id, chunk_id, expected_ver, len| async move {
-                let (peers, epoch) = {
-                    let st = self.state.read();
-                    let Some(entry) = st.chain_table.chains.get(&chain_id) else {
-                        return Err(ZulufsError::EntryNotFound(format!(
-                            "chain {chain_id:?} missing for scrub repair"
-                        )));
-                    };
-                    let eps: Vec<EndpointAddr> = entry
-                        .members
-                        .iter()
-                        .filter(|&&t| t != self.config.target_id)
-                        .filter_map(|t| st.chain_table.targets.get(t))
-                        .map(|info| EndpointAddr::from(info.endpoint.as_str()))
-                        .collect();
-                    (eps, entry.chain_epoch)
-                };
                 let mut last_err =
                     ZulufsError::EntryNotFound("no healthy CRAQ peer available for repair".into());
-                for ep in peers {
-                    match fetch_chunk_raw_from_peer(
-                        &self.peer_client,
-                        self.target.pool(),
-                        HopChannel::AdminBg,
-                        &ep,
-                        chain_id,
-                        epoch,
-                        chunk_id,
-                        0,
-                        len,
-                        0,
-                    )
-                    .await
-                    {
-                        Ok((raw_meta, bytes)) if raw_meta.committed_version == expected_ver => {
-                            return Ok(bytes.to_vec());
-                        }
-                        Ok((raw_meta, _)) => {
-                            last_err = ZulufsError::InvalidArgument(format!(
-                                "scrub repair peer version {:?} != expected {:?}",
-                                raw_meta.committed_version, expected_ver
+                let max_attempts = if self.has_meta_endpoints() {
+                    MAX_SCRUB_PEER_FETCH_ATTEMPTS
+                } else {
+                    1
+                };
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(50 * attempt as u64)).await;
+                        let _ = self.refresh_chain_table().await;
+                    }
+                    let (peers, epoch) = {
+                        let st = self.state.read();
+                        let Some(entry) = st.chain_table.chains.get(&chain_id) else {
+                            last_err = ZulufsError::EntryNotFound(format!(
+                                "chain {chain_id:?} missing for scrub repair"
                             ));
+                            if !self.has_meta_endpoints() {
+                                return Err(last_err);
+                            }
+                            continue;
+                        };
+                        let eps: Vec<EndpointAddr> = entry
+                            .members
+                            .iter()
+                            .filter(|&&t| t != self.config.target_id)
+                            .filter_map(|t| st.chain_table.targets.get(t))
+                            .map(|info| EndpointAddr::from(info.endpoint.as_str()))
+                            .collect();
+                        (eps, entry.chain_epoch)
+                    };
+                    let mut saw_transient_topology = false;
+                    for ep in peers {
+                        match fetch_chunk_raw_from_peer(
+                            &self.peer_client,
+                            self.target.pool(),
+                            HopChannel::AdminBg,
+                            &ep,
+                            chain_id,
+                            epoch,
+                            chunk_id,
+                            0,
+                            len,
+                            0,
+                        )
+                        .await
+                        {
+                            Ok((raw_meta, bytes)) if raw_meta.committed_version == expected_ver => {
+                                return Ok(bytes.to_vec());
+                            }
+                            Ok((raw_meta, _)) => {
+                                last_err = ZulufsError::InvalidArgument(format!(
+                                    "scrub repair peer version {:?} != expected {:?}",
+                                    raw_meta.committed_version, expected_ver
+                                ));
+                            }
+                            Err(e) => {
+                                if matches!(
+                                    e,
+                                    ZulufsError::StaleChainEpoch { .. }
+                                        | ZulufsError::TargetLeaseExpired { .. }
+                                ) {
+                                    saw_transient_topology = true;
+                                }
+                                last_err = e;
+                            }
                         }
-                        Err(e) => last_err = e,
+                    }
+                    if !saw_transient_topology || !self.has_meta_endpoints() {
+                        break;
                     }
                 }
                 Err(last_err)
@@ -6673,6 +6705,287 @@ mod tests {
         assert_eq!(srv.state.read().cached_meta_leader, expected_leader);
 
         srv.shutdown();
+        meta_tcp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cycle12_run_scrubber_pass_refreshes_stale_chain_table_on_epoch_jump() {
+        use std::collections::BTreeMap;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zulufs_common::{ChainEntry, RackId, SliceId, TargetInfo};
+        use zulufs_io::IoDriver;
+        use zulufs_kv::MemoryEngine;
+
+        let td1 = tempfile::tempdir().unwrap();
+        let td2 = tempfile::tempdir().unwrap();
+        let make_target = |tid: u32, dir: &std::path::Path| {
+            let mut tcfg = StorageTargetConfig::miniaturized_for_test(dir);
+            tcfg.target_id = TargetId(tid);
+            tcfg.virtual_slices = 2;
+            tcfg.workers = 1;
+            tcfg.direct_io = false;
+            tcfg.sync_wal = false;
+            tcfg.sync_data_on_write = false;
+            tcfg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+            tcfg.buffer_pool_config.super_region_count = 1;
+            tcfg
+        };
+        let t1 = Arc::new(
+            StorageTarget::open_with_kv(
+                make_target(1, td1.path()),
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let t2 = Arc::new(
+            StorageTarget::open_with_kv(
+                make_target(2, td2.path()),
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let chunk_id = ChunkId::new(zulufs_common::InodeId(7), 0);
+        let payload = vec![0x5Au8; 128 * 1024];
+        let ver = ChunkVersion::new(ChainEpoch(2), zulufs_common::SliceSeq(1));
+        for t in [&t1, &t2] {
+            t.install_full_chunk_snapshot_scoped(
+                ChainId(1),
+                chunk_id,
+                ver,
+                0,
+                &payload,
+                HopChannel::AdminBg,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Corrupt T1's durable segment file to trigger silent bit-rot repair during scrub.
+        let t1_cfg = t1.config();
+        let layout = t1_cfg.segment_layout().unwrap();
+        let mut corrupted = false;
+        for sid in 0..2u8 {
+            let p = t1_cfg.durable_segment_path(SliceId(sid), 0);
+            if p.exists() {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&p)
+                    .unwrap();
+                f.seek(SeekFrom::Start(layout.data_file_offset(0))).unwrap();
+                f.write_all(&[0xFF; 64]).unwrap();
+                f.sync_all().unwrap();
+                corrupted = true;
+                break;
+            }
+        }
+        assert!(corrupted);
+
+        let s2 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(2),
+                host_id: zulufs_common::HostId(2),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 2,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            Arc::clone(&t2),
+        )
+        .await
+        .unwrap();
+        let s2_ep = s2.endpoint().as_str().to_owned();
+
+        let make_ct = |table_epoch: u64, chain_epoch: u64| {
+            let mut chains = BTreeMap::new();
+            chains.insert(
+                ChainId(1),
+                ChainEntry {
+                    chain_id: ChainId(1),
+                    chain_epoch: ChainEpoch(chain_epoch),
+                    members: vec![TargetId(1), TargetId(2)],
+                    last_serving: vec![TargetId(1), TargetId(2)],
+                    tail_learner: None,
+                    read_only_degraded: false,
+                },
+            );
+            let mut targets = BTreeMap::new();
+            targets.insert(
+                TargetId(1),
+                TargetInfo {
+                    target_id: TargetId(1),
+                    host_id: zulufs_common::HostId(1),
+                    rack_id: RackId(1),
+                    endpoint: "127.0.0.1:1".into(),
+                    state: zulufs_common::TargetState::HealthyActive,
+                    capacity_bytes: 1024 * 1024,
+                    free_bytes: 1024 * 1024,
+                    boot_instance_id: 1,
+                },
+            );
+            targets.insert(
+                TargetId(2),
+                TargetInfo {
+                    target_id: TargetId(2),
+                    host_id: zulufs_common::HostId(2),
+                    rack_id: RackId(2),
+                    endpoint: s2_ep.clone(),
+                    state: zulufs_common::TargetState::HealthyActive,
+                    capacity_bytes: 1024 * 1024,
+                    free_bytes: 1024 * 1024,
+                    boot_instance_id: 2,
+                },
+            );
+            ChainTable {
+                table_epoch,
+                active_alloc_view_id: 1,
+                chains,
+                targets,
+            }
+        };
+
+        // T2 is already serving at table_epoch=12, chain_epoch=3 (serving_since=3).
+        s2.set_test_lease_and_table(make_ct(12, 3));
+
+        struct EpochLagMeta {
+            target_keys: Arc<Mutex<HashMap<TargetId, [u8; 32]>>>,
+            polls: AtomicUsize,
+            stale: ChainTable,
+            fresh: ChainTable,
+        }
+        impl RpcHandler for EpochLagMeta {
+            fn handle_rpc(
+                &self,
+                ctx: RpcContext,
+                payload: Bytes,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                let target_keys = Arc::clone(&self.target_keys);
+                let stale = self.stale.clone();
+                let fresh = self.fresh.clone();
+                Box::pin(async move {
+                    let op = RpcOpCode::from_u16(ctx.header.op_code)
+                        .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
+                    let req_nonce: [u8; 16] = payload[9..25].try_into().expect("16 bytes");
+                    let inner = &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..];
+                    match op {
+                        RpcOpCode::PlacementRegisterTarget => {
+                            let req: RegisterTargetReq = zulufs_common::decode_compact(inner)?;
+                            let key = zulufs_common::derive_target_node_key(
+                                &default_node_auth_secret(),
+                                req.target_id,
+                                req.host_id,
+                                req.rack_id,
+                                &req.endpoint,
+                            );
+                            target_keys.lock().insert(req.target_id, key);
+                            let raw = zulufs_common::encode_compact(&RegisterTargetResp {
+                                chain_table: stale,
+                                active_alloc_view_id: 1,
+                            })?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        RpcOpCode::PlacementTargetHeartbeat => {
+                            let req: TargetHeartbeatReq = zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let raw = zulufs_common::encode_compact(&TargetHeartbeatResp {
+                                heartbeat_seq: req.heartbeat_seq,
+                                chain_table: stale,
+                                active_alloc_view_id: 1,
+                                lease_renewed: true,
+                                coordinator_grace_ms: 1500,
+                            })?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        RpcOpCode::PlacementPollHealingTasks => {
+                            let req: zulufs_common::PollHealingTasksReq =
+                                zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let n = self.polls.fetch_add(1, Ordering::AcqRel);
+                            let ct = if n == 0 { stale } else { fresh };
+                            let raw = zulufs_common::encode_compact(
+                                &zulufs_common::PollHealingTasksResp {
+                                    tasks: Vec::new(),
+                                    chain_table: ct,
+                                    active_alloc_view_id: 1,
+                                },
+                            )?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        other => Err(ZulufsError::InvalidArgument(format!(
+                            "unexpected EpochLagMeta op {other:?}"
+                        ))),
+                    }
+                })
+            }
+        }
+
+        let target_keys = Arc::new(Mutex::new(HashMap::new()));
+        let meta_tcp = TcpTransport::new();
+        let meta_ep = meta_tcp
+            .bind_and_serve(
+                "127.0.0.1:0",
+                Arc::new(EpochLagMeta {
+                    target_keys,
+                    polls: AtomicUsize::new(0),
+                    stale: make_ct(10, 2),
+                    fresh: make_ct(12, 3),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let s1 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: vec![meta_ep],
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            Arc::clone(&t1),
+        )
+        .await
+        .unwrap();
+        s1.register_and_heartbeat_once().await.unwrap();
+
+        let report = s1.run_scrubber_pass(Duration::ZERO).await.unwrap();
+        assert!(report.bitmap_report.is_consistent());
+        assert_eq!(report.corrupt_chunks_detected, 1);
+        assert_eq!(report.chunks_repaired, 1);
+        assert!(
+            report.repair_errors.is_empty(),
+            "expected empty repair_errors after refresh+retry, got {:?}",
+            report.repair_errors
+        );
+
+        s1.shutdown();
+        s2.shutdown();
         meta_tcp.shutdown();
     }
 }

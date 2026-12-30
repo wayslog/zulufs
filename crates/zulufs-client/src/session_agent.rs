@@ -101,6 +101,7 @@ pub struct SessionAgent {
     /// Records `ClientRevokeWriteBuffer` callbacks that arrived before a concurrent first
     /// `create()`/`open()` finished inserting `LocalInodeState`, so buffering is never re-armed.
     pending_revocations: Mutex<HashSet<InodeId>>,
+    quota_fenced_inodes: Mutex<HashSet<InodeId>>,
     /// Per-inode async mutex serializing `pwrite` against concurrent `FlushWriteBuffer` /
     /// `RevokeWriteBuffer` callbacks so write-buffer mode transitions are race-free.
     inode_io_locks: Mutex<HashMap<InodeId, Arc<tokio::sync::Mutex<()>>>>,
@@ -159,6 +160,7 @@ impl SessionAgent {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
+            quota_fenced_inodes: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -224,6 +226,7 @@ impl SessionAgent {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
+            quota_fenced_inodes: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(snapshot.heartbeat_seq.max(1)),
@@ -403,7 +406,12 @@ impl SessionAgent {
         let shard = req.inode_id.home_shard();
         let saturated = self.pending_closes.lock().len() >= self.pending_close_high_water;
         if saturated && !self.paused.load(Ordering::Acquire) && !*self.shutdown_tx.borrow() {
-            let _ = self.reconcile_pending_closes_for_shard(shard).await;
+            let shard_lock = self.shard_reconcile_lock(shard);
+            if let Ok(guard) = shard_lock.try_lock() {
+                let _ = self
+                    .reconcile_pending_closes_for_shard_locked(shard, guard)
+                    .await;
+            }
         }
         self.enqueue_pending_close(req, pending_trim);
     }
@@ -457,7 +465,16 @@ impl SessionAgent {
 
     async fn reconcile_pending_closes_for_shard(&self, shard: HomeShardId) -> usize {
         let shard_lock = self.shard_reconcile_lock(shard);
-        let _reconcile_guard = shard_lock.lock().await;
+        let guard = shard_lock.lock().await;
+        self.reconcile_pending_closes_for_shard_locked(shard, guard)
+            .await
+    }
+
+    async fn reconcile_pending_closes_for_shard_locked(
+        &self,
+        shard: HomeShardId,
+        _reconcile_guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> usize {
         if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
             return 0;
         }
@@ -513,21 +530,78 @@ impl SessionAgent {
                     Ok(r) => r,
                     Err(_) => break,
                 };
+            let matches_entry = |item: &PendingClose| {
+                item.req.inode_id == pc.req.inode_id
+                    && item.req.handle_id == pc.req.handle_id
+                    && item.pending_trim == pc.pending_trim
+                    && item.req.final_size == pc.req.final_size
+                    && item.req.observed_truncate_seq == pc.req.observed_truncate_seq
+            };
             let should_remove = match res {
                 Ok(()) => true,
+                Err(ZulufsError::QuotaExceeded(_))
+                    if !pc.pending_trim && pc.req.write && pc.req.final_size.is_some() =>
+                {
+                    let pending_trim_req = CloseFileReq {
+                        final_size: None,
+                        ..pc.req.clone()
+                    };
+                    let fb_fut = async {
+                        let r = self
+                            .router
+                            .call_meta_shard::<_, ()>(
+                                shard,
+                                RpcOpCode::NsCloseFilePendingTrim,
+                                true,
+                                &pending_trim_req,
+                            )
+                            .await;
+                        if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                            let r2 = self
+                                .router
+                                .call_meta_shard::<_, ()>(
+                                    shard,
+                                    RpcOpCode::NsCloseFile,
+                                    true,
+                                    &pending_trim_req,
+                                )
+                                .await;
+                            (r2, false)
+                        } else {
+                            (r, true)
+                        }
+                    };
+                    match tokio::time::timeout(PENDING_CLOSE_RPC_TIMEOUT, fb_fut).await {
+                        Ok((Ok(()), _)) => true,
+                        Ok((Err(ref fb_err), _)) if Self::is_terminal_close_error(fb_err) => true,
+                        Ok((Err(_), used_pending_trim)) => {
+                            let mut q = self.pending_closes.lock();
+                            if let Some(item) = q.get_mut(&key)
+                                && matches_entry(item)
+                            {
+                                item.pending_trim = used_pending_trim;
+                                item.req.final_size = None;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            let mut q = self.pending_closes.lock();
+                            if let Some(item) = q.get_mut(&key)
+                                && matches_entry(item)
+                            {
+                                item.pending_trim = true;
+                                item.req.final_size = None;
+                            }
+                            break;
+                        }
+                    }
+                }
                 Err(ref err) if Self::is_terminal_close_error(err) => true,
                 Err(_) => break,
             };
             if should_remove {
                 let mut q = self.pending_closes.lock();
-                let still_matches = q.get(&key).is_some_and(|item| {
-                    item.req.inode_id == pc.req.inode_id
-                        && item.req.handle_id == pc.req.handle_id
-                        && item.pending_trim == pc.pending_trim
-                        && item.req.final_size == pc.req.final_size
-                        && item.req.observed_truncate_seq == pc.req.observed_truncate_seq
-                });
-                if still_matches {
+                if q.get(&key).is_some_and(matches_entry) {
                     q.remove(&key);
                     reconciled += 1;
                 }
@@ -659,9 +733,19 @@ impl SessionAgent {
                     ClientSessionLeaseAnchor::with_defaults(self.session_id, t_send),
                 );
             }
+            let fenced_set: HashSet<InodeId> = resp.over_quota_inodes.into_iter().collect();
+            if !fenced_set.is_empty() {
+                let mut fenced = self.quota_fenced_inodes.lock();
+                fenced.extend(fenced_set.iter().copied());
+            }
             if !reported_sizes.is_empty() {
                 let mut map = self.inodes.lock();
+                let mut fenced = self.quota_fenced_inodes.lock();
                 for r in reported_sizes {
+                    if fenced_set.contains(&r.inode_id) {
+                        continue;
+                    }
+                    fenced.remove(&r.inode_id);
                     if let Some(st) = map.get_mut(&r.inode_id)
                         && st.persisted_size == r.size
                         && st.attr.truncate_seq == r.observed_truncate_seq
@@ -672,6 +756,18 @@ impl SessionAgent {
             }
         }
         Ok(())
+    }
+
+    pub fn is_quota_fenced(&self, ino: InodeId) -> bool {
+        self.quota_fenced_inodes.lock().contains(&ino)
+    }
+
+    pub fn mark_quota_fenced(&self, ino: InodeId) {
+        self.quota_fenced_inodes.lock().insert(ino);
+    }
+
+    pub fn clear_quota_fenced(&self, ino: InodeId) {
+        self.quota_fenced_inodes.lock().remove(&ino);
     }
 
     /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
@@ -799,15 +895,18 @@ impl SessionAgent {
     /// `ino` and removes cached state + io lock when `open_handles` reaches `0`.
     pub fn release_inode_handle(&self, ino: InodeId, is_writer: bool) {
         let mut map = self.inodes.lock();
-        let should_remove = if let Some(st) = map.get_mut(&ino) {
+        let (should_remove, clear_fence) = if let Some(st) = map.get_mut(&ino) {
             st.open_handles = st.open_handles.saturating_sub(1);
             if is_writer {
                 st.writer_handles = st.writer_handles.saturating_sub(1);
             }
-            st.open_handles == 0
+            (st.open_handles == 0, st.writer_handles == 0)
         } else {
-            false
+            (false, true)
         };
+        if clear_fence {
+            self.quota_fenced_inodes.lock().remove(&ino);
+        }
         if should_remove {
             map.remove(&ino);
             let mut locks = self.inode_io_locks.lock();
@@ -818,6 +917,7 @@ impl SessionAgent {
     }
 
     pub fn remove_inode_state(&self, ino: InodeId) {
+        self.quota_fenced_inodes.lock().remove(&ino);
         self.inodes.lock().remove(&ino);
         let mut locks = self.inode_io_locks.lock();
         if locks.get(&ino).is_some_and(|l| Arc::strong_count(l) == 1) {
@@ -934,6 +1034,7 @@ mod tests {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
+            quota_fenced_inodes: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -1046,6 +1147,7 @@ mod tests {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
+            quota_fenced_inodes: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -1113,6 +1215,186 @@ mod tests {
             .expect("backpressure must clear after draining");
 
         gated_tcp.shutdown();
+        srv_tcp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cycle12_saturated_concurrent_enqueue_does_not_serialize_and_edquot_upgrades_pending_trim()
+     {
+        let stall = Arc::new(AtomicBool::new(true));
+        let quota_err = Arc::new(AtomicBool::new(false));
+        let accept_pending_trim = Arc::new(AtomicBool::new(false));
+
+        struct CloseModeServer {
+            stall: Arc<AtomicBool>,
+            quota_err: Arc<AtomicBool>,
+            accept_pending_trim: Arc<AtomicBool>,
+        }
+        impl RpcHandler for CloseModeServer {
+            fn handle_rpc(
+                &self,
+                ctx: RpcContext,
+                payload: Bytes,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                let stall = self.stall.load(Ordering::Acquire);
+                let quota_err = self.quota_err.load(Ordering::Acquire);
+                let accept_pt = self.accept_pending_trim.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if stall {
+                        tokio::time::sleep(Duration::from_millis(2_300)).await;
+                        return Err(ZulufsError::TransportClosed("stalled".into()));
+                    }
+                    if ctx.header.op_code == RpcOpCode::NsCloseFile as u16 && quota_err {
+                        let req: CloseFileReq = zulufs_common::decode_compact(&payload)?;
+                        if req.final_size.is_some() {
+                            return Err(ZulufsError::QuotaExceeded("quota full".into()));
+                        }
+                    }
+                    if ctx.header.op_code == RpcOpCode::NsCloseFilePendingTrim as u16 {
+                        let req: CloseFileReq = zulufs_common::decode_compact(&payload)?;
+                        assert_eq!(
+                            req.final_size, None,
+                            "NsCloseFilePendingTrim fallback must clear final_size"
+                        );
+                        if !accept_pt {
+                            return Err(ZulufsError::TransportClosed("retry later".into()));
+                        }
+                        return zulufs_common::encode_compact_bytes(&());
+                    }
+                    zulufs_common::encode_compact_bytes(&())
+                })
+            }
+        }
+
+        let srv_tcp = TcpTransport::new();
+        let srv_ep = srv_tcp
+            .bind_and_serve(
+                "127.0.0.1:0",
+                Arc::new(CloseModeServer {
+                    stall: Arc::clone(&stall),
+                    quota_err: Arc::clone(&quota_err),
+                    accept_pending_trim: Arc::clone(&accept_pending_trim),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let router = RouterCache::new(
+            DualModeTransport::tcp_only(
+                TcpTransport::new(),
+                zulufs_transport::DualModeConfig::default(),
+            ),
+            vec![srv_ep],
+        );
+        let (sd, _rx) = tokio::sync::watch::channel(false);
+        let agent = Arc::new(SessionAgent {
+            session_id: 99,
+            callback_tcp: TcpTransport::new(),
+            callback_endpoint: Mutex::new(EndpointAddr::from("127.0.0.1:0")),
+            router,
+            lease: Mutex::new(LeaseClock {
+                origin: Instant::now(),
+                shard_anchors: HashMap::new(),
+            }),
+            inodes: Mutex::new(HashMap::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_high_water: 4,
+            reconciling_shards: Mutex::new(HashSet::new()),
+            shard_reconcile_locks: Mutex::new(HashMap::new()),
+            pending_revocations: Mutex::new(HashSet::new()),
+            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            inode_io_locks: Mutex::new(HashMap::new()),
+            flush_cb: Mutex::new(None),
+            heartbeat_seq: AtomicU64::new(1),
+            next_handle_id: AtomicU64::new(1),
+            callback_registered_shards: Mutex::new(HashSet::new()),
+            active_shards: Mutex::new(HashSet::new()),
+            paused: AtomicBool::new(false),
+            shutdown_tx: sd,
+        });
+        let ino = InodeId::new(HomeShardId(0), 77).unwrap();
+        for i in 0..4u64 {
+            agent.enqueue_pending_close(
+                CloseFileReq {
+                    inode_id: ino,
+                    session_id: 99,
+                    handle_id: i,
+                    write: false,
+                    final_size: None,
+                    observed_truncate_seq: 0,
+                },
+                false,
+            );
+        }
+
+        // Part A: 8 concurrent enqueues while saturated against a stalled shard must NOT serialize
+        // behind 8 * 2s timeouts, and must retain all 12 close obligations.
+        let started = Instant::now();
+        let mut joins = Vec::new();
+        for i in 10..18u64 {
+            let a = Arc::clone(&agent);
+            joins.push(tokio::spawn(async move {
+                a.enqueue_pending_close_async(
+                    CloseFileReq {
+                        inode_id: ino,
+                        session_id: 99,
+                        handle_id: i,
+                        write: false,
+                        final_size: None,
+                        observed_truncate_seq: 0,
+                    },
+                    false,
+                )
+                .await;
+            }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5_000),
+            "concurrent saturated enqueues must not serialize behind N * 2s RPC timeouts (elapsed={elapsed:?})"
+        );
+        assert_eq!(agent.pending_close_count(), 12);
+
+        // Part B: NsCloseFile QuotaExceeded triggers NsCloseFilePendingTrim fallback; transient
+        // failure upgrades the entry in-place instead of dropping it, and recovery drains it.
+        stall.store(false, Ordering::Release);
+        quota_err.store(true, Ordering::Release);
+        agent.pending_closes.lock().clear();
+        let key = (HomeShardId(0), ino, 42);
+        agent.enqueue_pending_close(
+            CloseFileReq {
+                inode_id: ino,
+                session_id: 99,
+                handle_id: 42,
+                write: true,
+                final_size: Some(4096),
+                observed_truncate_seq: 3,
+            },
+            false,
+        );
+        let removed = agent
+            .reconcile_pending_closes_for_shard(HomeShardId(0))
+            .await;
+        assert_eq!(removed, 0);
+        {
+            let q = agent.pending_closes.lock();
+            let entry = q
+                .get(&key)
+                .expect("EDQUOT close with failed pending-trim fallback must remain queued");
+            assert!(entry.pending_trim);
+            assert_eq!(entry.req.final_size, None);
+        }
+
+        accept_pending_trim.store(true, Ordering::Release);
+        let removed2 = agent
+            .reconcile_pending_closes_for_shard(HomeShardId(0))
+            .await;
+        assert_eq!(removed2, 1);
+        assert_eq!(agent.pending_close_count(), 0);
+
         srv_tcp.shutdown();
     }
 }

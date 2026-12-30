@@ -449,6 +449,17 @@ pub enum DeferredReclaimTask {
         new_len: u32,
         truncate_seq: u32,
     },
+    /// Deletes a contiguous range `[start_chunk_idx .. end_chunk_idx_exclusive)` of truncated
+    /// or over-reserved dense chunks iff `local.truncate_seq < cutoff_truncate_seq` without
+    /// materializing an unbounded `Vec<u32>` or per-chunk KV batch in the Raft apply path.
+    DeleteChunkRangeIfSeqLt {
+        task_id: u64,
+        inode_id: InodeId,
+        stripe_seed: StripeSeed,
+        start_chunk_idx: u32,
+        end_chunk_idx_exclusive: u32,
+        cutoff_truncate_seq: u32,
+    },
 }
 
 impl DeferredReclaimTask {
@@ -456,7 +467,8 @@ impl DeferredReclaimTask {
         match self {
             Self::TombstoneRedirected { task_id, .. }
             | Self::DeleteChunkIfSeqLt { task_id, .. }
-            | Self::TruncateBoundaryChunk { task_id, .. } => *task_id,
+            | Self::TruncateBoundaryChunk { task_id, .. }
+            | Self::DeleteChunkRangeIfSeqLt { task_id, .. } => *task_id,
         }
     }
 }

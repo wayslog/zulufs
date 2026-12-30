@@ -46,11 +46,17 @@ pub(crate) async fn fetch_chain_table(
     let expected_leader = placement.leader_endpoint_with_id();
     for _round in 0..2u8 {
         let mut candidates = placement.placement_rpc_candidates();
+        let mut tried: Vec<EndpointAddr> = Vec::with_capacity(candidates.len() + 2);
+        let mut redirect_hops = 0usize;
         let mut saw_hint = false;
         let mut idx = 0usize;
         while idx < candidates.len() {
             let ep = candidates[idx].clone();
             idx += 1;
+            if tried.contains(&ep) {
+                continue;
+            }
+            tried.push(ep.clone());
             let req_nonce = random_auth_nonce();
             let sealed = seal_authenticated_payload_with_nonce(
                 ControlAuthRole::ClusterNode,
@@ -92,19 +98,22 @@ pub(crate) async fn fetch_chain_table(
                             return Ok(resp.chain_table);
                         }
                     }
+                    placement.invalidate_remote_leader(&ep);
                 }
                 Err(ZulufsError::NotLeader {
                     leader_addr: Some(addr),
                     ..
                 }) => {
+                    placement.invalidate_remote_leader(&ep);
                     let hinted = EndpointAddr::from(addr.as_str());
                     if hinted == ep {
-                        placement.invalidate_remote_leader(&ep);
-                    } else {
-                        placement.observe_remote_leader(&addr);
-                        if !candidates.contains(&hinted) {
-                            candidates.insert(idx, hinted);
-                        }
+                        placement.invalidate_remote_leader(&hinted);
+                    } else if !tried.contains(&hinted)
+                        && !candidates[idx..].contains(&hinted)
+                        && redirect_hops < crate::placement::MAX_PLACEMENT_REDIRECT_HOPS
+                    {
+                        redirect_hops += 1;
+                        candidates.insert(idx, hinted);
                         saw_hint = true;
                     }
                 }
@@ -142,11 +151,17 @@ pub(crate) async fn fetch_alloc_view(
     let expected_leader = placement.leader_endpoint_with_id();
     for _round in 0..2u8 {
         let mut candidates = placement.placement_rpc_candidates();
+        let mut tried: Vec<EndpointAddr> = Vec::with_capacity(candidates.len() + 2);
+        let mut redirect_hops = 0usize;
         let mut saw_hint = false;
         let mut idx = 0usize;
         while idx < candidates.len() {
             let ep = candidates[idx].clone();
             idx += 1;
+            if tried.contains(&ep) {
+                continue;
+            }
+            tried.push(ep.clone());
             let req_nonce = random_auth_nonce();
             let sealed = seal_authenticated_payload_with_nonce(
                 ControlAuthRole::ClusterNode,
@@ -188,19 +203,22 @@ pub(crate) async fn fetch_alloc_view(
                             return Ok(resp.alloc_view);
                         }
                     }
+                    placement.invalidate_remote_leader(&ep);
                 }
                 Err(ZulufsError::NotLeader {
                     leader_addr: Some(addr),
                     ..
                 }) => {
+                    placement.invalidate_remote_leader(&ep);
                     let hinted = EndpointAddr::from(addr.as_str());
                     if hinted == ep {
-                        placement.invalidate_remote_leader(&ep);
-                    } else {
-                        placement.observe_remote_leader(&addr);
-                        if !candidates.contains(&hinted) {
-                            candidates.insert(idx, hinted);
-                        }
+                        placement.invalidate_remote_leader(&hinted);
+                    } else if !tried.contains(&hinted)
+                        && !candidates[idx..].contains(&hinted)
+                        && redirect_hops < crate::placement::MAX_PLACEMENT_REDIRECT_HOPS
+                    {
+                        redirect_hops += 1;
+                        candidates.insert(idx, hinted);
                         saw_hint = true;
                     }
                 }
@@ -466,17 +484,21 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
     // 1. Drain `GraveyardInode` records (`b"G/"`).
     for (_k, v) in grave_rows {
         let rec: GraveyardInodeRecord = zulufs_common::decode_compact(&v)?;
-        let chunk_indices: Vec<u32> = match &rec.alloc_map {
-            ChunkAllocMap::Dense { chunk_count } => (0..*chunk_count).collect(),
-            ChunkAllocMap::Sparse(bm) => bm.iter().collect(),
+        let has_chunks = match &rec.alloc_map {
+            ChunkAllocMap::Dense { chunk_count } => *chunk_count > 0,
+            ChunkAllocMap::Sparse(bm) => !bm.is_empty(),
         };
         let mut all_ok = true;
-        if !chunk_indices.is_empty() {
+        if has_chunks {
             let Some(ref chain_table) = chain_table_opt else {
                 // Topology not ready yet — retry on the next pass, NEVER leak slots!
                 continue;
             };
-            for chunk_idx in chunk_indices {
+            let chunk_iter: Box<dyn Iterator<Item = u32> + Send> = match &rec.alloc_map {
+                ChunkAllocMap::Dense { chunk_count } => Box::new(0..*chunk_count),
+                ChunkAllocMap::Sparse(bm) => Box::new(bm.iter()),
+            };
+            for chunk_idx in chunk_iter {
                 let chunk_id = ChunkId::new(rec.inode_id, chunk_idx);
                 let Ok(chains) = resolve_all_chunk_chains(
                     kv.as_ref(),
@@ -529,15 +551,22 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
         std::collections::HashMap::new();
     for (_k, v) in task_rows {
         let task: DeferredReclaimTask = zulufs_common::decode_compact(&v)?;
-        if let DeferredReclaimTask::DeleteChunkIfSeqLt {
-            inode_id,
-            cutoff_truncate_seq,
-            ..
-        } = task
-        {
-            *remaining_by_cutoff
-                .entry((inode_id, cutoff_truncate_seq))
-                .or_insert(0) += 1;
+        match task {
+            DeferredReclaimTask::DeleteChunkIfSeqLt {
+                inode_id,
+                cutoff_truncate_seq,
+                ..
+            }
+            | DeferredReclaimTask::DeleteChunkRangeIfSeqLt {
+                inode_id,
+                cutoff_truncate_seq,
+                ..
+            } => {
+                *remaining_by_cutoff
+                    .entry((inode_id, cutoff_truncate_seq))
+                    .or_insert(0) += 1;
+            }
+            _ => {}
         }
         parsed_tasks.push(task);
     }
@@ -644,6 +673,86 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     other => other,
                 };
                 if del_res.is_ok() {
+                    let rem = remaining_by_cutoff
+                        .get_mut(&(inode_id, cutoff_truncate_seq))
+                        .map(|c| {
+                            *c = c.saturating_sub(1);
+                            *c
+                        })
+                        .unwrap_or(0);
+                    let prune_cutoff = (rem == 0).then_some((inode_id, 0, cutoff_truncate_seq));
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff,
+                        })
+                        .await?;
+                    completed += 1;
+                }
+            }
+            DeferredReclaimTask::DeleteChunkRangeIfSeqLt {
+                task_id,
+                inode_id,
+                stripe_seed,
+                start_chunk_idx,
+                end_chunk_idx_exclusive,
+                cutoff_truncate_seq,
+            } => {
+                let mut all_ok = true;
+                for chunk_idx in start_chunk_idx..end_chunk_idx_exclusive {
+                    let chunk_id = ChunkId::new(inode_id, chunk_idx);
+                    let Ok(current_chain) = resolve_current_chain(
+                        kv.as_ref(),
+                        cfs.state_cf,
+                        placement,
+                        transport,
+                        stripe_seed,
+                        chunk_id,
+                        true,
+                    )
+                    .await
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    let del_res = match send_storage_delete(
+                        transport,
+                        &chain_table,
+                        current_chain,
+                        chunk_id,
+                        Some(cutoff_truncate_seq),
+                    )
+                    .await
+                    {
+                        Err(ZulufsError::StaleChainEpoch { .. }) => {
+                            if let Ok(fresh) =
+                                fetch_chain_table(placement, transport, Some(current_chain), true)
+                                    .await
+                            {
+                                chain_table = fresh;
+                                send_storage_delete(
+                                    transport,
+                                    &chain_table,
+                                    current_chain,
+                                    chunk_id,
+                                    Some(cutoff_truncate_seq),
+                                )
+                                .await
+                            } else {
+                                Err(ZulufsError::StaleChainEpoch {
+                                    expected: ChainEpoch(0),
+                                    actual: ChainEpoch(0),
+                                })
+                            }
+                        }
+                        other => other,
+                    };
+                    if del_res.is_err() {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
                     let rem = remaining_by_cutoff
                         .get_mut(&(inode_id, cutoff_truncate_seq))
                         .map(|c| {

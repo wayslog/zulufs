@@ -1266,6 +1266,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn setattr(&self, req: SetattrReq) -> zulufs_common::Result<InodeAttr> {
+        if let Some(sz) = req.size {
+            m5_enterprise::validate_file_size_limit(sz)?;
+        }
         let (mut revoked_flushed, mut revoked_holder) = if req.size.is_some() {
             self.revoke_active_buffer_holder(req.inode_id).await?
         } else {
@@ -3908,7 +3911,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: ReserveChunksReq,
     ) -> zulufs_common::Result<ReserveChunksResp> {
         let raw = self
-            .propose_internal(NamespaceCmd::ReserveChunks(req))
+            .propose_quota_aware(NamespaceCmd::ReserveChunks(req))
             .await?;
         zulufs_common::decode_compact(&raw)
     }
@@ -4384,6 +4387,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if req.reported_sizes.is_empty() && !cb_changed {
                 return Ok(SessionHeartbeatResp {
                     heartbeat_seq: req.heartbeat_seq,
+                    over_quota_inodes: Vec::new(),
                 });
             }
             (t_recv, cb_changed)
@@ -4405,6 +4409,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
         }
 
+        let mut over_quota_inodes: Vec<InodeId> = Vec::new();
         if !coalesced_sizes.is_empty() || cb_changed {
             match self
                 .propose_quota_aware(NamespaceCmd::ReportSessionState {
@@ -4520,7 +4525,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             }
                         }
                     }
-                    let _ = self
+                    let raw = self
                         .propose_internal(NamespaceCmd::ReportSessionState {
                             session_id: req.session_id,
                             callback_endpoint: req.callback_endpoint,
@@ -4528,6 +4533,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             skip_over_quota: true,
                         })
                         .await?;
+                    if !raw.is_empty() {
+                        over_quota_inodes = zulufs_common::decode_compact(&raw)?;
+                    }
                 }
             }
         }
@@ -4549,6 +4557,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
         Ok(SessionHeartbeatResp {
             heartbeat_seq: req.heartbeat_seq,
+            over_quota_inodes,
         })
     }
 

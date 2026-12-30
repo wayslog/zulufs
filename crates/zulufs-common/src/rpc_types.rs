@@ -1189,6 +1189,7 @@ pub struct SessionHeartbeatReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHeartbeatResp {
     pub heartbeat_seq: u64,
+    pub over_quota_inodes: Vec<InodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

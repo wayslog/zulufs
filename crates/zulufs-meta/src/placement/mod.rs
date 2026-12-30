@@ -46,6 +46,9 @@ pub use types::{AuthNonceScope, PlacementCmd, PlacementConfig, PlacementState};
 
 use crate::raft_adaptor::{MetaRaftRequest, MetaRaftResponse, MetaTypeConfig, PLACEMENT_GROUP_ID};
 
+/// Maximum number of `NotLeader` redirect hops chased per `PlacementGroup` RPC round.
+pub(crate) const MAX_PLACEMENT_REDIRECT_HOPS: usize = 4;
+
 fn now_wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -438,6 +441,7 @@ impl PlacementService {
         if self.has_cluster_transport {
             let mut queue = self.placement_rpc_candidates();
             let mut tried: Vec<EndpointAddr> = Vec::with_capacity(queue.len() + 2);
+            let mut redirect_hops = 0usize;
             let mut idx = 0usize;
             while idx < queue.len() {
                 let ep = queue[idx].clone();
@@ -484,20 +488,24 @@ impl PlacementService {
                                 leader_addr: Some(ep.as_str().to_owned()),
                             };
                         }
+                        self.invalidate_remote_leader(&ep);
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),
                         ..
                     }) => {
+                        self.invalidate_remote_leader(&ep);
                         let hinted = EndpointAddr::from(addr.as_str());
-                        if hinted != ep && !tried.contains(&hinted) {
+                        if hinted != ep
+                            && !tried.contains(&hinted)
+                            && !queue[idx..].contains(&hinted)
+                            && redirect_hops < MAX_PLACEMENT_REDIRECT_HOPS
+                        {
+                            redirect_hops += 1;
                             // Probe the hinted leader directly before returning it so a follower's
                             // stale pre-heartbeat guess of a crashed leader never poisons callers!
-                            if !queue[idx..].contains(&hinted) {
-                                queue.insert(idx, hinted);
-                            }
-                        } else {
-                            self.invalidate_remote_leader(&ep);
+                            queue.insert(idx, hinted);
+                        } else if hinted == ep {
                             self.invalidate_remote_leader(&hinted);
                         }
                     }
@@ -1595,10 +1603,16 @@ impl PlacementService {
                 if candidates.is_empty() {
                     break;
                 }
+                let mut tried: Vec<EndpointAddr> = Vec::with_capacity(candidates.len() + 2);
+                let mut redirect_hops = 0usize;
                 let mut idx = 0usize;
                 while idx < candidates.len() {
                     let ep = candidates[idx].clone();
                     idx += 1;
+                    if tried.contains(&ep) {
+                        continue;
+                    }
+                    tried.push(ep.clone());
                     let req_nonce = random_auth_nonce();
                     let sealed = seal_authenticated_payload_with_nonce(
                         ControlAuthRole::ClusterNode,
@@ -1643,19 +1657,22 @@ impl PlacementService {
                                     return resp.shard_routes;
                                 }
                             }
+                            self.invalidate_remote_leader(&ep);
                         }
                         Err(ZulufsError::NotLeader {
                             leader_addr: Some(addr),
                             ..
                         }) => {
+                            self.invalidate_remote_leader(&ep);
                             let hinted = EndpointAddr::from(addr.as_str());
                             if hinted == ep {
-                                self.invalidate_remote_leader(&ep);
-                            } else {
-                                self.observe_remote_leader(&addr);
-                                if !candidates.contains(&hinted) {
-                                    candidates.insert(idx, hinted);
-                                }
+                                self.invalidate_remote_leader(&hinted);
+                            } else if !tried.contains(&hinted)
+                                && !candidates[idx..].contains(&hinted)
+                                && redirect_hops < MAX_PLACEMENT_REDIRECT_HOPS
+                            {
+                                redirect_hops += 1;
+                                candidates.insert(idx, hinted);
                             }
                         }
                         Err(ZulufsError::TransportClosed(_))
@@ -1699,22 +1716,28 @@ impl PlacementService {
                 return Ok(resp);
             }
             if self.has_cluster_transport {
-                let req_nonce = random_auth_nonce();
-                let req_ts_ms = current_wall_ms();
-                let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
-                    ControlAuthRole::ClusterNode,
-                    &self.node_secret,
-                    RpcOpCode::PlacementRegisterShard as u16,
-                    req_ts_ms,
-                    req_nonce,
-                    &inner,
-                ));
                 let expected_leader = self.leader_endpoint_with_id();
                 let mut candidates = self.placement_rpc_candidates();
+                let mut tried: Vec<EndpointAddr> = Vec::with_capacity(candidates.len() + 2);
+                let mut redirect_hops = 0usize;
                 let mut idx = 0usize;
                 while idx < candidates.len() {
                     let ep = candidates[idx].clone();
                     idx += 1;
+                    if tried.contains(&ep) {
+                        continue;
+                    }
+                    tried.push(ep.clone());
+                    let req_nonce = random_auth_nonce();
+                    let req_ts_ms = current_wall_ms();
+                    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
+                        ControlAuthRole::ClusterNode,
+                        &self.node_secret,
+                        RpcOpCode::PlacementRegisterShard as u16,
+                        req_ts_ms,
+                        req_nonce,
+                        &inner,
+                    ));
                     let hdr = WireFrameHeader::new(
                         RpcOpCode::PlacementRegisterShard as u16,
                         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -1724,7 +1747,7 @@ impl PlacementService {
                         sealed.len() as u32,
                         0,
                     );
-                    match self.transport.call_rpc(&ep, hdr, sealed.clone()).await {
+                    match self.transport.call_rpc(&ep, hdr, sealed).await {
                         Ok(bytes) => {
                             let (responder_id, verified) = match open_authenticated_admin_response(
                                 &bytes,
@@ -1735,6 +1758,7 @@ impl PlacementService {
                             ) {
                                 Ok(v) => v,
                                 Err(e) => {
+                                    self.invalidate_remote_leader(&ep);
                                     last_err = e;
                                     continue;
                                 }
@@ -1743,6 +1767,7 @@ impl PlacementService {
                                 && leader_ep == &ep
                                 && responder_id != *expected_lid
                             {
+                                self.invalidate_remote_leader(&ep);
                                 last_err = ZulufsError::PermissionDenied(
                                     "PlacementRegisterShard responder node ID mismatch".into(),
                                 );
@@ -1752,6 +1777,7 @@ impl PlacementService {
                                 match zulufs_common::decode_compact(verified) {
                                     Ok(r) => r,
                                     Err(e) => {
+                                        self.invalidate_remote_leader(&ep);
                                         last_err = e;
                                         continue;
                                     }
@@ -1765,17 +1791,21 @@ impl PlacementService {
                             leader_addr: Some(addr),
                             ..
                         }) => {
+                            self.invalidate_remote_leader(&ep);
                             let hinted = EndpointAddr::from(addr.as_str());
                             if hinted == ep {
-                                self.invalidate_remote_leader(&ep);
+                                self.invalidate_remote_leader(&hinted);
                                 last_err = ZulufsError::NotLeader {
                                     group_id: PLACEMENT_GROUP_ID,
                                     leader_id: None,
                                     leader_addr: None,
                                 };
                             } else {
-                                self.observe_remote_leader(&addr);
-                                if !candidates.contains(&hinted) {
+                                if !tried.contains(&hinted)
+                                    && !candidates[idx..].contains(&hinted)
+                                    && redirect_hops < MAX_PLACEMENT_REDIRECT_HOPS
+                                {
+                                    redirect_hops += 1;
                                     candidates.insert(idx, hinted);
                                 }
                                 last_err = ZulufsError::NotLeader {

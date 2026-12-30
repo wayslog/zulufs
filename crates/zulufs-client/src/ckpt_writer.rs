@@ -161,6 +161,12 @@ impl CheckpointWriter {
                 session_id: self.session.session_id(),
             });
         }
+        if self.session.is_quota_fenced(self.inode_id) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                self.inode_id
+            )));
+        }
         Ok(())
     }
 

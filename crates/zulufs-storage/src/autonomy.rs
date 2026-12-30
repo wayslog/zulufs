@@ -752,46 +752,66 @@ async fn repair_single_corrupt_chunk<K: KvEngine>(
     if local_meta.committed_version == ChunkVersion::ZERO || local_meta.logical_byte_len == 0 {
         return Ok(false);
     }
-    let (peers, epoch) = {
-        let ct = server.chain_table_snapshot();
-        let Some(entry) = ct.chains.get(&chain_id) else {
-            return Ok(false);
+    let max_attempts = if server.has_meta_endpoints() { 2 } else { 1 };
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = server.refresh_chain_table().await;
+        }
+        let (peers, epoch) = {
+            let ct = server.chain_table_snapshot();
+            let Some(entry) = ct.chains.get(&chain_id) else {
+                return Ok(false);
+            };
+            let eps: Vec<EndpointAddr> = entry
+                .members
+                .iter()
+                .filter(|&&t| t != server.target_id())
+                .filter_map(|t| ct.targets.get(t))
+                .map(|info| EndpointAddr::from(info.endpoint.as_str()))
+                .collect();
+            (eps, entry.chain_epoch)
         };
-        let eps: Vec<EndpointAddr> = entry
-            .members
-            .iter()
-            .filter(|&&t| t != server.target_id())
-            .filter_map(|t| ct.targets.get(t))
-            .map(|info| EndpointAddr::from(info.endpoint.as_str()))
-            .collect();
-        (eps, entry.chain_epoch)
-    };
-    for ep in peers {
-        if let Ok((raw_meta, bytes)) = fetch_chunk_raw_from_peer(
-            server.peer_client(),
-            server.target().pool(),
-            HopChannel::AdminBg,
-            &ep,
-            chain_id,
-            epoch,
-            chunk_id,
-            0,
-            local_meta.logical_byte_len,
-            local_meta.truncate_seq,
-        )
-        .await
-            && raw_meta.committed_version >= local_meta.committed_version
-            && server
-                .target()
-                .repair_chunk_in_place_scoped(
-                    chain_id,
-                    chunk_id,
-                    raw_meta.committed_version,
-                    &bytes,
-                )
-                .await?
-        {
-            return Ok(true);
+        let mut saw_transient_topology = false;
+        for ep in peers {
+            match fetch_chunk_raw_from_peer(
+                server.peer_client(),
+                server.target().pool(),
+                HopChannel::AdminBg,
+                &ep,
+                chain_id,
+                epoch,
+                chunk_id,
+                0,
+                local_meta.logical_byte_len,
+                local_meta.truncate_seq,
+            )
+            .await
+            {
+                Ok((raw_meta, bytes))
+                    if raw_meta.committed_version >= local_meta.committed_version
+                        && server
+                            .target()
+                            .repair_chunk_in_place_scoped(
+                                chain_id,
+                                chunk_id,
+                                raw_meta.committed_version,
+                                &bytes,
+                            )
+                            .await? =>
+                {
+                    return Ok(true);
+                }
+                Err(
+                    ZulufsError::StaleChainEpoch { .. } | ZulufsError::TargetLeaseExpired { .. },
+                ) => {
+                    saw_transient_topology = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw_transient_topology {
+            break;
         }
     }
     Ok(false)

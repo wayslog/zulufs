@@ -344,8 +344,9 @@ async fn e2e_hands_off_bounce_healing_reactive_bitrot_scaleout_drain_and_eio_sel
         .expect("invoke zulufs target scrub");
     assert!(
         scrub_out.status.success(),
-        "zulufs target scrub failed: {}",
-        String::from_utf8_lossy(&scrub_out.stderr)
+        "zulufs target scrub failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&scrub_out.stderr),
+        String::from_utf8_lossy(&scrub_out.stdout)
     );
     let scrub_rep: StorageTriggerScrubResp = serde_json::from_slice(&scrub_out.stdout).unwrap();
     assert!(scrub_rep.bitmap_consistent);

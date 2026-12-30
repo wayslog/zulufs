@@ -323,6 +323,27 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .expect_err("explicit fsync on over-quota handle must fail with EDQUOT");
     assert_eq!(fsync_err.posix_error_kind(), PosixErrorKind::Edquot);
 
+    // Cycle 12 (`PRRT_kwDOWc4Yj87Kcp8M`): over-quota heartbeat MUST fence further writes and
+    // server-side chunk reservations on `over.bin` while keeping healthy handles/flocks alive!
+    assert!(
+        client_a.session().is_quota_fenced(over_attr.inode_id),
+        "over-quota heartbeat must fence offending inode on client"
+    );
+    let fenced_pw_err = client_a
+        .pwrite(&fh_over, 128 * 1024, &vec![0xEE; 4096])
+        .await
+        .expect_err("pwrite on quota-fenced inode must be rejected with EDQUOT");
+    assert_eq!(fenced_pw_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let fenced_res_err = s0
+        .reserve_chunks(zulufs_common::ReserveChunksReq {
+            inode_id: over_attr.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect_err("server ReserveChunks must reject quota-fenced inode");
+    assert_eq!(fenced_res_err.posix_error_kind(), PosixErrorKind::Edquot);
+
     // -------------------------------------------------------------------------
     // 2. `OpenRead`, `Truncate`, `Setattr(size)`, and `OpenWrite(!trunc)` across
     //    sessions when an `ExclusiveBuffered` (`<= 64 KiB`) writer exceeds remaining quota.
@@ -1990,5 +2011,156 @@ async fn checkpoint_abort_and_failed_finish_never_unlink_replaced_tmp_name() {
     );
 
     client.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Cycle 12 regression (`PRRT_kwDOWc4Yj87Kcp8M`):
+/// Verifies that an over-quota writer is fenced directly by `SessionHeartbeatResp::over_quota_inodes`
+/// (blocking further client `pwrite` and server `ReserveChunks` while keeping unrelated handles and
+/// `flock`s alive), that fresh files inside tight quota directories cannot reserve chunks past
+/// `max_bytes`, and that `truncate(0)` unfences the handle cleanly for within-quota writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle12_over_quota_heartbeat_fences_pwrite_and_server_reserve_chunks() {
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let mut cfg_a = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg_a.heartbeat_interval = Duration::from_millis(80);
+    let client_a = ZulufsClient::connect(cfg_a).await.unwrap();
+    let mut cfg_b = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg_b.heartbeat_interval = Duration::from_millis(80);
+    let client_b = ZulufsClient::connect(cfg_b).await.unwrap();
+
+    let tight_q = client_a
+        .mkdir(InodeId::ROOT, "c12_tight_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    let healthy_d = client_a
+        .mkdir(InodeId::ROOT, "c12_healthy", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+
+    let (fh_lock, lock_attr) = client_a
+        .create(healthy_d, "lock.bin", 0o644, None)
+        .await
+        .unwrap();
+    client_a
+        .flock(lock_attr.inode_id, 7, FlockMode::Exclusive, true)
+        .await
+        .unwrap();
+
+    let (fh_good, good_attr) = client_a
+        .create(healthy_d, "good.bin", 0o644, None)
+        .await
+        .unwrap();
+    let (fh_over, over_attr) = client_a
+        .create(tight_q, "over.bin", 0o644, None)
+        .await
+        .unwrap();
+    let (fh_fresh, fresh_attr) = client_a
+        .create(tight_q, "fresh.bin", 0o644, None)
+        .await
+        .unwrap();
+
+    // Fresh file inside tight_q (96 KiB) cannot reserve chunk 1 (>= 64 MiB) even before any heartbeat.
+    let fresh_res_err = s0
+        .reserve_chunks(zulufs_common::ReserveChunksReq {
+            inode_id: fresh_attr.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect_err("fresh tight-quota inode must reject ReserveChunks past max_bytes");
+    assert_eq!(fresh_res_err.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // Over-quota write within chunk 0 triggers fencing via SessionHeartbeatResp (no explicit fsync!).
+    client_a
+        .pwrite(&fh_over, 0, &vec![0xAB; 128 * 1024])
+        .await
+        .unwrap();
+    client_a
+        .pwrite(&fh_good, 0, &vec![0xCD; 64 * 1024])
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !client_a.session().is_quota_fenced(over_attr.inode_id) {
+        assert!(
+            Instant::now() < deadline,
+            "SessionHeartbeatResp did not fence over-quota inode in time"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Client pwrite AND server ReserveChunks on over.bin are both fenced with EDQUOT.
+    let pw_err = client_a
+        .pwrite(&fh_over, 128 * 1024, &vec![0xEE; 4096])
+        .await
+        .expect_err("fenced over-quota handle must reject subsequent pwrite");
+    assert_eq!(pw_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let res_err = s0
+        .reserve_chunks(zulufs_common::ReserveChunksReq {
+            inode_id: over_attr.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect_err("server ReserveChunks must reject fenced over-quota inode");
+    assert_eq!(res_err.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // Unrelated healthy handle and flock remain live and writable!
+    assert!(!client_a.session().is_quota_fenced(good_attr.inode_id));
+    client_a
+        .pwrite(&fh_good, 64 * 1024, &vec![0xEF; 16 * 1024])
+        .await
+        .unwrap();
+    client_a.fsync(&fh_good).await.unwrap();
+    let lock_err = client_b
+        .flock(lock_attr.inode_id, 8, FlockMode::Exclusive, true)
+        .await
+        .expect_err("flock must survive over-quota fencing on sibling inode");
+    assert!(matches!(lock_err, ZulufsError::LockConflict(_)));
+
+    // Truncate(0) unfences over.bin on client and server so within-quota writes succeed.
+    client_a.truncate(over_attr.inode_id, 0).await.unwrap();
+    assert!(!client_a.session().is_quota_fenced(over_attr.inode_id));
+    let open_after: zulufs_meta::namespace::types::InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_ino_key(b"O/", over_attr.inode_id),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !open_after.crashed_writer_pending_trim,
+        "truncate(0) must clear server-side crashed_writer_pending_trim fence"
+    );
+    client_a
+        .pwrite(&fh_over, 0, &vec![0x77; 32 * 1024])
+        .await
+        .unwrap();
+    let synced = client_a.fsync(&fh_over).await.unwrap();
+    assert_eq!(synced.size, 32 * 1024);
+
+    client_a.close(&fh_over).await.unwrap();
+    client_a.close(&fh_fresh).await.unwrap();
+    client_a.close(&fh_good).await.unwrap();
+    client_a.close(&fh_lock).await.unwrap();
+    client_a.shutdown();
+    client_b.shutdown();
     cluster.shutdown().await;
 }

@@ -30,7 +30,7 @@ use crate::namespace::m5_enterprise::{
     apply_confirm_partition_split, apply_install_quota_grant, apply_outbox_op,
     apply_prune_outbox_dedup, apply_purge_trash, apply_recall_quota_grant,
     apply_release_recalled_quota, apply_restore_trash, apply_set_dir_quota, check_and_charge_quota,
-    stage_outbox_item,
+    stage_outbox_item, validate_expected_size_chunks,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
@@ -629,6 +629,12 @@ impl NamespaceFsm {
                     return Err(ZulufsError::AlreadyExists(req.name));
                 }
 
+                // Validate upfront reservation before charging quota or allocating an inode.
+                let init_chunks = match req.expected_size {
+                    Some(sz) if sz > 0 => validate_expected_size_chunks(sz)?,
+                    _ => 0,
+                };
+
                 let mut counters = self.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
                     self,
@@ -644,11 +650,7 @@ impl NamespaceFsm {
                 let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
                 counters.next_local_seq = counters.next_local_seq.saturating_add(1);
 
-                // ADR-0011: Upfront reservation when `expected_size` is provided, else initial 1 chunk watermark.
-                let init_chunks = match req.expected_size {
-                    Some(sz) if sz > 0 => chunks_for_size(sz),
-                    _ => 0,
-                };
+                // ADR-0011: Upfront reservation when `expected_size` is provided, else 0 chunks.
                 let alloc_map = ChunkAllocMap::Dense {
                     chunk_count: init_chunks,
                 };
