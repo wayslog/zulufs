@@ -660,6 +660,20 @@ impl EphemeralEntryMeta {
     }
 }
 
+/// Optional per-drive hook invoked strictly at local disk / local `KvEngine` operation boundaries
+/// so `Perseus` latency samples exclude client/network/downstream-CRAQ hops and fatal media
+/// self-fencing (`EIO`/`ENODEV`/`EROFS`) never triggers on propagated remote peer errors.
+pub(crate) struct LocalStorageHook {
+    pub(crate) on_fg_elapsed_us: Box<dyn Fn(u64) + Send + Sync>,
+    pub(crate) on_local_error: Box<dyn Fn(&ZulufsError) + Send + Sync>,
+}
+
+impl std::fmt::Debug for LocalStorageHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStorageHook").finish_non_exhaustive()
+    }
+}
+
 /// Column-family handles opened on the drive-local `KvEngine`.
 #[derive(Debug, Clone, Copy)]
 pub struct StorageCfHandles {
@@ -672,6 +686,7 @@ pub struct StorageCfHandles {
 #[derive(Debug, Clone)]
 pub struct ChunkMetaStore {
     cfs: StorageCfHandles,
+    local_hook: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<LocalStorageHook>>>,
 }
 
 impl ChunkMetaStore {
@@ -690,7 +705,32 @@ impl ChunkMetaStore {
             tiny_kv,
             ephemeral_meta,
         };
-        Ok((Self { cfs }, cfs))
+        Ok((
+            Self {
+                cfs,
+                local_hook: std::sync::Arc::new(std::sync::OnceLock::new()),
+            },
+            cfs,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn attach_local_hook(&self, hook: std::sync::Arc<LocalStorageHook>) {
+        let _ = self.local_hook.set(hook);
+    }
+
+    #[inline]
+    pub(crate) fn inspect_local_error(&self, err: &ZulufsError) {
+        if let Some(h) = self.local_hook.get() {
+            (h.on_local_error)(err);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_fg_elapsed_us(&self, elapsed_us: u64) {
+        if let Some(h) = self.local_hook.get() {
+            (h.on_fg_elapsed_us)(elapsed_us);
+        }
     }
 
     /// Returns the CF handles.
@@ -701,7 +741,9 @@ impl ChunkMetaStore {
 
     /// Executes `< 2 ms` `O(1)` reset of `ephemeral_meta` CF on startup (`ADR-0005`).
     pub async fn reset_ephemeral_cf<K: KvEngine>(&self, kv: &K) -> Result<()> {
-        kv.truncate_cf(self.cfs.ephemeral_meta).await
+        kv.truncate_cf(self.cfs.ephemeral_meta)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
     }
 
     /// Recovers all persisted `SliceSegMeta` records via bounded `scan_prefix(chunk_meta, b"seg_meta/")`.
@@ -709,7 +751,10 @@ impl ChunkMetaStore {
         &self,
         kv: &K,
     ) -> Result<BTreeMap<(SliceId, u16), SliceSegMeta>> {
-        let rows = kv.scan_prefix(self.cfs.chunk_meta, SEG_META_PREFIX).await?;
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, SEG_META_PREFIX)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = BTreeMap::new();
         for (key, val) in rows {
             let (slice_id, seg_id) = decode_seg_meta_key(&key)?;
@@ -726,7 +771,11 @@ impl ChunkMetaStore {
         slice_id: SliceId,
     ) -> Result<u64> {
         let key = encode_slice_seq_key(slice_id);
-        match kv.get(self.cfs.chunk_meta, &key).await? {
+        match kv
+            .get(self.cfs.chunk_meta, &key)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        {
             Some(bytes) if bytes.len() == 8 => {
                 Ok(u64::from_le_bytes(bytes[..8].try_into().expect("len 8")))
             }
@@ -746,7 +795,11 @@ impl ChunkMetaStore {
         chunk_id: ChunkId,
     ) -> Result<Option<LocalChunkMeta>> {
         let key = encode_chunk_meta_key(chain_id, chunk_id);
-        let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
+        let Some(raw) = kv
+            .get(self.cfs.chunk_meta, &key)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        else {
             return Ok(None);
         };
         Ok(Some(LocalChunkMeta::decode(&raw)?))
@@ -759,7 +812,8 @@ impl ChunkMetaStore {
     ) -> Result<Vec<((ChainId, ChunkId), LocalChunkMeta)>> {
         let rows = kv
             .scan_prefix(self.cfs.chunk_meta, CHUNK_META_PREFIX)
-            .await?;
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = Vec::with_capacity(rows.len());
         for (key, val) in rows {
             let scoped = decode_chunk_meta_key(&key)?;
@@ -776,7 +830,10 @@ impl ChunkMetaStore {
         chain_id: ChainId,
     ) -> Result<Vec<(ChunkId, LocalChunkMeta)>> {
         let prefix = encode_chain_chunk_prefix(chain_id);
-        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, &prefix)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = Vec::with_capacity(rows.len());
         for (key, val) in rows {
             let (_cid_chain, chunk_id) = decode_chunk_meta_key(&key)?;
@@ -837,7 +894,9 @@ impl ChunkMetaStore {
     ) -> Result<()> {
         let mut batch = kv.write_batch();
         self.stage_put_redirect_hint(&mut batch, chain_id, chunk_id, new_chain_id);
-        kv.commit_batch(batch, sync).await
+        kv.commit_batch(batch, sync)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
     }
 
     /// Deletes a redirect hint directly (clears destination-`Head` multi-hop hydration marker, `B-P1-1`).
@@ -851,7 +910,9 @@ impl ChunkMetaStore {
         let mut batch = kv.write_batch();
         let key = encode_redirect_hint_key(chain_id, chunk_id);
         batch.delete(self.cfs.chunk_meta, &key);
-        kv.commit_batch(batch, sync).await
+        kv.commit_batch(batch, sync)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
     }
 
     /// Reads the redirected target `ChainId` hint for `(chain_id, chunk_id)`, if present.
@@ -862,7 +923,11 @@ impl ChunkMetaStore {
         chunk_id: ChunkId,
     ) -> Result<Option<ChainId>> {
         let key = encode_redirect_hint_key(chain_id, chunk_id);
-        let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
+        let Some(raw) = kv
+            .get(self.cfs.chunk_meta, &key)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        else {
             return Ok(None);
         };
         if raw.len() != 4 {
@@ -871,6 +936,32 @@ impl ChunkMetaStore {
         Ok(Some(ChainId(u32::from_le_bytes(
             raw[..4].try_into().expect("len 4"),
         ))))
+    }
+
+    /// Scans all redirect target hints belonging strictly to `chain_id` (`b"redir/" + chain_be4`).
+    pub async fn scan_chain_redirect_hints<K: KvEngine>(
+        &self,
+        kv: &K,
+        chain_id: ChainId,
+    ) -> Result<std::collections::HashMap<ChunkId, ChainId>> {
+        let mut prefix = [0u8; 10];
+        prefix[0..6].copy_from_slice(REDIRECT_HINT_PREFIX);
+        prefix[6..10].copy_from_slice(&chain_id.0.to_be_bytes());
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, &prefix)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for (k, v) in rows {
+            if k.len() == 22
+                && v.len() == 4
+                && let Ok(cid) = ChunkId::decode(&k[10..22])
+            {
+                let target_chain = ChainId(u32::from_le_bytes(v[..4].try_into().expect("4")));
+                out.insert(cid, target_chain);
+            }
+        }
+        Ok(out)
     }
 
     /// Stages a multi-version `DirtyShadowRecord` (`b"dsh/"`).
@@ -905,7 +996,10 @@ impl ChunkMetaStore {
         chunk_id: ChunkId,
     ) -> Result<Vec<DirtyShadowRecord>> {
         let prefix = encode_dirty_shadow_chunk_prefix(chain_id, chunk_id);
-        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, &prefix)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
             let rec: DirtyShadowRecord = zulufs_common::decode_compact(&v)?;
@@ -922,7 +1016,8 @@ impl ChunkMetaStore {
     ) -> Result<Vec<DirtyShadowRecord>> {
         let rows = kv
             .scan_prefix(self.cfs.chunk_meta, DIRTY_SHADOW_PREFIX)
-            .await?;
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
             let rec: DirtyShadowRecord = zulufs_common::decode_compact(&v)?;
@@ -962,7 +1057,10 @@ impl ChunkMetaStore {
         chain_id: ChainId,
     ) -> Result<Vec<PendingDirtyEntry>> {
         let prefix = encode_pending_dirty_chain_prefix(chain_id);
-        let rows = kv.scan_prefix(self.cfs.chunk_meta, &prefix).await?;
+        let rows = kv
+            .scan_prefix(self.cfs.chunk_meta, &prefix)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?;
         let mut out = Vec::with_capacity(rows.len());
         for (_k, v) in rows {
             let entry: PendingDirtyEntry = zulufs_common::decode_compact(&v)?;
@@ -1009,7 +1107,11 @@ impl ChunkMetaStore {
         seq: u64,
     ) -> Result<Option<ChainMutationEntry>> {
         let key = encode_clog_key(chain_id, seq);
-        let Some(raw) = kv.get(self.cfs.chunk_meta, &key).await? else {
+        let Some(raw) = kv
+            .get(self.cfs.chunk_meta, &key)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        else {
             return Ok(None);
         };
         let entry: ChainMutationEntry = zulufs_common::decode_compact(&raw)?;
@@ -1019,7 +1121,11 @@ impl ChunkMetaStore {
     /// Reads the persisted `clog_head/` watermark for `chain_id`.
     pub async fn load_clog_head<K: KvEngine>(&self, kv: &K, chain_id: ChainId) -> Result<u64> {
         let key = encode_clog_head_key(chain_id);
-        match kv.get(self.cfs.chunk_meta, &key).await? {
+        match kv
+            .get(self.cfs.chunk_meta, &key)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        {
             Some(bytes) if bytes.len() == 8 => {
                 Ok(u64::from_le_bytes(bytes[..8].try_into().expect("len 8")))
             }
@@ -1083,6 +1189,7 @@ impl ChunkMetaStore {
     ) -> Result<()> {
         kv.put(self.cfs.ephemeral_meta, &key.encode(), &meta.encode())
             .await
+            .inspect_err(|e| self.inspect_local_error(e))
     }
 
     /// Reads ephemeral block metadata from `ephemeral_meta` CF.
@@ -1091,7 +1198,11 @@ impl ChunkMetaStore {
         kv: &K,
         key: &EphemeralKey,
     ) -> Result<Option<EphemeralEntryMeta>> {
-        let Some(raw) = kv.get(self.cfs.ephemeral_meta, &key.encode()).await? else {
+        let Some(raw) = kv
+            .get(self.cfs.ephemeral_meta, &key.encode())
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        else {
             return Ok(None);
         };
         Ok(Some(EphemeralEntryMeta::decode(&raw)?))
@@ -1103,6 +1214,8 @@ impl ChunkMetaStore {
         kv: &K,
         key: &EphemeralKey,
     ) -> Result<()> {
-        kv.delete(self.cfs.ephemeral_meta, &key.encode()).await
+        kv.delete(self.cfs.ephemeral_meta, &key.encode())
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
     }
 }

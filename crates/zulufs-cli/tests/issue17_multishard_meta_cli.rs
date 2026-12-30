@@ -73,12 +73,17 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     let addr3 = pick_free_local_addr();
     let addr4 = pick_free_local_addr();
 
+    const NODE_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const ADMIN_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     let mut cluster = ChildClusterGuard::new();
 
     // --- Node Set A (Nodes 1 & 2): hosts `PlacementGroup` + `NamespaceGroup(HomeShardId(0))` ---
     let ready2 = tmp.path().join("n2.ready");
     cluster.push(
         Command::new(meta_bin)
+            .env("ZULUFS_NODE_AUTH_TOKEN", NODE_TOKEN)
+            .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
             .args(["--data-dir"])
             .arg(tmp.path().join("n2"))
             .args([
@@ -106,6 +111,8 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     let peers_a = format!("1={addr1},2={addr2}");
     cluster.push(
         Command::new(meta_bin)
+            .env("ZULUFS_NODE_AUTH_TOKEN", NODE_TOKEN)
+            .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
             .args(["--data-dir"])
             .arg(tmp.path().join("n1"))
             .args([
@@ -139,6 +146,8 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     let ready4 = tmp.path().join("n4.ready");
     cluster.push(
         Command::new(meta_bin)
+            .env("ZULUFS_NODE_AUTH_TOKEN", NODE_TOKEN)
+            .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
             .args(["--data-dir"])
             .arg(tmp.path().join("n4"))
             .args([
@@ -168,6 +177,8 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     let peers_b = format!("1={addr3},2={addr4}");
     cluster.push(
         Command::new(meta_bin)
+            .env("ZULUFS_NODE_AUTH_TOKEN", NODE_TOKEN)
+            .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
             .args(["--data-dir"])
             .arg(tmp.path().join("n3"))
             .args([

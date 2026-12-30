@@ -76,6 +76,12 @@ enum SrcPresenceCheck {
     ShardChanged,
 }
 
+enum CompensateCycleOutcome {
+    Compensated(Vec<InodeId>),
+    DstAlreadyGone(Vec<InodeId>),
+    CannotCompensate,
+}
+
 struct LeaderSessionLeases {
     epoch_origin: Instant,
     seeded_term: u64,
@@ -173,14 +179,44 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     quota_trash_scan_checkpoints: Mutex<HashMap<InodeId, QuotaTrashScanCheckpoint>>,
 }
 
+type TrashCursorKey = (u64, u64);
+type TrashShardRangeMap = HashMap<zulufs_common::HomeShardId, (TrashCursorKey, TrashCursorKey)>;
+
+#[derive(Clone)]
+struct PendingHardlinkGroup {
+    oldest_key: (u64, u16, u64),
+    count: usize,
+    shard_ranges: TrashShardRangeMap,
+    inline_links: Option<Vec<zulufs_common::QuotaTrashSummary>>,
+    loaded_from_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InodeQuotaMeta {
+    Active { size: u64, nlink: u32 },
+    GoneOrOtherQuota,
+    TransientErr,
+}
+
+enum VerifiedHardlinkGroup {
+    Ready {
+        links: Vec<zulufs_common::QuotaTrashSummary>,
+        size: u64,
+    },
+    NotReady(Option<PendingHardlinkGroup>),
+    DropInode,
+    Defer,
+}
+
 struct QuotaTrashScanCheckpoint {
     term: u64,
     cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)>,
-    pending_hardlinks: HashMap<InodeId, Vec<zulufs_common::QuotaTrashSummary>>,
+    pending_hardlinks: HashMap<InodeId, PendingHardlinkGroup>,
     updated_at: Instant,
 }
 
 const DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
+const MAX_CHECKPOINT_HARDLINK_INODES: usize = 65_536;
 const QUOTA_TRASH_SCAN_CHECKPOINT_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1915,6 +1951,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     }
 
     pub async fn truncate(&self, req: TruncateReq) -> zulufs_common::Result<InodeAttr> {
+        m5_enterprise::validate_file_size_limit(req.new_size)?;
         let (mut revoked_flushed, mut revoked_holder) =
             self.revoke_active_buffer_holder(req.inode_id).await?;
         for _attempt in 0..6 {
@@ -2282,6 +2319,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             lock_renewed_at: Instant,
             lock_exp_ms: Option<u64>,
             orig_src_shard: zulufs_common::HomeShardId,
+            observed_parent_gen: Option<u64>,
         }
         let mut committed_intent_opt: Option<CommittedRenameIntent> = None;
         for ov_attempt in 0..MAX_OV_ATTEMPTS {
@@ -2441,6 +2479,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 )));
                             }
                         }
+                    } else {
+                        locked_dirs = self
+                            .acquire_same_parent_dir_rename_locks(
+                                intent_id,
+                                src_entry.inode_id,
+                                req.dst_parent,
+                                DIR_RENAME_LOCK_LEASE_MS,
+                            )
+                            .await?;
+                        lock_renewed_at = Instant::now();
                     }
                     let (mdm, pgen) =
                         match self.fetch_dir_meta_and_parent_gen(src_entry.inode_id).await {
@@ -2810,6 +2858,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 return Err(e);
             }
 
+            let install_dir_lock_exp = if req.src_parent != req.dst_parent {
+                dir_lock_expires_at_ms
+            } else {
+                None
+            };
             let install_req = zulufs_common::CrossShardRenameCommitReq {
                 action: match checked.as_ref() {
                     Some(g) => zulufs_common::CrossShardRenameAction::InstallDstChecked {
@@ -2820,7 +2873,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         caller_uid: g.caller_uid,
                         expected_dst: g.expected_dst,
                         overwritten_dir_freeze,
-                        dir_lock_expires_at_ms,
+                        dir_lock_expires_at_ms: install_dir_lock_exp,
                     },
                     None => zulufs_common::CrossShardRenameAction::InstallDst {
                         intent_id,
@@ -2828,7 +2881,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         dst_name: req.dst_name.clone(),
                         entry: src_entry.clone(),
                         overwritten_dir_freeze,
-                        dir_lock_expires_at_ms,
+                        dir_lock_expires_at_ms: install_dir_lock_exp,
                     },
                 },
             };
@@ -2877,6 +2930,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         lock_renewed_at,
                         lock_exp_ms: dir_lock_expires_at_ms,
                         orig_src_shard: src_part_shard,
+                        observed_parent_gen,
                     });
                     break;
                 }
@@ -2932,6 +2986,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     lock_renewed_at,
                                     lock_exp_ms: dir_lock_expires_at_ms,
                                     orig_src_shard: src_part_shard,
+                                    observed_parent_gen,
                                 });
                                 break;
                             }
@@ -2974,6 +3029,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             mut lock_renewed_at,
             mut lock_exp_ms,
             orig_src_shard,
+            observed_parent_gen,
         } = committed_intent_opt.ok_or_else(|| {
             ZulufsError::Busy("cross-shard rename destination changed concurrently".into())
         })?;
@@ -3034,6 +3090,125 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 } else {
                     locked_dirs.clear();
                     let acq_start_ms = now_wall_ms();
+                    if req.src_parent == req.dst_parent {
+                        match self
+                            .acquire_same_parent_dir_rename_locks(
+                                intent_id,
+                                src_entry.inode_id,
+                                req.dst_parent,
+                                DIR_RENAME_LOCK_LEASE_MS,
+                            )
+                            .await
+                        {
+                            Ok(new_locked) => {
+                                locked_dirs = new_locked;
+                                lock_renewed_at = Instant::now();
+                                let new_exp = acq_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+                                lock_exp_ms = Some(new_exp);
+                                if self.is_leader() {
+                                    let _ = self
+                                        .propose_internal(NamespaceCmd::RenewRenameIntent {
+                                            intent_id,
+                                            new_expires_at_ms: new_exp,
+                                            locked_dirs: Some(locked_dirs.clone()),
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        match self
+                            .acquire_and_verify_dir_rename_locks_inner(
+                                intent_id,
+                                src_entry.inode_id,
+                                req.dst_parent,
+                                DIR_RENAME_LOCK_LEASE_MS,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(DirLockVerify::Locked(new_locked)) => {
+                                locked_dirs = new_locked;
+                                lock_renewed_at = Instant::now();
+                                let new_exp = acq_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+                                lock_exp_ms = Some(new_exp);
+                                if self.is_leader() {
+                                    let _ = self
+                                        .propose_internal(NamespaceCmd::RenewRenameIntent {
+                                            intent_id,
+                                            new_expires_at_ms: new_exp,
+                                            locked_dirs: Some(locked_dirs.clone()),
+                                        })
+                                        .await;
+                                }
+                            }
+                            Ok(
+                                outcome @ (DirLockVerify::Cycle
+                                | DirLockVerify::DepthExceeded
+                                | DirLockVerify::ParentGone),
+                            ) => {
+                                return self
+                                    .abort_cyclic_dir_rename_in_coordinator(
+                                        intent_id,
+                                        &req,
+                                        src_entry.inode_id,
+                                        &observed_src_partitions,
+                                        checked.is_some(),
+                                        observed_parent_gen,
+                                        outcome,
+                                    )
+                                    .await;
+                            }
+                            Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            } else if src_entry.file_type == FileType::Directory && locked_dirs.is_empty() {
+                force_lock_recheck = false;
+                // Never issue `RemoveSrc` while directory rename locks are unheld after an earlier
+                // transient `Busy` re-acquire failure.
+                let acq_start_ms = now_wall_ms();
+                if req.src_parent == req.dst_parent {
+                    match self
+                        .acquire_same_parent_dir_rename_locks(
+                            intent_id,
+                            src_entry.inode_id,
+                            req.dst_parent,
+                            DIR_RENAME_LOCK_LEASE_MS,
+                        )
+                        .await
+                    {
+                        Ok(new_locked) => {
+                            locked_dirs = new_locked;
+                            lock_renewed_at = Instant::now();
+                            let new_exp = acq_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+                            lock_exp_ms = Some(new_exp);
+                            if self.is_leader() {
+                                let _ = self
+                                    .propose_internal(NamespaceCmd::RenewRenameIntent {
+                                        intent_id,
+                                        new_expires_at_ms: new_exp,
+                                        locked_dirs: Some(locked_dirs.clone()),
+                                    })
+                                    .await;
+                            }
+                        }
+                        Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
                     match self
                         .acquire_and_verify_dir_rename_locks_inner(
                             intent_id,
@@ -3071,6 +3246,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     src_entry.inode_id,
                                     &observed_src_partitions,
                                     checked.is_some(),
+                                    observed_parent_gen,
                                     outcome,
                                 )
                                 .await;
@@ -3081,61 +3257,6 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         Err(e) => return Err(e),
                     }
-                }
-            } else if src_entry.file_type == FileType::Directory
-                && req.src_parent != req.dst_parent
-                && locked_dirs.is_empty()
-            {
-                force_lock_recheck = false;
-                // Never issue `RemoveSrc` while directory rename locks are unheld after an earlier
-                // transient `Busy` re-acquire failure.
-                let acq_start_ms = now_wall_ms();
-                match self
-                    .acquire_and_verify_dir_rename_locks_inner(
-                        intent_id,
-                        src_entry.inode_id,
-                        req.dst_parent,
-                        DIR_RENAME_LOCK_LEASE_MS,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(DirLockVerify::Locked(new_locked)) => {
-                        locked_dirs = new_locked;
-                        lock_renewed_at = Instant::now();
-                        let new_exp = acq_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
-                        lock_exp_ms = Some(new_exp);
-                        if self.is_leader() {
-                            let _ = self
-                                .propose_internal(NamespaceCmd::RenewRenameIntent {
-                                    intent_id,
-                                    new_expires_at_ms: new_exp,
-                                    locked_dirs: Some(locked_dirs.clone()),
-                                })
-                                .await;
-                        }
-                    }
-                    Ok(
-                        outcome @ (DirLockVerify::Cycle
-                        | DirLockVerify::DepthExceeded
-                        | DirLockVerify::ParentGone),
-                    ) => {
-                        return self
-                            .abort_cyclic_dir_rename_in_coordinator(
-                                intent_id,
-                                &req,
-                                src_entry.inode_id,
-                                &observed_src_partitions,
-                                checked.is_some(),
-                                outcome,
-                            )
-                            .await;
-                    }
-                    Err(ZulufsError::Busy(_)) if Instant::now() < remove_deadline => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
                 }
             }
             if src_entry.file_type == FileType::Directory && req.src_parent != req.dst_parent {
@@ -3207,7 +3328,6 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
                 Err(ZulufsError::Busy(_))
                     if src_entry.file_type == FileType::Directory
-                        && req.src_parent != req.dst_parent
                         && Instant::now() < remove_deadline =>
                 {
                     force_lock_recheck = true;
@@ -3237,6 +3357,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 lock_renewed_at = Instant::now();
             } else {
                 locked_dirs.clear();
+                let acq_start_ms = now_wall_ms();
                 match self
                     .acquire_and_verify_dir_rename_locks_inner(
                         intent_id,
@@ -3248,8 +3369,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .await
                 {
                     Ok(DirLockVerify::Locked(new_locked)) => {
+                        let new_exp = acq_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
                         locked_dirs = new_locked;
                         lock_renewed_at = Instant::now();
+                        if self.is_leader() {
+                            let _ = self
+                                .propose_internal(NamespaceCmd::RenewRenameIntent {
+                                    intent_id,
+                                    new_expires_at_ms: new_exp,
+                                    locked_dirs: Some(locked_dirs.clone()),
+                                })
+                                .await;
+                        }
                     }
                     Ok(
                         outcome @ (DirLockVerify::Cycle
@@ -3274,30 +3405,67 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             }
                             return Ok(());
                         }
-                        if matches!(outcome, DirLockVerify::Cycle)
-                            && self
+                        if matches!(outcome, DirLockVerify::Cycle) {
+                            match self
                                 .try_compensate_post_remove_src_cycle(
+                                    intent_id,
                                     req.src_parent,
                                     &req.src_name,
                                     req.dst_parent,
                                     &req.dst_name,
                                     src_entry.inode_id,
+                                    observed_parent_gen,
+                                    true,
                                 )
                                 .await
-                                .unwrap_or(false)
-                        {
-                            if self.is_leader() {
-                                let _ = self
-                                    .propose_internal(NamespaceCmd::ClearRenameIntent {
-                                        intent_id,
-                                        stage_parent_update_outbox: false,
-                                    })
-                                    .await;
+                            {
+                                Ok(CompensateCycleOutcome::Compensated(comp_locks)) => {
+                                    if self.is_leader()
+                                        && self
+                                            .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                                intent_id,
+                                                stage_parent_update_outbox: false,
+                                            })
+                                            .await
+                                            .is_ok()
+                                    {
+                                        let mut to_release = locked_dirs;
+                                        to_release.extend(comp_locks);
+                                        to_release.sort_by_key(|ino| ino.as_raw());
+                                        to_release.dedup();
+                                        if !to_release.is_empty() {
+                                            self.release_dir_rename_locks(intent_id, &to_release)
+                                                .await;
+                                        }
+                                    }
+                                    return Err(ZulufsError::InvalidArgument(
+                                        "cross-shard rename cycle detected after lock expiry; compensated back to source"
+                                            .into(),
+                                    ));
+                                }
+                                Ok(CompensateCycleOutcome::DstAlreadyGone(comp_locks)) => {
+                                    if self.is_leader()
+                                        && self
+                                            .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                                intent_id,
+                                                stage_parent_update_outbox: false,
+                                            })
+                                            .await
+                                            .is_ok()
+                                    {
+                                        let mut to_release = locked_dirs;
+                                        to_release.extend(comp_locks);
+                                        to_release.sort_by_key(|ino| ino.as_raw());
+                                        to_release.dedup();
+                                        if !to_release.is_empty() {
+                                            self.release_dir_rename_locks(intent_id, &to_release)
+                                                .await;
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                                Ok(CompensateCycleOutcome::CannotCompensate) | Err(_) => {}
                             }
-                            return Err(ZulufsError::InvalidArgument(
-                                "cross-shard rename cycle detected after lock expiry; compensated back to source"
-                                    .into(),
-                            ));
                         }
                         // Preserve durable `b"M/"` saga until parent update or compensation succeeds.
                         return Err(ZulufsError::Busy(
@@ -4538,9 +4706,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         leader_addr: Some(addr),
                         ..
                     }) => {
-                        let hinted = EndpointAddr::from(addr.as_str());
-                        if hinted != ep {
-                            leader_hint = Some(hinted);
+                        let lep = EndpointAddr::from(addr.as_str());
+                        if lep != ep && eps.iter().any(|s| s == lep.as_str()) {
+                            leader_hint = Some(lep);
                         } else if leader_hint.as_ref() == Some(&ep) {
                             leader_hint = None;
                         }
@@ -6875,6 +7043,272 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         (per_shard_page_limit, max_scan_pages)
     }
 
+    async fn fetch_quota_inode_meta(&self, qroot: InodeId, ino: InodeId) -> InodeQuotaMeta {
+        let self_shard = self.fsm.config().home_shard;
+        if ino.home_shard() == self_shard {
+            match self.fsm.load_inode(self.kv.as_ref(), self.cfs, ino).await {
+                Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
+                    let size = if attr.file_type == FileType::Regular {
+                        attr.size
+                    } else {
+                        0
+                    };
+                    InodeQuotaMeta::Active {
+                        size,
+                        nlink: attr.nlink.max(1),
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => InodeQuotaMeta::GoneOrOtherQuota,
+                Err(_) => InodeQuotaMeta::TransientErr,
+            }
+        } else {
+            match self
+                .call_remote_shard::<_, GetattrResp>(
+                    ino.home_shard(),
+                    RpcOpCode::NsGetattr,
+                    false,
+                    &GetattrReq { inode_id: ino },
+                )
+                .await
+            {
+                Ok(ga) => {
+                    if ga.attr.quota_root_ino != Some(qroot) {
+                        InodeQuotaMeta::GoneOrOtherQuota
+                    } else {
+                        let size = if ga.attr.file_type == FileType::Regular {
+                            ga.attr.size
+                        } else {
+                            0
+                        };
+                        InodeQuotaMeta::Active {
+                            size,
+                            nlink: ga.attr.nlink.max(1),
+                        }
+                    }
+                }
+                Err(ZulufsError::EntryNotFound(ref msg))
+                    if !Self::is_shard_routing_not_found(msg) =>
+                {
+                    InodeQuotaMeta::GoneOrOtherQuota
+                }
+                Err(_) => InodeQuotaMeta::TransientErr,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_and_verify_hardlink_group(
+        &self,
+        qroot: InodeId,
+        ino: InodeId,
+        group: &PendingHardlinkGroup,
+        purged_op_ids: &HashSet<u64>,
+        inline_budget: usize,
+        scan_start: Instant,
+        max_verify_duration: Duration,
+        force_fresh_meta: bool,
+    ) -> VerifiedHardlinkGroup {
+        let self_shard = self.fsm.config().home_shard;
+        let mut live_by_op: HashMap<u64, zulufs_common::QuotaTrashSummary> = HashMap::new();
+
+        let verify_local_item = |op_id: u64| async move {
+            match self
+                .kv
+                .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            match self
+                .kv
+                .get(self.cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
+                .await
+            {
+                Ok(None) => Ok(true),
+                Ok(Some(_)) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+
+        if let Some(ref cached) = group.inline_links
+            && !group.loaded_from_checkpoint
+        {
+            for item in cached {
+                if purged_op_ids.contains(&item.op_id) {
+                    continue;
+                }
+                if item.trash_shard == self_shard {
+                    match verify_local_item(item.op_id).await {
+                        Ok(true) => {
+                            live_by_op.insert(item.op_id, item.clone());
+                        }
+                        Ok(false) => {}
+                        Err(_) => return VerifiedHardlinkGroup::Defer,
+                    }
+                } else {
+                    live_by_op.insert(item.op_id, item.clone());
+                }
+            }
+        } else {
+            let mut shards: Vec<(zulufs_common::HomeShardId, (TrashCursorKey, TrashCursorKey))> =
+                group.shard_ranges.iter().map(|(&s, &r)| (s, r)).collect();
+            shards.sort_by_key(|(s, _)| s.0);
+            for (shard, (min_key, max_key)) in shards {
+                if scan_start.elapsed() >= max_verify_duration {
+                    return VerifiedHardlinkGroup::Defer;
+                }
+                if shard == self_shard
+                    && let Some(ref cached) = group.inline_links
+                {
+                    for item in cached {
+                        if item.trash_shard != self_shard || purged_op_ids.contains(&item.op_id) {
+                            continue;
+                        }
+                        match verify_local_item(item.op_id).await {
+                            Ok(true) => {
+                                live_by_op.insert(item.op_id, item.clone());
+                            }
+                            Ok(false) => {}
+                            Err(_) => return VerifiedHardlinkGroup::Defer,
+                        }
+                    }
+                    continue;
+                }
+                let mut after = if min_key.1 > 0 {
+                    Some((min_key.0, min_key.1 - 1))
+                } else if min_key.0 > 0 {
+                    Some((min_key.0 - 1, u64::MAX))
+                } else {
+                    None
+                };
+                let mut reached_end = false;
+                for _page in 0..256usize {
+                    if scan_start.elapsed() >= max_verify_duration {
+                        return VerifiedHardlinkGroup::Defer;
+                    }
+                    let lreq = zulufs_common::ListQuotaTrashReq {
+                        quota_root_ino: qroot,
+                        limit: zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT,
+                        after,
+                    };
+                    let res = if shard == self_shard {
+                        self.list_quota_trash(lreq).await
+                    } else {
+                        self.call_remote_shard(shard, RpcOpCode::NsListQuotaTrash, false, &lreq)
+                            .await
+                    };
+                    let Ok(resp) = res else {
+                        return VerifiedHardlinkGroup::Defer;
+                    };
+                    let items = resp.items;
+                    if items.is_empty() {
+                        reached_end = true;
+                        break;
+                    }
+                    let fetched = items.len();
+                    let mut last_key = (0u64, 0u64);
+                    let mut exceeded = false;
+                    for item in items {
+                        let k = (item.expires_at_ms, item.op_id);
+                        last_key = k;
+                        if k > max_key {
+                            exceeded = true;
+                            break;
+                        }
+                        if item.inode_id == ino && !purged_op_ids.contains(&item.op_id) {
+                            live_by_op.insert(item.op_id, item);
+                        }
+                    }
+                    if exceeded
+                        || fetched < zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT
+                        || last_key >= max_key
+                    {
+                        reached_end = true;
+                        break;
+                    }
+                    after = Some(last_key);
+                }
+                if !reached_end {
+                    return VerifiedHardlinkGroup::Defer;
+                }
+            }
+        }
+
+        let mut live_links: Vec<zulufs_common::QuotaTrashSummary> =
+            live_by_op.into_values().collect();
+        live_links.sort_by_key(|x| (x.expires_at_ms, x.trash_shard.0, x.op_id));
+
+        // Reuse pre-verified `verified_nlink` on in-pass inline groups (`0` extra `NsGetattr` RPCs).
+        // Always fetch authoritative inode metadata when `force_fresh_meta`, loaded from checkpoint,
+        // spilled, or if any link lacks `verified_nlink`.
+        let inode_meta = if !force_fresh_meta
+            && !group.loaded_from_checkpoint
+            && group.inline_links.is_some()
+            && !live_links.is_empty()
+            && live_links.iter().all(|x| x.verified_nlink.is_some())
+        {
+            let last = live_links.last().expect("non-empty");
+            let size = if last.file_type == FileType::Regular {
+                last.quota_bytes
+            } else {
+                0
+            };
+            InodeQuotaMeta::Active {
+                size,
+                nlink: last.verified_nlink.expect("all verified").max(1),
+            }
+        } else {
+            self.fetch_quota_inode_meta(qroot, ino).await
+        };
+        match inode_meta {
+            InodeQuotaMeta::GoneOrOtherQuota => VerifiedHardlinkGroup::DropInode,
+            InodeQuotaMeta::TransientErr => VerifiedHardlinkGroup::Defer,
+            InodeQuotaMeta::Active { size, nlink } => {
+                if !live_links.is_empty() && live_links.len() as u32 >= nlink {
+                    VerifiedHardlinkGroup::Ready {
+                        links: live_links,
+                        size,
+                    }
+                } else if live_links.is_empty() {
+                    VerifiedHardlinkGroup::NotReady(None)
+                } else {
+                    let first = &live_links[0];
+                    let oldest_key = (first.expires_at_ms, first.trash_shard.0, first.op_id);
+                    let mut shard_ranges: TrashShardRangeMap = HashMap::new();
+                    for item in &live_links {
+                        let k = (item.expires_at_ms, item.op_id);
+                        shard_ranges
+                            .entry(item.trash_shard)
+                            .and_modify(|(mn, mx)| {
+                                if k < *mn {
+                                    *mn = k;
+                                }
+                                if k > *mx {
+                                    *mx = k;
+                                }
+                            })
+                            .or_insert((k, k));
+                    }
+                    let count = live_links.len();
+                    let inline_links = if count <= inline_budget {
+                        Some(live_links)
+                    } else {
+                        None
+                    };
+                    VerifiedHardlinkGroup::NotReady(Some(PendingHardlinkGroup {
+                        oldest_key,
+                        count,
+                        shard_ranges,
+                        inline_links,
+                        loaded_from_checkpoint: false,
+                    }))
+                }
+            }
+        }
+    }
+
     /// Global cluster-wide FIFO `Trash Entry` -> `Graveyard Inode` eviction for `qroot` (`ADR-0016`).
     async fn reclaim_quota_pressure_trash_locked(
         &self,
@@ -6908,10 +7342,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         all_shards.dedup();
 
         const MAX_QUOTA_TRASH_SCAN_DURATION: Duration = Duration::from_secs(2);
+        let max_verify_duration = MAX_QUOTA_TRASH_SCAN_DURATION.saturating_mul(2);
         let max_scan_items = self
             .quota_trash_scan_item_budget
             .load(Ordering::Relaxed)
             .max(1);
+        let inline_budget = max_scan_items;
         let (per_shard_page_limit, max_scan_pages) =
             Self::quota_trash_scan_page_budget(all_shards.len(), max_scan_items);
         let cur_term = self.raft.metrics().borrow().current_term;
@@ -6924,6 +7360,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 cp.term == cur_term && cp.updated_at.elapsed() < QUOTA_TRASH_SCAN_CHECKPOINT_TTL
             })
         };
+        let initial_saved_cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)> = checkpoint
+            .as_ref()
+            .map(|cp| cp.cursors.clone())
+            .unwrap_or_default();
         let scan_start = Instant::now();
         let mut scanned_items: usize = 0;
         let mut fetched_pages: usize = 0;
@@ -6938,9 +7378,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut streams: Vec<ShardTrashStream> = all_shards
             .into_iter()
             .map(|shard| {
-                let saved_cursor = checkpoint
-                    .as_ref()
-                    .and_then(|cp| cp.cursors.get(&shard).copied());
+                let saved_cursor = initial_saved_cursors.get(&shard).copied();
                 ShardTrashStream {
                     shard,
                     buf: VecDeque::new(),
@@ -6951,18 +7389,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             })
             .collect();
 
-        let mut inode_meta: HashMap<InodeId, Option<(u64, u32)>> = HashMap::new();
-        let mut pending_hardlinks: HashMap<InodeId, Vec<zulufs_common::QuotaTrashSummary>> =
-            checkpoint
-                .map(|cp| cp.pending_hardlinks)
-                .unwrap_or_default();
+        let mut inode_meta: HashMap<InodeId, InodeQuotaMeta> = HashMap::new();
+        let mut pending_hardlinks: HashMap<InodeId, PendingHardlinkGroup> = checkpoint
+            .map(|cp| cp.pending_hardlinks)
+            .unwrap_or_default();
+        let mut total_inline_hardlinks: usize = pending_hardlinks
+            .values()
+            .filter_map(|g| g.inline_links.as_ref().map(Vec::len))
+            .sum();
         let mut seen_op_ids: HashSet<u64> = pending_hardlinks
             .values()
+            .filter_map(|g| g.inline_links.as_ref())
             .flat_map(|grp| grp.iter().map(|it| it.op_id))
             .collect();
         let save_checkpoint =
-            |streams: &[ShardTrashStream],
-             pending: &HashMap<InodeId, Vec<zulufs_common::QuotaTrashSummary>>| {
+            |streams: &[ShardTrashStream], pending: &HashMap<InodeId, PendingHardlinkGroup>| {
                 let cursors: HashMap<zulufs_common::HomeShardId, (u64, u64)> = streams
                     .iter()
                     .filter_map(|s| s.consumed_cursor.map(|c| (s.shard, c)))
@@ -6970,18 +7411,32 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 if cursors.is_empty() {
                     return;
                 }
-                let mut capped_pending: HashMap<InodeId, Vec<zulufs_common::QuotaTrashSummary>> =
-                    HashMap::new();
-                let mut remaining = DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS;
-                for (&ino, grp) in pending {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = grp.len().min(remaining);
-                    if take > 0 {
-                        capped_pending.insert(ino, grp[..take].to_vec());
-                        remaining -= take;
-                    }
+                let mut sorted_groups: Vec<(InodeId, &PendingHardlinkGroup)> =
+                    pending.iter().map(|(&ino, g)| (ino, g)).collect();
+                sorted_groups.sort_by_key(|(ino, g)| (g.oldest_key, ino.as_raw()));
+                let mut capped_pending: HashMap<InodeId, PendingHardlinkGroup> = HashMap::new();
+                let mut remaining_inline = inline_budget;
+                for (ino, grp) in sorted_groups
+                    .into_iter()
+                    .take(MAX_CHECKPOINT_HARDLINK_INODES)
+                {
+                    let inline_links = match grp.inline_links {
+                        Some(ref links) if links.len() <= remaining_inline => {
+                            remaining_inline -= links.len();
+                            Some(links.clone())
+                        }
+                        _ => None,
+                    };
+                    capped_pending.insert(
+                        ino,
+                        PendingHardlinkGroup {
+                            oldest_key: grp.oldest_key,
+                            count: grp.count,
+                            shard_ranges: grp.shard_ranges.clone(),
+                            inline_links,
+                            loaded_from_checkpoint: true,
+                        },
+                    );
                 }
                 let mut guard = self.quota_trash_scan_checkpoints.lock();
                 if guard.len() >= 64 {
@@ -7164,96 +7619,81 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                     }
                     // If concurrent TTL/manual `purge_trash` purged a sibling hardlink mid-scan,
-                    // re-verify any buffered `pending_hardlinks` groups against live `attr.nlink`
-                    // before giving up so completable hardlink groups never trigger spurious `EDQUOT`.
+                    // or a group spilled/came from checkpoint, re-verify buffered `pending_hardlinks`
+                    // against live trash state and fresh `attr.nlink` before giving up.
                     if !pending_hardlinks.is_empty() {
-                        let mut cand_inos: Vec<(u64, u16, u64, InodeId)> = pending_hardlinks
+                        let mut cand_inos: Vec<((u64, u16, u64), InodeId)> = pending_hardlinks
                             .iter()
-                            .filter_map(|(&ino, grp)| {
-                                grp.first()
-                                    .map(|f| (f.expires_at_ms, f.trash_shard.0, f.op_id, ino))
-                            })
+                            .map(|(&ino, grp)| (grp.oldest_key, ino))
                             .collect();
                         cand_inos.sort_unstable();
-                        for (_, _, _, ino) in cand_inos {
-                            if scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION {
+                        for (_, ino) in cand_inos {
+                            if scan_start.elapsed() >= max_verify_duration {
                                 break;
                             }
-                            let approx_b = pending_hardlinks
-                                .get(&ino)
-                                .and_then(|g| g.last())
-                                .map_or(0, |x| x.quota_bytes);
-                            let fresh_meta = if ino.home_shard() == self_shard {
-                                match self.fsm.load_inode(self.kv.as_ref(), self.cfs, ino).await {
-                                    Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
-                                        let sz = if attr.file_type == FileType::Regular {
-                                            attr.size
-                                        } else {
-                                            0
-                                        };
-                                        Some((sz, attr.nlink.max(1)))
-                                    }
-                                    Ok(Some(_)) | Ok(None) => None,
-                                    Err(_) => Some((approx_b, 1)),
-                                }
-                            } else {
-                                match self
-                                    .call_remote_shard::<_, GetattrResp>(
-                                        ino.home_shard(),
-                                        RpcOpCode::NsGetattr,
-                                        false,
-                                        &GetattrReq { inode_id: ino },
-                                    )
-                                    .await
-                                {
-                                    Ok(ga) => {
-                                        if ga.attr.quota_root_ino != Some(qroot) {
-                                            None
-                                        } else {
-                                            let sz = if ga.attr.file_type == FileType::Regular {
-                                                ga.attr.size
-                                            } else {
-                                                0
-                                            };
-                                            Some((sz, ga.attr.nlink.max(1)))
-                                        }
-                                    }
-                                    Err(ZulufsError::EntryNotFound(ref msg))
-                                        if !Self::is_shard_routing_not_found(msg) =>
-                                    {
-                                        None
-                                    }
-                                    Err(_) => Some((approx_b, 1)),
-                                }
+                            let Some(grp) = pending_hardlinks.get(&ino).cloned() else {
+                                continue;
                             };
-                            inode_meta.insert(ino, fresh_meta);
-                            match fresh_meta {
-                                None => {
-                                    pending_hardlinks.remove(&ino);
-                                }
-                                Some((sz, live_nlink)) => {
-                                    let ready = pending_hardlinks
-                                        .get(&ino)
-                                        .is_some_and(|g| g.len() as u32 >= live_nlink);
-                                    if ready {
-                                        let complete =
-                                            pending_hardlinks.remove(&ino).unwrap_or_default();
-                                        let last_pos = complete.len().saturating_sub(1);
-                                        for (pos, link_it) in complete.into_iter().enumerate() {
-                                            let (fb, fi) =
-                                                if pos == last_pos { (sz, 1u64) } else { (0, 0) };
-                                            plan.push((link_it, fb, fi));
-                                        }
-                                        plan_free_b = plan_free_b.saturating_add(sz);
-                                        plan_free_i = plan_free_i.saturating_add(1);
-                                        if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
-                                            break;
-                                        }
+                            match self
+                                .resolve_and_verify_hardlink_group(
+                                    qroot,
+                                    ino,
+                                    &grp,
+                                    &purged_op_ids,
+                                    inline_budget,
+                                    scan_start,
+                                    max_verify_duration,
+                                    true,
+                                )
+                                .await
+                            {
+                                VerifiedHardlinkGroup::Ready { links, size } => {
+                                    if let Some(old) = pending_hardlinks.remove(&ino)
+                                        && let Some(ref old_links) = old.inline_links
+                                    {
+                                        total_inline_hardlinks =
+                                            total_inline_hardlinks.saturating_sub(old_links.len());
+                                    }
+                                    inode_meta.remove(&ino);
+                                    let last_pos = links.len().saturating_sub(1);
+                                    for (pos, link_it) in links.into_iter().enumerate() {
+                                        let (fb, fi) = if pos == last_pos {
+                                            (size, 1u64)
+                                        } else {
+                                            (0, 0)
+                                        };
+                                        plan.push((link_it, fb, fi));
+                                    }
+                                    plan_free_b = plan_free_b.saturating_add(size);
+                                    plan_free_i = plan_free_i.saturating_add(1);
+                                    if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
+                                        break;
                                     }
                                 }
+                                VerifiedHardlinkGroup::DropInode
+                                | VerifiedHardlinkGroup::NotReady(None) => {
+                                    if let Some(old) = pending_hardlinks.remove(&ino)
+                                        && let Some(ref old_links) = old.inline_links
+                                    {
+                                        total_inline_hardlinks =
+                                            total_inline_hardlinks.saturating_sub(old_links.len());
+                                    }
+                                }
+                                VerifiedHardlinkGroup::NotReady(Some(updated)) => {
+                                    let new_len = updated.inline_links.as_ref().map_or(0, Vec::len);
+                                    if let Some(old) = pending_hardlinks.insert(ino, updated)
+                                        && let Some(ref old_links) = old.inline_links
+                                    {
+                                        total_inline_hardlinks =
+                                            total_inline_hardlinks.saturating_sub(old_links.len());
+                                    }
+                                    total_inline_hardlinks =
+                                        total_inline_hardlinks.saturating_add(new_len);
+                                }
+                                VerifiedHardlinkGroup::Defer => {}
                             }
                         }
-                        if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
+                        if !plan.is_empty() {
                             break plan;
                         }
                     }
@@ -7265,84 +7705,46 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 };
 
                 let it = streams[win_idx].buf.pop_front().expect("non-empty");
-                streams[win_idx].consumed_cursor = Some((it.expires_at_ms, it.op_id));
+                let cur_key = (it.expires_at_ms, it.op_id);
+                streams[win_idx].consumed_cursor = Some(cur_key);
                 scanned_items += 1;
+                if initial_saved_cursors
+                    .get(&it.trash_shard)
+                    .is_some_and(|&saved| cur_key <= saved)
+                {
+                    continue;
+                }
                 if purged_op_ids.contains(&it.op_id) || !seen_op_ids.insert(it.op_id) {
                     continue;
                 }
 
-                // Lazy FIFO candidate resolution:
-                // 1) `verified_nlink.is_some()`: pre-verified on `trash_shard == home_shard` (`0` RPCs,
-                //    refreshing `inode_meta` if a concurrent sibling purge lowered `attr.nlink`!);
-                // 2) `home == self_shard`: direct local KV `load_inode` (`0` extra `ensure_linearizable()`);
+                // Lazy FIFO candidate resolution (fail closed on transient errors):
+                // 1) `verified_nlink.is_some()`: pre-verified on `trash_shard == home_shard`;
+                // 2) `home == self_shard`: direct local KV `load_inode`;
                 // 3) `verified_nlink.is_none() && home != self_shard`: on-demand remote `NsGetattr`.
-                let meta_opt = if let Some(nlink) = it.verified_nlink {
-                    let sz = if it.file_type == FileType::Regular {
+                let meta = if let Some(nlink) = it.verified_nlink {
+                    let size = if it.file_type == FileType::Regular {
                         it.quota_bytes
                     } else {
                         0
                     };
-                    let m = Some((sz, nlink.max(1)));
+                    let m = InodeQuotaMeta::Active {
+                        size,
+                        nlink: nlink.max(1),
+                    };
                     inode_meta.insert(it.inode_id, m);
                     m
                 } else if let Some(&cached) = inode_meta.get(&it.inode_id) {
                     cached
-                } else if it.inode_id.home_shard() == self_shard {
-                    let m = match self
-                        .fsm
-                        .load_inode(self.kv.as_ref(), self.cfs, it.inode_id)
-                        .await
-                    {
-                        Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
-                            let sz = if attr.file_type == FileType::Regular {
-                                attr.size
-                            } else {
-                                0
-                            };
-                            Some((sz, attr.nlink.max(1)))
-                        }
-                        Ok(Some(_)) | Ok(None) => None,
-                        Err(_) => Some((it.quota_bytes, 1)),
-                    };
-                    inode_meta.insert(it.inode_id, m);
-                    m
                 } else {
-                    let home = it.inode_id.home_shard();
-                    let m = match self
-                        .call_remote_shard::<_, GetattrResp>(
-                            home,
-                            RpcOpCode::NsGetattr,
-                            false,
-                            &GetattrReq {
-                                inode_id: it.inode_id,
-                            },
-                        )
-                        .await
-                    {
-                        Ok(ga) => {
-                            if ga.attr.quota_root_ino != Some(qroot) {
-                                None
-                            } else {
-                                let sz = if ga.attr.file_type == FileType::Regular {
-                                    ga.attr.size
-                                } else {
-                                    0
-                                };
-                                Some((sz, ga.attr.nlink.max(1)))
-                            }
-                        }
-                        Err(ZulufsError::EntryNotFound(ref msg))
-                            if !Self::is_shard_routing_not_found(msg) =>
-                        {
-                            None
-                        }
-                        Err(_) => Some((it.quota_bytes, 1)),
-                    };
-                    inode_meta.insert(it.inode_id, m);
+                    let m = self.fetch_quota_inode_meta(qroot, it.inode_id).await;
+                    if m != InodeQuotaMeta::TransientErr {
+                        inode_meta.insert(it.inode_id, m);
+                    }
                     m
                 };
 
-                let Some((sz, nlink)) = meta_opt else {
+                let InodeQuotaMeta::Active { size: sz, nlink } = meta else {
                     continue;
                 };
                 if nlink <= 1 {
@@ -7351,17 +7753,109 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     plan.push((it, sz, 1));
                 } else {
                     let ino = it.inode_id;
-                    let group = pending_hardlinks.entry(ino).or_default();
-                    group.push(it);
-                    if group.len() as u32 >= nlink {
-                        let complete = pending_hardlinks.remove(&ino).unwrap_or_default();
-                        let last_pos = complete.len().saturating_sub(1);
-                        for (pos, link_it) in complete.into_iter().enumerate() {
-                            let (fb, fi) = if pos == last_pos { (sz, 1u64) } else { (0, 0) };
-                            plan.push((link_it, fb, fi));
+                    let item_oldest = (it.expires_at_ms, it.trash_shard.0, it.op_id);
+                    let group_count = {
+                        let group = pending_hardlinks.entry(ino).or_insert_with(|| {
+                            let mut ranges = HashMap::new();
+                            ranges.insert(it.trash_shard, (cur_key, cur_key));
+                            PendingHardlinkGroup {
+                                oldest_key: item_oldest,
+                                count: 0,
+                                shard_ranges: ranges,
+                                inline_links: if total_inline_hardlinks < inline_budget {
+                                    Some(Vec::new())
+                                } else {
+                                    None
+                                },
+                                loaded_from_checkpoint: false,
+                            }
+                        });
+                        if item_oldest < group.oldest_key {
+                            group.oldest_key = item_oldest;
                         }
-                        plan_free_b = plan_free_b.saturating_add(sz);
-                        plan_free_i = plan_free_i.saturating_add(1);
+                        group.count = group.count.saturating_add(1);
+                        group
+                            .shard_ranges
+                            .entry(it.trash_shard)
+                            .and_modify(|(mn, mx)| {
+                                if cur_key < *mn {
+                                    *mn = cur_key;
+                                }
+                                if cur_key > *mx {
+                                    *mx = cur_key;
+                                }
+                            })
+                            .or_insert((cur_key, cur_key));
+                        if let Some(ref mut links) = group.inline_links {
+                            if total_inline_hardlinks < inline_budget {
+                                links.push(it);
+                                total_inline_hardlinks += 1;
+                            } else {
+                                total_inline_hardlinks =
+                                    total_inline_hardlinks.saturating_sub(links.len());
+                                group.inline_links = None;
+                            }
+                        }
+                        group.count
+                    };
+                    if group_count as u32 >= nlink {
+                        let Some(grp) = pending_hardlinks.get(&ino).cloned() else {
+                            continue;
+                        };
+                        match self
+                            .resolve_and_verify_hardlink_group(
+                                qroot,
+                                ino,
+                                &grp,
+                                &purged_op_ids,
+                                inline_budget,
+                                scan_start,
+                                max_verify_duration,
+                                false,
+                            )
+                            .await
+                        {
+                            VerifiedHardlinkGroup::Ready { links, size } => {
+                                if let Some(old) = pending_hardlinks.remove(&ino)
+                                    && let Some(ref old_links) = old.inline_links
+                                {
+                                    total_inline_hardlinks =
+                                        total_inline_hardlinks.saturating_sub(old_links.len());
+                                }
+                                let last_pos = links.len().saturating_sub(1);
+                                for (pos, link_it) in links.into_iter().enumerate() {
+                                    let (fb, fi) = if pos == last_pos {
+                                        (size, 1u64)
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    plan.push((link_it, fb, fi));
+                                }
+                                plan_free_b = plan_free_b.saturating_add(size);
+                                plan_free_i = plan_free_i.saturating_add(1);
+                            }
+                            VerifiedHardlinkGroup::DropInode
+                            | VerifiedHardlinkGroup::NotReady(None) => {
+                                if let Some(old) = pending_hardlinks.remove(&ino)
+                                    && let Some(ref old_links) = old.inline_links
+                                {
+                                    total_inline_hardlinks =
+                                        total_inline_hardlinks.saturating_sub(old_links.len());
+                                }
+                            }
+                            VerifiedHardlinkGroup::NotReady(Some(updated)) => {
+                                let new_len = updated.inline_links.as_ref().map_or(0, Vec::len);
+                                if let Some(old) = pending_hardlinks.insert(ino, updated)
+                                    && let Some(ref old_links) = old.inline_links
+                                {
+                                    total_inline_hardlinks =
+                                        total_inline_hardlinks.saturating_sub(old_links.len());
+                                }
+                                total_inline_hardlinks =
+                                    total_inline_hardlinks.saturating_add(new_len);
+                            }
+                            VerifiedHardlinkGroup::Defer => {}
+                        }
                     }
                 }
             };
@@ -7928,7 +8422,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             | zulufs_common::CrossShardRenameAction::AbortRenameInstall { .. }
             | zulufs_common::CrossShardRenameAction::ClearSrcAuth { .. }
             | zulufs_common::CrossShardRenameAction::AbortRenameSrc { .. }
-            | zulufs_common::CrossShardRenameAction::AbortTrashRestore { .. } => {
+            | zulufs_common::CrossShardRenameAction::AbortTrashRestore { .. }
+            | zulufs_common::CrossShardRenameAction::ReattachDirLink { .. }
+            | zulufs_common::CrossShardRenameAction::RevertDirDst { .. } => {
                 NamespaceCmd::CrossShardRenameCommit(req)
             }
         };
@@ -7984,6 +8480,25 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 )
                 .await;
         }
+    }
+
+    async fn acquire_same_parent_dir_rename_locks(
+        &self,
+        intent_id: u64,
+        moved_dir: InodeId,
+        _parent_dir: InodeId,
+        lease_ms: u64,
+    ) -> zulufs_common::Result<Vec<InodeId>> {
+        if moved_dir == InodeId::ROOT {
+            return Ok(Vec::new());
+        }
+        self.send_dir_rename_lock(
+            moved_dir,
+            intent_id,
+            zulufs_common::DirRenameLockAction::Acquire { lease_ms },
+        )
+        .await?;
+        Ok(vec![moved_dir])
     }
 
     async fn renew_dir_rename_locks(
@@ -8344,45 +8859,274 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
-    async fn reattach_cyclic_rename_src(
+    async fn revert_cyclic_rename_dst_locked(
         &self,
-        src_parent: InodeId,
-        src_name: &str,
+        lock_intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: &str,
         moved_inode: InodeId,
-    ) -> zulufs_common::Result<bool> {
-        let mv_dm = self.fetch_dir_meta_any_shard(moved_inode).await?;
-        if mv_dm.parent_ino != src_parent {
-            return Ok(false);
-        }
-        if !matches!(
-            self.collect_dir_rename_chain(moved_inode, src_parent)
-                .await?,
-            DirChainCheck::Acyclic(_)
-        ) {
-            return Ok(false);
-        }
-        let comp_intent_id = self.alloc_saga_id().await?;
-        let src_h16 = dir_name_hash16(src_name.as_bytes());
+        dir_lock_expires_at_ms: u64,
+    ) -> zulufs_common::Result<()> {
+        let revert_intent_id = self.alloc_saga_id().await?;
+        let dst_h16 = dir_name_hash16(dst_name.as_bytes());
         let self_shard = self.fsm.config().home_shard;
         for attempt in 0..16u16 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let dst_dm = match self.fetch_dir_meta_any_shard(dst_parent).await {
+                Ok(dm) => dm,
+                Err(ZulufsError::EntryNotFound(ref msg))
+                    if !Self::is_shard_routing_not_found(msg) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            let dst_shard = dst_dm
+                .shard_for_hash16(dst_h16)
+                .unwrap_or(dst_parent.home_shard());
+            let rm_req = zulufs_common::CrossShardRenameCommitReq {
+                action: zulufs_common::CrossShardRenameAction::RevertDirDst {
+                    intent_id: revert_intent_id,
+                    lock_intent_id,
+                    src_parent: dst_parent,
+                    src_name: dst_name.to_owned(),
+                    expected_inode: moved_inode,
+                    dir_lock_expires_at_ms,
+                },
+            };
+            let res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
+                if dst_shard == self_shard {
+                    self.cross_shard_rename_commit(rm_req).await
+                } else {
+                    self.call_remote_shard(
+                        dst_shard,
+                        RpcOpCode::NsCrossShardRenameCommit,
+                        true,
+                        &rm_req,
+                    )
+                    .await
+                };
+            match res {
+                Ok(_) => return Ok(()),
+                Err(ZulufsError::EntryNotFound(ref msg))
+                    if !Self::is_shard_routing_not_found(msg) =>
+                {
+                    return Ok(());
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt + 1 < 16 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ZulufsError::Busy(
+            "revert_cyclic_rename_dst_locked exceeded partition split retries".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_compensate_post_remove_src_cycle(
+        &self,
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        moved_inode: InodeId,
+        expected_parent_gen: Option<u64>,
+        extend_intent_expiry: bool,
+    ) -> zulufs_common::Result<CompensateCycleOutcome> {
+        let mut comp_targets = match self
+            .collect_dir_rename_chain(moved_inode, src_parent)
+            .await?
+        {
+            DirChainCheck::Acyclic(chain_dirs) => chain_dirs,
+            DirChainCheck::Cycle | DirChainCheck::DepthExceeded | DirChainCheck::ParentGone => {
+                return Ok(CompensateCycleOutcome::CannotCompensate);
+            }
+        };
+        if dst_parent != InodeId::ROOT && !comp_targets.contains(&dst_parent) {
+            comp_targets.push(dst_parent);
+        }
+        comp_targets.sort_by_key(|ino| ino.as_raw());
+        comp_targets.dedup();
+
+        let lock_start_ms = now_wall_ms();
+        let mut acquired: Vec<InodeId> = Vec::with_capacity(comp_targets.len());
+        for &dir_ino in &comp_targets {
+            if let Err(e) = self
+                .send_dir_rename_lock(
+                    dir_ino,
+                    intent_id,
+                    zulufs_common::DirRenameLockAction::Acquire {
+                        lease_ms: DIR_RENAME_LOCK_LEASE_MS,
+                    },
+                )
+                .await
+            {
+                if !acquired.is_empty() {
+                    self.release_dir_rename_locks(intent_id, &acquired).await;
+                }
+                return Err(e);
+            }
+            acquired.push(dir_ino);
+        }
+
+        // Re-verify `src_parent -> ROOT` under lock so concurrent renames cannot introduce a cycle.
+        let mut verify_cursor = src_parent;
+        let mut verify_reached_root = false;
+        for _ in 0..4096 {
+            if verify_cursor == moved_inode {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Ok(CompensateCycleOutcome::CannotCompensate);
+            }
+            if verify_cursor == InodeId::ROOT {
+                verify_reached_root = true;
+                break;
+            }
+            if !comp_targets.contains(&verify_cursor) {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Err(ZulufsError::Busy(
+                    "compensation ancestor chain changed concurrently".into(),
+                ));
+            }
+            let cdm = match self.fetch_dir_meta_any_shard(verify_cursor).await {
+                Ok(dm) => dm,
+                Err(ZulufsError::EntryNotFound(ref msg))
+                    if !Self::is_shard_routing_not_found(msg) =>
+                {
+                    self.release_dir_rename_locks(intent_id, &comp_targets)
+                        .await;
+                    return Ok(CompensateCycleOutcome::CannotCompensate);
+                }
+                Err(e) => {
+                    self.release_dir_rename_locks(intent_id, &comp_targets)
+                        .await;
+                    return Err(e);
+                }
+            };
+            if cdm.parent_ino == verify_cursor {
+                verify_reached_root = true;
+                break;
+            }
+            verify_cursor = cdm.parent_ino;
+        }
+        if !verify_reached_root {
+            self.release_dir_rename_locks(intent_id, &comp_targets)
+                .await;
+            return Ok(CompensateCycleOutcome::CannotCompensate);
+        }
+
+        let mut lock_exp_ms = lock_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+        if self.is_leader() {
+            let _ = self
+                .propose_internal(NamespaceCmd::RenewRenameIntent {
+                    intent_id,
+                    new_expires_at_ms: if extend_intent_expiry { lock_exp_ms } else { 0 },
+                    locked_dirs: Some(comp_targets.clone()),
+                })
+                .await;
+        }
+
+        let dst_matches = match self
+            .check_dentry_matches_any_shard(dst_parent, dst_name, moved_inode)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Err(e);
+            }
+        };
+        if !dst_matches {
+            return Ok(CompensateCycleOutcome::DstAlreadyGone(comp_targets));
+        }
+
+        let (mv_dm, mv_pgen) = match self.fetch_dir_meta_and_parent_gen(moved_inode).await {
+            Ok(v) => v,
+            Err(ZulufsError::EntryNotFound(ref msg)) if !Self::is_shard_routing_not_found(msg) => {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Ok(CompensateCycleOutcome::CannotCompensate);
+            }
+            Err(e) => {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Err(e);
+            }
+        };
+        if mv_dm.parent_ino != src_parent || expected_parent_gen.is_some_and(|g| g != mv_pgen) {
+            self.release_dir_rename_locks(intent_id, &comp_targets)
+                .await;
+            return Ok(CompensateCycleOutcome::CannotCompensate);
+        }
+
+        let reattach_intent_id = match self.alloc_saga_id().await {
+            Ok(id) => id,
+            Err(e) => {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+                return Err(e);
+            }
+        };
+        let src_h16 = dir_name_hash16(src_name.as_bytes());
+        let self_shard = self.fsm.config().home_shard;
+        let mut reattached = false;
+        let mut reattach_sent = false;
+        for attempt in 0..16u16 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if now_wall_ms().saturating_add(1_000) >= lock_exp_ms {
+                let renew_start_ms = now_wall_ms();
+                if let Err(e) = self
+                    .renew_dir_rename_locks(intent_id, &comp_targets, DIR_RENAME_LOCK_LEASE_MS)
+                    .await
+                {
+                    if !reattach_sent {
+                        self.release_dir_rename_locks(intent_id, &comp_targets)
+                            .await;
+                    }
+                    return Err(e);
+                }
+                lock_exp_ms = renew_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+                if self.is_leader() {
+                    let _ = self
+                        .propose_internal(NamespaceCmd::RenewRenameIntent {
+                            intent_id,
+                            new_expires_at_ms: if extend_intent_expiry { lock_exp_ms } else { 0 },
+                            locked_dirs: Some(comp_targets.clone()),
+                        })
+                        .await;
+                }
             }
             let src_dm = match self.fetch_dir_meta_any_shard(src_parent).await {
                 Ok(dm) => dm,
                 Err(ZulufsError::EntryNotFound(ref msg))
                     if !Self::is_shard_routing_not_found(msg) =>
                 {
-                    return Ok(false);
+                    self.release_dir_rename_locks(intent_id, &comp_targets)
+                        .await;
+                    return Ok(CompensateCycleOutcome::CannotCompensate);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if !reattach_sent {
+                        self.release_dir_rename_locks(intent_id, &comp_targets)
+                            .await;
+                    }
+                    return Err(e);
+                }
             };
             let src_shard = src_dm
                 .shard_for_hash16(src_h16)
                 .unwrap_or(src_parent.home_shard());
             let link_req = zulufs_common::CrossShardRenameCommitReq {
-                action: zulufs_common::CrossShardRenameAction::InsertLink {
-                    intent_id: comp_intent_id,
+                action: zulufs_common::CrossShardRenameAction::ReattachDirLink {
+                    intent_id: reattach_intent_id,
+                    lock_intent_id: intent_id,
                     dst_parent: src_parent,
                     dst_name: src_name.to_owned(),
                     entry: zulufs_common::DirEntry {
@@ -8390,8 +9134,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         file_type: FileType::Directory,
                         name: bytes::Bytes::from(src_name.to_owned()),
                     },
+                    dir_lock_expires_at_ms: lock_exp_ms,
                 },
             };
+            reattach_sent = true;
             let res: zulufs_common::Result<zulufs_common::CrossShardRenameCommitResp> =
                 if src_shard == self_shard {
                     self.cross_shard_rename_commit(link_req).await
@@ -8405,7 +9151,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .await
                 };
             match res {
-                Ok(_) => return Ok(true),
+                Ok(_) => {
+                    reattached = true;
+                    break;
+                }
                 Err(ZulufsError::AlreadyExists(_)) => {
                     let lreq = LookupReq {
                         parent: src_parent,
@@ -8422,41 +9171,81 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         )
                         .await
                     };
-                    return Ok(lres.is_ok_and(|r| {
-                        r.attr.as_ref().is_some_and(|a| a.inode_id == moved_inode)
-                    }));
+                    match lres {
+                        Ok(r) if r.attr.as_ref().is_some_and(|a| a.inode_id == moved_inode) => {
+                            reattached = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            self.release_dir_rename_locks(intent_id, &comp_targets)
+                                .await;
+                            return Ok(CompensateCycleOutcome::CannotCompensate);
+                        }
+                        Err(ZulufsError::EntryNotFound(ref msg))
+                            if !Self::is_shard_routing_not_found(msg) =>
+                        {
+                            self.release_dir_rename_locks(intent_id, &comp_targets)
+                                .await;
+                            return Ok(CompensateCycleOutcome::CannotCompensate);
+                        }
+                        Err(e) => {
+                            // Retain `comp_targets` on ambiguous error.
+                            return Err(e);
+                        }
+                    }
                 }
                 Err(ZulufsError::EntryNotFound(ref msg))
                     if !Self::is_shard_routing_not_found(msg) =>
                 {
-                    return Ok(false);
+                    self.release_dir_rename_locks(intent_id, &comp_targets)
+                        .await;
+                    return Ok(CompensateCycleOutcome::CannotCompensate);
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt + 1 < 16 => continue,
-                Err(e) => return Err(e),
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt + 1 < 16 => {
+                    reattach_sent = false;
+                    continue;
+                }
+                Err(e) => {
+                    // Retain `comp_targets` on ambiguous error.
+                    return Err(e);
+                }
             }
         }
-        Err(ZulufsError::Busy(
-            "reattach_cyclic_rename_src exceeded partition split retries".into(),
-        ))
-    }
-
-    async fn try_compensate_post_remove_src_cycle(
-        &self,
-        src_parent: InodeId,
-        src_name: &str,
-        dst_parent: InodeId,
-        dst_name: &str,
-        moved_inode: InodeId,
-    ) -> zulufs_common::Result<bool> {
-        if !self
-            .reattach_cyclic_rename_src(src_parent, src_name, moved_inode)
-            .await?
-        {
-            return Ok(false);
+        if !reattached {
+            // Retain `comp_targets` if retry loop exhausted after sending ReattachDirLink.
+            if !reattach_sent {
+                self.release_dir_rename_locks(intent_id, &comp_targets)
+                    .await;
+            }
+            return Err(ZulufsError::Busy(
+                "try_compensate_post_remove_src_cycle exceeded partition split retries".into(),
+            ));
         }
-        self.revert_cyclic_rename_dst(dst_parent, dst_name, moved_inode)
-            .await?;
-        Ok(true)
+
+        if now_wall_ms().saturating_add(1_000) >= lock_exp_ms {
+            let renew_start_ms = now_wall_ms();
+            self.renew_dir_rename_locks(intent_id, &comp_targets, DIR_RENAME_LOCK_LEASE_MS)
+                .await?;
+            lock_exp_ms = renew_start_ms.saturating_add(DIR_RENAME_LOCK_LEASE_MS);
+            if self.is_leader() {
+                let _ = self
+                    .propose_internal(NamespaceCmd::RenewRenameIntent {
+                        intent_id,
+                        new_expires_at_ms: if extend_intent_expiry { lock_exp_ms } else { 0 },
+                        locked_dirs: Some(comp_targets.clone()),
+                    })
+                    .await;
+            }
+        }
+        self.revert_cyclic_rename_dst_locked(
+            intent_id,
+            dst_parent,
+            dst_name,
+            moved_inode,
+            lock_exp_ms,
+        )
+        .await?;
+        Ok(CompensateCycleOutcome::Compensated(comp_targets))
     }
 
     async fn abort_rename_src(
@@ -8586,6 +9375,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn abort_cyclic_dir_rename_in_coordinator(
         &self,
         intent_id: u64,
@@ -8593,6 +9383,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         moved_inode: InodeId,
         src_shards: &[zulufs_common::HomeShardId],
         has_checked_guard: bool,
+        expected_parent_gen: Option<u64>,
         outcome: DirLockVerify,
     ) -> zulufs_common::Result<()> {
         let mut src_missing_or_removed = false;
@@ -8661,33 +9452,63 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
                 return Ok(());
             }
-            if matches!(outcome, DirLockVerify::Cycle)
-                && self
+            if matches!(outcome, DirLockVerify::Cycle) {
+                match self
                     .try_compensate_post_remove_src_cycle(
+                        intent_id,
                         req.src_parent,
                         &req.src_name,
                         req.dst_parent,
                         &req.dst_name,
                         moved_inode,
+                        expected_parent_gen,
+                        true,
                     )
                     .await
-                    .unwrap_or(false)
-            {
-                if self.is_leader() {
-                    let _ = self
-                        .propose_internal(NamespaceCmd::ClearRenameIntent {
-                            intent_id,
-                            stage_parent_update_outbox: false,
-                        })
-                        .await;
+                {
+                    Ok(CompensateCycleOutcome::Compensated(comp_locks)) => {
+                        if self.is_leader()
+                            && self
+                                .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                    intent_id,
+                                    stage_parent_update_outbox: false,
+                                })
+                                .await
+                                .is_ok()
+                        {
+                            if has_checked_guard {
+                                self.clear_remote_src_auth(intent_id, src_shards).await;
+                            }
+                            if !comp_locks.is_empty() {
+                                self.release_dir_rename_locks(intent_id, &comp_locks).await;
+                            }
+                        }
+                        return Err(ZulufsError::InvalidArgument(
+                            "cross-shard rename cycle detected after lock expiry; compensated back to source"
+                                .into(),
+                        ));
+                    }
+                    Ok(CompensateCycleOutcome::DstAlreadyGone(comp_locks)) => {
+                        if self.is_leader()
+                            && self
+                                .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                    intent_id,
+                                    stage_parent_update_outbox: false,
+                                })
+                                .await
+                                .is_ok()
+                        {
+                            if has_checked_guard {
+                                self.clear_remote_src_auth(intent_id, src_shards).await;
+                            }
+                            if !comp_locks.is_empty() {
+                                self.release_dir_rename_locks(intent_id, &comp_locks).await;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Ok(CompensateCycleOutcome::CannotCompensate) | Err(_) => {}
                 }
-                if has_checked_guard {
-                    self.clear_remote_src_auth(intent_id, src_shards).await;
-                }
-                return Err(ZulufsError::InvalidArgument(
-                    "cross-shard rename cycle detected after lock expiry; compensated back to source"
-                        .into(),
-                ));
             }
             // Preserve durable `b"M/"` saga until parent update or atomic compensation succeeds.
             return Err(ZulufsError::Busy(
@@ -9230,31 +10051,46 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 continue;
                             };
                             if src_already_removed {
-                                if matches!(outcome, DirLockVerify::Cycle)
-                                    && self
+                                if matches!(outcome, DirLockVerify::Cycle) {
+                                    match self
                                         .try_compensate_post_remove_src_cycle(
+                                            intent.intent_id,
                                             intent.src_parent,
                                             &intent.src_name,
                                             intent.dst_parent,
                                             &intent.dst_name,
                                             intent.moved_inode,
+                                            intent.observed_parent_gen,
+                                            false,
                                         )
                                         .await
-                                        .unwrap_or(false)
-                                    && self
-                                        .propose_internal(NamespaceCmd::ClearRenameIntent {
-                                            intent_id: intent.intent_id,
-                                            stage_parent_update_outbox: false,
-                                        })
-                                        .await
-                                        .is_ok()
-                                {
-                                    self.release_dir_rename_locks(
-                                        intent.intent_id,
-                                        &intent.locked_dirs,
-                                    )
-                                    .await;
-                                    swept += 1;
+                                    {
+                                        Ok(CompensateCycleOutcome::Compensated(comp_locks))
+                                        | Ok(CompensateCycleOutcome::DstAlreadyGone(comp_locks)) => {
+                                            if self
+                                                .propose_internal(NamespaceCmd::ClearRenameIntent {
+                                                    intent_id: intent.intent_id,
+                                                    stage_parent_update_outbox: false,
+                                                })
+                                                .await
+                                                .is_ok()
+                                            {
+                                                let mut all_locks = intent.locked_dirs;
+                                                all_locks.extend(comp_locks);
+                                                all_locks.sort_by_key(|ino| ino.as_raw());
+                                                all_locks.dedup();
+                                                if !all_locks.is_empty() {
+                                                    self.release_dir_rename_locks(
+                                                        intent.intent_id,
+                                                        &all_locks,
+                                                    )
+                                                    .await;
+                                                }
+                                                swept += 1;
+                                            }
+                                        }
+                                        Ok(CompensateCycleOutcome::CannotCompensate) | Err(_) => {}
+                                    }
                                 }
                                 // Keep `b"M/"` durable if post-RemoveSrc cycle could not be compensated.
                                 continue;
@@ -9423,15 +10259,24 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                         {
                                             // Finish interrupted post-RemoveSrc compensation:
                                             // source was re-attached while `b"NR/" == [1u8]`.
-                                            if self
-                                                .revert_cyclic_rename_dst(
+                                            let revert_res = if let Some(exp) = sweep_lock_exp_ms {
+                                                self.revert_cyclic_rename_dst_locked(
+                                                    intent.intent_id,
+                                                    intent.dst_parent,
+                                                    &intent.dst_name,
+                                                    intent.moved_inode,
+                                                    exp,
+                                                )
+                                                .await
+                                            } else {
+                                                self.revert_cyclic_rename_dst(
                                                     intent.dst_parent,
                                                     &intent.dst_name,
                                                     intent.moved_inode,
                                                 )
                                                 .await
-                                                .is_err()
-                                            {
+                                            };
+                                            if revert_res.is_err() {
                                                 continue;
                                             }
                                             if self

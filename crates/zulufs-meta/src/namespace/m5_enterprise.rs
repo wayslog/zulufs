@@ -413,12 +413,42 @@ pub(crate) fn parse_home_quota_exceeded(msg: &str) -> Option<(InodeId, u64, u64)
     Some((InodeId::from_raw(qraw), nb, ni))
 }
 
+/// Maximum regular file size supported by signed `DirQuota` byte deltas (`i64::MAX`).
+pub(crate) const MAX_QUOTA_FILE_SIZE_BYTES: u64 = i64::MAX as u64;
+
+/// Rejects regular file sizes exceeding [`MAX_QUOTA_FILE_SIZE_BYTES`] so signed quota
+/// conversions can never wrap negative.
+#[inline]
+pub(crate) fn validate_file_size_limit(size: u64) -> Result<()> {
+    if size > MAX_QUOTA_FILE_SIZE_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "file size {size} exceeds maximum supported size {MAX_QUOTA_FILE_SIZE_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Computes a checked non-negative signed quota byte increase from `old_size` to `new_size`.
+#[inline]
+pub(crate) fn checked_quota_size_increase(old_size: u64, new_size: u64) -> Result<i64> {
+    validate_file_size_limit(new_size)?;
+    if new_size <= old_size {
+        return Ok(0);
+    }
+    i64::try_from(new_size - old_size).map_err(|_| {
+        ZulufsError::InvalidArgument(format!(
+            "file size increase {old_size} -> {new_size} exceeds signed quota range"
+        ))
+    })
+}
+
 /// Returns the `DirQuota` byte credit for retiring an `nlink == 0` inode: regular files credit
-/// `-attr.size`, while symlinks/directories (charged `0` bytes on creation) credit `0` (`R7 P1`).
+/// `-attr.size` (capped at `i64::MAX` so oversized legacy inodes never wrap positive), while
+/// symlinks/directories (charged `0` bytes on creation) credit `0` (`R7 P1`).
 #[inline]
 pub(crate) fn retired_quota_bytes(attr: &InodeAttr) -> i64 {
     if attr.file_type == FileType::Regular {
-        -(attr.size as i64)
+        -(attr.size.min(MAX_QUOTA_FILE_SIZE_BYTES) as i64)
     } else {
         0
     }

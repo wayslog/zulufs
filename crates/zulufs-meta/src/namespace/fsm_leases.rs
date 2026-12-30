@@ -18,9 +18,10 @@ use crate::namespace::fsm::{
     DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, validate_name,
 };
 use crate::namespace::m5_enterprise::{
-    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached, load_dir_parent_gen,
-    retire_deleted_directory, retired_quota_bytes, stage_dir_parent_gen, stage_outbox_item,
-    stage_trash_move,
+    QuotaBatchCache, check_and_charge_quota, check_and_charge_quota_cached,
+    checked_quota_size_increase, load_dir_parent_gen, retire_deleted_directory,
+    retired_quota_bytes, stage_dir_parent_gen, stage_outbox_item, stage_trash_move,
+    validate_file_size_limit,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -100,6 +101,7 @@ async fn apply_truncate_inner<K: KvEngine>(
             "cannot truncate non-regular file".into(),
         ));
     }
+    validate_file_size_limit(new_size)?;
     let old_size = attr.size;
     let mut fence = fsm.load_truncate_fence(kv, cfs, attr.inode_id).await?;
     let open_st = fsm.load_open_state(kv, cfs, attr.inode_id).await?;
@@ -556,21 +558,23 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         ));
     }
 
-    // O(depth) ancestor cycle check for directory rename via authoritative home-shard `DirMeta.parent_ino`.
-    // Same-parent renames (`mv dir/a dir/b`) never change `parent_ino` and cannot form a cycle.
+    // Guard active cross-shard directory renames (`b"DL/"`) for BOTH same-parent and cross-parent
+    // directory renames, and perform O(depth) ancestor cycle checks when moving a directory to a
+    // different parent (allowing pipelined directory renames while async `UpdateDirParent` lags).
+    if src_attr.file_type == FileType::Directory
+        && let Some(raw_lk) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"DL/", src_entry.inode_id))
+            .await?
+        && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+        && ts_ms < lk.expires_at_ms
+    {
+        return Err(ZulufsError::Busy(
+            "directory is locked by an active cross-shard rename".into(),
+        ));
+    }
     if src_attr.file_type == FileType::Directory && req.src_parent != req.dst_parent {
         let mut cursor = req.dst_parent;
         let mut reached_root = false;
-        if let Some(raw_lk) = kv
-            .get(cfs.state_cf, &encode_ino_key3(b"DL/", src_entry.inode_id))
-            .await?
-            && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
-            && ts_ms < lk.expires_at_ms
-        {
-            return Err(ZulufsError::Busy(
-                "directory is locked by an active cross-shard rename".into(),
-            ));
-        }
         for _ in 0..4096 {
             if cursor == src_entry.inode_id {
                 return Err(ZulufsError::InvalidArgument(
@@ -629,6 +633,16 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             .ok_or_else(|| ZulufsError::EntryNotFound(req.dst_name.clone()))?;
         match (src_attr.file_type, dst_attr.file_type) {
             (FileType::Directory, FileType::Directory) => {
+                if let Some(raw_lk) = kv
+                    .get(cfs.state_cf, &encode_ino_key3(b"DL/", de.inode_id))
+                    .await?
+                    && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+                    && ts_ms < lk.expires_at_ms
+                {
+                    return Err(ZulufsError::Busy(
+                        "target directory is locked by an active cross-shard rename".into(),
+                    ));
+                }
                 let dst_dm = fsm.load_dir_meta(kv, cfs, de.inode_id).await?;
                 if let Some(ref d) = dst_dm
                     && d.local_dentry_count > 0
@@ -702,7 +716,12 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
 
     if crosses_quota_domain {
         let move_bytes = if src_attr.file_type == FileType::Regular {
-            src_attr.size as i64
+            i64::try_from(src_attr.size).map_err(|_| {
+                ZulufsError::InvalidArgument(format!(
+                    "cannot move file with size {} exceeding i64::MAX across quota domains",
+                    src_attr.size
+                ))
+            })?
         } else {
             0
         };
@@ -850,7 +869,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
-                let delta = (flushed_sz - attr.size) as i64;
+                let delta = checked_quota_size_increase(attr.size, flushed_sz)?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
                     fsm,
@@ -939,7 +958,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
-                let delta = (flushed_sz - attr.size) as i64;
+                let delta = checked_quota_size_increase(attr.size, flushed_sz)?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 match check_and_charge_quota(
                     fsm,
@@ -1011,6 +1030,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
+                validate_file_size_limit(flushed_sz)?;
                 attr.size = flushed_sz;
             }
             let mut updated_fence = None;
@@ -1029,7 +1049,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     .await?,
                 );
             } else if attr.size > quota_base_size {
-                let delta = (attr.size - quota_base_size) as i64;
+                let delta = checked_quota_size_increase(quota_base_size, attr.size)?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
                     fsm,
@@ -1045,6 +1065,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 fsm.stage_counters(cfs, batch, &counters)?;
             }
             if let Some(exp) = expected_size {
+                validate_file_size_limit(exp)?;
                 let need = aligned_chunks_ceil(exp);
                 if need > attr.alloc_map.reserved_upper_bound()
                     && let ChunkAllocMap::Dense {
@@ -1177,7 +1198,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && req.observed_truncate_seq == attr.truncate_seq
                     && fsz > attr.size
                 {
-                    let delta = (fsz - attr.size) as i64;
+                    let delta = checked_quota_size_increase(attr.size, fsz)?;
                     let counters = match counters_opt.as_mut() {
                         Some(c) => c,
                         None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
@@ -1583,7 +1604,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
             if req.observed_truncate_seq == attr.truncate_seq && req.min_size > attr.size {
-                let delta = (req.min_size - attr.size) as i64;
+                let delta = checked_quota_size_increase(attr.size, req.min_size)?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
                     fsm,
@@ -1658,7 +1679,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && rep.observed_truncate_seq == attr.truncate_seq
                     && rep.size > attr.size
                 {
-                    let delta = (rep.size - attr.size) as i64;
+                    let delta = checked_quota_size_increase(attr.size, rep.size)?;
                     match check_and_charge_quota_cached(
                         fsm,
                         kv,
@@ -2040,7 +2061,7 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
     let mut counters = fsm.load_counters(kv, cfs).await?;
     let mut quota_cache = QuotaBatchCache::default();
     if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
-        let delta = (req.final_size - attr.size) as i64;
+        let delta = checked_quota_size_increase(attr.size, req.final_size)?;
         check_and_charge_quota_cached(
             fsm,
             kv,

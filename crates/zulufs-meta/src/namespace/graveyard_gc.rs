@@ -13,9 +13,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zulufs_common::{
     AllocView, ChainEpoch, ChainId, ChainTable, ChunkAllocMap, ChunkId, ChunkStripeRecord,
-    ChunkVersion, GetAllocViewReq, GetAllocViewResp, GetChainTableReq, GetChainTableResp, Result,
-    RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageTruncateChunkReq,
-    StripeSeed, TargetState, WireFrameHeader, ZulufsError,
+    ChunkVersion, ControlAuthRole, GetAllocViewReq, GetAllocViewResp, GetChainTableReq,
+    GetChainTableResp, Result, RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq,
+    StorageTruncateChunkReq, StripeSeed, TargetState, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader,
+    ZulufsError, current_wall_ms, open_authenticated_admin_response, random_auth_nonce,
+    seal_authenticated_payload_with_nonce,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -40,7 +42,8 @@ pub(crate) async fn fetch_chain_table(
     if local_ok && (!force_leader || placement.is_leader()) {
         return Ok(local_ct);
     }
-    let payload = zulufs_common::encode_compact_bytes(&GetChainTableReq { min_epoch: None })?;
+    let inner = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
+    let expected_leader = placement.leader_endpoint_with_id();
     for _round in 0..2u8 {
         let mut candidates = placement.placement_rpc_candidates();
         let mut saw_hint = false;
@@ -48,20 +51,46 @@ pub(crate) async fn fetch_chain_table(
         while idx < candidates.len() {
             let ep = candidates[idx].clone();
             idx += 1;
+            let req_nonce = random_auth_nonce();
+            let sealed = seal_authenticated_payload_with_nonce(
+                ControlAuthRole::ClusterNode,
+                placement.node_secret(),
+                RpcOpCode::PlacementGetChainTable as u16,
+                current_wall_ms(),
+                req_nonce,
+                &inner,
+            );
             let hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetChainTable as u16,
-                0,
-                0,
+                WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                0,
+                sealed.len() as u32,
                 0,
             );
-            match transport.call_rpc(&ep, hdr, payload.clone()).await {
+            match transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                 Ok(bytes) => {
-                    if let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(&bytes) {
-                        placement.observe_remote_leader(ep.as_str());
-                        return Ok(resp.chain_table);
+                    if let Ok((responder_id, verified)) = open_authenticated_admin_response(
+                        &bytes,
+                        placement.node_secret(),
+                        ControlAuthRole::ClusterNode,
+                        RpcOpCode::PlacementGetChainTable as u16,
+                        &req_nonce,
+                    ) {
+                        let leader_id_ok = match expected_leader.as_ref() {
+                            Some((expected_lid, leader_ep)) if leader_ep == &ep => {
+                                responder_id == *expected_lid
+                            }
+                            _ => true,
+                        };
+                        if leader_id_ok
+                            && let Ok(resp) =
+                                zulufs_common::decode_compact::<GetChainTableResp>(verified)
+                        {
+                            placement.observe_remote_leader(ep.as_str());
+                            return Ok(resp.chain_table);
+                        }
                     }
                 }
                 Err(ZulufsError::NotLeader {
@@ -92,9 +121,6 @@ pub(crate) async fn fetch_chain_table(
             break;
         }
     }
-    if !local_ct.chains.is_empty() {
-        return Ok(local_ct);
-    }
     Err(ZulufsError::EntryNotFound(
         "PlacementGroup ChainTable unavailable for reclamation".into(),
     ))
@@ -110,9 +136,10 @@ pub(crate) async fn fetch_alloc_view(
     if let Some(view) = placement.fsm().get_alloc_view(view_id) {
         return Ok(view);
     }
-    let payload = zulufs_common::encode_compact_bytes(&GetAllocViewReq {
+    let inner = zulufs_common::encode_compact(&GetAllocViewReq {
         alloc_view_id: view_id,
     })?;
+    let expected_leader = placement.leader_endpoint_with_id();
     for _round in 0..2u8 {
         let mut candidates = placement.placement_rpc_candidates();
         let mut saw_hint = false;
@@ -120,20 +147,46 @@ pub(crate) async fn fetch_alloc_view(
         while idx < candidates.len() {
             let ep = candidates[idx].clone();
             idx += 1;
+            let req_nonce = random_auth_nonce();
+            let sealed = seal_authenticated_payload_with_nonce(
+                ControlAuthRole::ClusterNode,
+                placement.node_secret(),
+                RpcOpCode::PlacementGetAllocView as u16,
+                current_wall_ms(),
+                req_nonce,
+                &inner,
+            );
             let hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetAllocView as u16,
-                0,
-                0,
+                WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                0,
+                sealed.len() as u32,
                 0,
             );
-            match transport.call_rpc(&ep, hdr, payload.clone()).await {
+            match transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                 Ok(bytes) => {
-                    if let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(&bytes) {
-                        placement.observe_remote_leader(ep.as_str());
-                        return Ok(resp.alloc_view);
+                    if let Ok((responder_id, verified)) = open_authenticated_admin_response(
+                        &bytes,
+                        placement.node_secret(),
+                        ControlAuthRole::ClusterNode,
+                        RpcOpCode::PlacementGetAllocView as u16,
+                        &req_nonce,
+                    ) {
+                        let leader_id_ok = match expected_leader.as_ref() {
+                            Some((expected_lid, leader_ep)) if leader_ep == &ep => {
+                                responder_id == *expected_lid
+                            }
+                            _ => true,
+                        };
+                        if leader_id_ok
+                            && let Ok(resp) =
+                                zulufs_common::decode_compact::<GetAllocViewResp>(verified)
+                        {
+                            placement.observe_remote_leader(ep.as_str());
+                            return Ok(resp.alloc_view);
+                        }
                     }
                 }
                 Err(ZulufsError::NotLeader {

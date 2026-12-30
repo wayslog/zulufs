@@ -26496,3 +26496,1135 @@ async fn cycle10_read_only_src_probe_multihop_split_splitback_same_parent_fence_
 
     srv.shutdown().await;
 }
+
+/// Cycle 11 regression (`PRRT_kwDOWc4Yj87Ka-f_`):
+/// Rejects `size > i64::MAX` on truncate/open/close/barrier/seal and ensures a corrupted oversized
+/// legacy inode cannot wrap negative on cross-quota-domain `rename` to bypass destination quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle11_oversized_file_rejected_and_cross_quota_rename_cannot_wrap_negative() {
+    use zulufs_common::{OpenFileReq, SealAndAtomicRenameReq, TruncateReq};
+    use zulufs_meta::namespace::types::encode_ino_key;
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let q_src = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_q_src".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let q_dst = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_q_dst".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dst,
+        max_bytes: 1_000_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+
+    let oversized = i64::MAX as u64 + 2;
+    let f_attr = s0
+        .create(CreateReq {
+            parent: q_src,
+            name: "big".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1101,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let f_ino = f_attr.inode_id;
+
+    // Oversized truncate (local and remote shard).
+    let err = s0
+        .truncate(TruncateReq {
+            inode_id: f_ino,
+            new_size: oversized,
+        })
+        .await
+        .expect_err("oversized local truncate must fail");
+    assert!(
+        matches!(err, ZulufsError::InvalidArgument(_)),
+        "got {err:?}"
+    );
+
+    let d1 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_s1_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: d1,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let f1_attr = s1
+        .create(CreateReq {
+            parent: d1,
+            name: find_name_for_half("c11f1", true, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1102,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let err_x = s0
+        .truncate(TruncateReq {
+            inode_id: f1_attr.inode_id,
+            new_size: oversized,
+        })
+        .await
+        .expect_err("oversized cross-shard truncate must fail");
+    assert!(
+        matches!(err_x, ZulufsError::InvalidArgument(_)),
+        "got {err_x:?}"
+    );
+
+    // Oversized OpenWrite / CloseFile / CommitWriteBarrier / SealAndAtomicRename.
+    let err_open = s0
+        .open_file(OpenFileReq {
+            inode_id: f_ino,
+            session_id: 1101,
+            handle_id: 2,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: Some(oversized),
+        })
+        .await
+        .expect_err("oversized OpenWrite must fail");
+    assert!(
+        matches!(err_open, ZulufsError::InvalidArgument(_)),
+        "got {err_open:?}"
+    );
+
+    let err_barrier = s0
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: f_ino,
+            session_id: 1101,
+            min_size: oversized,
+            observed_truncate_seq: f_attr.truncate_seq,
+        })
+        .await
+        .expect_err("oversized CommitWriteBarrier must fail");
+    assert!(
+        matches!(err_barrier, ZulufsError::InvalidArgument(_)),
+        "got {err_barrier:?}"
+    );
+
+    let err_seal = s0
+        .seal_and_atomic_rename(SealAndAtomicRenameReq {
+            session_id: 1101,
+            handle_id: 1,
+            tmp_parent: q_src,
+            tmp_name: "big".into(),
+            dst_parent: q_dst,
+            dst_name: "sealed_big".into(),
+            final_size: oversized,
+            observed_truncate_seq: f_attr.truncate_seq,
+        })
+        .await
+        .expect_err("oversized SealAndAtomicRename must fail");
+    assert!(
+        matches!(err_seal, ZulufsError::InvalidArgument(_)),
+        "got {err_seal:?}"
+    );
+
+    // `close_file` is single-shot: it rejects `final_size > i64::MAX` while still closing handle 1.
+    let err_close = s0
+        .close_file(CloseFileReq {
+            inode_id: f_ino,
+            session_id: 1101,
+            handle_id: 1,
+            write: true,
+            final_size: Some(oversized),
+            observed_truncate_seq: f_attr.truncate_seq,
+        })
+        .await
+        .expect_err("oversized CloseFile must fail");
+    assert!(
+        matches!(err_close, ZulufsError::InvalidArgument(_)),
+        "got {err_close:?}"
+    );
+
+    // Inject a legacy/corrupted inode with `size = i64::MAX as u64 + 2` directly into KV and
+    // verify cross-quota-domain rename fails closed instead of wrapping negative.
+    let ikey = encode_ino_key(b"I/", f_ino);
+    let raw = s0
+        .kv()
+        .get(s0.cfs().state_cf, &ikey)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut corrupt = InodeAttr::decode(&raw).unwrap();
+    corrupt.size = oversized;
+    s0.kv()
+        .put(s0.cfs().state_cf, &ikey, &corrupt.encode().unwrap())
+        .await
+        .unwrap();
+
+    let err_ren = s0
+        .rename(RenameReq {
+            src_parent: q_src,
+            src_name: "big".into(),
+            dst_parent: q_dst,
+            dst_name: "wrapped".into(),
+        })
+        .await
+        .expect_err("cross-quota rename of oversized inode must fail closed");
+    assert!(
+        matches!(err_ren, ZulufsError::InvalidArgument(_)),
+        "got {err_ren:?}"
+    );
+    let q_after = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: q_dst })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(
+        q_after.used_bytes, 0,
+        "destination quota must remain untouched"
+    );
+    assert_eq!(
+        q_after.used_inodes, 0,
+        "destination inode count must remain untouched"
+    );
+
+    srv.shutdown().await;
+}
+
+/// Cycle 11 regression (Finding 1 [P1] & Finding 3 [P3]):
+/// Verifies `b"DL/"` locks fence concurrent local rename/rmdir/freeze, `ReattachDirLink` and
+/// `RevertDirDst` require matching unexpired `b"DL/"` locks, post-`RemoveSrc` cycle compensation
+/// restores `src` and removes `dst` without duplicates and releases locks, and `apply_rename`
+/// rejects renaming a directory whose `DirMeta.parent_ino != req.src_parent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle11_locked_fenced_post_removesrc_compensation_blocks_concurrent_rename_and_rmdir() {
+    use zulufs_common::{
+        DirMeta, DirRenameLockAction, DirRenameLockReq, FileType, FreezeEmptyPartitionReq, RmdirReq,
+    };
+    use zulufs_meta::namespace::types::{
+        RenameIntentRecord, encode_ino_key, encode_ino_key3, encode_u64_key,
+    };
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+
+    let src = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_src".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let dst = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_dst".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let mv = s0
+        .mkdir(MkdirReq {
+            parent: src,
+            name: "mv".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let mv_dm = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: mv })
+        .await
+        .unwrap();
+
+    // 1) Active `b"DL/"` lock fences local rename, rmdir, and freeze_empty_partition.
+    let lock_id = 777_001u64;
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: mv,
+        intent_id: lock_id,
+        action: DirRenameLockAction::Acquire { lease_ms: 5_000 },
+    })
+    .await
+    .unwrap();
+
+    let ren_err = s0
+        .rename(RenameReq {
+            src_parent: src,
+            src_name: "mv".into(),
+            dst_parent: dst,
+            dst_name: "mv_moved".into(),
+        })
+        .await
+        .expect_err("rename of locked dir must fail with Busy");
+    assert!(matches!(ren_err, ZulufsError::Busy(_)), "got {ren_err:?}");
+
+    let rmdir_err = s0
+        .rmdir(RmdirReq {
+            parent: src,
+            name: "mv".into(),
+        })
+        .await
+        .expect_err("rmdir of locked dir must fail with Busy");
+    assert!(
+        matches!(rmdir_err, ZulufsError::Busy(_)),
+        "got {rmdir_err:?}"
+    );
+
+    let frz_err = s0
+        .freeze_empty_partition(FreezeEmptyPartitionReq {
+            dir_ino: mv,
+            lease_ms: 3_000,
+            expected_partitions: mv_dm.dir_meta.partitions.clone(),
+        })
+        .await
+        .expect_err("freeze_empty_partition on locked dir must fail with Busy");
+    assert!(matches!(frz_err, ZulufsError::Busy(_)), "got {frz_err:?}");
+
+    // 2) `ReattachDirLink` and `RevertDirDst` require matching unexpired `b"DL/"` lock.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let far_exp = now_ms + 5_000;
+    let bad_reattach_owner = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::ReattachDirLink {
+                intent_id: 777_100,
+                lock_intent_id: lock_id + 99,
+                dst_parent: src,
+                dst_name: "mv_re".into(),
+                entry: DirEntry {
+                    inode_id: mv,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"mv_re"),
+                },
+                dir_lock_expires_at_ms: far_exp,
+            },
+        })
+        .await
+        .expect_err("ReattachDirLink with wrong lock owner must fail with Busy");
+    assert!(
+        matches!(bad_reattach_owner, ZulufsError::Busy(_)),
+        "got {bad_reattach_owner:?}"
+    );
+
+    let bad_reattach_exp = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::ReattachDirLink {
+                intent_id: 777_101,
+                lock_intent_id: lock_id,
+                dst_parent: src,
+                dst_name: "mv_re".into(),
+                entry: DirEntry {
+                    inode_id: mv,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"mv_re"),
+                },
+                dir_lock_expires_at_ms: 1,
+            },
+        })
+        .await
+        .expect_err("ReattachDirLink with expired lease must fail with Busy");
+    assert!(
+        matches!(bad_reattach_exp, ZulufsError::Busy(_)),
+        "got {bad_reattach_exp:?}"
+    );
+
+    let bad_revert_owner = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::RevertDirDst {
+                intent_id: 777_102,
+                lock_intent_id: lock_id + 99,
+                src_parent: src,
+                src_name: "mv".into(),
+                expected_inode: mv,
+                dir_lock_expires_at_ms: far_exp,
+            },
+        })
+        .await
+        .expect_err("RevertDirDst with wrong lock owner must fail with Busy");
+    assert!(
+        matches!(bad_revert_owner, ZulufsError::Busy(_)),
+        "got {bad_revert_owner:?}"
+    );
+
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: mv,
+        intent_id: lock_id,
+        action: DirRenameLockAction::Release,
+    })
+    .await
+    .unwrap();
+
+    let bad_reattach_missing = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::ReattachDirLink {
+                intent_id: 777_103,
+                lock_intent_id: lock_id,
+                dst_parent: src,
+                dst_name: "mv_re".into(),
+                entry: DirEntry {
+                    inode_id: mv,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"mv_re"),
+                },
+                dir_lock_expires_at_ms: far_exp,
+            },
+        })
+        .await
+        .expect_err("ReattachDirLink with missing lock must fail with Busy");
+    assert!(
+        matches!(bad_reattach_missing, ZulufsError::Busy(_)),
+        "got {bad_reattach_missing:?}"
+    );
+
+    // 3) `try_compensate_post_remove_src_cycle` refuses to compensate when `mv_dm.parent_ino != src_parent`
+    //    (e.g. a pipelined Rename 2 superseded `src_parent`), leaving `src/mv` absent and `b"M/"` intact.
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: "c11_dst".into(),
+        dst_parent: mv,
+        dst_name: "dst_in_mv".into(),
+    })
+    .await
+    .unwrap();
+    let comp_intent = 777_200u64;
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::InstallDst {
+            intent_id: comp_intent,
+            dst_parent: dst,
+            dst_name: "mv_in_dst".into(),
+            entry: DirEntry {
+                inode_id: mv,
+                file_type: FileType::Directory,
+                name: bytes::Bytes::from_static(b"mv_in_dst"),
+            },
+            overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    let mv_meta_after = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: mv })
+        .await
+        .unwrap();
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::RemoveSrc {
+            intent_id: comp_intent,
+            src_parent: src,
+            src_name: "mv".into(),
+            expected_inode: mv,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", comp_intent),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: comp_intent,
+                src_parent: src,
+                src_name: "mv".into(),
+                src_partition_shard: HomeShardId(0),
+                dst_parent: dst,
+                dst_name: "mv_in_dst".into(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: mv,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(src),
+                observed_parent_gen: Some(mv_meta_after.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let dm_key = encode_ino_key(b"D/", mv);
+    let raw_dm = s0
+        .kv()
+        .get(s0.cfs().state_cf, &dm_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let orig_dm: DirMeta = zulufs_common::decode_compact(&raw_dm).unwrap();
+    let mut wrong_dm = orig_dm.clone();
+    wrong_dm.parent_ino = dst;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &dm_key,
+            &zulufs_common::encode_compact(&wrong_dm).unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: src,
+            name: "mv".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "compensation must NOT reattach src/mv when moved_dm.parent_ino != src_parent"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", comp_intent))
+            .await
+            .unwrap()
+            .is_some(),
+        "b\"M/\" intent must remain durable when compensation refuses mismatched parent_ino"
+    );
+    s0.kv()
+        .put(s0.cfs().state_cf, &dm_key, &raw_dm)
+        .await
+        .unwrap();
+
+    // 4) Full locked/fenced post-`RemoveSrc` cycle compensation restores `src/mv`, removes
+    //    `dst/mv_in_dst`, clears `b"M/"`, and releases all `b"DL/"` locks.
+
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert_eq!(
+        s0.lookup_dentry(LookupReq {
+            parent: src,
+            name: "mv".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(mv),
+        "compensated directory must be restored at src/mv"
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: dst,
+            name: "mv_in_dst".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "compensated destination dentry dst/mv_in_dst must be removed"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", comp_intent))
+            .await
+            .unwrap()
+            .is_none(),
+        "b\"M/\" intent must be cleared after compensation"
+    );
+    for ino in [src, dst, mv] {
+        assert!(
+            s0.kv()
+                .get(s0.cfs().state_cf, &encode_ino_key3(b"DL/", ino))
+                .await
+                .unwrap()
+                .is_none(),
+            "b\"DL/\" lock for {ino:?} must be released after compensation"
+        );
+    }
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: mv })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        src
+    );
+
+    srv.shutdown().await;
+}
+
+/// Cycle 11 regression (`PRRT_kwDOWc4Yj87Ka3Ob` + Cycle 10 Findings 2a/2b/2c):
+/// - Subtest A: 40-hardlink inode with budget 16 spills `inline_links` without truncating
+///   `count`/`shard_ranges` and still reclaims all 40 links across passes (zero `EDQUOT` loop).
+/// - Subtest B: Checkpointed partial hardlink group re-validates live trash state after
+///   `restore_trash`, preserving the remaining trashed links while evicting an unrelated entry.
+/// - Subtest C: Transient `NsGetattr` failure on remote `home_shard` fails closed instead of
+///   assuming `nlink == 1` and destroying an unverified trashed hardlink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle11_quota_trash_checkpoint_spilled_hardlinks_restore_validation_and_err_fail_closed() {
+    use zulufs_common::{PlacementRegisterShardReq, TruncateReq};
+
+    // --- Subtest A: Spilled hardlinks (> 2x budget) ---
+    let srv = start_manual_sweep_meta(&[0], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.set_quota_trash_scan_item_budget(16);
+
+    let qroot_a = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_qa".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot_a,
+        max_bytes: 60_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+    let f_a = s0
+        .create(CreateReq {
+            parent: qroot_a,
+            name: "hl_0".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1201,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_a.inode_id,
+        session_id: 1201,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: f_a.inode_id,
+        new_size: 50_000,
+    })
+    .await
+    .unwrap();
+    for i in 1..40u32 {
+        s0.link(LinkReq {
+            inode_id: f_a.inode_id,
+            new_parent: qroot_a,
+            new_name: format!("hl_{i}"),
+        })
+        .await
+        .unwrap();
+    }
+    for i in 0..40u32 {
+        s0.unlink(UnlinkReq {
+            parent: qroot_a,
+            name: format!("hl_{i}"),
+        })
+        .await
+        .unwrap();
+    }
+    // Needs 20_000 B while 50_000 B is held by the 40-hardlink trashed inode (> 2 * 16 budget).
+    let new_a = s0
+        .create(CreateReq {
+            parent: qroot_a,
+            name: "after_spill".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1201,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: new_a.inode_id,
+        session_id: 1201,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: new_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: new_a.inode_id,
+        new_size: 20_000,
+    })
+    .await
+    .expect("spilled 40-hardlink trash group must reclaim across passes without EDQUOT loop");
+    assert!(
+        s0.list_trash().await.unwrap().items.is_empty(),
+        "all 40 hardlinks of spilled inode must be purged"
+    );
+
+    // --- Subtest B: Checkpointed partial hardlink stale after restore_trash ---
+    s0.set_quota_trash_scan_item_budget(4);
+    let qroot_b = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_qb".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot_b,
+        max_bytes: 100_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+
+    // `ino_a` = 60_000 B with 3 hardlinks (`a1, a2, a3`).
+    let ino_a_attr = s0
+        .create(CreateReq {
+            parent: qroot_b,
+            name: "a1".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1202,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: ino_a_attr.inode_id,
+        session_id: 1202,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: ino_a_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: ino_a_attr.inode_id,
+        new_size: 60_000,
+    })
+    .await
+    .unwrap();
+    for nm in ["a2", "a3"] {
+        s0.link(LinkReq {
+            inode_id: ino_a_attr.inode_id,
+            new_parent: qroot_b,
+            new_name: nm.into(),
+        })
+        .await
+        .unwrap();
+    }
+
+    // `dummy` = 1_000 B with 33 hardlinks (keep `d_live` live so 8*4=32 scans stop checkpointed).
+    let d_attr = s0
+        .create(CreateReq {
+            parent: qroot_b,
+            name: "d_live".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1202,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: d_attr.inode_id,
+        session_id: 1202,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: d_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: d_attr.inode_id,
+        new_size: 1_000,
+    })
+    .await
+    .unwrap();
+    for i in 0..32u32 {
+        s0.link(LinkReq {
+            inode_id: d_attr.inode_id,
+            new_parent: qroot_b,
+            new_name: format!("d_{i}"),
+        })
+        .await
+        .unwrap();
+    }
+
+    // `ev` = 30_000 B evictable single-link file placed after `a3`.
+    let ev_attr = s0
+        .create(CreateReq {
+            parent: qroot_b,
+            name: "ev".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1202,
+            handle_id: 3,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: ev_attr.inode_id,
+        session_id: 1202,
+        handle_id: 3,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: ev_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: ev_attr.inode_id,
+        new_size: 30_000,
+    })
+    .await
+    .unwrap();
+
+    // Unlink `a1`, `a2`, then 32 dummies, so Pass 1..8 (budget 4) checkpoint `ino_a: [a1, a2]`.
+    s0.unlink(UnlinkReq {
+        parent: qroot_b,
+        name: "a1".into(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s0.unlink(UnlinkReq {
+        parent: qroot_b,
+        name: "a2".into(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    for i in 0..32u32 {
+        s0.unlink(UnlinkReq {
+            parent: qroot_b,
+            name: format!("d_{i}"),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let a1_op_id = s0
+        .list_trash()
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|t| t.inode_id == ino_a_attr.inode_id && t.original_name == "a1")
+        .expect("a1 trash record")
+        .op_id;
+    let trigger_cp = s0
+        .create(CreateReq {
+            parent: qroot_b,
+            name: "trigger_cp".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1202,
+            handle_id: 4,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: trigger_cp.inode_id,
+        session_id: 1202,
+        handle_id: 4,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: trigger_cp.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let first_err = s0
+        .truncate(TruncateReq {
+            inode_id: trigger_cp.inode_id,
+            new_size: 25_000,
+        })
+        .await
+        .expect_err("first reclaim must stop at 8*4=32 prefix with checkpoint saved");
+    assert!(
+        matches!(first_err, ZulufsError::QuotaExceeded(_)),
+        "got {first_err:?}"
+    );
+
+    // Restore `a1` while `ino_a` is partially checkpointed, then unlink `a3` and `ev`.
+    s0.restore_trash(RestoreTrashReq { op_id: a1_op_id })
+        .await
+        .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: qroot_b,
+        name: "a3".into(),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s0.unlink(UnlinkReq {
+        parent: qroot_b,
+        name: "ev".into(),
+    })
+    .await
+    .unwrap();
+
+    // Resumed scan sees `a3`, re-verifies `ino_a` against live trash (detects restored `a1`),
+    // preserves `a2`/`a3`, and evicts `ev` to satisfy the 25_000 B write.
+    let _ok_b = s0
+        .truncate(TruncateReq {
+            inode_id: trigger_cp.inode_id,
+            new_size: 25_000,
+        })
+        .await
+        .expect("reclaim must skip restored ino_a and evict ev");
+    assert_eq!(
+        s0.lookup_dentry(LookupReq {
+            parent: qroot_b,
+            name: "a1".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(ino_a_attr.inode_id),
+        "restored a1 must remain live"
+    );
+    let trash_after_b = s0.list_trash().await.unwrap().items;
+    assert!(
+        trash_after_b.iter().any(|t| t.original_name == "a2")
+            && trash_after_b.iter().any(|t| t.original_name == "a3"),
+        "ino_a remaining trashed links a2/a3 must NOT be destroyed after a1 restore"
+    );
+    assert!(
+        !trash_after_b.iter().any(|t| t.original_name == "ev"),
+        "unrelated evictable file ev must be purged"
+    );
+    s0.set_quota_trash_scan_item_budget(8_192);
+    srv.shutdown().await;
+
+    // --- Subtest C: Transient remote NsGetattr error fails closed ---
+    let srv2 = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let ns0 = srv2.namespace_shard(HomeShardId(0)).unwrap();
+    let ns1 = srv2.namespace_shard(HomeShardId(1)).unwrap();
+
+    let qroot_c = ns0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c11_qc".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    ns0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qroot_c,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    ns0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot_c,
+        max_bytes: 50_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+    let _ = ns0.run_outbox_delivery_pass().await.unwrap();
+
+    let s1_name = find_name_for_half("c11c1", true, 0);
+    let s0_link_name = find_name_for_half("c11c0", false, 0);
+    let s0_new_name = find_name_for_half("c11cnew", false, 0);
+    let f_s1 = ns1
+        .create(CreateReq {
+            parent: qroot_c,
+            name: s1_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1203,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    ns1.close_file(CloseFileReq {
+        inode_id: f_s1.inode_id,
+        session_id: 1203,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_s1.truncate_seq,
+    })
+    .await
+    .unwrap();
+    ns1.truncate(TruncateReq {
+        inode_id: f_s1.inode_id,
+        new_size: 30_000,
+    })
+    .await
+    .unwrap();
+    ns0.link(LinkReq {
+        inode_id: f_s1.inode_id,
+        new_parent: qroot_c,
+        new_name: s0_link_name.clone(),
+    })
+    .await
+    .unwrap();
+    ns0.unlink(UnlinkReq {
+        parent: qroot_c,
+        name: s0_link_name,
+    })
+    .await
+    .unwrap();
+    let trash_c_before = ns0.list_trash().await.unwrap().items;
+    assert_eq!(trash_c_before.len(), 1);
+    let c_op_id = trash_c_before[0].op_id;
+
+    let s0_new = ns0
+        .create(CreateReq {
+            parent: qroot_c,
+            name: s0_new_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1203,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    ns0.close_file(CloseFileReq {
+        inode_id: s0_new.inode_id,
+        session_id: 1203,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: s0_new.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Make shard 1 unreachable from shard 0 so `NsGetattr` fails with a transient transport error.
+    srv2.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec!["127.0.0.1:1".into()],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let fail_closed_err = ns0
+        .truncate(TruncateReq {
+            inode_id: s0_new.inode_id,
+            new_size: 30_000,
+        })
+        .await
+        .expect_err("reclaim must fail closed when remote inode home_shard is unreachable");
+    assert!(
+        matches!(
+            fail_closed_err,
+            ZulufsError::QuotaExceeded(_) | ZulufsError::TransportClosed(_) | ZulufsError::Busy(_)
+        ),
+        "got {fail_closed_err:?}"
+    );
+    let trash_c_after = ns0.list_trash().await.unwrap().items;
+    assert!(
+        trash_c_after.iter().any(|t| t.op_id == c_op_id),
+        "trashed hardlink on shard 0 must NOT be purged when home_shard 1 NsGetattr errors"
+    );
+
+    srv2.shutdown().await;
+}

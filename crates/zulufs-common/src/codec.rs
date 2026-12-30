@@ -114,6 +114,26 @@ pub fn decode_compact<T: DeserializeOwned>(input: &[u8]) -> Result<T> {
     Ok(value)
 }
 
+/// Decodes a prefix `T` (supporting zero-copy borrowed `&'a str` / `&'a [u8]`) from the start of a
+/// [`COMPACT_CODEC_VERSION_V1`]-prefixed compact binary buffer without decoding or allocating any
+/// trailing fields.
+pub fn decode_compact_prefix<'a, T: serde::Deserialize<'a>>(input: &'a [u8]) -> Result<T> {
+    let (&version, body) = input
+        .split_first()
+        .ok_or_else(|| ZulufsError::Codec("empty compact codec buffer".to_owned()))?;
+    if version != COMPACT_CODEC_VERSION_V1 {
+        return Err(ZulufsError::Codec(format!(
+            "unsupported compact codec version: 0x{version:02x} (expected 0x{COMPACT_CODEC_VERSION_V1:02x})"
+        )));
+    }
+    let mut de = CompactDeserializer {
+        input: body,
+        pos: 0,
+        depth: MAX_DECODE_DEPTH,
+    };
+    T::deserialize(&mut de).map_err(|e| ZulufsError::Codec(e.0))
+}
+
 /// Decodes `T` from `input`, treating an empty slice as an encoded unit `()` payload
 /// (`&[COMPACT_CODEC_VERSION_V1]`). Useful for RPC frames whose success response has no body.
 pub fn decode_compact_or_empty_unit<T: DeserializeOwned>(input: &[u8]) -> Result<T> {

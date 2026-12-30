@@ -860,6 +860,16 @@ pub trait KvEngine: Send + Sync + 'static {
     /// Dynamically updates (or records) the background compaction rate limit in bytes/sec.
     fn set_compaction_rate_limit_bytes_per_sec(&self, bytes_per_sec: i64) -> Result<()>;
 
+    /// Notifies the engine of live foreground I/O queue depths so `RocksDbEngine` can govern
+    /// background auto-compactions (`DynamicCompactionGovernor`, `ADR-0001`).
+    fn notify_foreground_io_pressure(
+        &self,
+        _in_flight_writes: u32,
+        _in_flight_reads: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns the engine's latest committed monotonic sequence number.
     fn latest_sequence_number(&self) -> u64;
 

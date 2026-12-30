@@ -1,0 +1,970 @@
+//! Cryptographic control-plane authentication (`HMAC-SHA256`), constant-time verification,
+//! role-separated authorization envelopes, and per-target identity key derivation.
+//!
+//! Pure safe Rust (`#![forbid(unsafe_code)]`) with zero OS/async dependencies so L0
+//! `zulufs-common` preserves its minimal dependency tree.
+
+#![forbid(unsafe_code)]
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::error::{Result, ZulufsError};
+use crate::ids::{HostId, RackId, TargetId};
+
+/// Encoded byte length of [`seal_authenticated_payload`] (`1 B role + 8 B timestamp_ms + 16 B nonce + 32 B HMAC-SHA256`).
+pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 16 + 32;
+
+/// Encoded byte length of the response MAC prefix produced by [`seal_authenticated_response`].
+pub const CONTROL_AUTH_RESP_ENVELOPE_LEN: usize = 32;
+
+/// Encoded byte length of [`seal_authenticated_admin_response`] (`8 B responder_node_id + 32 B HMAC-SHA256`).
+pub const CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN: usize = 8 + 32;
+
+/// Default maximum allowed wall-clock skew (`5 min`) for replay-bounded control-plane frames.
+pub const DEFAULT_AUTH_MAX_SKEW_MS: u64 = 300_000;
+
+/// Required character length for high-entropy 256-bit hexadecimal control-plane secret tokens (`64` hex chars = `32` bytes).
+pub const MIN_AUTH_TOKEN_CHARS: usize = 64;
+
+/// Prefix identifying a per-target derived admission credential (`zulufs-target-v1:<64-hex>`).
+pub const TARGET_SCOPED_TOKEN_PREFIX: &str = "zulufs-target-v1:";
+
+/// Prefix identifying a per-target derived scrub credential (`zulufs-scrub-v1:<64-hex>`).
+pub const TARGET_SCOPED_SCRUB_TOKEN_PREFIX: &str = "zulufs-scrub-v1:";
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Streaming FIPS 180-4 `SHA-256` hasher.
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if data.len() < need {
+                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
+                self.block_len += data.len();
+                return;
+            }
+            self.block[self.block_len..64].copy_from_slice(&data[..need]);
+            let full = self.block;
+            compress_sha256_block(&mut self.state, &full);
+            self.block_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let chunk: &[u8; 64] = data[..64].try_into().expect("64-byte block");
+            compress_sha256_block(&mut self.state, chunk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            let full = self.block;
+            compress_sha256_block(&mut self.state, &full);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let last = self.block;
+        compress_sha256_block(&mut self.state, &last);
+
+        let mut out = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// One-shot convenience wrapper computing `SHA-256(data)`.
+    #[inline]
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        sha256(data)
+    }
+}
+
+fn compress_sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes(block[i * 4..(i + 1) * 4].try_into().expect("4 bytes"));
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+/// Computes `SHA-256(data)`.
+#[inline]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Streaming RFC 2104 `HMAC-SHA256` state.
+#[derive(Clone)]
+pub struct HmacSha256 {
+    inner: Sha256,
+    opad: [u8; 64],
+}
+
+impl HmacSha256 {
+    pub fn new(key: &[u8]) -> Self {
+        let mut key_block = [0u8; 64];
+        if key.len() > 64 {
+            let hashed = sha256(key);
+            key_block[..32].copy_from_slice(&hashed);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        Self { inner, opad }
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        let inner_digest = self.inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(&self.opad);
+        outer.update(&inner_digest);
+        outer.finalize()
+    }
+
+    /// One-shot convenience wrapper computing `HMAC-SHA256(key, data)`.
+    #[inline]
+    pub fn compute(key: &[u8], data: &[u8]) -> [u8; 32] {
+        hmac_sha256(key, data)
+    }
+}
+
+/// Computes `HMAC-SHA256(key, data)`.
+#[inline]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(data);
+    mac.finalize()
+}
+
+/// Constant-time 32-byte digest comparison (`true` iff `a == b`).
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Encodes a 32-byte key or MAC as 64 lowercase hexadecimal ASCII characters.
+pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decodes an exact 64-character hexadecimal string into `[u8; 32]`.
+pub fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    let raw = s.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(raw[i * 2])?;
+        let lo = hex_nibble(raw[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a high-entropy 256-bit control-plane secret from an exact 64-character hexadecimal
+/// string (`32` random bytes, e.g. `openssl rand -hex 32`).
+///
+/// Human-memorable passphrases, non-hex strings, and trivial uniform-byte keys (such as all-zero
+/// `00..00` or repeated single bytes `aa..aa`) are strictly rejected so captured wire MACs can
+/// never be used as an offline password verifier.
+pub fn secret_from_token_str(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let exact = hex_decode_32(trimmed).ok_or_else(|| {
+        ZulufsError::InvalidArgument(format!(
+            "control-plane auth token must be a high-entropy {MIN_AUTH_TOKEN_CHARS}-character hexadecimal 256-bit key (got {} chars; passphrases are rejected)",
+            trimmed.len()
+        ))
+    })?;
+    if exact.iter().all(|&b| b == exact[0]) {
+        return Err(ZulufsError::InvalidArgument(
+            "control-plane auth token must not be a trivial uniform-byte key (generate 256-bit random hex, e.g. 'openssl rand -hex 32')"
+                .into(),
+        ));
+    }
+    Ok(exact)
+}
+
+/// Credential held by a `StorageTarget` for authenticating with `PlacementGroup` and verifying
+/// coordinator-issued per-chain retirement fences.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NodeAuthCredential {
+    /// Cluster-wide node secret (used to derive per-target keys once `endpoint` is bound, and by
+    /// `MetaServer` internal peers).
+    ClusterSecret([u8; 32]),
+    /// Least-privilege per-target key derived from `(target_id, host_id, rack_id, endpoint)`.
+    TargetScoped([u8; 32]),
+}
+
+impl std::fmt::Debug for NodeAuthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClusterSecret(_) => f.write_str("NodeAuthCredential::ClusterSecret([REDACTED])"),
+            Self::TargetScoped(_) => f.write_str("NodeAuthCredential::TargetScoped([REDACTED])"),
+        }
+    }
+}
+
+impl NodeAuthCredential {
+    /// Parses either a `zulufs-target-v1:<64-hex>` target-scoped token or a 64-hex 256-bit cluster
+    /// node secret.
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix(TARGET_SCOPED_TOKEN_PREFIX) {
+            let key = secret_from_token_str(rest).map_err(|_| {
+                ZulufsError::InvalidArgument(
+                    "invalid zulufs-target-v1 token: expected high-entropy 64 hex chars".into(),
+                )
+            })?;
+            Ok(Self::TargetScoped(key))
+        } else {
+            Ok(Self::ClusterSecret(secret_from_token_str(trimmed)?))
+        }
+    }
+
+    /// Alias for [`Self::parse_token`].
+    #[inline]
+    pub fn parse_token_str(raw: &str) -> Result<Self> {
+        Self::parse_token(raw)
+    }
+}
+
+/// Derives a target-bound `HMAC-SHA256` key binding `(target_id, host_id, rack_id, endpoint)` to
+/// the cluster's `node_secret`.
+pub fn derive_target_node_key(
+    node_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(node_secret);
+    mac.update(b"zulufs-target-admission-key-v1");
+    mac.update(&target_id.0.to_le_bytes());
+    mac.update(&host_id.0.to_le_bytes());
+    mac.update(&rack_id.0.to_le_bytes());
+    mac.update(&(endpoint.len() as u32).to_le_bytes());
+    mac.update(endpoint.as_bytes());
+    mac.finalize()
+}
+
+/// Derives the domain-separated coordinator-to-target retirement-fence `HMAC-SHA256` key from a
+/// target's per-target admission key (ensuring `Target -> Meta` admission frames and `Meta -> Target`
+/// `StorageFenceChainRead` frames use strictly distinct keys and roles).
+pub fn derive_target_fence_key_from_admission_key(admission_key: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(admission_key, b"zulufs-coordinator-fence-key-v1")
+}
+
+/// Derives the coordinator-to-target retirement-fence `HMAC-SHA256` key binding
+/// `(target_id, host_id, rack_id, endpoint)` to the cluster's `node_secret`.
+pub fn derive_target_fence_key(
+    node_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> [u8; 32] {
+    let admission_key = derive_target_node_key(node_secret, target_id, host_id, rack_id, endpoint);
+    derive_target_fence_key_from_admission_key(&admission_key)
+}
+
+/// Formats an operator-issued per-target admission token (`zulufs-target-v1:<64-hex>`).
+pub fn format_target_node_token(
+    node_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> String {
+    let key = derive_target_node_key(node_secret, target_id, host_id, rack_id, endpoint);
+    format!("{TARGET_SCOPED_TOKEN_PREFIX}{}", hex_encode_32(&key))
+}
+
+/// Derives a target-bound `HMAC-SHA256` key authorizing `StorageTriggerScrub` strictly for
+/// `(target_id, host_id, rack_id, endpoint)` so storage hosts never hold the shared operator-admin
+/// secret and one target's scrub envelope cannot be replayed against any other target.
+pub fn derive_target_scrub_key(
+    operator_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(operator_secret);
+    mac.update(b"zulufs-target-scrub-key-v1");
+    mac.update(&target_id.0.to_le_bytes());
+    mac.update(&host_id.0.to_le_bytes());
+    mac.update(&rack_id.0.to_le_bytes());
+    mac.update(&(endpoint.len() as u32).to_le_bytes());
+    mac.update(endpoint.as_bytes());
+    mac.finalize()
+}
+
+/// Formats an operator-issued per-target scrub token (`zulufs-scrub-v1:<64-hex>`).
+pub fn format_target_scrub_token(
+    operator_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> String {
+    let key = derive_target_scrub_key(operator_secret, target_id, host_id, rack_id, endpoint);
+    format!("{TARGET_SCOPED_SCRUB_TOKEN_PREFIX}{}", hex_encode_32(&key))
+}
+
+/// Parses a strictly target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`), rejecting raw shared
+/// operator-admin secrets with [`ZulufsError::PermissionDenied`].
+pub fn parse_target_scrub_token(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix(TARGET_SCOPED_SCRUB_TOKEN_PREFIX) else {
+        return Err(ZulufsError::PermissionDenied(
+            "storage daemons refuse raw shared admin secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token'"
+                .into(),
+        ));
+    };
+    secret_from_token_str(rest).map_err(|_| {
+        ZulufsError::InvalidArgument(
+            "invalid zulufs-scrub-v1 token: expected high-entropy 64 hex chars".into(),
+        )
+    })
+}
+
+/// Generates a non-zero 128-bit cryptographic nonce combining an atomic monotonic counter with
+/// OS CSPRNG entropy via `SHA-256`.
+pub fn random_auth_nonce() -> [u8; 16] {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let entropy = generate_csprng_secret(b"auth-nonce");
+    let mut h = Sha256::new();
+    h.update(b"zulufs-auth-nonce-v1");
+    h.update(&seq.to_le_bytes());
+    h.update(&entropy);
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    if out == [0u8; 16] {
+        out[0] = 1;
+    }
+    out
+}
+
+/// Extracts the canonical host/IP portion of a `host:port` or `[ipv6]:port` endpoint string.
+pub fn endpoint_host_part(endpoint: &str) -> &str {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, _port)) if !host.contains(':') => host,
+        _ => trimmed,
+    }
+}
+
+/// Role asserted by an authenticated control-plane or administrative RPC frame.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAuthRole {
+    /// Storage target authenticating with a key bound strictly to its `(TargetId, HostId, RackId, endpoint)`.
+    TargetNode = 1,
+    /// Intra-cluster node authenticating with the cluster node secret (`MetaServer` / Raft / storage).
+    ClusterNode = 2,
+    /// Cluster operator authenticating administrative operations (`drain`, `undrain`, `scrub`, `enroll`, `pivot`).
+    OperatorAdmin = 3,
+    /// Protected break-glass operator credential required for destructive overrides (`drain --force`, `decommission`).
+    BreakGlassAdmin = 4,
+    /// Cluster coordinator authenticating a per-chain retirement fence (`StorageFenceChainRead`)
+    /// using the target's domain-separated [`derive_target_fence_key`].
+    CoordinatorFence = 5,
+}
+
+impl ControlAuthRole {
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::TargetNode),
+            2 => Some(Self::ClusterNode),
+            3 => Some(Self::OperatorAdmin),
+            4 => Some(Self::BreakGlassAdmin),
+            5 => Some(Self::CoordinatorFence),
+            _ => None,
+        }
+    }
+}
+
+fn compute_envelope_mac(
+    key: &[u8; 32],
+    op_code: u16,
+    role: ControlAuthRole,
+    timestamp_ms: u64,
+    nonce: &[u8; 16],
+    inner_payload: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-auth-envelope-v2");
+    mac.update(&op_code.to_le_bytes());
+    mac.update(&[role as u8]);
+    mac.update(&timestamp_ms.to_le_bytes());
+    mac.update(nonce);
+    mac.update(&(inner_payload.len() as u64).to_le_bytes());
+    mac.update(inner_payload);
+    mac.finalize()
+}
+
+fn compute_response_mac(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-auth-resp-v1");
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&target_id.0.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
+    mac.finalize()
+}
+
+/// Current wall-clock timestamp in milliseconds since Unix epoch.
+#[inline]
+pub fn current_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Prepends a `57 B` nonce-bound replay-protected `HMAC-SHA256` authentication envelope to
+/// `inner_payload` using an explicit `nonce` (used when retrying `NotLeader` redirects).
+pub fn seal_authenticated_payload_with_nonce(
+    role: ControlAuthRole,
+    key: &[u8; 32],
+    op_code: u16,
+    timestamp_ms: u64,
+    nonce: [u8; 16],
+    inner_payload: &[u8],
+) -> Vec<u8> {
+    let tag = compute_envelope_mac(key, op_code, role, timestamp_ms, &nonce, inner_payload);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_ENVELOPE_LEN + inner_payload.len());
+    out.push(role as u8);
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_payload);
+    out
+}
+
+/// Prepends a `57 B` replay-bounded `HMAC-SHA256` authentication envelope with a fresh random
+/// 128-bit single-use nonce to `inner_payload`.
+pub fn seal_authenticated_payload(
+    role: ControlAuthRole,
+    key: &[u8; 32],
+    op_code: u16,
+    timestamp_ms: u64,
+    inner_payload: &[u8],
+) -> Vec<u8> {
+    seal_authenticated_payload_with_nonce(
+        role,
+        key,
+        op_code,
+        timestamp_ms,
+        random_auth_nonce(),
+        inner_payload,
+    )
+}
+
+/// Verifies and strips a `57 B` v2 `HMAC-SHA256` authentication envelope from `raw`, checking
+/// non-zero nonce, timestamp freshness (`|now_wall_ms - timestamp_ms| <= max_skew_ms`), and
+/// constant-time MAC equality, returning `(role, timestamp_ms, nonce, inner_payload)`.
+pub fn open_authenticated_payload_with_meta<'a, F>(
+    raw: &'a [u8],
+    op_code: u16,
+    now_wall_ms: u64,
+    max_skew_ms: u64,
+    resolve_key: F,
+) -> Result<(ControlAuthRole, u64, [u8; 16], &'a [u8])>
+where
+    F: FnOnce(ControlAuthRole, &'a [u8]) -> Result<[u8; 32]>,
+{
+    if raw.len() < CONTROL_AUTH_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane RPC missing valid authentication envelope".into(),
+        ));
+    }
+    let role = ControlAuthRole::from_u8(raw[0]).ok_or_else(|| {
+        ZulufsError::PermissionDenied(format!("unknown control-plane auth role {}", raw[0]))
+    })?;
+    let timestamp_ms = u64::from_le_bytes(raw[1..9].try_into().expect("8 bytes"));
+    let nonce: [u8; 16] = raw[9..25].try_into().expect("16 bytes");
+    if nonce == [0u8; 16] {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane auth nonce must be non-zero".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[25..CONTROL_AUTH_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_payload = &raw[CONTROL_AUTH_ENVELOPE_LEN..];
+
+    let skew = now_wall_ms.abs_diff(timestamp_ms);
+    if skew > max_skew_ms {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "expired or skewed control-plane auth timestamp (skew {skew} ms > {max_skew_ms} ms)"
+        )));
+    }
+
+    let key = resolve_key(role, inner_payload)?;
+    let expected_mac =
+        compute_envelope_mac(&key, op_code, role, timestamp_ms, &nonce, inner_payload);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane HMAC-SHA256 authentication failed".into(),
+        ));
+    }
+    Ok((role, timestamp_ms, nonce, inner_payload))
+}
+
+/// Verifies and strips a `57 B` `HMAC-SHA256` authentication envelope from `raw`, checking
+/// non-zero nonce, timestamp freshness, and constant-time MAC equality.
+pub fn open_authenticated_payload<'a, F>(
+    raw: &'a [u8],
+    op_code: u16,
+    now_wall_ms: u64,
+    max_skew_ms: u64,
+    resolve_key: F,
+) -> Result<(ControlAuthRole, &'a [u8])>
+where
+    F: FnOnce(ControlAuthRole, &'a [u8]) -> Result<[u8; 32]>,
+{
+    let (role, _ts, _nonce, inner) =
+        open_authenticated_payload_with_meta(raw, op_code, now_wall_ms, max_skew_ms, resolve_key)?;
+    Ok((role, inner))
+}
+
+/// Prepends a `32 B` `HMAC-SHA256` response authenticator bound to `(op_code, req_nonce, target_id)`.
+pub fn seal_authenticated_response(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag = compute_response_mac(key, op_code, req_nonce, target_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `32 B` `HMAC-SHA256` response authenticator bound to
+/// `(op_code, req_nonce, target_id)`.
+pub fn open_authenticated_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+) -> Result<&'a [u8]> {
+    if raw.len() < CONTROL_AUTH_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[..CONTROL_AUTH_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_RESP_ENVELOPE_LEN..];
+    let expected_mac = compute_response_mac(key, op_code, req_nonce, target_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok(inner_resp)
+}
+
+fn compute_peer_response_mac(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-peer-resp-v1");
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&peer_id.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
+    mac.finalize()
+}
+
+/// Prepends a `32 B` `HMAC-SHA256` response authenticator bound to `(op_code, req_nonce, peer_id)`.
+pub fn seal_authenticated_peer_response(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag = compute_peer_response_mac(key, op_code, req_nonce, peer_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `32 B` `HMAC-SHA256` response authenticator bound to
+/// `(op_code, req_nonce, peer_id)`.
+pub fn open_authenticated_peer_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+) -> Result<&'a [u8]> {
+    if raw.len() < CONTROL_AUTH_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "peer RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[..CONTROL_AUTH_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_RESP_ENVELOPE_LEN..];
+    let expected_mac = compute_peer_response_mac(key, op_code, req_nonce, peer_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "peer RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok(inner_resp)
+}
+
+fn compute_admin_response_mac(
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    responder_node_id: u64,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-admin-resp-v1");
+    mac.update(&[role as u8]);
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&responder_node_id.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
+    mac.finalize()
+}
+
+/// Prepends a `40 B` (`[responder_node_id: 8 B LE][mac: 32 B]`) `HMAC-SHA256` response
+/// authenticator bound to `(role, op_code, req_nonce, responder_node_id)`.
+pub fn seal_authenticated_admin_response(
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    responder_node_id: u64,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag =
+        compute_admin_response_mac(key, role, op_code, req_nonce, responder_node_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&responder_node_id.to_le_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `40 B` `HMAC-SHA256` admin/cluster-control response authenticator bound
+/// to `(role, op_code, req_nonce, responder_node_id)`, rejecting zero `responder_node_id` and
+/// returning `(responder_node_id, inner_resp)`.
+pub fn open_authenticated_admin_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+) -> Result<(u64, &'a [u8])> {
+    if raw.len() < CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let responder_node_id = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+    if responder_node_id == 0 {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response responder_node_id must be non-zero".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[8..CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN..];
+    let expected_mac =
+        compute_admin_response_mac(key, role, op_code, req_nonce, responder_node_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok((responder_node_id, inner_resp))
+}
+
+fn generate_csprng_secret(domain: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"zulufs-ephemeral-process-secret-v1:");
+    h.update(domain);
+    h.update(&current_wall_ms().to_le_bytes());
+
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let mut os_rand = [0u8; 32];
+        if f.read_exact(&mut os_rand).is_ok() {
+            h.update(&os_rand);
+        }
+    }
+
+    // Mix 4 independent OS-seeded `RandomState` instances as defense-in-depth across all platforms.
+    for round in 0..4u64 {
+        let rs = RandomState::new();
+        let mut hasher = rs.build_hasher();
+        hasher.write_u64(round);
+        h.update(&hasher.finish().to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// Per-process OS-CSPRNG default node secret used when `ZULUFS_NODE_AUTH_TOKEN` is unset during
+/// in-process library/integration tests (ensuring `MetaRpcHandler` is NEVER unauthenticated).
+pub fn default_node_auth_secret() -> [u8; 32] {
+    if let Ok(env_val) = std::env::var("ZULUFS_NODE_AUTH_TOKEN")
+        && let Ok(parsed) = secret_from_token_str(&env_val)
+    {
+        return parsed;
+    }
+    static NODE_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    *NODE_SECRET.get_or_init(|| generate_csprng_secret(b"node-role"))
+}
+
+/// Per-process OS-CSPRNG default operator-admin secret (strictly distinct from [`default_node_auth_secret`]).
+pub fn default_admin_auth_secret() -> [u8; 32] {
+    if let Ok(env_val) = std::env::var("ZULUFS_ADMIN_AUTH_TOKEN")
+        && let Ok(parsed) = secret_from_token_str(&env_val)
+    {
+        return parsed;
+    }
+    static ADMIN_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    *ADMIN_SECRET.get_or_init(|| generate_csprng_secret(b"operator-admin-role"))
+}
+
+/// Optional break-glass secret from `ZULUFS_BREAK_GLASS_TOKEN` (`None` by default so destructive
+/// `--force` drain is closed by default until explicitly provisioned!).
+pub fn default_break_glass_auth_secret() -> Option<[u8; 32]> {
+    std::env::var("ZULUFS_BREAK_GLASS_TOKEN")
+        .ok()
+        .and_then(|val| secret_from_token_str(&val).ok())
+}

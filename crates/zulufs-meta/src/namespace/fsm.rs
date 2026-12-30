@@ -1036,8 +1036,9 @@ impl NamespaceFsm {
                             expected_old_parent: rec.observed_parent.or(Some(rec.src_parent)),
                             src_parent: Some(rec.src_parent),
                             observed_parent_gen: rec.observed_parent_gen,
-                            lock_intent_id: (rec.src_parent != rec.dst_parent)
-                                .then_some(rec.intent_id),
+                            lock_intent_id: (rec.src_parent != rec.dst_parent
+                                || !rec.locked_dirs.is_empty())
+                            .then_some(rec.intent_id),
                             dir_lock_expires_at_ms: None,
                         },
                     )?;
@@ -1567,6 +1568,16 @@ impl NamespaceFsm {
         {
             return Err(ZulufsError::Busy(
                 "directory has an unretired split intent".into(),
+            ));
+        }
+        if let Some(raw_lk) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"DL/", entry.inode_id))
+            .await?
+            && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+            && ts_ms < lk.expires_at_ms
+        {
+            return Err(ZulufsError::Busy(
+                "directory is locked by an active cross-shard rename".into(),
             ));
         }
         if let Some(ref d) = target_dm {

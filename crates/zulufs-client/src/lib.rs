@@ -664,6 +664,7 @@ impl ZulufsClient {
                 .await
                 .unwrap_or_else(|_| parent.home_shard());
             self.session.ensure_shard_lease(shard).await?;
+            self.session.check_pending_close_backpressure(shard).await?;
             match self
                 .router
                 .call_meta_shard(shard, RpcOpCode::NsCreate, true, &req)
@@ -755,6 +756,7 @@ impl ZulufsClient {
         let handle_id = self.session.alloc_handle_id();
         let shard = inode_id.home_shard();
         self.session.ensure_shard_lease(shard).await?;
+        self.session.check_pending_close_backpressure(shard).await?;
         let resp: OpenFileResp = self
             .router
             .call_meta_shard(
@@ -949,7 +951,8 @@ impl ZulufsClient {
                             && !SessionAgent::is_terminal_close_error(close_err)
                         {
                             self.session
-                                .enqueue_pending_close(close_req, used_pending_trim);
+                                .enqueue_pending_close_async(close_req, used_pending_trim)
+                                .await;
                         }
                     }
                     self.coherence
@@ -989,7 +992,9 @@ impl ZulufsClient {
             && let Err(ref err) = close_res
             && !SessionAgent::is_terminal_close_error(err)
         {
-            self.session.enqueue_pending_close(close_req, false);
+            self.session
+                .enqueue_pending_close_async(close_req, false)
+                .await;
         }
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
         if handle.writable {
@@ -3531,25 +3536,48 @@ impl ZulufsClient {
         self.router.refresh_shard_map().await
     }
 
-    pub async fn register_shard(
+    /// Registers a `NamespaceGroup` shard using explicit control-plane credentials
+    /// (`ClusterNode`, `OperatorAdmin`, or `BreakGlassAdmin`).
+    pub async fn register_shard_with_auth(
         &self,
         shard_id: HomeShardId,
         endpoints: Vec<String>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<()> {
-        let _: PlacementGetShardMapResp = self
+        let resp: PlacementGetShardMapResp = self
             .router
-            .call_meta(
+            .call_meta_authenticated(
                 true,
                 RpcOpCode::PlacementRegisterShard,
                 true,
+                role,
+                secret,
                 &PlacementRegisterShardReq {
                     shard_id,
                     endpoints,
                 },
             )
             .await?;
-        let _ = self.router.refresh_shard_map().await;
+        let _ = self.router.apply_shard_map(resp);
         Ok(())
+    }
+
+    /// Registers a `NamespaceGroup` shard using the in-process default `OperatorAdmin` secret;
+    /// clusters configured with custom secrets should use [`Self::register_shard_with_auth`].
+    pub async fn register_shard(
+        &self,
+        shard_id: HomeShardId,
+        endpoints: Vec<String>,
+    ) -> Result<()> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.register_shard_with_auth(
+            shard_id,
+            endpoints,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
     pub async fn get_dir_meta(&self, dir_ino: InodeId) -> Result<DirMeta> {

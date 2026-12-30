@@ -689,7 +689,8 @@ impl CheckpointWriter {
                 && !SessionAgent::is_terminal_close_error(close_err)
             {
                 self.session
-                    .enqueue_pending_close(close_req, used_pending_trim);
+                    .enqueue_pending_close_async(close_req, used_pending_trim)
+                    .await;
             }
         }
         self.session.release_inode_handle(self.inode_id, true);

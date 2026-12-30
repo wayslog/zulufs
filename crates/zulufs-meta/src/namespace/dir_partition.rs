@@ -1327,6 +1327,17 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
             "directory has an active partition installation in progress".into(),
         ));
     }
+    if req.dir_ino.home_shard() == fsm.config().home_shard
+        && let Some(raw_lk) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"DL/", req.dir_ino))
+            .await?
+        && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+        && ts_ms < lk.expires_at_ms
+    {
+        return Err(ZulufsError::Busy(
+            "directory is locked by an active cross-shard rename".into(),
+        ));
+    }
     if !req.expected_partitions.is_empty() {
         let self_shard = fsm.config().home_shard;
         let mut expected_self: Vec<DirectoryPartitionRange> = req
@@ -1897,6 +1908,157 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             batch.put(cfs.state_cf, &dkey, &[2u8]);
             batch.delete(cfs.state_cf, &auth_key);
             let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
+        CrossShardRenameAction::ReattachDirLink {
+            intent_id,
+            lock_intent_id,
+            dst_parent,
+            dst_name,
+            entry,
+            dir_lock_expires_at_ms,
+        } => {
+            validate_name(&dst_name)?;
+            let lkey = link_dedup_key(intent_id);
+            if let Some(existing_state) = kv.get(cfs.state_cf, &lkey).await? {
+                if existing_state.as_ref() == [1u8] {
+                    let resp = CrossShardRenameCommitResp { overwritten: None };
+                    return zulufs_common::encode_compact(&resp);
+                }
+                if existing_state.as_ref() == [2u8] {
+                    return Err(ZulufsError::StaleHandle(
+                        "cross-shard directory reattach intent expired and aborted".into(),
+                    ));
+                }
+            }
+            let self_shard = fsm.config().home_shard;
+            let mut dst_dm = fsm
+                .load_existing_parent_dir_meta(kv, cfs, dst_parent)
+                .await?;
+            let h16 = dir_name_hash16(dst_name.as_bytes());
+            validate_partition_writable(self_shard, &dst_dm, h16, ts_ms)?;
+            if ts_ms >= dir_lock_expires_at_ms {
+                return Err(ZulufsError::Busy(
+                    "cross-shard directory rename lock lease expired before ReattachDirLink commit"
+                        .into(),
+                ));
+            }
+            for ino in [dst_parent, entry.inode_id] {
+                if ino == InodeId::ROOT || ino.home_shard() != self_shard {
+                    continue;
+                }
+                let key = encode_ino_key3(b"DL/", ino);
+                let valid = match kv.get(cfs.state_cf, &key).await? {
+                    Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                        .is_ok_and(|lk| lk.intent_id == lock_intent_id && ts_ms < lk.expires_at_ms),
+                    None => false,
+                };
+                if !valid {
+                    return Err(ZulufsError::Busy(format!(
+                        "ReattachDirLink rename lock for {ino:?} intent {lock_intent_id} is missing, expired, or held by another intent"
+                    )));
+                }
+            }
+            if kv
+                .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())
+                .await?
+                .is_some()
+            {
+                return Err(ZulufsError::AlreadyExists(dst_name));
+            }
+            dst_dm.local_dentry_count = dst_dm.local_dentry_count.saturating_add(1);
+            let new_entry = zulufs_common::DirEntry {
+                inode_id: entry.inode_id,
+                file_type: entry.file_type,
+                name: bytes::Bytes::from(dst_name.clone()),
+            };
+            fsm.stage_dentry(cfs, batch, dst_parent, &dst_name, &new_entry);
+            fsm.stage_dir_meta(cfs, batch, dst_parent, &dst_dm)?;
+            if dst_parent.home_shard() == self_shard
+                && let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await?
+            {
+                if entry.file_type == FileType::Directory {
+                    pattr.nlink = pattr.nlink.saturating_add(1);
+                }
+                pattr.mtime_ns = now_ns;
+                pattr.ctime_ns = now_ns;
+                fsm.stage_inode(cfs, batch, &pattr)?;
+            }
+            batch.put(cfs.state_cf, &lkey, &[1u8]);
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
+        CrossShardRenameAction::RevertDirDst {
+            intent_id,
+            lock_intent_id,
+            src_parent,
+            src_name,
+            expected_inode,
+            dir_lock_expires_at_ms,
+        } => {
+            validate_name(&src_name)?;
+            let dkey = rename_dedup_key(true, intent_id);
+            if let Some(existing_state) = kv.get(cfs.state_cf, &dkey).await? {
+                if existing_state.as_ref() == [2u8] {
+                    return Err(ZulufsError::StaleHandle(
+                        "cross-shard directory revert intent fenced by prior abort".into(),
+                    ));
+                }
+                let resp = CrossShardRenameCommitResp { overwritten: None };
+                return zulufs_common::encode_compact(&resp);
+            }
+            let self_shard = fsm.config().home_shard;
+            let mut sdm = fsm
+                .load_existing_parent_dir_meta(kv, cfs, src_parent)
+                .await?;
+            let h16 = dir_name_hash16(src_name.as_bytes());
+            validate_partition_writable(self_shard, &sdm, h16, ts_ms)?;
+            if ts_ms >= dir_lock_expires_at_ms {
+                return Err(ZulufsError::Busy(
+                    "cross-shard directory rename lock lease expired before RevertDirDst commit"
+                        .into(),
+                ));
+            }
+            for ino in [src_parent, expected_inode] {
+                if ino == InodeId::ROOT || ino.home_shard() != self_shard {
+                    continue;
+                }
+                let key = encode_ino_key3(b"DL/", ino);
+                let valid = match kv.get(cfs.state_cf, &key).await? {
+                    Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                        .is_ok_and(|lk| lk.intent_id == lock_intent_id && ts_ms < lk.expires_at_ms),
+                    None => false,
+                };
+                if !valid {
+                    return Err(ZulufsError::Busy(format!(
+                        "RevertDirDst rename lock for {ino:?} intent {lock_intent_id} is missing, expired, or held by another intent"
+                    )));
+                }
+            }
+            let overwritten = if let Some(cur) = kv
+                .get_dentry(cfs.dir_cf, src_parent, h16, src_name.as_bytes())
+                .await?
+                && cur.inode_id == expected_inode
+            {
+                fsm.stage_delete_dentry(cfs, batch, src_parent, &src_name);
+                sdm.local_dentry_count = sdm.local_dentry_count.saturating_sub(1);
+                fsm.stage_dir_meta(cfs, batch, src_parent, &sdm)?;
+                if src_parent.home_shard() == self_shard
+                    && let Some(mut sattr) = fsm.load_inode(kv, cfs, src_parent).await?
+                {
+                    if cur.file_type == FileType::Directory {
+                        sattr.nlink = sattr.nlink.saturating_sub(1).max(2);
+                    }
+                    sattr.mtime_ns = now_ns;
+                    sattr.ctime_ns = now_ns;
+                    fsm.stage_inode(cfs, batch, &sattr)?;
+                }
+                Some(cur)
+            } else {
+                None
+            };
+            mark_rename_dedup_done(cfs, batch, true, intent_id);
+            let resp = CrossShardRenameCommitResp { overwritten };
             zulufs_common::encode_compact(&resp)
         }
     }

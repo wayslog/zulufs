@@ -4,18 +4,32 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zulufs_common::{CHUNK_SIZE_BYTES, Result, SliceId, ZulufsError};
+use zulufs_common::{CHUNK_SIZE_BYTES, RackId, Result, SliceId, TargetId, ZulufsError};
 use zulufs_storage::{IoDriverMode, SliceStats, StorageTarget, StorageTargetConfig};
+
+use crate::cluster_admin::{apply_drive_capacity_to_config, probe_filesystem_total_bytes};
 
 const TARGET_MANIFEST_FILE: &str = "zulufs_target_manifest.json";
 
-/// Lightweight persisted manifest written by `zulufs-storage init` so `inspect` reopens with
-/// matching slice/worker geometry.
+/// Lightweight persisted manifest written by `zulufs-storage init` so `inspect` and `serve` reopen
+/// with matching slice/worker geometry, capacity override, and failure-domain rack assignment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TargetManifest {
     virtual_slices: u8,
     workers: usize,
     slabs_per_segment: u32,
+    #[serde(default)]
+    total_drive_bytes: Option<u64>,
+    #[serde(default)]
+    rack_id: Option<u16>,
+}
+
+/// Optional capacity and failure-domain overrides for [`init_storage_target_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct StorageInitOptions {
+    pub workers: usize,
+    pub capacity_bytes: Option<u64>,
+    pub rack_id: Option<u16>,
 }
 
 /// Serializable report returned by [`init_storage_target`] and [`inspect_storage_target`].
@@ -45,8 +59,8 @@ pub struct StorageInspectReport {
     pub slices: Vec<SliceStats>,
 }
 
-/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, verifies bitmaps, and
-/// returns its structured telemetry report using the platform default [`IoDriverMode::Auto`].
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` using `libc::statvfs`
+/// physical filesystem capacity probing and platform default [`IoDriverMode::Auto`].
 pub async fn init_storage_target(data_dir: &Path, workers: usize) -> Result<StorageInspectReport> {
     init_storage_target_with_io_mode(data_dir, workers, IoDriverMode::Auto).await
 }
@@ -58,17 +72,54 @@ pub async fn init_storage_target_with_io_mode(
     workers: usize,
     io_driver_mode: IoDriverMode,
 ) -> Result<StorageInspectReport> {
-    let cfg = StorageTargetConfig {
-        workers,
+    init_storage_target_with_options_and_io_mode(
+        data_dir,
+        StorageInitOptions {
+            workers,
+            capacity_bytes: None,
+            rack_id: None,
+        },
+        io_driver_mode,
+    )
+    .await
+}
+
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` with explicit
+/// [`StorageInitOptions`] (`--capacity-bytes` override or `statvfs` auto-detection + `--rack-id`)
+/// using [`IoDriverMode::Auto`].
+pub async fn init_storage_target_with_options(
+    data_dir: &Path,
+    opts: StorageInitOptions,
+) -> Result<StorageInspectReport> {
+    init_storage_target_with_options_and_io_mode(data_dir, opts, IoDriverMode::Auto).await
+}
+
+/// Initializes a per-drive `StorageTarget<RocksDbEngine>` at `data_dir` combining explicit
+/// [`StorageInitOptions`] and [`IoDriverMode`].
+pub async fn init_storage_target_with_options_and_io_mode(
+    data_dir: &Path,
+    opts: StorageInitOptions,
+    io_driver_mode: IoDriverMode,
+) -> Result<StorageInspectReport> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut cfg = StorageTargetConfig {
+        workers: opts.workers,
         io_driver_mode,
         ..StorageTargetConfig::production(data_dir)
     };
+    let drive_bytes = match opts.capacity_bytes {
+        Some(b) => b,
+        None => probe_filesystem_total_bytes(data_dir)?,
+    };
+    apply_drive_capacity_to_config(&mut cfg, drive_bytes)?;
     cfg.validate()?;
-    std::fs::create_dir_all(data_dir)?;
+
     let manifest = TargetManifest {
         virtual_slices: cfg.virtual_slices,
         workers: cfg.workers,
         slabs_per_segment: cfg.slabs_per_segment,
+        total_drive_bytes: Some(cfg.total_drive_bytes),
+        rack_id: opts.rack_id,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| ZulufsError::Codec(format!("encode target manifest: {e}")))?;
@@ -76,6 +127,47 @@ pub async fn init_storage_target_with_io_mode(
 
     let target = StorageTarget::open_rocksdb(cfg).await?;
     collect_inspect_report(&target).await
+}
+
+/// Builds a [`StorageTargetConfig`] and resolved optional [`RackId`] for `zulufs-storage serve`,
+/// honoring CLI `--capacity-bytes` / `--rack-id` / `--workers` overrides, persisted `TargetManifest`
+/// values, or live `libc::statvfs` filesystem probing.
+pub fn build_storage_serve_config(
+    data_dir: &Path,
+    target_id: TargetId,
+    workers_override: Option<usize>,
+    capacity_override: Option<u64>,
+    rack_override: Option<u16>,
+) -> Result<(StorageTargetConfig, Option<RackId>)> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut cfg = StorageTargetConfig::production(data_dir);
+    cfg.target_id = target_id;
+
+    let mut manifest_workers = None;
+    let mut manifest_bytes = None;
+    let mut manifest_rack = None;
+    let manifest_path = data_dir.join(TARGET_MANIFEST_FILE);
+    if manifest_path.exists() {
+        let raw = std::fs::read(&manifest_path)?;
+        let manifest: TargetManifest = serde_json::from_slice(&raw)
+            .map_err(|e| ZulufsError::Codec(format!("decode target manifest: {e}")))?;
+        cfg.virtual_slices = manifest.virtual_slices;
+        cfg.slabs_per_segment = manifest.slabs_per_segment;
+        manifest_workers = Some(manifest.workers);
+        manifest_bytes = manifest.total_drive_bytes;
+        manifest_rack = manifest.rack_id;
+    }
+    cfg.workers = workers_override.or(manifest_workers).unwrap_or(4);
+
+    let drive_bytes = match capacity_override.or(manifest_bytes) {
+        Some(b) => b,
+        None => probe_filesystem_total_bytes(data_dir)?,
+    };
+    apply_drive_capacity_to_config(&mut cfg, drive_bytes)?;
+    cfg.validate()?;
+
+    let rack = rack_override.or(manifest_rack).map(RackId);
+    Ok((cfg, rack))
 }
 
 /// Opens an existing per-drive `StorageTarget<RocksDbEngine>` at `data_dir`, runs online bitmap
@@ -98,6 +190,7 @@ pub async fn inspect_storage_target_with_io_mode(
     }
     let mut cfg = StorageTargetConfig::production(data_dir);
     cfg.io_driver_mode = io_driver_mode;
+    let mut manifest_bytes = None;
     let manifest_path = data_dir.join(TARGET_MANIFEST_FILE);
     if manifest_path.exists() {
         let raw = std::fs::read(&manifest_path)?;
@@ -106,7 +199,14 @@ pub async fn inspect_storage_target_with_io_mode(
         cfg.virtual_slices = manifest.virtual_slices;
         cfg.workers = manifest.workers;
         cfg.slabs_per_segment = manifest.slabs_per_segment;
+        manifest_bytes = manifest.total_drive_bytes;
     }
+    let drive_bytes = match manifest_bytes {
+        Some(b) => b,
+        None => probe_filesystem_total_bytes(data_dir)?,
+    };
+    apply_drive_capacity_to_config(&mut cfg, drive_bytes)?;
+
     let target = StorageTarget::open_rocksdb(cfg).await?;
     collect_inspect_report(&target).await
 }

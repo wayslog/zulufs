@@ -923,3 +923,118 @@ proptest! {
         let _ = decode_compact::<WireRpcError>(&raw);
     }
 }
+
+#[test]
+fn enroll_target_and_storage_fence_chain_read_compact_codec_roundtrips() {
+    use zulufs_common::{
+        EnrollTargetReq, EnrollTargetResp, RpcOpCode, StorageFenceChainReadReq,
+        StorageFenceChainReadResp,
+    };
+
+    assert_eq!(
+        RpcOpCode::from_u16(0x0225),
+        Some(RpcOpCode::PlacementEnrollTarget)
+    );
+    assert_eq!(
+        RpcOpCode::from_u16(0x0531),
+        Some(RpcOpCode::StorageFenceChainRead)
+    );
+
+    let enroll_req = EnrollTargetReq {
+        target_id: TargetId(7),
+        host_id: HostId(7),
+        rack_id: RackId(3),
+        endpoint: "10.0.3.7:9101".into(),
+    };
+    let enroll_req_dec: EnrollTargetReq =
+        decode_compact(&encode_compact(&enroll_req).unwrap()).unwrap();
+    assert_eq!(enroll_req_dec, enroll_req);
+
+    let enroll_resp = EnrollTargetResp {
+        enrolled_count: 4,
+        table_epoch: 12,
+    };
+    let enroll_resp_dec: EnrollTargetResp =
+        decode_compact(&encode_compact(&enroll_resp).unwrap()).unwrap();
+    assert_eq!(enroll_resp_dec, enroll_resp);
+
+    let fence_req = StorageFenceChainReadReq {
+        chain_id: ChainId(2),
+        target_id: TargetId(3),
+        expected_boot_instance_id: 103,
+        fence_up_to_epoch: ChainEpoch(9),
+        revoke_target_lease: true,
+    };
+    let fence_req_dec: StorageFenceChainReadReq =
+        decode_compact(&encode_compact(&fence_req).unwrap()).unwrap();
+    assert_eq!(fence_req_dec, fence_req);
+
+    let fence_resp = StorageFenceChainReadResp {
+        target_id: TargetId(3),
+        boot_instance_id: 103,
+        fenced_up_to_epoch: ChainEpoch(9),
+    };
+    let fence_resp_dec: StorageFenceChainReadResp =
+        decode_compact(&encode_compact(&fence_resp).unwrap()).unwrap();
+    assert_eq!(fence_resp_dec, fence_resp);
+
+    assert_eq!(
+        RpcOpCode::from_u16(0x0226),
+        Some(RpcOpCode::PlacementVerifyRetirementFence)
+    );
+    let ver_req = zulufs_common::VerifyRetirementFenceReq {
+        chain_id: ChainId(2),
+        target_id: TargetId(3),
+        boot_instance_id: 103,
+    };
+    let ver_req_dec: zulufs_common::VerifyRetirementFenceReq =
+        decode_compact(&encode_compact(&ver_req).unwrap()).unwrap();
+    assert_eq!(ver_req_dec, ver_req);
+
+    let ver_resp = zulufs_common::VerifyRetirementFenceResp {
+        authorized: true,
+        fenced_up_to_epoch: ChainEpoch(9),
+        revoke_target_lease: false,
+    };
+    let ver_resp_dec: zulufs_common::VerifyRetirementFenceResp =
+        decode_compact(&encode_compact(&ver_resp).unwrap()).unwrap();
+    assert_eq!(ver_resp_dec, ver_resp);
+
+    let cap_fail = zulufs_common::CapacityFailedHealReport {
+        chain_id: ChainId(3),
+        required_bytes: 512 * 1024 * 1024,
+    };
+    let cap_fail_dec: zulufs_common::CapacityFailedHealReport =
+        decode_compact(&encode_compact(&cap_fail).unwrap()).unwrap();
+    assert_eq!(cap_fail_dec, cap_fail);
+
+    let poll_req = zulufs_common::PollHealingTasksReq {
+        target_id: TargetId(4),
+        boot_instance_id: 77,
+        progress_reports: vec![zulufs_common::CatchUpProgressReport {
+            chain_id: ChainId(3),
+            progress_pct: 12,
+            remaining_bytes: 256 * 1024 * 1024,
+        }],
+        purged_chains: vec![ChainId(1)],
+        delta_reports: vec![zulufs_common::CatchUpDeltaReport {
+            chain_id: ChainId(2),
+            delta_bytes: 64 * 1024 * 1024,
+        }],
+        capacity_failed_chains: vec![cap_fail],
+    };
+    let poll_req_dec: zulufs_common::PollHealingTasksReq =
+        decode_compact(&encode_compact(&poll_req).unwrap()).unwrap();
+    assert_eq!(poll_req_dec, poll_req);
+
+    let scrub_req = zulufs_common::StorageTriggerScrubReq {
+        target_id: TargetId(4),
+        boot_instance_id: 901,
+        endpoint: "10.0.4.4:9101".into(),
+        nonce: [7u8; 16],
+        throttle_per_chunk_ms: 5,
+    };
+    let scrub_req_dec: zulufs_common::StorageTriggerScrubReq =
+        decode_compact(&encode_compact(&scrub_req).unwrap()).unwrap();
+    assert_eq!(scrub_req_dec, scrub_req);
+}

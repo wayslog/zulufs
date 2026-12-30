@@ -92,6 +92,13 @@ pub trait GroupFsm<K: KvEngine + DirIndexStore>: Send + Sync + 'static {
         kv: &K,
         cfs: GroupCfHandles,
     ) -> impl std::future::Future<Output = ZResult<()>> + Send;
+
+    /// Returns `true` when the most recent `apply_command` returned `MetaRaftResponse::Err(_)`
+    /// yet intentionally staged durable side-effects (e.g., consuming a control-plane auth nonce)
+    /// that must be committed into `batch` and finalized via `post_commit()`.
+    fn has_staged_commit_on_err(&self) -> bool {
+        false
+    }
 }
 
 fn sm_io_err<E: std::fmt::Display>(verb: ErrorVerb, err: E) -> StorageError<u64> {
@@ -222,8 +229,9 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
 
             let resp = match entry.payload {
                 EntryPayload::Blank => MetaRaftResponse::Ok(Vec::new()),
-                EntryPayload::Membership(mem) => {
-                    next_applied.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                EntryPayload::Membership(ref mem) => {
+                    next_applied.last_membership =
+                        StoredMembership::new(Some(entry.log_id), mem.clone());
                     MetaRaftResponse::Ok(Vec::new())
                 }
                 EntryPayload::Normal(ref req) => {
@@ -236,8 +244,12 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
             let encoded_sys = zulufs_common::encode_compact(&next_applied)
                 .map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
             // On application-level Err(_), discard any partially staged mutations from `batch`
-            // and commit ONLY `X/sys` so failed Raft commands can never persist half-applied state!
-            let commit_batch = if matches!(resp, MetaRaftResponse::Err(_)) {
+            // and commit ONLY `X/sys` UNLESS the FSM explicitly staged durable side-effects
+            // (e.g., recording a consumed control-plane auth nonce).
+            let persist_fsm_state = matches!(resp, MetaRaftResponse::Ok(_))
+                || (matches!(entry.payload, EntryPayload::Normal(_))
+                    && self.fsm.has_staged_commit_on_err());
+            let commit_batch = if !persist_fsm_state {
                 drop(batch);
                 let mut clean_batch = self.kv.write_batch();
                 clean_batch.put(self.cfs.state_cf, KEY_APPLIED_SYS_STATE, &encoded_sys);
@@ -253,7 +265,7 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
                 .await
                 .map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
             *self.applied.lock() = next_applied;
-            if matches!(resp, MetaRaftResponse::Ok(_)) {
+            if matches!(entry.payload, EntryPayload::Normal(_)) && persist_fsm_state {
                 self.fsm.post_commit();
             }
             responses.push(resp);

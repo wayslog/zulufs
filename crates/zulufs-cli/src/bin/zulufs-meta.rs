@@ -12,10 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use zulufs_cli::init_cli_tracing;
-use zulufs_common::{HomeShardId, PlacementRegisterShardReq};
+use zulufs_cli::{
+    AdminRpcAuth, init_cli_tracing, load_optional_secret_token_from_file_or_env,
+    load_secret_token_from_file_or_env, parse_enrolled_target_spec, run_target_enroll_with_auth,
+    wait_for_shutdown_signal,
+};
+use zulufs_common::{ControlAuthRole, HomeShardId, PlacementRegisterShardReq};
 use zulufs_kv::{RocksDbConfig, RocksDbEngine};
-use zulufs_meta::{MetaServer, MetaServerConfig, NamespaceConfig};
+use zulufs_meta::{MetaAuthConfig, MetaServer, MetaServerConfig, NamespaceConfig};
 use zulufs_transport::EndpointAddr;
 
 #[derive(Debug, Parser)]
@@ -57,6 +61,26 @@ struct MetaCli {
     /// Bootstrap Raft cluster membership (and root `/` directory when hosting shard `0`) on startup.
     #[arg(long, default_value_t = false)]
     bootstrap: bool,
+    /// Target number of distinct-host CRAQ chains formed per registered StorageTarget (`>= 1`).
+    #[arg(long, default_value_t = 1)]
+    chains_per_target: usize,
+    /// Path to file containing the 256-bit cluster node authentication token (or set `ZULUFS_NODE_AUTH_TOKEN`).
+    #[arg(long)]
+    node_token_file: Option<PathBuf>,
+    /// Path to file containing the distinct 256-bit operator admin token (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
+    /// Optional path to file containing the protected break-glass admin token required for `--force` drain
+    /// (disabled by default unless provided or `ZULUFS_BREAK_GLASS_TOKEN` is set).
+    #[arg(long)]
+    break_glass_token_file: Option<PathBuf>,
+    /// Require every StorageTarget to be pre-enrolled (`zulufs target enroll` or `--enrolled-targets`)
+    /// before admission and automatic chain expansion (defaults to `true`).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    require_target_enrollment: bool,
+    /// Comma-separated initial target enrollment specs (`TID@HID:RID=HOST:PORT,...`) committed on bootstrap.
+    #[arg(long, value_delimiter = ',')]
+    enrolled_targets: Vec<String>,
 }
 
 fn resolve_self_advertised_addr(raw_peers: &[String], self_node_id: u64) -> Option<String> {
@@ -178,6 +202,49 @@ async fn main() -> ExitCode {
         true
     };
 
+    let node_secret = match load_secret_token_from_file_or_env(
+        args.node_token_file.as_deref(),
+        "ZULUFS_NODE_AUTH_TOKEN",
+        "cluster node (--node-token-file)",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zulufs-meta authentication configuration error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let admin_secret = match load_secret_token_from_file_or_env(
+        args.admin_token_file.as_deref(),
+        "ZULUFS_ADMIN_AUTH_TOKEN",
+        "operator admin (--admin-token-file)",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zulufs-meta authentication configuration error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let break_glass_secret = match load_optional_secret_token_from_file_or_env(
+        args.break_glass_token_file.as_deref(),
+        "ZULUFS_BREAK_GLASS_TOKEN",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zulufs-meta break-glass token error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut parsed_enrollments = Vec::with_capacity(args.enrolled_targets.len());
+    for spec in &args.enrolled_targets {
+        match parse_enrolled_target_spec(spec) {
+            Ok(req) => parsed_enrollments.push(req),
+            Err(e) => {
+                eprintln!("zulufs-meta invalid --enrolled-targets entry: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let kv = match RocksDbEngine::open(&args.data_dir, RocksDbConfig::default()) {
         Ok(db) => Arc::new(db),
         Err(e) => {
@@ -192,15 +259,22 @@ async fn main() -> ExitCode {
         trash_retention_ms: args.trash_hours.saturating_mul(3_600_000),
         ..NamespaceConfig::default()
     };
-    let cfg = MetaServerConfig {
+    let mut cfg = MetaServerConfig {
         node_id: args.node_id,
         bind_addr: args.listen,
         namespace: ns_cfg,
         shards: shard_ids.clone(),
         host_placement,
         placement_endpoints,
+        auth: MetaAuthConfig {
+            node_secret,
+            admin_secret,
+            break_glass_secret,
+        },
         ..MetaServerConfig::default()
     };
+    cfg.placement.chains_per_target = args.chains_per_target.max(1);
+    cfg.placement.require_target_enrollment = args.require_target_enrollment;
     let server = match MetaServer::start(cfg, kv).await {
         Ok(s) => s,
         Err(e) => {
@@ -209,6 +283,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    let mut cluster_eps = vec![server.endpoint().clone()];
     if args.bootstrap {
         let mut members = BTreeMap::new();
         if args.peers.is_empty() {
@@ -229,7 +304,11 @@ async fn main() -> ExitCode {
                     server.shutdown().await;
                     return ExitCode::FAILURE;
                 };
-                members.insert(id, EndpointAddr::from(addr));
+                let ep = EndpointAddr::from(addr);
+                if !cluster_eps.contains(&ep) {
+                    cluster_eps.push(ep.clone());
+                }
+                members.insert(id, ep);
             }
         }
         let member_eps: Vec<String> = members.values().map(|e| e.as_str().to_owned()).collect();
@@ -344,6 +423,21 @@ async fn main() -> ExitCode {
         }
     }
 
+    if !parsed_enrollments.is_empty() {
+        let admin_auth = AdminRpcAuth {
+            role: ControlAuthRole::OperatorAdmin,
+            secret: admin_secret,
+        };
+        for req in parsed_enrollments {
+            if let Err(e) = run_target_enroll_with_auth(cluster_eps.clone(), req, admin_auth).await
+            {
+                eprintln!("zulufs-meta initial target enrollment failed: {e}");
+                server.shutdown().await;
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     tracing::info!(
         node_id = args.node_id,
         endpoint = %server.endpoint(),
@@ -353,7 +447,7 @@ async fn main() -> ExitCode {
         split_threshold = args.split_threshold,
         "zulufs-meta daemon listening"
     );
-    let _ = tokio::signal::ctrl_c().await;
+    wait_for_shutdown_signal().await;
     server.shutdown().await;
     ExitCode::SUCCESS
 }

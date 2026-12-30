@@ -2,7 +2,7 @@
 //! `ExclusiveBuffered` `<= 64 KiB` write coalescing buffer, and `< 2 ms` `FlushWriteBuffer` /
 //! `< 5 ms` `RevokeWriteBuffer` callback listener (`ADR-0006`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,8 +25,12 @@ use crate::router_cache::RouterCache;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_PENDING_CLOSES_PER_HEARTBEAT: usize = 32;
-const MAX_PENDING_CLOSES: usize = 65_536;
+const MAX_PENDING_CLOSES_SATURATED_BATCH: usize = 256;
+const PENDING_CLOSE_RECONCILE_BUDGET: Duration = Duration::from_millis(250);
+const DEFAULT_PENDING_CLOSE_HIGH_WATER: usize = 65_536;
 const PENDING_CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+type PendingCloseKey = (HomeShardId, InodeId, u64);
 
 #[derive(Debug, Clone)]
 struct PendingClose {
@@ -84,16 +88,16 @@ pub struct SessionAgent {
     router: Arc<RouterCache>,
     lease: Mutex<LeaseClock>,
     inodes: Mutex<HashMap<InodeId, LocalInodeState>>,
-    /// Failed close RPCs retained for background reconciliation so server handles and unlinked
-    /// `OrphanInode`s never stay pinned after transient outages (`PR #29 Codex P2`).
-    pending_closes: Mutex<Vec<PendingClose>>,
+    /// Failed close RPCs retained unconditionally for background reconciliation so server handles
+    /// and unlinked `OrphanInode`s never stay pinned after transient outages (`PR #29 Codex P2`).
+    pending_closes: Mutex<BTreeMap<PendingCloseKey, PendingClose>>,
+    /// High-water mark at which new opens apply backpressure and reconciliation accelerates.
+    pending_close_high_water: usize,
     /// Shards with an active background pending-close reconciler task (at most 1 per shard).
     reconciling_shards: Mutex<HashSet<HomeShardId>>,
     /// Per-shard async mutex serializing background pending-close reconciliation against
     /// foreground `drain_pending_closes` so overlapping close RPCs are never sent concurrently.
     shard_reconcile_locks: Mutex<HashMap<HomeShardId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Number of pending close entries dropped due to `MAX_PENDING_CLOSES` overflow.
-    dropped_pending_closes: AtomicU64,
     /// Records `ClientRevokeWriteBuffer` callbacks that arrived before a concurrent first
     /// `create()`/`open()` finished inserting `LocalInodeState`, so buffering is never re-armed.
     pending_revocations: Mutex<HashSet<InodeId>>,
@@ -150,10 +154,10 @@ impl SessionAgent {
                 shard_anchors,
             }),
             inodes: Mutex::new(HashMap::new()),
-            pending_closes: Mutex::new(Vec::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_high_water: DEFAULT_PENDING_CLOSE_HIGH_WATER,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
-            dropped_pending_closes: AtomicU64::new(0),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -215,10 +219,10 @@ impl SessionAgent {
                 shard_anchors,
             }),
             inodes: Mutex::new(inodes),
-            pending_closes: Mutex::new(Vec::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_high_water: DEFAULT_PENDING_CLOSE_HIGH_WATER,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
-            dropped_pending_closes: AtomicU64::new(0),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -359,14 +363,14 @@ impl SessionAgent {
         self.send_heartbeat_to_shard(shard).await
     }
 
-    /// Enqueues a failed non-terminal close RPC for background reconciliation during heartbeats.
+    /// Enqueues a failed non-terminal close RPC unconditionally for background reconciliation.
+    /// When the queue exceeds `pending_close_high_water`, new opens apply backpressure while
+    /// existing close obligations are always retained so handles never leak permanently.
     pub fn enqueue_pending_close(&self, req: CloseFileReq, pending_trim: bool) {
         self.active_shards.lock().insert(req.inode_id.home_shard());
+        let key: PendingCloseKey = (req.inode_id.home_shard(), req.inode_id, req.handle_id);
         let mut q = self.pending_closes.lock();
-        if let Some(existing) = q
-            .iter_mut()
-            .find(|pc| pc.req.inode_id == req.inode_id && pc.req.handle_id == req.handle_id)
-        {
+        if let Some(existing) = q.get_mut(&key) {
             existing.pending_trim |= pending_trim;
             if existing.pending_trim {
                 existing.req.final_size = None;
@@ -379,28 +383,53 @@ impl SessionAgent {
                 .max(req.observed_truncate_seq);
             return;
         }
-        if q.len() >= MAX_PENDING_CLOSES {
-            self.dropped_pending_closes.fetch_add(1, Ordering::Release);
+        q.insert(key, PendingClose { req, pending_trim });
+        let len = q.len();
+        if len >= self.pending_close_high_water
+            && (len == self.pending_close_high_water || len.is_multiple_of(1024))
+        {
             tracing::warn!(
                 session_id = self.session_id,
-                inode_id = ?req.inode_id,
-                handle_id = req.handle_id,
-                max_pending_closes = MAX_PENDING_CLOSES,
-                "dropping pending close reconciliation entry because queue is full"
+                pending_closes = len,
+                high_water = self.pending_close_high_water,
+                "pending close reconciliation queue saturated; retaining obligation and applying open backpressure"
             );
-            return;
         }
-        q.push(PendingClose { req, pending_trim });
+    }
+
+    /// Async close-enqueue variant that attempts one bounded reconciliation pass when the queue
+    /// reaches `pending_close_high_water`, then unconditionally retains `req`.
+    pub async fn enqueue_pending_close_async(&self, req: CloseFileReq, pending_trim: bool) {
+        let shard = req.inode_id.home_shard();
+        let saturated = self.pending_closes.lock().len() >= self.pending_close_high_water;
+        if saturated && !self.paused.load(Ordering::Acquire) && !*self.shutdown_tx.borrow() {
+            let _ = self.reconcile_pending_closes_for_shard(shard).await;
+        }
+        self.enqueue_pending_close(req, pending_trim);
+    }
+
+    /// Applies backpressure to new `open()`/`create()` calls once `pending_closes` reaches
+    /// `pending_close_high_water`, attempting one bounded reconciliation pass before returning `Busy`.
+    pub async fn check_pending_close_backpressure(&self, shard: HomeShardId) -> Result<()> {
+        if self.pending_closes.lock().len() < self.pending_close_high_water {
+            return Ok(());
+        }
+        if !self.paused.load(Ordering::Acquire) && !*self.shutdown_tx.borrow() {
+            let _ = self.reconcile_pending_closes_for_shard(shard).await;
+        }
+        let len = self.pending_closes.lock().len();
+        if len >= self.pending_close_high_water {
+            return Err(ZulufsError::Busy(format!(
+                "pending close reconciliation queue saturated ({len} >= {}); retrying closes before opening new handles",
+                self.pending_close_high_water
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the number of close RPCs currently queued for background reconciliation.
     pub fn pending_close_count(&self) -> usize {
         self.pending_closes.lock().len()
-    }
-
-    /// Returns the cumulative number of pending close entries dropped due to queue overflow.
-    pub fn dropped_pending_close_count(&self) -> u64 {
-        self.dropped_pending_closes.load(Ordering::Acquire)
     }
 
     fn shard_reconcile_lock(&self, shard: HomeShardId) -> Arc<tokio::sync::Mutex<()>> {
@@ -432,17 +461,27 @@ impl SessionAgent {
         if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
             return 0;
         }
-        let batch: Vec<PendingClose> = {
+        let batch: Vec<(PendingCloseKey, PendingClose)> = {
             let q = self.pending_closes.lock();
-            q.iter()
-                .filter(|pc| pc.req.inode_id.home_shard() == shard)
-                .take(MAX_PENDING_CLOSES_PER_HEARTBEAT)
-                .cloned()
-                .collect()
+            let batch_limit = if q.len() >= self.pending_close_high_water {
+                MAX_PENDING_CLOSES_SATURATED_BATCH
+            } else {
+                MAX_PENDING_CLOSES_PER_HEARTBEAT
+            };
+            q.range(
+                (shard, InodeId::from_raw(0), 0)..=(shard, InodeId::from_raw(u64::MAX), u64::MAX),
+            )
+            .take(batch_limit)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
         };
+        let started = Instant::now();
         let mut reconciled = 0usize;
-        for pc in batch {
-            if self.paused.load(Ordering::Acquire) || *self.shutdown_tx.borrow() {
+        for (key, pc) in batch {
+            if self.paused.load(Ordering::Acquire)
+                || *self.shutdown_tx.borrow()
+                || (reconciled > 0 && started.elapsed() >= PENDING_CLOSE_RECONCILE_BUDGET)
+            {
                 break;
             }
             let rpc_fut = async {
@@ -480,17 +519,16 @@ impl SessionAgent {
                 Err(_) => break,
             };
             if should_remove {
-                let matches_sent = |item: &PendingClose| {
+                let mut q = self.pending_closes.lock();
+                let still_matches = q.get(&key).is_some_and(|item| {
                     item.req.inode_id == pc.req.inode_id
                         && item.req.handle_id == pc.req.handle_id
                         && item.pending_trim == pc.pending_trim
                         && item.req.final_size == pc.req.final_size
                         && item.req.observed_truncate_seq == pc.req.observed_truncate_seq
-                };
-                let mut q = self.pending_closes.lock();
-                let before = q.len();
-                q.retain(|item| !matches_sent(item));
-                if q.len() < before {
+                });
+                if still_matches {
+                    q.remove(&key);
                     reconciled += 1;
                 }
             }
@@ -505,8 +543,11 @@ impl SessionAgent {
         let has_pending = self
             .pending_closes
             .lock()
-            .iter()
-            .any(|pc| pc.req.inode_id.home_shard() == shard);
+            .range(
+                (shard, InodeId::from_raw(0), 0)..=(shard, InodeId::from_raw(u64::MAX), u64::MAX),
+            )
+            .next()
+            .is_some();
         if !has_pending {
             return;
         }
@@ -530,12 +571,6 @@ impl SessionAgent {
     /// Used by `MountUpgradeCoordinator` before Phase 2 cutover and snapshot export so no
     /// pending close is silently dropped across graceful handoff (`PR #29 Codex P2`).
     pub async fn drain_pending_closes(&self, timeout: Duration) -> Result<()> {
-        let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
-        if dropped > 0 {
-            return Err(ZulufsError::Busy(format!(
-                "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"
-            )));
-        }
         if self.pending_closes.lock().is_empty() {
             return Ok(());
         }
@@ -544,16 +579,9 @@ impl SessionAgent {
             let shards: Vec<HomeShardId> = {
                 let q = self.pending_closes.lock();
                 if q.is_empty() {
-                    let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
-                    if dropped > 0 {
-                        return Err(ZulufsError::Busy(format!(
-                            "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"
-                        )));
-                    }
                     return Ok(());
                 }
-                let set: HashSet<HomeShardId> =
-                    q.iter().map(|pc| pc.req.inode_id.home_shard()).collect();
+                let set: HashSet<HomeShardId> = q.keys().map(|&(sh, _, _)| sh).collect();
                 set.into_iter().collect()
             };
             let mut drained = 0usize;
@@ -571,12 +599,6 @@ impl SessionAgent {
             }
             let left = self.pending_closes.lock().len();
             if left == 0 {
-                let dropped = self.dropped_pending_closes.load(Ordering::Acquire);
-                if dropped > 0 {
-                    return Err(ZulufsError::Busy(format!(
-                        "cannot complete graceful handoff after {dropped} pending close(s) overflowed reconciliation queue"
-                    )));
-                }
                 return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -667,8 +689,8 @@ impl SessionAgent {
         }
         {
             let q = self.pending_closes.lock();
-            for pc in q.iter() {
-                target_shards.insert(pc.req.inode_id.home_shard());
+            for &(sh, _, _) in q.keys() {
+                target_shards.insert(sh);
             }
         }
         if target_shards.is_empty() {
@@ -907,10 +929,10 @@ mod tests {
                 shard_anchors: HashMap::new(),
             }),
             inodes: Mutex::new(HashMap::new()),
-            pending_closes: Mutex::new(Vec::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_high_water: 64,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
-            dropped_pending_closes: AtomicU64::new(0),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -923,6 +945,7 @@ mod tests {
         });
 
         let ino = InodeId::new(HomeShardId(0), 100).unwrap();
+        let key7 = (HomeShardId(0), ino, 7);
         agent.enqueue_pending_close(
             CloseFileReq {
                 inode_id: ino,
@@ -963,46 +986,133 @@ mod tests {
         assert_eq!(agent.pending_close_count(), 1);
         {
             let q = agent.pending_closes.lock();
-            assert!(q[0].pending_trim);
-            assert_eq!(q[0].req.observed_truncate_seq, 2);
-            assert_eq!(q[0].req.final_size, None);
+            let entry = q.get(&key7).expect("updated entry must remain queued");
+            assert!(entry.pending_trim);
+            assert_eq!(entry.req.observed_truncate_seq, 2);
+            assert_eq!(entry.req.final_size, None);
         }
 
-        // Verify queue overflow blocks graceful handoff drain cleanly.
-        {
-            let mut q = agent.pending_closes.lock();
-            q.clear();
-            for i in 0..MAX_PENDING_CLOSES {
-                q.push(PendingClose {
-                    req: CloseFileReq {
-                        inode_id: ino,
-                        session_id: 42,
-                        handle_id: 1_000 + i as u64,
-                        write: false,
-                        final_size: None,
-                        observed_truncate_seq: 0,
-                    },
-                    pending_trim: false,
-                });
+        // Verify queue overflow retains ALL obligations (never drops), applies open backpressure
+        // and blocks handoff while unreachable, then drains completely once the server responds.
+        let gate_open = Arc::new(AtomicBool::new(false));
+        struct GatedCloseServer {
+            gate_open: Arc<AtomicBool>,
+        }
+        impl RpcHandler for GatedCloseServer {
+            fn handle_rpc(
+                &self,
+                _ctx: RpcContext,
+                _payload: Bytes,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                Box::pin(async move {
+                    if !self.gate_open.load(Ordering::Acquire) {
+                        return Err(ZulufsError::TransportClosed("temporarily down".into()));
+                    }
+                    zulufs_common::encode_compact_bytes(&())
+                })
             }
         }
-        agent.enqueue_pending_close(
-            CloseFileReq {
-                inode_id: ino,
-                session_id: 42,
-                handle_id: 999_999,
-                write: false,
-                final_size: None,
-                observed_truncate_seq: 0,
-            },
-            false,
+        let gated_tcp = TcpTransport::new();
+        let gated_ep = gated_tcp
+            .bind_and_serve(
+                "127.0.0.1:0",
+                Arc::new(GatedCloseServer {
+                    gate_open: Arc::clone(&gate_open),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let gated_router = RouterCache::new(
+            DualModeTransport::tcp_only(
+                TcpTransport::new(),
+                zulufs_transport::DualModeConfig::default(),
+            ),
+            vec![gated_ep],
         );
-        assert_eq!(agent.dropped_pending_close_count(), 1);
-        let err = agent
+        let (sd2, _rx2) = tokio::sync::watch::channel(false);
+        let gated_agent = Arc::new(SessionAgent {
+            session_id: 43,
+            callback_tcp: TcpTransport::new(),
+            callback_endpoint: Mutex::new(EndpointAddr::from("127.0.0.1:0")),
+            router: gated_router,
+            lease: Mutex::new(LeaseClock {
+                origin: Instant::now(),
+                shard_anchors: HashMap::new(),
+            }),
+            inodes: Mutex::new(HashMap::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_high_water: 64,
+            reconciling_shards: Mutex::new(HashSet::new()),
+            shard_reconcile_locks: Mutex::new(HashMap::new()),
+            pending_revocations: Mutex::new(HashSet::new()),
+            inode_io_locks: Mutex::new(HashMap::new()),
+            flush_cb: Mutex::new(None),
+            heartbeat_seq: AtomicU64::new(1),
+            next_handle_id: AtomicU64::new(1),
+            callback_registered_shards: Mutex::new(HashSet::new()),
+            active_shards: Mutex::new(HashSet::new()),
+            paused: AtomicBool::new(false),
+            shutdown_tx: sd2,
+        });
+
+        for i in 0..64u64 {
+            gated_agent.enqueue_pending_close(
+                CloseFileReq {
+                    inode_id: ino,
+                    session_id: 43,
+                    handle_id: 1_000 + i,
+                    write: false,
+                    final_size: None,
+                    observed_truncate_seq: 0,
+                },
+                false,
+            );
+        }
+        // Entry #65 exceeds `pending_close_high_water` (64): must be retained, never dropped!
+        gated_agent
+            .enqueue_pending_close_async(
+                CloseFileReq {
+                    inode_id: ino,
+                    session_id: 43,
+                    handle_id: 999_999,
+                    write: false,
+                    final_size: None,
+                    observed_truncate_seq: 0,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(gated_agent.pending_close_count(), 65);
+        assert!(
+            matches!(
+                gated_agent
+                    .check_pending_close_backpressure(HomeShardId(0))
+                    .await,
+                Err(ZulufsError::Busy(_))
+            ),
+            "saturated unreachable pending close queue must apply Busy backpressure to new opens"
+        );
+        let err = gated_agent
             .drain_pending_closes(Duration::from_millis(50))
             .await
-            .expect_err("overflowed pending close queue must reject graceful handoff");
+            .expect_err("saturated unreconciled queue must block graceful handoff");
         assert!(matches!(err, ZulufsError::Busy(_)));
+
+        // Once the server recovers, all 65 entries (including #65!) drain cleanly and
+        // both backpressure and graceful handoff unblock.
+        gate_open.store(true, Ordering::Release);
+        gated_agent
+            .drain_pending_closes(Duration::from_secs(5))
+            .await
+            .expect("all 65 retained pending closes must reconcile cleanly once server recovers");
+        assert_eq!(gated_agent.pending_close_count(), 0);
+        gated_agent
+            .check_pending_close_backpressure(HomeShardId(0))
+            .await
+            .expect("backpressure must clear after draining");
+
+        gated_tcp.shutdown();
         srv_tcp.shutdown();
     }
 }
