@@ -3724,17 +3724,21 @@ impl ZulufsClient {
         self.router.get_or_fetch_dir_meta(dir_ino, true).await
     }
 
-    pub async fn pre_shard_dir(
+    pub async fn pre_shard_dir_with_auth(
         &self,
         dir_ino: InodeId,
         shard_ids: Vec<HomeShardId>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<DirMeta> {
         let resp: zulufs_common::GetDirMetaResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsPreShardDir,
                 true,
+                role,
+                secret,
                 &PreShardDirReq { dir_ino, shard_ids },
             )
             .await?;
@@ -3742,17 +3746,36 @@ impl ZulufsClient {
         Ok(resp.dir_meta)
     }
 
-    pub async fn split_dir_subrange(
+    pub async fn pre_shard_dir(
+        &self,
+        dir_ino: InodeId,
+        shard_ids: Vec<HomeShardId>,
+    ) -> Result<DirMeta> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.pre_shard_dir_with_auth(
+            dir_ino,
+            shard_ids,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn split_dir_subrange_with_auth(
         &self,
         dir_ino: InodeId,
         dest_shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<SplitDirSubrangeResp> {
         let resp: SplitDirSubrangeResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsSplitDirSubrange,
                 true,
+                role,
+                secret,
                 &SplitDirSubrangeReq {
                     dir_ino,
                     dest_shard,
@@ -3761,6 +3784,21 @@ impl ZulufsClient {
             .await?;
         self.router.invalidate_dir_meta(dir_ino);
         Ok(resp)
+    }
+
+    pub async fn split_dir_subrange(
+        &self,
+        dir_ino: InodeId,
+        dest_shard: HomeShardId,
+    ) -> Result<SplitDirSubrangeResp> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.split_dir_subrange_with_auth(
+            dir_ino,
+            dest_shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
     pub async fn set_dir_quota(

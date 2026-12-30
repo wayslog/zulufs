@@ -32749,3 +32749,434 @@ async fn cycle21_home_chunk_reservation_quota_reclaim_passes_full_requirement() 
 
     srv.shutdown().await;
 }
+
+/// Cycle 22 (`PRRT_kwDOWc4Yj87Kj6CK`):
+/// Verifies all four security controls on `NsPreShardDir` / `NsSplitDirSubrange`:
+/// - Part A: Rejects unauthenticated, `TargetNode`-signed, wrong-secret `OperatorAdmin`, and
+///   replayed requests over TCP; accepts valid custom `OperatorAdmin` secret with sealed response.
+/// - Part B: Rejects unregistered target shard (`HomeShardId(99)`) before Raft commit / outbox.
+/// - Part C: Coalesces adjacent duplicate ranges (`[1; 16]` -> 1 range) and rejects excessive
+///   non-contiguous duplicates (`[0, 1, 0, 1, 0, 1, 0, 1]`).
+/// - Part D: Enforces per-tenant (`quota_root_ino`) and global pending
+///   `InstallPreShardedPartition` outbox fan-out limits without starving unrelated tenants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_limits() {
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, ControlAuthRole, CrossShardOutboxItem, CrossShardOutboxOp,
+        DirMeta, GetDirMetaReq, HomeShardId, InodeId, MkdirReq, PlacementRegisterShardReq,
+        PreShardDirReq, RpcOpCode, SetDirQuotaReq, SplitDirSubrangeReq,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
+        current_wall_ms, open_authenticated_admin_response, seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_meta::MetaAuthConfig;
+    use zulufs_transport::TcpTransport;
+
+    let admin_secret = [0x4Au8; 32];
+    let wrong_secret = [0x5Bu8; 32];
+    let node_secret = [0x6Cu8; 32];
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        shards: vec![HomeShardId(0), HomeShardId(1)],
+        namespace: NamespaceConfig {
+            home_shard: HomeShardId(0),
+            session_grace_ms: 60_000,
+            split_threshold: 0,
+            trash_retention_ms: 0,
+        },
+        auth: MetaAuthConfig {
+            node_secret,
+            admin_secret,
+            break_glass_secret: None,
+        },
+        background_sweep_interval: Duration::from_secs(3_600),
+        ..MetaServerConfig::default()
+    };
+    let srv = MetaServer::start(cfg, Arc::new(MemoryEngine::new()))
+        .await
+        .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv.placement().is_leader()
+            && srv.namespace_shard(HomeShardId(0)).unwrap().is_leader()
+            && srv.namespace_shard(HomeShardId(1)).unwrap().is_leader()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+
+    let mk_dir = |name: &str, parent: InodeId| {
+        let s0 = Arc::clone(s0);
+        let name = name.to_owned();
+        async move {
+            s0.mkdir(MkdirReq {
+                parent,
+                name,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id
+        }
+    };
+
+    // --- Part A: TCP auth & replay protection ---
+    let d_auth = mk_dir("c22_auth", InodeId::ROOT).await;
+    let d_split_auth = mk_dir("c22_split_auth", InodeId::ROOT).await;
+    let tcp = TcpTransport::new();
+    let ep = srv.endpoint().clone();
+    let pre_req = PreShardDirReq {
+        dir_ino: d_auth,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    };
+    let pre_bytes = bytes::Bytes::from(zulufs_common::encode_compact(&pre_req).unwrap());
+    let split_req = SplitDirSubrangeReq {
+        dir_ino: d_split_auth,
+        dest_shard: HomeShardId(1),
+    };
+    let split_bytes = bytes::Bytes::from(zulufs_common::encode_compact(&split_req).unwrap());
+
+    let hdr_unauth = |op: RpcOpCode, id: u64| {
+        WireFrameHeader::new(
+            op as u16,
+            WIRE_FLAG_MUTATING,
+            id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0))
+    };
+    let hdr_auth = |op: RpcOpCode, id: u64| {
+        WireFrameHeader::new(
+            op as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0))
+    };
+
+    let rpc_timeout = Duration::from_secs(5);
+    // Unauthenticated NsPreShardDir & NsSplitDirSubrange must fail PermissionDenied.
+    let err1 = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_unauth(RpcOpCode::NsPreShardDir, 1),
+            pre_bytes.clone(),
+            rpc_timeout,
+        )
+        .await
+        .expect_err("unauthenticated NsPreShardDir must be rejected");
+    assert!(matches!(err1, ZulufsError::PermissionDenied(_)));
+    let err2 = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_unauth(RpcOpCode::NsSplitDirSubrange, 2),
+            split_bytes,
+            rpc_timeout,
+        )
+        .await
+        .expect_err("unauthenticated NsSplitDirSubrange must be rejected");
+    assert!(matches!(err2, ZulufsError::PermissionDenied(_)));
+
+    // TargetNode-signed and wrong-secret OperatorAdmin-signed NsPreShardDir must fail.
+    let target_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &admin_secret,
+        RpcOpCode::NsPreShardDir as u16,
+        current_wall_ms(),
+        [0x11; 16],
+        &pre_bytes,
+    ));
+    let err3 = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_auth(RpcOpCode::NsPreShardDir, 3),
+            target_env,
+            rpc_timeout,
+        )
+        .await
+        .expect_err("TargetNode role must be rejected on NsPreShardDir");
+    assert!(matches!(err3, ZulufsError::PermissionDenied(_)));
+
+    let wrong_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &wrong_secret,
+        RpcOpCode::NsPreShardDir as u16,
+        current_wall_ms(),
+        [0x22; 16],
+        &pre_bytes,
+    ));
+    let err4 = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_auth(RpcOpCode::NsPreShardDir, 4),
+            wrong_env,
+            rpc_timeout,
+        )
+        .await
+        .expect_err("wrong OperatorAdmin secret must be rejected on NsPreShardDir");
+    assert!(matches!(err4, ZulufsError::PermissionDenied(_)));
+
+    // Valid custom OperatorAdmin secret succeeds with sealed response; replay is rejected.
+    let good_nonce = [0x33; 16];
+    let good_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::NsPreShardDir as u16,
+        current_wall_ms(),
+        good_nonce,
+        &pre_bytes,
+    ));
+    let sealed_resp = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_auth(RpcOpCode::NsPreShardDir, 5),
+            good_env.clone(),
+            rpc_timeout,
+        )
+        .await
+        .expect("valid OperatorAdmin NsPreShardDir must succeed");
+    let (resp_node, inner_resp) = open_authenticated_admin_response(
+        &sealed_resp,
+        &admin_secret,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::NsPreShardDir as u16,
+        &good_nonce,
+    )
+    .expect("sealed admin response must verify");
+    assert_eq!(resp_node, 1);
+    let dm_auth: zulufs_common::GetDirMetaResp = zulufs_common::decode_compact(inner_resp).unwrap();
+    assert_eq!(dm_auth.dir_meta.partitions.len(), 2);
+
+    let replay_err = tcp
+        .call_rpc_frame(
+            &ep,
+            hdr_auth(RpcOpCode::NsPreShardDir, 6),
+            good_env,
+            rpc_timeout,
+        )
+        .await
+        .expect_err("replayed OperatorAdmin NsPreShardDir nonce must be rejected");
+    assert!(matches!(replay_err, ZulufsError::PermissionDenied(_)));
+
+    // --- Part B: Unregistered target shard rejected before commit/outbox ---
+    let d_unreg = mk_dir("c22_unreg", InodeId::ROOT).await;
+    let unreg_err = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: d_unreg,
+            shard_ids: vec![HomeShardId(0), HomeShardId(99)],
+        })
+        .await
+        .expect_err("unregistered shard 99 must be rejected");
+    assert!(matches!(unreg_err, ZulufsError::InvalidArgument(_)));
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: d_unreg })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .len(),
+        1
+    );
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, b"U/")
+            .await
+            .unwrap()
+            .is_empty(),
+        "unregistered target must not stage any outbox item"
+    );
+
+    // --- Part C: Adjacent coalescing & excessive duplicate rejection ---
+    let d_adj = mk_dir("c22_adj", InodeId::ROOT).await;
+    let adj_resp = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: d_adj,
+            shard_ids: vec![HomeShardId(1); 16],
+        })
+        .await
+        .expect("adjacent identical shards must coalesce cleanly");
+    assert_eq!(adj_resp.dir_meta.partitions.len(), 1);
+    assert_eq!(adj_resp.dir_meta.partitions[0].start_hash, 0);
+    assert_eq!(adj_resp.dir_meta.partitions[0].end_hash, u16::MAX);
+    assert_eq!(adj_resp.dir_meta.partitions[0].owner_shard, HomeShardId(1));
+
+    let d_alt = mk_dir("c22_alt", InodeId::ROOT).await;
+    let alt_err = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: d_alt,
+            shard_ids: vec![
+                HomeShardId(0),
+                HomeShardId(1),
+                HomeShardId(0),
+                HomeShardId(1),
+                HomeShardId(0),
+                HomeShardId(1),
+                HomeShardId(0),
+                HomeShardId(1),
+            ],
+        })
+        .await
+        .expect_err("more than 2 non-contiguous ranges per shard must be rejected");
+    assert!(matches!(alt_err, ZulufsError::InvalidArgument(_)));
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: d_alt })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .len(),
+        1
+    );
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, b"U/")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // --- Part D: Per-tenant & global pending outbox fan-out limits ---
+    s0.fsm().set_pre_shard_outbox_limits_for_test(2, 3);
+    let q_a = mk_dir("c22_qa", InodeId::ROOT).await;
+    let q_b = mk_dir("c22_qb", InodeId::ROOT).await;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_a,
+        max_bytes: 1_000_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_b,
+        max_bytes: 1_000_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let a1 = mk_dir("a1", q_a).await;
+    let a2 = mk_dir("a2", q_a).await;
+    let a3 = mk_dir("a3", q_a).await;
+    let b1 = mk_dir("b1", q_b).await;
+    let b2 = mk_dir("b2", q_b).await;
+
+    let orig_ep = srv.endpoint().as_str().to_owned();
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec!["127.0.0.1:1".to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let count_pending_preshard = || async {
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, b"U/")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| zulufs_common::decode_compact::<CrossShardOutboxItem>(v).ok())
+            .filter(|it| matches!(it.op, CrossShardOutboxOp::InstallPreShardedPartition { .. }))
+            .count()
+    };
+
+    for d in [a1, a2] {
+        let e = s0
+            .pre_shard_dir(PreShardDirReq {
+                dir_ino: d,
+                shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+            })
+            .await
+            .expect_err("offline shard 1 should leave pre-shard pending");
+        assert!(matches!(e, ZulufsError::TransportClosed(_)));
+    }
+    assert_eq!(count_pending_preshard().await, 2);
+
+    // Tenant A hits per-tenant limit (2).
+    let a3_err = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: a3,
+            shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+        })
+        .await
+        .expect_err("tenant A 3rd pending pre-shard must hit per-tenant limit");
+    assert!(matches!(a3_err, ZulufsError::Busy(_)));
+    assert_eq!(count_pending_preshard().await, 2);
+    let a3_dm: DirMeta = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: a3 })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert_eq!(a3_dm.partitions.len(), 1);
+
+    // Tenant B is NOT starved by Tenant A and reaches global limit (3).
+    let b1_err = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: b1,
+            shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+        })
+        .await
+        .expect_err("tenant B 1st pending pre-shard should stage up to global limit 3");
+    assert!(matches!(b1_err, ZulufsError::TransportClosed(_)));
+    assert_eq!(count_pending_preshard().await, 3);
+
+    // Global cap (3) rejects Tenant B's 2nd pending pre-shard.
+    let b2_err = s0
+        .pre_shard_dir(PreShardDirReq {
+            dir_ino: b2,
+            shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+        })
+        .await
+        .expect_err("global cap 3 must reject 4th pending pre-shard");
+    assert!(matches!(b2_err, ZulufsError::Busy(_)));
+    assert_eq!(count_pending_preshard().await, 3);
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: b2 })
+            .await
+            .unwrap()
+            .dir_meta
+            .partitions
+            .len(),
+        1
+    );
+
+    // Restoring Shard 1 and draining outbox unblocks a3 and b2 cleanly.
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![orig_ep],
+        })
+        .await
+        .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(count_pending_preshard().await, 0);
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: a3,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: b2,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    srv.shutdown().await;
+}

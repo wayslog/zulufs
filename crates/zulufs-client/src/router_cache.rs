@@ -581,6 +581,50 @@ impl RouterCache {
         }
     }
 
+    /// Calls a shard-routed `NamespaceGroup` RPC signed with a v2 nonce-bound `HMAC-SHA256`
+    /// control-plane authentication envelope (reusing one nonce across redirect retries).
+    pub async fn call_meta_shard_authenticated<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        shard: HomeShardId,
+        op: RpcOpCode,
+        mutating: bool,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+        req: &Req,
+    ) -> Result<Resp> {
+        let missing_non_zero_route = shard != HomeShardId(0) && {
+            let st = self.state.read();
+            !st.shard_routes.contains_key(&shard)
+        };
+        if missing_non_zero_route {
+            let _ = self.refresh_shard_map().await;
+        }
+        match self
+            .call_meta_inner(Some(shard), op, mutating, Some((role, secret)), req)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::EntryNotFound(msg)) if msg.contains("is not hosted on this") => {
+                let _ = self.refresh_shard_map().await;
+                self.call_meta_inner(Some(shard), op, mutating, Some((role, secret)), req)
+                    .await
+            }
+            Err(err @ ZulufsError::TransportClosed(_)) => {
+                let prev_routes = self.state.read().shard_routes.get(&shard).cloned();
+                if let Ok(fresh) = self.refresh_shard_map().await
+                    && fresh.get(&shard) != prev_routes.as_ref()
+                    && fresh.contains_key(&shard)
+                {
+                    return self
+                        .call_meta_inner(Some(shard), op, mutating, Some((role, secret)), req)
+                        .await;
+                }
+                Err(err)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     async fn call_meta_inner<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         target_shard: Option<HomeShardId>,

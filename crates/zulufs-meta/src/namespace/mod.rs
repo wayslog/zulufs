@@ -557,7 +557,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         m.running_state.is_ok() && m.current_leader == Some(m.id)
     }
 
-    fn not_leader_err(&self) -> ZulufsError {
+    pub(crate) fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
         let leader_id = m
             .running_state
@@ -5047,10 +5047,47 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         })
     }
 
+    async fn ensure_remote_shards_registered(
+        &self,
+        remote_shards: &std::collections::BTreeSet<zulufs_common::HomeShardId>,
+        op_label: &str,
+    ) -> zulufs_common::Result<()> {
+        if remote_shards.is_empty() {
+            return Ok(());
+        }
+        let mut routes = self.placement.resolve_shard_routes(None, false).await;
+        let missing_any =
+            |r: &std::collections::BTreeMap<zulufs_common::HomeShardId, Vec<String>>| {
+                remote_shards
+                    .iter()
+                    .any(|sh| !r.get(sh).is_some_and(|eps| !eps.is_empty()))
+            };
+        if missing_any(&routes) {
+            routes = self.placement.resolve_shard_routes(None, true).await;
+        }
+        for &sh in remote_shards {
+            if !routes.get(&sh).is_some_and(|eps| !eps.is_empty()) {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "{op_label} target shard {sh:?} is not registered in placement routes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn pre_shard_dir(
         &self,
         req: zulufs_common::PreShardDirReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let self_shard = self.fsm.config().home_shard;
+        let planned = dir_partition::build_and_validate_pre_shard_partitions(&req.shard_ids, 1)?;
+        let remote_targets: std::collections::BTreeSet<zulufs_common::HomeShardId> = planned
+            .iter()
+            .filter_map(|p| (p.owner_shard != self_shard).then_some(p.owner_shard))
+            .collect();
+        self.ensure_remote_shards_registered(&remote_targets, "pre-shard")
+            .await?;
         let dom_before_version = self
             .fetch_dir_owner_mode_any_shard(req.dir_ino)
             .await
@@ -5059,7 +5096,6 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .propose_internal(NamespaceCmd::PreShardDir(req.clone()))
             .await?;
         let dir_meta: DirMeta = zulufs_common::decode_compact(&raw)?;
-        let self_shard = self.fsm.config().home_shard;
         let mut remote_shards = std::collections::BTreeSet::new();
         for part in &dir_meta.partitions {
             if part.owner_shard != self_shard {
@@ -5195,6 +5231,32 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 "directory has an active partition installation in progress".into(),
             ));
         }
+        let now_ms = now_wall_ms();
+        if dm.deleting && now_ms < dm.freeze_lease_expires_ms {
+            return Err(ZulufsError::Busy(
+                "directory has an active deletion lease".into(),
+            ));
+        }
+        if dm.frozen_subrange.is_some() && now_ms < dm.freeze_lease_expires_ms {
+            let matches_dest = self
+                .kv
+                .get(self.cfs.state_cf, &encode_ino_key(b"W/", dir_ino))
+                .await?
+                .and_then(|raw| schema::decode_persisted_split_intent(&raw).ok())
+                .is_some_and(|intent| {
+                    intent.dir_ino == dir_ino
+                        && Some((intent.freeze_start, intent.freeze_end)) == dm.frozen_subrange
+                        && intent.dest_shard == dest_shard
+                });
+            if !matches_dest {
+                return Err(ZulufsError::Busy(
+                    "directory has an active freeze lease".into(),
+                ));
+            }
+        }
+        let dest_set = std::collections::BTreeSet::from([dest_shard]);
+        self.ensure_remote_shards_registered(&dest_set, "split_dir_subrange")
+            .await?;
         let owned = if let Some((s, e)) = specific_range {
             dm.partitions
                 .iter()

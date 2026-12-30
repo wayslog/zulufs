@@ -70,6 +70,60 @@ pub(crate) fn validate_partition_writable(
     Ok(())
 }
 
+pub(crate) const MAX_PRE_SHARD_RANGES_PER_SHARD: usize = 2;
+pub(crate) const MAX_PENDING_PRE_SHARD_OUTBOX_PER_TENANT: usize = 64;
+pub(crate) const MAX_PENDING_PRE_SHARD_OUTBOX_GLOBAL: usize = 256;
+
+/// Validates `shard_ids`, coalesces adjacent identical-shard ranges, and caps non-contiguous
+/// ranges per shard so pre-sharding cannot amplify outbox fan-out with duplicate entries.
+pub(crate) fn build_and_validate_pre_shard_partitions(
+    shard_ids: &[HomeShardId],
+    next_epoch: u64,
+) -> Result<Vec<DirectoryPartitionRange>> {
+    let k = shard_ids.len();
+    if k == 0 || !k.is_power_of_two() || k > 256 {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "pre-shard count {k} must be a power of two in 1..=256"
+        )));
+    }
+    let step = 65_536u32 / (k as u32);
+    let mut partitions: Vec<DirectoryPartitionRange> = Vec::with_capacity(k);
+    for (i, &shard) in shard_ids.iter().enumerate() {
+        let start = (i as u32 * step) as u16;
+        let end = if i + 1 == k {
+            u16::MAX
+        } else {
+            ((i + 1) as u32 * step - 1) as u16
+        };
+        if let Some(last) = partitions.last_mut()
+            && last.owner_shard == shard
+            && last.end_hash.checked_add(1) == Some(start)
+        {
+            last.end_hash = end;
+        } else {
+            partitions.push(DirectoryPartitionRange {
+                start_hash: start,
+                end_hash: end,
+                owner_shard: shard,
+                partition_epoch: next_epoch,
+            });
+        }
+    }
+    let mut counts: std::collections::BTreeMap<HomeShardId, usize> =
+        std::collections::BTreeMap::new();
+    for part in &partitions {
+        let cnt = counts.entry(part.owner_shard).or_insert(0);
+        *cnt += 1;
+        if *cnt > MAX_PRE_SHARD_RANGES_PER_SHARD {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "pre-shard target shard {:?} appears in more than {} non-contiguous ranges",
+                part.owner_shard, MAX_PRE_SHARD_RANGES_PER_SHARD
+            )));
+        }
+    }
+    Ok(partitions)
+}
+
 /// Applies explicit directory pre-sharding (`zulufs.dir_shards = 2^k`) on an empty directory.
 pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
@@ -79,12 +133,7 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
     req: PreShardDirReq,
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
-    let k = req.shard_ids.len();
-    if k == 0 || !k.is_power_of_two() || k > 256 {
-        return Err(ZulufsError::InvalidArgument(format!(
-            "pre-shard count {k} must be a power of two in 1..=256"
-        )));
-    }
+    let _ = build_and_validate_pre_shard_partitions(&req.shard_ids, 1)?;
     let self_shard = fsm.config().home_shard;
     if req.dir_ino.home_shard() != self_shard {
         return Err(ZulufsError::InvalidArgument(format!(
@@ -132,22 +181,7 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
         ));
     }
     let next_epoch = dm.max_partition_epoch().saturating_add(1);
-    let step = (65_536u32 / (k as u32)) as u16;
-    let mut partitions = Vec::with_capacity(k);
-    for (i, &shard) in req.shard_ids.iter().enumerate() {
-        let start = (i as u32 * u32::from(step)) as u16;
-        let end = if i + 1 == k {
-            u16::MAX
-        } else {
-            ((i + 1) as u32 * u32::from(step) - 1) as u16
-        };
-        partitions.push(DirectoryPartitionRange {
-            start_hash: start,
-            end_hash: end,
-            owner_shard: shard,
-            partition_epoch: next_epoch,
-        });
-    }
+    let partitions = build_and_validate_pre_shard_partitions(&req.shard_ids, next_epoch)?;
     let dom_version = fsm
         .load_dir_owner_mode(kv, cfs, req.dir_ino)
         .await?
@@ -159,6 +193,28 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
         }
     }
     if !remote_parts.is_empty() {
+        let mut pending_global = 0usize;
+        let mut pending_tenant = 0usize;
+        for (_k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_OUTBOX).await? {
+            if let Ok(item) = crate::namespace::schema::decode_persisted_outbox_item(&v)
+                && let CrossShardOutboxOp::InstallPreShardedPartition { quota_root_ino, .. } =
+                    item.op
+            {
+                pending_global = pending_global.saturating_add(1);
+                if quota_root_ino == dm.quota_root_ino {
+                    pending_tenant = pending_tenant.saturating_add(1);
+                }
+            }
+        }
+        let (per_tenant_limit, global_limit) = fsm.pre_shard_outbox_limits();
+        if pending_tenant.saturating_add(remote_parts.len()) > per_tenant_limit
+            || pending_global.saturating_add(remote_parts.len()) > global_limit
+        {
+            return Err(ZulufsError::Busy(format!(
+                "pending InstallPreShardedPartition outbox fan-out limit exceeded (tenant={pending_tenant}/{per_tenant_limit}, global={pending_global}/{global_limit}, requested={})",
+                remote_parts.len()
+            )));
+        }
         let mut counters = fsm.load_counters(kv, cfs).await?;
         for part in &remote_parts {
             stage_outbox_item(

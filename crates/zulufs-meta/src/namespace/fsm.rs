@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
@@ -82,6 +82,8 @@ pub struct NamespaceFsm {
     pub(crate) auto_split_notify: Arc<tokio::sync::Notify>,
     pub(crate) trash_purge_point_gets: AtomicU64,
     pub(crate) trash_purge_unexpired_reads: AtomicU64,
+    pub(crate) pre_shard_outbox_per_tenant_limit: AtomicUsize,
+    pub(crate) pre_shard_outbox_global_limit: AtomicUsize,
 }
 
 impl NamespaceFsm {
@@ -101,7 +103,32 @@ impl NamespaceFsm {
             auto_split_notify: Arc::new(tokio::sync::Notify::new()),
             trash_purge_point_gets: AtomicU64::new(0),
             trash_purge_unexpired_reads: AtomicU64::new(0),
+            pre_shard_outbox_per_tenant_limit: AtomicUsize::new(
+                crate::namespace::dir_partition::MAX_PENDING_PRE_SHARD_OUTBOX_PER_TENANT,
+            ),
+            pre_shard_outbox_global_limit: AtomicUsize::new(
+                crate::namespace::dir_partition::MAX_PENDING_PRE_SHARD_OUTBOX_GLOBAL,
+            ),
         }
+    }
+
+    pub(crate) fn pre_shard_outbox_limits(&self) -> (usize, usize) {
+        (
+            self.pre_shard_outbox_per_tenant_limit
+                .load(Ordering::Relaxed)
+                .max(1),
+            self.pre_shard_outbox_global_limit
+                .load(Ordering::Relaxed)
+                .max(1),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn set_pre_shard_outbox_limits_for_test(&self, per_tenant: usize, global: usize) {
+        self.pre_shard_outbox_per_tenant_limit
+            .store(per_tenant.max(1), Ordering::Relaxed);
+        self.pre_shard_outbox_global_limit
+            .store(global.max(1), Ordering::Relaxed);
     }
 
     pub fn config(&self) -> NamespaceConfig {

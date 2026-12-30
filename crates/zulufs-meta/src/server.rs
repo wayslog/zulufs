@@ -487,6 +487,10 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
     )
 }
 
+pub(crate) const fn is_operator_admin_ns_rpc(op: RpcOpCode) -> bool {
+    matches!(op, RpcOpCode::NsPreShardDir | RpcOpCode::NsSplitDirSubrange)
+}
+
 /// Hard capacity bound for authenticated `ClusterNode` shard-to-shard Namespace RPC replay
 /// protection (~16 MiB max), preventing unbounded memory growth and O(N) mutex scans.
 const MAX_NS_CLUSTER_AUTH_NONCES: usize = 131_072;
@@ -717,7 +721,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
     ) -> Result<VerifiedAuth> {
         let has_env = (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0;
         let is_cluster_ns = is_cluster_node_ns_rpc(op);
+        let is_admin_ns = is_operator_admin_ns_rpc(op);
         let requires_auth = is_cluster_ns
+            || is_admin_ns
             || matches!(
                 op,
                 RpcOpCode::RaftAppendEntries
@@ -852,6 +858,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         _ => Err(ZulufsError::PermissionDenied(format!(
                             "{op:?} requires ClusterNode authorization"
                         ))),
+                    },
+                    op if is_operator_admin_ns_rpc(op) => match role {
+                        ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
+                        ControlAuthRole::BreakGlassAdmin => {
+                            self.require_break_glass_key("Namespace topology admin RPC")
+                        }
+                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
+                        ControlAuthRole::TargetNode | ControlAuthRole::CoordinatorFence => {
+                            Err(ZulufsError::PermissionDenied(format!(
+                                "{op:?} requires OperatorAdmin authorization ({role:?} credentials rejected)"
+                            )))
+                        }
                     },
                     RpcOpCode::PlacementRegisterTarget => match role {
                         ControlAuthRole::TargetNode => {
@@ -1126,11 +1144,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         let exp_wall = ts_ms
             .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
-        if is_cluster_ns {
+        if is_admin_ns
+            && let Ok(ns) = self.ns_for_shard(ctx.header.target_shard())
+            && !ns.is_leader()
+        {
+            return Err(ns.not_leader_err());
+        }
+        if is_cluster_ns || is_admin_ns {
             let mut nonces = self.ns_cluster_nonces.lock();
             nonces.check_and_insert(op, nonce, exp_wall, now_ms, std::time::Instant::now())?;
         }
-        let auth_nonce = (!is_raft && !is_cluster_ns).then_some((scope, nonce, exp_wall));
+        let auth_nonce =
+            (!is_raft && !is_cluster_ns && !is_admin_ns).then_some((scope, nonce, exp_wall));
         let peer_resp_seal = is_raft.then_some((self.auth.node_secret, self.node_id, nonce));
         let target_resp_seal = resolved_target_seal.map(|(k, tid)| (k, tid, nonce));
         let admin_resp_seal = (!is_raft && target_resp_seal.is_none()).then_some((
