@@ -232,6 +232,16 @@ impl CheckpointWriter {
         if chunk_idx < self.reserved_chunks {
             return Ok(());
         }
+        if self
+            .shared_meta
+            .lock()
+            .await
+            .0
+            .alloc_map
+            .is_allocated(chunk_idx)
+        {
+            return Ok(());
+        }
         let res: ReserveChunksResp = self
             .router
             .call_meta_shard(
@@ -245,8 +255,15 @@ impl CheckpointWriter {
                 },
             )
             .await?;
-        let new_bound = res.alloc_map.reserved_upper_bound();
-        self.reserved_chunks = self.reserved_chunks.max(new_bound);
+        if !res.alloc_map.is_allocated(chunk_idx) {
+            return Err(ZulufsError::Codec(format!(
+                "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                self.inode_id
+            )));
+        }
+        if let zulufs_common::ChunkAllocMap::Dense { chunk_count } = res.alloc_map {
+            self.reserved_chunks = self.reserved_chunks.max(chunk_count);
+        }
         {
             let mut g = self.shared_meta.lock().await;
             g.0.alloc_map = res.alloc_map.clone();
@@ -446,6 +463,9 @@ impl CheckpointWriter {
         {
             Ok(attr) => attr,
             Err(e) => {
+                if matches!(e, ZulufsError::QuotaExceeded(_)) {
+                    self.session.mark_quota_fenced(self.inode_id);
+                }
                 self.poisoned = true;
                 if let Some((prev_sz, prev_rep)) = prev_persisted {
                     self.session.with_inode_state_mut(self.inode_id, |st| {

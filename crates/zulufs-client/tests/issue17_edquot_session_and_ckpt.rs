@@ -817,7 +817,8 @@ async fn edquot_revoking_within_quota_commit_remote_root_outage_flush_fail_close
             Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
         > {
             Box::pin(async move {
-                if ctx.header.op_code == RpcOpCode::NsSessionHeartbeat as u16
+                if (ctx.header.op_code == RpcOpCode::NsSessionHeartbeat as u16
+                    || ctx.header.op_code == RpcOpCode::NsSessionHeartbeatV2 as u16)
                     && self.block_heartbeats.load(Ordering::SeqCst)
                 {
                     return Err(ZulufsError::TransportClosed(
@@ -2163,4 +2164,236 @@ async fn cycle12_over_quota_heartbeat_fences_pwrite_and_server_reserve_chunks() 
     client_a.shutdown();
     client_b.shutdown();
     cluster.shutdown().await;
+}
+
+/// Cycle 13 regression:
+/// 1. Stale `FencedInodeNotice` with old `truncate_seq` or from before close+reopen does NOT
+///    re-fence the writer or leak in `quota_fences`.
+/// 2. Stale heartbeat ACK for an earlier smaller `persisted_size` does NOT clear a fence set
+///    by a later `fsync` `QuotaExceeded` on a larger `persisted_size`.
+/// 3. Transparent fallback from `NsSessionHeartbeatV2` to legacy `NsSessionHeartbeat` when an
+///    older server returns `InvalidArgument("unknown op_code ...")`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle13_heartbeat_v2_fencing_guards_stale_responses_and_legacy_fallback() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    use zulufs_common::{
+        FencedInodeNotice, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp,
+        SessionHeartbeatV2Resp,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    #[derive(Clone, Copy)]
+    enum HbMode {
+        FenceWithSeq(u32),
+        CleanAck,
+        LegacyOnly,
+    }
+
+    struct HbControlMock {
+        mode: parking_lot::Mutex<HbMode>,
+        inode_id: InodeId,
+        gate: Arc<Notify>,
+        entered: Arc<Notify>,
+        wait_on_gate: AtomicBool,
+        v2_hits: AtomicUsize,
+        legacy_hits: AtomicUsize,
+    }
+    impl RpcHandler for HbControlMock {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let mode = *self.mode.lock();
+            let ino = self.inode_id;
+            let gate = Arc::clone(&self.gate);
+            let entered = Arc::clone(&self.entered);
+            let wait = self.wait_on_gate.load(Ordering::Acquire);
+            Box::pin(async move {
+                match RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(RpcOpCode::PlacementGetShardMap) => zulufs_common::encode_compact_bytes(
+                        &zulufs_common::PlacementGetShardMapResp {
+                            shard_routes: std::collections::BTreeMap::new(),
+                        },
+                    ),
+                    Some(RpcOpCode::NsSessionHeartbeatV2) => {
+                        self.v2_hits.fetch_add(1, Ordering::AcqRel);
+                        let req: SessionHeartbeatReq = zulufs_common::decode_compact(&payload)?;
+                        if wait {
+                            entered.notify_one();
+                            gate.notified().await;
+                        }
+                        match mode {
+                            HbMode::FenceWithSeq(tseq) => {
+                                zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                                    heartbeat_seq: req.heartbeat_seq,
+                                    fenced_inodes: vec![FencedInodeNotice {
+                                        inode_id: ino,
+                                        truncate_seq: tseq,
+                                    }],
+                                })
+                            }
+                            HbMode::CleanAck => {
+                                zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                                    heartbeat_seq: req.heartbeat_seq,
+                                    fenced_inodes: Vec::new(),
+                                })
+                            }
+                            HbMode::LegacyOnly => {
+                                Err(ZulufsError::InvalidArgument("unknown op_code 833".into()))
+                            }
+                        }
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeat) => {
+                        self.legacy_hits.fetch_add(1, Ordering::AcqRel);
+                        let req: SessionHeartbeatReq = zulufs_common::decode_compact(&payload)?;
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
+                            heartbeat_seq: req.heartbeat_seq,
+                        })
+                    }
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected HbControlMock op {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    let ino = InodeId::new(HomeShardId(0), 501).unwrap();
+    let mock = Arc::new(HbControlMock {
+        mode: parking_lot::Mutex::new(HbMode::CleanAck),
+        inode_id: ino,
+        gate: Arc::new(Notify::new()),
+        entered: Arc::new(Notify::new()),
+        wait_on_gate: AtomicBool::new(false),
+        v2_hits: AtomicUsize::new(0),
+        legacy_hits: AtomicUsize::new(0),
+    });
+    let tcp = TcpTransport::new();
+    let ep = tcp
+        .bind_and_serve("127.0.0.1:0", mock.clone(), None)
+        .await
+        .unwrap();
+    let router = zulufs_client::RouterCache::new(
+        zulufs_transport::DualModeTransport::tcp_only(
+            TcpTransport::new(),
+            zulufs_transport::DualModeConfig::default(),
+        ),
+        vec![ep],
+    );
+    let session = zulufs_client::SessionAgent::start(router, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let make_local_state = |size: u64, tseq: u32| zulufs_client::LocalInodeState {
+        attr: zulufs_common::InodeAttr {
+            inode_id: ino,
+            file_type: zulufs_common::FileType::Regular,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            size,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+            data_generation: 1,
+            truncate_seq: tseq,
+            pending_zero_offset: None,
+            stripe_seed: zulufs_common::StripeSeed::default(),
+            has_stripe_overrides: false,
+            symlink_target: None,
+            quota_root_ino: None,
+            alloc_map: zulufs_common::ChunkAllocMap::Dense { chunk_count: 1 },
+        },
+        truncate_fence: zulufs_common::InodeTruncateFence::default(),
+        write_mode: zulufs_common::WriteBufferMode::DirectUnbuffered,
+        buffered_small: None,
+        persisted_size: size,
+        dirty_size_reported: false,
+        open_handles: 1,
+        writer_handles: 1,
+    };
+
+    // 1a. Stale FencedInodeNotice with old truncate_seq must not fence after truncate bumped seq.
+    session.upsert_inode_state(make_local_state(100, 0));
+    *mock.mode.lock() = HbMode::FenceWithSeq(0);
+    mock.wait_on_gate.store(true, Ordering::Release);
+    let s_bg = Arc::clone(&session);
+    let hb_task = tokio::spawn(async move { s_bg.send_heartbeat_to_shard(HomeShardId(0)).await });
+    mock.entered.notified().await;
+    session.with_inode_state_mut(ino, |st| {
+        st.attr.truncate_seq = 1;
+        st.persisted_size = 0;
+        st.dirty_size_reported = true;
+    });
+    mock.gate.notify_one();
+    hb_task.await.unwrap().unwrap();
+    assert!(
+        !session.is_quota_fenced(ino),
+        "stale truncate_seq notice must not fence truncated inode"
+    );
+
+    // 1b. Stale FencedInodeNotice from before close+reopen must not re-fence reopened handle.
+    session.with_inode_state_mut(ino, |st| {
+        st.persisted_size = 100;
+        st.dirty_size_reported = false;
+    });
+    *mock.mode.lock() = HbMode::FenceWithSeq(1);
+    let s_bg2 = Arc::clone(&session);
+    let hb_task2 = tokio::spawn(async move { s_bg2.send_heartbeat_to_shard(HomeShardId(0)).await });
+    mock.entered.notified().await;
+    session.release_inode_handle(ino, true);
+    session.upsert_inode_state(make_local_state(0, 1));
+    mock.gate.notify_one();
+    hb_task2.await.unwrap().unwrap();
+    assert!(
+        !session.is_quota_fenced(ino),
+        "stale notice from prior open_gen must not re-fence reopened inode"
+    );
+
+    // 2. Stale clean ACK for smaller persisted_size must not clear newer QuotaExceeded fence.
+    session.with_inode_state_mut(ino, |st| {
+        st.persisted_size = 50;
+        st.dirty_size_reported = false;
+    });
+    *mock.mode.lock() = HbMode::CleanAck;
+    let s_bg3 = Arc::clone(&session);
+    let hb_task3 = tokio::spawn(async move { s_bg3.send_heartbeat_to_shard(HomeShardId(0)).await });
+    mock.entered.notified().await;
+    session.with_inode_state_mut(ino, |st| {
+        st.persisted_size = 200;
+        st.dirty_size_reported = false;
+    });
+    session.mark_quota_fenced(ino);
+    mock.gate.notify_one();
+    hb_task3.await.unwrap().unwrap();
+    assert!(
+        session.is_quota_fenced(ino),
+        "stale clean ACK for size 50 must not clear fence raised for size 200"
+    );
+    assert!(
+        !session.get_inode_state(ino).unwrap().dirty_size_reported,
+        "stale clean ACK must not mark newer persisted_size reported"
+    );
+
+    // 3. Transparent fallback from NsSessionHeartbeatV2 to legacy NsSessionHeartbeat.
+    mock.wait_on_gate.store(false, Ordering::Release);
+    *mock.mode.lock() = HbMode::LegacyOnly;
+    let v2_before = mock.v2_hits.load(Ordering::Acquire);
+    let legacy_before = mock.legacy_hits.load(Ordering::Acquire);
+    session
+        .send_heartbeat_to_shard(HomeShardId(0))
+        .await
+        .unwrap();
+    assert!(mock.v2_hits.load(Ordering::Acquire) > v2_before);
+    assert!(mock.legacy_hits.load(Ordering::Acquire) > legacy_before);
+
+    session.shutdown();
+    tcp.shutdown();
 }

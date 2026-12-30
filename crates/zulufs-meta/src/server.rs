@@ -1397,6 +1397,15 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .await?,
                 )
             }
+            RpcOpCode::NsSessionHeartbeatV2 => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .session_heartbeat_v2(req)
+                        .await?,
+                )
+            }
             RpcOpCode::NsFlock => {
                 let req: zulufs_common::FlockReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));

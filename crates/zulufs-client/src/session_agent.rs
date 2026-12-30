@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{
     ClientSessionLeaseAnchor, CloseFileReq, FlushWriteBufferReq, FlushWriteBufferResp, HomeShardId,
     InodeAttr, InodeId, InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq,
-    RevokeWriteBufferResp, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp, WriteBufferMode,
-    ZulufsError, ephemeral_block_xxh3_64,
+    RevokeWriteBufferResp, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp,
+    SessionHeartbeatV2Resp, WriteBufferMode, ZulufsError, ephemeral_block_xxh3_64,
 };
 use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
 
@@ -36,6 +36,13 @@ type PendingCloseKey = (HomeShardId, InodeId, u64);
 struct PendingClose {
     req: CloseFileReq,
     pending_trim: bool,
+}
+
+#[derive(Default)]
+struct QuotaFenceState {
+    fenced: HashSet<InodeId>,
+    open_gen: HashMap<InodeId, u64>,
+    next_gen: u64,
 }
 
 /// Per-inode local client write-buffer and cached lease state.
@@ -101,7 +108,7 @@ pub struct SessionAgent {
     /// Records `ClientRevokeWriteBuffer` callbacks that arrived before a concurrent first
     /// `create()`/`open()` finished inserting `LocalInodeState`, so buffering is never re-armed.
     pending_revocations: Mutex<HashSet<InodeId>>,
-    quota_fenced_inodes: Mutex<HashSet<InodeId>>,
+    quota_fences: Mutex<QuotaFenceState>,
     /// Per-inode async mutex serializing `pwrite` against concurrent `FlushWriteBuffer` /
     /// `RevokeWriteBuffer` callbacks so write-buffer mode transitions are race-free.
     inode_io_locks: Mutex<HashMap<InodeId, Arc<tokio::sync::Mutex<()>>>>,
@@ -160,7 +167,7 @@ impl SessionAgent {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -226,7 +233,7 @@ impl SessionAgent {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(snapshot.heartbeat_seq.max(1)),
@@ -691,22 +698,29 @@ impl SessionAgent {
     /// sizes belonging to `shard` and clearing `dirty_size_reported` strictly upon `shard`'s ACK.
     pub async fn send_heartbeat_to_shard(&self, shard: HomeShardId) -> Result<()> {
         self.active_shards.lock().insert(shard);
-        let reported_sizes: Vec<ReportedInodeSize> = {
+        let reported_snapshots: Vec<(ReportedInodeSize, u64)> = {
             let map = self.inodes.lock();
+            let fences = self.quota_fences.lock();
             map.iter()
                 .filter_map(|(&ino, st)| {
                     if !st.dirty_size_reported && ino.home_shard() == shard {
-                        Some(ReportedInodeSize {
-                            inode_id: ino,
-                            size: st.persisted_size,
-                            observed_truncate_seq: st.attr.truncate_seq,
-                        })
+                        let open_gen = fences.open_gen.get(&ino).copied().unwrap_or(0);
+                        Some((
+                            ReportedInodeSize {
+                                inode_id: ino,
+                                size: st.persisted_size,
+                                observed_truncate_seq: st.attr.truncate_seq,
+                            },
+                            open_gen,
+                        ))
                     } else {
                         None
                     }
                 })
                 .collect()
         };
+        let reported_sizes: Vec<ReportedInodeSize> =
+            reported_snapshots.iter().map(|(r, _)| r.clone()).collect();
         let seq = self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
         let t_send = {
             let g = self.lease.lock();
@@ -718,12 +732,44 @@ impl SessionAgent {
             session_id: self.session_id,
             heartbeat_seq: seq,
             callback_endpoint: cb_ep,
-            reported_sizes: reported_sizes.clone(),
+            reported_sizes,
         };
-        let resp: SessionHeartbeatResp = self
+        let resp: SessionHeartbeatV2Resp = match self
             .router
-            .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
-            .await?;
+            .call_meta_shard::<_, SessionHeartbeatV2Resp>(
+                shard,
+                RpcOpCode::NsSessionHeartbeatV2,
+                false,
+                &req,
+            )
+            .await
+        {
+            Ok(v2) => v2,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let legacy: SessionHeartbeatResp = self
+                    .router
+                    .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
+                    .await?;
+                SessionHeartbeatV2Resp {
+                    heartbeat_seq: legacy.heartbeat_seq,
+                    fenced_inodes: Vec::new(),
+                }
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let legacy: SessionHeartbeatResp = self
+                    .router
+                    .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
+                    .await?;
+                SessionHeartbeatV2Resp {
+                    heartbeat_seq: legacy.heartbeat_seq,
+                    fenced_inodes: Vec::new(),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         if resp.heartbeat_seq == seq {
             self.callback_registered_shards.lock().insert(shard);
             {
@@ -733,25 +779,40 @@ impl SessionAgent {
                     ClientSessionLeaseAnchor::with_defaults(self.session_id, t_send),
                 );
             }
-            let fenced_set: HashSet<InodeId> = resp.over_quota_inodes.into_iter().collect();
-            if !fenced_set.is_empty() {
-                let mut fenced = self.quota_fenced_inodes.lock();
-                fenced.extend(fenced_set.iter().copied());
+            let fenced_map: HashMap<InodeId, u32> = resp
+                .fenced_inodes
+                .into_iter()
+                .map(|n| (n.inode_id, n.truncate_seq))
+                .collect();
+            let snap_gen_by_ino: HashMap<InodeId, u64> = reported_snapshots
+                .iter()
+                .map(|(r, g)| (r.inode_id, *g))
+                .collect();
+            let mut map = self.inodes.lock();
+            let mut fences = self.quota_fences.lock();
+            for (&ino, &fenced_seq) in &fenced_map {
+                let gen_matches = snap_gen_by_ino
+                    .get(&ino)
+                    .is_none_or(|&sg| fences.open_gen.get(&ino).copied().unwrap_or(0) == sg);
+                if gen_matches
+                    && map.get(&ino).is_some_and(|st| {
+                        st.writer_handles > 0 && st.attr.truncate_seq == fenced_seq
+                    })
+                {
+                    fences.fenced.insert(ino);
+                }
             }
-            if !reported_sizes.is_empty() {
-                let mut map = self.inodes.lock();
-                let mut fenced = self.quota_fenced_inodes.lock();
-                for r in reported_sizes {
-                    if fenced_set.contains(&r.inode_id) {
-                        continue;
-                    }
-                    fenced.remove(&r.inode_id);
-                    if let Some(st) = map.get_mut(&r.inode_id)
-                        && st.persisted_size == r.size
-                        && st.attr.truncate_seq == r.observed_truncate_seq
-                    {
-                        st.dirty_size_reported = true;
-                    }
+            for (r, snap_gen) in reported_snapshots {
+                if fenced_map.contains_key(&r.inode_id) {
+                    continue;
+                }
+                if let Some(st) = map.get_mut(&r.inode_id)
+                    && fences.open_gen.get(&r.inode_id).copied().unwrap_or(0) == snap_gen
+                    && st.persisted_size == r.size
+                    && st.attr.truncate_seq == r.observed_truncate_seq
+                {
+                    fences.fenced.remove(&r.inode_id);
+                    st.dirty_size_reported = true;
                 }
             }
         }
@@ -759,15 +820,15 @@ impl SessionAgent {
     }
 
     pub fn is_quota_fenced(&self, ino: InodeId) -> bool {
-        self.quota_fenced_inodes.lock().contains(&ino)
+        self.quota_fences.lock().fenced.contains(&ino)
     }
 
     pub fn mark_quota_fenced(&self, ino: InodeId) {
-        self.quota_fenced_inodes.lock().insert(ino);
+        self.quota_fences.lock().fenced.insert(ino);
     }
 
     pub fn clear_quota_fenced(&self, ino: InodeId) {
-        self.quota_fenced_inodes.lock().remove(&ino);
+        self.quota_fences.lock().fenced.remove(&ino);
     }
 
     /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
@@ -867,7 +928,22 @@ impl SessionAgent {
     }
 
     pub fn upsert_inode_state(&self, st: LocalInodeState) {
-        self.inodes.lock().insert(st.attr.inode_id, st);
+        let ino = st.attr.inode_id;
+        let new_writers = st.writer_handles;
+        let new_seq = st.attr.truncate_seq;
+        let mut map = self.inodes.lock();
+        let prev = map.insert(ino, st);
+        let prev_writers = prev.as_ref().map_or(0, |p| p.writer_handles);
+        let prev_seq = prev.as_ref().map(|p| p.attr.truncate_seq);
+        if (prev_writers == 0 && new_writers > 0) || prev_seq != Some(new_seq) {
+            let mut fences = self.quota_fences.lock();
+            if prev_writers == 0 && new_writers > 0 {
+                fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
+                let g = fences.next_gen;
+                fences.open_gen.insert(ino, g);
+            }
+            fences.fenced.remove(&ino);
+        }
     }
 
     pub fn get_inode_state(&self, ino: InodeId) -> Option<LocalInodeState> {
@@ -880,7 +956,22 @@ impl SessionAgent {
         f: impl FnOnce(&mut LocalInodeState) -> R,
     ) -> Option<R> {
         let mut map = self.inodes.lock();
-        map.get_mut(&ino).map(f)
+        let st = map.get_mut(&ino)?;
+        let prev_writers = st.writer_handles;
+        let prev_seq = st.attr.truncate_seq;
+        let out = f(st);
+        let new_writers = st.writer_handles;
+        let new_seq = st.attr.truncate_seq;
+        if (prev_writers == 0 && new_writers > 0) || new_seq != prev_seq {
+            let mut fences = self.quota_fences.lock();
+            if prev_writers == 0 && new_writers > 0 {
+                fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
+                let g = fences.next_gen;
+                fences.open_gen.insert(ino, g);
+            }
+            fences.fenced.remove(&ino);
+        }
+        Some(out)
     }
 
     /// Returns the number of currently open local writer handles on this Mount Daemon for `ino`.
@@ -905,7 +996,15 @@ impl SessionAgent {
             (false, true)
         };
         if clear_fence {
-            self.quota_fenced_inodes.lock().remove(&ino);
+            let mut fences = self.quota_fences.lock();
+            fences.fenced.remove(&ino);
+            fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
+            if should_remove {
+                fences.open_gen.remove(&ino);
+            } else {
+                let g = fences.next_gen;
+                fences.open_gen.insert(ino, g);
+            }
         }
         if should_remove {
             map.remove(&ino);
@@ -917,8 +1016,13 @@ impl SessionAgent {
     }
 
     pub fn remove_inode_state(&self, ino: InodeId) {
-        self.quota_fenced_inodes.lock().remove(&ino);
-        self.inodes.lock().remove(&ino);
+        let mut map = self.inodes.lock();
+        let mut fences = self.quota_fences.lock();
+        map.remove(&ino);
+        fences.fenced.remove(&ino);
+        fences.open_gen.remove(&ino);
+        drop(fences);
+        drop(map);
         let mut locks = self.inode_io_locks.lock();
         if locks.get(&ino).is_some_and(|l| Arc::strong_count(l) == 1) {
             locks.remove(&ino);
@@ -1034,7 +1138,7 @@ mod tests {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -1147,7 +1251,7 @@ mod tests {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),
@@ -1302,7 +1406,7 @@ mod tests {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fenced_inodes: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(1),

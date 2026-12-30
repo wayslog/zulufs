@@ -104,6 +104,7 @@ pub enum RpcOpCode {
     NsDirRenameLock = 0x033E,
     NsConfirmPartitionSplit = 0x033F,
     NsProbeRenameSrcState = 0x0340,
+    NsSessionHeartbeatV2 = 0x0341,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -227,6 +228,7 @@ impl RpcOpCode {
             0x033E => Some(Self::NsDirRenameLock),
             0x033F => Some(Self::NsConfirmPartitionSplit),
             0x0340 => Some(Self::NsProbeRenameSrcState),
+            0x0341 => Some(Self::NsSessionHeartbeatV2),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1189,7 +1191,18 @@ pub struct SessionHeartbeatReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHeartbeatResp {
     pub heartbeat_seq: u64,
-    pub over_quota_inodes: Vec<InodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FencedInodeNotice {
+    pub inode_id: InodeId,
+    pub truncate_seq: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeartbeatV2Resp {
+    pub heartbeat_seq: u64,
+    pub fenced_inodes: Vec<FencedInodeNotice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

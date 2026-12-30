@@ -2060,7 +2060,7 @@ impl ZulufsClient {
         .await?;
         let attr: InodeAttr = match self
             .router
-            .call_meta_shard(
+            .call_meta_shard::<_, InodeAttr>(
                 handle.inode_id.home_shard(),
                 RpcOpCode::NsCommitWriteBarrier,
                 true,
@@ -2074,7 +2074,12 @@ impl ZulufsClient {
             .await
         {
             Ok(a) => {
-                self.session.clear_quota_fenced(handle.inode_id);
+                if a.truncate_seq == obs_seq
+                    && u64::from(a.alloc_map.reserved_upper_bound())
+                        <= a.size.div_ceil(CHUNK_SIZE_BYTES as u64)
+                {
+                    self.session.clear_quota_fenced(handle.inode_id);
+                }
                 a
             }
             Err(e @ ZulufsError::QuotaExceeded(_)) => {
@@ -2555,6 +2560,12 @@ impl ZulufsClient {
         let ino = handle.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
+        if self.session.is_quota_fenced(ino) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                ino
+            )));
+        }
 
         let state = match self.session.get_inode_state(ino) {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
@@ -2681,6 +2692,12 @@ impl ZulufsClient {
                         },
                     )
                     .await?;
+                if !res.alloc_map.is_allocated(chunk_idx) {
+                    return Err(ZulufsError::Codec(format!(
+                        "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                        ino
+                    )));
+                }
                 cur_state.attr.alloc_map = res.alloc_map;
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
@@ -2790,6 +2807,12 @@ impl ZulufsClient {
         let ino = handle.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
+        if self.session.is_quota_fenced(ino) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                ino
+            )));
+        }
 
         let state = match self.session.get_inode_state(ino) {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
@@ -2879,6 +2902,12 @@ impl ZulufsClient {
                         },
                     )
                     .await?;
+                if !res.alloc_map.is_allocated(chunk_idx) {
+                    return Err(ZulufsError::Codec(format!(
+                        "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                        ino
+                    )));
+                }
                 cur_state.attr.alloc_map = res.alloc_map;
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
@@ -3782,7 +3811,7 @@ mod split_retry_tests {
     use std::pin::Pin;
     use zulufs_common::{
         ChainTable, DirMeta, DirectoryPartitionRange, GetChainTableResp, GetDirMetaResp,
-        PlacementGetShardMapResp, SessionHeartbeatResp,
+        PlacementGetShardMapResp, SessionHeartbeatResp, SessionHeartbeatV2Resp,
     };
     use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
 
@@ -3815,7 +3844,12 @@ mod split_retry_tests {
                     Some(RpcOpCode::NsSessionHeartbeat) => {
                         zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
                             heartbeat_seq: 1,
-                            over_quota_inodes: Vec::new(),
+                        })
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeatV2) => {
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                            heartbeat_seq: 1,
+                            fenced_inodes: Vec::new(),
                         })
                     }
                     Some(RpcOpCode::NsGetDirMeta) => {

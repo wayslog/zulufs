@@ -28108,3 +28108,464 @@ async fn cycle12_placement_redirect_hints_require_auth_and_are_bounded() {
         tcp.shutdown();
     }
 }
+
+/// Cycle 13 regression:
+/// 1. `ReserveChunks` promotes to `Sparse` past `MAX_DENSE_RESERVATION_CHUNKS (4096)` before
+///    clamping so sequential chunks `4096..=4352` are never dropped from `alloc_map`.
+/// 2. `FinishBufferRevoke` with `revoked_flushed > MAX_QUOTA_FILE_SIZE_BYTES` downgrades
+///    `WriteBufferMode::Revoking` cleanly instead of wedging the inode.
+/// 3. `session_heartbeat_v2` keeps `FencedInodeNotice` aligned with server
+///    `crashed_writer_pending_trim`, expanding `truncate` unfences once reserved chunks are
+///    charged, and legacy `session_heartbeat` retains its ADR-0014 response layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_handles_oversized() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::{
+        ChunkAllocMap, FencedInodeNotice, FlushWriteBufferResp, ReportedInodeSize,
+        ReserveChunksReq, SessionHeartbeatReq, SetattrReq, TruncateReq, WriteBufferMode,
+    };
+    use zulufs_meta::namespace::types::{InodeOpenState, encode_ino_key};
+    use zulufs_meta::raft_adaptor::MetaRaftResponse;
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+
+    // 1a. Dense { 4096 } -> sequential reserve_chunks(4096) and 4097 promote to Sparse cleanly.
+    let ino_full = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "dense_4096".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1301,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(4_096u64 * 64 * 1024 * 1024),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let attr_full = s0
+        .getattr(GetattrReq { inode_id: ino_full })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(
+        attr_full.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 4_096 }
+    );
+    let r4096 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: ino_full,
+            target_chunk_idx: 4_096,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(r4096.alloc_map, ChunkAllocMap::Sparse(_)),
+        "expected Sparse promotion at chunk 4096, got {:?}",
+        r4096.alloc_map
+    );
+    assert!(r4096.alloc_map.is_allocated(4_095));
+    assert!(r4096.alloc_map.is_allocated(4_096));
+
+    let r4097 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: ino_full,
+            target_chunk_idx: 4_097,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert!(r4097.alloc_map.is_allocated(4_096));
+    assert!(r4097.alloc_map.is_allocated(4_097));
+
+    // 1b. Dense { 3900 } -> 4095 stays Dense { 4096 }, then 4096 promotes to Sparse with both set.
+    let ino_3900 = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "dense_3900".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1301,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(3_900u64 * 64 * 1024 * 1024),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let r_edge = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: ino_3900,
+            target_chunk_idx: 4_095,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r_edge.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 4_096 }
+    );
+    let r_cross = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: ino_3900,
+            target_chunk_idx: 4_096,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r_cross.alloc_map, ChunkAllocMap::Sparse(_)));
+    assert!(r_cross.alloc_map.is_allocated(4_095));
+    assert!(r_cross.alloc_map.is_allocated(4_096));
+
+    // Close handles on dense test files before moving to revoke tests.
+    for (ino, hid, seq) in [
+        (ino_full, 1, r4097.truncate_seq),
+        (ino_3900, 2, r_cross.truncate_seq),
+    ] {
+        s0.close_file(CloseFileReq {
+            inode_id: ino,
+            session_id: 1301,
+            handle_id: hid,
+            write: true,
+            final_size: Some(0),
+            observed_truncate_seq: seq,
+        })
+        .await
+        .unwrap();
+    }
+
+    // 2. FinishBufferRevoke with oversized revoked_flushed downgrades Revoking cleanly.
+    let oversized = i64::MAX as u64 + 2;
+    struct OversizedRevokeStub {
+        seq: u32,
+        flushed: u64,
+    }
+    impl RpcHandler for OversizedRevokeStub {
+        fn handle_rpc(
+            &self,
+            _ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let flushed_size = self.flushed;
+            let observed_truncate_seq = self.seq;
+            Box::pin(async move {
+                let req: zulufs_common::RevokeWriteBufferReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let resp = FlushWriteBufferResp {
+                    inode_id: req.inode_id,
+                    flushed_size,
+                    observed_truncate_seq,
+                };
+                zulufs_common::encode_compact_bytes(&resp)
+            })
+        }
+    }
+    let cb_tcp = TcpTransport::new();
+    let cb_ep = cb_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(OversizedRevokeStub {
+                seq: 0,
+                flushed: oversized,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let revoke_ino = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "oversized_revoke".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1302,
+            handle_id: 1,
+            callback_endpoint: Some(cb_ep.as_str().to_owned()),
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let t_err = s0
+        .truncate(TruncateReq {
+            inode_id: revoke_ino,
+            new_size: 0,
+        })
+        .await
+        .expect_err("truncate must reject oversized revoked_flushed");
+    assert!(matches!(t_err, ZulufsError::InvalidArgument(_)));
+    let open_after_revoke: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", revoke_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_after_revoke.write_mode,
+        WriteBufferMode::DirectUnbuffered,
+        "oversized FinishBufferRevoke must not leave inode stuck in Revoking"
+    );
+    assert!(open_after_revoke.crashed_writer_pending_trim);
+    // Subsequent truncate(0) succeeds immediately instead of wedging on Revoking.
+    s0.truncate(TruncateReq {
+        inode_id: revoke_ino,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+
+    // Repeat via Setattr + direct FinishBufferRevoke check.
+    let revoke_ino2 = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "oversized_revoke_setattr".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1303,
+            handle_id: 1,
+            callback_endpoint: Some(cb_ep.as_str().to_owned()),
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let s_err = s0
+        .setattr(SetattrReq {
+            inode_id: revoke_ino2,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(0),
+            atime_ns: None,
+            mtime_ns: None,
+        })
+        .await
+        .expect_err("setattr must reject oversized revoked_flushed");
+    assert!(matches!(s_err, ZulufsError::InvalidArgument(_)));
+    let open_after_sa: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", revoke_ino2))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_after_sa.write_mode, WriteBufferMode::DirectUnbuffered);
+    s0.setattr(SetattrReq {
+        inode_id: revoke_ino2,
+        mode: None,
+        uid: None,
+        gid: None,
+        size: Some(0),
+        atime_ns: None,
+        mtime_ns: None,
+    })
+    .await
+    .unwrap();
+
+    // Also verify skip_over_quota=false still returns InvalidArgument cleanly.
+    let seq2 = s0
+        .getattr(GetattrReq {
+            inode_id: revoke_ino2,
+        })
+        .await
+        .unwrap()
+        .attr
+        .truncate_seq;
+    let wr = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::FinishBufferRevoke {
+                inode_id: revoke_ino2,
+                holder_session: 1303,
+                revoked_flushed: Some((oversized, seq2)),
+                skip_over_quota: false,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(wr.data, MetaRaftResponse::Err(_)));
+
+    // 3. Server-side fencing/unfencing parity across heartbeat_v2, quota raise, and expanding truncate.
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "cycle13_qdir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let mib = 1024u64 * 1024;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 64 * mib,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let clean_cb_tcp = TcpTransport::new();
+    let clean_cb_ep = clean_cb_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(OversizedRevokeStub { seq: 0, flushed: 0 }),
+            None,
+        )
+        .await
+        .unwrap();
+    let f_attr = s0
+        .create(CreateReq {
+            parent: qdir,
+            name: "f.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1304,
+            handle_id: 1,
+            callback_endpoint: Some(clean_cb_ep.as_str().to_owned()),
+            expected_size: Some(4 * 64 * mib),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let f_ino = f_attr.inode_id;
+    assert_eq!(f_attr.alloc_map, ChunkAllocMap::Dense { chunk_count: 4 });
+
+    let hb1 = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1304,
+            heartbeat_seq: 1,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: f_ino,
+                size: 100 * mib,
+                observed_truncate_seq: f_attr.truncate_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hb1.fenced_inodes,
+        vec![FencedInodeNotice {
+            inode_id: f_ino,
+            truncate_seq: f_attr.truncate_seq,
+        }]
+    );
+
+    // Raise quota to 300 MiB and send heartbeat_v2(100 MiB): size commits, but reserved (4 chunks)
+    // still exceeds ceil(100 MiB / 64 MiB) = 2, so server keeps crashed_writer_pending_trim=true
+    // AND returns FencedInodeNotice so client does not prematurely unfence.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 300 * mib,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let hb2 = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1304,
+            heartbeat_seq: 2,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: f_ino,
+                size: 100 * mib,
+                observed_truncate_seq: f_attr.truncate_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s0.getattr(GetattrReq { inode_id: f_ino })
+            .await
+            .unwrap()
+            .attr
+            .size,
+        100 * mib
+    );
+    assert_eq!(
+        hb2.fenced_inodes,
+        vec![FencedInodeNotice {
+            inode_id: f_ino,
+            truncate_seq: f_attr.truncate_seq,
+        }],
+        "heartbeat_v2 must keep reporting fenced inode while reserved_upper_bound > aligned_chunks_ceil(size)"
+    );
+    let open_mid: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", f_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(open_mid.crashed_writer_pending_trim);
+
+    // Expanding truncate(256 MiB) charges all 4 reserved chunks and clears the fence.
+    s0.truncate(TruncateReq {
+        inode_id: f_ino,
+        new_size: 256 * mib,
+    })
+    .await
+    .unwrap();
+    let open_unfenced: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", f_ino))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!open_unfenced.crashed_writer_pending_trim);
+    let r_after = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_ino,
+            target_chunk_idx: 4,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert!(r_after.alloc_map.is_allocated(4));
+
+    // Legacy session_heartbeat preserves ADR-0014 single-field SessionHeartbeatResp.
+    let legacy = s0
+        .session_heartbeat(SessionHeartbeatReq {
+            session_id: 1304,
+            heartbeat_seq: 42,
+            callback_endpoint: None,
+            reported_sizes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(legacy.heartbeat_seq, 42);
+
+    clean_cb_tcp.shutdown();
+    cb_tcp.shutdown();
+    srv.shutdown().await;
+}

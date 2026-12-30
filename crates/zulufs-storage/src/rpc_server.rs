@@ -1280,7 +1280,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .collect();
                         (eps, entry.chain_epoch)
                     };
-                    let mut saw_transient_topology = false;
+                    let mut saw_transient_topology = peers.is_empty() && self.has_meta_endpoints();
                     for ep in peers {
                         match fetch_chunk_raw_from_peer(
                             &self.peer_client,
@@ -6787,7 +6787,7 @@ mod tests {
         }
         assert!(corrupted);
 
-        let s2 = StorageRpcServer::start(
+        let s2 = StorageRpcServer::start_with_autonomy(
             StorageRpcServerConfig {
                 target_id: TargetId(2),
                 host_id: zulufs_common::HostId(2),
@@ -6797,6 +6797,11 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(60),
             },
             Arc::clone(&t2),
+            Tier0DramRingConfig::miniaturized_for_test(4 * 1024 * 1024),
+            StorageAutonomyConfig {
+                enabled: false,
+                ..StorageAutonomyConfig::default()
+            },
         )
         .await
         .unwrap();
@@ -6850,12 +6855,9 @@ mod tests {
             }
         };
 
-        // T2 is already serving at table_epoch=12, chain_epoch=3 (serving_since=3).
-        s2.set_test_lease_and_table(make_ct(12, 3));
-
         struct EpochLagMeta {
             target_keys: Arc<Mutex<HashMap<TargetId, [u8; 32]>>>,
-            polls: AtomicUsize,
+            polls: Arc<AtomicUsize>,
             stale: ChainTable,
             fresh: ChainTable,
         }
@@ -6866,6 +6868,7 @@ mod tests {
                 payload: Bytes,
             ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
                 let target_keys = Arc::clone(&self.target_keys);
+                let polls = Arc::clone(&self.polls);
                 let stale = self.stale.clone();
                 let fresh = self.fresh.clone();
                 Box::pin(async move {
@@ -6918,7 +6921,7 @@ mod tests {
                             let req: zulufs_common::PollHealingTasksReq =
                                 zulufs_common::decode_compact(inner)?;
                             let key = *target_keys.lock().get(&req.target_id).unwrap();
-                            let n = self.polls.fetch_add(1, Ordering::AcqRel);
+                            let n = polls.fetch_add(1, Ordering::AcqRel);
                             let ct = if n == 0 { stale } else { fresh };
                             let raw = zulufs_common::encode_compact(
                                 &zulufs_common::PollHealingTasksResp {
@@ -6944,13 +6947,14 @@ mod tests {
         }
 
         let target_keys = Arc::new(Mutex::new(HashMap::new()));
+        let polls_ref = Arc::new(AtomicUsize::new(0));
         let meta_tcp = TcpTransport::new();
         let meta_ep = meta_tcp
             .bind_and_serve(
                 "127.0.0.1:0",
                 Arc::new(EpochLagMeta {
                     target_keys,
-                    polls: AtomicUsize::new(0),
+                    polls: Arc::clone(&polls_ref),
                     stale: make_ct(10, 2),
                     fresh: make_ct(12, 3),
                 }),
@@ -6959,7 +6963,7 @@ mod tests {
             .await
             .unwrap();
 
-        let s1 = StorageRpcServer::start(
+        let s1 = StorageRpcServer::start_with_autonomy(
             StorageRpcServerConfig {
                 target_id: TargetId(1),
                 host_id: zulufs_common::HostId(1),
@@ -6969,19 +6973,30 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(60),
             },
             Arc::clone(&t1),
+            Tier0DramRingConfig::miniaturized_for_test(4 * 1024 * 1024),
+            StorageAutonomyConfig {
+                enabled: false,
+                ..StorageAutonomyConfig::default()
+            },
         )
         .await
         .unwrap();
-        s1.register_and_heartbeat_once().await.unwrap();
+
+        // Install T2's lease at table_epoch=12, chain_epoch=3 (serving_since=3) right before scrub.
+        s2.set_test_lease_and_table(make_ct(12, 3));
 
         let report = s1.run_scrubber_pass(Duration::ZERO).await.unwrap();
         assert!(report.bitmap_report.is_consistent());
         assert_eq!(report.corrupt_chunks_detected, 1);
-        assert_eq!(report.chunks_repaired, 1);
         assert!(
             report.repair_errors.is_empty(),
-            "expected empty repair_errors after refresh+retry, got {:?}",
+            "expected empty repair_errors after refresh+retry, got {:?}; report={report:?}",
             report.repair_errors
+        );
+        assert_eq!(report.chunks_repaired, 1, "report={report:?}");
+        assert!(
+            polls_ref.load(Ordering::Acquire) >= 2,
+            "expected scrubber to retry chain-table refresh after stale epoch"
         );
 
         s1.shutdown();

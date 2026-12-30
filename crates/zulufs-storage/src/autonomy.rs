@@ -761,6 +761,9 @@ async fn repair_single_corrupt_chunk<K: KvEngine>(
         let (peers, epoch) = {
             let ct = server.chain_table_snapshot();
             let Some(entry) = ct.chains.get(&chain_id) else {
+                if server.has_meta_endpoints() && attempt + 1 < max_attempts {
+                    continue;
+                }
                 return Ok(false);
             };
             let eps: Vec<EndpointAddr> = entry
@@ -772,7 +775,7 @@ async fn repair_single_corrupt_chunk<K: KvEngine>(
                 .collect();
             (eps, entry.chain_epoch)
         };
-        let mut saw_transient_topology = false;
+        let mut saw_transient_topology = peers.is_empty() && server.has_meta_endpoints();
         for ep in peers {
             match fetch_chunk_raw_from_peer(
                 server.peer_client(),

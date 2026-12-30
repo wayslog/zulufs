@@ -24,14 +24,15 @@ use zulufs_common::{
     CHUNK_SIZE_BYTES, ChainEpoch, CheckUnsupportedOpReq, CheckedRenameReq, CheckedRmdirReq,
     CheckedSealAndAtomicRenameReq, CheckedUnlinkReq, ChunkId, ChunkStripeRecord, ChunkVersion,
     CloseFileReq, CommitWriteBarrierReq, CreateReq, DirMeta, DrainPendingZeroReq, ExpectedDentry,
-    FileType, FlockMode, FlockReq, FlushWriteBufferReq, FlushWriteBufferResp, GetChunkRoutingReq,
-    GetChunkRoutingResp, GetattrReq, GetattrResp, InodeAttr, InodeAttrResp, InodeId, LinkReq,
-    LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq, ReaddirResp,
-    ReadlinkReq, ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq, ReserveChunksReq,
-    ReserveChunksResp, RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq, RpcOpCode,
-    SealAndAtomicRenameReq, SessionHeartbeatReq, SessionHeartbeatResp, SetattrReq, SymlinkReq,
-    TruncateReq, UnlinkReq, UnsupportedOpKind, VerifyWriterHandleReq, VerifyWriterHandleResp,
-    WireFrameHeader, WriteBufferMode, ZulufsError, dir_name_hash16,
+    FencedInodeNotice, FileType, FlockMode, FlockReq, FlushWriteBufferReq, FlushWriteBufferResp,
+    GetChunkRoutingReq, GetChunkRoutingResp, GetattrReq, GetattrResp, InodeAttr, InodeAttrResp,
+    InodeId, LinkReq, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq,
+    ReaddirResp, ReadlinkReq, ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq,
+    ReserveChunksReq, ReserveChunksResp, RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq,
+    RpcOpCode, SealAndAtomicRenameReq, SessionHeartbeatReq, SessionHeartbeatResp,
+    SessionHeartbeatV2Resp, SetattrReq, SymlinkReq, TruncateReq, UnlinkReq, UnsupportedOpKind,
+    VerifyWriterHandleReq, VerifyWriterHandleResp, WireFrameHeader, WriteBufferMode, ZulufsError,
+    dir_name_hash16,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -4357,6 +4358,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: SessionHeartbeatReq,
     ) -> zulufs_common::Result<SessionHeartbeatResp> {
+        let resp = self.session_heartbeat_v2(req).await?;
+        Ok(SessionHeartbeatResp {
+            heartbeat_seq: resp.heartbeat_seq,
+        })
+    }
+
+    pub async fn session_heartbeat_v2(
+        &self,
+        req: SessionHeartbeatReq,
+    ) -> zulufs_common::Result<SessionHeartbeatV2Resp> {
         let (t_recv, cb_changed) = {
             let _op_guard = self.lease_op_lock.lock().await;
             let t_recv = self.ensure_linearizable_leader().await?;
@@ -4385,9 +4396,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             };
             self.touch_session_lease(req.session_id, t_recv);
             if req.reported_sizes.is_empty() && !cb_changed {
-                return Ok(SessionHeartbeatResp {
+                return Ok(SessionHeartbeatV2Resp {
                     heartbeat_seq: req.heartbeat_seq,
-                    over_quota_inodes: Vec::new(),
+                    fenced_inodes: Vec::new(),
                 });
             }
             (t_recv, cb_changed)
@@ -4409,7 +4420,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
         }
 
-        let mut over_quota_inodes: Vec<InodeId> = Vec::new();
+        let mut fenced_inodes: Vec<FencedInodeNotice> = Vec::new();
         if !coalesced_sizes.is_empty() || cb_changed {
             match self
                 .propose_quota_aware(NamespaceCmd::ReportSessionState {
@@ -4420,7 +4431,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 })
                 .await
             {
-                Ok(_) => {}
+                Ok(raw) => {
+                    if !raw.is_empty() {
+                        fenced_inodes = zulufs_common::decode_compact(&raw)?;
+                    }
+                }
                 Err(e @ ZulufsError::ClientLeaseExpired { .. }) => return Err(e),
                 Err(e) if self.is_local_not_leader(&e) => return Err(e),
                 Err(_) => {
@@ -4534,7 +4549,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         })
                         .await?;
                     if !raw.is_empty() {
-                        over_quota_inodes = zulufs_common::decode_compact(&raw)?;
+                        fenced_inodes = zulufs_common::decode_compact(&raw)?;
                     }
                 }
             }
@@ -4555,9 +4570,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let post_ms = self.leases.lock().now_mono_ms().max(t_recv);
             self.touch_session_lease(req.session_id, post_ms);
         }
-        Ok(SessionHeartbeatResp {
+        Ok(SessionHeartbeatV2Resp {
             heartbeat_seq: req.heartbeat_seq,
-            over_quota_inodes,
+            fenced_inodes,
         })
     }
 
