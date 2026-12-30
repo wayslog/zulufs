@@ -34867,3 +34867,615 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
 
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 27 (`PRRT_kwDOWc4Yj87KmOAQ`):
+/// When a checkpointed in-flight hardlink group (in either `verify_progress` or `purge_progress`)
+/// cannot make progress due to an unreachable peer shard, quota-pressure trash reclamation must:
+/// 1. Preserve the in-flight progress while continuing to scan and evict younger healthy Trash
+///    Entries on reachable shards;
+/// 2. Avoid refreshing the checkpoint TTL on stalled passes so the blocked checkpoint expires
+///    cleanly once TTL elapses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle27_blocked_in_flight_hardlink_group_continues_scanning_and_expires_checkpoint() {
+    use zulufs_common::{
+        CloseFileReq, CommitWriteBarrierReq, CreateReq, GetDirQuotaReq, HomeShardId, InodeId,
+        LinkReq, MkdirReq, PosixErrorKind, PreShardDirReq, SetDirQuotaReq, UnlinkReq,
+    };
+
+    let node_a = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(0)],
+            host_placement: true,
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3_600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_a = BTreeMap::new();
+    mem_a.insert(1u64, node_a.endpoint().clone());
+    node_a.initialize_cluster(mem_a).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if node_a.placement().is_leader() && node_a.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    node_a.namespace().bootstrap_root().await.unwrap();
+
+    let node_b = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![node_a.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3_600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_b = BTreeMap::new();
+    mem_b.insert(1u64, node_b.endpoint().clone());
+    node_b.initialize_cluster(mem_b).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if node_b.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let s0 = node_a.namespace();
+    let s1 = node_b.namespace();
+
+    let create_sized_on = |ns: &Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+                           parent: InodeId,
+                           name: String,
+                           size: u64,
+                           session_id: u64,
+                           handle_id: u64| {
+        let ns = Arc::clone(ns);
+        async move {
+            let attr = ns
+                .create(CreateReq {
+                    parent,
+                    name,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    session_id,
+                    handle_id,
+                    callback_endpoint: None,
+                    expected_size: Some(size),
+                    alloc_view_id: 1,
+                })
+                .await
+                .unwrap()
+                .attr;
+            ns.commit_write_barrier(CommitWriteBarrierReq {
+                inode_id: attr.inode_id,
+                session_id,
+                min_size: size,
+                observed_truncate_seq: attr.truncate_seq,
+            })
+            .await
+            .unwrap();
+            ns.close_file(CloseFileReq {
+                inode_id: attr.inode_id,
+                session_id,
+                handle_id,
+                write: true,
+                final_size: Some(size),
+                observed_truncate_seq: attr.truncate_seq,
+            })
+            .await
+            .unwrap();
+            attr.inode_id
+        }
+    };
+
+    // Helper: set up a verify-blocked quota root with `blocked` homed on Shard 1 (2 links on S0,
+    // 4 links on S1) interleaved with 18 non-evictable 100B fillers on S1, plus a live `young`
+    // file (17,200B) on S0 totaling exactly 30,000B.
+    let setup_verify_blocked = |qname: &str, prefix: &str, sid_base: u64| {
+        let qname = qname.to_owned();
+        let prefix = prefix.to_owned();
+        let s0 = Arc::clone(s0);
+        let s1 = Arc::clone(s1);
+        async move {
+            let q = s0
+                .mkdir(MkdirReq {
+                    parent: InodeId::ROOT,
+                    name: qname,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                })
+                .await
+                .unwrap()
+                .attr
+                .inode_id;
+            s0.pre_shard_dir(PreShardDirReq {
+                dir_ino: q,
+                shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+            })
+            .await
+            .unwrap();
+            s0.set_dir_quota(SetDirQuotaReq {
+                dir_ino: q,
+                max_bytes: 30_000,
+                max_inodes: 0,
+            })
+            .await
+            .unwrap();
+
+            let s1_a = find_name_for_half(&format!("{prefix}_s1a"), true, 0);
+            let s1_b = find_name_for_half(&format!("{prefix}_s1b"), true, 1);
+            let s1_c = find_name_for_half(&format!("{prefix}_s1c"), true, 2);
+            let s1_d = find_name_for_half(&format!("{prefix}_s1d"), true, 3);
+            let s0_a = find_name_for_half(&format!("{prefix}_s0a"), false, 0);
+            let s0_b = find_name_for_half(&format!("{prefix}_s0b"), false, 1);
+            let blocked = create_sized_on(&s1, q, s1_a.clone(), 11_000, sid_base, 1).await;
+            assert_eq!(blocked.home_shard(), HomeShardId(1));
+            for nm in [&s1_b, &s1_c, &s1_d] {
+                s1.link(LinkReq {
+                    inode_id: blocked,
+                    new_parent: q,
+                    new_name: nm.clone(),
+                })
+                .await
+                .unwrap();
+            }
+            for nm in [&s0_a, &s0_b] {
+                s0.link(LinkReq {
+                    inode_id: blocked,
+                    new_parent: q,
+                    new_name: nm.clone(),
+                })
+                .await
+                .unwrap();
+            }
+            let _ = s0.run_outbox_delivery_pass().await.unwrap();
+            s0.unlink(UnlinkReq {
+                parent: q,
+                name: s0_a,
+            })
+            .await
+            .unwrap();
+            s0.unlink(UnlinkReq {
+                parent: q,
+                name: s0_b,
+            })
+            .await
+            .unwrap();
+            s1.unlink(UnlinkReq {
+                parent: q,
+                name: s1_a,
+            })
+            .await
+            .unwrap();
+
+            let mut fillers = Vec::with_capacity(18);
+            for i in 0..18u32 {
+                let fa = find_name_for_half(&format!("{prefix}_fa"), true, i);
+                let fb = find_name_for_half(&format!("{prefix}_fb"), true, i);
+                let fino =
+                    create_sized_on(&s1, q, fa.clone(), 100, sid_base + 1, u64::from(i) + 1).await;
+                assert_eq!(fino.home_shard(), HomeShardId(1));
+                s1.link(LinkReq {
+                    inode_id: fino,
+                    new_parent: q,
+                    new_name: fb,
+                })
+                .await
+                .unwrap();
+                s1.unlink(UnlinkReq {
+                    parent: q,
+                    name: fa,
+                })
+                .await
+                .unwrap();
+                fillers.push(fino);
+                if i == 5 {
+                    s1.unlink(UnlinkReq {
+                        parent: q,
+                        name: s1_b.clone(),
+                    })
+                    .await
+                    .unwrap();
+                } else if i == 11 {
+                    s1.unlink(UnlinkReq {
+                        parent: q,
+                        name: s1_c.clone(),
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            s1.unlink(UnlinkReq {
+                parent: q,
+                name: s1_d,
+            })
+            .await
+            .unwrap();
+
+            let young_name = find_name_for_half(&format!("{prefix}_young"), false, 0);
+            let young = create_sized_on(&s0, q, young_name.clone(), 17_200, sid_base + 2, 1).await;
+            let _ = s0.run_outbox_delivery_pass().await.unwrap();
+            let _ = s1.run_outbox_delivery_pass().await.unwrap();
+            assert_eq!(
+                s0.get_dir_quota(GetDirQuotaReq { dir_ino: q })
+                    .await
+                    .unwrap()
+                    .quota
+                    .unwrap()
+                    .used_bytes,
+                30_000
+            );
+            (q, blocked, fillers, young, young_name)
+        }
+    };
+
+    s0.set_quota_trash_scan_item_budget(10);
+    s0.set_hardlink_verify_budget_for_test(1, 1);
+    s0.set_hardlink_verify_link_cap_for_test(2);
+
+    // 1. Verify-blocked falls through to younger healthy trash (`q_evict`).
+    let (q_evict, blocked_evict, fillers_evict, young_ok, young_ok_name) =
+        setup_verify_blocked("c27_q_evict", "c27ev", 2700).await;
+    let err = s0
+        .create(CreateReq {
+            parent: q_evict,
+            name: find_name_for_half("c27ev_new", false, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2709,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(12_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(s0.has_in_flight_hardlink_checkpoint_for_test(q_evict, blocked_evict));
+    assert!(!s0.has_in_flight_purge_checkpoint_for_test(q_evict, blocked_evict));
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s0.unlink(UnlinkReq {
+        parent: q_evict,
+        name: young_ok_name,
+    })
+    .await
+    .unwrap();
+
+    // 2. Verify-blocked checkpoint preserves progress before TTL and expires after TTL (`q_expire`).
+    let (q_expire, blocked_expire, fillers_expire, _young_expire, _young_expire_name) =
+        setup_verify_blocked("c27_q_expire", "c27ex", 2710).await;
+    let err = s0
+        .create(CreateReq {
+            parent: q_expire,
+            name: find_name_for_half("c27ex_new", false, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2719,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(12_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(s0.has_in_flight_hardlink_checkpoint_for_test(q_expire, blocked_expire));
+    assert!(!s0.has_in_flight_purge_checkpoint_for_test(q_expire, blocked_expire));
+    let q_expire_checkpointed = Instant::now();
+
+    // 3. Purge-blocked falls through to younger healthy trash (`q_purge`).
+    let q_purge = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c27_q_purge".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_purge,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_purge,
+        max_bytes: 30_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let p_s0a = find_name_for_half("c27p_s0a", false, 0);
+    let p_s0b = find_name_for_half("c27p_s0b", false, 1);
+    let p_s1a = find_name_for_half("c27p_s1a", true, 0);
+    let p_s1b = find_name_for_half("c27p_s1b", true, 1);
+    let blocked_purge = create_sized_on(s0, q_purge, p_s0a.clone(), 11_000, 2720, 1).await;
+    assert_eq!(blocked_purge.home_shard(), HomeShardId(0));
+    s0.link(LinkReq {
+        inode_id: blocked_purge,
+        new_parent: q_purge,
+        new_name: p_s0b.clone(),
+    })
+    .await
+    .unwrap();
+    for nm in [&p_s1a, &p_s1b] {
+        s1.link(LinkReq {
+            inode_id: blocked_purge,
+            new_parent: q_purge,
+            new_name: nm.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_purge,
+        name: p_s0a,
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_purge,
+        name: p_s0b,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: q_purge,
+        name: p_s1a,
+    })
+    .await
+    .unwrap();
+    for i in 0..10u32 {
+        let fa = find_name_for_half("c27p_fa", true, i);
+        let fb = find_name_for_half("c27p_fb", true, i);
+        let fino = create_sized_on(s1, q_purge, fa.clone(), 100, 2721, u64::from(i) + 1).await;
+        s1.link(LinkReq {
+            inode_id: fino,
+            new_parent: q_purge,
+            new_name: fb,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: q_purge,
+            name: fa,
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s1.unlink(UnlinkReq {
+        parent: q_purge,
+        name: p_s1b,
+    })
+    .await
+    .unwrap();
+    let young_purge_name = find_name_for_half("c27p_young", false, 0);
+    let young_purge = create_sized_on(s0, q_purge, young_purge_name.clone(), 18_000, 2722, 1).await;
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_purge })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        30_000
+    );
+
+    let mut entered_purge = false;
+    for attempt in 0..8u32 {
+        let res = s0
+            .create(CreateReq {
+                parent: q_purge,
+                name: find_name_for_half("c27p_new", false, attempt),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 2729,
+                handle_id: u64::from(attempt) + 1,
+                callback_endpoint: None,
+                expected_size: Some(12_000),
+                alloc_view_id: 1,
+            })
+            .await;
+        assert_eq!(res.unwrap_err().posix_error_kind(), PosixErrorKind::Edquot);
+        if s0.has_in_flight_purge_checkpoint_for_test(q_purge, blocked_purge) {
+            entered_purge = true;
+            break;
+        }
+    }
+    assert!(
+        entered_purge,
+        "blocked_purge must enter spilled purge_progress with Shard 1 still pending"
+    );
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s0.unlink(UnlinkReq {
+        parent: q_purge,
+        name: young_purge_name,
+    })
+    .await
+    .unwrap();
+
+    // 4. Shut down Shard 1 (`node_b`) so all in-flight hardlink groups block on remote RPC errors.
+    node_b.shutdown().await;
+
+    // `q_evict`: falls through past stalled `blocked_evict` and evicts `young_ok`.
+    s0.create(CreateReq {
+        parent: q_evict,
+        name: find_name_for_half("c27ev_ok", false, 0),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 2730,
+        handle_id: 1,
+        callback_endpoint: None,
+        expected_size: Some(12_000),
+        alloc_view_id: 1,
+    })
+    .await
+    .expect("create on q_evict must fall through past verify-blocked group and evict young_ok");
+    let s0_trash_after = s0.list_trash().await.unwrap().items;
+    assert!(
+        s0_trash_after.iter().all(|r| r.inode_id != young_ok),
+        "young_ok must be evicted on q_evict"
+    );
+    assert_eq!(
+        s0_trash_after
+            .iter()
+            .filter(|r| r.inode_id == blocked_evict)
+            .count(),
+        2,
+        "blocked_evict Shard 0 links must remain untouched while Shard 1 is unreachable"
+    );
+    assert!(
+        fillers_evict
+            .iter()
+            .all(|f| s0_trash_after.iter().all(|r| r.inode_id != *f))
+    );
+
+    // `q_purge`: falls through past stalled `purge_progress` and evicts `young_purge`.
+    s0.create(CreateReq {
+        parent: q_purge,
+        name: find_name_for_half("c27p_ok", false, 0),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 2731,
+        handle_id: 1,
+        callback_endpoint: None,
+        expected_size: Some(12_000),
+        alloc_view_id: 1,
+    })
+    .await
+    .expect("create on q_purge must fall through past purge-blocked group and evict young_purge");
+    assert!(
+        s0.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .all(|r| r.inode_id != young_purge),
+        "young_purge must be evicted on q_purge"
+    );
+
+    // `q_expire`: preserves checkpoint before TTL and expires it after TTL without refreshing.
+    let exp_ttl = q_expire_checkpointed.elapsed() + Duration::from_millis(1200);
+    s0.set_quota_trash_checkpoint_ttl_for_test(exp_ttl);
+    let err = s0
+        .create(CreateReq {
+            parent: q_expire,
+            name: find_name_for_half("c27ex_r1", false, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2732,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(12_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(
+        s0.has_in_flight_hardlink_checkpoint_for_test(q_expire, blocked_expire),
+        "blocked checkpoint must be preserved before TTL expires"
+    );
+    assert!(
+        fillers_expire
+            .iter()
+            .all(|f| !s0.has_in_flight_hardlink_checkpoint_for_test(q_expire, *f)),
+        "zero-progress fillers must not be promoted into in-flight checkpoints"
+    );
+    let wait_r2 = exp_ttl
+        .saturating_sub(Duration::from_millis(600))
+        .saturating_sub(q_expire_checkpointed.elapsed());
+    if !wait_r2.is_zero() {
+        tokio::time::sleep(wait_r2).await;
+    }
+    let err = s0
+        .create(CreateReq {
+            parent: q_expire,
+            name: find_name_for_half("c27ex_r2", false, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2732,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(12_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(
+        s0.has_in_flight_hardlink_checkpoint_for_test(q_expire, blocked_expire),
+        "blocked checkpoint must still be preserved before TTL expires on r2 (elapsed={:?}, ttl={exp_ttl:?})",
+        q_expire_checkpointed.elapsed()
+    );
+    let wait_r3 =
+        (exp_ttl + Duration::from_millis(80)).saturating_sub(q_expire_checkpointed.elapsed());
+    if !wait_r3.is_zero() {
+        tokio::time::sleep(wait_r3).await;
+    }
+    let err = s0
+        .create(CreateReq {
+            parent: q_expire,
+            name: find_name_for_half("c27ex_r3", false, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2732,
+            handle_id: 3,
+            callback_endpoint: None,
+            expected_size: Some(12_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(
+        !s0.has_quota_trash_checkpoint_for_test(q_expire),
+        "blocked checkpoint must expire after TTL without refreshing"
+    );
+
+    node_a.shutdown().await;
+}
