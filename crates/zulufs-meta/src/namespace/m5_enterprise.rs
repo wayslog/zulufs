@@ -743,10 +743,21 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
         {
             let rem = q.max_bytes.saturating_sub(q.used_bytes);
             if min_req > rem {
+                let (init_used_b, init_used_i) = quota_cache
+                    .initial_home_used
+                    .get(&qroot)
+                    .copied()
+                    .unwrap_or((q.used_bytes, q.used_inodes));
+                let batch_need_b = q
+                    .used_bytes
+                    .saturating_add(min_req)
+                    .saturating_sub(init_used_b)
+                    .max(min_req);
+                let batch_need_i = q.used_inodes.saturating_sub(init_used_i);
                 return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
                     qroot,
-                    min_req - rem,
-                    0,
+                    batch_need_b,
+                    batch_need_i,
                     &format!("directory quota exceeded reserving chunk bytes for {qroot:?}"),
                 )));
             }
@@ -786,12 +797,23 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
         return Ok(None);
     }
     if grant.avail_bytes < min_req {
+        let (init_b, init_i) = quota_cache
+            .initial_grant_avail
+            .get(&qroot)
+            .copied()
+            .unwrap_or((0, 0));
+        let shortfall_b = min_req.saturating_sub(grant.avail_bytes);
+        let total_need_b = init_b.saturating_add(shortfall_b);
+        let total_need_i = init_i.saturating_sub(grant.avail_inodes);
+        let total_pref_b = init_b
+            .saturating_add(preferred_extra_bytes.saturating_sub(grant.avail_bytes))
+            .max(total_need_b);
         return Err(ZulufsError::QuotaExceeded(
             encode_quota_grant_needed_with_preferred(
                 qroot,
-                min_req,
-                0,
-                preferred_extra_bytes.max(min_req),
+                total_need_b,
+                total_need_i,
+                total_pref_b,
             ),
         ));
     }
@@ -1552,10 +1574,8 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     } else {
         let rem_b = quota.max_bytes.saturating_sub(quota.used_bytes);
         if rem_b < req.min_bytes {
-            let def_b = req.min_bytes - rem_b;
-            let def_i = if !max_inodes_unlimited {
+            let need_i = if !max_inodes_unlimited {
                 req.min_inodes
-                    .saturating_sub(quota.max_inodes.saturating_sub(quota.used_inodes))
             } else {
                 0
             };
@@ -1565,8 +1585,8 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
             );
             return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
                 req.quota_root_ino,
-                def_b,
-                def_i,
+                req.min_bytes,
+                need_i,
                 &detail,
             )));
         }
@@ -1596,15 +1616,19 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     } else {
         let rem_i = quota.max_inodes.saturating_sub(quota.used_inodes);
         if rem_i < req.min_inodes {
-            let def_i = req.min_inodes - rem_i;
+            let need_b = if !max_bytes_unlimited {
+                req.min_bytes
+            } else {
+                0
+            };
             let detail = format!(
                 "dir quota {:?} inodes exceeded on grant request ({} + {} > {})",
                 req.quota_root_ino, quota.used_inodes, req.min_inodes, quota.max_inodes
             );
             return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
                 req.quota_root_ino,
-                0,
-                def_i,
+                need_b,
+                req.min_inodes,
                 &detail,
             )));
         }

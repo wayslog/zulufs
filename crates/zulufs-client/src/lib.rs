@@ -2090,6 +2090,12 @@ impl ZulufsClient {
                     && u64::from(a.alloc_map.reserved_upper_bound())
                         .saturating_mul(CHUNK_SIZE_BYTES as u64)
                         <= a.size
+                    && self
+                        .session
+                        .get_inode_state(handle.inode_id)
+                        .is_none_or(|st| {
+                            st.attr.truncate_seq == obs_seq && a.size >= st.persisted_size
+                        })
                 {
                     self.session.clear_quota_fenced(handle.inode_id);
                 }
@@ -2101,10 +2107,8 @@ impl ZulufsClient {
             }
             Err(e) => return Err(e),
         };
-        self.session.with_inode_state_mut(handle.inode_id, |st| {
-            st.attr.size = st.attr.size.max(attr.size);
-            st.dirty_size_reported = true;
-        });
+        self.session
+            .ack_committed_write_barrier(handle.inode_id, &attr, obs_seq);
         self.coherence
             .on_data_mutated(origin, handle.inode_id)
             .await;

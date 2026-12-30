@@ -854,6 +854,30 @@ impl SessionAgent {
         self.quota_fences.lock().fenced.remove(&ino);
     }
 
+    /// Applies an acknowledged `NsCommitWriteBarrier` response for `ino` without clobbering
+    /// concurrent sibling handle extensions (`st.persisted_size > committed_attr.size`),
+    /// truncate generation changes, or active quota fences (`PRRT_kwDOWc4Yj87KjypR`).
+    pub fn ack_committed_write_barrier(
+        &self,
+        ino: InodeId,
+        committed_attr: &InodeAttr,
+        observed_truncate_seq: u32,
+    ) {
+        let mut map = self.inodes.lock();
+        let fences = self.quota_fences.lock();
+        if let Some(st) = map.get_mut(&ino)
+            && st.attr.truncate_seq == committed_attr.truncate_seq
+        {
+            st.attr.size = st.attr.size.max(committed_attr.size);
+            if committed_attr.size >= st.persisted_size
+                && committed_attr.truncate_seq == observed_truncate_seq
+                && !fences.fenced.contains(&ino)
+            {
+                st.dirty_size_reported = true;
+            }
+        }
+    }
+
     pub fn mark_reopened_growth_unverified(&self, ino: InodeId) {
         self.quota_fences
             .lock()

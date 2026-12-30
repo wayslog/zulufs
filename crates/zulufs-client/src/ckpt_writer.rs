@@ -436,15 +436,20 @@ impl CheckpointWriter {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
-        let prev_persisted = self
-            .session
-            .get_inode_state(self.inode_id)
-            .map(|s| (s.persisted_size, s.dirty_size_reported));
-        self.session.with_inode_state_mut(self.inode_id, |st| {
-            if max_end > st.persisted_size {
+        let prev_persisted = self.session.with_inode_state_mut(self.inode_id, |st| {
+            let prev = (
+                st.attr.truncate_seq,
+                st.persisted_size,
+                st.dirty_size_reported,
+            );
+            let did_bump = if st.attr.truncate_seq == obs_tseq && max_end > st.persisted_size {
                 st.persisted_size = max_end;
                 st.dirty_size_reported = false;
-            }
+                true
+            } else {
+                false
+            };
+            (prev, did_bump)
         });
         let committed_attr: InodeAttr = match self
             .router
@@ -466,9 +471,9 @@ impl CheckpointWriter {
                 self.poisoned = true;
                 if matches!(e, ZulufsError::QuotaExceeded(_)) {
                     self.session.mark_quota_fenced(self.inode_id);
-                } else if let Some((prev_sz, prev_rep)) = prev_persisted {
+                } else if let Some(((prev_tseq, prev_sz, prev_rep), true)) = prev_persisted {
                     self.session.with_inode_state_mut(self.inode_id, |st| {
-                        if st.persisted_size == max_end {
+                        if st.attr.truncate_seq == prev_tseq && st.persisted_size == max_end {
                             st.persisted_size = prev_sz;
                             st.dirty_size_reported = prev_rep;
                         }
@@ -477,10 +482,8 @@ impl CheckpointWriter {
                 return Err(e);
             }
         };
-        self.session.with_inode_state_mut(self.inode_id, |st| {
-            st.attr.size = st.attr.size.max(committed_attr.size);
-            st.dirty_size_reported = true;
-        });
+        self.session
+            .ack_committed_write_barrier(self.inode_id, &committed_attr, obs_tseq);
         self.coherence
             .on_data_mutated(self.origin, self.inode_id)
             .await;

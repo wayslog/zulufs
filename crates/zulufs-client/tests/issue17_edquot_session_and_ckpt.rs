@@ -2935,3 +2935,120 @@ async fn cycle18_full_quota_reopen_overwrite_succeeds_and_growth_fails_edquot() 
     client.shutdown();
     cluster.shutdown().await;
 }
+
+/// Regression test for Cycle 21 (`PRRT_kwDOWc4Yj87KjypR`):
+/// A `CheckpointWriter::flush_chain` `NsCommitWriteBarrier` ACK covering only 256 KiB must NOT
+/// clobber a concurrent sibling writable handle's 512 KiB extension (`dirty_size_reported = false`),
+/// and `ack_committed_write_barrier` must preserve `dirty_size_reported = false` on truncate_seq
+/// mismatch or active quota fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle21_commit_write_barrier_preserves_concurrent_dirty_size_updates() {
+    use zulufs_client::{CheckpointWriter, DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS};
+    use zulufs_common::{HomeShardId, InodeId};
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(60_000, 0, Duration::from_secs(3_600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_secs(60);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+
+    let mut cw: CheckpointWriter = client
+        .create_checkpoint_writer(
+            InodeId::ROOT,
+            "c21_barrier.pt.tmp",
+            0o644,
+            Some((SUBBLOCK_SIZE_BYTES * 2) as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw_ino = cw.inode_id();
+    let sb = SUBBLOCK_SIZE_BYTES as u64;
+    cw.write(&vec![0x11u8; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+
+    // Sibling writable handle extends the same inode to 512 KiB while Meta still has size 0.
+    let (fh_sib, _open_resp) = client.open(cw_ino, true, false, None).await.unwrap();
+    client
+        .pwrite(&fh_sib, sb, &vec![0x22u8; SUBBLOCK_SIZE_BYTES])
+        .await
+        .unwrap();
+    let pre = client.session().get_inode_state(cw_ino).unwrap();
+    assert_eq!(pre.persisted_size, sb * 2);
+    assert!(!pre.dirty_size_reported);
+    assert_eq!(client.getattr(cw_ino).await.unwrap().attr.size, 0);
+
+    // CheckpointWriter flushes 256 KiB barrier: must NOT clear dirty_size_reported on the 512 KiB extension.
+    cw.flush_chain().await.unwrap();
+    assert_eq!(client.getattr(cw_ino).await.unwrap().attr.size, sb);
+    let mid = client.session().get_inode_state(cw_ino).unwrap();
+    assert_eq!(mid.persisted_size, sb * 2);
+    assert!(
+        !mid.dirty_size_reported,
+        "256 KiB barrier ACK must preserve dirty_size_reported=false for sibling 512 KiB extension"
+    );
+
+    // Heartbeat must report the 512 KiB extension and then clear dirty_size_reported.
+    client.session().send_heartbeat_once().await.unwrap();
+    assert_eq!(
+        s0.getattr(zulufs_common::GetattrReq { inode_id: cw_ino })
+            .await
+            .unwrap()
+            .attr
+            .size,
+        sb * 2
+    );
+    let post_hb = client.session().get_inode_state(cw_ino).unwrap();
+    assert_eq!(post_hb.persisted_size, sb * 2);
+    assert!(post_hb.dirty_size_reported);
+
+    // Verify ack_committed_write_barrier guards against truncate_seq mismatch and active quota fence.
+    let mut base_attr = post_hb.attr.clone();
+    let obs_tseq = base_attr.truncate_seq;
+    client.session().with_inode_state_mut(cw_ino, |st| {
+        st.persisted_size = sb * 2;
+        st.dirty_size_reported = false;
+    });
+    // Truncate-seq mismatch: must not inflate st.attr.size or mark reported.
+    let mut stale_attr = base_attr.clone();
+    stale_attr.truncate_seq = obs_tseq.wrapping_add(1);
+    stale_attr.size = sb * 4;
+    client
+        .session()
+        .ack_committed_write_barrier(cw_ino, &stale_attr, obs_tseq);
+    let after_mismatch = client.session().get_inode_state(cw_ino).unwrap();
+    assert_eq!(after_mismatch.attr.size, post_hb.attr.size);
+    assert!(!after_mismatch.dirty_size_reported);
+
+    // Active quota fence: must not mark reported even when size covers persisted_size.
+    client.session().mark_quota_fenced(cw_ino);
+    base_attr.size = sb * 2;
+    client
+        .session()
+        .ack_committed_write_barrier(cw_ino, &base_attr, obs_tseq);
+    assert!(
+        !client
+            .session()
+            .get_inode_state(cw_ino)
+            .unwrap()
+            .dirty_size_reported
+    );
+
+    // Once unfenced and size covers persisted_size with matching truncate_seq, marks reported.
+    client.session().clear_quota_fenced(cw_ino);
+    client
+        .session()
+        .ack_committed_write_barrier(cw_ino, &base_attr, obs_tseq);
+    assert!(
+        client
+            .session()
+            .get_inode_state(cw_ino)
+            .unwrap()
+            .dirty_size_reported
+    );
+
+    client.close(&fh_sib).await.unwrap();
+    cw.abort().await.unwrap();
+    client.shutdown();
+    cluster.shutdown().await;
+}

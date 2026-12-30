@@ -32644,3 +32644,108 @@ async fn cycle20_unresolved_trash_reconcile_resumes_cursor_and_wraps_without_sta
 
     srv.shutdown().await;
 }
+
+/// Cycle 21 (`PRRT_kwDOWc4Yj87KjypM`): With 100 MiB quota, 50 MiB retained in Trash, and 40 MiB
+/// live (10 MiB headroom remaining), opening a closed empty file with `expected_size: Some(20 MiB)`
+/// must pass the full 20 MiB requirement (not the pre-subtracted 10 MiB deficit) to
+/// `reclaim_home_quota_headroom` so Trash is evicted instead of failing with `EDQUOT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle21_home_chunk_reservation_quota_reclaim_passes_full_requirement() {
+    use zulufs_common::{
+        GetDirQuotaReq, HomeShardId, InodeId, ListQuotaTrashReq, MkdirReq, OpenFileReq,
+        SetDirQuotaReq, UnlinkReq,
+    };
+
+    let mib = 1024 * 1024u64;
+    let srv = start_manual_sweep_meta(&[0], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+
+    let q = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c21_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q,
+        max_bytes: 100 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let f_trash = routed_create_and_write_bytes(&srv, q, "trash_50m.bin", 50 * mib, 2100, 1)
+        .await
+        .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q,
+        name: "trash_50m.bin".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        50 * mib
+    );
+
+    let _f_live = routed_create_and_write_bytes(&srv, q, "live_40m.bin", 40 * mib, 2100, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        90 * mib
+    );
+
+    let f_target = routed_create_and_write_bytes(&srv, q, "target_empty.bin", 0, 2100, 3)
+        .await
+        .unwrap();
+    assert_eq!(f_target.size, 0);
+
+    // 90 MiB used + 20 MiB required > 100 MiB max (10 MiB remaining headroom).
+    // Must evict `f_trash` (50 MiB) instead of returning spurious EDQUOT.
+    s0.open_file(OpenFileReq {
+        inode_id: f_target.inode_id,
+        session_id: 2101,
+        handle_id: 1,
+        write: true,
+        trunc: false,
+        callback_endpoint: None,
+        expected_size: Some(20 * mib),
+    })
+    .await
+    .expect("open_file with partial headroom must evict retained trash and succeed");
+
+    let remaining_trash = s0
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    assert!(
+        remaining_trash
+            .iter()
+            .all(|it| it.inode_id != f_trash.inode_id),
+        "f_trash must be evicted to satisfy the 20 MiB open_file reservation"
+    );
+
+    srv.shutdown().await;
+}

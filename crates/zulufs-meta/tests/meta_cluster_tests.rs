@@ -201,24 +201,10 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
         .expect("get alloc view 1");
     assert_eq!(view1.alloc_view.alloc_view_id, 1);
 
-    // 2. Boot-instance-id restart bumps ChainEpoch immediately on affected chains.
-    let before_ep = ct.chain_table.chains[&ChainId(1)].chain_epoch;
-    let hb = servers[p_leader_idx]
-        .placement()
-        .target_heartbeat(TargetHeartbeatReq {
-            target_id: TargetId(1),
-            boot_instance_id: 999,
-            heartbeat_seq: 1,
-            free_bytes: 900_000_000,
-            total_bytes: 1_000_000_000,
-            worker_progress_tickets: Vec::new(),
-        })
-        .await
-        .expect("restart heartbeat");
-    assert!(hb.chain_table.chains[&ChainId(1)].chain_epoch > before_ep);
-
-    // 3. TailLearner replica migration on permanent virtual ChainId(1): register Host 4 target,
+    // 2. TailLearner replica migration on permanent virtual ChainId(1): register Host 4 target,
     //    BeginTailLearnerSync -> PromoteTailLearner replaces TargetId(3) without deleting ChainId(1).
+    //    Runs before the boot_instance_id bounce below so the 80ms background placement sweep does
+    //    not auto-schedule TargetId(1)'s catch-up plan ahead of this manual BeginTailLearnerSync.
     let (mtcp4, ep4) = spawn_mock_fence_target(4, 4, 4, 104).await;
     mock_tcps.push(mtcp4);
     servers[p_leader_idx]
@@ -261,6 +247,22 @@ async fn three_node_meta_leader_failover_preserves_flock_orphan_and_placement() 
     assert!(c1.members.contains(&TargetId(4)));
     assert!(!c1.members.contains(&TargetId(3)));
     assert_eq!(c1.chain_epoch, ChainEpoch(pre_prom_ep.0 + 1));
+
+    // 3. Boot-instance-id restart bumps ChainEpoch immediately on affected chains.
+    let before_ep = c1.chain_epoch;
+    let hb = servers[p_leader_idx]
+        .placement()
+        .target_heartbeat(TargetHeartbeatReq {
+            target_id: TargetId(1),
+            boot_instance_id: 999,
+            heartbeat_seq: 1,
+            free_bytes: 900_000_000,
+            total_bytes: 1_000_000_000,
+            worker_progress_tickets: Vec::new(),
+        })
+        .await
+        .expect("restart heartbeat");
+    assert!(hb.chain_table.chains[&ChainId(1)].chain_epoch > before_ep);
 
     // 4. Create file, take exclusive flock, unlink while open (OrphanInode), check ADR-0006 unsupported ops.
     let created = servers[n_leader_idx]
