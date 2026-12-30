@@ -14,6 +14,7 @@ pub mod types;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -142,6 +143,17 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// duplicate RPCs return `Busy` while retries after a failed/interrupted RPC immediately
     /// probe & fence any residual `b"HI/{op_id}"` without waiting for `expires_at_ms`.
     in_flight_trash_restores: Mutex<HashSet<u64>>,
+    /// Per-pass item budget for quota-pressure trash scans (`DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS`).
+    quota_trash_scan_item_budget: AtomicUsize,
+}
+
+const DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrashReclaimOutcome {
+    Satisfied,
+    MadePartialProgress,
+    Exhausted,
 }
 
 impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
@@ -181,7 +193,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
+            quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn set_quota_trash_scan_item_budget(&self, max_items: usize) {
+        self.quota_trash_scan_item_budget
+            .store(max_items.max(1), Ordering::Relaxed);
     }
 
     async fn alloc_persisted_saga_seq(
@@ -534,7 +553,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         m5_enterprise::parse_home_quota_exceeded(&msg)
                     {
                         let tries = home_reclaim_by_root.entry(qroot).or_insert(0);
-                        if *tries < 3 {
+                        if *tries < 8 {
                             *tries += 1;
                             if self
                                 .reclaim_home_quota_headroom(qroot, need_b, need_i)
@@ -4344,92 +4363,64 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::PreShardDirReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        let dom_before_version = self
+            .fetch_dir_owner_mode_any_shard(req.dir_ino)
+            .await
+            .map_or(0, |d| d.version);
         let raw = self
             .propose_internal(NamespaceCmd::PreShardDir(req.clone()))
             .await?;
         let dir_meta: DirMeta = zulufs_common::decode_compact(&raw)?;
         let self_shard = self.fsm.config().home_shard;
-        let mut saw_qroot = dir_meta.quota_root_ino.is_some();
-        let dom = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await?;
-        let sync_req = zulufs_common::SyncDirOwnerModeReq {
-            dir_ino: req.dir_ino,
-            uid: dom.uid,
-            mode: dom.mode,
-            version: dom.version,
-        };
-        let mut synced_shards = std::collections::BTreeSet::new();
+        let mut remote_shards = std::collections::BTreeSet::new();
         for part in &dir_meta.partitions {
             if part.owner_shard != self_shard {
-                let latest_qroot = self
-                    .fsm
-                    .load_dir_meta(self.kv.as_ref(), self.cfs, req.dir_ino)
-                    .await?
-                    .and_then(|d| d.quota_root_ino)
-                    .or(dir_meta.quota_root_ino);
-                saw_qroot |= latest_qroot.is_some();
-                if synced_shards.insert(part.owner_shard.0) {
-                    let _: () = self
+                remote_shards.insert(part.owner_shard.0);
+            }
+        }
+        if !remote_shards.is_empty() {
+            // `apply_pre_shard_dir` atomically staged durable `InstallPreShardedPartition` outbox
+            // items in `b"U/"`. Converge foreground delivery with bounded retries so healthy
+            // callers see immediately usable partitions, while crashes or outages recover via
+            // background `run_outbox_delivery_pass`.
+            let mut last_pending_err: Option<ZulufsError> = None;
+            for attempt in 0..8u8 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let _ = self.run_outbox_delivery_pass().await;
+                if !self.has_pending_pre_shard_outbox(req.dir_ino).await? {
+                    last_pending_err = None;
+                    break;
+                }
+                last_pending_err = Some(ZulufsError::TransportClosed(format!(
+                    "InstallPreShardedPartition outbox delivery still pending for {:?}",
+                    req.dir_ino
+                )));
+            }
+            if let Some(err) = last_pending_err {
+                return Err(err);
+            }
+            if let Ok(dom_after) = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await
+                && dom_after.version > dom_before_version
+            {
+                let sync_after = zulufs_common::SyncDirOwnerModeReq {
+                    dir_ino: req.dir_ino,
+                    uid: dom_after.uid,
+                    mode: dom_after.mode,
+                    version: dom_after.version,
+                };
+                for sh in remote_shards {
+                    let _: zulufs_common::Result<()> = self
                         .call_remote_shard(
-                            part.owner_shard,
+                            zulufs_common::HomeShardId(sh),
                             RpcOpCode::NsSyncDirOwnerMode,
                             true,
-                            &sync_req,
+                            &sync_after,
                         )
-                        .await?;
+                        .await;
                 }
-                let install = zulufs_common::InstallPartitionEntriesReq {
-                    dir_ino: req.dir_ino,
-                    parent_ino: dir_meta.parent_ino,
-                    partition: *part,
-                    quota_root_ino: latest_qroot,
-                    entries: Vec::new(),
-                    append_batch: false,
-                    final_batch: true,
-                };
-                let _: DirMeta = self
-                    .call_remote_shard(
-                        part.owner_shard,
-                        RpcOpCode::NsInstallPartitionEntries,
-                        true,
-                        &install,
-                    )
-                    .await?;
-                let _: () = self
-                    .call_remote_shard(
-                        part.owner_shard,
-                        RpcOpCode::NsConfirmPartitionSplit,
-                        true,
-                        &zulufs_common::ConfirmPartitionSplitReq {
-                            dir_ino: req.dir_ino,
-                            partition: *part,
-                        },
-                    )
-                    .await?;
             }
-        }
-        if !synced_shards.is_empty()
-            && let Ok(dom_after) = self.fetch_dir_owner_mode_any_shard(req.dir_ino).await
-            && dom_after.version > dom.version
-        {
-            let sync_after = zulufs_common::SyncDirOwnerModeReq {
-                dir_ino: req.dir_ino,
-                uid: dom_after.uid,
-                mode: dom_after.mode,
-                version: dom_after.version,
-            };
-            for sh in synced_shards {
-                let _: zulufs_common::Result<()> = self
-                    .call_remote_shard(
-                        zulufs_common::HomeShardId(sh),
-                        RpcOpCode::NsSyncDirOwnerMode,
-                        true,
-                        &sync_after,
-                    )
-                    .await;
-            }
-        }
-        if saw_qroot {
-            self.flush_pending_outbox_best_effort().await;
         }
         let parent_gen =
             m5_enterprise::load_dir_parent_gen(self.kv.as_ref(), self.cfs, req.dir_ino).await?;
@@ -4437,6 +4428,27 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             dir_meta,
             parent_gen,
         })
+    }
+
+    async fn has_pending_pre_shard_outbox(&self, dir_ino: InodeId) -> zulufs_common::Result<bool> {
+        for (_k, v) in self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
+            .await?
+        {
+            if let Ok(item) = schema::decode_persisted_outbox_item(&v)
+                && matches!(
+                    item.op,
+                    zulufs_common::CrossShardOutboxOp::InstallPreShardedPartition {
+                        dir_ino: target_dir,
+                        ..
+                    } if target_dir == dir_ino
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[inline]
@@ -5594,7 +5606,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::AcquireQuotaGrantReq,
     ) -> zulufs_common::Result<zulufs_common::AcquireQuotaGrantResp> {
         let coord_lock = self.quota_coord_lock_for(req.quota_root_ino);
-        let _coord_guard = coord_lock.lock().await;
+        let mut _coord_guard = coord_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
 
         // Reconcile any shards (including `req.requester_shard`!) that have not yet synced to
@@ -5624,6 +5636,51 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .await;
                 if requester_needs_sync {
                     sync_res?;
+                }
+            }
+        }
+        // Re-load ledger after epoch sync: fast-reject out-of-order shard-scoped `grant_id`s and
+        // reconcile any dropped prior unconfirmed grant belonging to `req.requester_shard` BEFORE
+        // allocating a newer grant so `evicted_grant_watermark` can never leapfrog a skipped grant!
+        {
+            let ledger =
+                m5_enterprise::load_quota_ledger(self.kv.as_ref(), self.cfs, req.quota_root_ino)
+                    .await?;
+            let self_shard = self.fsm.config().home_shard;
+            let is_cached = ledger.issued_grants.contains_key(&req.grant_id);
+            let shard_scoped_grant = (req.grant_id >> 48) == u64::from(req.requester_shard.0);
+            if !is_cached && shard_scoped_grant {
+                let max_seen = ledger
+                    .max_grant_id_by_shard
+                    .get(&req.requester_shard)
+                    .copied()
+                    .unwrap_or(0);
+                if req.grant_id <= max_seen {
+                    return Err(ZulufsError::StaleHandle(format!(
+                        "stale out-of-order quota grant_id {} <= {} for shard {:?}",
+                        req.grant_id, max_seen, req.requester_shard
+                    )));
+                }
+            }
+            if req.requester_shard != self_shard && !is_cached {
+                let has_stale_unconfirmed_for_requester =
+                    ledger
+                        .unconfirmed_grants
+                        .iter()
+                        .any(|(&gid, &(gsh, _, _))| {
+                            gsh == req.requester_shard
+                                && gid != req.grant_id
+                                && !req.confirmed_grant_ids.contains(&gid)
+                        });
+                if has_stale_unconfirmed_for_requester {
+                    self.recall_remote_grants_targets_locked(
+                        req.quota_root_ino,
+                        &[req.requester_shard],
+                        u64::MAX,
+                        u64::MAX,
+                        true,
+                    )
+                    .await?;
                 }
             }
         }
@@ -5777,8 +5834,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             0
                         };
                     }
-                    if need_trash_b > 0 || need_trash_i > 0 {
-                        let _ = self
+                    for _pass in 0..8u8 {
+                        if need_trash_b == 0 && need_trash_i == 0 {
+                            break;
+                        }
+                        match self
                             .reclaim_quota_pressure_trash_locked(
                                 req.quota_root_ino,
                                 need_trash_b,
@@ -5787,7 +5847,66 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 req.min_inodes,
                                 Some((req.requester_shard, requester_floor.0, requester_floor.1)),
                             )
-                            .await?;
+                            .await?
+                        {
+                            TrashReclaimOutcome::Satisfied | TrashReclaimOutcome::Exhausted => {
+                                break;
+                            }
+                            TrashReclaimOutcome::MadePartialProgress => {
+                                drop(_coord_guard);
+                                tokio::task::yield_now().await;
+                                _coord_guard = coord_lock.lock().await;
+                                let _ = self.ensure_linearizable_leader().await?;
+                                let ledger = m5_enterprise::load_quota_ledger(
+                                    self.kv.as_ref(),
+                                    self.cfs,
+                                    req.quota_root_ino,
+                                )
+                                .await?;
+                                if ledger
+                                    .synced_epoch_by_shard
+                                    .get(&req.requester_shard)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    < ledger.quota_epoch
+                                {
+                                    self.sync_quota_epoch_for_root_locked(req.quota_root_ino)
+                                        .await?;
+                                }
+                                let Some(q_next) = m5_enterprise::load_dir_quota(
+                                    self.kv.as_ref(),
+                                    self.cfs,
+                                    req.quota_root_ino,
+                                )
+                                .await?
+                                else {
+                                    break;
+                                };
+                                if Self::is_quota_request_impossible(
+                                    &q_next,
+                                    req.min_bytes,
+                                    req.min_inodes,
+                                ) {
+                                    break;
+                                }
+                                need_trash_b = if q_next.max_bytes > 0 && req.min_bytes > 0 {
+                                    q_next
+                                        .used_bytes
+                                        .saturating_add(req.min_bytes)
+                                        .saturating_sub(q_next.max_bytes)
+                                } else {
+                                    0
+                                };
+                                need_trash_i = if q_next.max_inodes > 0 && req.min_inodes > 0 {
+                                    q_next
+                                        .used_inodes
+                                        .saturating_add(req.min_inodes)
+                                        .saturating_sub(q_next.max_inodes)
+                                } else {
+                                    0
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -5846,7 +5965,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if still_def_b == 0 && still_def_i == 0 {
             return Ok(true);
         }
-        let evicted = self
+        let outcome = self
             .reclaim_quota_pressure_trash_locked(
                 qroot,
                 still_def_b,
@@ -5856,7 +5975,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 None,
             )
             .await?;
-        if evicted {
+        if matches!(
+            outcome,
+            TrashReclaimOutcome::Satisfied | TrashReclaimOutcome::MadePartialProgress
+        ) {
             return Ok(true);
         }
         // Re-check `DirQuota` in case a concurrent background TTL `sweep_expired_freezes_and_trash`
@@ -6385,6 +6507,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         rec_b > 0 || rec_i > 0 || *def_bytes < prev_def_b || *def_inodes < prev_def_i
     }
 
+    pub(crate) fn quota_trash_scan_page_budget(
+        num_shards: usize,
+        max_scan_items: usize,
+    ) -> (usize, usize) {
+        let shards = num_shards.max(1);
+        let items = max_scan_items.max(1);
+        let per_shard_page_limit =
+            (items / shards).clamp(16, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT);
+        let max_scan_pages = shards
+            .saturating_add(16)
+            .max(shards.saturating_mul(4).min(128));
+        (per_shard_page_limit, max_scan_pages)
+    }
+
     /// Global cluster-wide FIFO `Trash Entry` -> `Graveyard Inode` eviction for `qroot` (`ADR-0016`).
     async fn reclaim_quota_pressure_trash_locked(
         &self,
@@ -6394,9 +6530,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         need_headroom_b: u64,
         need_headroom_i: u64,
         preserve_requester: Option<(zulufs_common::HomeShardId, u64, u64)>,
-    ) -> zulufs_common::Result<bool> {
+    ) -> zulufs_common::Result<TrashReclaimOutcome> {
         if def_bytes == 0 && def_inodes == 0 {
-            return Ok(true);
+            return Ok(TrashReclaimOutcome::Satisfied);
         }
         let track_b = def_bytes > 0;
         let track_i = def_inodes > 0;
@@ -6406,7 +6542,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 || (track_b && q.max_bytes > 0 && def_bytes > q.used_bytes)
                 || (track_i && q.max_inodes > 0 && def_inodes > q.used_inodes))
         {
-            return Ok(false);
+            return Ok(TrashReclaimOutcome::Exhausted);
         }
         let self_shard = self.fsm.config().home_shard;
         let routes = self.placement.resolve_shard_routes(None, false).await;
@@ -6417,14 +6553,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         all_shards.sort_by_key(|s| s.0);
         all_shards.dedup();
 
-        const MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
         const MAX_QUOTA_TRASH_SCAN_DURATION: Duration = Duration::from_secs(2);
-        let max_scan_pages: usize = all_shards.len().saturating_mul(4).clamp(16, 128);
+        let max_scan_items = self
+            .quota_trash_scan_item_budget
+            .load(Ordering::Relaxed)
+            .max(1);
+        let (per_shard_page_limit, max_scan_pages) =
+            Self::quota_trash_scan_page_budget(all_shards.len(), max_scan_items);
         let scan_start = Instant::now();
         let mut scanned_items: usize = 0;
         let mut fetched_pages: usize = 0;
 
-        let page_limit: usize = zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT;
         struct ShardTrashStream {
             shard: zulufs_common::HomeShardId,
             buf: VecDeque<zulufs_common::QuotaTrashSummary>,
@@ -6448,42 +6587,55 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut purged_op_ids: HashSet<u64> = HashSet::new();
         let mut freed_any = false;
         let mut did_fallback_recall = false;
+        let mut initial_fill_done = false;
         loop {
             if def_bytes == 0 && def_inodes == 0 {
                 break;
             }
-            if scanned_items >= MAX_QUOTA_TRASH_SCAN_ITEMS
+            if scanned_items >= max_scan_items
                 || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
             {
-                return Ok(freed_any);
+                return Ok(if freed_any {
+                    TrashReclaimOutcome::MadePartialProgress
+                } else {
+                    TrashReclaimOutcome::Exhausted
+                });
             }
             let mut plan: Vec<(zulufs_common::QuotaTrashSummary, u64, u64)> = Vec::new();
             let mut plan_free_b = 0u64;
             let mut plan_free_i = 0u64;
+            let mut budget_hit = false;
 
             let evict_plan = loop {
                 if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
                     break plan;
                 }
-                if scanned_items >= MAX_QUOTA_TRASH_SCAN_ITEMS
+                if scanned_items >= max_scan_items
                     || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
                 {
-                    return Ok(freed_any);
+                    budget_hit = true;
+                    break plan;
                 }
                 // Refill any non-exhausted shard stream whose local page buffer is empty,
-                // using bounded `<= 2,048` cursor pagination and NEVER discarding items already
-                // fetched from earlier pages if a subsequent page RPC fails!
+                // scaling page limits with shard count so >128-shard clusters never starve and
+                // total prefetched RAM stays bounded.
                 for st in &mut streams {
                     if st.buf.is_empty() && !st.exhausted {
                         if fetched_pages >= max_scan_pages
                             || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
                         {
-                            st.exhausted = true;
-                            continue;
+                            budget_hit = true;
+                            break;
                         }
+                        let req_limit = if initial_fill_done {
+                            per_shard_page_limit
+                                .min(max_scan_items.saturating_sub(scanned_items).max(1))
+                        } else {
+                            per_shard_page_limit
+                        };
                         let lreq = zulufs_common::ListQuotaTrashReq {
                             quota_root_ino: qroot,
-                            limit: page_limit,
+                            limit: req_limit,
                             after: st.cursor,
                         };
                         let mut page_opt = None;
@@ -6491,6 +6643,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             if fetched_pages >= max_scan_pages
                                 || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
                             {
+                                budget_hit = true;
                                 break;
                             }
                             if try_idx > 0 {
@@ -6513,12 +6666,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 break;
                             }
                         }
+                        if budget_hit {
+                            break;
+                        }
                         match page_opt {
                             Some(items) => {
                                 if let Some(last) = items.last() {
                                     st.cursor = Some((last.expires_at_ms, last.op_id));
                                 }
-                                if items.len() < page_limit {
+                                if items.len() < req_limit {
                                     st.exhausted = true;
                                 }
                                 st.buf.extend(items);
@@ -6532,6 +6688,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                     }
                 }
+                if budget_hit {
+                    // Only break with a non-empty `plan` if every shard already completed its
+                    // initial fill, preserving strict global FIFO eviction order.
+                    if !initial_fill_done {
+                        plan.clear();
+                    }
+                    break plan;
+                }
+                initial_fill_done = true;
 
                 // Pop the globally oldest FIFO item across all active shard streams.
                 let mut best_idx: Option<usize> = None;
@@ -6571,7 +6736,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             freed_any = true;
                         }
                         if def_bytes == 0 && def_inodes == 0 {
-                            return Ok(true);
+                            return Ok(TrashReclaimOutcome::Satisfied);
                         }
                         if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
                             break plan;
@@ -6671,16 +6836,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break plan;
                         }
                     }
-                    return Ok(freed_any);
+                    return Ok(if freed_any {
+                        TrashReclaimOutcome::MadePartialProgress
+                    } else {
+                        TrashReclaimOutcome::Exhausted
+                    });
                 };
 
                 let it = streams[win_idx].buf.pop_front().expect("non-empty");
                 scanned_items += 1;
-                if scanned_items > MAX_QUOTA_TRASH_SCAN_ITEMS
-                    || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
-                {
-                    return Ok(freed_any);
-                }
                 if purged_op_ids.contains(&it.op_id) || !seen_op_ids.insert(it.op_id) {
                     continue;
                 }
@@ -6780,6 +6944,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             };
 
+            if evict_plan.is_empty() {
+                return Ok(if freed_any {
+                    TrashReclaimOutcome::MadePartialProgress
+                } else {
+                    TrashReclaimOutcome::Exhausted
+                });
+            }
+
             for (it, fb, fi) in evict_plan {
                 if def_bytes == 0 && def_inodes == 0 {
                     break;
@@ -6831,13 +7003,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if def_bytes == 0 && def_inodes == 0 {
                 break;
             }
+            if budget_hit {
+                return Ok(if freed_any {
+                    TrashReclaimOutcome::MadePartialProgress
+                } else {
+                    TrashReclaimOutcome::Exhausted
+                });
+            }
             let any_stream_remaining = streams.iter().any(|s| !s.buf.is_empty() || !s.exhausted);
             if any_stream_remaining || !pending_hardlinks.is_empty() || !did_fallback_recall {
                 continue;
             }
             break;
         }
-        Ok(freed_any && def_bytes == 0 && def_inodes == 0)
+        Ok(if def_bytes == 0 && def_inodes == 0 {
+            TrashReclaimOutcome::Satisfied
+        } else if freed_any {
+            TrashReclaimOutcome::MadePartialProgress
+        } else {
+            TrashReclaimOutcome::Exhausted
+        })
     }
 
     pub async fn list_trash(&self) -> zulufs_common::Result<zulufs_common::ListTrashResp> {
@@ -7891,5 +8076,32 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             swept += resp.purged as usize;
         }
         Ok(swept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulufs_kv::MemoryEngine;
+
+    #[test]
+    fn quota_trash_scan_page_budget_avoids_starvation_and_bounds_prefetch() {
+        for shards in [1usize, 2, 4, 16, 128, 256, 512] {
+            let (per_shard_limit, max_scan_pages) =
+                NamespaceService::<MemoryEngine>::quota_trash_scan_page_budget(shards, 8_192);
+            assert!(
+                max_scan_pages >= shards,
+                "max_scan_pages={max_scan_pages} must visit all {shards} shards without starvation"
+            );
+            assert!(
+                per_shard_limit <= zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT,
+                "per_shard_limit={per_shard_limit} exceeded MAX_QUOTA_TRASH_PAGE_LIMIT"
+            );
+            assert!(
+                per_shard_limit.saturating_mul(shards) <= 8_192usize.max(16 * shards),
+                "total prefetched items {} exceeded bound for {shards} shards",
+                per_shard_limit * shards
+            );
+        }
     }
 }

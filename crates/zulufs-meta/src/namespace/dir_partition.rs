@@ -16,9 +16,9 @@ use crate::namespace::fsm_leases::retire_unlinked_inode;
 use crate::namespace::m5_enterprise::{
     QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_aborted_split_epochs,
     load_dir_quota, load_home_displaced_partitions, load_quota_ledger, mark_rename_dedup_done,
-    rename_dedup_key, rename_src_auth_key, retire_deleted_directory, retired_quota_bytes,
-    stage_aborted_split_epochs, stage_home_displaced_partitions, stage_outbox_item,
-    stage_quota_ledger,
+    merge_dir_quota_root, rename_dedup_key, rename_src_auth_key, retire_deleted_directory,
+    retired_quota_bytes, stage_aborted_split_epochs, stage_home_displaced_partitions,
+    stage_outbox_item, stage_quota_ledger,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -147,6 +147,55 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
             owner_shard: shard,
             partition_epoch: next_epoch,
         });
+    }
+    let dom_version = fsm
+        .load_dir_owner_mode(kv, cfs, req.dir_ino)
+        .await?
+        .map_or(0, |d| d.version);
+    let mut remote_parts: Vec<DirectoryPartitionRange> = Vec::new();
+    for &part in &partitions {
+        if part.owner_shard != self_shard {
+            remote_parts.push(part);
+        }
+    }
+    if !remote_parts.is_empty() {
+        let mut counters = fsm.load_counters(kv, cfs).await?;
+        for part in &remote_parts {
+            stage_outbox_item(
+                self_shard,
+                cfs,
+                batch,
+                &mut counters,
+                part.owner_shard,
+                CrossShardOutboxOp::InstallPreShardedPartition {
+                    dir_ino: req.dir_ino,
+                    parent_ino: dm.parent_ino,
+                    partition: *part,
+                    quota_root_ino: dm.quota_root_ino,
+                    dir_uid: dir_attr.uid,
+                    dir_mode: dir_attr.mode,
+                    dir_owner_version: dom_version,
+                },
+            )?;
+        }
+        fsm.stage_counters(cfs, batch, &counters)?;
+        if dm.quota_root_ino == Some(req.dir_ino)
+            && load_dir_quota(kv, cfs, req.dir_ino).await?.is_some()
+        {
+            let mut ledger = load_quota_ledger(kv, cfs, req.dir_ino).await?;
+            let mut dirty = false;
+            for part in &remote_parts {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    ledger.grants_by_shard.entry(part.owner_shard)
+                {
+                    e.insert((0, 0));
+                    dirty = true;
+                }
+            }
+            if dirty {
+                stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
+            }
+        }
     }
     dm.partitions = partitions;
     fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
@@ -409,6 +458,22 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     req: InstallPartitionEntriesReq,
     ts_ms: u64,
 ) -> Result<Vec<u8>> {
+    apply_install_partition_entries_inner(fsm, kv, cfs, batch, req, ts_ms, false).await
+}
+
+/// Inner partition installation transition; when `confirm_immediately` is `true` (used by durable
+/// `InstallPreShardedPartition` outbox delivery where `dir_ino.home_shard()` already committed
+/// the final partition table), the newly installed partition is immediately usable without leaving
+/// an `installing_subrange` fence.
+pub(crate) async fn apply_install_partition_entries_inner<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: InstallPartitionEntriesReq,
+    ts_ms: u64,
+    confirm_immediately: bool,
+) -> Result<Vec<u8>> {
     if req.partition.start_hash > req.partition.end_hash {
         return Err(ZulufsError::InvalidArgument(
             "partition start_hash must be <= end_hash".into(),
@@ -447,7 +512,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         .as_deref()
         .and_then(|raw| zulufs_common::decode_compact::<Option<InodeId>>(raw).ok())
         .flatten();
-    let effective_qroot = pending_qroot.or(req.quota_root_ino);
+    let effective_qroot = merge_dir_quota_root(req.dir_ino, pending_qroot, req.quota_root_ino);
     let mut dm = fsm
         .load_dir_meta(kv, cfs, req.dir_ino)
         .await?
@@ -490,8 +555,9 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             batch.delete(cfs.state_cf, &pending_qroot_key);
         }
         if !matches_staging && matches_finalized {
-            if effective_qroot.is_some() && dm.quota_root_ino != effective_qroot {
-                dm.quota_root_ino = effective_qroot;
+            let next_qroot = merge_dir_quota_root(req.dir_ino, dm.quota_root_ino, effective_qroot);
+            if next_qroot != dm.quota_root_ino {
+                dm.quota_root_ino = next_qroot;
                 fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
             }
             return zulufs_common::encode_compact(&dm);
@@ -516,7 +582,8 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             fsm.stage_dentry(cfs, batch, req.dir_ino, name, entry);
         }
         if effective_qroot.is_some() {
-            dm.quota_root_ino = effective_qroot;
+            dm.quota_root_ino =
+                merge_dir_quota_root(req.dir_ino, dm.quota_root_ino, effective_qroot);
         }
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
         let next_fence = if let Some((cur_s, cur_e)) = dm.installing_subrange {
@@ -589,8 +656,31 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
         if has_pending_qroot_key {
             batch.delete(cfs.state_cf, &pending_qroot_key);
         }
-        if effective_qroot.is_some() && dm.quota_root_ino != effective_qroot {
-            dm.quota_root_ino = effective_qroot;
+        let mut dm_dirty = false;
+        let next_qroot = merge_dir_quota_root(req.dir_ino, dm.quota_root_ino, effective_qroot);
+        if next_qroot != dm.quota_root_ino {
+            dm.quota_root_ino = next_qroot;
+            dm_dirty = true;
+        }
+        if confirm_immediately
+            && req.final_batch
+            && let Some((is, ie)) = dm.installing_subrange
+        {
+            let rem = subtract_u16_range(vec![(is, ie)], ns, ne);
+            let next_inst = if rem.is_empty() {
+                None
+            } else {
+                Some((rem.first().unwrap().0, rem.last().unwrap().1))
+            };
+            if next_inst != dm.installing_subrange {
+                dm.installing_subrange = next_inst;
+                if next_inst.is_none() {
+                    dm.installing_expires_ms = 0;
+                }
+                dm_dirty = true;
+            }
+        }
+        if dm_dirty {
             fsm.stage_dir_meta(cfs, batch, req.dir_ino, &dm)?;
         }
         return zulufs_common::encode_compact(&dm);
@@ -820,7 +910,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     }
     dm.local_dentry_count = dm.local_dentry_count.saturating_sub(stale_removed);
     if effective_qroot.is_some() {
-        dm.quota_root_ino = effective_qroot;
+        dm.quota_root_ino = merge_dir_quota_root(req.dir_ino, dm.quota_root_ino, effective_qroot);
     }
     if req.final_batch {
         if is_dir_home {
@@ -842,11 +932,23 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 stage_aborted_split_epochs(cfs, batch, req.dir_ino, &aborted_ranges)?;
             }
         }
-        // Keep `[start_hash..=end_hash]` fenced on BOTH home and non-home `dest_shard` until
-        // `source_shard` commits `CommitPartitionSplit` and delivers `ConfirmPartitionSplit` /
-        // `UpdateDirPartitionTable`.
-        dm.installing_subrange = Some(if is_dir_home { fence_bounds } else { (ns, ne) });
-        dm.installing_expires_ms = ts_ms.saturating_add(30_000);
+        if confirm_immediately {
+            if let Some((is, ie)) = dm.installing_subrange {
+                let rem = subtract_u16_range(vec![(is, ie)], ns, ne);
+                if rem.is_empty() {
+                    dm.installing_subrange = None;
+                    dm.installing_expires_ms = 0;
+                } else {
+                    dm.installing_subrange = Some((rem.first().unwrap().0, rem.last().unwrap().1));
+                }
+            }
+        } else {
+            // Keep `[start_hash..=end_hash]` fenced on BOTH home and non-home `dest_shard` until
+            // `source_shard` commits `CommitPartitionSplit` and delivers `ConfirmPartitionSplit` /
+            // `UpdateDirPartitionTable`.
+            dm.installing_subrange = Some(if is_dir_home { fence_bounds } else { (ns, ne) });
+            dm.installing_expires_ms = ts_ms.saturating_add(30_000);
+        }
     } else {
         dm.staging_partition = Some(req.partition);
         dm.installing_subrange = Some(if is_dir_home { fence_bounds } else { (ns, ne) });
@@ -1040,9 +1142,14 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
         counters_opt = Some(counters);
     }
 
-    // If a concurrent `SetDirQuota` attached `quota_root_ino` while `InstallPartitionEntries` was
-    // in flight, durably propagate `SetPartitionQuotaRoot` to `dest_shard` in the SAME batch!
-    if dm.quota_root_ino.is_some() && req.shipped_partition.owner_shard != self_shard {
+    // Route `SetPartitionQuotaRoot` propagation exclusively through `dir_ino.home_shard()`:
+    // non-home split sources already staged `UpdateDirPartitionTable` above, which triggers
+    // `dir_ino.home_shard()` to enqueue its authoritative `dm.quota_root_ino` to both split
+    // shards without risking a stale inherited quota root clobbering a concurrent `SetDirQuota`!
+    if self_shard == req.dir_ino.home_shard()
+        && dm.quota_root_ino.is_some()
+        && req.shipped_partition.owner_shard != self_shard
+    {
         let mut counters = match counters_opt.take() {
             Some(c) => c,
             None => fsm.load_counters(kv, cfs).await?,

@@ -933,7 +933,7 @@ impl NamespaceFsm {
                 apply_expire_split_freeze(self, kv, cfs, batch, dir_ino, ts_ms).await
             }
             NamespaceCmd::ApplyOutboxOp(req) => {
-                apply_outbox_op(self, kv, cfs, batch, req, now_ns).await
+                apply_outbox_op(self, kv, cfs, batch, req, ts_ms, now_ns).await
             }
             NamespaceCmd::CompleteOutboxItem { op_id } => {
                 batch.delete(cfs.state_cf, &encode_u64_key(b"U/", op_id));

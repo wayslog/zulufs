@@ -318,6 +318,8 @@ pub struct QuotaRootLedger {
     pub acked_recalls_by_shard: BTreeMap<HomeShardId, Vec<u64>>,
     /// Highest `quota_epoch` durably reconciled via `RecallQuotaGrant` + `ReleaseRecalledQuota` per remote shard.
     pub synced_epoch_by_shard: BTreeMap<HomeShardId, u64>,
+    /// Highest shard-scoped `grant_id` allocated per requester shard so stale out-of-order grants are fenced.
+    pub max_grant_id_by_shard: BTreeMap<HomeShardId, u64>,
 }
 
 /// Remote-shard cached `Quota Grant` allowance (`b"KQ/{quota_root_ino_be8}"`, `ADR-0016`).

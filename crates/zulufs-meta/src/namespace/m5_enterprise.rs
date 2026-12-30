@@ -12,14 +12,15 @@ use bytes::Bytes;
 use zulufs_common::{
     AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, CrossShardOutboxItem,
     CrossShardOutboxOp, DirEntry, DirQuota, FileType, HomeShardId, InodeAttr, InodeId,
-    OutboxAckWatermark, PruneOutboxDedupReq, PruneOutboxDedupResp, PurgeTrashReq, PurgeTrashResp,
-    RecallQuotaGrantReq, RecallQuotaGrantResp, RestoreTrashReq, Result, SetDirQuotaReq,
-    TrashRecord, ZulufsError, dir_name_hash16,
+    InstallPartitionEntriesReq, OutboxAckWatermark, PruneOutboxDedupReq, PruneOutboxDedupResp,
+    PurgeTrashReq, PurgeTrashResp, RecallQuotaGrantReq, RecallQuotaGrantResp, RestoreTrashReq,
+    Result, SetDirQuotaReq, TrashRecord, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
 use crate::namespace::dir_partition::{
-    merge_u16_ranges, subtract_u16_range, validate_partition_writable,
+    apply_install_partition_entries_inner, merge_u16_ranges, subtract_u16_range,
+    validate_partition_writable,
 };
 use crate::namespace::fsm::{NamespaceFsm, PendingTrashIndexOp};
 use crate::namespace::fsm_leases::retire_unlinked_inode;
@@ -847,6 +848,24 @@ fn record_issued_grant(ledger: &mut QuotaRootLedger, grant_id: u64, resp: Acquir
     ledger.issued_grants.insert(grant_id, resp);
 }
 
+/// Monotonically merges `dm.quota_root_ino`: an explicit own quota root (`Some(dir_ino)`)
+/// committed on `dir_ino.home_shard()` strictly dominates `None` and any inherited ancestor
+/// quota root (`Some(ancestor)` with `ancestor != dir_ino`), preventing delayed split-source
+/// `InstallPartitionEntries` or out-of-order `SetPartitionQuotaRoot` messages from reverting
+/// `dir_ino` back to an ancestor quota root.
+#[inline]
+pub(crate) fn merge_dir_quota_root(
+    dir_ino: InodeId,
+    current: Option<InodeId>,
+    incoming: Option<InodeId>,
+) -> Option<InodeId> {
+    if incoming == Some(dir_ino) || current == Some(dir_ino) {
+        Some(dir_ino)
+    } else {
+        incoming.or(current)
+    }
+}
+
 /// Applies `SetDirQuota` on `req.dir_ino.home_shard()`, attaching `quota_root_ino` to `DirMeta`
 /// (preserving `req.dir_ino`'s own birth `InodeAttr.quota_root_ino` for outer quota roots),
 /// bumping `QuotaRootLedger.quota_epoch`, and atomically staging durable `SetPartitionQuotaRoot`
@@ -986,6 +1005,21 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
         return zulufs_common::encode_compact(&cached);
     }
 
+    let shard_scoped_grant = (req.grant_id >> 48) == u64::from(req.requester_shard.0);
+    if shard_scoped_grant {
+        let max_seen = ledger
+            .max_grant_id_by_shard
+            .get(&req.requester_shard)
+            .copied()
+            .unwrap_or(0);
+        if req.grant_id <= max_seen {
+            return Err(ZulufsError::StaleHandle(format!(
+                "stale out-of-order quota grant_id {} <= {} for shard {:?}",
+                req.grant_id, max_seen, req.requester_shard
+            )));
+        }
+    }
+
     let Some(mut quota) = quota_opt else {
         ledger.quota_epoch = ledger.quota_epoch.max(1);
         let resp = AcquireQuotaGrantResp {
@@ -1007,6 +1041,13 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
             .entry(req.requester_shard)
             .or_insert(0);
         *ep = (*ep).max(ledger.quota_epoch);
+        if shard_scoped_grant {
+            let max_ep = ledger
+                .max_grant_id_by_shard
+                .entry(req.requester_shard)
+                .or_insert(0);
+            *max_ep = (*max_ep).max(req.grant_id);
+        }
         record_issued_grant(&mut ledger, req.grant_id, resp);
         stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
         return zulufs_common::encode_compact(&resp);
@@ -1125,6 +1166,13 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
         .entry(req.requester_shard)
         .or_insert(0);
     *ep = (*ep).max(ledger.quota_epoch);
+    if shard_scoped_grant {
+        let max_ep = ledger
+            .max_grant_id_by_shard
+            .entry(req.requester_shard)
+            .or_insert(0);
+        *max_ep = (*max_ep).max(req.grant_id);
+    }
     record_issued_grant(&mut ledger, req.grant_id, resp);
     stage_quota_ledger(cfs, batch, req.quota_root_ino, &ledger)?;
     zulufs_common::encode_compact(&resp)
@@ -1372,6 +1420,22 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             return Ok(encoded);
         }
         return Ok(cached.to_vec());
+    }
+    if self_acked {
+        let mut dirty = pruned_acked;
+        dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
+        if dirty {
+            stage_quota_grant(cfs, batch, &grant)?;
+        }
+        let resp = RecallQuotaGrantResp {
+            recalled_bytes: 0,
+            recalled_inodes: 0,
+            net_unlimited_bytes: 0,
+            net_unlimited_inodes: 0,
+            pending_recalls: grant.pending_ack_recalls.values().cloned().collect(),
+            flushed_outbox_items: 0,
+        };
+        return zulufs_common::encode_compact(&resp);
     }
 
     let mut recalled_bytes = 0u64;
@@ -1683,6 +1747,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
     req: ApplyOutboxOpReq,
+    ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     let op_id = req.item.op_id;
@@ -2383,18 +2448,88 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         } => {
             let pending_key = encode_ino_key3(b"DQ/", dir_ino);
             if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
-                dm.quota_root_ino = quota_root_ino;
+                if quota_root_ino.is_none() && dm.quota_root_ino != Some(dir_ino) {
+                    dm.quota_root_ino = None;
+                } else {
+                    dm.quota_root_ino =
+                        merge_dir_quota_root(dir_ino, dm.quota_root_ino, quota_root_ino);
+                }
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
                 batch.delete(cfs.state_cf, &pending_key);
-            } else if quota_root_ino.is_some() {
-                let raw = zulufs_common::encode_compact(&quota_root_ino)?;
-                batch.put(cfs.state_cf, &pending_key, &raw);
             } else {
-                batch.delete(cfs.state_cf, &pending_key);
+                let existing_pending = kv
+                    .get(cfs.state_cf, &pending_key)
+                    .await?
+                    .as_deref()
+                    .and_then(|raw| zulufs_common::decode_compact::<Option<InodeId>>(raw).ok())
+                    .flatten();
+                let merged = if quota_root_ino.is_none() && existing_pending != Some(dir_ino) {
+                    None
+                } else {
+                    merge_dir_quota_root(dir_ino, existing_pending, quota_root_ino)
+                };
+                if merged.is_some() {
+                    let raw = zulufs_common::encode_compact(&merged)?;
+                    batch.put(cfs.state_cf, &pending_key, &raw);
+                } else {
+                    batch.delete(cfs.state_cf, &pending_key);
+                }
             }
         }
         CrossShardOutboxOp::ConfirmPartitionSplit { dir_ino, partition } => {
             apply_confirm_partition_split(fsm, kv, cfs, batch, dir_ino, partition).await?;
+        }
+        CrossShardOutboxOp::InstallPreShardedPartition {
+            dir_ino,
+            parent_ino,
+            partition,
+            quota_root_ino,
+            dir_uid,
+            dir_mode,
+            dir_owner_version,
+        } => {
+            match apply_install_partition_entries_inner(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                InstallPartitionEntriesReq {
+                    dir_ino,
+                    parent_ino,
+                    partition,
+                    quota_root_ino,
+                    entries: Vec::new(),
+                    append_batch: false,
+                    final_batch: true,
+                },
+                ts_ms,
+                true,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if dir_ino.home_shard() != fsm.config().home_shard {
+                        let should_stage = match fsm.load_dir_owner_mode(kv, cfs, dir_ino).await? {
+                            Some(cur) => cur.version < dir_owner_version,
+                            None => true,
+                        };
+                        if should_stage {
+                            fsm.stage_dir_owner_mode(
+                                cfs,
+                                batch,
+                                dir_ino,
+                                &DirOwnerMode {
+                                    uid: dir_uid,
+                                    mode: dir_mode,
+                                    version: dir_owner_version,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {}
+                Err(other) => return Err(other),
+            }
         }
     }
 

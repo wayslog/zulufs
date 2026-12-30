@@ -1931,6 +1931,18 @@ pub enum CrossShardOutboxOp {
         dir_ino: InodeId,
         partition: DirectoryPartitionRange,
     },
+    /// Durably installs and immediately confirms an empty pre-sharded partition on `target_shard`
+    /// (`apply_pre_shard_dir` already committed the final partition table on `dir_ino.home_shard()`),
+    /// replicating `(dir_uid, dir_mode, dir_owner_version)` in the same atomic batch (`ADR-0013`).
+    InstallPreShardedPartition {
+        dir_ino: InodeId,
+        parent_ino: InodeId,
+        partition: DirectoryPartitionRange,
+        quota_root_ino: Option<InodeId>,
+        dir_uid: u32,
+        dir_mode: u32,
+        dir_owner_version: u64,
+    },
 }
 
 /// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
