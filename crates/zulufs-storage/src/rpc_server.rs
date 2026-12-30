@@ -179,8 +179,8 @@ const MAX_SPILLED_READ_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER: usize = 32;
 const MAX_STAGED_CHUNK_KV_STREAMS: usize = 64;
 const MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES: usize = zulufs_common::TINY_KV_MAX_BYTES;
-const CHUNK_KV_STAGING_IDLE_TTL: Duration = Duration::from_secs(5);
-const CHUNK_KV_STAGING_MAX_LIFETIME: Duration = Duration::from_secs(60);
+const CHUNK_KV_STAGING_IDLE_TTL: Duration = Duration::from_secs(30);
+const CHUNK_KV_STAGING_MAX_LIFETIME: Duration = Duration::from_secs(120);
 const MAX_BATCH_INLINE_CHUNK_KV_BYTES: usize = 512 * 1024;
 const MAX_CHUNK_KV_BATCH_GET_ITEMS: usize = 1024;
 
@@ -1333,7 +1333,23 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
             RpcOpCode::CraqForwardTruncate => self.handle_craq_forward_truncate(payload).await,
             RpcOpCode::CraqForwardDelete => self.handle_craq_forward_delete(payload).await,
-            RpcOpCode::ChunkKvPut => self.handle_chunk_kv_put(&ctx, payload).await,
+            RpcOpCode::ChunkKvPut => {
+                if ctx.header.request_id != 0 {
+                    let guard = match self
+                        .dedup
+                        .begin(ctx.peer_instance_id, ctx.header.request_id)
+                        .await
+                    {
+                        DedupDecision::Replay(cached) => return Ok(cached),
+                        DedupDecision::Execute(g) => g,
+                    };
+                    let bytes = self.handle_chunk_kv_put(&ctx, payload).await?;
+                    guard.finish_ok(bytes.clone());
+                    Ok(bytes)
+                } else {
+                    self.handle_chunk_kv_put(&ctx, payload).await
+                }
+            }
             RpcOpCode::ChunkKvGet => self.handle_chunk_kv_get(&ctx, payload).await,
             RpcOpCode::ChunkKvDelete => self.handle_chunk_kv_delete(payload).await,
             RpcOpCode::ChunkKvBatchGet => self.handle_chunk_kv_batch_get(&ctx, payload).await,
@@ -2187,7 +2203,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             "ChunkKv staging memory budget exhausted".into(),
                         ));
                     }
-                } else if !staging.contains_key(&stage_key) {
+                } else if let Some(entry) = staging.get_mut(&stage_key) {
+                    entry.last_touch = now;
+                } else {
                     return Err(ZulufsError::InvalidArgument(format!(
                         "ChunkKvPut missing prior stream state at offset {off}"
                     )));

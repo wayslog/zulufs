@@ -1375,9 +1375,12 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     let mut _grant_dirty = pruned_acked;
 
     // 1. Reconcile any unconfirmed grants from root:
-    //    - `[1u8]` = installed locally (never refund).
-    //    - `[3u8]` = already refunded in an earlier `RecallQuotaGrant` (never double-refund; its
-    //                delta remains in `grant.pending_ack_recalls` until root confirms receipt!).
+    //    - `[1u8]` = installed locally (never refund, AND pin against FIFO eviction via
+    //                `pending_ack_recalls` until root commits `ReleaseRecalledQuota` and acks
+    //                `req.recall_id`, preventing delayed/retried recalls from seeing `None` and
+    //                double-refunding after `> 256` subsequent grants!).
+    //    - `[3u8]` = already refunded in an earlier `RecallQuotaGrant` (never double-refund; pin
+    //                in `pending_ack_recalls` until root confirms receipt!).
     //    - `None` or `[2u8]` = uninstalled or stale-epoch rejected; transition to `[3u8]` and
     //      refund once in this recall's persisted `PendingRecalledDelta`!
     for spec in &req.unconfirmed_grants {
@@ -1390,6 +1393,13 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             batch.put(cfs.state_cf, &gkey, &[3u8]);
             recalled_bytes = recalled_bytes.saturating_add(spec.granted_bytes);
             recalled_inodes = recalled_inodes.saturating_add(spec.granted_inodes);
+            refunded_grant_ids.push(spec.grant_id);
+            _grant_dirty = true;
+        } else if !grant
+            .pending_ack_recalls
+            .values()
+            .any(|d| d.refunded_grant_ids.contains(&spec.grant_id))
+        {
             refunded_grant_ids.push(spec.grant_id);
             _grant_dirty = true;
         }
@@ -1461,9 +1471,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         flushed_ui = std::mem::take(&mut grant.net_used_inodes);
     }
     if req.expected_quota_epoch >= grant.quota_epoch {
-        // Root's `req.unconfirmed_grants` reconciled every grant that `home_shard` still treated
-        // as unconfirmed for this shard, so any residual confirmed IDs can be cleared cleanly.
-        grant.pending_confirm_grant_ids.clear();
+        // Only explicitly confirmed IDs (in `apply_install_quota_grant`) or explicitly reconciled
+        // IDs (in `req.unconfirmed_grants` above) may be removed from `pending_confirm_grant_ids`
+        // so concurrently installed grants omitted from this recall's snapshot retain eviction pins.
         grant.quota_epoch = req.expected_quota_epoch;
         if req.has_quota {
             grant.initialized = true;
@@ -2303,19 +2313,37 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             }
         }
         CrossShardOutboxOp::DropEmptyPartition { dir_ino } => {
-            let mut counters = fsm.load_counters(kv, cfs).await?;
-            let mut quota_cache = QuotaBatchCache::default();
-            retire_deleted_directory(
-                fsm,
-                kv,
-                cfs,
-                batch,
-                &mut counters,
-                &mut quota_cache,
-                dir_ino,
-            )
-            .await?;
-            fsm.stage_counters(cfs, batch, &counters)?;
+            let has_local_meta_entries = fsm
+                .load_dir_meta(kv, cfs, dir_ino)
+                .await?
+                .is_some_and(|dm| dm.local_dentry_count > 0);
+            let has_local_dir_entries = !kv
+                .list_dir(cfs.dir_cf, dir_ino, 0..=u16::MAX, 0, 1)
+                .await?
+                .entries
+                .is_empty();
+            if has_local_meta_entries || has_local_dir_entries {
+                tracing::warn!(
+                    ?dir_ino,
+                    has_local_meta_entries,
+                    has_local_dir_entries,
+                    "skipping DropEmptyPartition because local partition is non-empty"
+                );
+            } else {
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let mut quota_cache = QuotaBatchCache::default();
+                retire_deleted_directory(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    &mut quota_cache,
+                    dir_ino,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
         }
         CrossShardOutboxOp::AdjustQuota {
             quota_root_ino,

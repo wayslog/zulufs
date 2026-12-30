@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId, InodeTruncateFence,
     ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
-    SealAndAtomicRenameReq, TruncateReq, UnlinkReq, ZulufsError,
+    SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, FixedBufSlice, HopChannel};
 
@@ -563,10 +563,11 @@ impl CheckpointWriter {
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
         self.session.with_inode_state_mut(self.inode_id, |st| {
-            st.buffered_small = None;
-            st.persisted_size = 0;
-            st.attr.size = 0;
-            st.dirty_size_reported = true;
+            if st.writer_handles <= 1 {
+                st.buffered_small = None;
+                st.persisted_size = st.attr.size;
+                st.dirty_size_reported = true;
+            }
         });
         let obs_tseq = {
             let g = self.shared_meta.lock().await;
@@ -578,7 +579,6 @@ impl CheckpointWriter {
         };
         let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut unlinked = false;
-        let mut actually_unlinked = false;
         let mut last_unlink_err: Option<ZulufsError> = None;
         for attempt in 0..512u16 {
             if attempt > 0 {
@@ -597,7 +597,6 @@ impl CheckpointWriter {
             {
                 Ok(()) => {
                     unlinked = true;
-                    actually_unlinked = true;
                     last_unlink_err = None;
                     break;
                 }
@@ -619,31 +618,6 @@ impl CheckpointWriter {
             }
         }
         if !self.session.is_paused() {
-            let mut truncated_ok = false;
-            if actually_unlinked && (self.reserved_chunks > 0 || self.total_written > 0) {
-                if !self
-                    .session
-                    .is_locally_writable_for(self.inode_id.home_shard())
-                {
-                    let _ = self
-                        .session
-                        .ensure_shard_lease(self.inode_id.home_shard())
-                        .await;
-                }
-                truncated_ok = self
-                    .router
-                    .call_meta_shard::<_, InodeAttr>(
-                        self.inode_id.home_shard(),
-                        RpcOpCode::NsTruncate,
-                        true,
-                        &TruncateReq {
-                            inode_id: self.inode_id,
-                            new_size: 0,
-                        },
-                    )
-                    .await
-                    .is_ok();
-            }
             let close_req = CloseFileReq {
                 inode_id: self.inode_id,
                 session_id: self.session.session_id(),
@@ -652,9 +626,13 @@ impl CheckpointWriter {
                 final_size: None,
                 observed_truncate_seq: obs_tseq,
             };
-            let need_pending_trim =
-                (self.reserved_chunks > 0 || self.total_written > 0) && !truncated_ok;
-            if need_pending_trim {
+            // Never issue destructive `NsTruncate(0)` here: if another hard link references
+            // `self.inode_id`, truncating to 0 would wipe live committed data. Using
+            // `NsCloseFilePendingTrim` atomically reclaims uncommitted tail chunks beyond
+            // committed `attr.size` (including under `--trash-hours > 0`) while preserving
+            // committed data reachable through surviving links.
+            let need_pending_trim = self.reserved_chunks > 0 || self.total_written > 0;
+            let (close_res, used_pending_trim) = if need_pending_trim {
                 let res = self
                     .router
                     .call_meta_shard::<_, ()>(
@@ -665,7 +643,7 @@ impl CheckpointWriter {
                     )
                     .await;
                 if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
-                    let _ = self
+                    let fb = self
                         .router
                         .call_meta_shard::<_, ()>(
                             self.inode_id.home_shard(),
@@ -674,9 +652,12 @@ impl CheckpointWriter {
                             &close_req,
                         )
                         .await;
+                    (fb, false)
+                } else {
+                    (res, true)
                 }
             } else {
-                let _ = self
+                let res = self
                     .router
                     .call_meta_shard::<_, ()>(
                         self.inode_id.home_shard(),
@@ -685,6 +666,13 @@ impl CheckpointWriter {
                         &close_req,
                     )
                     .await;
+                (res, false)
+            };
+            if let Err(ref close_err) = close_res
+                && !SessionAgent::is_terminal_close_error(close_err)
+            {
+                self.session
+                    .enqueue_pending_close(close_req, used_pending_trim);
             }
         }
         self.session.release_inode_handle(self.inode_id, true);

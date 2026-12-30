@@ -1571,3 +1571,284 @@ async fn failed_small_buffer_flush_close_schedules_pending_trim_reader_clamp_and
     proxy_tcp.shutdown();
     cluster.shutdown().await;
 }
+
+/// Regression test for PR #29 Codex P1 (`ckpt_writer.rs`): `CheckpointWriter::abort()` MUST NOT
+/// issue `NsTruncate(0)` and destroy committed data reachable through a surviving hard link under
+/// either immediate deletion (`trash_retention_ms == 0`) or delayed Trash (`trash_retention_ms > 0`),
+/// while still trimming/deleting uncommitted tail chunks beyond committed `attr.size`.
+#[tokio::test]
+async fn checkpoint_abort_preserves_surviving_hard_link_under_zero_and_delayed_trash() {
+    for trash_retention_ms in [0u64, 3_600_000u64] {
+        let cluster = EdquotE2eCluster::start_with_options_and_sweep(
+            5_000,
+            trash_retention_ms,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+        let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+        cfg.heartbeat_interval = Duration::from_millis(100);
+        let client = ZulufsClient::connect(cfg).await.unwrap();
+
+        let dir = client
+            .mkdir(InodeId::ROOT, "hl_ckpt_dir", 0o755)
+            .await
+            .unwrap()
+            .inode_id;
+        let mut cw = client
+            .create_checkpoint_writer(
+                dir,
+                "ckpt.tmp",
+                0o644,
+                Some((2 * SUBBLOCK_SIZE_BYTES) as u64),
+                DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+            )
+            .await
+            .unwrap();
+        let ino = cw.inode_id();
+        let committed_data = vec![0x4Du8; SUBBLOCK_SIZE_BYTES];
+        cw.write(&committed_data).await.unwrap();
+        cw.flush_chain().await.unwrap();
+
+        // Create a surviving hard link to the `.tmp` inode before writing extra uncommitted bytes
+        // into a reserved tail chunk (`chunk 1`) and aborting the writer!
+        client.link(ino, dir, "live.ckpt").await.unwrap();
+        // Manually reserve chunk 1 and write extra uncommitted bytes so we prove abort trims chunk 1
+        // without truncating committed data visible through `live.ckpt`.
+        let _ = s0
+            .reserve_chunks(zulufs_common::ReserveChunksReq {
+                inode_id: ino,
+                target_chunk_idx: 1,
+                sparse: false,
+            })
+            .await
+            .unwrap();
+        cw.write(&vec![0x99u8; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+        cw.abort().await.unwrap();
+
+        let live_attr = client.lookup(dir, "live.ckpt").await.unwrap();
+        assert_eq!(live_attr.inode_id, ino);
+        assert_eq!(
+            live_attr.size, SUBBLOCK_SIZE_BYTES as u64,
+            "abort() with surviving hard link must preserve committed 2 MiB size (trash_retention_ms={trash_retention_ms})"
+        );
+        let read_back = client.pread(ino, 0, SUBBLOCK_SIZE_BYTES).await.unwrap();
+        assert_eq!(
+            read_back, committed_data,
+            "abort() with surviving hard link must preserve exact committed bytes (trash_retention_ms={trash_retention_ms})"
+        );
+
+        let _ = s0.run_graveyard_pass().await.unwrap();
+        let ga_after = s0
+            .getattr(zulufs_common::GetattrReq { inode_id: ino })
+            .await
+            .unwrap();
+        assert_eq!(
+            ga_after.alloc_map.reserved_upper_bound(),
+            1,
+            "uncommitted reserved chunk 1 must be trimmed after abort() (trash_retention_ms={trash_retention_ms})"
+        );
+        for t in &cluster.targets {
+            let r = t
+                .read_range(ReadRangeReq {
+                    chunk_id: ChunkId::new(ino, 1),
+                    offset: 0,
+                    len: 4096,
+                })
+                .await;
+            assert!(
+                matches!(r, Err(ZulufsError::ChunkNotFound(_))),
+                "uncommitted chunk 1 must be deleted on storage: got {r:?}"
+            );
+        }
+
+        client.shutdown();
+        cluster.shutdown().await;
+    }
+}
+
+/// Regression test for PR #29 Codex P2 (`lib.rs` / `session_agent.rs` / `fsm_leases.rs`):
+/// 1. Transient `TransportClosed` on `NsCloseFile` queues a `PendingClose` while releasing local
+///    handle state; once the fault clears and heartbeat runs, dirty `final_size` commits,
+///    `writer_count` drops to `0`, and unlinked `OrphanInode`s retire and reclaim chunks.
+/// 2. Replaying `CloseFile` for an already-closed `(session_id, handle_id)` with a larger
+///    `final_size` is strictly idempotent and does NOT inflate `attr.size`.
+#[tokio::test]
+async fn failed_close_reconciles_in_background_and_replay_is_idempotent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zulufs_common::{CloseFileReq, RpcOpCode};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct CloseFaultProxy {
+        fwd: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        fail_close: AtomicBool,
+    }
+    impl RpcHandler for CloseFaultProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if (ctx.header.op_code == RpcOpCode::NsCloseFile as u16
+                    || ctx.header.op_code == RpcOpCode::NsCloseFilePendingTrim as u16)
+                    && self.fail_close.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected close failure".into(),
+                    ));
+                }
+                self.fwd
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let proxy_tcp = TcpTransport::new();
+    let proxy = Arc::new(CloseFaultProxy {
+        fwd: Arc::clone(&proxy_tcp),
+        real_ep: cluster.meta_addrs[0].clone(),
+        fail_close: AtomicBool::new(false),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", proxy.clone(), None)
+        .await
+        .unwrap();
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let mut cfg = ZulufsClientConfig::new(vec![proxy_ep.clone()]);
+    cfg.heartbeat_interval = Duration::from_millis(80);
+    let client = ZulufsClient::connect(cfg).await.unwrap();
+
+    let dir = client
+        .mkdir(InodeId::ROOT, "pending_close_dir", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+
+    // (a) Dirty writer handle whose close fails with `TransportClosed`.
+    let (fh_dirty, dirty_attr) = client
+        .create(dir, "dirty_close.bin", 0o644, None)
+        .await
+        .unwrap();
+    let dirty_bytes = vec![0x33u8; 24 * 1024];
+    client.pwrite(&fh_dirty, 0, &dirty_bytes).await.unwrap();
+
+    // (b) Unlinked `OrphanInode` (`nlink == 0`) whose close fails with `TransportClosed`.
+    let (fh_orphan, orphan_attr) = client
+        .create(dir, "orphan_close.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_orphan, 0, &vec![0x77u8; 128 * 1024])
+        .await
+        .unwrap();
+    client.unlink(dir, "orphan_close.bin").await.unwrap();
+
+    proxy.fail_close.store(true, Ordering::SeqCst);
+    let err_dirty = client.close(&fh_dirty).await.unwrap_err();
+    assert!(matches!(err_dirty, ZulufsError::TransportClosed(_)));
+    let err_orphan = client.close(&fh_orphan).await.unwrap_err();
+    assert!(matches!(err_orphan, ZulufsError::TransportClosed(_)));
+
+    assert!(
+        client
+            .session()
+            .get_inode_state(dirty_attr.inode_id)
+            .is_none()
+    );
+    assert!(
+        client
+            .session()
+            .get_inode_state(orphan_attr.inode_id)
+            .is_none()
+    );
+    assert_eq!(client.session().pending_close_count(), 2);
+
+    // Clear fault and wait for heartbeat reconciliation.
+    proxy.fail_close.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.session().pending_close_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "pending closes must drain via heartbeat reconciliation"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let dirty_ga = s0
+        .getattr(zulufs_common::GetattrReq {
+            inode_id: dirty_attr.inode_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dirty_ga.writer_count, 0);
+    assert_eq!(dirty_ga.attr.size, dirty_bytes.len() as u64);
+
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_ino_key(b"R/", orphan_attr.inode_id)
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "OrphanInode must retire to GraveyardInode after background close reconciliation"
+    );
+    let _ = s0.run_graveyard_pass().await.unwrap();
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(orphan_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+
+    // Replaying `CloseFile` for an already-closed `(session_id, handle_id)` with larger `final_size`
+    // MUST be a no-op and must NOT inflate `attr.size`.
+    s0.close_file(CloseFileReq {
+        inode_id: dirty_attr.inode_id,
+        session_id: client.session().session_id(),
+        handle_id: fh_dirty.handle_id,
+        write: true,
+        final_size: Some(dirty_bytes.len() as u64 + 65_536),
+        observed_truncate_seq: dirty_ga.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let dirty_ga_after_replay = s0
+        .getattr(zulufs_common::GetattrReq {
+            inode_id: dirty_attr.inode_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dirty_ga_after_replay.attr.size,
+        dirty_bytes.len() as u64,
+        "replayed CloseFile for already-closed handle must not advance attr.size"
+    );
+
+    client.shutdown();
+    proxy_tcp.shutdown();
+    cluster.shutdown().await;
+}

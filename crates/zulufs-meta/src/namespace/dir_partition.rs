@@ -1633,19 +1633,22 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             expected_inode,
         } => {
             let dkey = rename_dedup_key(false, intent_id);
-            if kv
-                .get(cfs.state_cf, &dkey)
-                .await?
-                .is_some_and(|v| v.as_ref() == [1u8])
-            {
-                let resp = CrossShardRenameCommitResp {
-                    overwritten: Some(zulufs_common::DirEntry {
-                        inode_id: expected_inode,
-                        file_type: FileType::Regular,
-                        name: bytes::Bytes::from(dst_name),
-                    }),
-                };
-                return zulufs_common::encode_compact(&resp);
+            if let Some(existing) = kv.get(cfs.state_cf, &dkey).await? {
+                if existing.as_ref() == [1u8] {
+                    let resp = CrossShardRenameCommitResp {
+                        overwritten: Some(zulufs_common::DirEntry {
+                            inode_id: expected_inode,
+                            file_type: FileType::Regular,
+                            name: bytes::Bytes::from(dst_name),
+                        }),
+                    };
+                    return zulufs_common::encode_compact(&resp);
+                }
+                if existing.as_ref() == [3u8] {
+                    // Same-inode POSIX rename no-op: keep `[3u8]` intact and do NOT roll forward `RemoveSrc`.
+                    let resp = CrossShardRenameCommitResp { overwritten: None };
+                    return zulufs_common::encode_compact(&resp);
+                }
             }
             batch.put(cfs.state_cf, &dkey, &[2u8]);
             let resp = CrossShardRenameCommitResp { overwritten: None };
@@ -1881,6 +1884,8 @@ async fn apply_remove_src<K: KvEngine + DirIndexStore>(
     let h16 = dir_name_hash16(src_name.as_bytes());
     validate_partition_writable(fsm.config().home_shard, &sdm, h16, ts_ms)?;
     let auth_key = rename_src_auth_key(intent_id);
+    // Note: `rec.expires_at_ms` is solely the sweep GC TTL (`mod.rs`); it is intentionally NOT
+    // enforced here so post-commit `InstallDstChecked` roll-forward can always remove the source.
     let pre_authorized = match (guard, kv.get(cfs.state_cf, &auth_key).await?) {
         (Some((caller_uid, _)), Some(raw)) => {
             zulufs_common::decode_compact::<RenameSrcAuthRecord>(&raw).is_ok_and(|rec| {
@@ -1960,6 +1965,12 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
                 "cross-shard rename intent expired and aborted".into(),
             ));
         }
+        if existing_state.as_ref() == [3u8] {
+            let resp = CrossShardRenameCommitResp {
+                overwritten: Some(entry),
+            };
+            return zulufs_common::encode_compact(&resp);
+        }
     }
     let self_shard = fsm.config().home_shard;
     let mut dst_dm = fsm
@@ -2010,8 +2021,12 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
     }
     let overwritten = if let Some(ov) = existing {
         if ov.inode_id == entry.inode_id {
-            mark_rename_dedup_done(cfs, batch, false, intent_id);
-            let resp = CrossShardRenameCommitResp { overwritten: None };
+            // Same-inode POSIX rename is a no-op: record `[3u8]` so coordinator, replay,
+            // `AbortRenameInstall`, and sweep never delete the source hard link.
+            batch.put(cfs.state_cf, &dkey, &[3u8]);
+            let resp = CrossShardRenameCommitResp {
+                overwritten: Some(ov),
+            };
             return zulufs_common::encode_compact(&resp);
         }
         match (entry.file_type, ov.file_type) {

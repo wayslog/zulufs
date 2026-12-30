@@ -920,25 +920,36 @@ impl ZulufsClient {
                             final_size: None,
                             observed_truncate_seq: seq,
                         };
-                        let res = self
-                            .router
-                            .call_meta_shard::<_, ()>(
-                                handle.inode_id.home_shard(),
-                                RpcOpCode::NsCloseFilePendingTrim,
-                                true,
-                                &close_req,
-                            )
-                            .await;
-                        if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
-                            let _ = self
+                        let (close_res, used_pending_trim) = {
+                            let res = self
                                 .router
                                 .call_meta_shard::<_, ()>(
                                     handle.inode_id.home_shard(),
-                                    RpcOpCode::NsCloseFile,
+                                    RpcOpCode::NsCloseFilePendingTrim,
                                     true,
                                     &close_req,
                                 )
                                 .await;
+                            if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
+                                let fb = self
+                                    .router
+                                    .call_meta_shard::<_, ()>(
+                                        handle.inode_id.home_shard(),
+                                        RpcOpCode::NsCloseFile,
+                                        true,
+                                        &close_req,
+                                    )
+                                    .await;
+                                (fb, false)
+                            } else {
+                                (res, true)
+                            }
+                        };
+                        if let Err(ref close_err) = close_res
+                            && !SessionAgent::is_terminal_close_error(close_err)
+                        {
+                            self.session
+                                .enqueue_pending_close(close_req, used_pending_trim);
                         }
                     }
                     self.coherence
@@ -957,22 +968,29 @@ impl ZulufsClient {
                 .map_or(0, |s| s.attr.truncate_seq);
             (None, seq)
         };
+        let close_req = CloseFileReq {
+            inode_id: handle.inode_id,
+            session_id: self.session.session_id(),
+            handle_id: handle.handle_id,
+            write: handle.writable,
+            final_size,
+            observed_truncate_seq: obs_seq,
+        };
         let close_res: Result<()> = self
             .router
             .call_meta_shard(
                 handle.inode_id.home_shard(),
                 RpcOpCode::NsCloseFile,
                 true,
-                &CloseFileReq {
-                    inode_id: handle.inode_id,
-                    session_id: self.session.session_id(),
-                    handle_id: handle.handle_id,
-                    write: handle.writable,
-                    final_size,
-                    observed_truncate_seq: obs_seq,
-                },
+                &close_req,
             )
             .await;
+        if !self.session.is_paused()
+            && let Err(ref err) = close_res
+            && !SessionAgent::is_terminal_close_error(err)
+        {
+            self.session.enqueue_pending_close(close_req, false);
+        }
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
         if handle.writable {
             self.coherence

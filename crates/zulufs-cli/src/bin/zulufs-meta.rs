@@ -333,22 +333,8 @@ async fn main() -> ExitCode {
     }
 
     if let Some(ref ready_path) = args.ready_file {
-        if let Some(parent) = ready_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp_name = format!(
-            ".{}.{}.tmp",
-            ready_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("ready"),
-            std::process::id()
-        );
-        let tmp_path = ready_path.with_file_name(tmp_name);
-        let write_res = std::fs::write(&tmp_path, format!("{}\n", server.endpoint().as_str()))
-            .and_then(|()| std::fs::rename(&tmp_path, ready_path));
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
+        let content = format!("{}\n", server.endpoint().as_str());
+        if let Err(e) = write_ready_file_atomic(ready_path, content.as_bytes()) {
             eprintln!(
                 "zulufs-meta failed to write --ready-file {:?}: {e}",
                 ready_path
@@ -372,9 +358,49 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn write_ready_file_atomic(ready_path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = match ready_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => std::path::Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".zulufs-ready.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(content)?;
+    tmp.flush()?;
+    tmp.persist(ready_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_file_atomic_write_refuses_preexisting_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"PROTECTED").unwrap();
+
+        let ready = dir.path().join("meta.ready");
+        let predictable_tmp = dir
+            .path()
+            .join(format!(".meta.ready.{}.tmp", std::process::id()));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, &predictable_tmp).unwrap();
+            std::os::unix::fs::symlink(&victim, &ready).unwrap();
+        }
+        write_ready_file_atomic(&ready, b"127.0.0.1:9001\n").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"PROTECTED");
+        assert_eq!(std::fs::read(&ready).unwrap(), b"127.0.0.1:9001\n");
+    }
 
     #[test]
     fn wildcard_listen_with_disjoint_node_set_peers_never_falsely_hosts_placement() {

@@ -13,8 +13,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    ClientSessionLeaseAnchor, FlushWriteBufferReq, FlushWriteBufferResp, HomeShardId, InodeAttr,
-    InodeId, InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq,
+    ClientSessionLeaseAnchor, CloseFileReq, FlushWriteBufferReq, FlushWriteBufferResp, HomeShardId,
+    InodeAttr, InodeId, InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq,
     RevokeWriteBufferResp, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp, WriteBufferMode,
     ZulufsError, ephemeral_block_xxh3_64,
 };
@@ -23,6 +23,14 @@ use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
 use crate::router_cache::RouterCache;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_PENDING_CLOSES_PER_HEARTBEAT: usize = 32;
+
+#[derive(Debug, Clone)]
+struct PendingClose {
+    req: CloseFileReq,
+    pending_trim: bool,
+}
 
 /// Per-inode local client write-buffer and cached lease state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +82,9 @@ pub struct SessionAgent {
     router: Arc<RouterCache>,
     lease: Mutex<LeaseClock>,
     inodes: Mutex<HashMap<InodeId, LocalInodeState>>,
+    /// Failed close RPCs retained for background reconciliation so server handles and unlinked
+    /// `OrphanInode`s never stay pinned after transient outages (`PR #29 Codex P2`).
+    pending_closes: Mutex<Vec<PendingClose>>,
     /// Records `ClientRevokeWriteBuffer` callbacks that arrived before a concurrent first
     /// `create()`/`open()` finished inserting `LocalInodeState`, so buffering is never re-armed.
     pending_revocations: Mutex<HashSet<InodeId>>,
@@ -130,6 +141,7 @@ impl SessionAgent {
                 shard_anchors,
             }),
             inodes: Mutex::new(HashMap::new()),
+            pending_closes: Mutex::new(Vec::new()),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -191,6 +203,7 @@ impl SessionAgent {
                 shard_anchors,
             }),
             inodes: Mutex::new(inodes),
+            pending_closes: Mutex::new(Vec::new()),
             pending_revocations: Mutex::new(HashSet::new()),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
@@ -328,6 +341,104 @@ impl SessionAgent {
         self.send_heartbeat_to_shard(shard).await
     }
 
+    /// Enqueues a failed non-terminal close RPC for background reconciliation during heartbeats.
+    pub fn enqueue_pending_close(&self, req: CloseFileReq, pending_trim: bool) {
+        self.active_shards.lock().insert(req.inode_id.home_shard());
+        let mut q = self.pending_closes.lock();
+        if let Some(existing) = q
+            .iter_mut()
+            .find(|pc| pc.req.inode_id == req.inode_id && pc.req.handle_id == req.handle_id)
+        {
+            existing.pending_trim |= pending_trim;
+            if existing.pending_trim {
+                existing.req.final_size = None;
+            } else if req.final_size.is_some() {
+                existing.req.final_size = req.final_size;
+            }
+            existing.req.observed_truncate_seq = existing
+                .req
+                .observed_truncate_seq
+                .max(req.observed_truncate_seq);
+            return;
+        }
+        q.push(PendingClose { req, pending_trim });
+    }
+
+    /// Returns the number of close RPCs currently queued for background reconciliation.
+    pub fn pending_close_count(&self) -> usize {
+        self.pending_closes.lock().len()
+    }
+
+    /// Returns `true` when a `CloseFile` error is terminal (retrying cannot make further progress).
+    pub fn is_terminal_close_error(err: &ZulufsError) -> bool {
+        match err {
+            ZulufsError::QuotaExceeded(_)
+            | ZulufsError::ClientLeaseExpired { .. }
+            | ZulufsError::InvalidArgument(_)
+            | ZulufsError::StaleHandle(_) => true,
+            ZulufsError::EntryNotFound(msg) => {
+                !msg.contains("NamespaceGroup shard") && !msg.contains("no registered endpoints")
+            }
+            _ => false,
+        }
+    }
+
+    async fn reconcile_pending_closes_for_shard(&self, shard: HomeShardId) {
+        if self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        let batch: Vec<PendingClose> = {
+            let q = self.pending_closes.lock();
+            q.iter()
+                .filter(|pc| pc.req.inode_id.home_shard() == shard)
+                .take(MAX_PENDING_CLOSES_PER_HEARTBEAT)
+                .cloned()
+                .collect()
+        };
+        for pc in batch {
+            if self.paused.load(Ordering::Acquire) {
+                break;
+            }
+            let res: Result<()> = if pc.pending_trim {
+                let r = self
+                    .router
+                    .call_meta_shard::<_, ()>(
+                        shard,
+                        RpcOpCode::NsCloseFilePendingTrim,
+                        true,
+                        &pc.req,
+                    )
+                    .await;
+                if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                    self.router
+                        .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
+                        .await
+                } else {
+                    r
+                }
+            } else {
+                self.router
+                    .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
+                    .await
+            };
+            match res {
+                Ok(()) => {
+                    self.pending_closes.lock().retain(|item| {
+                        !(item.req.inode_id == pc.req.inode_id
+                            && item.req.handle_id == pc.req.handle_id)
+                    });
+                }
+                Err(ref err) if Self::is_terminal_close_error(err) => {
+                    self.pending_closes.lock().retain(|item| {
+                        !(item.req.inode_id == pc.req.inode_id
+                            && item.req.handle_id == pc.req.handle_id)
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     /// Sends one `SessionHeartbeat` to `shard`, piggybacking ONLY storage-persisted dirty file
     /// sizes belonging to `shard` and clearing `dirty_size_reported` strictly upon `shard`'s ACK.
     pub async fn send_heartbeat_to_shard(&self, shard: HomeShardId) -> Result<()> {
@@ -385,13 +496,14 @@ impl SessionAgent {
                     }
                 }
             }
+            self.reconcile_pending_closes_for_shard(shard).await;
         }
         Ok(())
     }
 
     /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
-    /// with dirty sizes), keeping each shard's anchor and dirty-size ACK state isolated so a
-    /// partitioned shard never stalls lease renewal for healthy shards (`R1 P0-10`).
+    /// with dirty sizes or pending closes), keeping each shard's anchor and dirty-size ACK state
+    /// isolated so a partitioned shard never stalls lease renewal for healthy shards (`R1 P0-10`).
     pub async fn send_heartbeat_once(self: &Arc<Self>) -> Result<()> {
         let mut target_shards: HashSet<HomeShardId> = self.active_shards.lock().clone();
         {
@@ -400,6 +512,12 @@ impl SessionAgent {
                 if !st.dirty_size_reported {
                     target_shards.insert(ino.home_shard());
                 }
+            }
+        }
+        {
+            let q = self.pending_closes.lock();
+            for pc in q.iter() {
+                target_shards.insert(pc.req.inode_id.home_shard());
             }
         }
         if target_shards.is_empty() {

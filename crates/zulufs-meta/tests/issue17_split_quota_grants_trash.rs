@@ -16452,22 +16452,35 @@ async fn multi_partition_split_backoff_not_suppressed_by_sibling_unlinks_or_intr
     }
 
     // Verify all `6` `P_1` files + `1` remaining `P_2` file remain routable across Shard 0 & Shard 1.
-    let dm_mix = s0
-        .get_dir_meta(GetDirMetaReq { dir_ino: dir_mix })
-        .await
-        .unwrap()
-        .dir_meta;
+    let lookup_deadline = Instant::now() + Duration::from_secs(3);
     for name in p1_names.iter().chain(p2_names.iter().skip(3)) {
-        let owner = dm_mix
-            .shard_for_hash16(dir_name_hash16(name.as_bytes()))
-            .unwrap();
-        let ns = if owner == HomeShardId(0) { &s0 } else { &s1 };
-        ns.lookup(LookupReq {
-            parent: dir_mix,
-            name: name.clone(),
-        })
-        .await
-        .expect("all post-split dentries must resolve cleanly");
+        loop {
+            let dm_cur = s0
+                .get_dir_meta(GetDirMetaReq { dir_ino: dir_mix })
+                .await
+                .unwrap()
+                .dir_meta;
+            let owner = dm_cur
+                .shard_for_hash16(dir_name_hash16(name.as_bytes()))
+                .unwrap();
+            let ns = if owner == HomeShardId(0) { &s0 } else { &s1 };
+            match ns
+                .lookup(LookupReq {
+                    parent: dir_mix,
+                    name: name.clone(),
+                })
+                .await
+            {
+                Ok(_) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if Instant::now() < lookup_deadline =>
+                {
+                    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("all post-split dentries must resolve cleanly: {err:?}"),
+            }
+        }
     }
 
     // --- Case 2: Intra-directory `rename` from `P_2` into `P_1` (`new_cnt == prev`) ---
@@ -16560,13 +16573,22 @@ async fn multi_partition_split_backoff_not_suppressed_by_sibling_unlinks_or_intr
                 .shard_for_hash16(dir_name_hash16(moved_into_p1.as_bytes()))
                 .unwrap();
             let ns = if owner == HomeShardId(0) { &s0 } else { &s1 };
-            ns.lookup(LookupReq {
-                parent: dir_ren,
-                name: moved_into_p1.clone(),
-            })
-            .await
-            .expect("renamed entry in split P_1 must resolve cleanly");
-            break;
+            match ns
+                .lookup(LookupReq {
+                    parent: dir_ren,
+                    name: moved_into_p1.clone(),
+                })
+                .await
+            {
+                Ok(_) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if Instant::now() < ren_deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                Err(err) => panic!("renamed entry in split P_1 must resolve cleanly: {err:?}"),
+            }
         }
         assert!(
             Instant::now() < ren_deadline,
@@ -20550,6 +20572,520 @@ async fn cross_shard_seal_and_atomic_rename_failure_preserves_writer_handle_and_
     assert_eq!(
         q_after.used_bytes, 7_000,
         "purging an nlink == 0 trash inode must not double-credit quota (5000 baseline + 2000 un-credited)"
+    );
+
+    srv.shutdown().await;
+}
+
+/// Regression test covering Cycle 2 independent review findings:
+/// 1. `apply_recall_quota_grant` pins installed `[1u8]` grants in `pending_ack_recalls` until
+///    `ReleaseRecalledQuota` acks `recall_id`, prevents FIFO eviction past `> 256` subsequent
+///    grants (no double-refund), and never clears concurrent unconfirmed grants omitted from
+///    `req.unconfirmed_grants`.
+/// 2. `CrossShardOutboxOp::DropEmptyPartition` skips retiring a directory whose local partition
+///    still holds a live dentry, leaving the child intact and completing the outbox item.
+/// 3. Cross-shard `InstallDst` hitting a same-inode hard link writes `b"NI/" = [3u8]`, returns
+///    `overwritten: Some(ov)` with matching `inode_id`, and neither `rename` nor
+///    `sweep_expired_freezes_and_trash` removes the source link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle2_quota_grant_pin_drop_empty_guard_and_same_inode_rename_noop() {
+    use zulufs_common::{
+        AcquireQuotaGrantResp, CrossShardOutboxItem, CrossShardOutboxOp, CrossShardRenameAction,
+        CrossShardRenameCommitReq, CrossShardRenameCommitResp, FileType, RecallQuotaGrantReq,
+        RecallQuotaGrantResp, UnconfirmedGrantSpec,
+    };
+    use zulufs_meta::namespace::types::{
+        PREFIX_RENAME_INTENT, QuotaGrantRecord, RenameIntentRecord, encode_ino_key3,
+        encode_u64_key, encode_u64_key3,
+    };
+
+    let srv = start_sharded_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    // -------------------------------------------------------------------------
+    // 1. Quota Grant `[1u8]` pinning & concurrent `pending_confirm_grant_ids`
+    // -------------------------------------------------------------------------
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c2_quota_pin_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qdir,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 1_000_000,
+        max_inodes: 10_000,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let gid_0 = (1u64 << 48) | (1u64 << 47) | 910_000;
+    let gid_conc = (1u64 << 48) | (1u64 << 47) | 910_001;
+    let r1_id = 920_001u64;
+    let r2_id = 920_002u64;
+    let r3_id = 920_003u64;
+
+    // Install `gid_0` and concurrent `gid_conc` on `s1`.
+    for (idx, gid) in [gid_0, gid_conc].into_iter().enumerate() {
+        s1.raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1_000 + idx as u64,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                    resp: AcquireQuotaGrantResp {
+                        grant_id: gid,
+                        quota_root_ino: qdir,
+                        quota_epoch: 2,
+                        has_quota: true,
+                        max_bytes_unlimited: false,
+                        max_inodes_unlimited: false,
+                        granted_bytes: 4_096,
+                        granted_inodes: 1,
+                    },
+                    confirmed_grant_ids: Vec::new(),
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    // Spend `avail_bytes` to 0 so `R1` does not recall idle balance.
+    let kq_key = encode_ino_key3(b"KQ/", qdir);
+    let mut kq_spent: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    kq_spent.avail_bytes = 0;
+    kq_spent.avail_inodes = 0;
+    s1.kv()
+        .put(
+            s1.cfs().state_cf,
+            &kq_key,
+            &zulufs_common::encode_compact(&kq_spent).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Run `RecallQuotaGrant(R1)` with ONLY `gid_0` in `unconfirmed_grants` and drop response.
+    let r1_wr = s1
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_100,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r1_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 2,
+                    keep_max_bytes: 0,
+                    keep_max_inodes: 0,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: vec![UnconfirmedGrantSpec {
+                        grant_id: gid_0,
+                        granted_bytes: 4_096,
+                        granted_inodes: 1,
+                    }],
+                    acked_recall_ids: Vec::new(),
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let r1_resp: RecallQuotaGrantResp = match r1_wr.data {
+        zulufs_meta::MetaRaftResponse::Ok(b) => zulufs_common::decode_compact(&b).unwrap(),
+        other => panic!("unexpected R1 response: {other:?}"),
+    };
+    assert_eq!(r1_resp.recalled_bytes, 0);
+
+    let kq_after_r1: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        kq_after_r1.pending_confirm_grant_ids.contains(&gid_conc),
+        "concurrent grant omitted from R1.unconfirmed_grants must stay in pending_confirm_grant_ids"
+    );
+    assert!(
+        kq_after_r1
+            .pending_ack_recalls
+            .get(&r1_id)
+            .is_some_and(|d| d.refunded_grant_ids.contains(&gid_0)),
+        "installed [1u8] grant gid_0 must be pinned in pending_ack_recalls until R1 is acked"
+    );
+
+    // Install & confirm 300 (> 256) newer grants on `s1`.
+    let mut prev_confirmed = Vec::new();
+    for seq in 1..=300u64 {
+        let gid = (1u64 << 48) | (1u64 << 47) | (911_000 + seq);
+        s1.raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 2_000 + seq,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                    resp: AcquireQuotaGrantResp {
+                        grant_id: gid,
+                        quota_root_ino: qdir,
+                        quota_epoch: 2,
+                        has_quota: true,
+                        max_bytes_unlimited: false,
+                        max_inodes_unlimited: false,
+                        granted_bytes: 16,
+                        granted_inodes: 0,
+                    },
+                    confirmed_grant_ids: prev_confirmed,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+        prev_confirmed = vec![gid];
+    }
+    assert_eq!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"KG/", gid_0))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&[1u8][..]),
+        "pinned b\"KG/{gid_0}\" must survive >256 newer grants while R1 is unacked"
+    );
+
+    // Retry `RecallQuotaGrant(R2)` with `gid_0` in `unconfirmed_grants`: MUST NOT double-refund!
+    let r2_wr = s1
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 3_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r2_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 2,
+                    keep_max_bytes: 0,
+                    keep_max_inodes: 0,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: vec![UnconfirmedGrantSpec {
+                        grant_id: gid_0,
+                        granted_bytes: 4_096,
+                        granted_inodes: 1,
+                    }],
+                    acked_recall_ids: Vec::new(),
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let r2_resp: RecallQuotaGrantResp = match r2_wr.data {
+        zulufs_meta::MetaRaftResponse::Ok(b) => zulufs_common::decode_compact(&b).unwrap(),
+        other => panic!("unexpected R2 response: {other:?}"),
+    };
+    assert_eq!(
+        r2_resp.recalled_bytes,
+        300 * 16,
+        "retried RecallQuotaGrant must recall only the 300*16 idle bytes and never double-refund installed gid_0 (4096)"
+    );
+    assert_eq!(
+        r2_resp.recalled_inodes, 0,
+        "retried RecallQuotaGrant must never double-refund installed gid_0's inode grant"
+    );
+
+    // Ack `R1` in `R3`: `gid_0` unpins cleanly and is evicted on next install.
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 3_100,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r3_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 2,
+                    keep_max_bytes: 0,
+                    keep_max_inodes: 0,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: Vec::new(),
+                    acked_recall_ids: vec![r1_id],
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let gid_final = (1u64 << 48) | (1u64 << 47) | 912_000;
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 3_200,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                resp: AcquireQuotaGrantResp {
+                    grant_id: gid_final,
+                    quota_root_ino: qdir,
+                    quota_epoch: 2,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    granted_bytes: 16,
+                    granted_inodes: 0,
+                },
+                confirmed_grant_ids: prev_confirmed,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let kq_after_ack: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!kq_after_ack.pending_ack_recalls.contains_key(&r1_id));
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"KG/", gid_0))
+            .await
+            .unwrap()
+            .is_none(),
+        "once R1 is acked, gid_0 must unpin and be eligible for FIFO eviction"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. `DropEmptyPartition` skips non-empty partition without stalling outbox
+    // -------------------------------------------------------------------------
+    let non_empty_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c2_non_empty_drop".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: non_empty_dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let upper_child = find_name_for_half("live_child", true, 0);
+    s1.create(CreateReq {
+        parent: non_empty_dir,
+        name: upper_child.clone(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 970,
+        handle_id: 1,
+        callback_endpoint: None,
+        expected_size: None,
+        alloc_view_id: 1,
+    })
+    .await
+    .unwrap();
+    s1.apply_outbox_op(ApplyOutboxOpReq {
+        item: CrossShardOutboxItem {
+            op_id: 930_001,
+            target_shard: HomeShardId(1),
+            op: CrossShardOutboxOp::DropEmptyPartition {
+                dir_ino: non_empty_dir,
+            },
+        },
+        sender_acked_watermark: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        s1.lookup(LookupReq {
+            parent: non_empty_dir,
+            name: upper_child,
+        })
+        .await
+        .is_ok(),
+        "DropEmptyPartition must NOT retire a non-empty partition"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Cross-shard same-inode `InstallDst` writes `[3u8]`, returns `Some(ov)`,
+    //    and neither `rename` nor `sweep_expired_freezes_and_trash` removes `src`
+    // -------------------------------------------------------------------------
+    let ren_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c2_same_ino_ren".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: ren_dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let src_name = find_name_for_half("src_link", false, 0);
+    let dst_name = find_name_for_half("dst_link", true, 0);
+    let file_attr = s0
+        .create(CreateReq {
+            parent: ren_dir,
+            name: src_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 971,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: file_attr.inode_id,
+        session_id: 971,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: file_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.link(LinkReq {
+        inode_id: file_attr.inode_id,
+        new_parent: ren_dir,
+        new_name: dst_name.clone(),
+    })
+    .await
+    .unwrap();
+
+    // Direct `InstallDst` encountering the same-inode hard link MUST write `[3u8]` and return `Some(ov)`.
+    let same_intent_id = 940_001u64;
+    let inst_resp: CrossShardRenameCommitResp = s1
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: same_intent_id,
+                dst_parent: ren_dir,
+                dst_name: dst_name.clone(),
+                entry: DirEntry {
+                    inode_id: file_attr.inode_id,
+                    file_type: FileType::Regular,
+                    name: bytes::Bytes::from(src_name.clone()),
+                },
+                overwritten_dir_freeze: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        inst_resp.overwritten.as_ref().map(|ov| ov.inode_id),
+        Some(file_attr.inode_id)
+    );
+    let mut ni_key = [0u8; 11];
+    ni_key[0..3].copy_from_slice(b"NI/");
+    ni_key[3..11].copy_from_slice(&same_intent_id.to_be_bytes());
+    assert_eq!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &ni_key)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&[3u8][..]),
+        "same-inode InstallDst must record [3u8]"
+    );
+
+    // Seed expired `RenameIntentRecord` for `same_intent_id` AND run `sweep_expired_freezes_and_trash`:
+    // `AbortRenameInstall` must preserve `[3u8]` and return `None`, so `src_name` is NEVER deleted!
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_RENAME_INTENT.try_into().unwrap(), same_intent_id),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: same_intent_id,
+                src_parent: ren_dir,
+                src_name: src_name.clone(),
+                src_partition_shard: HomeShardId(0),
+                dst_parent: ren_dir,
+                dst_name: dst_name.clone(),
+                dst_partition_shard: HomeShardId(1),
+                moved_inode: file_attr.inode_id,
+                moved_file_type: FileType::Regular,
+                expires_at_ms: 1,
+                observed_parent: Some(ren_dir),
+                observed_parent_gen: Some(1),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert!(
+        s0.lookup(LookupReq {
+            parent: ren_dir,
+            name: src_name.clone(),
+        })
+        .await
+        .is_ok(),
+        "sweep must NOT delete source hard link for same-inode [3u8] rename no-op"
+    );
+
+    // Full cross-shard `rename(src_name, dst_name)` on hard links to the same inode is also a no-op!
+    s0.rename(RenameReq {
+        src_parent: ren_dir,
+        src_name: src_name.clone(),
+        dst_parent: ren_dir,
+        dst_name: dst_name.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        s0.lookup(LookupReq {
+            parent: ren_dir,
+            name: src_name,
+        })
+        .await
+        .is_ok(),
+        "cross-shard rename of hard link onto same inode must keep source link intact"
+    );
+    assert!(
+        s1.lookup(LookupReq {
+            parent: ren_dir,
+            name: dst_name,
+        })
+        .await
+        .is_ok(),
+        "cross-shard rename of hard link onto same inode must keep destination link intact"
     );
 
     srv.shutdown().await;

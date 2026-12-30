@@ -1172,6 +1172,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 let mut changed = false;
                 let mut counters_opt: Option<NamespaceCounters> = None;
                 if req.write
+                    && removed_writer_handle
                     && let Some(fsz) = req.final_size
                     && req.observed_truncate_seq == attr.truncate_seq
                     && fsz > attr.size

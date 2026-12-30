@@ -1,9 +1,9 @@
-//! Backward-compatible V1 (`41e22f6a`) -> current persisted metadata schema decoders.
+//! Backward-compatible V1 (`b86bfa7`) -> current persisted metadata schema decoders.
 //!
 //! Compact binary codec v1 (`0x01`, `ADR-0014`) encodes structs positionally without field tags,
 //! so `#[serde(default)]` provides no upgrade compatibility. Whenever a persisted RocksDB record
 //! or Raft log command gains fields in this release, this module defines the exact parent-revision
-//! (`41e22f6a`) V1 wire layout and attempts current decoding first, falling back to V1 decoding
+//! (`b86bfa7`) V1 wire layout and attempts current decoding first, falling back to V1 decoding
 //! and lossless upgrading on `Err`.
 
 use serde::Deserialize;
@@ -484,7 +484,7 @@ impl From<CrossShardRenameCommitReqV1> for CrossShardRenameCommitReq {
     }
 }
 
-/// Exact 40-variant parent-revision (`41e22f6a`) `NamespaceCmd` layout preserving indices `0..=39`.
+/// Exact 48-variant parent-revision (`b86bfa7`) `NamespaceCmd` layout preserving indices `0..=47`.
 #[derive(Deserialize)]
 enum NamespaceCmdV1 {
     BootstrapRoot,
