@@ -6406,7 +6406,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let tail =
                         m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
                     let desired = if !already_alloc {
-                        zulufs_common::CHUNK_SIZE_BYTES as u64
+                        let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+                        let chunk_end = u64::from(req.target_chunk_idx)
+                            .saturating_add(1)
+                            .saturating_mul(chunk_bytes);
+                        chunk_end.saturating_sub(attr.size).min(chunk_bytes)
                     } else {
                         tail.saturating_sub(cur_qr)
                     };
@@ -6423,7 +6427,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     && let Some(qroot) = attr.quota_root_ino
                     && !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
                 {
-                    Some((qroot, zulufs_common::CHUNK_SIZE_BYTES as u64, false))
+                    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+                    let chunk_end = u64::from(req.chunk_id.chunk_index)
+                        .saturating_add(1)
+                        .saturating_mul(chunk_bytes);
+                    let desired = chunk_end.saturating_sub(attr.size).min(chunk_bytes);
+                    Some((qroot, desired, false))
                 } else {
                     None
                 }

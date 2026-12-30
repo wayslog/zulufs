@@ -33344,3 +33344,517 @@ async fn cycle23_hardlink_verification_resumes_across_bounded_page_passes() {
 
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 24 (`PRRT_kwDOWc4Yj87KkrRt`):
+/// Verifies quota-neutral hole allocation within an already-charged sparse file after
+/// `NsTruncate` expansion (home aligned 128 MiB, home with extra headroom, home non-aligned
+/// 96 MiB, `RecordChunkStripeOverride`, and remote shard under home quota), while strictly
+/// capping speculative dense reservations at EOF and rejecting writes beyond EOF with `EDQUOT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle24_sparse_truncate_full_quota_allows_hole_allocation_and_caps_speculative_eof() {
+    use zulufs_common::{
+        ChainId, ChunkAllocMap, ChunkId, CloseFileReq, CreateReq, GetDirQuotaReq, GetattrReq,
+        HomeShardId, InodeId, MkdirReq, PosixErrorKind, PreShardDirReq,
+        RecordChunkStripeOverrideReq, ReserveChunksReq, SetDirQuotaReq, TruncateReq,
+    };
+    use zulufs_meta::namespace::types::encode_ino_key3;
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let mib = 1024 * 1024u64;
+
+    // --- 1. Home shard full quota (128 MiB / 128 MiB) ---
+    let q_128 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c24_home_128m".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_128,
+        max_bytes: 128 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_128 = s0
+        .create(CreateReq {
+            parent: q_128,
+            name: "sparse128.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2400,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_128.inode_id,
+        session_id: 2400,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_128.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let tr_128 = s0
+        .truncate(TruncateReq {
+            inode_id: f_128.inode_id,
+            new_size: 128 * mib,
+        })
+        .await
+        .unwrap();
+    assert_eq!(tr_128.size, 128 * mib);
+    assert_eq!(tr_128.alloc_map, ChunkAllocMap::Dense { chunk_count: 0 });
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_128 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * mib
+    );
+
+    let r0 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_128.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .expect("chunk 0 hole allocation within charged 128 MiB must succeed");
+    assert_eq!(r0.alloc_map, ChunkAllocMap::Dense { chunk_count: 1 });
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f_128.inode_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_128 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * mib
+    );
+
+    let r1 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_128.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect("chunk 1 hole allocation within charged 128 MiB must succeed");
+    assert_eq!(
+        r1.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 2 },
+        "hole allocation must cap dense watermark at EOF (2 chunks), not expand to 8"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f_128.inode_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_128 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * mib
+    );
+
+    assert_eq!(
+        s0.reserve_chunks(ReserveChunksReq {
+            inode_id: f_128.inode_id,
+            target_chunk_idx: 2,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+
+    // --- 2. Home shard with extra headroom (384 MiB quota, 128 MiB sparse file) ---
+    let q_extra = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c24_home_extra".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_extra,
+        max_bytes: 384 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_extra = s0
+        .create(CreateReq {
+            parent: q_extra,
+            name: "sparse_extra.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2401,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_extra.inode_id,
+        session_id: 2401,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_extra.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: f_extra.inode_id,
+        new_size: 128 * mib,
+    })
+    .await
+    .unwrap();
+    let rex = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_extra.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rex.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 2 },
+        "hole allocation with extra quota headroom must not speculatively reserve beyond EOF"
+    );
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_ino_key3(b"KB/", f_extra.inode_id)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_extra })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * mib
+    );
+
+    // --- 3. Home shard non-chunk-aligned full quota (96 MiB / 96 MiB) ---
+    let q_96 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c24_home_96m".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_96,
+        max_bytes: 96 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_96 = s0
+        .create(CreateReq {
+            parent: q_96,
+            name: "sparse96.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2402,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_96.inode_id,
+        session_id: 2402,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_96.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: f_96.inode_id,
+        new_size: 96 * mib,
+    })
+    .await
+    .unwrap();
+    let r96_0 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_96.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r96_0.alloc_map, ChunkAllocMap::Dense { chunk_count: 1 });
+    let r96_1 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_96.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect("partial-chunk hole allocation inside 96 MiB charged size must succeed");
+    assert_eq!(r96_1.alloc_map, ChunkAllocMap::Dense { chunk_count: 2 });
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f_96.inode_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s0.reserve_chunks(ReserveChunksReq {
+            inode_id: f_96.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "second ReserveChunks(1) attempting growth past 96 MiB must fail EDQUOT"
+    );
+    assert_eq!(
+        s0.reserve_chunks(ReserveChunksReq {
+            inode_id: f_96.inode_id,
+            target_chunk_idx: 2,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+
+    // --- 4. Home shard RecordChunkStripeOverride inside vs beyond full-quota sparse EOF ---
+    let q_ov = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c24_home_override".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_ov,
+        max_bytes: 128 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_ov = s0
+        .create(CreateReq {
+            parent: q_ov,
+            name: "override128.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2403,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_ov.inode_id,
+        session_id: 2403,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_ov.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: f_ov.inode_id,
+        new_size: 128 * mib,
+    })
+    .await
+    .unwrap();
+    s0.record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+        chunk_id: ChunkId::new(f_ov.inode_id, 1),
+        old_chain_id: Some(ChainId(1)),
+        new_chain_id: ChainId(2),
+        observed_truncate_seq: Some(f_ov.truncate_seq),
+    })
+    .await
+    .expect("stripe override within charged 128 MiB sparse EOF must succeed");
+    assert!(
+        s0.getattr(GetattrReq {
+            inode_id: f_ov.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .alloc_map
+        .is_allocated(1)
+    );
+    assert_eq!(
+        s0.record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+            chunk_id: ChunkId::new(f_ov.inode_id, 2),
+            old_chain_id: Some(ChainId(1)),
+            new_chain_id: ChainId(2),
+            observed_truncate_seq: Some(f_ov.truncate_seq),
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+
+    // --- 5. Remote shard (Shard 1 under Shard 0 128 MiB full quota) ---
+    let q_rem = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c24_rem_128m".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_rem,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_rem,
+        max_bytes: 128 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let r_name = find_name_for_half("c24_rf", true, 0);
+    let f_rem = s1
+        .create(CreateReq {
+            parent: q_rem,
+            name: r_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2404,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_rem.inode_id.home_shard(), HomeShardId(1));
+    s1.close_file(CloseFileReq {
+        inode_id: f_rem.inode_id,
+        session_id: 2404,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_rem.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.truncate(TruncateReq {
+        inode_id: f_rem.inode_id,
+        new_size: 128 * mib,
+    })
+    .await
+    .unwrap();
+    let rr0 = s1
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_rem.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .expect("remote chunk 0 hole allocation within charged 128 MiB must succeed");
+    assert_eq!(rr0.alloc_map, ChunkAllocMap::Dense { chunk_count: 1 });
+    let rr1 = s1
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f_rem.inode_id,
+            target_chunk_idx: 1,
+            sparse: false,
+        })
+        .await
+        .expect("remote chunk 1 hole allocation within charged 128 MiB must succeed");
+    assert_eq!(rr1.alloc_map, ChunkAllocMap::Dense { chunk_count: 2 });
+    assert_eq!(
+        s1.reserve_chunks(ReserveChunksReq {
+            inode_id: f_rem.inode_id,
+            target_chunk_idx: 2,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+
+    srv.shutdown().await;
+}

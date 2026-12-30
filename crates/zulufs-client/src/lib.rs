@@ -1227,16 +1227,29 @@ impl ZulufsClient {
         if has_size {
             self.session.clear_quota_fenced(ino);
         }
+        let mut ga_opt = None;
         if has_size && let Ok(ga) = self.getattr(ino).await {
             let io_lock = self.session.inode_io_lock(ino);
             let _io_guard = io_lock.lock().await;
             self.session.with_inode_state_mut(ino, |st| {
                 st.persisted_size = ga.attr.size;
-                st.attr = ga.attr;
-                st.truncate_fence = ga.truncate_fence;
+                st.attr = ga.attr.clone();
+                st.truncate_fence = ga.truncate_fence.clone();
                 st.buffered_small = None;
                 st.dirty_size_reported = true;
             });
+            ga_opt = Some(ga);
+        }
+        if has_size {
+            let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+            if u64::from(tail_attr.alloc_map.reserved_upper_bound())
+                .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                > tail_attr.size
+            {
+                self.session.mark_reopened_growth_unverified(ino);
+            } else {
+                self.session.clear_reopened_growth_unverified(ino);
+            }
         }
         self.coherence.on_data_mutated(origin, ino).await;
         Ok(attr)
@@ -1518,16 +1531,27 @@ impl ZulufsClient {
             )
             .await?;
         self.session.clear_quota_fenced(inode_id);
+        let mut ga_opt = None;
         if let Ok(ga) = self.getattr(inode_id).await {
             let io_lock = self.session.inode_io_lock(inode_id);
             let _io_guard = io_lock.lock().await;
             self.session.with_inode_state_mut(inode_id, |st| {
                 st.persisted_size = ga.attr.size;
-                st.attr = ga.attr;
-                st.truncate_fence = ga.truncate_fence;
+                st.attr = ga.attr.clone();
+                st.truncate_fence = ga.truncate_fence.clone();
                 st.buffered_small = None;
                 st.dirty_size_reported = true;
             });
+            ga_opt = Some(ga);
+        }
+        let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+        if u64::from(tail_attr.alloc_map.reserved_upper_bound())
+            .saturating_mul(CHUNK_SIZE_BYTES as u64)
+            > tail_attr.size
+        {
+            self.session.mark_reopened_growth_unverified(inode_id);
+        } else {
+            self.session.clear_reopened_growth_unverified(inode_id);
         }
         self.coherence.on_data_mutated(origin, inode_id).await;
         Ok(attr)
@@ -2708,7 +2732,7 @@ impl ZulufsClient {
             if !is_alloc || needs_growth_check {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let res: ReserveChunksResp = self
+                let mut res: ReserveChunksResp = self
                     .router
                     .call_meta_shard(
                         ino.home_shard(),
@@ -2727,8 +2751,51 @@ impl ZulufsClient {
                         ino
                     )));
                 }
-                cur_state.attr.alloc_map = res.alloc_map;
-                self.session.clear_reopened_growth_unverified(ino);
+                let chunk_start = u64::from(chunk_idx).saturating_mul(CHUNK_SIZE_BYTES as u64);
+                let has_alloc_tail = u64::from(res.alloc_map.reserved_upper_bound())
+                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                    > res.size;
+                if !is_alloc && chunk_start < res.size && step_end > res.size {
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    if has_alloc_tail {
+                        self.session.mark_reopened_growth_unverified(ino);
+                    }
+                    if res.truncate_seq == cur_state.attr.truncate_seq {
+                        self.session.with_inode_state_mut(ino, |st| {
+                            if st.attr.truncate_seq == res.truncate_seq {
+                                st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                            }
+                        });
+                    }
+                    res = self
+                        .router
+                        .call_meta_shard(
+                            ino.home_shard(),
+                            RpcOpCode::NsReserveChunks,
+                            true,
+                            &ReserveChunksReq {
+                                inode_id: ino,
+                                target_chunk_idx: chunk_idx,
+                                sparse: false,
+                            },
+                        )
+                        .await?;
+                    if !res.alloc_map.is_allocated(chunk_idx) {
+                        return Err(ZulufsError::Codec(format!(
+                            "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                            ino
+                        )));
+                    }
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    self.session.clear_reopened_growth_unverified(ino);
+                } else {
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    if step_end > res.size {
+                        self.session.clear_reopened_growth_unverified(ino);
+                    } else if has_alloc_tail {
+                        self.session.mark_reopened_growth_unverified(ino);
+                    }
+                }
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
                     cur_state.attr = ga.attr;
@@ -2930,7 +2997,7 @@ impl ZulufsClient {
             if !is_alloc || needs_growth_check {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let res: ReserveChunksResp = self
+                let mut res: ReserveChunksResp = self
                     .router
                     .call_meta_shard(
                         ino.home_shard(),
@@ -2949,8 +3016,51 @@ impl ZulufsClient {
                         ino
                     )));
                 }
-                cur_state.attr.alloc_map = res.alloc_map;
-                self.session.clear_reopened_growth_unverified(ino);
+                let chunk_start = u64::from(chunk_idx).saturating_mul(CHUNK_SIZE_BYTES as u64);
+                let has_alloc_tail = u64::from(res.alloc_map.reserved_upper_bound())
+                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                    > res.size;
+                if !is_alloc && chunk_start < res.size && step_end > res.size {
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    if has_alloc_tail {
+                        self.session.mark_reopened_growth_unverified(ino);
+                    }
+                    if res.truncate_seq == cur_state.attr.truncate_seq {
+                        self.session.with_inode_state_mut(ino, |st| {
+                            if st.attr.truncate_seq == res.truncate_seq {
+                                st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                            }
+                        });
+                    }
+                    res = self
+                        .router
+                        .call_meta_shard(
+                            ino.home_shard(),
+                            RpcOpCode::NsReserveChunks,
+                            true,
+                            &ReserveChunksReq {
+                                inode_id: ino,
+                                target_chunk_idx: chunk_idx,
+                                sparse: false,
+                            },
+                        )
+                        .await?;
+                    if !res.alloc_map.is_allocated(chunk_idx) {
+                        return Err(ZulufsError::Codec(format!(
+                            "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                            ino
+                        )));
+                    }
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    self.session.clear_reopened_growth_unverified(ino);
+                } else {
+                    cur_state.attr.alloc_map = res.alloc_map;
+                    if step_end > res.size {
+                        self.session.clear_reopened_growth_unverified(ino);
+                    } else if has_alloc_tail {
+                        self.session.mark_reopened_growth_unverified(ino);
+                    }
+                }
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
                     cur_state.attr = ga.attr;

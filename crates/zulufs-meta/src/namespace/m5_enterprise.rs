@@ -722,10 +722,21 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
     };
     let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
     let paid = attr_size.saturating_add(cur_qr);
-    let min_req = if require_positive_delta {
+    let within_charged_size = min_write_end <= attr_size;
+    let min_req = if require_positive_delta && !within_charged_size {
         min_write_end.saturating_sub(paid).max(1)
     } else {
         min_write_end.saturating_sub(paid)
+    };
+    let max_dense_for = |rem_bytes: u64| {
+        let cap_bytes = if within_charged_size {
+            attr_size
+        } else {
+            paid.saturating_add(rem_bytes)
+        };
+        (cap_bytes / chunk_bytes)
+            .max(u64::from(required_chunks))
+            .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32
     };
 
     if qroot.home_shard() == fsm.config().home_shard {
@@ -761,9 +772,7 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
                     &format!("directory quota exceeded reserving chunk bytes for {qroot:?}"),
                 )));
             }
-            let max_dense = (paid.saturating_add(rem) / chunk_bytes)
-                .max(u64::from(required_chunks))
-                .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
+            let max_dense = max_dense_for(rem);
             return Ok(Some((rem, max_dense)));
         }
         return Ok(None);
@@ -782,7 +791,7 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
     let grant = quota_cache.grants.get(&qroot).expect("inserted");
     if !grant.initialized {
         if min_req == 0 {
-            return Ok(None);
+            return Ok(Some((0, max_dense_for(0))));
         }
         return Err(ZulufsError::QuotaExceeded(
             encode_quota_grant_needed_with_preferred(
@@ -818,9 +827,7 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
         ));
     }
     let rem = grant.avail_bytes;
-    let max_dense = (paid.saturating_add(rem) / chunk_bytes)
-        .max(u64::from(required_chunks))
-        .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
+    let max_dense = max_dense_for(rem);
     Ok(Some((rem, max_dense)))
 }
 

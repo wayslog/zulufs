@@ -3052,3 +3052,153 @@ async fn cycle21_commit_write_barrier_preserves_concurrent_dirty_size_updates() 
     client.shutdown();
     cluster.shutdown().await;
 }
+
+/// Regression test for Cycle 24 (`PRRT_kwDOWc4Yj87KkrRt`):
+/// Expanding an empty file via `truncate` to fill a `128 MiB` or non-chunk-aligned `96 MiB`
+/// quota leaves chunks unallocated; writing into holes inside the already-charged logical size
+/// must succeed without `EDQUOT`, while writes extending EOF (or straddling EOF) must fail with
+/// `EDQUOT` and preserve `size`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle24_client_sparse_truncate_full_quota_hole_pwrite_succeeds_and_eof_growth_fails_edquot()
+ {
+    let cluster = EdquotE2eCluster::start().await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+    let mib = 1024 * 1024u64;
+    let kib = 1024usize;
+
+    // 1. Aligned 128 MiB full quota.
+    let q_128 = client
+        .mkdir(InodeId::ROOT, "c24_e2e_128m", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_128,
+        max_bytes: 128 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh128, attr128) = client
+        .create(q_128, "sparse128.bin", 0o644, None)
+        .await
+        .unwrap();
+    client.truncate(attr128.inode_id, 128 * mib).await.unwrap();
+    let pat0 = vec![0xA1u8; 4 * kib];
+    let pat1 = vec![0xB2u8; 4 * kib];
+    client
+        .pwrite(&fh128, 0, &pat0)
+        .await
+        .expect("hole write in chunk 0 within 128 MiB charged size must succeed");
+    client
+        .pwrite(&fh128, 64 * mib, &pat1)
+        .await
+        .expect("hole write in chunk 1 within 128 MiB charged size must succeed");
+    assert_eq!(
+        client.pread(attr128.inode_id, 0, 4 * kib).await.unwrap(),
+        pat0
+    );
+    assert_eq!(
+        client
+            .pread(attr128.inode_id, 64 * mib, 4 * kib)
+            .await
+            .unwrap(),
+        pat1
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_128 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * mib
+    );
+    let err128 = client
+        .pwrite(&fh128, 128 * mib, &vec![0xC3u8; 4 * kib])
+        .await
+        .expect_err("write past 128 MiB full quota must fail EDQUOT");
+    assert_eq!(err128.posix_error_kind(), PosixErrorKind::Edquot);
+    assert_eq!(
+        client.getattr(attr128.inode_id).await.unwrap().attr.size,
+        128 * mib
+    );
+    client.close(&fh128).await.unwrap();
+
+    // 2. Non-chunk-aligned 96 MiB full quota (File A: hole write then EOF growth).
+    let q_96a = client
+        .mkdir(InodeId::ROOT, "c24_e2e_96m_a", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_96a,
+        max_bytes: 96 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh96a, attr96a) = client
+        .create(q_96a, "sparse96a.bin", 0o644, None)
+        .await
+        .unwrap();
+    client.truncate(attr96a.inode_id, 96 * mib).await.unwrap();
+    let pat96 = vec![0xD4u8; 4 * kib];
+    client
+        .pwrite(&fh96a, 64 * mib, &pat96)
+        .await
+        .expect("hole write in chunk 1 within 96 MiB charged size must succeed");
+    assert_eq!(
+        client
+            .pread(attr96a.inode_id, 64 * mib, 4 * kib)
+            .await
+            .unwrap(),
+        pat96
+    );
+    let err96a = client
+        .pwrite(&fh96a, 96 * mib, &vec![0xE5u8; 4 * kib])
+        .await
+        .expect_err("write extending past 96 MiB in already-allocated chunk 1 must fail EDQUOT");
+    assert_eq!(err96a.posix_error_kind(), PosixErrorKind::Edquot);
+    assert_eq!(
+        client.getattr(attr96a.inode_id).await.unwrap().attr.size,
+        96 * mib
+    );
+    client.close(&fh96a).await.unwrap();
+
+    // 3. Non-chunk-aligned 96 MiB full quota (File B: straddling EOF on unallocated chunk 1).
+    let q_96b = client
+        .mkdir(InodeId::ROOT, "c24_e2e_96m_b", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_96b,
+        max_bytes: 96 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh96b, attr96b) = client
+        .create(q_96b, "sparse96b.bin", 0o644, None)
+        .await
+        .unwrap();
+    client.truncate(attr96b.inode_id, 96 * mib).await.unwrap();
+    let err96b = client
+        .pwrite(&fh96b, 96 * mib - 4 * kib as u64, &vec![0xF6u8; 8 * kib])
+        .await
+        .expect_err("write straddling 96 MiB EOF on unallocated chunk 1 must fail EDQUOT");
+    assert_eq!(err96b.posix_error_kind(), PosixErrorKind::Edquot);
+    assert_eq!(
+        client.getattr(attr96b.inode_id).await.unwrap().attr.size,
+        96 * mib
+    );
+    client.close(&fh96b).await.unwrap();
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

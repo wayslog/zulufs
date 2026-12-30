@@ -1863,7 +1863,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     chunk_min_end
                 };
                 let preferred_extra = if !already_alloc {
-                    chunk_bytes
+                    let chunk_end = u64::from(req.target_chunk_idx)
+                        .saturating_add(1)
+                        .saturating_mul(chunk_bytes);
+                    chunk_end.saturating_sub(attr.size).min(chunk_bytes)
                 } else {
                     cur_tail - cur_qr
                 };
@@ -1911,7 +1914,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 }
             }
             debug_assert!(attr.alloc_map.is_allocated(req.target_chunk_idx));
-            if let Some((rem, _)) = plan {
+            if let Some((rem, _)) = plan
+                && rem > 0
+            {
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 let _ = commit_chunk_reservation_charge_cached(
                     fsm,
@@ -2007,6 +2012,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 let min_write_end = u64::from(req.chunk_id.chunk_index)
                     .saturating_mul(chunk_bytes)
                     .saturating_add(1);
+                let chunk_end = u64::from(req.chunk_id.chunk_index)
+                    .saturating_add(1)
+                    .saturating_mul(chunk_bytes);
+                let preferred_extra = chunk_end.saturating_sub(attr.size).min(chunk_bytes);
                 let required_chunks = req.chunk_id.chunk_index.saturating_add(1);
                 let plan = plan_chunk_reservation_quota_headroom(
                     fsm,
@@ -2018,12 +2027,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     cur_qr,
                     min_write_end,
                     required_chunks,
-                    chunk_bytes,
+                    preferred_extra,
                     true,
                 )
                 .await?;
                 attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
-                if let Some((rem, _)) = plan {
+                if let Some((rem, _)) = plan
+                    && rem > 0
+                {
                     let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
                     let _ = commit_chunk_reservation_charge_cached(
                         fsm,
