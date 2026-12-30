@@ -406,19 +406,40 @@ pub(crate) fn stage_home_pending_split_aborts<B: KvWriteBatch>(
 
 #[inline]
 pub(crate) fn encode_quota_grant_needed(qroot: InodeId, def_bytes: u64, def_inodes: u64) -> String {
-    format!(
-        "{QUOTA_GRANT_NEEDED_PREFIX}{}:{def_bytes}:{def_inodes}",
-        qroot.as_raw()
-    )
+    encode_quota_grant_needed_with_preferred(qroot, def_bytes, def_inodes, 0)
 }
 
-pub(crate) fn parse_quota_grant_needed(msg: &str) -> Option<(InodeId, u64, u64)> {
+#[inline]
+pub(crate) fn encode_quota_grant_needed_with_preferred(
+    qroot: InodeId,
+    def_bytes: u64,
+    def_inodes: u64,
+    preferred_bytes: u64,
+) -> String {
+    if preferred_bytes > 0 {
+        format!(
+            "{QUOTA_GRANT_NEEDED_PREFIX}{}:{def_bytes}:{def_inodes}:{preferred_bytes}",
+            qroot.as_raw()
+        )
+    } else {
+        format!(
+            "{QUOTA_GRANT_NEEDED_PREFIX}{}:{def_bytes}:{def_inodes}",
+            qroot.as_raw()
+        )
+    }
+}
+
+pub(crate) fn parse_quota_grant_needed(msg: &str) -> Option<(InodeId, u64, u64, u64)> {
     let rest = msg.strip_prefix(QUOTA_GRANT_NEEDED_PREFIX)?;
     let mut parts = rest.split(':');
     let raw = parts.next()?.parse::<u64>().ok()?;
     let def_b = parts.next()?.parse::<u64>().ok()?;
     let def_i = parts.next()?.parse::<u64>().ok()?;
-    Some((InodeId::from_raw(raw), def_b, def_i))
+    let pref_b = match parts.next() {
+        Some(s) => s.parse::<u64>().ok()?,
+        None => 0,
+    };
+    Some((InodeId::from_raw(raw), def_b, def_i, pref_b))
 }
 
 #[inline]
@@ -494,85 +515,307 @@ pub(crate) fn checked_quota_size_increase(old_size: u64, new_size: u64) -> Resul
     })
 }
 
-/// Returns the `DirQuota` byte credit for retiring an `nlink == 0` inode: regular files credit
-/// `-attr.size` (capped at `i64::MAX` so oversized legacy inodes never wrap positive), while
-/// symlinks/directories (charged `0` bytes on creation) credit `0` (`R7 P1`).
-#[inline]
-pub(crate) fn retired_quota_bytes(attr: &InodeAttr) -> i64 {
-    if attr.file_type == FileType::Regular {
-        -(attr.size.min(MAX_QUOTA_FILE_SIZE_BYTES) as i64)
-    } else {
-        0
+/// Loads the per-inode charged chunk reservation byte reserve (`b"KB/{ino}"`).
+pub(crate) async fn load_inode_quota_reserved_bytes<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    ino: InodeId,
+) -> Result<u64> {
+    match kv.get(cfs.state_cf, &encode_ino_key3(b"KB/", ino)).await? {
+        Some(raw) if raw.len() == 8 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&raw);
+            Ok(u64::from_be_bytes(buf))
+        }
+        Some(raw) => Err(ZulufsError::Codec(format!(
+            "corrupt b\"KB/\" reservation record length {} for {ino:?}",
+            raw.len()
+        ))),
+        None => Ok(0),
     }
 }
 
-/// Checks whether reserving `target_chunk_idx` fits within remaining `DirQuota` (home shard) or
-/// `QuotaGrant` (remote shard) headroom, returning an optional dense reservation ceiling.
-pub(crate) async fn check_reserve_chunks_quota_headroom<K: KvEngine>(
+/// Persists (or deletes when `0`) the per-inode charged chunk reservation bytes (`b"KB/{ino}"`).
+#[inline]
+pub(crate) fn stage_inode_quota_reserved_bytes<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    ino: InodeId,
+    bytes: u64,
+) {
+    let key = encode_ino_key3(b"KB/", ino);
+    if bytes > 0 {
+        batch.put(cfs.state_cf, &key, &bytes.to_be_bytes());
+    } else {
+        batch.delete(cfs.state_cf, &key);
+    }
+}
+
+/// Returns the maximum writable byte span covered by `alloc_map` strictly beyond `attr_size`.
+pub(crate) fn inode_max_writable_tail_bytes(
+    alloc_map: &zulufs_common::ChunkAllocMap,
+    attr_size: u64,
+) -> u64 {
+    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+    match alloc_map {
+        zulufs_common::ChunkAllocMap::Dense { chunk_count } => u64::from(*chunk_count)
+            .saturating_mul(chunk_bytes)
+            .saturating_sub(attr_size),
+        zulufs_common::ChunkAllocMap::Sparse(bm) => {
+            let full_chunks = (attr_size / chunk_bytes).min(u64::from(u32::MAX)) as u32;
+            let partial_rem = attr_size % chunk_bytes;
+            let below_full = if full_chunks == 0 {
+                0
+            } else {
+                bm.rank(full_chunks - 1)
+            };
+            let tail_chunks = bm.len().saturating_sub(below_full);
+            let partial_deduct = if partial_rem > 0 && bm.contains(full_chunks) {
+                partial_rem
+            } else {
+                0
+            };
+            tail_chunks
+                .saturating_mul(chunk_bytes)
+                .saturating_sub(partial_deduct)
+        }
+    }
+}
+
+/// Charges `old_size -> new_size` growth, first absorbing bytes already paid in `cur_qr`
+/// (`b"KB/{ino}"`) so committed size + reservation remain conserved without double charging.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn charge_inode_size_growth_cached<K: KvEngine>(
     fsm: &NamespaceFsm,
     kv: &K,
     cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut QuotaBatchCache,
+    qroot: Option<InodeId>,
+    ino: InodeId,
+    old_size: u64,
+    new_size: u64,
+    cur_qr: u64,
+) -> Result<u64> {
+    let raw_delta = checked_quota_size_increase(old_size, new_size)? as u64;
+    let absorbed = raw_delta.min(cur_qr);
+    let extra = raw_delta - absorbed;
+    let next_qr = cur_qr - absorbed;
+    if extra > 0 {
+        check_and_charge_quota_cached(
+            fsm,
+            kv,
+            cfs,
+            batch,
+            counters,
+            quota_cache,
+            qroot,
+            extra as i64,
+            0,
+        )
+        .await?;
+    }
+    if next_qr != cur_qr {
+        stage_inode_quota_reserved_bytes(cfs, batch, ino, next_qr);
+    }
+    Ok(next_qr)
+}
+
+/// Releases any unused per-inode reservation bytes above `max_keep_qr` back to `DirQuota` or
+/// remote `QuotaGrant`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_inode_quota_reservation_cached<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut QuotaBatchCache,
+    qroot: Option<InodeId>,
+    ino: InodeId,
+    cur_qr: u64,
+    max_keep_qr: u64,
+) -> Result<u64> {
+    if cur_qr <= max_keep_qr {
+        return Ok(cur_qr);
+    }
+    let release = (cur_qr - max_keep_qr).min(i64::MAX as u64);
+    check_and_charge_quota_cached(
+        fsm,
+        kv,
+        cfs,
+        batch,
+        counters,
+        quota_cache,
+        qroot,
+        -(release as i64),
+        0,
+    )
+    .await?;
+    let next_qr = cur_qr - release;
+    stage_inode_quota_reserved_bytes(cfs, batch, ino, next_qr);
+    Ok(next_qr)
+}
+
+/// Clears `b"KB/{ino}"` and returns the negative `DirQuota` byte credit for retiring an
+/// `nlink == 0` inode: regular files credit `-(attr.size + cur_qr)` (capped at `i64::MAX` so
+/// oversized legacy inodes never wrap positive), while symlinks/directories credit `0` (`R7 P1`).
+pub(crate) async fn retire_inode_quota_bytes<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    attr: &InodeAttr,
+) -> Result<i64> {
+    let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, attr.inode_id).await?;
+    if cur_qr > 0 {
+        stage_inode_quota_reserved_bytes(cfs, batch, attr.inode_id, 0);
+    }
+    if attr.file_type == FileType::Regular {
+        Ok(-(attr
+            .size
+            .saturating_add(cur_qr)
+            .min(MAX_QUOTA_FILE_SIZE_BYTES) as i64))
+    } else {
+        Ok(0)
+    }
+}
+
+/// Plans atomic chunk-reservation quota charging against remaining `DirQuota` (home shard) or
+/// `QuotaGrant` (remote shard) headroom.
+///
+/// Returns `Ok(None)` when quota bytes are unlimited or the inode has no quota root, otherwise
+/// returns `Ok(Some((rem_bytes, max_dense_chunks)))`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    quota_cache: &mut QuotaBatchCache,
     quota_root_ino: Option<InodeId>,
     attr_size: u64,
-    target_chunk_idx: u32,
-) -> Result<Option<u32>> {
+    cur_qr: u64,
+    min_write_end: u64,
+    required_chunks: u32,
+    preferred_extra_bytes: u64,
+) -> Result<Option<(u64, u32)>> {
     let Some(qroot) = quota_root_ino else {
         return Ok(None);
     };
     let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
-    let min_write_end = u64::from(target_chunk_idx)
-        .saturating_mul(chunk_bytes)
-        .saturating_add(1);
-    let min_delta = min_write_end.saturating_sub(attr_size);
+    let paid = attr_size.saturating_add(cur_qr);
+    let min_req = min_write_end.saturating_sub(paid).max(1);
 
     if qroot.home_shard() == fsm.config().home_shard {
-        if let Some(q) = load_dir_quota(kv, cfs, qroot).await?
+        if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.quotas.entry(qroot) {
+            let loaded = load_dir_quota(kv, cfs, qroot).await?;
+            if let Some(ref q) = loaded {
+                quota_cache
+                    .initial_home_used
+                    .insert(qroot, (q.used_bytes, q.used_inodes));
+            }
+            e.insert(loaded);
+        }
+        if let Some(q) = quota_cache.quotas.get(&qroot).and_then(Option::as_ref)
             && q.max_bytes > 0
         {
             let rem = q.max_bytes.saturating_sub(q.used_bytes);
-            if min_delta > rem {
+            if min_req > rem {
                 return Err(ZulufsError::QuotaExceeded(encode_home_quota_exceeded(
                     qroot,
-                    min_delta,
+                    min_req - rem,
                     0,
-                    &format!(
-                        "directory quota exceeded reserving chunk {target_chunk_idx} for {qroot:?}"
-                    ),
+                    &format!("directory quota exceeded reserving chunk bytes for {qroot:?}"),
                 )));
             }
-            let max_dense = attr_size
-                .saturating_add(rem)
-                .div_ceil(chunk_bytes)
-                .max(1)
+            let max_dense = (paid.saturating_add(rem) / chunk_bytes)
+                .max(u64::from(required_chunks))
                 .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
-            return Ok(Some(max_dense));
+            return Ok(Some((rem, max_dense)));
         }
         return Ok(None);
     }
 
-    let grant = load_quota_grant(kv, cfs, qroot).await?;
+    if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.grants.entry(qroot) {
+        let loaded = load_quota_grant(kv, cfs, qroot).await?;
+        let init_avail = if loaded.initialized {
+            (loaded.avail_bytes, loaded.avail_inodes)
+        } else {
+            (0, 0)
+        };
+        quota_cache.initial_grant_avail.insert(qroot, init_avail);
+        e.insert(loaded);
+    }
+    let grant = quota_cache.grants.get(&qroot).expect("inserted");
     if !grant.initialized {
-        if min_delta > 0 {
-            return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
-                qroot, min_delta, 0,
-            )));
-        }
-        return Ok(Some(1));
+        return Err(ZulufsError::QuotaExceeded(
+            encode_quota_grant_needed_with_preferred(
+                qroot,
+                min_req,
+                0,
+                preferred_extra_bytes.max(min_req),
+            ),
+        ));
     }
     if grant.unquoted || grant.max_bytes_unlimited {
         return Ok(None);
     }
-    if min_delta > grant.avail_bytes {
-        return Err(ZulufsError::QuotaExceeded(encode_quota_grant_needed(
-            qroot, min_delta, 0,
-        )));
+    if grant.avail_bytes < min_req {
+        return Err(ZulufsError::QuotaExceeded(
+            encode_quota_grant_needed_with_preferred(
+                qroot,
+                min_req,
+                0,
+                preferred_extra_bytes.max(min_req),
+            ),
+        ));
     }
-    let max_dense = attr_size
-        .saturating_add(grant.avail_bytes)
-        .div_ceil(chunk_bytes)
-        .max(1)
+    let rem = grant.avail_bytes;
+    let max_dense = (paid.saturating_add(rem) / chunk_bytes)
+        .max(u64::from(required_chunks))
         .min(u64::from(MAX_DENSE_RESERVATION_CHUNKS)) as u32;
-    Ok(Some(max_dense))
+    Ok(Some((rem, max_dense)))
+}
+
+/// Charges newly reserved chunk bytes after updating `alloc_map` and persists `b"KB/{ino}"`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_chunk_reservation_charge_cached<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut QuotaBatchCache,
+    qroot: Option<InodeId>,
+    ino: InodeId,
+    alloc_map: &zulufs_common::ChunkAllocMap,
+    attr_size: u64,
+    cur_qr: u64,
+    rem: u64,
+) -> Result<u64> {
+    let desired_qr = inode_max_writable_tail_bytes(alloc_map, attr_size);
+    if desired_qr <= cur_qr || rem == 0 {
+        return Ok(cur_qr);
+    }
+    let charge = (desired_qr - cur_qr).min(rem).min(i64::MAX as u64);
+    if charge == 0 {
+        return Ok(cur_qr);
+    }
+    check_and_charge_quota_cached(
+        fsm,
+        kv,
+        cfs,
+        batch,
+        counters,
+        quota_cache,
+        qroot,
+        charge as i64,
+        0,
+    )
+    .await?;
+    let next_qr = cur_qr.saturating_add(charge);
+    stage_inode_quota_reserved_bytes(cfs, batch, ino, next_qr);
+    Ok(next_qr)
 }
 
 /// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` locally (home `DirQuota`
@@ -1231,20 +1474,21 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
                 &detail,
             )));
         }
-        if req.min_bytes == 0 {
+        if req.min_bytes == 0 && req.preferred_bytes == 0 {
             0
         } else {
+            let want_b = req.preferred_bytes.max(req.min_bytes).min(rem_b);
             let rem_after_min = rem_b - req.min_bytes;
             let low_headroom = (u128::from(rem_b) * 10 < u128::from(quota.max_bytes))
                 || (u128::from(rem_after_min) * 10 < u128::from(quota.max_bytes));
             if low_headroom {
-                req.min_bytes
+                want_b
             } else {
                 let fair = (rem_b / (2 * n_shards)).min(64 * 1024 * 1024);
-                let mut g = fair.max(req.min_bytes).min(rem_b);
+                let mut g = fair.max(want_b).min(rem_b);
                 let reserve_floor = quota.max_bytes / 20;
-                if rem_b > reserve_floor && req.min_bytes <= rem_b - reserve_floor {
-                    g = g.min(rem_b - reserve_floor).max(req.min_bytes);
+                if rem_b > reserve_floor && want_b <= rem_b - reserve_floor {
+                    g = g.min(rem_b - reserve_floor).max(want_b);
                 }
                 g
             }
@@ -1426,6 +1670,7 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
                 && attr.quota_root_ino == Some(resp.quota_root_ino)
             {
                 attr.quota_root_ino = None;
+                stage_inode_quota_reserved_bytes(cfs, batch, ino, 0);
                 fsm.stage_inode(cfs, batch, &attr)?;
             }
         }
@@ -2043,6 +2288,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                     let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, &attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
                     let mut counters = fsm.load_counters(kv, cfs).await?;
                     check_and_charge_quota(
                         fsm,
@@ -2051,7 +2297,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                         batch,
                         &mut counters,
                         qroot,
-                        retired_quota_bytes(&attr),
+                        retired_bytes,
                         -1,
                     )
                     .await?;
@@ -2092,6 +2338,8 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                             let qroot = attr.quota_root_ino.take();
                             fsm.stage_inode(cfs, batch, &attr)?;
                             retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+                            let retired_bytes =
+                                retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
                             let mut counters = fsm.load_counters(kv, cfs).await?;
                             check_and_charge_quota(
                                 fsm,
@@ -2100,7 +2348,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                                 batch,
                                 &mut counters,
                                 qroot,
-                                retired_quota_bytes(&attr),
+                                retired_bytes,
                                 -1,
                             )
                             .await?;
@@ -3147,6 +3395,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                     let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, attr).await?;
+                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, attr).await?;
                     check_and_charge_quota_cached(
                         fsm,
                         kv,
@@ -3155,7 +3404,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                         &mut counters,
                         &mut quota_cache,
                         qroot,
-                        retired_quota_bytes(attr),
+                        retired_bytes,
                         -1,
                     )
                     .await?;

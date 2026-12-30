@@ -230,16 +230,32 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     })
     .await
     .unwrap();
+    let fits_q = client_a
+        .mkdir(InodeId::ROOT, "fits_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: fits_q,
+        max_bytes: 96 * 1024, // 96 KiB hard quota
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
 
     // Pause background heartbeats briefly so `over.bin` (128 KiB > 96 KiB in `tight_q`),
-    // `fits.bin` (72 KiB <= 96 KiB in `tight_q`), and `good.bin` (80 KiB in `healthy_dir`)
+    // `fits.bin` (72 KiB <= 96 KiB in `fits_q`), and `good.bin` (80 KiB in `healthy_dir`)
     // are all reported together in a single batch `SessionHeartbeat`!
     let (fh_over, over_attr) = client_a
         .create(tight_q, "over.bin", 0o644, None)
         .await
         .unwrap();
+    let (fh_blocked, _blocked_attr) = client_a
+        .create(tight_q, "blocked.bin", 0o644, None)
+        .await
+        .unwrap();
     let (fh_fits, fits_attr) = client_a
-        .create(tight_q, "fits.bin", 0o644, None)
+        .create(fits_q, "fits.bin", 0o644, None)
         .await
         .unwrap();
     let (fh_good, good_attr) = client_a
@@ -251,6 +267,12 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .pwrite(&fh_over, 0, &vec![0xAA; 128 * 1024])
         .await
         .expect("direct storage pwrite > 64 KiB succeeds locally before Meta quota barrier");
+    let blocked_err = client_a
+        .pwrite(&fh_blocked, 0, &vec![0xDD; 72 * 1024])
+        .await
+        .expect_err("second concurrent writer in tight_q must fail ReserveChunks with EDQUOT");
+    assert_eq!(blocked_err.posix_error_kind(), PosixErrorKind::Edquot);
+    client_a.close(&fh_blocked).await.unwrap();
     client_a
         .pwrite(&fh_fits, 0, &vec![0xBB; 72 * 1024])
         .await
@@ -304,8 +326,10 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
             .size,
         0
     );
+    client_a.close(&fh_good).await.unwrap();
+    client_a.close(&fh_fits).await.unwrap();
     assert_eq!(
-        s0.get_dir_quota(GetDirQuotaReq { dir_ino: tight_q })
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: fits_q })
             .await
             .unwrap()
             .quota
@@ -313,8 +337,6 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
             .used_bytes,
         72 * 1024
     );
-    client_a.close(&fh_good).await.unwrap();
-    client_a.close(&fh_fits).await.unwrap();
 
     // Explicit `fsync` on `fh_over` (`128 KiB > 24 KiB remaining`) still returns deterministic `EDQUOT`!
     let fsync_err = client_a
@@ -348,7 +370,8 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     // 2. `OpenRead`, `Truncate`, `Setattr(size)`, and `OpenWrite(!trunc)` across
     //    sessions when an `ExclusiveBuffered` (`<= 64 KiB`) writer exceeds remaining quota.
     // -------------------------------------------------------------------------
-    // Remaining headroom in `tight_q` is `96 KiB - 72 KiB = 24 KiB`; buffer `32 KiB` (`<= 64 KiB`).
+    // `tight_q` is at `96 KiB / 96 KiB` (`0 B` headroom) from `over.bin`'s chunk 0 reservation;
+    // buffer `32 KiB` (`<= 64 KiB`) locally so flush hits `NsReserveChunks(0)` `EDQUOT`.
     let (fh_small_r, small_r_attr) = client_a
         .create(tight_q, "small_open_read.bin", 0o644, None)
         .await
@@ -1093,10 +1116,7 @@ async fn edquot_revoking_within_quota_commit_remote_root_outage_flush_fail_close
         .flock(s1_fit_attr.inode_id, 501, FlockMode::Exclusive, true)
         .await
         .unwrap();
-    let dead_ep = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
-    };
+    let dead_ep = "127.0.0.1:1".to_owned();
     cluster
         .meta
         .placement()

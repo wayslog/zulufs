@@ -18,10 +18,13 @@ use crate::namespace::fsm::{
     DENTRY_GUARD_MISMATCH_PREFIX, NamespaceFsm, aligned_chunks_ceil, validate_name,
 };
 use crate::namespace::m5_enterprise::{
-    MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, QuotaBatchCache, check_and_charge_quota,
-    check_and_charge_quota_cached, check_reserve_chunks_quota_headroom,
-    checked_quota_size_increase, load_dir_parent_gen, retire_deleted_directory,
-    retired_quota_bytes, stage_dir_parent_gen, stage_outbox_item, stage_trash_move,
+    MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, MAX_QUOTA_FILE_SIZE_BYTES,
+    QuotaBatchCache, charge_inode_size_growth_cached, check_and_charge_quota,
+    check_and_charge_quota_cached, commit_chunk_reservation_charge_cached,
+    inode_max_writable_tail_bytes, load_dir_parent_gen, load_inode_quota_reserved_bytes,
+    plan_chunk_reservation_quota_headroom, release_inode_quota_reservation_cached,
+    retire_deleted_directory, retire_inode_quota_bytes, stage_dir_parent_gen,
+    stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
     validate_expected_size_chunks, validate_file_size_limit,
 };
 use crate::namespace::types::*;
@@ -162,13 +165,16 @@ async fn apply_truncate_inner<K: KvEngine>(
     kv: &K,
     cfs: GroupCfHandles,
     batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    counters_dirty: &mut bool,
+    quota_cache: &mut QuotaBatchCache,
     attr: &mut InodeAttr,
     open_st: &mut InodeOpenState,
     open_st_dirty: &mut bool,
     quota_base_size: u64,
     new_size: u64,
     now_ns: i64,
-) -> Result<zulufs_common::InodeTruncateFence> {
+) -> Result<(zulufs_common::InodeTruncateFence, u64)> {
     if attr.file_type != FileType::Regular {
         return Err(ZulufsError::IsADirectory(
             "cannot truncate non-regular file".into(),
@@ -183,8 +189,6 @@ async fn apply_truncate_inner<K: KvEngine>(
         && u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(CHUNK_SIZE_BYTES as u64)
             > new_size;
 
-    let mut counters = fsm.load_counters(kv, cfs).await?;
-    let mut counters_dirty = false;
     if new_size < old_size || has_reserved_above_zero || has_unreported_writer_chunks {
         let new_seq = attr.truncate_seq.saturating_add(1);
         attr.truncate_seq = new_seq;
@@ -209,7 +213,7 @@ async fn apply_truncate_inner<K: KvEngine>(
         let scheduled_tail_delete = stage_tail_chunk_reclaims::<K>(
             cfs,
             batch,
-            &mut counters,
+            counters,
             attr.inode_id,
             attr.stripe_seed,
             &old_alloc,
@@ -217,7 +221,7 @@ async fn apply_truncate_inner<K: KvEngine>(
             new_seq,
         )?;
         if scheduled_tail_delete {
-            counters_dirty = true;
+            *counters_dirty = true;
         }
         // Record whole-tail cutoff `(kept, new_seq)` even if `old_alloc` was sparse/dense so
         // pre-truncate chunks >= `kept` read as empty zero-holes until Graveyard drains them!
@@ -244,7 +248,7 @@ async fn apply_truncate_inner<K: KvEngine>(
                 attr.pending_zero_offset = Some(eff_pz);
                 let tid = counters.next_reclaim_task_id;
                 counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
-                counters_dirty = true;
+                *counters_dirty = true;
                 stage_deferred_task(
                     cfs,
                     batch,
@@ -263,32 +267,43 @@ async fn apply_truncate_inner<K: KvEngine>(
     // On expand (`new_size > old_size`): preserve `fence.pending_zero_offset` unchanged and leave
     // expanded tail sparse/unallocated (`P1-1`).
 
-    // Charge or credit `DirQuota` delta relative to `quota_base_size` (the previously accounted
-    // persisted size before any uncharged `revoked_flushed` bump, `R4 P1-2`).
-    let byte_delta = (new_size as i128 - quota_base_size as i128)
-        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    // Charge or credit `DirQuota` delta relative to `quota_base_size + cur_qr` (the previously
+    // accounted persisted size + chunk reservation before any uncharged `revoked_flushed` bump,
+    // `R4 P1-2` + Cycle 16 atomic chunk reservation accounting).
+    let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, attr.inode_id).await?;
+    let old_total = quota_base_size.saturating_add(cur_qr);
+    let new_tail = inode_max_writable_tail_bytes(&attr.alloc_map, new_size);
+    let new_qr = if open_st.total_writer_handles() == 0 {
+        0
+    } else {
+        new_tail.min(old_total.saturating_sub(new_size))
+    };
+    let new_total = new_size.saturating_add(new_qr);
+    let byte_delta =
+        (new_total as i128 - old_total as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     if byte_delta != 0 {
-        check_and_charge_quota(
+        check_and_charge_quota_cached(
             fsm,
             kv,
             cfs,
             batch,
-            &mut counters,
+            counters,
+            quota_cache,
             attr.quota_root_ino,
             byte_delta,
             0,
         )
         .await?;
-        counters_dirty = true;
+        *counters_dirty = true;
+    }
+    if new_qr != cur_qr {
+        stage_inode_quota_reserved_bytes(cfs, batch, attr.inode_id, new_qr);
     }
     // Clear fence once quota succeeds on shrink OR expand (all reserved chunks are either trimmed
     // or fully covered and charged).
     if open_st.crashed_writer_pending_trim {
         open_st.crashed_writer_pending_trim = false;
         *open_st_dirty = true;
-    }
-    if counters_dirty {
-        fsm.stage_counters(cfs, batch, &counters)?;
     }
 
     attr.size = new_size;
@@ -297,7 +312,7 @@ async fn apply_truncate_inner<K: KvEngine>(
     attr.data_generation = attr.data_generation.saturating_add(1);
     fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
     fsm.stage_inode(cfs, batch, attr)?;
-    Ok(fence)
+    Ok((fence, new_qr))
 }
 
 pub(crate) struct RenameGuard {
@@ -430,18 +445,10 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         let qroot = attr.quota_root_ino.take();
         fsm.stage_inode(cfs, batch, &attr)?;
         retire_unlinked_inode(fsm, kv, cfs, batch, &attr).await?;
+        let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &attr).await?;
         let mut counters = fsm.load_counters(kv, cfs).await?;
-        check_and_charge_quota(
-            fsm,
-            kv,
-            cfs,
-            batch,
-            &mut counters,
-            qroot,
-            retired_quota_bytes(&attr),
-            -1,
-        )
-        .await?;
+        check_and_charge_quota(fsm, kv, cfs, batch, &mut counters, qroot, retired_bytes, -1)
+            .await?;
         fsm.stage_counters(cfs, batch, &counters)?;
     } else {
         fsm.stage_inode(cfs, batch, &attr)?;
@@ -489,7 +496,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     counters: &mut NamespaceCounters,
     quota_cache: &mut QuotaBatchCache,
     req: RenameReq,
-    sealed_src_override: Option<&mut InodeAttr>,
+    sealed_src_override: Option<(&mut InodeAttr, u64, usize)>,
     guard: Option<RenameGuard>,
     ts_ms: u64,
     now_ns: i64,
@@ -546,8 +553,9 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
     let mut loaded_src_attr;
-    let src_attr: &mut InodeAttr = match sealed_src_override {
-        Some(sa) => sa,
+    let (src_attr, sealed_meta): (&mut InodeAttr, Option<(u64, usize)>) = match sealed_src_override
+    {
+        Some((sa, qr, w)) => (sa, Some((qr, w))),
         None => {
             if src_entry.inode_id.home_shard() != self_shard {
                 return Err(ZulufsError::StaleDirPartitionEpoch {
@@ -559,7 +567,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 .load_inode(kv, cfs, src_entry.inode_id)
                 .await?
                 .ok_or_else(|| ZulufsError::EntryNotFound(req.src_name.clone()))?;
-            &mut loaded_src_attr
+            (&mut loaded_src_attr, None)
         }
     };
 
@@ -765,6 +773,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                     let qroot = dst_attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, &dst_attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, &dst_attr).await?;
+                    let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &dst_attr).await?;
                     check_and_charge_quota_cached(
                         fsm,
                         kv,
@@ -773,7 +782,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                         counters,
                         quota_cache,
                         qroot,
-                        retired_quota_bytes(&dst_attr),
+                        retired_bytes,
                         -1,
                     )
                     .await?;
@@ -785,7 +794,16 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     }
 
     if crosses_quota_domain {
-        let move_bytes = if src_attr.file_type == FileType::Regular {
+        let (src_cur_qr, src_writers) = match sealed_meta {
+            Some((qr, w)) => (qr, w),
+            None => (
+                load_inode_quota_reserved_bytes(kv, cfs, src_attr.inode_id).await?,
+                fsm.load_open_state(kv, cfs, src_attr.inode_id)
+                    .await?
+                    .total_writer_handles(),
+            ),
+        };
+        let move_size = if src_attr.file_type == FileType::Regular {
             i64::try_from(src_attr.size).map_err(|_| {
                 ZulufsError::InvalidArgument(format!(
                     "cannot move file with size {} exceeding i64::MAX across quota domains",
@@ -803,10 +821,70 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             counters,
             quota_cache,
             dst_dir_qroot,
-            move_bytes,
+            move_size,
             1,
         )
         .await?;
+        let dst_qr = if src_attr.file_type == FileType::Regular
+            && dst_dir_qroot.is_some()
+            && src_writers > 0
+        {
+            let tail = inode_max_writable_tail_bytes(&src_attr.alloc_map, src_attr.size);
+            if tail > 0 {
+                let max_chunk = src_attr.alloc_map.reserved_upper_bound().max(1);
+                let min_write_end = u64::from(max_chunk - 1)
+                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                    .saturating_add(1)
+                    .max(src_attr.size.saturating_add(1));
+                let plan = plan_chunk_reservation_quota_headroom(
+                    fsm,
+                    kv,
+                    cfs,
+                    quota_cache,
+                    dst_dir_qroot,
+                    src_attr.size,
+                    0,
+                    min_write_end,
+                    max_chunk,
+                    tail,
+                )
+                .await?;
+                if let Some((rem, _)) = plan {
+                    commit_chunk_reservation_charge_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        quota_cache,
+                        dst_dir_qroot,
+                        src_attr.inode_id,
+                        &src_attr.alloc_map,
+                        src_attr.size,
+                        0,
+                        rem,
+                    )
+                    .await?
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if dst_qr == 0 && src_cur_qr > 0 {
+            stage_inode_quota_reserved_bytes(cfs, batch, src_attr.inode_id, 0);
+        }
+        let src_credit_bytes = if src_attr.file_type == FileType::Regular {
+            src_attr
+                .size
+                .saturating_add(src_cur_qr)
+                .min(MAX_QUOTA_FILE_SIZE_BYTES) as i64
+        } else {
+            0
+        };
         check_and_charge_quota_cached(
             fsm,
             kv,
@@ -815,7 +893,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             counters,
             quota_cache,
             src_attr.quota_root_ino,
-            -move_bytes,
+            -src_credit_bytes,
             -1,
         )
         .await?;
@@ -939,17 +1017,21 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
-                let delta = checked_quota_size_increase(attr.size, flushed_sz)?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
-                check_and_charge_quota(
+                let mut quota_cache = QuotaBatchCache::default();
+                let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, inode_id).await?;
+                let _ = charge_inode_size_growth_cached(
                     fsm,
                     kv,
                     cfs,
                     batch,
                     &mut counters,
+                    &mut quota_cache,
                     attr.quota_root_ino,
-                    delta,
-                    0,
+                    inode_id,
+                    attr.size,
+                    flushed_sz,
+                    cur_qr,
                 )
                 .await?;
                 fsm.stage_counters(cfs, batch, &counters)?;
@@ -1028,35 +1110,35 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && obs_seq == attr.truncate_seq
                 && flushed_sz > attr.size
             {
-                match checked_quota_size_increase(attr.size, flushed_sz) {
-                    Ok(delta) => {
-                        let mut counters = fsm.load_counters(kv, cfs).await?;
-                        match check_and_charge_quota(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            &mut counters,
-                            attr.quota_root_ino,
-                            delta,
-                            0,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                fsm.stage_counters(cfs, batch, &counters)?;
-                                attr.size = flushed_sz;
-                                attr.mtime_ns = now_ns;
-                                attr.data_generation = attr.data_generation.saturating_add(1);
-                                fsm.stage_inode(cfs, batch, &attr)?;
-                            }
-                            Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
-                                if open_st.total_writer_handles() > 0 {
-                                    open_st.crashed_writer_pending_trim = true;
-                                    open_st_dirty = true;
-                                }
-                            }
-                            Err(e) => return Err(e),
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let mut quota_cache = QuotaBatchCache::default();
+                let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, inode_id).await?;
+                match charge_inode_size_growth_cached(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    inode_id,
+                    attr.size,
+                    flushed_sz,
+                    cur_qr,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        fsm.stage_counters(cfs, batch, &counters)?;
+                        attr.size = flushed_sz;
+                        attr.mtime_ns = now_ns;
+                        attr.data_generation = attr.data_generation.saturating_add(1);
+                        fsm.stage_inode(cfs, batch, &attr)?;
+                    }
+                    Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                        if open_st.total_writer_handles() > 0 {
+                            open_st.crashed_writer_pending_trim = true;
+                            open_st_dirty = true;
                         }
                     }
                     Err(ZulufsError::InvalidArgument(_)) if skip_over_quota => {
@@ -1119,52 +1201,151 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             let mut updated_fence = None;
             let mut _open_st_dirty = false;
+            let mut counters_opt: Option<NamespaceCounters> = None;
+            let mut quota_cache = QuotaBatchCache::default();
+            let mut cur_qr = load_inode_quota_reserved_bytes(kv, cfs, inode_id).await?;
             if trunc
                 && (attr.size > 0
                     || attr.alloc_map.reserved_upper_bound() > 0
+                    || cur_qr > 0
                     || open_st.crashed_writer_pending_trim)
             {
-                updated_fence = Some(
-                    apply_truncate_inner(
-                        fsm,
-                        kv,
-                        cfs,
-                        batch,
-                        &mut attr,
-                        &mut open_st,
-                        &mut _open_st_dirty,
-                        quota_base_size,
-                        0,
-                        now_ns,
-                    )
-                    .await?,
-                );
-            } else if attr.size > quota_base_size {
-                let delta = checked_quota_size_increase(quota_base_size, attr.size)?;
-                let mut counters = fsm.load_counters(kv, cfs).await?;
-                check_and_charge_quota(
+                let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
+                let mut _trunc_counters_dirty = false;
+                let (fence, next_qr) = apply_truncate_inner(
                     fsm,
                     kv,
                     cfs,
                     batch,
-                    &mut counters,
-                    attr.quota_root_ino,
-                    delta,
+                    counters,
+                    &mut _trunc_counters_dirty,
+                    &mut quota_cache,
+                    &mut attr,
+                    &mut open_st,
+                    &mut _open_st_dirty,
+                    quota_base_size,
                     0,
+                    now_ns,
                 )
                 .await?;
-                fsm.stage_counters(cfs, batch, &counters)?;
+                updated_fence = Some(fence);
+                cur_qr = next_qr;
+            } else if attr.size > quota_base_size {
+                let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
+                cur_qr = charge_inode_size_growth_cached(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    counters,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    inode_id,
+                    quota_base_size,
+                    attr.size,
+                    cur_qr,
+                )
+                .await?;
             }
+            let prev_writers = open_st.total_writer_handles();
             if let Some(need) = expected_chunks
                 && need > attr.alloc_map.reserved_upper_bound()
-                && let ChunkAllocMap::Dense {
+                && matches!(attr.alloc_map, ChunkAllocMap::Dense { .. })
+            {
+                let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+                let min_write_end = u64::from(need - 1)
+                    .saturating_mul(chunk_bytes)
+                    .saturating_add(1);
+                let desired_tail = u64::from(need)
+                    .saturating_mul(chunk_bytes)
+                    .saturating_sub(attr.size);
+                let pref_extra = desired_tail.saturating_sub(cur_qr);
+                let plan = plan_chunk_reservation_quota_headroom(
+                    fsm,
+                    kv,
+                    cfs,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    attr.size,
+                    cur_qr,
+                    min_write_end,
+                    need,
+                    pref_extra,
+                )
+                .await?;
+                if let ChunkAllocMap::Dense {
                     ref mut chunk_count,
                 } = attr.alloc_map
-            {
-                *chunk_count = (*chunk_count).max(need);
+                {
+                    *chunk_count = (*chunk_count).max(need);
+                }
+                if let Some((rem, _)) = plan {
+                    let counters = match counters_opt.as_mut() {
+                        Some(c) => c,
+                        None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                    };
+                    cur_qr = commit_chunk_reservation_charge_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                        inode_id,
+                        &attr.alloc_map,
+                        attr.size,
+                        cur_qr,
+                        rem,
+                    )
+                    .await?;
+                }
+            } else if prev_writers == 0 && !mark_over_quota_pending_trim {
+                let tail = inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
+                if tail > cur_qr {
+                    let min_write_end = attr.size.saturating_add(1);
+                    let pref_extra = tail - cur_qr;
+                    let plan = plan_chunk_reservation_quota_headroom(
+                        fsm,
+                        kv,
+                        cfs,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                        attr.size,
+                        cur_qr,
+                        min_write_end,
+                        attr.alloc_map.reserved_upper_bound().max(1),
+                        pref_extra,
+                    )
+                    .await?;
+                    if let Some((rem, _)) = plan {
+                        let counters = match counters_opt.as_mut() {
+                            Some(c) => c,
+                            None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                        };
+                        cur_qr = commit_chunk_reservation_charge_cached(
+                            fsm,
+                            kv,
+                            cfs,
+                            batch,
+                            counters,
+                            &mut quota_cache,
+                            attr.quota_root_ino,
+                            inode_id,
+                            &attr.alloc_map,
+                            attr.size,
+                            cur_qr,
+                            rem,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let _ = cur_qr;
+            if let Some(ref counters) = counters_opt {
+                fsm.stage_counters(cfs, batch, counters)?;
             }
 
-            let prev_writers = open_st.total_writer_handles();
             if mark_over_quota_pending_trim {
                 open_st.crashed_writer_pending_trim = true;
             }
@@ -1280,26 +1461,30 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             if let Some(mut attr) = fsm.load_inode(kv, cfs, req.inode_id).await? {
                 let mut changed = false;
                 let mut counters_opt: Option<NamespaceCounters> = None;
+                let mut quota_cache = QuotaBatchCache::default();
+                let mut cur_qr = load_inode_quota_reserved_bytes(kv, cfs, req.inode_id).await?;
                 if req.write
                     && removed_writer_handle
                     && let Some(fsz) = req.final_size
                     && req.observed_truncate_seq == attr.truncate_seq
                     && fsz > attr.size
                 {
-                    let delta = checked_quota_size_increase(attr.size, fsz)?;
                     let counters = match counters_opt.as_mut() {
                         Some(c) => c,
                         None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
                     };
-                    check_and_charge_quota(
+                    cur_qr = charge_inode_size_growth_cached(
                         fsm,
                         kv,
                         cfs,
                         batch,
                         counters,
+                        &mut quota_cache,
                         attr.quota_root_ino,
-                        delta,
-                        0,
+                        req.inode_id,
+                        attr.size,
+                        fsz,
+                        cur_qr,
                     )
                     .await?;
                     attr.size = fsz;
@@ -1307,6 +1492,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     changed = true;
                 }
                 if attr.nlink == 0 && !open_st.has_any_open() {
+                    if cur_qr > 0 {
+                        stage_inode_quota_reserved_bytes(cfs, batch, req.inode_id, 0);
+                    }
                     if open_st.crashed_writer_pending_trim {
                         open_st.crashed_writer_pending_trim = false;
                         fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
@@ -1393,6 +1581,25 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 }
                             }
                         }
+                        if cur_qr > 0 {
+                            let counters = match counters_opt.as_mut() {
+                                Some(c) => c,
+                                None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                            };
+                            let _ = release_inode_quota_reservation_cached(
+                                fsm,
+                                kv,
+                                cfs,
+                                batch,
+                                counters,
+                                &mut quota_cache,
+                                attr.quota_root_ino,
+                                req.inode_id,
+                                cur_qr,
+                                0,
+                            )
+                            .await?;
+                        }
                         attr.data_generation = attr.data_generation.saturating_add(1);
                         changed = true;
                     }
@@ -1467,11 +1674,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     };
                     open_st_dirty = true;
                 }
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let mut counters_dirty = false;
+                let mut quota_cache = QuotaBatchCache::default();
                 let _ = apply_truncate_inner(
                     fsm,
                     kv,
                     cfs,
                     batch,
+                    &mut counters,
+                    &mut counters_dirty,
+                    &mut quota_cache,
                     &mut attr,
                     &mut open_st,
                     &mut open_st_dirty,
@@ -1480,6 +1693,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     now_ns,
                 )
                 .await?;
+                if counters_dirty {
+                    fsm.stage_counters(cfs, batch, &counters)?;
+                }
                 if open_st_dirty {
                     fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
                 }
@@ -1544,11 +1760,17 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 };
                 open_st_dirty = true;
             }
+            let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut counters_dirty = false;
+            let mut quota_cache = QuotaBatchCache::default();
             let _ = apply_truncate_inner(
                 fsm,
                 kv,
                 cfs,
                 batch,
+                &mut counters,
+                &mut counters_dirty,
+                &mut quota_cache,
                 &mut attr,
                 &mut open_st,
                 &mut open_st_dirty,
@@ -1557,6 +1779,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 now_ns,
             )
             .await?;
+            if counters_dirty {
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
             if open_st_dirty {
                 fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
             }
@@ -1594,15 +1819,37 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     req.inode_id
                 )));
             }
-            let quota_max_dense = check_reserve_chunks_quota_headroom(
-                fsm,
-                kv,
-                cfs,
-                attr.quota_root_ino,
-                attr.size,
-                req.target_chunk_idx,
-            )
-            .await?;
+            let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, req.inode_id).await?;
+            let already_alloc = attr.alloc_map.is_allocated(req.target_chunk_idx);
+            let cur_tail = inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
+            let mut quota_cache = QuotaBatchCache::default();
+            let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+            let plan = if !already_alloc || cur_qr < cur_tail {
+                let min_write_end = u64::from(req.target_chunk_idx)
+                    .saturating_mul(chunk_bytes)
+                    .saturating_add(1);
+                let preferred_extra = if !already_alloc {
+                    chunk_bytes
+                } else {
+                    cur_tail - cur_qr
+                };
+                plan_chunk_reservation_quota_headroom(
+                    fsm,
+                    kv,
+                    cfs,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    attr.size,
+                    cur_qr,
+                    min_write_end,
+                    required_chunks,
+                    preferred_extra,
+                )
+                .await?
+            } else {
+                None
+            };
+            let quota_max_dense = plan.map(|(_, m)| m);
             if req.sparse {
                 attr.alloc_map.mark_allocated(req.target_chunk_idx);
             } else {
@@ -1629,6 +1876,25 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 }
             }
             debug_assert!(attr.alloc_map.is_allocated(req.target_chunk_idx));
+            if let Some((rem, _)) = plan {
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let _ = commit_chunk_reservation_charge_cached(
+                    fsm,
+                    kv,
+                    cfs,
+                    batch,
+                    &mut counters,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    req.inode_id,
+                    &attr.alloc_map,
+                    attr.size,
+                    cur_qr,
+                    rem,
+                )
+                .await?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+            }
             fsm.stage_inode(cfs, batch, &attr)?;
             let resp = ReserveChunksResp {
                 alloc_map: attr.alloc_map,
@@ -1694,12 +1960,61 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let enc_rec = zulufs_common::encode_compact(&rec)?;
             batch.put(cfs.state_cf, &key, &enc_rec);
 
+            let mut counters_opt: Option<NamespaceCounters> = None;
             attr.has_stripe_overrides = true;
-            attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
+            if !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
+                && attr.quota_root_ino.is_some()
+            {
+                let mut quota_cache = QuotaBatchCache::default();
+                let cur_qr =
+                    load_inode_quota_reserved_bytes(kv, cfs, req.chunk_id.inode_id).await?;
+                let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+                let min_write_end = u64::from(req.chunk_id.chunk_index)
+                    .saturating_mul(chunk_bytes)
+                    .saturating_add(1);
+                let required_chunks = req.chunk_id.chunk_index.saturating_add(1);
+                let plan = plan_chunk_reservation_quota_headroom(
+                    fsm,
+                    kv,
+                    cfs,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    attr.size,
+                    cur_qr,
+                    min_write_end,
+                    required_chunks,
+                    chunk_bytes,
+                )
+                .await?;
+                attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
+                if let Some((rem, _)) = plan {
+                    let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
+                    let _ = commit_chunk_reservation_charge_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                        req.chunk_id.inode_id,
+                        &attr.alloc_map,
+                        attr.size,
+                        cur_qr,
+                        rem,
+                    )
+                    .await?;
+                }
+            } else {
+                attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
+            }
             fsm.stage_inode(cfs, batch, &attr)?;
 
             if let Some(old_chain) = req.old_chain_id {
-                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let counters = match counters_opt.as_mut() {
+                    Some(c) => c,
+                    None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                };
                 let tid = counters.next_reclaim_task_id;
                 counters.next_reclaim_task_id = counters.next_reclaim_task_id.saturating_add(1);
                 stage_deferred_task(
@@ -1712,7 +2027,9 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         new_chain: req.new_chain_id,
                     },
                 )?;
-                fsm.stage_counters(cfs, batch, &counters)?;
+            }
+            if let Some(ref counters) = counters_opt {
+                fsm.stage_counters(cfs, batch, counters)?;
             }
             Ok(Vec::new())
         }
@@ -1724,17 +2041,21 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
             if req.observed_truncate_seq == attr.truncate_seq {
                 if req.min_size > attr.size {
-                    let delta = checked_quota_size_increase(attr.size, req.min_size)?;
                     let mut counters = fsm.load_counters(kv, cfs).await?;
-                    check_and_charge_quota(
+                    let mut quota_cache = QuotaBatchCache::default();
+                    let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, req.inode_id).await?;
+                    let _ = charge_inode_size_growth_cached(
                         fsm,
                         kv,
                         cfs,
                         batch,
                         &mut counters,
+                        &mut quota_cache,
                         attr.quota_root_ino,
-                        delta,
-                        0,
+                        req.inode_id,
+                        attr.size,
+                        req.min_size,
+                        cur_qr,
                     )
                     .await?;
                     fsm.stage_counters(cfs, batch, &counters)?;
@@ -1795,6 +2116,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let mut quota_cache = QuotaBatchCache::default();
             let mut inode_cache: std::collections::HashMap<InodeId, Option<InodeAttr>> =
                 std::collections::HashMap::new();
+            let mut qr_cache: std::collections::HashMap<InodeId, u64> =
+                std::collections::HashMap::new();
             let mut any_updated = false;
             let mut fenced_inodes: Vec<zulufs_common::FencedInodeNotice> = Vec::new();
             let upsert_fence_notice = |list: &mut Vec<zulufs_common::FencedInodeNotice>,
@@ -1820,70 +2143,64 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     && rep.observed_truncate_seq == attr.truncate_seq
                 {
                     if rep.size > attr.size {
-                        match checked_quota_size_increase(attr.size, rep.size) {
-                            Ok(delta) => {
-                                match check_and_charge_quota_cached(
-                                    fsm,
-                                    kv,
-                                    cfs,
-                                    batch,
-                                    &mut counters,
-                                    &mut quota_cache,
-                                    attr.quota_root_ino,
-                                    delta,
-                                    0,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        attr.size = rep.size;
-                                        attr.mtime_ns = now_ns;
-                                        fsm.stage_inode(cfs, batch, attr)?;
-                                        any_updated = true;
-                                        let mut open_st =
-                                            fsm.load_open_state(kv, cfs, rep.inode_id).await?;
-                                        if open_st.crashed_writer_pending_trim {
-                                            if reserved_bytes_fully_charged(attr) {
-                                                open_st.crashed_writer_pending_trim = false;
-                                                fsm.stage_open_state(
-                                                    cfs,
-                                                    batch,
-                                                    rep.inode_id,
-                                                    &open_st,
-                                                )?;
-                                                fenced_inodes
-                                                    .retain(|n| n.inode_id != rep.inode_id);
-                                            } else {
-                                                upsert_fence_notice(
-                                                    &mut fenced_inodes,
-                                                    rep.inode_id,
-                                                    attr.truncate_seq,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
-                                        let mut open_st =
-                                            fsm.load_open_state(kv, cfs, rep.inode_id).await?;
-                                        if open_st.total_writer_handles() > 0
-                                            && !open_st.crashed_writer_pending_trim
-                                        {
-                                            open_st.crashed_writer_pending_trim = true;
-                                            fsm.stage_open_state(
-                                                cfs,
-                                                batch,
-                                                rep.inode_id,
-                                                &open_st,
-                                            )?;
-                                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            qr_cache.entry(rep.inode_id)
+                        {
+                            let qr = load_inode_quota_reserved_bytes(kv, cfs, rep.inode_id).await?;
+                            e.insert(qr);
+                        }
+                        let cur_qr = *qr_cache.get(&rep.inode_id).expect("inserted");
+                        match charge_inode_size_growth_cached(
+                            fsm,
+                            kv,
+                            cfs,
+                            batch,
+                            &mut counters,
+                            &mut quota_cache,
+                            attr.quota_root_ino,
+                            rep.inode_id,
+                            attr.size,
+                            rep.size,
+                            cur_qr,
+                        )
+                        .await
+                        {
+                            Ok(next_qr) => {
+                                qr_cache.insert(rep.inode_id, next_qr);
+                                attr.size = rep.size;
+                                attr.mtime_ns = now_ns;
+                                fsm.stage_inode(cfs, batch, attr)?;
+                                any_updated = true;
+                                let mut open_st =
+                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                if open_st.crashed_writer_pending_trim {
+                                    if reserved_bytes_fully_charged(attr) {
+                                        open_st.crashed_writer_pending_trim = false;
+                                        fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                        fenced_inodes.retain(|n| n.inode_id != rep.inode_id);
+                                    } else {
                                         upsert_fence_notice(
                                             &mut fenced_inodes,
                                             rep.inode_id,
                                             attr.truncate_seq,
                                         );
                                     }
-                                    Err(e) => return Err(e),
                                 }
+                            }
+                            Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
+                                let mut open_st =
+                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                if open_st.total_writer_handles() > 0
+                                    && !open_st.crashed_writer_pending_trim
+                                {
+                                    open_st.crashed_writer_pending_trim = true;
+                                    fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                }
+                                upsert_fence_notice(
+                                    &mut fenced_inodes,
+                                    rep.inode_id,
+                                    attr.truncate_seq,
+                                );
                             }
                             Err(ZulufsError::InvalidArgument(_)) if skip_over_quota => {
                                 let mut open_st =
@@ -2033,6 +2350,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
             // 2. Evict all reader & writer handles for `session_id`; trim & fence crashed writers!
             let mut counters = fsm.load_counters(kv, cfs).await?;
+            let mut quota_cache = QuotaBatchCache::default();
             let mut counters_dirty = false;
             for ino in &sess.open_inodes {
                 let mut open_st = fsm.load_open_state(kv, cfs, *ino).await?;
@@ -2054,11 +2372,29 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
 
                 if let Some(mut attr) = fsm.load_inode(kv, cfs, *ino).await? {
                     if attr.nlink == 0 && !open_st.has_any_open() {
+                        stage_inode_quota_reserved_bytes(cfs, batch, *ino, 0);
                         // Unlinked OrphanInode whose final handle just expired: pass the untrimmed
                         // `attr` straight to `GraveyardInode` so all allocated chunks and
                         // `historical_chains` tombstones are reclaimed in one unified pass!
                         enqueue_graveyard(cfs, batch, &attr)?;
                     } else if had_writer && remaining_writers == 0 {
+                        let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, *ino).await?;
+                        if cur_qr > 0 {
+                            let _ = release_inode_quota_reservation_cached(
+                                fsm,
+                                kv,
+                                cfs,
+                                batch,
+                                &mut counters,
+                                &mut quota_cache,
+                                attr.quota_root_ino,
+                                *ino,
+                                cur_qr,
+                                0,
+                            )
+                            .await?;
+                            counters_dirty = true;
+                        }
                         let kept = aligned_chunks_ceil(attr.size);
                         let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
                         let has_partial_tail =
@@ -2148,6 +2484,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &encode_ino_key(b"O/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"R/", inode_id));
+                batch.delete(cfs.state_cf, &encode_ino_key3(b"KB/", inode_id));
 
                 // ADR-0009: Insert into `PurgedInodeBitmap` ONLY when `has_stripe_overrides == true`!
                 if rec.has_stripe_overrides {
@@ -2263,9 +2600,9 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
     }
     let mut counters = fsm.load_counters(kv, cfs).await?;
     let mut quota_cache = QuotaBatchCache::default();
+    let mut cur_qr = load_inode_quota_reserved_bytes(kv, cfs, attr.inode_id).await?;
     if req.observed_truncate_seq == attr.truncate_seq && req.final_size > attr.size {
-        let delta = checked_quota_size_increase(attr.size, req.final_size)?;
-        check_and_charge_quota_cached(
+        cur_qr = charge_inode_size_growth_cached(
             fsm,
             kv,
             cfs,
@@ -2273,8 +2610,10 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
             &mut counters,
             &mut quota_cache,
             attr.quota_root_ino,
-            delta,
-            0,
+            attr.inode_id,
+            attr.size,
+            req.final_size,
+            cur_qr,
         )
         .await?;
         attr.size = req.final_size;
@@ -2370,6 +2709,21 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                 }
             }
         }
+        if cur_qr > 0 {
+            cur_qr = release_inode_quota_reservation_cached(
+                fsm,
+                kv,
+                cfs,
+                batch,
+                &mut counters,
+                &mut quota_cache,
+                attr.quota_root_ino,
+                attr.inode_id,
+                cur_qr,
+                0,
+            )
+            .await?;
+        }
         attr.data_generation = attr.data_generation.saturating_add(1);
     }
     attr.mtime_ns = now_ns;
@@ -2391,7 +2745,7 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
             dst_parent: req.dst_parent,
             dst_name: req.dst_name,
         },
-        Some(&mut attr),
+        Some((&mut attr, cur_qr, cur_writers)),
         checked,
         ts_ms,
         now_ns,

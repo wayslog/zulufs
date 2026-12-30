@@ -2194,6 +2194,7 @@ async fn three_shard_extra_recall_ledger_unconfirmed_fence_sync_unlink_and_mixed
             quota_root_ino: qroot,
             min_bytes: 2_000,
             min_inodes: 0,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -2570,6 +2571,7 @@ async fn adversarial_restore_toctou_dropped_recall_recovery_birth_quota_and_3hop
             quota_root_ino: qcrash,
             min_bytes: 2_000,
             min_inodes: 1,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -3456,12 +3458,7 @@ async fn set_dir_quota_durable_outbox_concurrent_split_bounded_unlimited_switch_
         None
     );
 
-    let dead_s1_addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let a = l.local_addr().unwrap().to_string();
-        drop(l);
-        a
-    };
+    let dead_s1_addr = "127.0.0.1:1".to_owned();
     node0
         .placement()
         .register_shard(zulufs_common::PlacementRegisterShardReq {
@@ -3927,6 +3924,7 @@ async fn set_dir_quota_durable_outbox_concurrent_split_bounded_unlimited_switch_
         quota_root_ino: fifo_qdir,
         min_bytes: 1_000,
         min_inodes: 2,
+        preferred_bytes: 0,
         confirmed_grant_ids: Vec::new(),
     };
     let wr_s1 = ms0
@@ -3959,6 +3957,7 @@ async fn set_dir_quota_durable_outbox_concurrent_split_bounded_unlimited_switch_
             quota_root_ino: fifo_qdir,
             min_bytes: 100,
             min_inodes: 1,
+            preferred_bytes: 0,
             confirmed_grant_ids: confirmed,
         };
         let wr2 = ms0
@@ -5641,6 +5640,7 @@ async fn requester_grant_preserved_below_10pct_headroom_with_trash_eviction_2d_s
             quota_root_ino: qdir,
             min_bytes: 60,
             min_inodes: 2,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -5722,6 +5722,7 @@ async fn requester_grant_preserved_below_10pct_headroom_with_trash_eviction_2d_s
             quota_root_ino: qdir,
             min_bytes: 80,
             min_inodes: 0,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -5861,6 +5862,7 @@ async fn requester_grant_preserved_below_10pct_headroom_with_trash_eviction_2d_s
             quota_root_ino: rhome_qdir,
             min_bytes: 60,
             min_inodes: 3,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -5885,6 +5887,7 @@ async fn requester_grant_preserved_below_10pct_headroom_with_trash_eviction_2d_s
             quota_root_ino: rhome_qdir,
             min_bytes: 180,
             min_inodes: 0,
+            preferred_bytes: 0,
             confirmed_grant_ids: vec![(1u64 << 47) | 611_001],
         })
         .await
@@ -9509,6 +9512,7 @@ async fn quota_pressure_trash_eviction_handles_concurrent_floor_consumption_filt
                 quota_root_ino: qdir_conc,
                 min_bytes: 2_000 - st_before.avail_bytes,
                 min_inodes: 2,
+                preferred_bytes: 0,
                 confirmed_grant_ids: Vec::new(),
             })
             .await
@@ -9534,6 +9538,7 @@ async fn quota_pressure_trash_eviction_handles_concurrent_floor_consumption_filt
             quota_root_ino: qdir_conc,
             min_bytes: 4_000,
             min_inodes: 1,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -10749,6 +10754,7 @@ async fn concurrent_purge_trash_races_across_list_getattr_and_purge_windows_neve
                 quota_root_ino: qdir_b,
                 min_bytes: 2_000 - st_b.avail_bytes,
                 min_inodes: 2,
+                preferred_bytes: 0,
                 confirmed_grant_ids: Vec::new(),
             })
             .await
@@ -23002,6 +23008,7 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
             quota_root_ino: mp_qroot,
             min_bytes: 45_000,
             min_inodes: 0,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -23066,6 +23073,7 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
             quota_root_ino: gdir,
             min_bytes: 10_000,
             min_inodes: 1,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -23089,6 +23097,7 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
             quota_root_ino: gdir,
             min_bytes: 20_000,
             min_inodes: 2,
+            preferred_bytes: 0,
             confirmed_grant_ids: vec![gid1],
         })
         .await
@@ -23102,6 +23111,7 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
             quota_root_ino: gdir,
             min_bytes: 5_000,
             min_inodes: 1,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -23160,6 +23170,7 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
             quota_root_ino: gdir,
             min_bytes: 1_000,
             min_inodes: 0,
+            preferred_bytes: 0,
             confirmed_grant_ids: Vec::new(),
         })
         .await
@@ -28461,6 +28472,32 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
         )
         .await
         .unwrap();
+    let rejected_create = s0
+        .create(CreateReq {
+            parent: qdir,
+            name: "too_big.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1304,
+            handle_id: 99,
+            callback_endpoint: Some(clean_cb_ep.as_str().to_owned()),
+            expected_size: Some(4 * 64 * mib),
+            alloc_view_id: 1,
+        })
+        .await
+        .expect_err(
+            "upfront Create(expected_size=256 MiB) under 64 MiB quota must fail with EDQUOT",
+        );
+    assert_eq!(rejected_create.posix_error_kind(), PosixErrorKind::Edquot);
+
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 300 * mib,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
     let f_attr = s0
         .create(CreateReq {
             parent: qdir,
@@ -28487,7 +28524,7 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
             callback_endpoint: None,
             reported_sizes: vec![ReportedInodeSize {
                 inode_id: f_ino,
-                size: 100 * mib,
+                size: 350 * mib,
                 observed_truncate_seq: f_attr.truncate_seq,
             }],
         })
@@ -28501,12 +28538,12 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
         }]
     );
 
-    // Raise quota to 300 MiB and send heartbeat_v2(100 MiB): size commits, but reserved (4 chunks)
-    // still exceeds ceil(100 MiB / 64 MiB) = 2, so server keeps crashed_writer_pending_trim=true
-    // AND returns FencedInodeNotice so client does not prematurely unfence.
+    // Raise quota to 400 MiB and send heartbeat_v2(100 MiB): size commits (absorbing 100 MiB from
+    // the 256 MiB reservation), but reserved (4 chunks = 256 MiB) still exceeds 100 MiB, so server
+    // keeps crashed_writer_pending_trim=true AND returns FencedInodeNotice so client does not unfence.
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: qdir,
-        max_bytes: 300 * mib,
+        max_bytes: 400 * mib,
         max_inodes: 16,
     })
     .await
@@ -28538,7 +28575,7 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
             inode_id: f_ino,
             truncate_seq: f_attr.truncate_seq,
         }],
-        "heartbeat_v2 must keep reporting fenced inode while reserved_upper_bound > aligned_chunks_ceil(size)"
+        "heartbeat_v2 must keep reporting fenced inode while reserved_upper_bound * CHUNK_SIZE > size"
     );
     let open_mid: InodeOpenState = zulufs_common::decode_compact(
         &s0.kv()
@@ -28550,7 +28587,7 @@ async fn cycle13_reserve_chunks_promotes_past_dense_ceiling_and_finish_revoke_ha
     .unwrap();
     assert!(open_mid.crashed_writer_pending_trim);
 
-    // Expanding truncate(256 MiB) charges all 4 reserved chunks and clears the fence.
+    // Expanding truncate(256 MiB) absorbs remaining reservation (used stays 256 MiB) and clears fence.
     s0.truncate(TruncateReq {
         inode_id: f_ino,
         new_size: 256 * mib,
@@ -30061,5 +30098,1020 @@ async fn cycle15_internal_ns_auth_frame_cap_and_overflow_wave_transient_rpc_fail
     assert_eq!(q_after.used_bytes, 42_000);
 
     proxy_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Cycle 16 security regression (`PRRT_kwDOWc4Yj87KgiPM`):
+/// 1. Home shard `max_bytes = 128 MiB, max_inodes = 0`: 10 files -> only 2 succeed `ReserveChunks(0)`
+///    (`used_bytes == 128 MiB`); files 3..10 fail with `EDQUOT`; committing `4 KiB` + closing file 1
+///    releases `64 MiB - 4 KiB` so file 3 succeeds `ReserveChunks(0)`.
+/// 2. Small quota `max_bytes = 96 KiB, max_inodes = 0`: file 1 reserves `96 KiB`, files 2..5 fail
+///    with `EDQUOT`; `Truncate(0)` releases `96 KiB`; file 2 reserves `96 KiB` and
+///    `ExpireClientSession` releases `96 KiB`.
+/// 3. Multi-file `Create(expected_size = Some(64 MiB))` burst under `128 MiB` blocks the 3rd file.
+/// 4. Reopen (`OpenWrite(trunc=false)`) attack on 3 closed 1-byte files (`Dense(1)`) under `128 MiB`
+///    allows only 2 open writers (`used_bytes == 128 MiB`), rejects the 3rd with `EDQUOT`, and
+///    closing restores `used_bytes == 3`.
+/// 5. Remote shard (`Shard 1` under `Shard 0` `max_bytes = 128 MiB, max_inodes = 0`): files 1 & 2
+///    succeed `ReserveChunks(0)` (`64 MiB` each via `AcquireQuotaGrant`), files 3..5 fail with
+///    `EDQUOT`; closing after committing `8 KiB` total yields `s0.get_dir_quota.used_bytes == 8 KiB`.
+/// 6. Open-writer shrink inside chunk 0 (`64 MiB -> 1 byte`) retains chunk 0 reservation until close
+///    or `truncate(0)`, and `unlink` (`nlink == 0`) releases `size + qr` (`used_bytes == 0`).
+/// 7. `fsm::validate_name` rejects 256-byte names and NUL-containing names with `InvalidArgument`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_releases_on_close_trim()
+{
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::{
+        CHUNK_SIZE_BYTES, CloseFileReq, CommitWriteBarrierReq, CreateReq, FlushWriteBufferResp,
+        GetDirQuotaReq, MkdirReq, OpenFileReq, PosixErrorKind, PreShardDirReq, ReserveChunksReq,
+        SetDirQuotaReq, TruncateReq, UnlinkReq, ZulufsError,
+    };
+    use zulufs_meta::MetaRaftRequest;
+    use zulufs_meta::namespace::types::NamespaceCmd;
+    use zulufs_meta::raft_adaptor::MetaRaftResponse;
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct ZeroFlushCallback;
+    impl RpcHandler for ZeroFlushCallback {
+        fn handle_rpc(
+            &self,
+            _ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let req: zulufs_common::RevokeWriteBufferReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let resp = FlushWriteBufferResp {
+                    inode_id: req.inode_id,
+                    flushed_size: 0,
+                    observed_truncate_seq: 0,
+                };
+                zulufs_common::encode_compact_bytes(&resp)
+            })
+        }
+    }
+
+    let chunk_b = CHUNK_SIZE_BYTES as u64;
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let cb_tcp = TcpTransport::new();
+    let cb_ep = cb_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::new(ZeroFlushCallback), None)
+        .await
+        .unwrap();
+    let cb_ep_str = cb_ep.as_str().to_owned();
+
+    let mk_file = |ns: &Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+                   parent: InodeId,
+                   name: String,
+                   sid: u64,
+                   hid: u64,
+                   exp: Option<u64>| {
+        let ns = Arc::clone(ns);
+        let cb = cb_ep_str.clone();
+        async move {
+            ns.create(CreateReq {
+                parent,
+                name,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: sid,
+                handle_id: hid,
+                callback_endpoint: Some(cb),
+                expected_size: exp,
+                alloc_view_id: 1,
+            })
+            .await
+        }
+    };
+
+    // 1. Home shard 128 MiB burst (max_inodes = 0).
+    let q1 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q1".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q1,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let mut f1 = Vec::new();
+    for i in 0..10u64 {
+        let a = mk_file(s0, q1, format!("f_{i}"), 1601, i + 1, None)
+            .await
+            .unwrap()
+            .attr;
+        f1.push(a);
+    }
+    for (i, a) in f1.iter().enumerate() {
+        let res = s0
+            .reserve_chunks(ReserveChunksReq {
+                inode_id: a.inode_id,
+                target_chunk_idx: 0,
+                sparse: false,
+            })
+            .await;
+        if i < 2 {
+            assert!(res.is_ok(), "file {i} must reserve chunk 0");
+        } else {
+            assert_eq!(
+                res.unwrap_err().posix_error_kind(),
+                PosixErrorKind::Edquot,
+                "file {i} must be rejected with EDQUOT"
+            );
+        }
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q1 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        2 * chunk_b
+    );
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f1[0].inode_id,
+        session_id: 1601,
+        min_size: 4096,
+        observed_truncate_seq: f1[0].truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: f1[0].inode_id,
+        session_id: 1601,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f1[0].truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q1 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b + 4096
+    );
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f1[2].inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .expect("file 2 must succeed after closing file 0 released 64 MiB - 4 KiB");
+
+    // 2. Small quota 96 KiB: ReserveChunks(0) charges 96 KiB; Truncate(0) and ExpireClientSession release it.
+    let q2 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q2".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q2,
+        max_bytes: 96 * 1024,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let mut f2 = Vec::new();
+    for i in 0..5u64 {
+        let a = mk_file(s0, q2, format!("s_{i}"), 1602, i + 1, None)
+            .await
+            .unwrap()
+            .attr;
+        f2.push(a);
+    }
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f2[0].inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    for (i, a) in f2.iter().enumerate().skip(1) {
+        let err = s0
+            .reserve_chunks(ReserveChunksReq {
+                inode_id: a.inode_id,
+                target_chunk_idx: 0,
+                sparse: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot, "small {i}");
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        96 * 1024
+    );
+    s0.truncate(TruncateReq {
+        inode_id: f2[0].inode_id,
+        new_size: 0,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0
+    );
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f2[1].inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        96 * 1024
+    );
+    let wr = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ExpireClientSession {
+                session_id: 1602,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(wr.data, MetaRaftResponse::Ok(_)),
+        "ExpireClientSession failed: {:?}",
+        wr.data
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0
+    );
+
+    // 3. Multi-file Create(expected_size = 64 MiB) burst under 128 MiB blocks 3rd file.
+    let q3 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q3".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q3,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = mk_file(s0, q3, "e_0".into(), 1603, 1, Some(chunk_b))
+        .await
+        .unwrap();
+    let _ = mk_file(s0, q3, "e_1".into(), 1603, 2, Some(chunk_b))
+        .await
+        .unwrap();
+    let err3 = mk_file(s0, q3, "e_2".into(), 1603, 3, Some(chunk_b))
+        .await
+        .unwrap_err();
+    assert_eq!(err3.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // 4. Reopen (OpenWrite(trunc=false)) attack on 3 closed 1-byte files (Dense(1)) under 128 MiB.
+    let q4 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q4".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q4,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let mut r4 = Vec::new();
+    for i in 0..3u64 {
+        let a = mk_file(s0, q4, format!("r_{i}"), 1604, i + 1, None)
+            .await
+            .unwrap()
+            .attr;
+        s0.reserve_chunks(ReserveChunksReq {
+            inode_id: a.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap();
+        s0.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 1604,
+            min_size: 1,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s0.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 1604,
+            handle_id: i + 1,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        r4.push(a);
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q4 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        3
+    );
+    let o0 = s0
+        .open_file(OpenFileReq {
+            inode_id: r4[0].inode_id,
+            session_id: 1604,
+            handle_id: 10,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .unwrap();
+    let o1 = s0
+        .open_file(OpenFileReq {
+            inode_id: r4[1].inode_id,
+            session_id: 1604,
+            handle_id: 11,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .unwrap();
+    let o2_err = s0
+        .open_file(OpenFileReq {
+            inode_id: r4[2].inode_id,
+            session_id: 1604,
+            handle_id: 12,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(o2_err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q4 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        2 * chunk_b
+    );
+    for (hid, resp) in [(10u64, o0), (11u64, o1)] {
+        s0.close_file(CloseFileReq {
+            inode_id: resp.attr.inode_id,
+            session_id: 1604,
+            handle_id: hid,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: resp.attr.truncate_seq,
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q4 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        3
+    );
+
+    // 5. Remote shard (Shard 1 under Shard 0 128 MiB, max_inodes = 0).
+    let q5 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q5".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q5,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q5,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let mut rem_files = Vec::new();
+    for i in 0..5usize {
+        let name = find_name_for_half("c16_rem", true, i as u32);
+        let a = mk_file(s1, q5, name, 1605, i as u64 + 1, None)
+            .await
+            .unwrap()
+            .attr;
+        rem_files.push(a);
+    }
+    for (i, a) in rem_files.iter().enumerate() {
+        let res = s1
+            .reserve_chunks(ReserveChunksReq {
+                inode_id: a.inode_id,
+                target_chunk_idx: 0,
+                sparse: false,
+            })
+            .await;
+        if i < 2 {
+            assert!(res.is_ok(), "remote file {i} must reserve chunk 0");
+        } else {
+            assert_eq!(
+                res.unwrap_err().posix_error_kind(),
+                PosixErrorKind::Edquot,
+                "remote file {i} must hit EDQUOT"
+            );
+        }
+    }
+    for (i, a) in rem_files.iter().enumerate().take(2) {
+        s1.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: a.inode_id,
+            session_id: 1605,
+            min_size: 4096,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 1605,
+            handle_id: i as u64 + 1,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q5 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        8192
+    );
+
+    // 6. Open-writer shrink inside chunk 0 retains reservation; unlink releases size + qr.
+    let q6 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q6".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q6,
+        max_bytes: chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let shrink_f = mk_file(s0, q6, "sh.bin".into(), 1606, 1, Some(chunk_b))
+        .await
+        .unwrap()
+        .attr;
+    s0.truncate(TruncateReq {
+        inode_id: shrink_f.inode_id,
+        new_size: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q6 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b,
+        "open-writer shrink inside chunk 0 must retain chunk 0 reservation"
+    );
+    s0.unlink(UnlinkReq {
+        parent: q6,
+        name: "sh.bin".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q6 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0,
+        "unlinking file to nlink==0 must release size + qr"
+    );
+
+    // 7. validate_name rejects >255-byte name and NUL-containing name.
+    let too_long = "a".repeat(zulufs_common::MAX_POSIX_COMPONENT_BYTES + 1);
+    let err_len = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: too_long,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_len, ZulufsError::InvalidArgument(_)));
+    let err_nul = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "bad\0name".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err_nul, ZulufsError::InvalidArgument(_)));
+
+    // 8. OpenWrite(trunc=true, expected_chunks=Some(1)) shares counters/quota_cache/cur_qr.
+    let q8 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q8".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q8,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f8 = mk_file(s0, q8, "trunc_reopen.bin".into(), 1608, 1, Some(chunk_b))
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q8 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b
+    );
+    let f8_re = s0
+        .open_file(OpenFileReq {
+            inode_id: f8.inode_id,
+            session_id: 1608,
+            handle_id: 2,
+            write: true,
+            trunc: true,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q8 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b,
+        "OpenWrite(trunc=true, expected_chunks=1) must keep used_bytes == 64 MiB"
+    );
+    for hid in [1u64, 2] {
+        s0.close_file(CloseFileReq {
+            inode_id: f8.inode_id,
+            session_id: 1608,
+            handle_id: hid,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: f8_re.truncate_seq,
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q8 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0,
+        "closing truncated reopened writers must release used_bytes back to 0"
+    );
+
+    // 9. Cross-quota-domain rename enforces and transfers open-writer chunk reservations.
+    let q9_unq = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q9_unq".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let q9_small = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q9_small".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q9_small,
+        max_bytes: chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f9_big = mk_file(s0, q9_unq, "big.bin".into(), 1609, 1, Some(2 * chunk_b))
+        .await
+        .unwrap()
+        .attr;
+    let ren_err = s0
+        .rename(zulufs_common::RenameReq {
+            src_parent: q9_unq,
+            src_name: "big.bin".into(),
+            dst_parent: q9_small,
+            dst_name: "big.bin".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ren_err.posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "renaming open 128 MiB reserved file into 64 MiB quota must fail with EDQUOT"
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f9_big.inode_id,
+        session_id: 1609,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f9_big.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let q9_1 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q9_1".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let q9_2 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q9_2".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    for q in [q9_1, q9_2] {
+        s0.set_dir_quota(SetDirQuotaReq {
+            dir_ino: q,
+            max_bytes: 2 * chunk_b,
+            max_inodes: 0,
+        })
+        .await
+        .unwrap();
+    }
+    let f9_mv = mk_file(s0, q9_1, "mv.bin".into(), 1609, 2, Some(chunk_b))
+        .await
+        .unwrap()
+        .attr;
+    s0.rename(zulufs_common::RenameReq {
+        src_parent: q9_1,
+        src_name: "mv.bin".into(),
+        dst_parent: q9_2,
+        dst_name: "mv.bin".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q9_1 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0,
+        "Q1 must be credited full reservation on cross-domain rename"
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q9_2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b,
+        "Q2 must be charged full reservation on cross-domain rename"
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f9_mv.inode_id,
+        session_id: 1609,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f9_mv.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q9_2 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0,
+        "closing renamed file must release Q2 reservation back to 0"
+    );
+
+    // 10. Remote Shard 1 partial-grant top-up prevents chunk reservation amplification.
+    let q10 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c16_q10".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q10,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q10,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let s10_names: Vec<String> = (0..4u32)
+        .map(|i| find_name_for_half("c16_s10", true, i))
+        .collect();
+    let f10_0 = mk_file(s1, q10, s10_names[0].clone(), 1610, 1, None)
+        .await
+        .unwrap()
+        .attr;
+    s1.reserve_chunks(ReserveChunksReq {
+        inode_id: f10_0.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    let sixty_mib = 60u64 * 1024 * 1024;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f10_0.inode_id,
+        session_id: 1610,
+        min_size: sixty_mib,
+        observed_truncate_seq: f10_0.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: f10_0.inode_id,
+        session_id: 1610,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f10_0.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q10 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        sixty_mib
+    );
+    let f10_1 = mk_file(s1, q10, s10_names[1].clone(), 1610, 2, None)
+        .await
+        .unwrap()
+        .attr;
+    s1.reserve_chunks(ReserveChunksReq {
+        inode_id: f10_1.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q10 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        sixty_mib + chunk_b,
+        "f1 on Shard 1 must top up leftover 4 MiB grant and pay full 64 MiB"
+    );
+    let f10_2 = mk_file(s1, q10, s10_names[2].clone(), 1610, 3, None)
+        .await
+        .unwrap()
+        .attr;
+    s1.reserve_chunks(ReserveChunksReq {
+        inode_id: f10_2.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q10 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        2 * chunk_b
+    );
+    let f10_3 = mk_file(s1, q10, s10_names[3].clone(), 1610, 4, None)
+        .await
+        .unwrap()
+        .attr;
+    let err_s1 = s1
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f10_3.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_s1.posix_error_kind(), PosixErrorKind::Edquot);
+    let h10_name = find_name_for_half("c16_s10", false, 0);
+    let f10_h = mk_file(s0, q10, h10_name, 1610, 5, None)
+        .await
+        .unwrap()
+        .attr;
+    let err_s0 = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: f10_h.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_s0.posix_error_kind(), PosixErrorKind::Edquot);
+    for (hid, a) in [(2u64, &f10_1), (3, &f10_2)] {
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 1610,
+            handle_id: hid,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+    }
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q10,
+        max_bytes: 2 * chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q10 })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        sixty_mib,
+        "closing f1 and f2 and recalling grants must restore used_bytes to 60 MiB"
+    );
+
+    cb_tcp.shutdown();
     srv.shutdown().await;
 }

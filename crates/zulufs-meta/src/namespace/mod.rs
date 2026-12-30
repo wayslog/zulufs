@@ -663,11 +663,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let max_total_attempts = 8usize.saturating_mul(target_bound).min(4096);
         let mut grant_attempts_by_root: HashMap<InodeId, u8> = HashMap::new();
         let mut home_reclaim_by_root: HashMap<InodeId, u8> = HashMap::new();
+        self.topup_chunk_reservation_headroom(&cmd).await;
         for _attempt in 0..max_total_attempts {
             match self.propose_internal(cmd.clone()).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(ZulufsError::QuotaExceeded(msg)) => {
-                    if let Some((qroot, def_b, def_i)) =
+                    if let Some((qroot, def_b, def_i, pref_b)) =
                         m5_enterprise::parse_quota_grant_needed(&msg)
                     {
                         let tries = grant_attempts_by_root.entry(qroot).or_insert(0);
@@ -675,7 +676,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break;
                         }
                         *tries += 1;
-                        self.acquire_remote_quota_grant(qroot, def_b, def_i, &cmd)
+                        self.acquire_remote_quota_grant(qroot, def_b, def_i, pref_b, &cmd)
                             .await?;
                         continue;
                     }
@@ -968,24 +969,37 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             };
             let hdr =
                 WireFrameHeader::new(op as u16, 0, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
-            if let Ok(resp_bytes) = tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_millis(500),
                 self.transport.call_rpc(&ep, hdr, Bytes::from(payload)),
             )
             .await
             .unwrap_or_else(|_| Err(ZulufsError::TransportClosed("callback timeout".into())))
             {
-                if revoke {
-                    if let Ok(r) =
-                        zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
+                Ok(resp_bytes) => {
+                    if revoke {
+                        if let Ok(r) =
+                            zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
+                        {
+                            return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
+                        }
+                    } else if let Ok(r) =
+                        zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
                     {
                         return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                     }
-                } else if let Ok(r) =
-                    zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
-                {
-                    return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                 }
+                Err(
+                    ZulufsError::QuotaExceeded(_)
+                    | ZulufsError::NoSpaceHard { .. }
+                    | ZulufsError::NoSpaceSoftWatermark { .. },
+                ) => {
+                    // Holder is alive, already downgraded `DirectUnbuffered` when `revoke == true`,
+                    // and flushed 0 bytes beyond committed `attr.size` because chunk reservation
+                    // hit EDQUOT/ENOSPC.
+                    return Ok(None);
+                }
+                Err(_) => {}
             }
         }
 
@@ -1066,24 +1080,34 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 };
                 let hdr =
                     WireFrameHeader::new(op as u16, 0, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
-                if let Ok(resp_bytes) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_millis(250),
                     self.transport.call_rpc(&ep, hdr, Bytes::from(payload)),
                 )
                 .await
                 .unwrap_or_else(|_| Err(ZulufsError::TransportClosed("callback timeout".into())))
                 {
-                    if revoke {
-                        if let Ok(r) =
-                            zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
+                    Ok(resp_bytes) => {
+                        if revoke {
+                            if let Ok(r) =
+                                zulufs_common::decode_compact::<RevokeWriteBufferResp>(&resp_bytes)
+                            {
+                                return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
+                            }
+                        } else if let Ok(r) =
+                            zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
                         {
                             return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                         }
-                    } else if let Ok(r) =
-                        zulufs_common::decode_compact::<FlushWriteBufferResp>(&resp_bytes)
-                    {
-                        return Ok(Some((r.flushed_size, r.observed_truncate_seq)));
                     }
+                    Err(
+                        ZulufsError::QuotaExceeded(_)
+                        | ZulufsError::NoSpaceHard { .. }
+                        | ZulufsError::NoSpaceSoftWatermark { .. },
+                    ) => {
+                        return Ok(None);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -3979,7 +4003,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: RecordChunkStripeOverrideReq,
     ) -> zulufs_common::Result<()> {
         let _ = self
-            .propose_internal(NamespaceCmd::RecordChunkStripeOverride(req))
+            .propose_quota_aware(NamespaceCmd::RecordChunkStripeOverride(req))
             .await?;
         Ok(())
     }
@@ -4564,7 +4588,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 cum = cum.saturating_add(d);
                                 if qr.home_shard() != self_shard {
                                     if self
-                                        .acquire_remote_quota_grant(qr, cum, 0, &probe_cmd)
+                                        .acquire_remote_quota_grant(qr, cum, 0, 0, &probe_cmd)
                                         .await
                                         .is_err()
                                     {
@@ -6029,6 +6053,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::Setattr { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::ReserveChunks(r) => inodes.push(r.inode_id),
+            NamespaceCmd::RecordChunkStripeOverride(r) => inodes.push(r.chunk_id.inode_id),
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReportSessionState { reported_sizes, .. } => {
                 for rep in reported_sizes {
@@ -6084,11 +6109,226 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         (inodes, dirs)
     }
 
+    async fn topup_chunk_reservation_headroom(&self, cmd: &NamespaceCmd) {
+        let self_shard = self.fsm.config().home_shard;
+        let target: Option<(InodeId, u64)> = match cmd {
+            NamespaceCmd::Create(req) => {
+                if let Some(sz) = req.expected_size
+                    && sz > 0
+                    && let Ok(chunks) = m5_enterprise::validate_expected_size_chunks(sz)
+                    && let Ok(Some(dm)) = self
+                        .fsm
+                        .load_dir_meta(self.kv.as_ref(), self.cfs, req.parent)
+                        .await
+                    && let Some(qroot) = dm.quota_root_ino
+                {
+                    let desired =
+                        u64::from(chunks).saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64);
+                    Some((qroot, desired))
+                } else {
+                    None
+                }
+            }
+            NamespaceCmd::OpenWrite {
+                inode_id,
+                trunc,
+                expected_size,
+                ..
+            } => {
+                let expected_chunks = expected_size.and_then(|sz| {
+                    if sz > 0 {
+                        m5_enterprise::validate_expected_size_chunks(sz).ok()
+                    } else {
+                        None
+                    }
+                });
+                let attr = self
+                    .fsm
+                    .load_inode(self.kv.as_ref(), self.cfs, *inode_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let open_st = self
+                    .fsm
+                    .load_open_state(self.kv.as_ref(), self.cfs, *inode_id)
+                    .await
+                    .ok();
+                if let (Some(attr), Some(open_st)) = (attr, open_st)
+                    && let Some(qroot) = attr.quota_root_ino
+                {
+                    let cur_qr = if *trunc {
+                        0
+                    } else {
+                        m5_enterprise::load_inode_quota_reserved_bytes(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            *inode_id,
+                        )
+                        .await
+                        .unwrap_or(0)
+                    };
+                    let base_sz = if *trunc { 0 } else { attr.size };
+                    let base_upper = if *trunc {
+                        0
+                    } else {
+                        attr.alloc_map.reserved_upper_bound()
+                    };
+                    let desired = if let Some(need) = expected_chunks
+                        && need > base_upper
+                        && matches!(attr.alloc_map, zulufs_common::ChunkAllocMap::Dense { .. })
+                    {
+                        u64::from(need)
+                            .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+                            .saturating_sub(base_sz)
+                            .saturating_sub(cur_qr)
+                    } else if !*trunc && open_st.total_writer_handles() == 0 {
+                        m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, attr.size)
+                            .saturating_sub(cur_qr)
+                    } else {
+                        0
+                    };
+                    Some((qroot, desired))
+                } else {
+                    None
+                }
+            }
+            NamespaceCmd::ReserveChunks(req) => {
+                if let Ok(Some(attr)) = self
+                    .fsm
+                    .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+                    .await
+                    && let Some(qroot) = attr.quota_root_ino
+                {
+                    let cur_qr = m5_enterprise::load_inode_quota_reserved_bytes(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        req.inode_id,
+                    )
+                    .await
+                    .unwrap_or(0);
+                    let already_alloc = attr.alloc_map.is_allocated(req.target_chunk_idx);
+                    let tail =
+                        m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
+                    let desired = if !already_alloc {
+                        zulufs_common::CHUNK_SIZE_BYTES as u64
+                    } else {
+                        tail.saturating_sub(cur_qr)
+                    };
+                    Some((qroot, desired))
+                } else {
+                    None
+                }
+            }
+            NamespaceCmd::RecordChunkStripeOverride(req) => {
+                if let Ok(Some(attr)) = self
+                    .fsm
+                    .load_inode(self.kv.as_ref(), self.cfs, req.chunk_id.inode_id)
+                    .await
+                    && let Some(qroot) = attr.quota_root_ino
+                    && !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
+                {
+                    Some((qroot, zulufs_common::CHUNK_SIZE_BYTES as u64))
+                } else {
+                    None
+                }
+            }
+            NamespaceCmd::Rename(req)
+            | NamespaceCmd::RenameChecked {
+                req: CheckedRenameReq { req, .. },
+                ..
+            } => {
+                let src_dm = self
+                    .fsm
+                    .load_dir_meta(self.kv.as_ref(), self.cfs, req.src_parent)
+                    .await
+                    .ok()
+                    .flatten();
+                let dst_dm = self
+                    .fsm
+                    .load_dir_meta(self.kv.as_ref(), self.cfs, req.dst_parent)
+                    .await
+                    .ok()
+                    .flatten();
+                if let (Some(src_dm), Some(dst_dm)) = (src_dm, dst_dm)
+                    && src_dm.quota_root_ino != dst_dm.quota_root_ino
+                    && let Some(dst_qr) = dst_dm.quota_root_ino
+                {
+                    let h16 = zulufs_common::dir_name_hash16(req.src_name.as_bytes());
+                    if let Ok(Some(src_entry)) = self
+                        .kv
+                        .get_dentry(
+                            self.cfs.dir_cf,
+                            req.src_parent,
+                            h16,
+                            req.src_name.as_bytes(),
+                        )
+                        .await
+                        && let Ok(Some(src_attr)) = self
+                            .fsm
+                            .load_inode(self.kv.as_ref(), self.cfs, src_entry.inode_id)
+                            .await
+                        && let Ok(src_open) = self
+                            .fsm
+                            .load_open_state(self.kv.as_ref(), self.cfs, src_entry.inode_id)
+                            .await
+                        && src_attr.file_type == FileType::Regular
+                        && src_open.total_writer_handles() > 0
+                    {
+                        let desired = m5_enterprise::inode_max_writable_tail_bytes(
+                            &src_attr.alloc_map,
+                            src_attr.size,
+                        );
+                        Some((dst_qr, desired))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some((qroot, desired_bytes)) = target else {
+            return;
+        };
+        if desired_bytes == 0 {
+            return;
+        }
+        if qroot.home_shard() != self_shard {
+            if let Ok(cur) =
+                m5_enterprise::load_quota_grant(self.kv.as_ref(), self.cfs, qroot).await
+                && cur.initialized
+                && !cur.unquoted
+                && !cur.max_bytes_unlimited
+                && cur.avail_bytes > 0
+                && cur.avail_bytes < desired_bytes
+            {
+                let _ = self
+                    .acquire_remote_quota_grant(qroot, 0, 0, desired_bytes, cmd)
+                    .await;
+            }
+        } else if let Ok(Some(q)) =
+            m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await
+            && q.max_bytes > 0
+        {
+            let rem = q.max_bytes.saturating_sub(q.used_bytes);
+            let target_b = desired_bytes.min(q.max_bytes);
+            if rem > 0 && rem < target_b {
+                let coord_lock = self.quota_coord_lock_for(qroot);
+                let _coord_guard = coord_lock.lock().await;
+                let _ = self
+                    .recall_remote_grants_with_extra_locked(qroot, None, None, true, 0, 0)
+                    .await;
+            }
+        }
+    }
+
     async fn acquire_remote_quota_grant(
         &self,
         qroot: InodeId,
         need_bytes: u64,
         need_inodes: u64,
+        pref_bytes: u64,
         cmd: &NamespaceCmd,
     ) -> zulufs_common::Result<()> {
         let _grant_guard = self.quota_grant_lock.lock().await;
@@ -6096,7 +6336,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let cur = m5_enterprise::load_quota_grant(self.kv.as_ref(), self.cfs, qroot).await?;
         if cur.initialized
             && (cur.unquoted
-                || ((cur.max_bytes_unlimited || cur.avail_bytes >= need_bytes)
+                || ((cur.max_bytes_unlimited || cur.avail_bytes >= need_bytes.max(pref_bytes))
                     && (cur.max_inodes_unlimited || cur.avail_inodes >= need_inodes)))
         {
             return Ok(());
@@ -6107,6 +6347,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             need_bytes.saturating_sub(cur.avail_bytes)
         } else {
             need_bytes
+        };
+        let preferred_req = if cur.initialized && cur.max_bytes_unlimited {
+            0
+        } else if cur.initialized {
+            pref_bytes.saturating_sub(cur.avail_bytes).max(min_bytes)
+        } else {
+            pref_bytes.max(min_bytes)
         };
         let min_inodes = if cur.initialized && cur.max_inodes_unlimited {
             0
@@ -6130,6 +6377,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             quota_root_ino: qroot,
             min_bytes,
             min_inodes,
+            preferred_bytes: preferred_req,
             confirmed_grant_ids: confirmed_grant_ids.clone(),
         };
         let resp: zulufs_common::AcquireQuotaGrantResp = match self
@@ -6282,7 +6530,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let rem_b = q.max_bytes.saturating_sub(q.used_bytes);
             let rem_i = q.max_inodes.saturating_sub(q.used_inodes);
             let low_b = q.max_bytes > 0
-                && (rem_b < req.min_bytes || u128::from(rem_b) * 10 < u128::from(q.max_bytes));
+                && (rem_b < req.min_bytes
+                    || rem_b < req.preferred_bytes
+                    || u128::from(rem_b) * 10 < u128::from(q.max_bytes));
             let low_i = q.max_inodes > 0
                 && (rem_i < req.min_inodes || u128::from(rem_i) * 10 < u128::from(q.max_inodes));
             if low_b || low_i {
@@ -6299,6 +6549,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, req.quota_root_ino)
                     .await?
             {
+                if req.min_bytes == 0
+                    && req.min_inodes == 0
+                    && req.preferred_bytes > 0
+                    && q2.max_bytes > 0
+                    && q2.used_bytes >= q2.max_bytes
+                {
+                    return Err(ZulufsError::QuotaExceeded(
+                        "quota top-up skipped: no free bytes remaining".into(),
+                    ));
+                }
                 let rem_b2 = q2.max_bytes.saturating_sub(q2.used_bytes);
                 let rem_i2 = q2.max_inodes.saturating_sub(q2.used_inodes);
                 let def_b = if q2.max_bytes > 0 {

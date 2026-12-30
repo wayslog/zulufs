@@ -17,7 +17,7 @@ use crate::namespace::m5_enterprise::{
     QuotaBatchCache, check_and_charge_quota, link_dedup_key, load_aborted_split_epochs,
     load_dir_quota, load_home_displaced_partitions, load_quota_ledger, mark_rename_dedup_done,
     merge_dir_quota_root, rename_dedup_key, rename_src_auth_key, retire_deleted_directory,
-    retired_quota_bytes, stage_aborted_split_epochs, stage_home_displaced_partitions,
+    retire_inode_quota_bytes, stage_aborted_split_epochs, stage_home_displaced_partitions,
     stage_outbox_item, stage_quota_ledger,
 };
 use crate::namespace::types::*;
@@ -2629,6 +2629,7 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
                 let qroot = ov_attr.quota_root_ino.take();
                 fsm.stage_inode(cfs, batch, &ov_attr)?;
                 retire_unlinked_inode(fsm, kv, cfs, batch, &ov_attr).await?;
+                let retired_bytes = retire_inode_quota_bytes(kv, cfs, batch, &ov_attr).await?;
                 let mut counters = fsm.load_counters(kv, cfs).await?;
                 check_and_charge_quota(
                     fsm,
@@ -2637,7 +2638,7 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
                     batch,
                     &mut counters,
                     qroot,
-                    retired_quota_bytes(&ov_attr),
+                    retired_bytes,
                     -1,
                 )
                 .await?;

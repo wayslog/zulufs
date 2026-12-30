@@ -487,7 +487,7 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
 }
 
 /// Hard capacity bound for authenticated `ClusterNode` shard-to-shard Namespace RPC replay
-/// protection (~10 MiB max), preventing unbounded memory growth and O(N) mutex scans.
+/// protection (~16 MiB max), preventing unbounded memory growth and O(N) mutex scans.
 const MAX_NS_CLUSTER_AUTH_NONCES: usize = 131_072;
 const MAX_NS_CLUSTER_NONCE_EXPIRY_PER_CALL: usize = 64;
 
@@ -495,6 +495,7 @@ struct NsClusterNonceCache {
     cap: usize,
     nonces: std::collections::HashMap<[u8; 16], (u64, std::time::Instant)>,
     by_mono_expiry: std::collections::BTreeSet<(std::time::Instant, [u8; 16])>,
+    wall_rollback_defer_until: Option<std::time::Instant>,
 }
 
 impl NsClusterNonceCache {
@@ -503,6 +504,7 @@ impl NsClusterNonceCache {
             cap,
             nonces: std::collections::HashMap::new(),
             by_mono_expiry: std::collections::BTreeSet::new(),
+            wall_rollback_defer_until: None,
         }
     }
 
@@ -512,6 +514,9 @@ impl NsClusterNonceCache {
         now_mono: std::time::Instant,
         max_steps: usize,
     ) {
+        if self.wall_rollback_defer_until.is_some_and(|u| now_mono < u) {
+            return;
+        }
         let mut steps = 0usize;
         while steps < max_steps {
             let Some(&(exp_mono, old_nonce)) = self.by_mono_expiry.first() else {
@@ -528,10 +533,13 @@ impl NsClusterNonceCache {
                 if now_wall > exp_wall {
                     self.nonces.remove(&old_nonce);
                 } else {
-                    // Wall clock stepped backward relative to monotonic timer: defer re-check by 5 s.
+                    // Wall clock stepped backward relative to monotonic timer: defer re-check by 5 s
+                    // and short-circuit further scanning so a full cache stays O(1) under the mutex.
                     let deferred = now_mono + std::time::Duration::from_secs(5);
                     self.nonces.insert(old_nonce, (exp_wall, deferred));
                     self.by_mono_expiry.insert((deferred, old_nonce));
+                    self.wall_rollback_defer_until = Some(deferred);
+                    break;
                 }
             }
         }
@@ -559,6 +567,9 @@ impl NsClusterNonceCache {
         if self.nonces.len() >= self.cap {
             while let Some(&(exp_mono, _)) = self.by_mono_expiry.first() {
                 if exp_mono > now_mono || self.nonces.len() < self.cap {
+                    break;
+                }
+                if self.wall_rollback_defer_until.is_some_and(|u| now_mono < u) {
                     break;
                 }
                 self.drain_expired_step(now_wall, now_mono, MAX_NS_CLUSTER_NONCE_EXPIRY_PER_CALL);

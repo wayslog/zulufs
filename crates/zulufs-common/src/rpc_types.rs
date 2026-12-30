@@ -2317,6 +2317,7 @@ pub struct AcquireQuotaGrantReq {
     pub quota_root_ino: InodeId,
     pub min_bytes: u64,
     pub min_inodes: u64,
+    pub preferred_bytes: u64,
     pub confirmed_grant_ids: Vec<u64>,
 }
 

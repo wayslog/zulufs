@@ -636,24 +636,64 @@ impl NamespaceFsm {
                 };
 
                 let mut counters = self.load_counters(kv, cfs).await?;
-                check_and_charge_quota(
+                let mut quota_cache = super::m5_enterprise::QuotaBatchCache::default();
+                super::m5_enterprise::check_and_charge_quota_cached(
                     self,
                     kv,
                     cfs,
                     batch,
                     &mut counters,
+                    &mut quota_cache,
                     parent_dm.quota_root_ino,
                     0,
                     1,
                 )
                 .await?;
-                let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
-                counters.next_local_seq = counters.next_local_seq.saturating_add(1);
-
                 // ADR-0011: Upfront reservation when `expected_size` is provided, else 0 chunks.
                 let alloc_map = ChunkAllocMap::Dense {
                     chunk_count: init_chunks,
                 };
+                let init_plan = if init_chunks > 0 {
+                    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+                    let min_write_end = u64::from(init_chunks - 1)
+                        .saturating_mul(chunk_bytes)
+                        .saturating_add(1);
+                    let pref_extra = u64::from(init_chunks).saturating_mul(chunk_bytes);
+                    super::m5_enterprise::plan_chunk_reservation_quota_headroom(
+                        self,
+                        kv,
+                        cfs,
+                        &mut quota_cache,
+                        parent_dm.quota_root_ino,
+                        0,
+                        0,
+                        min_write_end,
+                        init_chunks,
+                        pref_extra,
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
+                counters.next_local_seq = counters.next_local_seq.saturating_add(1);
+                if let Some((rem, _)) = init_plan {
+                    let _ = super::m5_enterprise::commit_chunk_reservation_charge_cached(
+                        self,
+                        kv,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        &mut quota_cache,
+                        parent_dm.quota_root_ino,
+                        ino,
+                        &alloc_map,
+                        0,
+                        0,
+                        rem,
+                    )
+                    .await?;
+                }
                 let seed = self.make_stripe_seed(ino, req.alloc_view_id.max(1), ts_ms);
 
                 // ADR-0002: Strictly 0 Bytes inline regular-file data (`symlink_target: None`)!
@@ -1667,7 +1707,13 @@ pub(crate) fn check_fsm_sticky_delete(
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+    if name.is_empty()
+        || name.len() > zulufs_common::MAX_POSIX_COMPONENT_BYTES
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+    {
         return Err(ZulufsError::InvalidArgument(format!(
             "invalid POSIX dentry name: '{name}'"
         )));
