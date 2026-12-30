@@ -12,8 +12,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Result, ZulufsError};
-use crate::ids::{HostId, RackId, TargetId};
+use crate::ids::{HostId, InodeId, RackId, TargetId};
 
 /// Encoded byte length of [`seal_authenticated_payload`] (`1 B role + 8 B timestamp_ms + 16 B nonce + 32 B HMAC-SHA256`).
 pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 16 + 32;
@@ -967,4 +969,322 @@ pub fn default_break_glass_auth_secret() -> Option<[u8; 32]> {
     std::env::var("ZULUFS_BREAK_GLASS_TOKEN")
         .ok()
         .and_then(|val| secret_from_token_str(&val).ok())
+}
+
+/// Exact fixed byte length of an encoded [`WriteCapToken`] prefix (`8 B inode_id + 4 B truncate_seq
+/// + 4 B flags + 8 B paid_byte_limit + 8 B expires_at_ms + 32 B HMAC-SHA256`).
+pub const WRITE_CAP_TOKEN_LEN: usize = 64;
+
+/// Capability flag authorizing writes up to the 64 MiB chunk boundary without a finite quota cap.
+pub const WRITE_CAP_FLAG_UNLIMITED: u32 = 1 << 0;
+
+/// Default TTL (`15 s`) for finite-quota paid-range write capabilities.
+pub const DEFAULT_FINITE_WRITE_CAP_TTL_MS: u64 = 15_000;
+
+/// Default TTL (`60 s`) for unlimited-quota write capabilities.
+pub const DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS: u64 = 60_000;
+
+/// Derives the domain-separated 256-bit key used by `MetaServer` leaders to sign and
+/// `StorageRpcServer` targets to verify [`WriteCapToken`]s without distributing raw `node_secret`.
+pub fn derive_write_cap_key(node_secret: &[u8; 32]) -> [u8; 32] {
+    HmacSha256::compute(node_secret, b"zulufs-write-cap-key-v1\0")
+}
+
+/// Applies a self-inverse XOR pad derived from `(target_admission_key, mask_nonce)` so
+/// `PlacementGetWriteCapKey` never transmits the raw `write_cap_key` in plaintext on the wire.
+pub fn mask_write_cap_key_for_target(
+    target_admission_key: &[u8; 32],
+    mask_nonce: &[u8; 16],
+    key_or_masked: &[u8; 32],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(target_admission_key);
+    mac.update(b"zulufs-write-cap-transport-mask-v1\0");
+    mac.update(mask_nonce);
+    let pad = mac.finalize();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = key_or_masked[i] ^ pad[i];
+    }
+    out
+}
+
+fn compute_write_cap_mac(
+    write_cap_key: &[u8; 32],
+    inode_id: InodeId,
+    truncate_seq: u32,
+    flags: u32,
+    paid_byte_limit: u64,
+    expires_at_ms: u64,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(write_cap_key);
+    mac.update(b"zulufs-write-cap-v1\0");
+    mac.update(&inode_id.as_raw().to_le_bytes());
+    mac.update(&truncate_seq.to_le_bytes());
+    mac.update(&flags.to_le_bytes());
+    mac.update(&paid_byte_limit.to_le_bytes());
+    mac.update(&expires_at_ms.to_le_bytes());
+    mac.finalize()
+}
+
+/// Short-lived HMAC-SHA256 paid-range write capability enforced at the `StorageRpcServer` boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteCapToken {
+    pub inode_id: InodeId,
+    pub truncate_seq: u32,
+    pub flags: u32,
+    pub paid_byte_limit: u64,
+    pub expires_at_ms: u64,
+    pub mac: [u8; 32],
+}
+
+impl WriteCapToken {
+    /// Signs a write capability for `(inode_id, truncate_seq)` bounded by `paid_byte_limit`
+    /// (`None` sets [`WRITE_CAP_FLAG_UNLIMITED`] and `paid_byte_limit = u64::MAX`).
+    pub fn sign(
+        write_cap_key: &[u8; 32],
+        inode_id: InodeId,
+        truncate_seq: u32,
+        paid_byte_limit: Option<u64>,
+        expires_at_ms: u64,
+    ) -> Self {
+        let (flags, limit) = match paid_byte_limit {
+            Some(lim) => (0, lim),
+            None => (WRITE_CAP_FLAG_UNLIMITED, u64::MAX),
+        };
+        let mac = compute_write_cap_mac(
+            write_cap_key,
+            inode_id,
+            truncate_seq,
+            flags,
+            limit,
+            expires_at_ms,
+        );
+        Self {
+            inode_id,
+            truncate_seq,
+            flags,
+            paid_byte_limit: limit,
+            expires_at_ms,
+            mac,
+        }
+    }
+
+    /// Returns `true` if this capability is not capped by a finite directory quota.
+    #[inline]
+    pub const fn is_unlimited(&self) -> bool {
+        (self.flags & WRITE_CAP_FLAG_UNLIMITED) != 0
+    }
+
+    /// Encodes this capability into its fixed `64 B` little-endian wire prefix.
+    pub fn encode_fixed(&self) -> [u8; WRITE_CAP_TOKEN_LEN] {
+        let mut out = [0u8; WRITE_CAP_TOKEN_LEN];
+        out[0..8].copy_from_slice(&self.inode_id.as_raw().to_le_bytes());
+        out[8..12].copy_from_slice(&self.truncate_seq.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.paid_byte_limit.to_le_bytes());
+        out[24..32].copy_from_slice(&self.expires_at_ms.to_le_bytes());
+        out[32..64].copy_from_slice(&self.mac);
+        out
+    }
+
+    /// Decodes a `64 B` fixed little-endian [`WriteCapToken`] prefix.
+    pub fn decode_fixed(raw: &[u8]) -> Result<Self> {
+        if raw.len() < WRITE_CAP_TOKEN_LEN {
+            return Err(ZulufsError::PermissionDenied(
+                "truncated write capability token prefix".into(),
+            ));
+        }
+        let inode_raw = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
+        let truncate_seq = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+        let flags = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+        let paid_byte_limit = u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
+        let expires_at_ms = u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes"));
+        let mac: [u8; 32] = raw[32..64].try_into().expect("32 bytes");
+        Ok(Self {
+            inode_id: InodeId::from_raw(inode_raw),
+            truncate_seq,
+            flags,
+            paid_byte_limit,
+            expires_at_ms,
+            mac,
+        })
+    }
+
+    /// Verifies flags, HMAC-SHA256 tag, inode binding, `truncate_seq`, expiry, and `write_end`.
+    pub fn verify(
+        &self,
+        write_cap_key: &[u8; 32],
+        expected_inode: InodeId,
+        expected_truncate_seq: u32,
+        write_end: u64,
+        now_wall_ms: u64,
+    ) -> Result<()> {
+        if (self.flags & !WRITE_CAP_FLAG_UNLIMITED) != 0 {
+            return Err(ZulufsError::PermissionDenied(
+                "invalid write capability flags".into(),
+            ));
+        }
+        let expected_mac = compute_write_cap_mac(
+            write_cap_key,
+            self.inode_id,
+            self.truncate_seq,
+            self.flags,
+            self.paid_byte_limit,
+            self.expires_at_ms,
+        );
+        if !ct_eq_32(&self.mac, &expected_mac) {
+            return Err(ZulufsError::PermissionDenied(
+                "invalid write capability MAC".into(),
+            ));
+        }
+        if self.inode_id != expected_inode {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability inode mismatch".into(),
+            ));
+        }
+        if self.truncate_seq != expected_truncate_seq {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability truncate_seq mismatch".into(),
+            ));
+        }
+        if now_wall_ms > self.expires_at_ms {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability expired".into(),
+            ));
+        }
+        if !self.is_unlimited() && write_end > self.paid_byte_limit {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "write end {write_end} exceeds signed write capability paid_byte_limit {} for {expected_inode:?}",
+                self.paid_byte_limit
+            )));
+        }
+        Ok(())
+    }
+
+    /// Client-side cache check with proactive expiry refresh margin.
+    pub fn covers(
+        &self,
+        expected_inode: InodeId,
+        expected_truncate_seq: u32,
+        write_end: u64,
+        now_wall_ms: u64,
+        refresh_margin_ms: u64,
+    ) -> bool {
+        (self.flags & !WRITE_CAP_FLAG_UNLIMITED) == 0
+            && self.inode_id == expected_inode
+            && self.truncate_seq == expected_truncate_seq
+            && now_wall_ms.saturating_add(refresh_margin_ms) < self.expires_at_ms
+            && (self.is_unlimited() || write_end <= self.paid_byte_limit)
+    }
+}
+
+/// Prepends a fixed `64 B` [`WriteCapToken`] prefix ahead of `inner_payload`.
+pub fn prepend_write_cap(cap: &WriteCapToken, inner_payload: &[u8]) -> Vec<u8> {
+    let encoded = cap.encode_fixed();
+    let mut out = Vec::with_capacity(WRITE_CAP_TOKEN_LEN + inner_payload.len());
+    out.extend_from_slice(&encoded);
+    out.extend_from_slice(inner_payload);
+    out
+}
+
+/// Decodes and strips the leading `64 B` [`WriteCapToken`] prefix from `raw`.
+pub fn split_write_cap(raw: &[u8]) -> Result<(WriteCapToken, &[u8])> {
+    let cap = WriteCapToken::decode_fixed(raw)?;
+    Ok((cap, &raw[WRITE_CAP_TOKEN_LEN..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::HomeShardId;
+
+    #[test]
+    fn write_cap_token_sign_verify_and_tamper_checks() {
+        let node_secret = [0x42u8; 32];
+        let cap_key = derive_write_cap_key(&node_secret);
+        let ino = InodeId::new(HomeShardId(0), 1234).expect("valid inode");
+        let other_ino = InodeId::new(HomeShardId(0), 5678).expect("valid inode");
+        let now = 1_000_000u64;
+        let exp = now + DEFAULT_FINITE_WRITE_CAP_TTL_MS;
+
+        let cap = WriteCapToken::sign(&cap_key, ino, 7, Some(96 * 1024), exp);
+        assert!(!cap.is_unlimited());
+        assert!(cap.covers(ino, 7, 96 * 1024, now, 3_000));
+        assert!(!cap.covers(ino, 7, 96 * 1024 + 1, now, 3_000));
+        assert!(!cap.covers(ino, 7, 4_096, exp - 2_000, 3_000));
+
+        let framed = prepend_write_cap(&cap, b"payload");
+        assert_eq!(framed.len(), WRITE_CAP_TOKEN_LEN + 7);
+        let (decoded, rest) = split_write_cap(&framed).expect("split ok");
+        assert_eq!(decoded, cap);
+        assert_eq!(rest, b"payload");
+
+        // Valid boundary and smaller write succeed.
+        assert!(decoded.verify(&cap_key, ino, 7, 96 * 1024, now).is_ok());
+        assert!(decoded.verify(&cap_key, ino, 7, 4_096, exp).is_ok());
+
+        // Range exceed returns QuotaExceeded.
+        assert!(matches!(
+            decoded.verify(&cap_key, ino, 7, 96 * 1024 + 1, now),
+            Err(ZulufsError::QuotaExceeded(_))
+        ));
+
+        // Tampered limit, wrong inode, wrong truncate_seq, expiry, unknown flags -> PermissionDenied.
+        let mut bad_limit = decoded;
+        bad_limit.paid_byte_limit = 64 * 1024 * 1024;
+        assert!(matches!(
+            bad_limit.verify(&cap_key, ino, 7, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            decoded.verify(&cap_key, other_ino, 7, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            decoded.verify(&cap_key, ino, 8, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            decoded.verify(&cap_key, ino, 7, 4_096, exp + 1),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        let mut bad_flags = decoded;
+        bad_flags.flags = 1 << 3;
+        assert!(matches!(
+            bad_flags.verify(&cap_key, ino, 7, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+
+        // Unlimited capability allows arbitrary write_end.
+        let unlim = WriteCapToken::sign(&cap_key, ino, 7, None, exp);
+        assert!(unlim.is_unlimited());
+        assert!(
+            unlim
+                .verify(&cap_key, ino, 7, 1024 * 1024 * 1024, now)
+                .is_ok()
+        );
+        assert!(split_write_cap(&[0u8; WRITE_CAP_TOKEN_LEN - 1]).is_err());
+
+        // Key transport masking is self-inverse and nonce-sensitive.
+        let target_key = derive_target_node_key(
+            &node_secret,
+            TargetId(1),
+            HostId(1),
+            RackId(1),
+            "127.0.0.1:9000",
+        );
+        let nonce_a = [0x11u8; 16];
+        let nonce_b = [0x22u8; 16];
+        let masked = mask_write_cap_key_for_target(&target_key, &nonce_a, &cap_key);
+        assert_ne!(masked, cap_key);
+        assert_eq!(
+            mask_write_cap_key_for_target(&target_key, &nonce_a, &masked),
+            cap_key
+        );
+        assert_ne!(
+            mask_write_cap_key_for_target(&target_key, &nonce_b, &masked),
+            cap_key
+        );
+        assert_ne!(cap_key, target_key);
+    }
 }

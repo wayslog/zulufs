@@ -43,6 +43,7 @@ pub enum RpcOpCode {
     PlacementGetClusterStatus = 0x0224,
     PlacementEnrollTarget = 0x0225,
     PlacementVerifyRetirementFence = 0x0226,
+    PlacementGetWriteCapKey = 0x0227,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -171,6 +172,7 @@ impl RpcOpCode {
             0x0224 => Some(Self::PlacementGetClusterStatus),
             0x0225 => Some(Self::PlacementEnrollTarget),
             0x0226 => Some(Self::PlacementVerifyRetirementFence),
+            0x0227 => Some(Self::PlacementGetWriteCapKey),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -1095,6 +1097,7 @@ pub struct ReserveChunksV2Resp {
     pub size: u64,
     pub pending_zero_offset: Option<u64>,
     pub paid_byte_limit: Option<u64>,
+    pub write_cap: Option<crate::auth::WriteCapToken>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2732,4 +2735,19 @@ pub struct VerifyRetirementFenceResp {
     pub authorized: bool,
     pub fenced_up_to_epoch: ChainEpoch,
     pub revoke_target_lease: bool,
+}
+
+/// Target-authenticated request to retrieve the masked write-capability verification key (`0x0227`).
+/// `target_id` MUST remain the first field so `decode_compact_prefix::<TargetId>` works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWriteCapKeyReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub mask_nonce: [u8; 16],
+}
+
+/// XOR-masked write-capability verification key returned by `PlacementGetWriteCapKey` (`0x0227`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWriteCapKeyResp {
+    pub masked_write_cap_key: [u8; 32],
 }

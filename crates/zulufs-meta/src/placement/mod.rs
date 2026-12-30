@@ -885,6 +885,38 @@ impl PlacementService {
         self.target_heartbeat_with_nonce(req, None).await
     }
 
+    pub(crate) async fn verify_registered_target_boot_with_nonce(
+        &self,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<()> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let boot_check = {
+            let st = self.fsm.snapshot_state();
+            st.chain_table
+                .targets
+                .get(&target_id)
+                .map(|info| info.boot_instance_id)
+        };
+        match boot_check {
+            None => {
+                self.consume_auth_nonce_cluster_wide(auth_nonce).await?;
+                Err(ZulufsError::EntryNotFound(format!(
+                    "unregistered StorageTarget {target_id:?}"
+                )))
+            }
+            Some(cur_boot) if boot_instance_id < cur_boot => {
+                self.consume_local_auth_nonce(auth_nonce)?;
+                Err(ZulufsError::TargetLeaseExpired { target_id })
+            }
+            Some(_) => {
+                self.consume_local_auth_nonce(auth_nonce)?;
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn target_heartbeat_with_nonce(
         &self,
         req: TargetHeartbeatReq,

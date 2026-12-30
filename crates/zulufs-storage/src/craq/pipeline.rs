@@ -3555,7 +3555,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&payload)?;
+        let (cap, inner) = self.peel_write_cap(ctx, payload)?;
+        let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&inner)?;
+        let patch_end_u32 = req
+            .patch_offset
+            .checked_add(req.patch_len)
+            .ok_or_else(|| ZulufsError::InvalidArgument("hydrate patch overflow".into()))?;
+        if patch_end_u32 as usize > CHUNK_SIZE_BYTES {
+            return Err(ZulufsError::InvalidArgument(
+                "hydrate patch exceeds 64 MiB chunk boundary".into(),
+            ));
+        }
+        self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, patch_end_u32)?;
         self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
 
         // Fetch and verify patch bytes directly into a pinned pool buffer (`P1-3`) BEFORE acquiring
@@ -3660,6 +3671,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
 
         let final_len = old_bytes.len().max(patch_end);
+        self.enforce_write_cap(
+            cap.as_ref(),
+            req.chunk_id,
+            req.truncate_seq,
+            final_len as u32,
+        )?;
         let mut merged = vec![0u8; final_len];
         merged[..old_bytes.len()].copy_from_slice(&old_bytes);
         merged[req.patch_offset as usize..patch_end].copy_from_slice(patch_bytes);

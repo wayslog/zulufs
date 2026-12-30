@@ -218,9 +218,19 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
         inline_data: Some(data),
         rma_window: None,
     };
+    let cap_key = zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
+    let cap = zulufs_common::WriteCapToken::sign(
+        &cap_key,
+        orphan_ino,
+        0,
+        None,
+        zulufs_common::current_wall_ms().saturating_add(60_000),
+    );
+    let inner_payload = zulufs_common::encode_compact(&req).unwrap();
+    let payload = bytes::Bytes::from(zulufs_common::prepend_write_cap(&cap, &inner_payload));
     let hdr = zulufs_common::WireFrameHeader::new(
         zulufs_common::RpcOpCode::StorageWriteChunk as u16,
-        zulufs_common::WIRE_FLAG_MUTATING,
+        zulufs_common::WIRE_FLAG_MUTATING | zulufs_common::WIRE_FLAG_HAS_WRITE_CAP,
         transport.tcp().next_request_id(),
         ChainEpoch(1),
         zulufs_common::ChunkVersion::ZERO,
@@ -231,7 +241,7 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
         .call_rpc(
             &EndpointAddr::from(st_srv.endpoint().as_str()),
             hdr,
-            zulufs_common::encode_compact_bytes(&req).unwrap(),
+            payload,
         )
         .await
         .expect("plant orphan chunk");

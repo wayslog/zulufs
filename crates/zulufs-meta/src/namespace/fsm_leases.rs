@@ -1555,9 +1555,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     if req.write && prev_writers > 0 && cur_writers == 0 {
                         // Normal close trim of over-reserved watermark + second data_generation bump!
                         let kept = aligned_chunks_ceil(attr.size);
-                        if open_st.crashed_writer_pending_trim {
-                            open_st.crashed_writer_pending_trim = false;
-                            fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+                        let refunding_quota = cur_qr > 0 && attr.quota_root_ino.is_some();
+                        let needs_tail_trim =
+                            open_st.crashed_writer_pending_trim || refunding_quota;
+                        if needs_tail_trim {
+                            if open_st.crashed_writer_pending_trim {
+                                open_st.crashed_writer_pending_trim = false;
+                                fsm.stage_open_state(cfs, batch, req.inode_id, &open_st)?;
+                            }
                             let has_over = has_tail_over_reserved(&attr.alloc_map, kept);
                             let has_partial_tail =
                                 attr.size > 0 && (attr.size % CHUNK_SIZE_BYTES as u64) != 0;
@@ -1865,12 +1870,13 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 ));
             };
             let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+            let chunk_start = u64::from(target_chunk_idx).saturating_mul(chunk_bytes);
             let chunk_end = u64::from(required_chunks).saturating_mul(chunk_bytes);
             if is_v2 && let Some(req_end) = requested_min_write_end {
-                if req_end == 0 {
-                    return Err(ZulufsError::InvalidArgument(
-                        "min_write_end must be greater than 0".into(),
-                    ));
+                if req_end == 0 || req_end <= chunk_start {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "min_write_end {req_end} must be greater than target chunk {target_chunk_idx} start {chunk_start}"
+                    )));
                 }
                 if req_end > chunk_end {
                     return Err(ZulufsError::InvalidArgument(format!(
@@ -1992,6 +1998,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     size: attr.size,
                     pending_zero_offset: attr.pending_zero_offset,
                     paid_byte_limit,
+                    write_cap: None,
                 };
                 zulufs_common::encode_compact(&resp)
             } else {

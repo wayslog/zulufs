@@ -36,6 +36,8 @@ pub const WIRE_FLAG_HAS_TARGET_SHARD: u32 = 1 << 6;
 pub const WIRE_FLAG_RDMA_RKEY: u32 = 1 << 7;
 /// Header flag: payload begins with a `57 B` replay-bounded `HMAC-SHA256` [`crate::auth::ControlAuthRole`] envelope.
 pub const WIRE_FLAG_HAS_AUTH_ENVELOPE: u32 = 1 << 8;
+/// Header flag: payload begins with a `64 B` signed `HMAC-SHA256` [`crate::auth::WriteCapToken`] prefix.
+pub const WIRE_FLAG_HAS_WRITE_CAP: u32 = 1 << 9;
 
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
 pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;

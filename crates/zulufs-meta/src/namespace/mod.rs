@@ -4223,10 +4223,27 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::ReserveChunksV2Req,
     ) -> zulufs_common::Result<ReserveChunksV2Resp> {
+        let inode_id = req.inode_id;
         let raw = self
             .propose_quota_aware(NamespaceCmd::ReserveChunksV2(req))
             .await?;
-        zulufs_common::decode_compact(&raw)
+        let mut resp: ReserveChunksV2Resp = zulufs_common::decode_compact(&raw)?;
+        let mut cap_key = zulufs_common::derive_write_cap_key(&self.node_secret);
+        let ttl_ms = if resp.paid_byte_limit.is_some() {
+            zulufs_common::DEFAULT_FINITE_WRITE_CAP_TTL_MS
+        } else {
+            zulufs_common::DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS
+        };
+        let expires_at_ms = zulufs_common::current_wall_ms().saturating_add(ttl_ms);
+        resp.write_cap = Some(zulufs_common::WriteCapToken::sign(
+            &cap_key,
+            inode_id,
+            resp.truncate_seq,
+            resp.paid_byte_limit,
+            expires_at_ms,
+        ));
+        cap_key.fill(0);
+        Ok(resp)
     }
 
     pub async fn record_chunk_stripe_override(

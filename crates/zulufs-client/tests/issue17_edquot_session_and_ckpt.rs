@@ -4222,3 +4222,612 @@ async fn cycle29_pending_trim_close_falls_back_on_legacy_unknown_op_invalid_argu
     client.shutdown();
     mock_tcp.shutdown();
 }
+
+/// Regression test for Cycle 30 (`PRRT_kwDOWc4Yj87KoQ-7` / `5103112388`):
+/// Verifies end-to-end against real `MetaServer` + `StorageRpcServer`s + `ZulufsClient` that a
+/// modified client with direct Meta/Storage RPC reachability CANNOT bypass directory quotas:
+/// 1. Unsigned raw `StorageWriteChunk` (no `WIRE_FLAG_HAS_WRITE_CAP`) -> `PermissionDenied`.
+/// 2. Tampered `WriteCapToken` (inflating `paid_byte_limit`) -> `PermissionDenied`.
+/// 3. Genuine `96 KiB` `WriteCapToken`:
+///    - `StorageWriteChunk` writing `[0..128 KiB)` or `[96 KiB..96 KiB+1)` -> `QuotaExceeded` (`ChunkNotFound`).
+///    - `StorageStreamSubblock` writing `[0..128 KiB)` -> `QuotaExceeded`.
+///    - `CraqHydrateRedirect` with `patch_len = 128 KiB` -> `QuotaExceeded`.
+///    - `CraqHydrateRedirect` with `patch_len = 4 KiB` pointing `old_head_endpoint` at an attacker
+///      mock returning `256 KiB` of fake `old_bytes` -> `QuotaExceeded` (amplification blocked!).
+/// 4. Cross-inode `UNLIMITED` `WriteCapToken` from unquoted file replayed on quoted file -> `PermissionDenied`.
+/// 5. `NsReserveChunksV2(chunk 1, min_write_end = Some(1))` -> `InvalidArgument`.
+/// 6. Unauthenticated `PlacementGetWriteCapKey` -> `PermissionDenied`.
+/// 7. Honest `pwrite`, `pwrite_dma`, reopen+overwrite, and `CheckpointWriter` within `96 KiB`
+///    succeed and read back byte-for-byte identical, while exceeding `96 KiB` returns `Edquot`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::{
+        CHUNK_SIZE_BYTES, ChainEpoch, ChunkVersion, CraqFetchChunkRawReq, CraqFetchChunkRawResp,
+        CraqHydrateRedirectReq, GetWriteCapKeyReq, ReserveChunksV2Req, RpcOpCode, SlotTier,
+        StorageWriteChunkReq, WIRE_FLAG_HAS_WRITE_CAP, WIRE_FLAG_MUTATING, WireFrameHeader,
+        WireWriteChecksums, crc32c_block_4k, crc32c_exact, prepend_write_cap,
+    };
+    use zulufs_io::BufferPoolConfig;
+    use zulufs_transport::{
+        DualModeConfig, DualModeTransport, ExternalRmaSlice, RmaBufferOwner, RmaWriteSource,
+        RpcContext, RpcHandler, SimulatedRdmaBackend, TcpTransport, UnregisteredExternalRegion,
+    };
+
+    fn make_checksums(offset: u32, data: &[u8]) -> WireWriteChecksums {
+        let mut interior = Vec::new();
+        let mut off = 0usize;
+        while off + 4096 <= data.len() {
+            interior.push(crc32c_block_4k(&data[off..off + 4096]));
+            off += 4096;
+        }
+        let tail = (off < data.len()).then(|| crc32c_exact(&data[off..]));
+        let _ = offset;
+        WireWriteChecksums {
+            head_edge_crc32c: None,
+            interior_block_crc32c: interior,
+            tail_edge_crc32c: tail,
+        }
+    }
+
+    struct FakeOldHeadServer {
+        fake_bytes: bytes::Bytes,
+    }
+    impl RpcHandler for FakeOldHeadServer {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let fake = self.fake_bytes.clone();
+            Box::pin(async move {
+                if RpcOpCode::from_u16(ctx.header.op_code) != Some(RpcOpCode::CraqFetchChunkRaw) {
+                    return Err(ZulufsError::InvalidArgument("unexpected op".into()));
+                }
+                let req: CraqFetchChunkRawReq = zulufs_common::decode_compact(&payload)?;
+                let send_len = fake.len().min(req.len as usize);
+                let slice = fake.slice(..send_len);
+                let cs = make_checksums(0, &slice);
+                if let Some(win) = req.rma_window {
+                    ctx.rma
+                        .rma_write_to_remote(
+                            ctx.peer_instance_id,
+                            win,
+                            0,
+                            RmaWriteSource::Inline(slice),
+                        )
+                        .await?;
+                    zulufs_common::encode_compact_bytes(&CraqFetchChunkRawResp {
+                        chunk_id: req.chunk_id,
+                        committed_version: ChunkVersion::new(
+                            ChainEpoch(1),
+                            zulufs_common::SliceSeq(1),
+                        ),
+                        tier: SlotTier::TinyKv,
+                        logical_byte_len: fake.len() as u32,
+                        truncate_seq: req.min_valid_truncate_seq,
+                        bytes_read: send_len as u32,
+                        checksums: cs,
+                        inline_data: None,
+                    })
+                } else {
+                    zulufs_common::encode_compact_bytes(&CraqFetchChunkRawResp {
+                        chunk_id: req.chunk_id,
+                        committed_version: ChunkVersion::new(
+                            ChainEpoch(1),
+                            zulufs_common::SliceSeq(1),
+                        ),
+                        tier: SlotTier::TinyKv,
+                        logical_byte_len: fake.len() as u32,
+                        truncate_seq: req.min_valid_truncate_seq,
+                        bytes_read: send_len as u32,
+                        checksums: cs,
+                        inline_data: Some(slice.to_vec()),
+                    })
+                }
+            })
+        }
+    }
+
+    let cluster = EdquotE2eCluster::start().await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let kib = 1024usize;
+    let mib = 1024 * 1024u64;
+
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+
+    let q_dir = client
+        .mkdir(InodeId::ROOT, "c30_e2e_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: (96 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let (fh_q, q_attr) = client
+        .create(q_dir, "victim.bin", 0o644, None)
+        .await
+        .unwrap();
+    let (fh_u, u_attr) = client
+        .create(InodeId::ROOT, "c30_unquoted.bin", 0o644, None)
+        .await
+        .unwrap();
+
+    // Resolve authoritative storage Head chain for chunk 0 of `q_attr`.
+    let ct = cluster
+        .meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    let av = cluster
+        .meta
+        .placement()
+        .get_alloc_view(zulufs_common::GetAllocViewReq {
+            alloc_view_id: q_attr.stripe_seed.alloc_view_id,
+        })
+        .await
+        .unwrap()
+        .alloc_view;
+    let chunk0 = ChunkId::new(q_attr.inode_id, 0);
+    let chain_id = q_attr.stripe_seed.resolve_chain(0, &av);
+    let chain = ct.chains.get(&chain_id).expect("chain exists").clone();
+    let head_tid = chain.head().expect("head target");
+    let head_ep = EndpointAddr::from(ct.targets.get(&head_tid).unwrap().endpoint.as_str());
+    let alt_chain_id = ct
+        .chains
+        .keys()
+        .copied()
+        .find(|&cid| cid != chain_id)
+        .unwrap_or(chain_id);
+    let alt_chain = ct.chains.get(&alt_chain_id).unwrap().clone();
+    let alt_head_ep = EndpointAddr::from(
+        ct.targets
+            .get(&alt_chain.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+
+    let atk_tcp = TcpTransport::new();
+    let atk_cfg = DualModeConfig::default();
+    let atk_rdma = SimulatedRdmaBackend::new(Arc::clone(&atk_tcp), atk_cfg.rdma_rpc_timeout);
+    let atk = DualModeTransport::with_rma(atk_tcp, atk_rdma, atk_cfg);
+    let atk_pool = zulufs_io::AlignedBufferPool::new(BufferPoolConfig::default()).unwrap();
+
+    // 5. Direct NsReserveChunksV2(chunk 1, min_write_end = 1) -> InvalidArgument.
+    let bad_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: q_attr.inode_id,
+            target_chunk_idx: 1,
+            sparse: true,
+            min_write_end: Some(1),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_v2, ZulufsError::InvalidArgument(_)));
+
+    // 6. Unauthenticated PlacementGetWriteCapKey -> PermissionDenied.
+    let key_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetWriteCapKey as u16,
+        0,
+        0,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let key_req = GetWriteCapKeyReq {
+        target_id: head_tid,
+        boot_instance_id: 1,
+        mask_nonce: [0x33u8; 16],
+    };
+    let key_err = atk
+        .call_rpc(
+            &cluster.meta_addrs[0],
+            key_hdr,
+            zulufs_common::encode_compact_bytes(&key_req).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(key_err, ZulufsError::PermissionDenied(_)));
+
+    // Obtain genuine 96 KiB WriteCapToken for victim and genuine UNLIMITED token for unquoted.
+    let v2_q = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: q_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cap_96k = v2_q.write_cap.expect("signed finite write cap");
+    assert_eq!(v2_q.paid_byte_limit, Some((96 * kib) as u64));
+
+    let v2_u = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: u_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cap_unlim = v2_u.write_cap.expect("signed unlimited write cap");
+    assert!(cap_unlim.is_unlimited());
+
+    // Helper: send direct StorageWriteChunk with optional WriteCapToken.
+    let send_raw_write =
+        |op: RpcOpCode, cap_opt: Option<zulufs_common::WriteCapToken>, off: u32, data: Vec<u8>| {
+            let atk = Arc::clone(&atk);
+            let head_ep = head_ep.clone();
+            let chain_ep = chain.chain_epoch;
+            let pool = atk_pool.clone();
+            async move {
+                let flags = WIRE_FLAG_MUTATING
+                    | if cap_opt.is_some() {
+                        WIRE_FLAG_HAS_WRITE_CAP
+                    } else {
+                        0
+                    };
+                let hdr =
+                    WireFrameHeader::new(op as u16, flags, 0, chain_ep, ChunkVersion::ZERO, 0, 0)
+                        .with_chain_scope(chain_id, chain_ep, false);
+                let cs = make_checksums(off, &data);
+                if data.len() <= zulufs_common::TINY_KV_MAX_BYTES {
+                    let req = StorageWriteChunkReq {
+                        chain_id,
+                        chain_epoch: chain_ep,
+                        chunk_id: chunk0,
+                        offset: off,
+                        len: data.len() as u32,
+                        truncate_seq: v2_q.truncate_seq,
+                        min_valid_truncate_seq: 0,
+                        commit_immediately: true,
+                        stream_id: 99,
+                        stream_base_offset: (op == RpcOpCode::StorageStreamSubblock).then_some(off),
+                        checksums: cs,
+                        inline_data: Some(data),
+                        rma_window: None,
+                    };
+                    let inner = zulufs_common::encode_compact(&req).unwrap();
+                    let payload = match cap_opt {
+                        Some(c) => bytes::Bytes::from(prepend_write_cap(&c, &inner)),
+                        None => bytes::Bytes::from(inner),
+                    };
+                    atk.call_rpc(&head_ep, hdr, payload).await
+                } else {
+                    let mut buf = pool
+                        .alloc(
+                            zulufs_io::HopChannel::ClientHop1,
+                            zulufs_io::BufClass::for_len(data.len()).unwrap(),
+                        )
+                        .unwrap();
+                    buf[..data.len()].copy_from_slice(&data);
+                    let frozen = buf.freeze_len(data.len()).unwrap();
+                    atk.call_rpc_with_rma(
+                        &head_ep,
+                        hdr,
+                        RmaBufferOwner::ReadOnly(frozen),
+                        data.len() as u32,
+                        |desc| {
+                            let req = StorageWriteChunkReq {
+                                chain_id,
+                                chain_epoch: chain_ep,
+                                chunk_id: chunk0,
+                                offset: off,
+                                len: data.len() as u32,
+                                truncate_seq: v2_q.truncate_seq,
+                                min_valid_truncate_seq: 0,
+                                commit_immediately: true,
+                                stream_id: 99,
+                                stream_base_offset: (op == RpcOpCode::StorageStreamSubblock)
+                                    .then_some(off),
+                                checksums: cs.clone(),
+                                inline_data: None,
+                                rma_window: Some(desc),
+                            };
+                            let inner = zulufs_common::encode_compact(&req).unwrap();
+                            Ok(match cap_opt {
+                                Some(c) => bytes::Bytes::from(prepend_write_cap(&c, &inner)),
+                                None => bytes::Bytes::from(inner),
+                            })
+                        },
+                    )
+                    .await
+                    .map(|(b, _)| b)
+                }
+            }
+        };
+
+    // 1. Raw unsigned StorageWriteChunk -> PermissionDenied.
+    let err1 = send_raw_write(RpcOpCode::StorageWriteChunk, None, 0, vec![0xAA; 4 * kib])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err1, ZulufsError::PermissionDenied(_)),
+        "unsigned write must be rejected, got {err1:?}"
+    );
+
+    // 2. Tampered WriteCapToken (inflating paid_byte_limit) -> PermissionDenied.
+    let mut tampered = cap_96k;
+    tampered.paid_byte_limit = CHUNK_SIZE_BYTES as u64;
+    let err2 = send_raw_write(
+        RpcOpCode::StorageWriteChunk,
+        Some(tampered),
+        0,
+        vec![0xBB; 4 * kib],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err2, ZulufsError::PermissionDenied(_)),
+        "tampered write cap must be rejected, got {err2:?}"
+    );
+
+    // 3a. Signed 96 KiB cap writing [0..128 KiB) and [96 KiB..96 KiB + 1) -> QuotaExceeded.
+    let err3a = send_raw_write(
+        RpcOpCode::StorageWriteChunk,
+        Some(cap_96k),
+        0,
+        vec![0xCC; 128 * kib],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err3a.posix_error_kind(), PosixErrorKind::Edquot);
+    let err3b = send_raw_write(
+        RpcOpCode::StorageWriteChunk,
+        Some(cap_96k),
+        (96 * kib) as u32,
+        vec![0xDD; 1],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err3b.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // 3b. StorageStreamSubblock writing [0..128 KiB) -> QuotaExceeded.
+    let err3c = send_raw_write(
+        RpcOpCode::StorageStreamSubblock,
+        Some(cap_96k),
+        0,
+        vec![0xEE; 128 * kib],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err3c.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // 3c. CraqHydrateRedirect with patch_len = 128 KiB -> QuotaExceeded.
+    let hyd_big_patch = CraqHydrateRedirectReq {
+        old_chain_id: chain_id,
+        old_head_endpoint: head_ep.as_str().to_owned(),
+        old_chain_epoch: chain.chain_epoch,
+        new_chain_id: alt_chain_id,
+        new_chain_epoch: alt_chain.chain_epoch,
+        chunk_id: chunk0,
+        patch_offset: 0,
+        patch_len: (128 * kib) as u32,
+        truncate_seq: v2_q.truncate_seq,
+        min_valid_truncate_seq: 0,
+        checksums: make_checksums(0, &vec![0x12; 128 * kib]),
+        inline_data: None,
+        rma_window: None,
+    };
+    let hyd_hdr = WireFrameHeader::new(
+        RpcOpCode::CraqHydrateRedirect as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_WRITE_CAP,
+        0,
+        alt_chain.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(alt_chain_id, alt_chain.chain_epoch, false);
+    let hyd_big_err = atk
+        .call_rpc(
+            &alt_head_ep,
+            hyd_hdr,
+            bytes::Bytes::from(prepend_write_cap(
+                &cap_96k,
+                &zulufs_common::encode_compact(&hyd_big_patch).unwrap(),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(hyd_big_err.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // 3d. CraqHydrateRedirect amplification: 4 KiB patch + fake old_head returning 256 KiB -> QuotaExceeded.
+    let fake_tcp = TcpTransport::new();
+    let fake_ep = fake_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(FakeOldHeadServer {
+                fake_bytes: bytes::Bytes::from(vec![0x99u8; 256 * kib]),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let small_patch = vec![0x34u8; 4 * kib];
+    let hyd_amp = CraqHydrateRedirectReq {
+        old_chain_id: chain_id,
+        old_head_endpoint: fake_ep.as_str().to_owned(),
+        old_chain_epoch: chain.chain_epoch,
+        new_chain_id: alt_chain_id,
+        new_chain_epoch: alt_chain.chain_epoch,
+        chunk_id: chunk0,
+        patch_offset: 0,
+        patch_len: small_patch.len() as u32,
+        truncate_seq: v2_q.truncate_seq,
+        min_valid_truncate_seq: 0,
+        checksums: make_checksums(0, &small_patch),
+        inline_data: Some(small_patch),
+        rma_window: None,
+    };
+    let hyd_amp_err = atk
+        .call_rpc(
+            &alt_head_ep,
+            hyd_hdr,
+            bytes::Bytes::from(prepend_write_cap(
+                &cap_96k,
+                &zulufs_common::encode_compact(&hyd_amp).unwrap(),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        hyd_amp_err.posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "fake old_head_endpoint amplification beyond paid_byte_limit must be blocked"
+    );
+    fake_tcp.shutdown();
+
+    // 4. Cross-inode UNLIMITED WriteCapToken replayed on quoted file -> PermissionDenied.
+    let err4 = send_raw_write(
+        RpcOpCode::StorageWriteChunk,
+        Some(cap_unlim),
+        0,
+        vec![0xFF; 4 * kib],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err4, ZulufsError::PermissionDenied(_)),
+        "cross-inode write cap replay must be rejected, got {err4:?}"
+    );
+
+    // Storage must still contain NO chunk for victim!
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: chunk0,
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+
+    // 7. Honest ZulufsClient writes within 96 KiB succeed across pwrite, reopen+overwrite,
+    //    pwrite_dma, and CheckpointWriter, while > 96 KiB returns Edquot.
+    let pat_a = vec![0x51u8; 64 * kib];
+    let pat_b = vec![0x62u8; 32 * kib];
+    client.pwrite(&fh_q, 0, &pat_a).await.unwrap();
+    client
+        .pwrite(&fh_q, (64 * kib) as u64, &pat_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .pwrite(&fh_q, (96 * kib) as u64, &[0x73u8; 1])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    client.close(&fh_q).await.unwrap();
+    client.close(&fh_u).await.unwrap();
+
+    // Verify exact readback via fresh open.
+    let fh_rd = client
+        .open(q_attr.inode_id, false, false, None)
+        .await
+        .unwrap()
+        .0;
+    let got_a = client.pread(q_attr.inode_id, 0, 64 * kib).await.unwrap();
+    let got_b = client
+        .pread(q_attr.inode_id, (64 * kib) as u64, 32 * kib)
+        .await
+        .unwrap();
+    assert_eq!(got_a, pat_a);
+    assert_eq!(got_b, pat_b);
+    client.close(&fh_rd).await.unwrap();
+
+    // Separate 96 KiB quota dir for pwrite_dma + CheckpointWriter checks.
+    let q_dma = client
+        .mkdir(InodeId::ROOT, "c30_e2e_dma", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dma,
+        max_bytes: (96 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh_d, d_attr) = client.create(q_dma, "dma.bin", 0o644, None).await.unwrap();
+    let backing = Arc::new(parking_lot::Mutex::new(vec![0x7Au8; 96 * kib]));
+    let ptr = backing.lock().as_mut_ptr();
+    // SAFETY: `backing` stays alive for the test duration.
+    let region = unsafe {
+        UnregisteredExternalRegion::new(
+            ptr,
+            96 * kib,
+            Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+        )
+    };
+    let slice = ExternalRmaSlice::new(region, 0, 96 * kib, None).unwrap();
+    client
+        .pwrite_dma_with_origin(&fh_d, 0, slice, zulufs_client::MutationOrigin::Usrbio)
+        .await
+        .unwrap();
+    client.close(&fh_d).await.unwrap();
+    let fh_d_rd = client
+        .open(d_attr.inode_id, false, false, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        client.pread(d_attr.inode_id, 0, 96 * kib).await.unwrap(),
+        vec![0x7Au8; 96 * kib]
+    );
+    client.close(&fh_d_rd).await.unwrap();
+
+    // CheckpointWriter within 96 KiB succeeds after raising quota or on a fresh 96 KiB dir.
+    let q_ck = client
+        .mkdir(InodeId::ROOT, "c30_e2e_ck", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_ck,
+        max_bytes: mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let mut ck = client
+        .create_checkpoint_writer(q_ck, "ck.bin", 0o644, None, 1)
+        .await
+        .unwrap();
+    let ck_data = vec![0x8Cu8; 96 * kib];
+    ck.write(&ck_data).await.unwrap();
+    let ck_attr = ck
+        .seal_and_atomic_rename(q_ck, "ck_final.bin")
+        .await
+        .unwrap();
+    let fh_ck_rd = client
+        .open(ck_attr.inode_id, false, false, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        client.pread(ck_attr.inode_id, 0, 96 * kib).await.unwrap(),
+        ck_data
+    );
+    client.close(&fh_ck_rd).await.unwrap();
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

@@ -2801,15 +2801,22 @@ impl ZulufsClient {
 
             let step_end = file_off.saturating_add(step as u64);
             let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
+                && self
+                    .session
+                    .valid_write_cap_for(ino, cur_state.attr.truncate_seq, step_end)
+                    .is_none();
             let needs_reserve = !is_alloc
                 || self.session.exceeds_paid_byte_limit(ino, step_end)
                 || (step_end > cur_state.attr.size
-                    && self.session.is_reopened_growth_unverified(ino));
+                    && self.session.is_reopened_growth_unverified(ino))
+                || needs_cap;
             if needs_reserve {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
                 let res = match file_io::reserve_chunks_v2_or_v1(
                     &self.router,
+                    &self.session,
                     ino,
                     chunk_idx,
                     sparse,
@@ -3123,15 +3130,22 @@ impl ZulufsClient {
 
             let step_end = file_off.saturating_add(step as u64);
             let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
+                && self
+                    .session
+                    .valid_write_cap_for(ino, cur_state.attr.truncate_seq, step_end)
+                    .is_none();
             let needs_reserve = !is_alloc
                 || self.session.exceeds_paid_byte_limit(ino, step_end)
                 || (step_end > cur_state.attr.size
-                    && self.session.is_reopened_growth_unverified(ino));
+                    && self.session.is_reopened_growth_unverified(ino))
+                || needs_cap;
             if needs_reserve {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
                 let res = match file_io::reserve_chunks_v2_or_v1(
                     &self.router,
+                    &self.session,
                     ino,
                     chunk_idx,
                     sparse,

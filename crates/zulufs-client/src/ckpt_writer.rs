@@ -229,23 +229,29 @@ impl CheckpointWriter {
     }
 
     async fn ensure_chunk_reserved(&mut self, chunk_idx: u32, write_end: u64) -> Result<()> {
-        let is_alloc = chunk_idx < self.reserved_chunks
-            || self
-                .shared_meta
-                .lock()
-                .await
-                .0
-                .alloc_map
-                .is_allocated(chunk_idx);
+        let (is_alloc_meta, cur_tseq) = {
+            let g = self.shared_meta.lock().await;
+            (g.0.alloc_map.is_allocated(chunk_idx), g.0.truncate_seq)
+        };
+        let is_alloc = chunk_idx < self.reserved_chunks || is_alloc_meta;
+        let needs_cap = !self
+            .session
+            .is_legacy_no_write_cap_shard(self.inode_id.home_shard())
+            && self
+                .session
+                .valid_write_cap_for(self.inode_id, cur_tseq, write_end)
+                .is_none();
         if is_alloc
             && !self
                 .session
                 .exceeds_paid_byte_limit(self.inode_id, write_end)
+            && !needs_cap
         {
             return Ok(());
         }
         let res = crate::file_io::reserve_chunks_v2_or_v1(
             &self.router,
+            &self.session,
             self.inode_id,
             chunk_idx,
             false,

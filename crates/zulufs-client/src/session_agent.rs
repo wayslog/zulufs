@@ -16,7 +16,8 @@ use zulufs_common::{
     ClientSessionLeaseAnchor, CloseFileReq, FlushWriteBufferReq, FlushWriteBufferResp, HomeShardId,
     InodeAttr, InodeId, InodeTruncateFence, ReportedInodeSize, Result, RevokeWriteBufferReq,
     RevokeWriteBufferResp, RpcOpCode, SessionHeartbeatReq, SessionHeartbeatResp,
-    SessionHeartbeatV2Resp, WriteBufferMode, ZulufsError, ephemeral_block_xxh3_64,
+    SessionHeartbeatV2Resp, WriteBufferMode, WriteCapToken, ZulufsError, current_wall_ms,
+    ephemeral_block_xxh3_64,
 };
 use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
 
@@ -29,6 +30,8 @@ const MAX_PENDING_CLOSES_SATURATED_BATCH: usize = 256;
 const PENDING_CLOSE_RECONCILE_BUDGET: Duration = Duration::from_millis(250);
 const DEFAULT_PENDING_CLOSE_HIGH_WATER: usize = 65_536;
 const PENDING_CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const FINITE_WRITE_CAP_REFRESH_MARGIN_MS: u64 = 3_000;
+const UNLIMITED_WRITE_CAP_REFRESH_MARGIN_MS: u64 = 5_000;
 
 type PendingCloseKey = (HomeShardId, InodeId, u64);
 
@@ -43,6 +46,8 @@ struct QuotaFenceState {
     fenced: HashSet<InodeId>,
     reopened_growth_unverified: HashSet<InodeId>,
     paid_byte_limits: HashMap<InodeId, u64>,
+    write_caps: HashMap<InodeId, WriteCapToken>,
+    legacy_no_write_cap_shards: HashSet<HomeShardId>,
     open_gen: HashMap<InodeId, u64>,
     next_gen: u64,
 }
@@ -925,9 +930,56 @@ impl SessionAgent {
         let mut fences = self.quota_fences.lock();
         if let Some(lim) = limit {
             fences.paid_byte_limits.insert(ino, lim);
+            if fences
+                .write_caps
+                .get(&ino)
+                .is_some_and(|cap| cap.is_unlimited() || cap.paid_byte_limit > lim)
+            {
+                fences.write_caps.remove(&ino);
+            }
         } else {
             fences.paid_byte_limits.remove(&ino);
         }
+    }
+
+    pub fn set_write_cap(&self, ino: InodeId, cap: WriteCapToken) {
+        self.quota_fences.lock().write_caps.insert(ino, cap);
+    }
+
+    pub fn invalidate_write_cap(&self, ino: InodeId) {
+        self.quota_fences.lock().write_caps.remove(&ino);
+    }
+
+    pub fn valid_write_cap_for(
+        &self,
+        ino: InodeId,
+        truncate_seq: u32,
+        write_end: u64,
+    ) -> Option<WriteCapToken> {
+        let now_ms = current_wall_ms();
+        let fences = self.quota_fences.lock();
+        let cap = *fences.write_caps.get(&ino)?;
+        let margin = if cap.is_unlimited() {
+            UNLIMITED_WRITE_CAP_REFRESH_MARGIN_MS
+        } else {
+            FINITE_WRITE_CAP_REFRESH_MARGIN_MS
+        };
+        cap.covers(ino, truncate_seq, write_end, now_ms, margin)
+            .then_some(cap)
+    }
+
+    pub fn mark_legacy_no_write_cap_shard(&self, shard: HomeShardId) {
+        self.quota_fences
+            .lock()
+            .legacy_no_write_cap_shards
+            .insert(shard);
+    }
+
+    pub fn is_legacy_no_write_cap_shard(&self, shard: HomeShardId) -> bool {
+        self.quota_fences
+            .lock()
+            .legacy_no_write_cap_shards
+            .contains(&shard)
     }
 
     pub fn paid_byte_limit(&self, ino: InodeId) -> Option<u64> {
@@ -1058,6 +1110,7 @@ impl SessionAgent {
             fences.fenced.remove(&ino);
             if prev_seq != Some(new_seq) {
                 fences.reopened_growth_unverified.remove(&ino);
+                fences.write_caps.remove(&ino);
                 if new_qroot.is_some() {
                     fences.paid_byte_limits.insert(ino, new_size);
                 } else {
@@ -1095,6 +1148,7 @@ impl SessionAgent {
             fences.fenced.remove(&ino);
             if new_seq != prev_seq {
                 fences.reopened_growth_unverified.remove(&ino);
+                fences.write_caps.remove(&ino);
                 if new_qroot.is_some() {
                     fences.paid_byte_limits.insert(ino, new_size);
                 } else {
@@ -1131,6 +1185,7 @@ impl SessionAgent {
             fences.fenced.remove(&ino);
             fences.reopened_growth_unverified.remove(&ino);
             fences.paid_byte_limits.remove(&ino);
+            fences.write_caps.remove(&ino);
             fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
             if should_remove {
                 fences.open_gen.remove(&ino);
@@ -1155,6 +1210,7 @@ impl SessionAgent {
         fences.fenced.remove(&ino);
         fences.reopened_growth_unverified.remove(&ino);
         fences.paid_byte_limits.remove(&ino);
+        fences.write_caps.remove(&ino);
         fences.open_gen.remove(&ino);
         drop(fences);
         drop(map);

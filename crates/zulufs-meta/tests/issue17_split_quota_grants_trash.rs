@@ -36336,3 +36336,337 @@ async fn cycle29_slow_remote_shard_trash_list_does_not_block_healthy_local_evict
     proxy_tcp.shutdown();
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 30 (`PRRT_kwDOWc4Yj87KoQ-7` / `5103112388`):
+/// 1. `ReserveChunksV2` rejects `min_write_end <= chunk_start` (`chunk 1, min_write_end = 1`
+///    and `min_write_end = 64 MiB`) with `InvalidArgument` without allocating or charging quota.
+/// 2. `ReserveChunksV2` mints a signed finite `WriteCapToken` for quota-bounded files and an
+///    `UNLIMITED` token for unquoted files, verifiable against `derive_write_cap_key`.
+/// 3. `CloseFile` refunding unused `cur_qr > 0` on a quota-bounded inode bumps `truncate_seq`
+///    and stages deferred reclaim / boundary trim tasks so stale capabilities cannot write later.
+/// 4. Unauthenticated and `ClusterNode` callers to `PlacementGetWriteCapKey` are rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_and_close_refund_trims()
+ {
+    use zulufs_common::{
+        CHUNK_SIZE_BYTES, ChainEpoch, ChunkAllocMap, ChunkVersion, CloseFileReq,
+        CommitWriteBarrierReq, ControlAuthRole, CreateReq, GetDirQuotaReq, GetWriteCapKeyReq,
+        GetattrReq, MkdirReq, ReserveChunksV2Req, RpcOpCode, SetDirQuotaReq,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError, current_wall_ms,
+        default_node_auth_secret, derive_write_cap_key, seal_authenticated_payload,
+    };
+    use zulufs_meta::namespace::types::DeferredReclaimTask;
+    use zulufs_transport::TcpTransport;
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let chunk_b = CHUNK_SIZE_BYTES as u64;
+    let kib = 1024u64;
+    let cap_key = derive_write_cap_key(&default_node_auth_secret());
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c30_quota".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 96 * kib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_q = s0
+        .create(CreateReq {
+            parent: q_dir,
+            name: "qfile.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 3001,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+
+    // 1. Reject min_write_end <= chunk_start (e.g., chunk 1 with min_write_end = 1 or 64 MiB).
+    for bad_end in [1u64, chunk_b] {
+        let err = s0
+            .reserve_chunks_v2(ReserveChunksV2Req {
+                inode_id: f_q.inode_id,
+                target_chunk_idx: 1,
+                sparse: true,
+                min_write_end: Some(bad_end),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZulufsError::InvalidArgument(_)),
+            "expected InvalidArgument for chunk 1 min_write_end={bad_end}, got {err:?}"
+        );
+    }
+    let ga_after_bad = s0
+        .getattr(GetattrReq {
+            inode_id: f_q.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(
+        ga_after_bad.alloc_map,
+        ChunkAllocMap::Dense { chunk_count: 0 }
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_dir })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        0
+    );
+
+    // 2. Valid V2 reservation mints signed finite WriteCapToken bound to exact paid_byte_limit.
+    let v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f_q.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v2.paid_byte_limit, Some(96 * kib));
+    let cap = v2.write_cap.expect("ReserveChunksV2 must return write_cap");
+    assert!(!cap.is_unlimited());
+    let now = current_wall_ms();
+    assert!(
+        cap.verify(&cap_key, f_q.inode_id, v2.truncate_seq, 96 * kib, now)
+            .is_ok()
+    );
+    assert!(matches!(
+        cap.verify(&cap_key, f_q.inode_id, v2.truncate_seq, 96 * kib + 1, now),
+        Err(ZulufsError::QuotaExceeded(_))
+    ));
+
+    // 3. Unquoted file mints UNLIMITED WriteCapToken.
+    let f_u = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "c30_unquoted.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 3001,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let v2_u = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f_u.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v2_u.paid_byte_limit, None);
+    let cap_u = v2_u.write_cap.expect("unquoted V2 must return write_cap");
+    assert!(cap_u.is_unlimited());
+    assert!(
+        cap_u
+            .verify(&cap_key, f_u.inode_id, v2_u.truncate_seq, chunk_b, now)
+            .is_ok()
+    );
+
+    // 4a. CloseFile refunding unused cur_qr on size == 0 bumps truncate_seq and stages tail reclaim.
+    s0.close_file(CloseFileReq {
+        inode_id: f_q.inode_id,
+        session_id: 3001,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f_q.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let ga_q_closed = s0
+        .getattr(GetattrReq {
+            inode_id: f_q.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert!(
+        ga_q_closed.truncate_seq > f_q.truncate_seq,
+        "CloseFile refunding unused quota reservation must bump truncate_seq"
+    );
+    let q_tasks: Vec<DeferredReclaimTask> = s0
+        .kv()
+        .scan_prefix(s0.cfs().state_cf, b"Q/")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, v)| zulufs_common::decode_compact(&v).ok())
+        .collect();
+    assert!(
+        q_tasks.iter().any(|t| matches!(
+            t,
+            DeferredReclaimTask::DeleteChunkIfSeqLt { inode_id, .. }
+                | DeferredReclaimTask::DeleteChunkRangeIfSeqLt { inode_id, .. }
+                if *inode_id == f_q.inode_id
+        )),
+        "expected DeleteChunkIfSeqLt deferred task for refunded size==0 inode, got {q_tasks:?}"
+    );
+
+    // 4b. CloseFile refunding unused cur_qr on partial tail (size == 4 KiB < 96 KiB) bumps truncate_seq
+    //     and stages TruncateBoundaryChunk.
+    let f_p = s0
+        .create(CreateReq {
+            parent: q_dir,
+            name: "pfile.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 3002,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let vp = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f_p.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap();
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_p.inode_id,
+        session_id: 3002,
+        min_size: 4 * kib,
+        observed_truncate_seq: vp.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: f_p.inode_id,
+        session_id: 3002,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: vp.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let ga_p_closed = s0
+        .getattr(GetattrReq {
+            inode_id: f_p.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert!(ga_p_closed.truncate_seq > vp.truncate_seq);
+    assert_eq!(ga_p_closed.pending_zero_offset, Some(4 * kib));
+    let p_tasks: Vec<DeferredReclaimTask> = s0
+        .kv()
+        .scan_prefix(s0.cfs().state_cf, b"Q/")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, v)| zulufs_common::decode_compact(&v).ok())
+        .collect();
+    assert!(
+        p_tasks.iter().any(|t| matches!(
+            t,
+            DeferredReclaimTask::TruncateBoundaryChunk { inode_id, new_len, .. }
+                if *inode_id == f_p.inode_id && *new_len == (4 * kib) as u32
+        )),
+        "expected TruncateBoundaryChunk for refunded partial-tail inode, got {p_tasks:?}"
+    );
+
+    // 5. PlacementGetWriteCapKey rejects unauthenticated and ClusterNode callers.
+    let raw_tcp = TcpTransport::new();
+    let key_req = GetWriteCapKeyReq {
+        target_id: zulufs_common::TargetId(1),
+        boot_instance_id: 1,
+        mask_nonce: [0x5Au8; 16],
+    };
+    let key_inner = zulufs_common::encode_compact(&key_req).unwrap();
+    let unauth_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetWriteCapKey as u16,
+        0,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let err_unauth = raw_tcp
+        .call_rpc_frame(
+            srv.endpoint(),
+            unauth_hdr,
+            bytes::Bytes::from(key_inner.clone()),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_unauth, ZulufsError::PermissionDenied(_)),
+        "unauthenticated PlacementGetWriteCapKey must be rejected, got {err_unauth:?}"
+    );
+
+    let cluster_payload = seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &default_node_auth_secret(),
+        RpcOpCode::PlacementGetWriteCapKey as u16,
+        current_wall_ms(),
+        &key_inner,
+    );
+    let cluster_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetWriteCapKey as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let err_cluster = raw_tcp
+        .call_rpc_frame(
+            srv.endpoint(),
+            cluster_hdr,
+            bytes::Bytes::from(cluster_payload),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_cluster, ZulufsError::PermissionDenied(_)),
+        "ClusterNode PlacementGetWriteCapKey must be rejected, got {err_cluster:?}"
+    );
+
+    raw_tcp.shutdown();
+    srv.shutdown().await;
+}

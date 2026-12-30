@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,10 +35,11 @@ use zulufs_common::{
     StorageTombstoneRedirectedReq, StorageTriggerScrubReq, StorageTriggerScrubResp,
     StorageTruncateChunkReq, StorageWriteChunkReq, TINY_KV_MAX_BYTES, TargetHeartbeatReq,
     TargetHeartbeatResp, TargetId, TargetLeaseAnchor, VerifyRetirementFenceReq,
-    VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError,
-    current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
-    default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
-    derive_target_scrub_key,
+    VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_HAS_WRITE_CAP,
+    WRITE_CAP_TOKEN_LEN, WireFrameHeader, WriteCapToken, ZulufsError, current_wall_ms,
+    default_admin_auth_secret, default_break_glass_auth_secret, default_node_auth_secret,
+    derive_target_fence_key_from_admission_key, derive_target_node_key, derive_target_scrub_key,
+    mask_write_cap_key_for_target, random_auth_nonce,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -392,6 +393,12 @@ pub struct StorageRpcServer<K: KvEngine> {
     seen_fence_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
     /// Serializes overlapping on-demand scrub passes on this target.
     scrub_lock: tokio::sync::Mutex<()>,
+    /// Derived cluster write-capability verification key fetched via `PlacementGetWriteCapKey`
+    /// (`None` when standalone without `meta_endpoints` or before legacy MetaServer upgrade).
+    write_cap_key: RwLock<Option<[u8; 32]>>,
+    /// Fail-closed enforcement toggle (`true` whenever `meta_endpoints` is non-empty unless a
+    /// legacy MetaServer explicitly reports unknown/unsupported op-code).
+    require_write_cap: AtomicBool,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
@@ -665,6 +672,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             seen_scrub_nonces: Mutex::new(HashMap::new()),
             seen_fence_nonces: Mutex::new(HashMap::new()),
             scrub_lock: tokio::sync::Mutex::new(()),
+            write_cap_key: RwLock::new(None),
+            require_write_cap: AtomicBool::new(!config.meta_endpoints.is_empty()),
         });
 
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
@@ -1348,6 +1357,126 @@ impl<K: KvEngine> StorageRpcServer<K> {
         st.update_chain_table(self.config.target_id, table, was_readable);
     }
 
+    /// Directly configures write-capability enforcement in standalone unit tests.
+    pub fn set_write_cap_key_for_test(&self, key: Option<[u8; 32]>, require: bool) {
+        *self.write_cap_key.write() = key;
+        self.require_write_cap.store(require, Ordering::Release);
+    }
+
+    fn is_unsupported_placement_opcode_error(err: &ZulufsError) -> bool {
+        match err {
+            ZulufsError::UnsupportedOperation(_) => true,
+            ZulufsError::InvalidArgument(msg) => {
+                msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code")
+            }
+            _ => false,
+        }
+    }
+
+    /// Fetches and unmasks the derived write-capability verification key via target-authenticated
+    /// `PlacementGetWriteCapKey` (`0x0227`). Falls back to disabling enforcement only if a legacy
+    /// MetaServer explicitly reports an unknown/unsupported op-code during rolling upgrade.
+    pub(crate) async fn fetch_write_cap_key_once(&self) -> Result<()> {
+        let mask_nonce = random_auth_nonce();
+        let req = zulufs_common::GetWriteCapKeyReq {
+            target_id: self.config.target_id,
+            boot_instance_id: self.config.boot_instance_id,
+            mask_nonce,
+        };
+        match self
+            .call_meta_leader::<_, zulufs_common::GetWriteCapKeyResp>(
+                RpcOpCode::PlacementGetWriteCapKey,
+                &req,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let mut key = mask_write_cap_key_for_target(
+                    &self.target_node_auth_key(),
+                    &mask_nonce,
+                    &resp.masked_write_cap_key,
+                );
+                *self.write_cap_key.write() = Some(key);
+                key.fill(0);
+                self.require_write_cap.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(ref e) if Self::is_unsupported_placement_opcode_error(e) => {
+                self.require_write_cap.store(false, Ordering::Release);
+                tracing::warn!(
+                    target_id = self.config.target_id.0,
+                    error = %e,
+                    "MetaServer does not support PlacementGetWriteCapKey; temporarily disabling storage WriteCapToken enforcement for rolling upgrade"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Strips the fixed `64 B` [`WriteCapToken`] prefix when `WIRE_FLAG_HAS_WRITE_CAP` is set,
+    /// or fails closed with `PermissionDenied` when enforcement is enabled and the flag is absent.
+    pub(crate) fn peel_write_cap(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<(Option<WriteCapToken>, Bytes)> {
+        if (ctx.header.flags & WIRE_FLAG_HAS_WRITE_CAP) != 0 {
+            if payload.len() < WRITE_CAP_TOKEN_LEN {
+                return Err(ZulufsError::PermissionDenied(
+                    "truncated write capability prefix".into(),
+                ));
+            }
+            let cap = WriteCapToken::decode_fixed(&payload[..WRITE_CAP_TOKEN_LEN])?;
+            Ok((Some(cap), payload.slice(WRITE_CAP_TOKEN_LEN..)))
+        } else if self.require_write_cap.load(Ordering::Acquire) {
+            Err(ZulufsError::PermissionDenied(
+                "storage write RPC requires signed write capability token".into(),
+            ))
+        } else {
+            Ok((None, payload))
+        }
+    }
+
+    /// Verifies that `cap` cryptographically authorizes writing `[chunk_start..chunk_start + end_in_chunk)`
+    /// for `(chunk_id.inode_id, truncate_seq)` at the current wall-clock time.
+    pub(crate) fn enforce_write_cap(
+        &self,
+        cap: Option<&WriteCapToken>,
+        chunk_id: ChunkId,
+        truncate_seq: u32,
+        end_in_chunk: u32,
+    ) -> Result<()> {
+        let chunk_start = u64::from(chunk_id.chunk_index)
+            .checked_mul(CHUNK_SIZE_BYTES as u64)
+            .ok_or_else(|| {
+                ZulufsError::InvalidArgument("chunk_index * CHUNK_SIZE_BYTES overflow".into())
+            })?;
+        let write_end = chunk_start
+            .checked_add(u64::from(end_in_chunk))
+            .ok_or_else(|| ZulufsError::InvalidArgument("write_end overflow".into()))?;
+        let key_opt = *self.write_cap_key.read();
+        let required = self.require_write_cap.load(Ordering::Acquire);
+        match (cap, key_opt, required) {
+            (Some(c), Some(key), _) => c.verify(
+                &key,
+                chunk_id.inode_id,
+                truncate_seq,
+                write_end,
+                current_wall_ms(),
+            ),
+            (Some(_), None, true) => Err(ZulufsError::PermissionDenied(
+                "storage write capability key not initialized".into(),
+            )),
+            (Some(_), None, false) => Ok(()),
+            (None, _, true) => Err(ZulufsError::PermissionDenied(
+                "storage write RPC requires signed write capability token".into(),
+            )),
+            (None, _, false) => Ok(()),
+        }
+    }
+
     /// Registers this target with `PlacementGroup` and completes an initial quorum-verified heartbeat.
     pub async fn register_and_heartbeat_once(&self) -> Result<()> {
         let free = self.compute_free_bytes();
@@ -1371,7 +1500,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
         // P2-2: Update ChainTable only; `send_heartbeat_once()` installs the authoritative
         // `coordinator_grace_ms`-derived `TargetLeaseAnchor`!
         self.apply_fresh_chain_table(resp.chain_table);
-        self.send_heartbeat_once().await
+        self.send_heartbeat_once().await?;
+        self.fetch_write_cap_key_once().await
     }
 
     /// Sends one node-local `CLOCK_MONOTONIC`-anchored `TargetHeartbeat` to `PlacementGroup` Leader.
@@ -1446,6 +1576,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             if advanced {
                 self.autonomy.notify_topology_changed();
             }
+        }
+        if !self.config.meta_endpoints.is_empty()
+            && self.write_cap_key.read().is_none()
+            && seq.is_multiple_of(30)
+        {
+            let _ = self.fetch_write_cap_key_once().await;
         }
         Ok(())
     }
@@ -2724,7 +2860,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn exec_stream_subblock(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
+        let (cap, inner) = self.peel_write_cap(ctx, payload)?;
+        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&inner)?;
+        let end_in_chunk = req.offset.checked_add(req.len).ok_or_else(|| {
+            ZulufsError::InvalidArgument("StorageStreamSubblock offset + len overflow".into())
+        })?;
+        if end_in_chunk as usize > CHUNK_SIZE_BYTES {
+            return Err(ZulufsError::InvalidArgument(
+                "StorageStreamSubblock exceeds 64 MiB chunk boundary".into(),
+            ));
+        }
+        self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, end_in_chunk)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_pinned(ctx, &req).await?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, data.as_slice())?;
@@ -2856,6 +3002,21 @@ impl<K: KvEngine> StorageRpcServer<K> {
         };
 
         if let Some(mut staged) = commit_snapshot {
+            let staged_end = staged
+                .base_offset
+                .checked_add(staged.total_len as u32)
+                .ok_or_else(|| {
+                    ZulufsError::InvalidArgument(
+                        "StorageStreamSubblock staged length overflow".into(),
+                    )
+                })?;
+            if let Err(err) =
+                self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, staged_end)
+            {
+                let _ = staged.detach_pinned_to_bytes();
+                self.stream_staging.lock().entry(key).or_insert(staged);
+                return Err(err);
+            }
             // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before
             // replicating across the chain so a deposed/lease-expired Head never commits stale data.
             if let Err(err) = self.validate_head_write(req.chain_id, req.chain_epoch) {
@@ -2954,7 +3115,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     async fn exec_write_chunk(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
-        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&payload)?;
+        let (cap, inner) = self.peel_write_cap(ctx, payload)?;
+        let req: StorageWriteChunkReq = zulufs_common::decode_compact(&inner)?;
+        let end_in_chunk = req.offset.checked_add(req.len).ok_or_else(|| {
+            ZulufsError::InvalidArgument("StorageWriteChunkReq offset + len overflow".into())
+        })?;
+        if end_in_chunk as usize > CHUNK_SIZE_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "StorageWriteChunkReq range [{}..{}) exceeds 64 MiB chunk boundary",
+                req.offset, end_in_chunk
+            )));
+        }
+        self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, end_in_chunk)?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_pinned(ctx, &req).await?;
         // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before write!
@@ -4562,6 +4734,27 @@ mod tests {
                             active_alloc_view_id: 0,
                             lease_renewed: true,
                             coordinator_grace_ms: 1500,
+                        };
+                        Ok(seal_with_key(
+                            &key,
+                            req.target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
+                    }
+                    RpcOpCode::PlacementGetWriteCapKey => {
+                        let req: zulufs_common::GetWriteCapKeyReq =
+                            zulufs_common::decode_compact(inner)?;
+                        let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
+                            ZulufsError::EntryNotFound("unregistered mock target".into())
+                        })?;
+                        let cap_key =
+                            zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                        let resp = zulufs_common::GetWriteCapKeyResp {
+                            masked_write_cap_key: mask_write_cap_key_for_target(
+                                &key,
+                                &req.mask_nonce,
+                                &cap_key,
+                            ),
                         };
                         Ok(seal_with_key(
                             &key,
@@ -6519,6 +6712,29 @@ mod tests {
                                 &raw,
                             )))
                         }
+                        RpcOpCode::PlacementGetWriteCapKey => {
+                            let req: zulufs_common::GetWriteCapKeyReq =
+                                zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let cap_key =
+                                zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                            let raw = zulufs_common::encode_compact(
+                                &zulufs_common::GetWriteCapKeyResp {
+                                    masked_write_cap_key: mask_write_cap_key_for_target(
+                                        &key,
+                                        &req.mask_nonce,
+                                        &cap_key,
+                                    ),
+                                },
+                            )?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
                         RpcOpCode::PlacementPollHealingTasks => {
                             let req: zulufs_common::PollHealingTasksReq =
                                 zulufs_common::decode_compact(inner)?;
@@ -6922,6 +7138,29 @@ mod tests {
                                 lease_renewed: true,
                                 coordinator_grace_ms: 1500,
                             })?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        RpcOpCode::PlacementGetWriteCapKey => {
+                            let req: zulufs_common::GetWriteCapKeyReq =
+                                zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let cap_key =
+                                zulufs_common::derive_write_cap_key(&default_node_auth_secret());
+                            let raw = zulufs_common::encode_compact(
+                                &zulufs_common::GetWriteCapKeyResp {
+                                    masked_write_cap_key: mask_write_cap_key_for_target(
+                                        &key,
+                                        &req.mask_nonce,
+                                        &cap_key,
+                                    ),
+                                },
+                            )?;
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,

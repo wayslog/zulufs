@@ -740,6 +740,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     | RpcOpCode::RaftInstallSnapshot
                     | RpcOpCode::PlacementRegisterTarget
                     | RpcOpCode::PlacementTargetHeartbeat
+                    | RpcOpCode::PlacementGetWriteCapKey
                     | RpcOpCode::PlacementBeginTailLearnerSync
                     | RpcOpCode::PlacementPromoteTailLearner
                     | RpcOpCode::PlacementDecommissionTarget
@@ -915,6 +916,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementTargetHeartbeat requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
+                                .into(),
+                        )),
+                    },
+                    RpcOpCode::PlacementGetWriteCapKey => match role {
+                        ControlAuthRole::TargetNode => {
+                            let target_id: TargetId = decode_compact_prefix(inner_bytes)?;
+                            let key = self.resolve_registered_target_key(target_id)?;
+                            resolved_target_seal = Some((key, target_id));
+                            Ok(key)
+                        }
+                        _ => Err(ZulufsError::PermissionDenied(
+                            "PlacementGetWriteCapKey requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
                         )),
                     },
@@ -1257,6 +1270,33 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .target_heartbeat_with_nonce(req, auth_nonce)
                         .await?,
                 )
+            }
+            RpcOpCode::PlacementGetWriteCapKey => {
+                let req: zulufs_common::GetWriteCapKeyReq =
+                    zulufs_common::decode_compact(&payload)?;
+                if req.mask_nonce == [0u8; 16] {
+                    return Err(ZulufsError::InvalidArgument(
+                        "PlacementGetWriteCapKey mask_nonce must be non-zero".into(),
+                    ));
+                }
+                self.placement
+                    .verify_registered_target_boot_with_nonce(
+                        req.target_id,
+                        req.boot_instance_id,
+                        auth_nonce,
+                    )
+                    .await?;
+                let target_key = self.resolve_registered_target_key(req.target_id)?;
+                let mut write_cap_key = zulufs_common::derive_write_cap_key(&self.auth.node_secret);
+                let masked_write_cap_key = zulufs_common::mask_write_cap_key_for_target(
+                    &target_key,
+                    &req.mask_nonce,
+                    &write_cap_key,
+                );
+                write_cap_key.fill(0);
+                encode_ok(&zulufs_common::GetWriteCapKeyResp {
+                    masked_write_cap_key,
+                })
             }
             RpcOpCode::PlacementGetChainTable => encode_ok(
                 &self

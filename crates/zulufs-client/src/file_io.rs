@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zulufs_common::{
-    CRC_BLOCK_SIZE_BYTES, ChainId, ChunkId, ChunkVersion, CraqHydrateRedirectReq,
+    CRC_BLOCK_SIZE_BYTES, ChainEpoch, ChainId, ChunkId, ChunkVersion, CraqHydrateRedirectReq,
     CraqHydrateRedirectResp, DrainPendingZeroReq, GetattrReq, GetattrResp, InodeAttr, InodeId,
     InodeTruncateFence, RecordChunkStripeOverrideReq, ReserveChunksReq, ReserveChunksResp,
     ReserveChunksV2Req, ReserveChunksV2Resp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
     StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageWriteChunkReq,
-    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetState, WIRE_FLAG_MUTATING, WireFrameHeader,
-    WireWriteChecksums, WriteBufferMode, ZulufsError, crc32c_block_4k, crc32c_exact,
+    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetState, WIRE_FLAG_HAS_WRITE_CAP,
+    WIRE_FLAG_MUTATING, WireFrameHeader, WireWriteChecksums, WriteBufferMode, WriteCapToken,
+    ZulufsError, crc32c_block_4k, crc32c_exact,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufSlice, HopChannel};
 use zulufs_transport::{DualModeTransport, EndpointAddr, ExternalRmaSlice, RmaBufferOwner};
@@ -271,10 +272,51 @@ pub(crate) fn compute_wire_write_checksums_external(
     })
 }
 
-/// Calls `NsReserveChunksV2` (`0x0343`) and falls back transparently to legacy V1
-/// `NsReserveChunks` (`0x0311`) only on servers that do not implement the V2 op-code.
+fn write_frame_header(
+    op_code: RpcOpCode,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    has_write_cap: bool,
+) -> WireFrameHeader {
+    let flags = WIRE_FLAG_MUTATING
+        | if has_write_cap {
+            WIRE_FLAG_HAS_WRITE_CAP
+        } else {
+            0
+        };
+    WireFrameHeader::new(
+        op_code as u16,
+        flags,
+        0,
+        chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(chain_id, chain_epoch, false)
+}
+
+fn encode_write_payload<T: serde::Serialize>(
+    write_cap: Option<WriteCapToken>,
+    req: &T,
+) -> Result<Bytes> {
+    let inner = zulufs_common::encode_compact(req)?;
+    match write_cap {
+        Some(cap) => Ok(Bytes::from(zulufs_common::prepend_write_cap(&cap, &inner))),
+        None => Ok(Bytes::from(inner)),
+    }
+}
+
+fn is_write_cap_refreshable_error(err: &ZulufsError) -> bool {
+    matches!(err, ZulufsError::PermissionDenied(msg) if msg.contains("write capability"))
+}
+
+/// Calls `NsReserveChunksV2` (`0x0343`), caches any returned signed [`WriteCapToken`], and falls
+/// back transparently to legacy V1 `NsReserveChunks` (`0x0311`) only on servers that do not
+/// implement the V2 op-code.
 pub(crate) async fn reserve_chunks_v2_or_v1(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     inode_id: InodeId,
     target_chunk_idx: u32,
     sparse: bool,
@@ -288,7 +330,7 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
             min_write_end: (min_write_end > 0).then_some(min_write_end),
         };
         let needs_legacy_fallback = match router
-            .call_meta_shard(
+            .call_meta_shard::<_, ReserveChunksV2Resp>(
                 inode_id.home_shard(),
                 RpcOpCode::NsReserveChunksV2,
                 true,
@@ -296,11 +338,17 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
             )
             .await
         {
-            Ok(resp) => return Ok(resp),
+            Ok(resp) => {
+                if let Some(cap) = resp.write_cap {
+                    session.set_write_cap(inode_id, cap);
+                }
+                return Ok(resp);
+            }
             Err(ref e) if SessionAgent::is_unsupported_meta_opcode_error(e) => true,
             Err(e) => return Err(e),
         };
         debug_assert!(needs_legacy_fallback);
+        session.mark_legacy_no_write_cap_shard(inode_id.home_shard());
         let legacy: ReserveChunksResp = router
             .call_meta_shard(
                 inode_id.home_shard(),
@@ -319,7 +367,81 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
             size: legacy.size,
             pending_zero_offset: legacy.pending_zero_offset,
             paid_byte_limit: None,
+            write_cap: None,
         })
+    })
+    .await
+}
+
+async fn ensure_active_write_cap(
+    router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
+    attr: &mut InodeAttr,
+    fence: &mut InodeTruncateFence,
+    chunk_idx: u32,
+    write_end: u64,
+) -> Result<Option<WriteCapToken>> {
+    Box::pin(async move {
+        if session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard()) {
+            return Ok(None);
+        }
+        if let Some(cap) = session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
+        {
+            return Ok(Some(cap));
+        }
+        for attempt in 0..4u8 {
+            let sparse = !attr.alloc_map.is_allocated(chunk_idx)
+                && chunk_idx > attr.alloc_map.reserved_upper_bound();
+            let res = reserve_chunks_v2_or_v1(
+                router,
+                session,
+                attr.inode_id,
+                chunk_idx,
+                sparse,
+                write_end,
+            )
+            .await?;
+            if !res.alloc_map.is_allocated(chunk_idx) {
+                return Err(ZulufsError::Codec(format!(
+                    "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
+                    attr.inode_id
+                )));
+            }
+            if res.paid_byte_limit.is_some_and(|lim| write_end > lim) {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "directory quota paid_byte_limit {:?} is below write end {write_end} for {:?}",
+                    res.paid_byte_limit, attr.inode_id
+                )));
+            }
+            if res.truncate_seq != attr.truncate_seq {
+                if attempt == 3 {
+                    return Err(ZulufsError::StaleTruncateSeq {
+                        expected_min: attr.truncate_seq,
+                        actual: res.truncate_seq,
+                    });
+                }
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
+                if session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard()) {
+                    return Ok(None);
+                }
+                if let Some(cap) =
+                    session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
+                {
+                    return Ok(Some(cap));
+                }
+                continue;
+            }
+            attr.alloc_map = res.alloc_map;
+            attr.size = res.size;
+            attr.pending_zero_offset = res.pending_zero_offset;
+            session.set_paid_byte_limit(attr.inode_id, res.paid_byte_limit);
+            session.clear_reopened_growth_unverified(attr.inode_id);
+            return Ok(res.write_cap);
+        }
+        Ok(session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end))
     })
     .await
 }
@@ -400,13 +522,18 @@ pub(crate) async fn flush_local_small_buffer_locked(
         let buf_end = buf.len() as u64;
         let mut last_reserved_limit: Option<(u32, Option<u64>)> = None;
         for trunc_attempt in 0..4u8 {
+            let needs_cap = !session.is_legacy_no_write_cap_shard(inode_id.home_shard())
+                && session
+                    .valid_write_cap_for(inode_id, attr.truncate_seq, buf_end)
+                    .is_none();
             let needs_reserve = !attr.alloc_map.is_allocated(0)
                 || session.exceeds_paid_byte_limit(inode_id, buf_end)
-                || (buf_end > attr.size && session.is_reopened_growth_unverified(inode_id));
+                || (buf_end > attr.size && session.is_reopened_growth_unverified(inode_id))
+                || needs_cap;
             if !needs_reserve {
                 break;
             }
-            let res = reserve_chunks_v2_or_v1(router, inode_id, 0, false, buf_end).await?;
+            let res = reserve_chunks_v2_or_v1(router, session, inode_id, 0, false, buf_end).await?;
             if !res.alloc_map.is_allocated(0) {
                 return Err(ZulufsError::Codec(format!(
                     "NsReserveChunksV2 response omitted requested chunk 0 for {:?}",
@@ -534,6 +661,7 @@ async fn run_redirect_recovery_attempt(
     offset: u32,
     data: &[u8],
     min_valid_truncate_seq: u32,
+    write_cap: Option<WriteCapToken>,
     excluded_chains: &mut Vec<ChainId>,
     seen_uncommitted_targets: &mut std::collections::HashSet<ChainId>,
     do_freeze: bool,
@@ -551,6 +679,7 @@ async fn run_redirect_recovery_attempt(
         offset,
         data,
         min_valid_truncate_seq,
+        write_cap,
         excluded_chains,
         seen_uncommitted_targets,
         do_freeze,
@@ -564,6 +693,16 @@ async fn run_redirect_recovery_attempt(
                 .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
                 .saturating_add(u64::from(offset))
                 .saturating_add(data.len() as u64);
+            refresh_after_stale_truncate_seq(router, session, attr, fence, chunk_idx, write_end)
+                .await?;
+            Ok(RedirectRecoveryOutcome::Retry(err))
+        }
+        Err(err) if is_write_cap_refreshable_error(&err) => {
+            let write_end = u64::from(chunk_idx)
+                .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+                .saturating_add(u64::from(offset))
+                .saturating_add(data.len() as u64);
+            session.invalidate_write_cap(attr.inode_id);
             refresh_after_stale_truncate_seq(router, session, attr, fence, chunk_idx, write_end)
                 .await?;
             Ok(RedirectRecoveryOutcome::Retry(err))
@@ -597,6 +736,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
         .saturating_add(u64::from(offset))
         .saturating_add(data.len() as u64);
     let mut force_refresh = false;
+    let mut cap_retries = 0u8;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
         std::collections::HashSet::new();
@@ -612,6 +752,8 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
         if let Some(rf) = refreshed_fence {
             *fence = rf;
         }
+        let active_cap =
+            ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
         let min_valid_truncate_seq = fence.min_valid_truncate_seq(chunk_idx);
         let res = send_chunk_write(
             router,
@@ -624,6 +766,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
             data,
             attr.truncate_seq,
             min_valid_truncate_seq,
+            active_cap,
         )
         .await;
 
@@ -658,6 +801,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                         offset,
                         data,
                         min_valid_truncate_seq,
+                        active_cap,
                         &mut excluded_chains,
                         &mut seen_uncommitted_targets,
                         false, // already frozen
@@ -687,6 +831,17 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 .await?;
                 continue;
             }
+            Err(e) if is_write_cap_refreshable_error(&e) && cap_retries < 2 => {
+                cap_retries += 1;
+                last_err = e;
+                session.invalidate_write_cap(attr.inode_id);
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
+                force_refresh = true;
+                continue;
+            }
             Err(e @ ZulufsError::NoSpaceSoftWatermark { .. }) => {
                 if !allow_redirect {
                     return Err(e);
@@ -708,6 +863,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                     offset,
                     data,
                     min_valid_truncate_seq,
+                    active_cap,
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
@@ -767,14 +923,25 @@ async fn refresh_after_stale_truncate_seq(
                 fence.pending_zero_offset = None;
                 attr.pending_zero_offset = None;
             }
+            let needs_cap = !session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard())
+                && session
+                    .valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
+                    .is_none();
             if !attr.alloc_map.is_allocated(chunk_idx)
                 || session.exceeds_paid_byte_limit(attr.inode_id, write_end)
+                || needs_cap
             {
                 let sparse = !attr.alloc_map.is_allocated(chunk_idx)
                     && chunk_idx > attr.alloc_map.reserved_upper_bound();
-                let res =
-                    reserve_chunks_v2_or_v1(router, attr.inode_id, chunk_idx, sparse, write_end)
-                        .await?;
+                let res = reserve_chunks_v2_or_v1(
+                    router,
+                    session,
+                    attr.inode_id,
+                    chunk_idx,
+                    sparse,
+                    write_end,
+                )
+                .await?;
                 if !res.alloc_map.is_allocated(chunk_idx) {
                     return Err(ZulufsError::Codec(format!(
                         "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
@@ -821,6 +988,7 @@ async fn send_chunk_write(
     data: &[u8],
     truncate_seq: u32,
     min_valid_truncate_seq: u32,
+    write_cap: Option<WriteCapToken>,
 ) -> Result<StorageWriteChunkResp> {
     let transport = router.transport();
     record_active_peer(head_ep);
@@ -842,17 +1010,13 @@ async fn send_chunk_write(
             inline_data: Some(data.to_vec()),
             rma_window: None,
         };
-        let payload = zulufs_common::encode_compact_bytes(&req)?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageWriteChunk as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let payload = encode_write_payload(write_cap, &req)?;
+        let hdr = write_frame_header(
+            RpcOpCode::StorageWriteChunk,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let resp_bytes = transport.call_rpc(head_ep, hdr, payload).await?;
         return zulufs_common::decode_compact(&resp_bytes);
     }
@@ -863,16 +1027,12 @@ async fn send_chunk_write(
         let mut buf = pool.alloc(HopChannel::ClientHop1, BufClass::for_len(data.len())?)?;
         buf[..data.len()].copy_from_slice(data);
         let frozen = buf.freeze_len(data.len())?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageWriteChunk as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let hdr = write_frame_header(
+            RpcOpCode::StorageWriteChunk,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let (resp_bytes, _owner) = transport
             .call_rpc_with_rma(
                 head_ep,
@@ -895,7 +1055,7 @@ async fn send_chunk_write(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(write_cap, &req)
                 },
             )
             .await?;
@@ -916,16 +1076,12 @@ async fn send_chunk_write(
         let mut buf = pool.alloc(HopChannel::ClientHop1, BufClass::for_len(step)?)?;
         buf[..step].copy_from_slice(slice);
         let frozen = buf.freeze_len(step)?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageStreamSubblock as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let hdr = write_frame_header(
+            RpcOpCode::StorageStreamSubblock,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let (resp_bytes, _owner) = transport
             .call_rpc_with_rma(
                 head_ep,
@@ -948,7 +1104,7 @@ async fn send_chunk_write(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(write_cap, &req)
                 },
             )
             .await?;
@@ -999,6 +1155,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
         .saturating_add(u64::from(offset))
         .saturating_add(data.len() as u64);
     let mut force_refresh = false;
+    let mut cap_retries = 0u8;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
         std::collections::HashSet::new();
@@ -1015,19 +1172,17 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
         if let Some(rf) = refreshed_fence {
             *fence = rf;
         }
+        let active_cap =
+            ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
         let min_seq = fence.min_valid_truncate_seq(chunk_idx);
         record_active_peer(&head_ep);
 
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageWriteChunk as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let hdr = write_frame_header(
+            RpcOpCode::StorageWriteChunk,
+            chain_entry.chain_id,
             chain_entry.chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_entry.chain_id, chain_entry.chain_epoch, false);
+            active_cap.is_some(),
+        );
         let send_res = router
             .transport()
             .call_rpc_with_rma(
@@ -1051,7 +1206,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(active_cap, &req)
                 },
             )
             .await
@@ -1063,6 +1218,16 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
             Ok(resp) => return Ok(resp),
             Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
                 last_err = e;
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
+                force_refresh = true;
+            }
+            Err(e) if is_write_cap_refreshable_error(&e) && cap_retries < 2 => {
+                cap_retries += 1;
+                last_err = e;
+                session.invalidate_write_cap(attr.inode_id);
                 refresh_after_stale_truncate_seq(
                     router, session, attr, fence, chunk_idx, write_end,
                 )
@@ -1087,6 +1252,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                         offset,
                         &data,
                         min_seq,
+                        active_cap,
                         &mut excluded_chains,
                         &mut seen_uncommitted_targets,
                         false, // already frozen
@@ -1128,6 +1294,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                     offset,
                     &data,
                     min_seq,
+                    active_cap,
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
@@ -1186,6 +1353,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
         .saturating_add(u64::from(offset))
         .saturating_add(data.len() as u64);
     let mut force_refresh = false;
+    let mut cap_retries = 0u8;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
         std::collections::HashSet::new();
@@ -1211,6 +1379,8 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
         if let Some(rf) = refreshed_fence {
             *fence = rf;
         }
+        let active_cap =
+            ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
         let min_seq = fence.min_valid_truncate_seq(chunk_idx);
 
         match send_chunk_write_dma(
@@ -1223,6 +1393,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
             data.clone(),
             attr.truncate_seq,
             min_seq,
+            active_cap,
         )
         .await
         {
@@ -1232,6 +1403,16 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
             }
             Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
                 last_err = e;
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
+                force_refresh = true;
+            }
+            Err(e) if is_write_cap_refreshable_error(&e) && cap_retries < 2 => {
+                cap_retries += 1;
+                last_err = e;
+                session.invalidate_write_cap(attr.inode_id);
                 refresh_after_stale_truncate_seq(
                     router, session, attr, fence, chunk_idx, write_end,
                 )
@@ -1254,6 +1435,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                         offset,
                         &bytes,
                         min_seq,
+                        active_cap,
                         &mut excluded_chains,
                         &mut seen_uncommitted_targets,
                         false, // already frozen
@@ -1301,6 +1483,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                     offset,
                     &bytes,
                     min_seq,
+                    active_cap,
                     &mut excluded_chains,
                     &mut seen_uncommitted_targets,
                     true,
@@ -1344,6 +1527,7 @@ async fn send_chunk_write_dma(
     data: ExternalRmaSlice,
     truncate_seq: u32,
     min_valid_truncate_seq: u32,
+    write_cap: Option<WriteCapToken>,
 ) -> Result<StorageWriteChunkResp> {
     let transport = router.transport();
     record_active_peer(head_ep);
@@ -1365,17 +1549,13 @@ async fn send_chunk_write_dma(
             inline_data: Some(inline),
             rma_window: None,
         };
-        let payload = zulufs_common::encode_compact_bytes(&req)?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageWriteChunk as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let payload = encode_write_payload(write_cap, &req)?;
+        let hdr = write_frame_header(
+            RpcOpCode::StorageWriteChunk,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let resp_bytes = transport.call_rpc(head_ep, hdr, payload).await?;
         return zulufs_common::decode_compact(&resp_bytes);
     }
@@ -1383,16 +1563,12 @@ async fn send_chunk_write_dma(
     if data.len() <= SUBBLOCK_SIZE_BYTES {
         let len = data.len() as u32;
         let checksums = compute_wire_write_checksums_external(offset, &data, data.len())?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageWriteChunk as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let hdr = write_frame_header(
+            RpcOpCode::StorageWriteChunk,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let (resp_bytes, _owner) = transport
             .call_rpc_with_rma(
                 head_ep,
@@ -1415,7 +1591,7 @@ async fn send_chunk_write_dma(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(write_cap, &req)
                 },
             )
             .await?;
@@ -1432,16 +1608,12 @@ async fn send_chunk_write_dma(
         let sub = data.subslice(sent, step)?;
         let sub_off = offset + sent as u32;
         let checksums = compute_wire_write_checksums_external(sub_off, &sub, step)?;
-        let hdr = WireFrameHeader::new(
-            RpcOpCode::StorageStreamSubblock as u16,
-            WIRE_FLAG_MUTATING,
-            0,
+        let hdr = write_frame_header(
+            RpcOpCode::StorageStreamSubblock,
+            chain_id,
             chain_epoch,
-            ChunkVersion::ZERO,
-            0,
-            0,
-        )
-        .with_chain_scope(chain_id, chain_epoch, false);
+            write_cap.is_some(),
+        );
         let (resp_bytes, _owner) = transport
             .call_rpc_with_rma(
                 head_ep,
@@ -1464,7 +1636,7 @@ async fn send_chunk_write_dma(
                         inline_data: None,
                         rma_window: Some(desc),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(write_cap, &req)
                 },
             )
             .await?;
@@ -1634,6 +1806,7 @@ async fn execute_server_driven_redirect(
     offset: u32,
     data: &[u8],
     min_valid_truncate_seq: u32,
+    write_cap: Option<WriteCapToken>,
     excluded_chains: &mut Vec<ChainId>,
     seen_uncommitted_targets: &mut std::collections::HashSet<ChainId>,
     do_freeze: bool,
@@ -1686,6 +1859,7 @@ async fn execute_server_driven_redirect(
             first_patch,
             attr.truncate_seq,
             min_valid_truncate_seq,
+            write_cap,
         )
         .await
         {
@@ -1875,19 +2049,16 @@ async fn send_hydrate_redirect(
     patch_data: &[u8],
     truncate_seq: u32,
     min_valid_truncate_seq: u32,
+    write_cap: Option<WriteCapToken>,
 ) -> Result<CraqHydrateRedirectResp> {
     record_active_peer(new_head_ep);
     let checksums = compute_wire_write_checksums(patch_offset, patch_data);
-    let hdr = WireFrameHeader::new(
-        RpcOpCode::CraqHydrateRedirect as u16,
-        WIRE_FLAG_MUTATING,
-        0,
+    let hdr = write_frame_header(
+        RpcOpCode::CraqHydrateRedirect,
+        new_chain_id,
         new_chain_epoch,
-        ChunkVersion::ZERO,
-        0,
-        0,
-    )
-    .with_chain_scope(new_chain_id, new_chain_epoch, false);
+        write_cap.is_some(),
+    );
 
     let resp_bytes = if patch_data.len() <= TINY_KV_MAX_BYTES {
         let req = CraqHydrateRedirectReq {
@@ -1905,7 +2076,7 @@ async fn send_hydrate_redirect(
             inline_data: Some(patch_data.to_vec()),
             rma_window: None,
         };
-        let payload = zulufs_common::encode_compact_bytes(&req)?;
+        let payload = encode_write_payload(write_cap, &req)?;
         router
             .transport()
             .call_rpc(new_head_ep, hdr, payload)
@@ -1937,7 +2108,7 @@ async fn send_hydrate_redirect(
                         inline_data: None,
                         rma_window: Some(win),
                     };
-                    zulufs_common::encode_compact_bytes(&req)
+                    encode_write_payload(write_cap, &req)
                 },
             )
             .await?;
