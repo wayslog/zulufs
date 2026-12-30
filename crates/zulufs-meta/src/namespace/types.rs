@@ -664,6 +664,7 @@ pub enum NamespaceCmd {
     ClearLinkIntent {
         intent_id: u64,
         stage_rollback_outbox: bool,
+        required_fenced_shards: Option<Vec<HomeShardId>>,
     },
     /// Purges residual remote `Quota Grant` keys (`b"KQ/"`, `b"KG/"`, `b"KR/"`) and detaches
     /// orphaned `quota_root_ino` references when `quota_root_ino` was already deleted on home.
@@ -684,4 +685,9 @@ pub enum NamespaceCmd {
     DirRenameLock(DirRenameLockReq),
     /// Natively idempotent confirmation lifting `installing_subrange` for a committed partition (`0x033F`).
     ConfirmPartitionSplit(zulufs_common::ConfirmPartitionSplitReq),
+    /// Conditionally extends a live, unexpired `LinkIntentRecord` with a rerouted destination shard.
+    UpdateLinkIntentDst {
+        intent_id: u64,
+        dst_partition_shard: HomeShardId,
+    },
 }

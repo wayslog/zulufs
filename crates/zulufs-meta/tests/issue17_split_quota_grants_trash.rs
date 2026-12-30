@@ -7372,6 +7372,7 @@ async fn pending_outbox_rollback_increment_nlink_clamps_sender_watermark_and_app
             payload: zulufs_common::encode_compact(&NamespaceCmd::ClearLinkIntent {
                 intent_id: (1u64 << 47) | 500,
                 stage_rollback_outbox: true,
+                required_fenced_shards: None,
             })
             .unwrap(),
         })
@@ -21741,4 +21742,543 @@ async fn quota_pressure_rejects_impossible_expansion_without_trash_scan_and_boun
     proxy_tcp.shutdown();
     srv_s1.shutdown().await;
     srv_s0.shutdown().await;
+}
+
+/// Regression test for Cycle 4 Codex Code Review findings:
+/// 1. `PRRT_kwDOWc4Yj87KWnEV` (P2): Delayed `RecallQuotaGrant` for an evicted `grant_id <=
+///    evicted_grant_watermark` must NOT refund missing `b"KG/"` records or pin into `pending_ack_recalls`.
+/// 2. `PRRT_kwDOWc4Yj87KWnEc` (P1): Disjoint `InstallPartitionEntries` onto a home shard with a
+///    finalized-but-unconfirmed `installing_subrange` must still return `Busy` even after
+///    `installing_expires_ms` elapses, until `ConfirmPartitionSplit` clears the old fence.
+/// 3. `PRRT_kwDOWc4Yj87KWnEf` (P1): `UpdateLinkIntentDst` rejects expired/cleared intents without
+///    resurrecting `b"ML/"`, and `ClearLinkIntent` with `required_fenced_shards` rejects rollback
+///    if the destination set grew during sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle4_evicted_grant_recall_disjoint_unconfirmed_fence_and_link_intent_reroute_fencing() {
+    use zulufs_common::{
+        AcquireQuotaGrantResp, ConfirmPartitionSplitReq, DirectoryPartitionRange,
+        InstallPartitionEntriesReq, RecallQuotaGrantReq, RecallQuotaGrantResp,
+        UnconfirmedGrantSpec,
+    };
+    use zulufs_meta::namespace::types::{
+        LinkIntentRecord, PREFIX_DIR_META, PREFIX_LINK_INTENT, QuotaGrantRecord, encode_ino_key,
+        encode_ino_key3, encode_u64_key3,
+    };
+
+    let srv = start_sharded_meta(&[0, 1, 2], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    // -------------------------------------------------------------------------
+    // Part A: Evicted grant ID <= evicted_grant_watermark is never refunded
+    // -------------------------------------------------------------------------
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c4_evicted_grant".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 1_000_000,
+        max_inodes: 10_000,
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qdir,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    let base_gid = (1u64 << 47) | 500;
+    let g1_id = base_gid;
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                resp: AcquireQuotaGrantResp {
+                    grant_id: g1_id,
+                    quota_root_ino: qdir,
+                    quota_epoch: 1,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    granted_bytes: 10_000,
+                    granted_inodes: 1,
+                },
+                confirmed_grant_ids: Vec::new(),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    let r1_id = (1u64 << 47) | 9_001;
+    let r1_ack_id = (1u64 << 47) | 9_002;
+    let _ = s1
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_010,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r1_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 1,
+                    keep_max_bytes: 0,
+                    keep_max_inodes: 0,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: vec![UnconfirmedGrantSpec {
+                        grant_id: g1_id,
+                        granted_bytes: 10_000,
+                        granted_inodes: 1,
+                    }],
+                    acked_recall_ids: Vec::new(),
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let _ = s1
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_020,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r1_ack_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 1,
+                    keep_max_bytes: 0,
+                    keep_max_inodes: 0,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: Vec::new(),
+                    acked_recall_ids: vec![r1_id],
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    for i in 1..=265u64 {
+        let gid = base_gid + i;
+        s1.raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1_100 + i,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                    resp: AcquireQuotaGrantResp {
+                        grant_id: gid,
+                        quota_root_ino: qdir,
+                        quota_epoch: 1,
+                        has_quota: true,
+                        max_bytes_unlimited: false,
+                        max_inodes_unlimited: false,
+                        granted_bytes: 10,
+                        granted_inodes: 1,
+                    },
+                    confirmed_grant_ids: vec![gid - 1],
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    let kq_key = encode_ino_key3(b"KQ/", qdir);
+    let kq_ev: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(kq_ev.evicted_grant_watermark >= g1_id);
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"KG/", g1_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let replay_raw = s1
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 2_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecallQuotaGrant(
+                RecallQuotaGrantReq {
+                    recall_id: r1_id,
+                    quota_root_ino: qdir,
+                    expected_quota_epoch: 1,
+                    keep_max_bytes: u64::MAX,
+                    keep_max_inodes: u64::MAX,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    unconfirmed_grants: vec![UnconfirmedGrantSpec {
+                        grant_id: g1_id,
+                        granted_bytes: 10_000,
+                        granted_inodes: 1,
+                    }],
+                    acked_recall_ids: vec![r1_ack_id],
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap()
+        .data;
+    let replay_resp: RecallQuotaGrantResp = match replay_raw {
+        zulufs_meta::MetaRaftResponse::Ok(b) => zulufs_common::decode_compact(&b).unwrap(),
+        other => panic!("unexpected replay response: {other:?}"),
+    };
+    assert_eq!(replay_resp.recalled_bytes, 0);
+    assert_eq!(replay_resp.recalled_inodes, 0);
+    assert!(replay_resp.pending_recalls.is_empty());
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"KG/", g1_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "evicted grant_id must not be resurrected as [3u8]"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part B: Finalized-but-unconfirmed installing_subrange stays fenced on
+    //         disjoint installations even after installing_expires_ms elapses
+    // -------------------------------------------------------------------------
+    let pdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c4_disjoint_fence".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: pdir,
+        shard_ids: vec![
+            HomeShardId(0),
+            HomeShardId(1),
+            HomeShardId(2),
+            HomeShardId(0),
+        ],
+    })
+    .await
+    .unwrap();
+    let d_key = encode_ino_key(PREFIX_DIR_META.try_into().unwrap(), pdir);
+    let dm0_init: zulufs_common::DirMeta = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &d_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let p_s1 = dm0_init
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(1))
+        .copied()
+        .expect("s1 partition");
+    let p_s2 = dm0_init
+        .partitions
+        .iter()
+        .find(|p| p.owner_shard == HomeShardId(2))
+        .copied()
+        .expect("s2 partition");
+    let sub_from_s1 = DirectoryPartitionRange::new(
+        p_s1.start_hash,
+        p_s1.start_hash + (p_s1.end_hash - p_s1.start_hash) / 2,
+        HomeShardId(0),
+        p_s1.partition_epoch + 1,
+    )
+    .unwrap();
+    let sub_from_s2 = DirectoryPartitionRange::new(
+        p_s2.start_hash,
+        p_s2.start_hash + (p_s2.end_hash - p_s2.start_hash) / 2,
+        HomeShardId(0),
+        p_s2.partition_epoch + 1,
+    )
+    .unwrap();
+    assert!(sub_from_s1.end_hash < sub_from_s2.start_hash);
+
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: pdir,
+        parent_ino: InodeId::ROOT,
+        partition: sub_from_s1,
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+
+    // Backdate installing_expires_ms = 1 on home s0.
+    let mut dm0_exp: zulufs_common::DirMeta = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &d_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dm0_exp.installing_subrange,
+        Some((sub_from_s1.start_hash, sub_from_s1.end_hash))
+    );
+    dm0_exp.installing_expires_ms = 1;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &d_key,
+            &zulufs_common::encode_compact(&dm0_exp).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let disjoint_err = s0
+        .install_partition_entries(InstallPartitionEntriesReq {
+            dir_ino: pdir,
+            parent_ino: InodeId::ROOT,
+            partition: sub_from_s2,
+            quota_root_ino: None,
+            entries: Vec::new(),
+            append_batch: false,
+            final_batch: true,
+        })
+        .await
+        .expect_err("disjoint install must stay Busy while old finalized fence is unconfirmed");
+    assert!(matches!(disjoint_err, ZulufsError::Busy(_)));
+    let dm0_after_reject: zulufs_common::DirMeta = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &d_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dm0_after_reject.installing_subrange,
+        Some((sub_from_s1.start_hash, sub_from_s1.end_hash))
+    );
+
+    s0.confirm_partition_split(ConfirmPartitionSplitReq {
+        dir_ino: pdir,
+        partition: sub_from_s1,
+    })
+    .await
+    .unwrap();
+    s0.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: pdir,
+        parent_ino: InodeId::ROOT,
+        partition: sub_from_s2,
+        quota_root_ino: None,
+        entries: Vec::new(),
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .expect("disjoint install must succeed after ConfirmPartitionSplit clears old fence");
+
+    // -------------------------------------------------------------------------
+    // Part C: Conditional UpdateLinkIntentDst and ClearLinkIntent fencing
+    // -------------------------------------------------------------------------
+    let exp_intent_id = (1u64 << 47) | 99_001;
+    let dummy_ino = InodeId::from_raw(42);
+    let r = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecordLinkIntent(
+                LinkIntentRecord {
+                    intent_id: exp_intent_id,
+                    inc_op_id: (1u64 << 47) | 99_002,
+                    dec_op_id: (1u64 << 47) | 99_003,
+                    inode_id: dummy_ino,
+                    quota_root_ino: None,
+                    new_parent: InodeId::ROOT,
+                    new_name: "exp_hl".into(),
+                    dst_partition_shard: HomeShardId(1),
+                    tried_dst_shards: vec![HomeShardId(1)],
+                    expires_at_ms: 1,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r.data, zulufs_meta::MetaRaftResponse::Ok(_)));
+    let exp_upd = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 2_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::UpdateLinkIntentDst {
+                intent_id: exp_intent_id,
+                dst_partition_shard: HomeShardId(2),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(exp_upd.data, zulufs_meta::MetaRaftResponse::Err(ref e) if format!("{e:?}").contains("expired")),
+        "expected expired error, got {:?}",
+        exp_upd.data
+    );
+
+    let live_intent_id = (1u64 << 47) | 99_010;
+    let r2 = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RecordLinkIntent(
+                LinkIntentRecord {
+                    intent_id: live_intent_id,
+                    inc_op_id: (1u64 << 47) | 99_011,
+                    dec_op_id: (1u64 << 47) | 99_012,
+                    inode_id: dummy_ino,
+                    quota_root_ino: None,
+                    new_parent: InodeId::ROOT,
+                    new_name: "live_hl".into(),
+                    dst_partition_shard: HomeShardId(1),
+                    tried_dst_shards: vec![HomeShardId(1)],
+                    expires_at_ms: 10_000,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(r2.data, zulufs_meta::MetaRaftResponse::Ok(_)));
+    let upd_ok = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 2_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::UpdateLinkIntentDst {
+                intent_id: live_intent_id,
+                dst_partition_shard: HomeShardId(2),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(upd_ok.data, zulufs_meta::MetaRaftResponse::Ok(_)));
+
+    // Sweeper holding only `[Shard 1]` MUST fail to clear after reroute added `Shard 2`.
+    let partial_clear = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 12_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ClearLinkIntent {
+                intent_id: live_intent_id,
+                stage_rollback_outbox: true,
+                required_fenced_shards: Some(vec![HomeShardId(1)]),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(partial_clear.data, zulufs_meta::MetaRaftResponse::Err(_)),
+        "expected partial ClearLinkIntent rejection, got {:?}",
+        partial_clear.data
+    );
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_u64_key3(PREFIX_LINK_INTENT.try_into().unwrap(), live_intent_id)
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "partial ClearLinkIntent must retain b\"ML/\" intent"
+    );
+
+    // Sweeper fencing `[Shard 1, Shard 2]` clears `b"ML/"` and stages RollbackIncrementNlink.
+    let full_clear = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 12_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ClearLinkIntent {
+                intent_id: live_intent_id,
+                stage_rollback_outbox: true,
+                required_fenced_shards: Some(vec![HomeShardId(1), HomeShardId(2)]),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        full_clear.data,
+        zulufs_meta::MetaRaftResponse::Ok(_)
+    ));
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_u64_key3(PREFIX_LINK_INTENT.try_into().unwrap(), live_intent_id)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !s0.kv()
+            .scan_prefix(s0.cfs().state_cf, b"U/")
+            .await
+            .unwrap()
+            .is_empty(),
+        "fenced ClearLinkIntent must stage RollbackIncrementNlink into b\"U/\""
+    );
+
+    // Subsequent UpdateLinkIntentDst after ClearLinkIntent must fail and never resurrect `b"ML/"`.
+    let post_clear_upd = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 12_100,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::UpdateLinkIntentDst {
+                intent_id: live_intent_id,
+                dst_partition_shard: HomeShardId(0),
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(post_clear_upd.data, zulufs_meta::MetaRaftResponse::Err(_)),
+        "expected UpdateLinkIntentDst after clear to fail, got {:?}",
+        post_clear_upd.data
+    );
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_u64_key3(PREFIX_LINK_INTENT.try_into().unwrap(), live_intent_id)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    srv.shutdown().await;
 }

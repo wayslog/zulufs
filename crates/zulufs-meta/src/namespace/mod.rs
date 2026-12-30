@@ -3198,17 +3198,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .shard_for_hash16(dst_h16)
                         .unwrap_or(req.new_parent.home_shard());
                     if !recorded_dst_shards.contains(&cur_dst_shard) {
-                        recorded_dst_shards.push(cur_dst_shard);
-                        let mut updated_intent = link_intent.clone();
-                        updated_intent.dst_partition_shard = cur_dst_shard;
-                        updated_intent.tried_dst_shards = recorded_dst_shards.clone();
                         if let Err(rec_err) = self
-                            .propose_internal(NamespaceCmd::RecordLinkIntent(updated_intent))
+                            .propose_internal(NamespaceCmd::UpdateLinkIntentDst {
+                                intent_id,
+                                dst_partition_shard: cur_dst_shard,
+                            })
                             .await
                         {
                             ins_res = Err(rec_err);
                             break;
                         }
+                        recorded_dst_shards.push(cur_dst_shard);
                     }
                 }
             }
@@ -3311,6 +3311,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .propose_internal(NamespaceCmd::ClearLinkIntent {
                             intent_id,
                             stage_rollback_outbox: false,
+                            required_fenced_shards: None,
                         })
                         .await;
                 }
@@ -3337,6 +3338,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .propose_internal(NamespaceCmd::ClearLinkIntent {
                 intent_id,
                 stage_rollback_outbox: false,
+                required_fenced_shards: None,
             })
             .await;
 
@@ -3410,6 +3412,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .propose_internal(NamespaceCmd::ClearLinkIntent {
                     intent_id,
                     stage_rollback_outbox: !rb_ok,
+                    required_fenced_shards: None,
                 })
                 .await;
             if !rb_ok {
@@ -7799,6 +7802,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
                 let mut already_committed = false;
                 let mut all_fenced = true;
+                let mut fenced_shards: Vec<zulufs_common::HomeShardId> = Vec::new();
                 for dsh in shards_to_fence {
                     let abort_req = zulufs_common::CrossShardRenameCommitReq {
                         action: zulufs_common::CrossShardRenameAction::AbortLink {
@@ -7824,7 +7828,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             already_committed = true;
                             break;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            fenced_shards.push(dsh);
+                        }
                         Err(_) => {
                             all_fenced = false;
                         }
@@ -7835,6 +7841,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .propose_internal(NamespaceCmd::ClearLinkIntent {
                             intent_id: intent.intent_id,
                             stage_rollback_outbox: false,
+                            required_fenced_shards: None,
                         })
                         .await;
                     swept += 1;
@@ -7843,6 +7850,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .propose_internal(NamespaceCmd::ClearLinkIntent {
                             intent_id: intent.intent_id,
                             stage_rollback_outbox: true,
+                            required_fenced_shards: Some(fenced_shards),
                         })
                         .await
                         .is_ok()

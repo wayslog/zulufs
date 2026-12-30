@@ -1282,17 +1282,70 @@ impl NamespaceFsm {
                 zulufs_common::encode_compact(&(start, counters.next_saga_seq))
             }
             NamespaceCmd::RecordLinkIntent(rec) => {
+                let key = encode_u64_key3(b"ML/", rec.intent_id);
+                if let Some(existing) = kv.get(cfs.state_cf, &key).await? {
+                    if zulufs_common::decode_compact::<LinkIntentRecord>(&existing)
+                        .ok()
+                        .as_ref()
+                        == Some(&rec)
+                    {
+                        return Ok(Vec::new());
+                    }
+                    return Err(ZulufsError::Busy("link intent already exists".into()));
+                }
                 let raw = zulufs_common::encode_compact(&rec)?;
-                batch.put(cfs.state_cf, &encode_u64_key3(b"ML/", rec.intent_id), &raw);
+                batch.put(cfs.state_cf, &key, &raw);
+                Ok(Vec::new())
+            }
+            NamespaceCmd::UpdateLinkIntentDst {
+                intent_id,
+                dst_partition_shard,
+            } => {
+                let key = encode_u64_key3(b"ML/", intent_id);
+                let Some(raw) = kv.get(cfs.state_cf, &key).await? else {
+                    return Err(ZulufsError::Busy(
+                        "link intent already cleared or expired".into(),
+                    ));
+                };
+                let mut rec: LinkIntentRecord = zulufs_common::decode_compact(&raw)?;
+                if ts_ms >= rec.expires_at_ms {
+                    return Err(ZulufsError::Busy(
+                        "link intent lease expired before destination reroute".into(),
+                    ));
+                }
+                rec.dst_partition_shard = dst_partition_shard;
+                if !rec.tried_dst_shards.contains(&dst_partition_shard) {
+                    rec.tried_dst_shards.push(dst_partition_shard);
+                }
+                let updated = zulufs_common::encode_compact(&rec)?;
+                batch.put(cfs.state_cf, &key, &updated);
                 Ok(Vec::new())
             }
             NamespaceCmd::ClearLinkIntent {
                 intent_id,
                 stage_rollback_outbox,
+                required_fenced_shards,
             } => {
                 let key = encode_u64_key3(b"ML/", intent_id);
+                let existing = kv.get(cfs.state_cf, &key).await?;
+                if let Some(ref fenced) = required_fenced_shards {
+                    let Some(ref raw) = existing else {
+                        return Ok(Vec::new());
+                    };
+                    let rec: LinkIntentRecord = zulufs_common::decode_compact(raw)?;
+                    if ts_ms < rec.expires_at_ms {
+                        return Err(ZulufsError::Busy("link intent not yet expired".into()));
+                    }
+                    if !fenced.contains(&rec.dst_partition_shard)
+                        || !rec.tried_dst_shards.iter().all(|sh| fenced.contains(sh))
+                    {
+                        return Err(ZulufsError::Busy(
+                            "link intent destination set grew during sweep".into(),
+                        ));
+                    }
+                }
                 if stage_rollback_outbox
-                    && let Some(raw) = kv.get(cfs.state_cf, &key).await?
+                    && let Some(raw) = existing
                     && let Ok(rec) = zulufs_common::decode_compact::<LinkIntentRecord>(&raw)
                 {
                     let mut counters = self.load_counters(kv, cfs).await?;

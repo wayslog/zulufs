@@ -1386,29 +1386,35 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
     //                double-refunding after `> 256` subsequent grants!).
     //    - `[3u8]` = already refunded in an earlier `RecallQuotaGrant` (never double-refund; pin
     //                in `pending_ack_recalls` until root confirms receipt!).
-    //    - `None` or `[2u8]` = uninstalled or stale-epoch rejected; transition to `[3u8]` and
-    //      refund once in this recall's persisted `PendingRecalledDelta`!
+    //    - `None` with `grant_id <= evicted_grant_watermark` = already evicted from the bounded
+    //                `b"KG/"` window (never interpret as uninstalled/refundable, matching
+    //                `apply_install_quota_grant`!).
+    //    - `None` (above watermark) or `[2u8]` = uninstalled or stale-epoch rejected; transition
+    //                to `[3u8]` and refund once in this recall's persisted `PendingRecalledDelta`!
     for spec in &req.unconfirmed_grants {
         let gkey = encode_u64_key3(b"KG/", spec.grant_id);
         let state = kv.get(cfs.state_cf, &gkey).await?;
-        let installed_or_already_refunded = state
-            .as_ref()
-            .is_some_and(|v| matches!(v.as_ref(), [1u8] | [3u8]));
+        let evicted_grant = state.is_none() && spec.grant_id <= grant.evicted_grant_watermark;
+        let installed_or_already_refunded = evicted_grant
+            || state
+                .as_ref()
+                .is_some_and(|v| matches!(v.as_ref(), [1u8] | [3u8]));
         if !installed_or_already_refunded {
             batch.put(cfs.state_cf, &gkey, &[3u8]);
             recalled_bytes = recalled_bytes.saturating_add(spec.granted_bytes);
             recalled_inodes = recalled_inodes.saturating_add(spec.granted_inodes);
             refunded_grant_ids.push(spec.grant_id);
             _grant_dirty = true;
-        } else if !grant
-            .pending_ack_recalls
-            .values()
-            .any(|d| d.refunded_grant_ids.contains(&spec.grant_id))
+        } else if !evicted_grant
+            && !grant
+                .pending_ack_recalls
+                .values()
+                .any(|d| d.refunded_grant_ids.contains(&spec.grant_id))
         {
             refunded_grant_ids.push(spec.grant_id);
             _grant_dirty = true;
         }
-        if state.is_some() || !installed_or_already_refunded {
+        if !evicted_grant && (state.is_some() || !installed_or_already_refunded) {
             _grant_dirty |= track_grant_dedup_id(&mut grant, spec.grant_id);
         }
         let prev_len = grant.pending_confirm_grant_ids.len();

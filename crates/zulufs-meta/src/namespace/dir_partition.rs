@@ -619,19 +619,28 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
     // 3. Reject disjoint concurrent multi-page staging or active `installing_subrange` fences on
     //    the same `dest_shard` with `Busy` so `dm.staging_partition` / `dm.installing_subrange`
     //    are never clobbered mid-transfer!
-    if ts_ms < dm.installing_expires_ms {
-        let disjoint_active_staging = dm
+    let disjoint_active_staging = ts_ms < dm.installing_expires_ms
+        && dm
             .staging_partition
             .is_some_and(|sp| sp.end_hash < ns || sp.start_hash > ne);
-        let disjoint_active_installing = dm
-            .installing_subrange
-            .is_some_and(|(is, ie)| ie < ns || is > ne);
-        if disjoint_active_staging || disjoint_active_installing {
-            return Err(ZulufsError::Busy(
-                "another disjoint partition split installation is active on destination shard"
-                    .into(),
-            ));
+    let disjoint_unconfirmed_installing = dm.installing_subrange.is_some_and(|(is, ie)| {
+        if !(ie < ns || is > ne) {
+            return false;
         }
+        let purely_expired_staging = ts_ms >= dm.installing_expires_ms
+            && dm
+                .staging_partition
+                .is_some_and(|sp| sp.start_hash == is && sp.end_hash == ie)
+            && !dm
+                .partitions
+                .iter()
+                .any(|p| p.owner_shard == self_shard && p.start_hash <= ie && p.end_hash >= is);
+        !purely_expired_staging
+    });
+    if disjoint_active_staging || disjoint_unconfirmed_installing {
+        return Err(ZulufsError::Busy(
+            "another disjoint partition split installation is active on destination shard".into(),
+        ));
     }
 
     // 4. Consume `b"DQ/{dir_ino}"` now that this installation is accepted, and clean up residual
