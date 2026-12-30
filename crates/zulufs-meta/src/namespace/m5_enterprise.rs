@@ -698,13 +698,18 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
     min_write_end: u64,
     required_chunks: u32,
     preferred_extra_bytes: u64,
+    require_positive_delta: bool,
 ) -> Result<Option<(u64, u32)>> {
     let Some(qroot) = quota_root_ino else {
         return Ok(None);
     };
     let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
     let paid = attr_size.saturating_add(cur_qr);
-    let min_req = min_write_end.saturating_sub(paid).max(1);
+    let min_req = if require_positive_delta {
+        min_write_end.saturating_sub(paid).max(1)
+    } else {
+        min_write_end.saturating_sub(paid)
+    };
 
     if qroot.home_shard() == fsm.config().home_shard {
         if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.quotas.entry(qroot) {
@@ -748,6 +753,9 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
     }
     let grant = quota_cache.grants.get(&qroot).expect("inserted");
     if !grant.initialized {
+        if min_req == 0 {
+            return Ok(None);
+        }
         return Err(ZulufsError::QuotaExceeded(
             encode_quota_grant_needed_with_preferred(
                 qroot,
@@ -816,6 +824,77 @@ pub(crate) async fn commit_chunk_reservation_charge_cached<K: KvEngine>(
     let next_qr = cur_qr.saturating_add(charge);
     stage_inode_quota_reserved_bytes(cfs, batch, ino, next_qr);
     Ok(next_qr)
+}
+
+/// Best-effort reserves any immediately available quota headroom for an already-allocated chunk
+/// tail on `OpenWrite(trunc=false, expected_size=None)` without rejecting full-quota opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_reserve_chunk_tail_headroom_cached<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    quota_cache: &mut QuotaBatchCache,
+    quota_root_ino: Option<InodeId>,
+    ino: InodeId,
+    alloc_map: &zulufs_common::ChunkAllocMap,
+    attr_size: u64,
+    cur_qr: u64,
+) -> Result<u64> {
+    let Some(qroot) = quota_root_ino else {
+        return Ok(cur_qr);
+    };
+    let rem = if qroot.home_shard() == fsm.config().home_shard {
+        if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.quotas.entry(qroot) {
+            let loaded = load_dir_quota(kv, cfs, qroot).await?;
+            if let Some(ref q) = loaded {
+                quota_cache
+                    .initial_home_used
+                    .insert(qroot, (q.used_bytes, q.used_inodes));
+            }
+            e.insert(loaded);
+        }
+        match quota_cache.quotas.get(&qroot).and_then(Option::as_ref) {
+            Some(q) if q.max_bytes > 0 => q.max_bytes.saturating_sub(q.used_bytes),
+            _ => 0,
+        }
+    } else {
+        if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.grants.entry(qroot) {
+            let loaded = load_quota_grant(kv, cfs, qroot).await?;
+            let init_avail = if loaded.initialized {
+                (loaded.avail_bytes, loaded.avail_inodes)
+            } else {
+                (0, 0)
+            };
+            quota_cache.initial_grant_avail.insert(qroot, init_avail);
+            e.insert(loaded);
+        }
+        let grant = quota_cache.grants.get(&qroot).expect("inserted");
+        if grant.initialized && !grant.unquoted && !grant.max_bytes_unlimited {
+            grant.avail_bytes
+        } else {
+            0
+        }
+    };
+    if rem == 0 {
+        return Ok(cur_qr);
+    }
+    commit_chunk_reservation_charge_cached(
+        fsm,
+        kv,
+        cfs,
+        batch,
+        counters,
+        quota_cache,
+        Some(qroot),
+        ino,
+        alloc_map,
+        attr_size,
+        cur_qr,
+        rem,
+    )
+    .await
 }
 
 /// Checks & charges `(delta_bytes, delta_inodes)` against `quota_root_ino` locally (home `DirQuota`

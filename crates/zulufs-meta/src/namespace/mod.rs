@@ -6170,7 +6170,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     async fn topup_chunk_reservation_headroom(&self, cmd: &NamespaceCmd) {
         let self_shard = self.fsm.config().home_shard;
-        let target: Option<(InodeId, u64)> = match cmd {
+        let target: Option<(InodeId, u64, bool)> = match cmd {
             NamespaceCmd::Create(req) => {
                 if let Some(sz) = req.expected_size
                     && sz > 0
@@ -6183,7 +6183,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 {
                     let desired =
                         u64::from(chunks).saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64);
-                    Some((qroot, desired))
+                    Some((qroot, desired, false))
                 } else {
                     None
                 }
@@ -6232,21 +6232,37 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     } else {
                         attr.alloc_map.reserved_upper_bound()
                     };
-                    let desired = if let Some(need) = expected_chunks
+                    let explicit_growth = expected_size.is_some_and(|sz| sz > base_sz);
+                    let (desired, allow_from_zero) = if let Some(need) = expected_chunks
                         && need > base_upper
                         && matches!(attr.alloc_map, zulufs_common::ChunkAllocMap::Dense { .. })
                     {
-                        u64::from(need)
-                            .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
-                            .saturating_sub(base_sz)
-                            .saturating_sub(cur_qr)
+                        (
+                            u64::from(need)
+                                .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+                                .saturating_sub(base_sz)
+                                .saturating_sub(cur_qr),
+                            false,
+                        )
+                    } else if explicit_growth {
+                        (
+                            m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, base_sz)
+                                .saturating_sub(cur_qr),
+                            false,
+                        )
                     } else if !*trunc && open_st.total_writer_handles() == 0 {
-                        m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, attr.size)
-                            .saturating_sub(cur_qr)
+                        (
+                            m5_enterprise::inode_max_writable_tail_bytes(
+                                &attr.alloc_map,
+                                attr.size,
+                            )
+                            .saturating_sub(cur_qr),
+                            true,
+                        )
                     } else {
-                        0
+                        (0, false)
                     };
-                    Some((qroot, desired))
+                    Some((qroot, desired, allow_from_zero))
                 } else {
                     None
                 }
@@ -6273,7 +6289,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     } else {
                         tail.saturating_sub(cur_qr)
                     };
-                    Some((qroot, desired))
+                    Some((qroot, desired, false))
                 } else {
                     None
                 }
@@ -6286,7 +6302,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     && let Some(qroot) = attr.quota_root_ino
                     && !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
                 {
-                    Some((qroot, zulufs_common::CHUNK_SIZE_BYTES as u64))
+                    Some((qroot, zulufs_common::CHUNK_SIZE_BYTES as u64, false))
                 } else {
                     None
                 }
@@ -6337,7 +6353,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             &src_attr.alloc_map,
                             src_attr.size,
                         );
-                        Some((dst_qr, desired))
+                        Some((dst_qr, desired, false))
                     } else {
                         None
                     }
@@ -6347,7 +6363,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
             _ => None,
         };
-        let Some((qroot, desired_bytes)) = target else {
+        let Some((qroot, desired_bytes, allow_from_zero)) = target else {
             return;
         };
         if desired_bytes == 0 {
@@ -6356,15 +6372,24 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if qroot.home_shard() != self_shard {
             if let Ok(cur) =
                 m5_enterprise::load_quota_grant(self.kv.as_ref(), self.cfs, qroot).await
-                && cur.initialized
-                && !cur.unquoted
-                && !cur.max_bytes_unlimited
-                && cur.avail_bytes > 0
-                && cur.avail_bytes < desired_bytes
+                && ((!cur.initialized && allow_from_zero)
+                    || (cur.initialized
+                        && !cur.unquoted
+                        && !cur.max_bytes_unlimited
+                        && (allow_from_zero || cur.avail_bytes > 0)
+                        && cur.avail_bytes < desired_bytes))
             {
-                let _ = self
-                    .acquire_remote_quota_grant(qroot, 0, 0, desired_bytes, cmd)
+                if allow_from_zero {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.acquire_remote_quota_grant(qroot, 0, 0, desired_bytes, cmd),
+                    )
                     .await;
+                } else {
+                    let _ = self
+                        .acquire_remote_quota_grant(qroot, 0, 0, desired_bytes, cmd)
+                        .await;
+                }
             }
         } else if let Ok(Some(q)) =
             m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await

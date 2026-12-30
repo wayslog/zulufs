@@ -30552,7 +30552,7 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
         })
         .await
         .unwrap();
-    let o2_err = s0
+    let o2 = s0
         .open_file(OpenFileReq {
             inode_id: r4[2].inode_id,
             session_id: 1604,
@@ -30563,8 +30563,7 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
             expected_size: None,
         })
         .await
-        .unwrap_err();
-    assert_eq!(o2_err.posix_error_kind(), PosixErrorKind::Edquot);
+        .expect("full-quota reopen without expected_size must succeed for quota-neutral overwrite");
     assert_eq!(
         s0.get_dir_quota(GetDirQuotaReq { dir_ino: q4 })
             .await
@@ -30574,7 +30573,37 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
             .used_bytes,
         2 * chunk_b
     );
-    for (hid, resp) in [(10u64, o0), (11u64, o1)] {
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &zulufs_meta::namespace::types::encode_ino_key3(b"KB/", r4[2].inode_id),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "r4[2] must have zero reserved quota bytes when opened at full quota"
+    );
+    let r2_err = s0
+        .reserve_chunks(ReserveChunksReq {
+            inode_id: r4[2].inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(r2_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let b2_err = s0
+        .commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: r4[2].inode_id,
+            session_id: 1604,
+            min_size: 2,
+            observed_truncate_seq: o2.attr.truncate_seq,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(b2_err.posix_error_kind(), PosixErrorKind::Edquot);
+    for (hid, resp) in [(10u64, o0), (11u64, o1), (12u64, o2)] {
         s0.close_file(CloseFileReq {
             inode_id: resp.attr.inode_id,
             session_id: 1604,
@@ -31531,6 +31560,401 @@ async fn cycle17_unresolved_trash_quota_reconciliation_and_heartbeat_writer_owne
         .size,
         8_192
     );
+
+    srv.shutdown().await;
+}
+
+/// Cycle 18 (`PRRT_kwDOWc4Yj87Kh72R`): reopening an existing chunk-allocated file for write without
+/// `expected_size` under a full byte quota must succeed with zero extra reservation so
+/// quota-neutral overwrites work, while growth via `ReserveChunks`, `CommitWriteBarrier`, or
+/// explicit `OpenWrite(expected_size > size)` strictly enforces `EDQUOT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle18_full_quota_write_open_allows_overwrite_and_blocks_growth() {
+    use zulufs_common::{
+        CloseFileReq, CommitWriteBarrierReq, CreateReq, GetDirQuotaReq, GetattrReq, HomeShardId,
+        InodeId, MkdirReq, OpenFileReq, PlacementRegisterShardReq, PosixErrorKind, PreShardDirReq,
+        ReserveChunksReq, SetDirQuotaReq,
+    };
+    use zulufs_meta::namespace::types::encode_ino_key3;
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let kib = 1024u64;
+
+    // --- 1. Home shard: 96 KiB / 96 KiB full quota ---
+    let q_home = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c18_home_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_home,
+        max_bytes: 96 * kib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f_home = s0
+        .create(CreateReq {
+            parent: q_home,
+            name: "full.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1800,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f_home.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        min_size: 96 * kib,
+        observed_truncate_seq: f_home.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        handle_id: 1,
+        write: true,
+        final_size: Some(96 * kib),
+        observed_truncate_seq: f_home.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_home })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        96 * kib
+    );
+
+    // Explicit growth on open MUST fail EDQUOT even within already-allocated chunk 0.
+    let exp_err = s0
+        .open_file(OpenFileReq {
+            inode_id: f_home.inode_id,
+            session_id: 1800,
+            handle_id: 2,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: Some(128 * kib),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(exp_err.posix_error_kind(), PosixErrorKind::Edquot);
+
+    // Reopen without expected_size MUST succeed with zero KB/ reservation.
+    let reopen = s0
+        .open_file(OpenFileReq {
+            inode_id: f_home.inode_id,
+            session_id: 1800,
+            handle_id: 3,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .expect("reopen at full quota must succeed for overwrite");
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f_home.inode_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Quota-neutral barrier at current size succeeds.
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        min_size: 96 * kib,
+        observed_truncate_seq: reopen.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    // Growth via ReserveChunks or CommitWriteBarrier fails EDQUOT.
+    assert_eq!(
+        s0.reserve_chunks(ReserveChunksReq {
+            inode_id: f_home.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(
+        s0.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: f_home.inode_id,
+            session_id: 1800,
+            min_size: 96 * kib + 1,
+            observed_truncate_seq: reopen.attr.truncate_seq,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        handle_id: 3,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: reopen.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // --- 2. Partial headroom: raise quota to 128 KiB -> reopen reserves 32 KiB ---
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_home,
+        max_bytes: 128 * kib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let reopen_part = s0
+        .open_file(OpenFileReq {
+            inode_id: f_home.inode_id,
+            session_id: 1800,
+            handle_id: 4,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_home })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        128 * kib
+    );
+    // ReserveChunks(0) preserves already-paid 32 KiB headroom without false EDQUOT.
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f_home.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .expect("ReserveChunks(0) must succeed when cur_qr covers growth headroom");
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        min_size: 112 * kib,
+        observed_truncate_seq: reopen_part.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.commit_write_barrier(CommitWriteBarrierReq {
+            inode_id: f_home.inode_id,
+            session_id: 1800,
+            min_size: 129 * kib,
+            observed_truncate_seq: reopen_part.attr.truncate_seq,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.close_file(CloseFileReq {
+        inode_id: f_home.inode_id,
+        session_id: 1800,
+        handle_id: 4,
+        write: true,
+        final_size: Some(112 * kib),
+        observed_truncate_seq: reopen_part.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: f_home.inode_id,
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        112 * kib
+    );
+
+    // --- 3. Remote shard (Shard 1 under Shard 0 96 KiB quota) ---
+    let q_rem = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c18_rem_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_rem,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_rem,
+        max_bytes: 96 * kib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let r_name = find_name_for_half("c18_rf", true, 0);
+    let f_rem = s1
+        .create(CreateReq {
+            parent: q_rem,
+            name: r_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1801,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_rem.inode_id.home_shard(), HomeShardId(1));
+    s1.reserve_chunks(ReserveChunksReq {
+        inode_id: f_rem.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_rem.inode_id,
+        session_id: 1801,
+        min_size: 96 * kib,
+        observed_truncate_seq: f_rem.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.close_file(CloseFileReq {
+        inode_id: f_rem.inode_id,
+        session_id: 1801,
+        handle_id: 1,
+        write: true,
+        final_size: Some(96 * kib),
+        observed_truncate_seq: f_rem.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Reopen at 100% full remote quota succeeds.
+    let rem_open = s1
+        .open_file(OpenFileReq {
+            inode_id: f_rem.inode_id,
+            session_id: 1801,
+            handle_id: 2,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .expect("remote reopen at full quota must succeed");
+    s1.close_file(CloseFileReq {
+        inode_id: f_rem.inode_id,
+        session_id: 1801,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: rem_open.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Reopen also succeeds while Shard 0 route is unreachable (`127.0.0.1:1`).
+    let orig_ep = srv.endpoint().as_str().to_owned();
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec!["127.0.0.1:1".to_owned()],
+        })
+        .await
+        .unwrap();
+    let rem_outage_open = s1
+        .open_file(OpenFileReq {
+            inode_id: f_rem.inode_id,
+            session_id: 1801,
+            handle_id: 3,
+            write: true,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+        })
+        .await
+        .expect("remote reopen without expected_size must succeed even when quota root is down");
+
+    // Restore Shard 0 route: ReserveChunks(0) rejects growth with EDQUOT.
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![orig_ep],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s1.reserve_chunks(ReserveChunksReq {
+            inode_id: f_rem.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s1.close_file(CloseFileReq {
+        inode_id: f_rem.inode_id,
+        session_id: 1801,
+        handle_id: 3,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: rem_outage_open.attr.truncate_seq,
+    })
+    .await
+    .unwrap();
 
     srv.shutdown().await;
 }

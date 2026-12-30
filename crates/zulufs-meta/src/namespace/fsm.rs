@@ -696,6 +696,7 @@ impl NamespaceFsm {
                         min_write_end,
                         init_chunks,
                         pref_extra,
+                        true,
                     )
                     .await?
                 } else {

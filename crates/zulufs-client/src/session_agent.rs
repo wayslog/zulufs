@@ -41,6 +41,7 @@ struct PendingClose {
 #[derive(Default)]
 struct QuotaFenceState {
     fenced: HashSet<InodeId>,
+    reopened_growth_unverified: HashSet<InodeId>,
     open_gen: HashMap<InodeId, u64>,
     next_gen: u64,
 }
@@ -213,8 +214,12 @@ impl SessionAgent {
             );
         }
         let mut inodes = HashMap::with_capacity(snapshot.inodes.len());
+        let mut reopened_growth_unverified = HashSet::new();
         for st in snapshot.inodes {
             active_shards.insert(st.attr.inode_id.home_shard());
+            if st.writer_handles > 0 && st.attr.alloc_map.reserved_upper_bound() > 0 {
+                reopened_growth_unverified.insert(st.attr.inode_id);
+            }
             inodes.insert(st.attr.inode_id, st);
         }
 
@@ -233,7 +238,10 @@ impl SessionAgent {
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
             pending_revocations: Mutex::new(HashSet::new()),
-            quota_fences: Mutex::new(QuotaFenceState::default()),
+            quota_fences: Mutex::new(QuotaFenceState {
+                reopened_growth_unverified,
+                ..Default::default()
+            }),
             inode_io_locks: Mutex::new(HashMap::new()),
             flush_cb: Mutex::new(None),
             heartbeat_seq: AtomicU64::new(snapshot.heartbeat_seq.max(1)),
@@ -846,6 +854,27 @@ impl SessionAgent {
         self.quota_fences.lock().fenced.remove(&ino);
     }
 
+    pub fn mark_reopened_growth_unverified(&self, ino: InodeId) {
+        self.quota_fences
+            .lock()
+            .reopened_growth_unverified
+            .insert(ino);
+    }
+
+    pub fn is_reopened_growth_unverified(&self, ino: InodeId) -> bool {
+        self.quota_fences
+            .lock()
+            .reopened_growth_unverified
+            .contains(&ino)
+    }
+
+    pub fn clear_reopened_growth_unverified(&self, ino: InodeId) {
+        self.quota_fences
+            .lock()
+            .reopened_growth_unverified
+            .remove(&ino);
+    }
+
     /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
     /// with dirty sizes or pending closes), keeping each shard's anchor and dirty-size ACK state
     /// isolated so a partitioned shard never stalls lease renewal for healthy shards (`R1 P0-10`).
@@ -958,6 +987,9 @@ impl SessionAgent {
                 fences.open_gen.insert(ino, g);
             }
             fences.fenced.remove(&ino);
+            if prev_seq != Some(new_seq) {
+                fences.reopened_growth_unverified.remove(&ino);
+            }
         }
     }
 
@@ -985,6 +1017,9 @@ impl SessionAgent {
                 fences.open_gen.insert(ino, g);
             }
             fences.fenced.remove(&ino);
+            if new_seq != prev_seq {
+                fences.reopened_growth_unverified.remove(&ino);
+            }
         }
         Some(out)
     }
@@ -1013,6 +1048,7 @@ impl SessionAgent {
         if clear_fence {
             let mut fences = self.quota_fences.lock();
             fences.fenced.remove(&ino);
+            fences.reopened_growth_unverified.remove(&ino);
             fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
             if should_remove {
                 fences.open_gen.remove(&ino);
@@ -1035,6 +1071,7 @@ impl SessionAgent {
         let mut fences = self.quota_fences.lock();
         map.remove(&ino);
         fences.fenced.remove(&ino);
+        fences.reopened_growth_unverified.remove(&ino);
         fences.open_gen.remove(&ino);
         drop(fences);
         drop(map);

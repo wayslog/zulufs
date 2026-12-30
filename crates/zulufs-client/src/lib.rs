@@ -786,8 +786,10 @@ impl ZulufsClient {
         } else {
             resp.write_mode
         };
+        let mut prev_writers = 0u32;
         let updated = self.session.with_inode_state_mut(inode_id, |st| {
             let had_handles = st.open_handles > 0;
+            prev_writers = st.writer_handles;
             st.open_handles = st.open_handles.saturating_add(1);
             if write {
                 st.writer_handles = st.writer_handles.saturating_add(1);
@@ -823,6 +825,16 @@ impl ZulufsClient {
                 open_handles: 1,
                 writer_handles: u32::from(write),
             });
+        }
+        if write {
+            if trunc {
+                self.session.clear_reopened_growth_unverified(inode_id);
+            } else if prev_writers == 0
+                && expected_size.is_none_or(|sz| sz <= resp.attr.size)
+                && resp.attr.alloc_map.reserved_upper_bound() > 0
+            {
+                self.session.mark_reopened_growth_unverified(inode_id);
+            }
         }
         drop(_io_guard);
         if trunc {
@@ -2631,6 +2643,7 @@ impl ZulufsClient {
                     WriteBufferMode::ExclusiveBuffered { holder_session }
                         if holder_session == self.session.session_id()
                 ) && end <= TINY_KV_MAX_BYTES as u64
+                    && !self.session.is_reopened_growth_unverified(ino)
                     && st.persisted_size == 0
                     && st.attr.size <= TINY_KV_MAX_BYTES as u64
                     && (st.buffered_small.is_some() || st.attr.size == 0);
@@ -2684,8 +2697,13 @@ impl ZulufsClient {
             let step = (data.len() - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
             let slice = &data[written..written + step];
 
-            if !cur_state.attr.alloc_map.is_allocated(chunk_idx) {
-                let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
+            let step_end = file_off.saturating_add(step as u64);
+            let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_growth_check =
+                step_end > cur_state.attr.size && self.session.is_reopened_growth_unverified(ino);
+            if !is_alloc || needs_growth_check {
+                let sparse =
+                    !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
                 let res: ReserveChunksResp = self
                     .router
                     .call_meta_shard(
@@ -2706,6 +2724,7 @@ impl ZulufsClient {
                     )));
                 }
                 cur_state.attr.alloc_map = res.alloc_map;
+                self.session.clear_reopened_growth_unverified(ino);
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
                     cur_state.attr = ga.attr;
@@ -2900,8 +2919,13 @@ impl ZulufsClient {
             let step = (total_len - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
             let sub = data.subslice(written, step)?;
 
-            if !cur_state.attr.alloc_map.is_allocated(chunk_idx) {
-                let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
+            let step_end = file_off.saturating_add(step as u64);
+            let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_growth_check =
+                step_end > cur_state.attr.size && self.session.is_reopened_growth_unverified(ino);
+            if !is_alloc || needs_growth_check {
+                let sparse =
+                    !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
                 let res: ReserveChunksResp = self
                     .router
                     .call_meta_shard(
@@ -2922,6 +2946,7 @@ impl ZulufsClient {
                     )));
                 }
                 cur_state.attr.alloc_map = res.alloc_map;
+                self.session.clear_reopened_growth_unverified(ino);
                 if res.truncate_seq != cur_state.attr.truncate_seq {
                     let ga = self.getattr(ino).await?;
                     cur_state.attr = ga.attr;

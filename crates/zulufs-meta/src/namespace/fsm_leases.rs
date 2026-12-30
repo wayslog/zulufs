@@ -25,7 +25,8 @@ use crate::namespace::m5_enterprise::{
     plan_chunk_reservation_quota_headroom, release_inode_quota_reservation_cached,
     retire_deleted_directory, retire_inode_quota_bytes, stage_dir_parent_gen,
     stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
-    validate_expected_size_chunks, validate_file_size_limit,
+    try_reserve_chunk_tail_headroom_cached, validate_expected_size_chunks,
+    validate_file_size_limit,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::GroupCfHandles;
@@ -851,6 +852,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                     min_write_end,
                     max_chunk,
                     tail,
+                    true,
                 )
                 .await?;
                 if let Some((rem, _)) = plan {
@@ -1257,9 +1259,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 && matches!(attr.alloc_map, ChunkAllocMap::Dense { .. })
             {
                 let chunk_bytes = CHUNK_SIZE_BYTES as u64;
-                let min_write_end = u64::from(need - 1)
-                    .saturating_mul(chunk_bytes)
-                    .saturating_add(1);
+                let min_write_end = expected_size.unwrap_or(0).max(
+                    u64::from(need - 1)
+                        .saturating_mul(chunk_bytes)
+                        .saturating_add(1),
+                );
                 let desired_tail = u64::from(need)
                     .saturating_mul(chunk_bytes)
                     .saturating_sub(attr.size);
@@ -1275,6 +1279,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     min_write_end,
                     need,
                     pref_extra,
+                    false,
                 )
                 .await?;
                 if let ChunkAllocMap::Dense {
@@ -1304,45 +1309,69 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     )
                     .await?;
                 }
-            } else if prev_writers == 0 && !mark_over_quota_pending_trim {
+            } else if let Some(sz) = expected_size
+                && sz > attr.size
+            {
                 let tail = inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
-                if tail > cur_qr {
-                    let min_write_end = attr.size.saturating_add(1);
-                    let pref_extra = tail - cur_qr;
-                    let plan = plan_chunk_reservation_quota_headroom(
+                let pref_extra = tail
+                    .saturating_sub(cur_qr)
+                    .max(sz.saturating_sub(attr.size.saturating_add(cur_qr)));
+                let plan = plan_chunk_reservation_quota_headroom(
+                    fsm,
+                    kv,
+                    cfs,
+                    &mut quota_cache,
+                    attr.quota_root_ino,
+                    attr.size,
+                    cur_qr,
+                    sz,
+                    attr.alloc_map.reserved_upper_bound().max(1),
+                    pref_extra,
+                    false,
+                )
+                .await?;
+                if let Some((rem, _)) = plan {
+                    let counters = match counters_opt.as_mut() {
+                        Some(c) => c,
+                        None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                    };
+                    cur_qr = commit_chunk_reservation_charge_cached(
                         fsm,
                         kv,
                         cfs,
+                        batch,
+                        counters,
                         &mut quota_cache,
                         attr.quota_root_ino,
+                        inode_id,
+                        &attr.alloc_map,
                         attr.size,
                         cur_qr,
-                        min_write_end,
-                        attr.alloc_map.reserved_upper_bound().max(1),
-                        pref_extra,
+                        rem,
                     )
                     .await?;
-                    if let Some((rem, _)) = plan {
-                        let counters = match counters_opt.as_mut() {
-                            Some(c) => c,
-                            None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
-                        };
-                        cur_qr = commit_chunk_reservation_charge_cached(
-                            fsm,
-                            kv,
-                            cfs,
-                            batch,
-                            counters,
-                            &mut quota_cache,
-                            attr.quota_root_ino,
-                            inode_id,
-                            &attr.alloc_map,
-                            attr.size,
-                            cur_qr,
-                            rem,
-                        )
-                        .await?;
-                    }
+                }
+            } else if prev_writers == 0 && !mark_over_quota_pending_trim {
+                let tail = inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
+                if tail > cur_qr {
+                    let counters = match counters_opt.as_mut() {
+                        Some(c) => c,
+                        None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                    };
+                    cur_qr = try_reserve_chunk_tail_headroom_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        batch,
+                        counters,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                        inode_id,
+                        &attr.alloc_map,
+                        attr.size,
+                        cur_qr,
+                    )
+                    .await?;
                 }
             }
             let _ = cur_qr;
@@ -1829,9 +1858,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let mut quota_cache = QuotaBatchCache::default();
             let chunk_bytes = CHUNK_SIZE_BYTES as u64;
             let plan = if !already_alloc || cur_qr < cur_tail {
-                let min_write_end = u64::from(req.target_chunk_idx)
+                let chunk_min_end = u64::from(req.target_chunk_idx)
                     .saturating_mul(chunk_bytes)
                     .saturating_add(1);
+                let min_write_end = if already_alloc {
+                    attr.size.saturating_add(1).max(chunk_min_end)
+                } else {
+                    chunk_min_end
+                };
                 let preferred_extra = if !already_alloc {
                     chunk_bytes
                 } else {
@@ -1848,6 +1882,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     min_write_end,
                     required_chunks,
                     preferred_extra,
+                    !already_alloc,
                 )
                 .await?
             } else {
@@ -1988,6 +2023,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     min_write_end,
                     required_chunks,
                     chunk_bytes,
+                    true,
                 )
                 .await?;
                 attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);

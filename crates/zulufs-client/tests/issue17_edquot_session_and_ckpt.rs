@@ -2833,3 +2833,105 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
     client_b.shutdown();
     cluster.shutdown().await;
 }
+
+/// Cycle 18 (`PRRT_kwDOWc4Yj87Kh72R`): end-to-end `ZulufsClient` verification that reopening a
+/// `96 KiB` file under a `96 KiB` quota without `trunc`/`expected_size` permits quota-neutral
+/// overwrites while rejecting extending writes past EOF with `EDQUOT`, and raising quota to
+/// `128 KiB` allows partial-headroom growth cleanly after reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle18_full_quota_reopen_overwrite_succeeds_and_growth_fails_edquot() {
+    let cluster = EdquotE2eCluster::start().await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+    let kib = 1024usize;
+
+    let q_dir = client
+        .mkdir(InodeId::ROOT, "c18_e2e_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: (96 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let (fh1, attr1) = client.create(q_dir, "full.bin", 0o644, None).await.unwrap();
+    let initial_data = vec![0x33u8; 96 * kib];
+    client.pwrite(&fh1, 0, &initial_data).await.unwrap();
+    client.close(&fh1).await.unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_dir })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        (96 * kib) as u64
+    );
+
+    // Reopen without trunc or expected_size at 100% quota.
+    let (fh2, _resp2) = client
+        .open(attr1.inode_id, true, false, None)
+        .await
+        .expect("reopen at full quota must succeed for overwrite");
+
+    // Quota-neutral overwrite [0..4096) succeeds and reads back cleanly.
+    let overwrite = vec![0x7Au8; 4 * kib];
+    client
+        .pwrite(&fh2, 0, &overwrite)
+        .await
+        .expect("quota-neutral overwrite must succeed under full quota");
+    let read_back = client.pread(attr1.inode_id, 0, 4 * kib).await.unwrap();
+    assert_eq!(read_back, overwrite);
+
+    // Extending write at offset 96 KiB fails immediately with EDQUOT and preserves size.
+    let grow_err = client
+        .pwrite(&fh2, (96 * kib) as u64, &vec![0x99u8; 4 * kib])
+        .await
+        .expect_err("extending write at full quota must fail EDQUOT");
+    assert_eq!(grow_err.posix_error_kind(), PosixErrorKind::Edquot);
+    assert_eq!(
+        client.getattr(attr1.inode_id).await.unwrap().attr.size,
+        (96 * kib) as u64
+    );
+    client.close(&fh2).await.unwrap();
+
+    // Raise quota to 128 KiB, reopen, and extend [96 KiB..112 KiB).
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: (128 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh3, _resp3) = client
+        .open(attr1.inode_id, true, false, None)
+        .await
+        .unwrap();
+    let ext = vec![0x55u8; 16 * kib];
+    client
+        .pwrite(&fh3, (96 * kib) as u64, &ext)
+        .await
+        .expect("partial-headroom growth must succeed after raising quota");
+    client.close(&fh3).await.unwrap();
+    assert_eq!(
+        client.getattr(attr1.inode_id).await.unwrap().attr.size,
+        (112 * kib) as u64
+    );
+    assert_eq!(
+        client
+            .pread(attr1.inode_id, (96 * kib) as u64, 16 * kib)
+            .await
+            .unwrap(),
+        ext
+    );
+
+    client.shutdown();
+    cluster.shutdown().await;
+}
