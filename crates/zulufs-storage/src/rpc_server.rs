@@ -38,7 +38,7 @@ use zulufs_common::{
     VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError,
     current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
     default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
-    derive_target_scrub_key, open_authenticated_payload,
+    derive_target_scrub_key,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -67,6 +67,7 @@ use crate::worker::{
 };
 
 const MAX_SEEN_SCRUB_NONCES: usize = 16_384;
+const MAX_SEEN_FENCE_NONCES: usize = 4_096;
 
 enum ScrubKeySource {
     Scoped {
@@ -378,6 +379,8 @@ pub struct StorageRpcServer<K: KvEngine> {
     target_scrub_break_glass_key: RwLock<Option<[u8; 32]>>,
     /// Single-use replay cache of accepted `StorageTriggerScrub` nonces (`nonce -> (ts_ms, mono_exp)`).
     seen_scrub_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
+    /// Single-use replay cache of accepted `StorageFenceChainRead` nonces (`nonce -> (ts_ms, mono_exp)`).
+    seen_fence_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
     /// Serializes overlapping on-demand scrub passes on this target.
     scrub_lock: tokio::sync::Mutex<()>,
 }
@@ -648,6 +651,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             target_scrub_admin_key: RwLock::new([0u8; 32]),
             target_scrub_break_glass_key: RwLock::new(None),
             seen_scrub_nonces: Mutex::new(HashMap::new()),
+            seen_fence_nonces: Mutex::new(HashMap::new()),
             scrub_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1953,18 +1957,19 @@ impl<K: KvEngine> StorageRpcServer<K> {
             ));
         }
         let fence_key = self.target_fence_auth_key();
-        let (_role, inner) = open_authenticated_payload(
-            &payload,
-            ctx.header.op_code,
-            current_wall_ms(),
-            DEFAULT_AUTH_MAX_SKEW_MS,
-            |role, _| match role {
-                ControlAuthRole::CoordinatorFence => Ok(fence_key),
-                _ => Err(ZulufsError::PermissionDenied(format!(
-                    "StorageFenceChainRead requires CoordinatorFence authorization (rejected {role:?})"
-                ))),
-            },
-        )?;
+        let (_role, envelope_ts_ms, req_nonce, inner) =
+            zulufs_common::open_authenticated_payload_with_meta(
+                &payload,
+                ctx.header.op_code,
+                current_wall_ms(),
+                DEFAULT_AUTH_MAX_SKEW_MS,
+                |role, _| match role {
+                    ControlAuthRole::CoordinatorFence => Ok(fence_key),
+                    _ => Err(ZulufsError::PermissionDenied(format!(
+                        "StorageFenceChainRead requires CoordinatorFence authorization (rejected {role:?})"
+                    ))),
+                },
+            )?;
         let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
         if req.target_id != self.config.target_id {
             return Err(ZulufsError::InvalidArgument(format!(
@@ -1982,6 +1987,19 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return Err(ZulufsError::PermissionDenied(
                 "StorageFenceChainRead rejects unbounded u64::MAX fence_up_to_epoch".into(),
             ));
+        }
+        {
+            let mut seen = self.seen_fence_nonces.lock();
+            let now_wall = current_wall_ms();
+            let now_mono = Instant::now();
+            seen.retain(|_, (ts, mono_exp)| {
+                !(now_wall > ts.saturating_add(DEFAULT_AUTH_MAX_SKEW_MS) && now_mono >= *mono_exp)
+            });
+            if seen.contains_key(&req_nonce) {
+                return Err(ZulufsError::PermissionDenied(
+                    "replayed StorageFenceChainRead nonce".into(),
+                ));
+            }
         }
 
         // Validate pending retirement fence & exact epoch bound before mutating `retired_chain_epochs`:
@@ -2031,6 +2049,28 @@ impl<K: KvEngine> StorageRpcServer<K> {
             }
         }
 
+        {
+            let mut seen = self.seen_fence_nonces.lock();
+            let now_wall = current_wall_ms();
+            let now_mono = Instant::now();
+            seen.retain(|_, (ts, mono_exp)| {
+                !(now_wall > ts.saturating_add(DEFAULT_AUTH_MAX_SKEW_MS) && now_mono >= *mono_exp)
+            });
+            if seen.contains_key(&req_nonce) {
+                return Err(ZulufsError::PermissionDenied(
+                    "replayed StorageFenceChainRead nonce".into(),
+                ));
+            }
+            if seen.len() >= MAX_SEEN_FENCE_NONCES {
+                return Err(ZulufsError::Busy(
+                    "StorageFenceChainRead replay cache full".into(),
+                ));
+            }
+            let mono_exp =
+                now_mono + Duration::from_millis(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2));
+            seen.insert(req_nonce, (envelope_ts_ms, mono_exp));
+        }
+
         let fenced_up_to = {
             let mut st = self.state.write();
             let entry = st
@@ -2070,7 +2110,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
             boot_instance_id: self.config.boot_instance_id,
             fenced_up_to_epoch: fenced_up_to,
         };
-        zulufs_common::encode_compact_bytes(&resp)
+        let raw = zulufs_common::encode_compact(&resp)?;
+        Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+            &fence_key,
+            ctx.header.op_code,
+            &req_nonce,
+            self.config.target_id,
+            &raw,
+        )))
     }
 
     async fn handle_rdma_verify_peer(&self, payload: Bytes) -> Result<Bytes> {

@@ -20,10 +20,10 @@ pub use auth::{
     derive_target_fence_key, derive_target_fence_key_from_admission_key, derive_target_node_key,
     derive_target_scrub_key, endpoint_host_part, format_target_node_token,
     format_target_scrub_token, hex_decode_32, hex_encode_32, hmac_sha256,
-    open_authenticated_payload, open_authenticated_payload_with_meta, open_authenticated_response,
-    parse_target_scrub_token, random_auth_nonce, seal_authenticated_payload,
-    seal_authenticated_payload_with_nonce, seal_authenticated_response, secret_from_token_str,
-    sha256,
+    open_authenticated_payload, open_authenticated_payload_with_meta,
+    open_authenticated_peer_response, open_authenticated_response, parse_target_scrub_token,
+    random_auth_nonce, seal_authenticated_payload, seal_authenticated_payload_with_nonce,
+    seal_authenticated_peer_response, seal_authenticated_response, secret_from_token_str, sha256,
 };
 pub use checksum::{
     DirCursor, MAX_DIR_CURSOR_TIE_IDX, TINY_KV_HEADER_MAGIC, TINY_KV_HEADER_VERSION,

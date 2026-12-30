@@ -771,6 +771,65 @@ pub fn open_authenticated_response<'a>(
     Ok(inner_resp)
 }
 
+fn compute_peer_response_mac(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-peer-resp-v1");
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&peer_id.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
+    mac.finalize()
+}
+
+/// Prepends a `32 B` `HMAC-SHA256` response authenticator bound to `(op_code, req_nonce, peer_id)`.
+pub fn seal_authenticated_peer_response(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag = compute_peer_response_mac(key, op_code, req_nonce, peer_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `32 B` `HMAC-SHA256` response authenticator bound to
+/// `(op_code, req_nonce, peer_id)`.
+pub fn open_authenticated_peer_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    peer_id: u64,
+) -> Result<&'a [u8]> {
+    if raw.len() < CONTROL_AUTH_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "peer RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[..CONTROL_AUTH_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_RESP_ENVELOPE_LEN..];
+    let expected_mac = compute_peer_response_mac(key, op_code, req_nonce, peer_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "peer RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok(inner_resp)
+}
+
 fn generate_csprng_secret(domain: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"zulufs-ephemeral-process-secret-v1:");

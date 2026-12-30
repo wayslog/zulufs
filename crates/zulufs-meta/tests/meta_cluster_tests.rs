@@ -21,7 +21,6 @@ use zulufs_common::{
     RegisterTargetReq, RpcOpCode, StorageFenceChainReadReq, StorageFenceChainReadResp,
     TargetHeartbeatReq, TargetId, UnlinkReq, UnsupportedOpKind, WIRE_FLAG_HAS_AUTH_ENVELOPE,
     ZulufsError, current_wall_ms, default_node_auth_secret, derive_target_fence_key,
-    open_authenticated_payload,
 };
 use zulufs_kv::{KvEngine, MemoryEngine, RocksDbConfig, RocksDbEngine};
 use zulufs_meta::{MetaServer, MetaServerConfig, NamespaceConfig, PlacementConfig};
@@ -52,16 +51,17 @@ impl RpcHandler for MockFenceHandler {
                 self.rack_id,
                 &ep,
             );
-            let (role, inner) = open_authenticated_payload(
-                &payload,
-                ctx.header.op_code,
-                current_wall_ms(),
-                DEFAULT_AUTH_MAX_SKEW_MS,
-                |r, _| {
-                    assert_eq!(r, ControlAuthRole::CoordinatorFence);
-                    Ok(key)
-                },
-            )?;
+            let (role, _ts_ms, req_nonce, inner) =
+                zulufs_common::open_authenticated_payload_with_meta(
+                    &payload,
+                    ctx.header.op_code,
+                    current_wall_ms(),
+                    DEFAULT_AUTH_MAX_SKEW_MS,
+                    |r, _| {
+                        assert_eq!(r, ControlAuthRole::CoordinatorFence);
+                        Ok(key)
+                    },
+                )?;
             assert_eq!(role, ControlAuthRole::CoordinatorFence);
             let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
             assert_eq!(req.target_id, self.target_id);
@@ -70,7 +70,14 @@ impl RpcHandler for MockFenceHandler {
                 boot_instance_id: self.boot_instance_id,
                 fenced_up_to_epoch: req.fence_up_to_epoch,
             };
-            zulufs_common::encode_compact_bytes(&resp)
+            let raw = zulufs_common::encode_compact(&resp)?;
+            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                &key,
+                ctx.header.op_code,
+                &req_nonce,
+                self.target_id,
+                &raw,
+            )))
         })
     }
 }
@@ -1076,4 +1083,355 @@ fn openraft_compact_codec_roundtrips_all_consensus_snapshot_and_error_types() {
     let r_ok = MetaRaftResponse::Ok(vec![9, 8, 7]);
     let r_ok_dec: MetaRaftResponse = decode_compact(&encode_compact(&r_ok).unwrap()).unwrap();
     assert!(matches!(r_ok_dec, MetaRaftResponse::Ok(v) if v == vec![9, 8, 7]));
+}
+
+#[tokio::test]
+async fn unauthenticated_or_forged_retirement_fence_ack_is_rejected_and_falls_back_to_lease_withholding_barrier()
+ {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    struct MitmFenceHandler {
+        mode: Arc<AtomicU8>,
+        target_id: TargetId,
+        host_id: HostId,
+        rack_id: RackId,
+        boot_instance_id: u64,
+        endpoint_cell: parking_lot::RwLock<String>,
+    }
+
+    impl RpcHandler for MitmFenceHandler {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<Bytes>> + Send + '_>> {
+            let cur_mode = self.mode.load(Ordering::Acquire);
+            Box::pin(async move {
+                assert_eq!(ctx.header.op_code, RpcOpCode::StorageFenceChainRead as u16);
+                let ep = self.endpoint_cell.read().clone();
+                let fence_key = derive_target_fence_key(
+                    &default_node_auth_secret(),
+                    self.target_id,
+                    self.host_id,
+                    self.rack_id,
+                    &ep,
+                );
+                let admission_key = zulufs_common::derive_target_node_key(
+                    &default_node_auth_secret(),
+                    self.target_id,
+                    self.host_id,
+                    self.rack_id,
+                    &ep,
+                );
+                let req_nonce: [u8; 16] = payload[9..25].try_into().expect("16 bytes");
+                let inner = &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..];
+                let req: StorageFenceChainReadReq = zulufs_common::decode_compact(inner)?;
+                let forged_resp = StorageFenceChainReadResp {
+                    target_id: self.target_id,
+                    boot_instance_id: self.boot_instance_id,
+                    fenced_up_to_epoch: req.fence_up_to_epoch,
+                };
+                let raw = zulufs_common::encode_compact(&forged_resp)?;
+                match cur_mode {
+                    // Mode 0: unauthenticated raw ACK (dropped request, forged boot_id + epoch).
+                    0 => Ok(Bytes::from(raw)),
+                    // Mode 1: response MAC computed with wrong nonce.
+                    1 => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                        &fence_key,
+                        ctx.header.op_code,
+                        &[0xCCu8; 16],
+                        self.target_id,
+                        &raw,
+                    ))),
+                    // Mode 2: response MAC computed with TargetNode admission_key instead of fence_key.
+                    2 => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                        &admission_key,
+                        ctx.header.op_code,
+                        &req_nonce,
+                        self.target_id,
+                        &raw,
+                    ))),
+                    // Mode 3: genuine fence_key response MAC bound to (op_code, req_nonce, target_id).
+                    _ => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                        &fence_key,
+                        ctx.header.op_code,
+                        &req_nonce,
+                        self.target_id,
+                        &raw,
+                    ))),
+                }
+            })
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let mitm_tcp = TcpTransport::new();
+    let mitm_handler = Arc::new(MitmFenceHandler {
+        mode: Arc::clone(&mode),
+        target_id: TargetId(1),
+        host_id: HostId(1),
+        rack_id: RackId(1),
+        boot_instance_id: 501,
+        endpoint_cell: parking_lot::RwLock::new(String::new()),
+    });
+    let mitm_ep = mitm_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::clone(&mitm_handler) as Arc<dyn RpcHandler>,
+            None,
+        )
+        .await
+        .unwrap();
+    *mitm_handler.endpoint_cell.write() = mitm_ep.as_str().to_owned();
+
+    let grace_ms = 260u64;
+    let srv = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                replication_factor: 3,
+                chains_per_target: 1,
+                auto_expand_chains: false,
+                target_grace_ms: grace_ms,
+                ..PlacementConfig::default()
+            },
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1, srv.endpoint().clone());
+    srv.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Register T1 (MITM endpoint), T2, T3 -> forms 3 chains containing T1; plus spares T4, T5, T6.
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            rack_id: RackId(1),
+            endpoint: mitm_ep.as_str().to_owned(),
+            boot_instance_id: 501,
+            total_bytes: 1_000_000_000,
+            free_bytes: 900_000_000,
+        })
+        .await
+        .unwrap();
+    for tid in 2..=6u32 {
+        srv.placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: format!("127.0.0.1:{}", 29600 + tid),
+                boot_instance_id: 500 + u64::from(tid),
+                total_bytes: 1_000_000_000,
+                free_bytes: 900_000_000,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Keep healthy peers T2..=T6 heartbeating while T1 undergoes forged-ACK grace barriers.
+    let stop_peers_hb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_peers_hb_bg = Arc::clone(&stop_peers_hb);
+    let srv_peers_hb = Arc::clone(&srv);
+    let peers_hb_task = tokio::spawn(async move {
+        let mut seq = 1u64;
+        while !stop_peers_hb_bg.load(Ordering::Acquire) {
+            for tid in 2..=6u32 {
+                let _ = srv_peers_hb
+                    .placement()
+                    .target_heartbeat(TargetHeartbeatReq {
+                        target_id: TargetId(tid),
+                        boot_instance_id: 500 + u64::from(tid),
+                        heartbeat_seq: seq,
+                        free_bytes: 900_000_000,
+                        total_bytes: 1_000_000_000,
+                        worker_progress_tickets: Vec::new(),
+                    })
+                    .await;
+            }
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    // Modes 0, 1, 2 on ChainId(1..=3): forged ACK MUST be rejected, escalating retirement to
+    // withhold_lease=true (withholding heartbeats) and waiting out >= grace_ms before promoting!
+    for (idx, (bad_mode, cid, spare_tid)) in [
+        (0u8, ChainId(1), TargetId(4)),
+        (1u8, ChainId(2), TargetId(5)),
+        (2u8, ChainId(3), TargetId(6)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mode.store(bad_mode, Ordering::Release);
+        let sync_ct = srv
+            .placement()
+            .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+                chain_id: cid,
+                learner_target: spare_tid,
+            })
+            .await
+            .unwrap();
+        let e4b = sync_ct.chain_table.chains[&cid].chain_epoch;
+
+        let srv_probe = Arc::clone(&srv);
+        let probe_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let st = srv_probe.placement().fsm().snapshot_state();
+            let fence = st
+                .ext
+                .fenced_retiring_members
+                .get(&cid.0)
+                .expect("pending retirement fence must remain active during expiry barrier");
+            assert!(
+                fence.withhold_lease && !fence.confirmed,
+                "forged ACK mode {bad_mode} must escalate withhold_lease=true without premature confirmation"
+            );
+            let hb = srv_probe
+                .placement()
+                .target_heartbeat(TargetHeartbeatReq {
+                    target_id: TargetId(1),
+                    boot_instance_id: 501,
+                    heartbeat_seq: 10 + (idx as u64),
+                    free_bytes: 900_000_000,
+                    total_bytes: 1_000_000_000,
+                    worker_progress_tickets: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                !hb.lease_renewed,
+                "coordinator MUST withhold lease renewal while forged ACK falls back to grace barrier"
+            );
+        });
+
+        let t0 = Instant::now();
+        let promoted = srv
+            .placement()
+            .promote_tail_learner(PromoteTailLearnerReq {
+                chain_id: cid,
+                replace_member: TargetId(1),
+                expected_chain_epoch: Some(e4b),
+            })
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        probe_handle.await.unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(grace_ms),
+            "forged ACK mode {bad_mode} must not promote early: elapsed={elapsed:?} < {grace_ms}ms"
+        );
+        assert!(
+            promoted.chain_table.chains[&cid]
+                .members
+                .contains(&spare_tid)
+        );
+        assert!(
+            !promoted.chain_table.chains[&cid]
+                .members
+                .contains(&TargetId(1))
+        );
+    }
+    stop_peers_hb.store(true, Ordering::Release);
+    peers_hb_task.await.unwrap();
+    srv.shutdown().await;
+
+    // Mode 3: With a long 5 s grace window, a genuine fence_key-MACed ACK completes immediately on fast path!
+    mode.store(3, Ordering::Release);
+    let srv_fast = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            placement: PlacementConfig {
+                replication_factor: 3,
+                chains_per_target: 1,
+                auto_expand_chains: false,
+                target_grace_ms: 5_000,
+                ..PlacementConfig::default()
+            },
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut members_fast = BTreeMap::new();
+    members_fast.insert(1, srv_fast.endpoint().clone());
+    srv_fast.initialize_cluster(members_fast).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv_fast.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    srv_fast
+        .placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            rack_id: RackId(1),
+            endpoint: mitm_ep.as_str().to_owned(),
+            boot_instance_id: 501,
+            total_bytes: 1_000_000_000,
+            free_bytes: 900_000_000,
+        })
+        .await
+        .unwrap();
+    for tid in 2..=4u32 {
+        srv_fast
+            .placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: format!("127.0.0.1:{}", 29700 + tid),
+                boot_instance_id: 600 + u64::from(tid),
+                total_bytes: 1_000_000_000,
+                free_bytes: 900_000_000,
+            })
+            .await
+            .unwrap();
+    }
+    let sync_fast = srv_fast
+        .placement()
+        .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+            chain_id: ChainId(1),
+            learner_target: TargetId(4),
+        })
+        .await
+        .unwrap();
+    let e4b_fast = sync_fast.chain_table.chains[&ChainId(1)].chain_epoch;
+    let t_fast = Instant::now();
+    let prom_fast = srv_fast
+        .placement()
+        .promote_tail_learner(PromoteTailLearnerReq {
+            chain_id: ChainId(1),
+            replace_member: TargetId(1),
+            expected_chain_epoch: Some(e4b_fast),
+        })
+        .await
+        .unwrap();
+    assert!(
+        t_fast.elapsed() < Duration::from_secs(1),
+        "valid fence_key-MACed ACK must complete on <1s fast path despite 5s grace: {:?}",
+        t_fast.elapsed()
+    );
+    assert!(
+        prom_fast.chain_table.chains[&ChainId(1)]
+            .members
+            .contains(&TargetId(4))
+    );
+
+    srv_fast.shutdown().await;
+    mitm_tcp.shutdown();
 }

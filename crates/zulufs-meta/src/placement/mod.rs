@@ -26,7 +26,7 @@ use zulufs_common::{
     TargetId, TargetInfo, TargetState, TryPivotRebuildReq, TryPivotRebuildResp,
     VerifyRetirementFenceReq, VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE,
     WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms, default_node_auth_secret,
-    derive_target_fence_key, seal_authenticated_payload,
+    derive_target_fence_key,
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 
@@ -77,25 +77,28 @@ impl LeaderTargetLeases {
         self.epoch_origin.elapsed().as_millis() as u64
     }
 
-    /// Rejects non-monotonic authenticated `heartbeat_seq` values within the same `boot_instance_id`
-    /// or from an older `boot_instance_id` (`seq == 0` is ignored for unsequenced synthetic callers).
-    fn check_and_record_heartbeat_seq(
-        &mut self,
-        target_id: TargetId,
-        boot_instance_id: u64,
-        seq: u64,
-    ) -> bool {
+    /// Read-only check verifying `seq` is strictly monotonic within `boot_instance_id`
+    /// (`seq == 0` is ignored for unsequenced synthetic callers).
+    fn is_heartbeat_seq_fresh(&self, target_id: TargetId, boot_instance_id: u64, seq: u64) -> bool {
         if seq == 0 {
             return true;
         }
-        if let Some(&(prev_boot, prev_seq)) = self.last_heartbeat_seq.get(&target_id)
-            && (boot_instance_id < prev_boot || (boot_instance_id == prev_boot && seq <= prev_seq))
-        {
-            return false;
+        !self
+            .last_heartbeat_seq
+            .get(&target_id)
+            .is_some_and(|&(prev_boot, prev_seq)| {
+                boot_instance_id < prev_boot || (boot_instance_id == prev_boot && seq <= prev_seq)
+            })
+    }
+
+    fn record_heartbeat_seq(&mut self, target_id: TargetId, boot_instance_id: u64, seq: u64) {
+        if seq == 0 {
+            return;
         }
-        self.last_heartbeat_seq
-            .insert(target_id, (boot_instance_id, seq));
-        true
+        if self.is_heartbeat_seq_fresh(target_id, boot_instance_id, seq) {
+            self.last_heartbeat_seq
+                .insert(target_id, (boot_instance_id, seq));
+        }
     }
 
     /// Returns `true` if ANY pinned worker thread stalled across `>= max_stalls` heartbeats.
@@ -423,11 +426,13 @@ impl PlacementService {
             info.rack_id,
             &info.endpoint,
         );
-        let sealed = seal_authenticated_payload(
+        let req_nonce = zulufs_common::random_auth_nonce();
+        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
             ControlAuthRole::CoordinatorFence,
             &fence_key,
             RpcOpCode::StorageFenceChainRead as u16,
             current_wall_ms(),
+            req_nonce,
             &inner,
         );
         let hdr = WireFrameHeader::new(
@@ -451,7 +456,21 @@ impl PlacementService {
                 info.target_id, info.endpoint
             ))
         })??;
-        zulufs_common::decode_compact(&resp_bytes)
+        let verified = zulufs_common::open_authenticated_response(
+            &resp_bytes,
+            &fence_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            &req_nonce,
+            info.target_id,
+        )?;
+        let ack: StorageFenceChainReadResp = zulufs_common::decode_compact(verified)?;
+        if ack.target_id != info.target_id {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "StorageFenceChainRead ACK target_id {:?} != expected {:?}",
+                ack.target_id, info.target_id
+            )));
+        }
+        Ok(ack)
     }
 
     /// Verifies linearizably on `PlacementGroup` Leader whether `(chain_id, target_id, boot_instance_id)`
@@ -608,7 +627,7 @@ impl PlacementService {
         };
 
         if auth_nonce.is_some()
-            && !self.leases.lock().check_and_record_heartbeat_seq(
+            && !self.leases.lock().is_heartbeat_seq_fresh(
                 req.target_id,
                 req.boot_instance_id,
                 req.heartbeat_seq,
@@ -630,6 +649,13 @@ impl PlacementService {
             );
             if worker_stalled {
                 self.consume_local_auth_nonce(auth_nonce)?;
+                if auth_nonce.is_some() {
+                    self.leases.lock().record_heartbeat_seq(
+                        req.target_id,
+                        req.boot_instance_id,
+                        req.heartbeat_seq,
+                    );
+                }
                 return Err(ZulufsError::TargetLeaseExpired {
                     target_id: req.target_id,
                 });
@@ -645,10 +671,24 @@ impl PlacementService {
                     auth_nonce,
                 )
                 .await?;
+            if auth_nonce.is_some() {
+                self.leases.lock().record_heartbeat_seq(
+                    req.target_id,
+                    req.boot_instance_id,
+                    req.heartbeat_seq,
+                );
+            }
             let resp: GetChainTableResp = zulufs_common::decode_compact(&raw)?;
             (resp.chain_table, resp.active_alloc_view_id)
         } else {
             self.consume_local_auth_nonce(auth_nonce)?;
+            if auth_nonce.is_some() {
+                self.leases.lock().record_heartbeat_seq(
+                    req.target_id,
+                    req.boot_instance_id,
+                    req.heartbeat_seq,
+                );
+            }
             let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;
             let worker_stalled = self.leases.lock().record_worker_tickets(
                 req.target_id,
@@ -1013,7 +1053,7 @@ impl PlacementService {
                     req.chain_id,
                     req.replace_member,
                     cur_rep.boot_instance_id,
-                    chain.chain_epoch,
+                    fence_epoch,
                 )
             {
                 let _ = self
@@ -1021,7 +1061,7 @@ impl PlacementService {
                         chain_id: req.chain_id,
                         target_id: req.replace_member,
                         boot_instance_id: cur_rep.boot_instance_id,
-                        fenced_up_to_epoch: chain.chain_epoch,
+                        fenced_up_to_epoch: fence_epoch,
                         via_lease_expiry: true,
                     })
                     .await?;

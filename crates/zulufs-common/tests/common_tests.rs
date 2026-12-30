@@ -878,6 +878,56 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         Err(ZulufsError::PermissionDenied(_))
     ));
 
+    let peer_resp_body = b"raft-vote-resp";
+    let sealed_peer_resp = zulufs_common::seal_authenticated_peer_response(
+        &cluster_key,
+        RpcOpCode::RaftVote as u16,
+        &nonce,
+        2,
+        peer_resp_body,
+    );
+    assert_eq!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &nonce,
+            2,
+        )
+        .unwrap(),
+        peer_resp_body
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &nonce,
+            3,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftAppendEntries as u16,
+            &nonce,
+            2,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &[0x77u8; 16],
+            2,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
     // 5. Domain separation between TargetNode admission keys and CoordinatorFence keys (`PRRT_kwDOWc4Yj87J-oes`).
     assert_eq!(
         ControlAuthRole::from_u8(5),

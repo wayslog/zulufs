@@ -248,6 +248,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
 
         // 3. Bind multiplexed TCP transport handler.
         let handler = Arc::new(MetaRpcHandler {
+            node_id: config.node_id,
             placement: Arc::clone(&placement),
             shards: shards.clone(),
             gid_to_shard,
@@ -458,6 +459,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
 }
 
 struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
+    node_id: u64,
     placement: Arc<PlacementService>,
     shards: BTreeMap<HomeShardId, Arc<NamespaceService<K>>>,
     gid_to_shard: BTreeMap<u32, HomeShardId>,
@@ -470,6 +472,7 @@ struct VerifiedAuth {
     inner_payload: Bytes,
     auth_nonce: Option<crate::placement::AuthNonce>,
     target_resp_seal: Option<([u8; 32], TargetId, [u8; 16])>,
+    peer_resp_seal: Option<([u8; 32], u64, [u8; 16])>,
 }
 
 fn encode_ok<T: Serialize>(val: &T) -> Result<Bytes> {
@@ -590,6 +593,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 inner_payload: payload,
                 auth_nonce: None,
                 target_resp_seal: None,
+                peer_resp_seal: None,
             });
         }
         if !has_env {
@@ -655,6 +659,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                                 exp_wall,
                             )),
                             target_resp_seal: Some((key, cand, nonce)),
+                            peer_resp_seal: None,
                         });
                     }
                 }
@@ -945,10 +950,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
         let auth_nonce = (!is_raft).then_some((scope, nonce, exp_wall));
+        let peer_resp_seal = is_raft.then_some((self.auth.node_secret, self.node_id, nonce));
         Ok(VerifiedAuth {
             inner_payload: Bytes::copy_from_slice(inner),
             auth_nonce,
             target_resp_seal: resolved_target_seal.map(|(k, tid)| (k, tid, nonce)),
+            peer_resp_seal,
         })
     }
 
@@ -1525,6 +1532,16 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
                     tid,
                     &bytes,
                 )))
+            } else if let Some((key, peer_id, req_nonce)) = verified.peer_resp_seal {
+                Ok(Bytes::from(
+                    zulufs_common::seal_authenticated_peer_response(
+                        &key,
+                        ctx.header.op_code,
+                        &req_nonce,
+                        peer_id,
+                        &bytes,
+                    ),
+                ))
             } else {
                 Ok(bytes)
             }
