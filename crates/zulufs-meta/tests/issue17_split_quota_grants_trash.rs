@@ -33180,3 +33180,167 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
 
     srv.shutdown().await;
 }
+
+/// Cycle 23 (`PRRT_kwDOWc4Yj87KkRWN`): A checkpointed cross-shard 3-link hardlink group whose
+/// Shard 1 range spans more than `hardlink_verify_max_pages * hardlink_verify_page_limit` entries
+/// must preserve its verification progress (completed shards, per-shard cursors, and accumulated
+/// links) across bounded passes so it converges and evicts instead of restarting at `min_key` and
+/// returning `EDQUOT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle23_hardlink_verification_resumes_across_bounded_page_passes() {
+    use zulufs_common::{
+        CreateReq, HomeShardId, InodeId, LinkReq, MkdirReq, PreShardDirReq, SetDirQuotaReq,
+        UnlinkReq,
+    };
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let q = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c23_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q,
+        max_bytes: 18_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    // Create 3-hardlink regular file `target` (16,000 bytes): 1 link on Shard 0, 2 on Shard 1.
+    let hl_s0 = find_name_for_half("c23_hl_s0", false, 0);
+    let hl_s1_a = find_name_for_half("c23_hl_s1a", true, 0);
+    let hl_s1_b = find_name_for_half("c23_hl_s1b", true, 1);
+    let target = routed_create_and_write_bytes(&srv, q, &hl_s0, 16_000, 2300, 1)
+        .await
+        .unwrap();
+    assert_eq!(target.inode_id.home_shard(), HomeShardId(0));
+    s1.link(LinkReq {
+        inode_id: target.inode_id,
+        new_parent: q,
+        new_name: hl_s1_a.clone(),
+    })
+    .await
+    .unwrap();
+    s1.link(LinkReq {
+        inode_id: target.inode_id,
+        new_parent: q,
+        new_name: hl_s1_b.clone(),
+    })
+    .await
+    .unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q,
+        name: hl_s0,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: q,
+        name: hl_s1_a,
+    })
+    .await
+    .unwrap();
+
+    // Add 20 non-evictable 2-link fillers (100 bytes each = 2,000 bytes total) strictly between
+    // `hl_s1_a` and `hl_s1_b` on Shard 1 (total used_bytes = 18,000; 2,000 headroom left).
+    let mut filler_inos = Vec::with_capacity(20);
+    for i in 0..20u32 {
+        let fa = find_name_for_half("c23_fa", true, i);
+        let fb = find_name_for_half("c23_fb", true, i);
+        let fattr = routed_create_and_write_bytes(&srv, q, &fa, 100, 2301, u64::from(i) + 1)
+            .await
+            .unwrap();
+        assert_eq!(fattr.inode_id.home_shard(), HomeShardId(1));
+        s1.link(LinkReq {
+            inode_id: fattr.inode_id,
+            new_parent: q,
+            new_name: fb,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: q,
+            name: fa,
+        })
+        .await
+        .unwrap();
+        filler_inos.push(fattr.inode_id);
+    }
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    s1.unlink(UnlinkReq {
+        parent: q,
+        name: hl_s1_b,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_quota(zulufs_common::GetDirQuotaReq { dir_ino: q })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        18_000
+    );
+
+    // Tight budgets: scan budget 12 forces checkpointing `target`; verify budget 2*4 = 8 items
+    // per attempt cannot cross the 22-entry Shard 1 range in a single attempt.
+    s0.set_quota_trash_scan_item_budget(12);
+    s0.set_hardlink_verify_budget_for_test(2, 4);
+
+    let new_name = find_name_for_half("c23_new", false, 0);
+    s0.create(CreateReq {
+        parent: q,
+        name: new_name,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        session_id: 2302,
+        handle_id: 1,
+        callback_endpoint: None,
+        expected_size: Some(12_000),
+        alloc_view_id: 1,
+    })
+    .await
+    .expect("create must resume hardlink verification across bounded page passes and evict target");
+
+    let s0_trash = s0.list_trash().await.unwrap().items;
+    let s1_trash = s1.list_trash().await.unwrap().items;
+    assert!(
+        s0_trash.iter().all(|r| r.inode_id != target.inode_id),
+        "target link on Shard 0 must be evicted"
+    );
+    assert!(
+        s1_trash.iter().all(|r| r.inode_id != target.inode_id),
+        "target links on Shard 1 must be evicted"
+    );
+    for fino in filler_inos {
+        assert!(
+            s1_trash.iter().any(|r| r.inode_id == fino),
+            "live-hardlink filler {fino:?} must stay untouched in Shard 1 trash"
+        );
+    }
+
+    srv.shutdown().await;
+}

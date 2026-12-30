@@ -188,12 +188,24 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// Per-pass inspection budget for `reconcile_unresolved_trash_quota_roots`
     /// (`DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET`).
     unresolved_trash_inspect_budget: AtomicUsize,
+    /// Per-call page budget for `resolve_and_verify_hardlink_group` (`DEFAULT_HARDLINK_VERIFY_MAX_PAGES`).
+    hardlink_verify_max_pages: AtomicUsize,
+    /// Per-page item limit for `resolve_and_verify_hardlink_group` (`MAX_QUOTA_TRASH_PAGE_LIMIT`).
+    hardlink_verify_page_limit: AtomicUsize,
     /// Cluster-internal HMAC secret used to authenticate shard-to-shard Namespace RPCs (`ADR-0015`).
     node_secret: [u8; 32],
 }
 
 type TrashCursorKey = (u64, u64);
 type TrashShardRangeMap = HashMap<zulufs_common::HomeShardId, (TrashCursorKey, TrashCursorKey)>;
+
+#[derive(Clone, Default)]
+struct HardlinkVerifyProgress {
+    completed_shards: HashSet<zulufs_common::HomeShardId>,
+    shard_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey>,
+    verified_ranges: TrashShardRangeMap,
+    accumulated_links: HashMap<u64, zulufs_common::QuotaTrashSummary>,
+}
 
 #[derive(Clone)]
 struct PendingHardlinkGroup {
@@ -202,6 +214,7 @@ struct PendingHardlinkGroup {
     shard_ranges: TrashShardRangeMap,
     inline_links: Option<Vec<zulufs_common::QuotaTrashSummary>>,
     loaded_from_checkpoint: bool,
+    verify_progress: Option<HardlinkVerifyProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +231,10 @@ enum VerifiedHardlinkGroup {
     },
     NotReady(Option<PendingHardlinkGroup>),
     DropInode,
-    Defer,
+    Defer {
+        progress: Option<HardlinkVerifyProgress>,
+        made_progress: bool,
+    },
 }
 
 struct QuotaTrashScanCheckpoint {
@@ -232,6 +248,8 @@ struct QuotaTrashScanCheckpoint {
 
 const DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
 const MAX_CHECKPOINT_HARDLINK_INODES: usize = 65_536;
+const MAX_CHECKPOINT_VERIFY_LINKS: usize = MAX_CHECKPOINT_HARDLINK_INODES;
+const DEFAULT_HARDLINK_VERIFY_MAX_PAGES: usize = 256;
 const QUOTA_TRASH_SCAN_CHECKPOINT_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET: usize = 4_096;
 const UNRESOLVED_TRASH_RECONCILE_DEADLINE: Duration = Duration::from_millis(500);
@@ -309,6 +327,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             unresolved_trash_inspect_budget: AtomicUsize::new(
                 DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET,
             ),
+            hardlink_verify_max_pages: AtomicUsize::new(DEFAULT_HARDLINK_VERIFY_MAX_PAGES),
+            hardlink_verify_page_limit: AtomicUsize::new(zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT),
             node_secret,
         })
     }
@@ -329,6 +349,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     pub fn set_unresolved_trash_inspect_budget_for_test(&self, max_inspect: usize) {
         self.unresolved_trash_inspect_budget
             .store(max_inspect.max(1), Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn set_hardlink_verify_budget_for_test(&self, max_pages: usize, page_limit: usize) {
+        self.hardlink_verify_max_pages
+            .store(max_pages.max(1), Ordering::Relaxed);
+        self.hardlink_verify_page_limit.store(
+            page_limit.clamp(1, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT),
+            Ordering::Relaxed,
+        );
     }
 
     fn prev_trash_cursor_key(k: TrashCursorKey) -> Option<TrashCursorKey> {
@@ -7950,6 +7980,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> VerifiedHardlinkGroup {
         let self_shard = self.fsm.config().home_shard;
         let mut live_by_op: HashMap<u64, zulufs_common::QuotaTrashSummary> = HashMap::new();
+        let mut saved_progress: Option<HardlinkVerifyProgress> = None;
+        let mut made_progress = false;
 
         let verify_local_item = |op_id: u64| async move {
             match self
@@ -7985,19 +8017,62 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             live_by_op.insert(item.op_id, item.clone());
                         }
                         Ok(false) => {}
-                        Err(_) => return VerifiedHardlinkGroup::Defer,
+                        Err(_) => {
+                            return VerifiedHardlinkGroup::Defer {
+                                progress: group.verify_progress.clone(),
+                                made_progress: false,
+                            };
+                        }
                     }
                 } else {
                     live_by_op.insert(item.op_id, item.clone());
                 }
             }
         } else {
+            let mut progress = group.verify_progress.clone().unwrap_or_default();
+            progress
+                .accumulated_links
+                .retain(|op_id, _| !purged_op_ids.contains(op_id));
+            progress
+                .completed_shards
+                .retain(|sh| group.shard_ranges.contains_key(sh));
+            progress
+                .shard_cursors
+                .retain(|sh, _| group.shard_ranges.contains_key(sh));
+            for (&shard, &(cur_min, cur_max)) in &group.shard_ranges {
+                if let Some(&(prev_min, prev_max)) = progress.verified_ranges.get(&shard) {
+                    if cur_min < prev_min {
+                        progress.completed_shards.remove(&shard);
+                        progress.shard_cursors.remove(&shard);
+                    } else if cur_max > prev_max && progress.completed_shards.remove(&shard) {
+                        progress.shard_cursors.insert(shard, prev_max);
+                    }
+                }
+            }
+            progress.verified_ranges = group.shard_ranges.clone();
+
+            let max_pages = self
+                .hardlink_verify_max_pages
+                .load(Ordering::Relaxed)
+                .max(1);
+            let page_limit = self
+                .hardlink_verify_page_limit
+                .load(Ordering::Relaxed)
+                .clamp(1, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT);
+            let mut pages_used = 0usize;
+
             let mut shards: Vec<(zulufs_common::HomeShardId, (TrashCursorKey, TrashCursorKey))> =
                 group.shard_ranges.iter().map(|(&s, &r)| (s, r)).collect();
             shards.sort_by_key(|(s, _)| s.0);
             for (shard, (min_key, max_key)) in shards {
-                if scan_start.elapsed() >= max_verify_duration {
-                    return VerifiedHardlinkGroup::Defer;
+                if progress.completed_shards.contains(&shard) {
+                    continue;
+                }
+                if scan_start.elapsed() >= max_verify_duration || pages_used >= max_pages {
+                    return VerifiedHardlinkGroup::Defer {
+                        progress: Some(progress),
+                        made_progress,
+                    };
                 }
                 if shard == self_shard
                     && let Some(ref cached) = group.inline_links
@@ -8008,29 +8083,37 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         match verify_local_item(item.op_id).await {
                             Ok(true) => {
-                                live_by_op.insert(item.op_id, item.clone());
+                                progress.accumulated_links.insert(item.op_id, item.clone());
                             }
                             Ok(false) => {}
-                            Err(_) => return VerifiedHardlinkGroup::Defer,
+                            Err(_) => {
+                                return VerifiedHardlinkGroup::Defer {
+                                    progress: Some(progress),
+                                    made_progress,
+                                };
+                            }
                         }
                     }
+                    progress.completed_shards.insert(shard);
+                    progress.shard_cursors.remove(&shard);
+                    made_progress = true;
                     continue;
                 }
-                let mut after = if min_key.1 > 0 {
-                    Some((min_key.0, min_key.1 - 1))
-                } else if min_key.0 > 0 {
-                    Some((min_key.0 - 1, u64::MAX))
-                } else {
-                    None
-                };
-                let mut reached_end = false;
-                for _page in 0..256usize {
+                let mut after = progress
+                    .shard_cursors
+                    .get(&shard)
+                    .copied()
+                    .or_else(|| Self::prev_trash_cursor_key(min_key));
+                while pages_used < max_pages {
                     if scan_start.elapsed() >= max_verify_duration {
-                        return VerifiedHardlinkGroup::Defer;
+                        return VerifiedHardlinkGroup::Defer {
+                            progress: Some(progress),
+                            made_progress,
+                        };
                     }
                     let lreq = zulufs_common::ListQuotaTrashReq {
                         quota_root_ino: qroot,
-                        limit: zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT,
+                        limit: page_limit,
                         after,
                     };
                     let res = if shard == self_shard {
@@ -8040,11 +8123,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             .await
                     };
                     let Ok(resp) = res else {
-                        return VerifiedHardlinkGroup::Defer;
+                        return VerifiedHardlinkGroup::Defer {
+                            progress: Some(progress),
+                            made_progress,
+                        };
                     };
+                    pages_used += 1;
+                    made_progress = true;
                     let items = resp.items;
                     if items.is_empty() {
-                        reached_end = true;
+                        progress.completed_shards.insert(shard);
+                        progress.shard_cursors.remove(&shard);
                         break;
                     }
                     let fetched = items.len();
@@ -8058,22 +8147,45 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break;
                         }
                         if item.inode_id == ino && !purged_op_ids.contains(&item.op_id) {
-                            live_by_op.insert(item.op_id, item);
+                            progress.accumulated_links.insert(item.op_id, item);
                         }
                     }
-                    if exceeded
-                        || fetched < zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT
-                        || last_key >= max_key
-                    {
-                        reached_end = true;
+                    if exceeded || fetched < page_limit || last_key >= max_key {
+                        progress.completed_shards.insert(shard);
+                        progress.shard_cursors.remove(&shard);
                         break;
                     }
                     after = Some(last_key);
+                    progress.shard_cursors.insert(shard, last_key);
                 }
-                if !reached_end {
-                    return VerifiedHardlinkGroup::Defer;
+                if !progress.completed_shards.contains(&shard) {
+                    return VerifiedHardlinkGroup::Defer {
+                        progress: Some(progress),
+                        made_progress,
+                    };
                 }
             }
+            let local_ops: Vec<u64> = progress
+                .accumulated_links
+                .iter()
+                .filter_map(|(&op_id, item)| (item.trash_shard == self_shard).then_some(op_id))
+                .collect();
+            for op_id in local_ops {
+                match verify_local_item(op_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        progress.accumulated_links.remove(&op_id);
+                    }
+                    Err(_) => {
+                        return VerifiedHardlinkGroup::Defer {
+                            progress: Some(progress),
+                            made_progress,
+                        };
+                    }
+                }
+            }
+            saved_progress = Some(progress.clone());
+            live_by_op = progress.accumulated_links;
         }
 
         let mut live_links: Vec<zulufs_common::QuotaTrashSummary> =
@@ -8104,7 +8216,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         };
         match inode_meta {
             InodeQuotaMeta::GoneOrOtherQuota => VerifiedHardlinkGroup::DropInode,
-            InodeQuotaMeta::TransientErr => VerifiedHardlinkGroup::Defer,
+            InodeQuotaMeta::TransientErr => VerifiedHardlinkGroup::Defer {
+                progress: saved_progress,
+                made_progress,
+            },
             InodeQuotaMeta::Active { size, nlink } => {
                 if !live_links.is_empty() && live_links.len() as u32 >= nlink {
                     VerifiedHardlinkGroup::Ready {
@@ -8143,6 +8258,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         shard_ranges,
                         inline_links,
                         loaded_from_checkpoint: false,
+                        verify_progress: None,
                     }))
                 }
             }
@@ -8260,7 +8376,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .iter()
                     .filter_map(|s| s.consumed_cursor.map(|c| (s.shard, c)))
                     .collect();
-                if cursors.is_empty() {
+                if cursors.is_empty() && !pending.values().any(|g| g.verify_progress.is_some()) {
                     return;
                 }
                 let mut sorted_groups: Vec<(InodeId, &PendingHardlinkGroup)> =
@@ -8268,6 +8384,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 sorted_groups.sort_by_key(|(ino, g)| (g.oldest_key, ino.as_raw()));
                 let mut capped_pending: HashMap<InodeId, PendingHardlinkGroup> = HashMap::new();
                 let mut remaining_inline = inline_budget;
+                let mut remaining_verify_links = MAX_CHECKPOINT_VERIFY_LINKS;
                 let mut next_overflow_oldest = overflow_oldest_key;
                 for (idx, (ino, grp)) in sorted_groups.into_iter().enumerate() {
                     if idx >= checkpoint_hardlink_cap {
@@ -8284,6 +8401,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         _ => None,
                     };
+                    let verify_progress = match grp.verify_progress {
+                        Some(ref vp) if vp.accumulated_links.len() <= remaining_verify_links => {
+                            remaining_verify_links -= vp.accumulated_links.len();
+                            Some(vp.clone())
+                        }
+                        _ => None,
+                    };
                     capped_pending.insert(
                         ino,
                         PendingHardlinkGroup {
@@ -8292,6 +8416,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             shard_ranges: grp.shard_ranges.clone(),
                             inline_links,
                             loaded_from_checkpoint: true,
+                            verify_progress,
                         },
                     );
                 }
@@ -8313,6 +8438,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             };
         let mut purged_op_ids: HashSet<u64> = HashSet::new();
         let mut freed_any = false;
+        let mut any_verify_progress = false;
         let mut did_fallback_recall = false;
         let mut initial_fill_done = false;
         loop {
@@ -8322,7 +8448,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if scanned_items >= max_scan_items
                 || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
             {
-                if scanned_items > 0 {
+                if scanned_items > 0 || any_verify_progress {
                     save_checkpoint(&streams, &pending_hardlinks);
                     return Ok(if freed_any {
                         TrashReclaimOutcome::MadePartialProgress
@@ -8550,11 +8676,31 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     total_inline_hardlinks =
                                         total_inline_hardlinks.saturating_add(new_len);
                                 }
-                                VerifiedHardlinkGroup::Defer => {}
+                                VerifiedHardlinkGroup::Defer {
+                                    progress,
+                                    made_progress,
+                                } => {
+                                    if let Some(vp) = progress
+                                        && let Some(entry) = pending_hardlinks.get_mut(&ino)
+                                    {
+                                        entry.verify_progress = Some(vp);
+                                    }
+                                    if made_progress {
+                                        any_verify_progress = true;
+                                    }
+                                }
                             }
                         }
                         if !plan.is_empty() {
                             break plan;
+                        }
+                        if any_verify_progress {
+                            save_checkpoint(&streams, &pending_hardlinks);
+                            return Ok(if freed_any {
+                                TrashReclaimOutcome::MadePartialProgress
+                            } else {
+                                TrashReclaimOutcome::ScannedPrefix
+                            });
                         }
                     }
                     if let Some(ov_key) = overflow_oldest_key {
@@ -8678,6 +8824,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     None
                                 },
                                 loaded_from_checkpoint: false,
+                                verify_progress: None,
                             }
                         });
                         if item_oldest < group.oldest_key {
@@ -8764,14 +8911,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 total_inline_hardlinks =
                                     total_inline_hardlinks.saturating_add(new_len);
                             }
-                            VerifiedHardlinkGroup::Defer => {}
+                            VerifiedHardlinkGroup::Defer {
+                                progress,
+                                made_progress,
+                            } => {
+                                if let Some(vp) = progress
+                                    && let Some(entry) = pending_hardlinks.get_mut(&ino)
+                                {
+                                    entry.verify_progress = Some(vp);
+                                }
+                                if made_progress {
+                                    any_verify_progress = true;
+                                }
+                            }
                         }
                     }
                 }
             };
 
             if evict_plan.is_empty() {
-                if budget_hit && scanned_items > 0 {
+                if (budget_hit && scanned_items > 0) || any_verify_progress {
                     save_checkpoint(&streams, &pending_hardlinks);
                     return Ok(if freed_any {
                         TrashReclaimOutcome::MadePartialProgress
@@ -8838,7 +8997,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 break;
             }
             if budget_hit {
-                if scanned_items > 0 {
+                if scanned_items > 0 || any_verify_progress {
                     save_checkpoint(&streams, &pending_hardlinks);
                     return Ok(if freed_any {
                         TrashReclaimOutcome::MadePartialProgress
