@@ -9,17 +9,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, CloseFileReq,
+    ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId, CheckedRenameReq, CheckedRmdirReq,
+    CheckedSealAndAtomicRenameReq, CheckedUnlinkReq, ChunkAllocMap, ChunkId, CloseFileReq,
     CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq, CrossShardRenameCommitReq, FlockReq,
     FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
     LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
     ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq,
-    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq, UnfreezePartitionReq,
-    UnlinkReq, WriteBufferMode,
+    SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, SyncDirOwnerModeReq, TruncateReq,
+    UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
 pub const PREFIX_DIR_META: &[u8] = b"D/";
+/// Replicated parent directory `(uid, mode)` on non-home partition shards for fail-closed
+/// sticky-bit enforcement (`b"A/{dir_ino_be8}"`, strictly avoids `b'S'`).
+pub const PREFIX_DIR_OWNER_MODE: &[u8; 2] = b"A/";
 pub const PREFIX_TRUNC_FENCE: &[u8] = b"T/";
 pub const PREFIX_OPEN_STATE: &[u8] = b"O/";
 pub const PREFIX_LOCK_STATE: &[u8] = b"L/";
@@ -34,6 +38,8 @@ pub const PREFIX_OUTBOX: &[u8] = b"U/";
 pub const PREFIX_OUTBOX_DEDUP: &[u8] = b"V/";
 /// Persisted short-lease cross-shard `RenameIntent` records (`b"M/{intent_id_be8}"`).
 pub const PREFIX_RENAME_INTENT: &[u8] = b"M/";
+/// Persisted source-side authorization tokens for cross-shard checked renames (`b"NA/{intent_id_be8}"`).
+pub const PREFIX_RENAME_SRC_AUTH: &[u8] = b"NA/";
 /// Persisted narrow-range Freeze-Ship-Switch `SplitIntent` records (`b"W/{dir_ino_be8}"`).
 pub const PREFIX_SPLIT_INTENT: &[u8] = b"W/";
 /// Persisted directory quota records (`b"K/{quota_root_ino_be8}"`).
@@ -42,6 +48,25 @@ pub const PREFIX_QUOTA: &[u8] = b"K/";
 pub const PREFIX_TRASH: &[u8] = b"H/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirOwnerMode {
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
+}
+
+/// Source-side pre-authorization token recorded by `AuthorizeSrcChecked` before `InstallDstChecked`
+/// so cross-shard rename failures never roll back overwritten destinations or bypass sticky checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameSrcAuthRecord {
+    pub intent_id: u64,
+    pub src_parent: InodeId,
+    pub src_name: String,
+    pub expected_inode: InodeId,
+    pub caller_uid: u32,
+    pub expires_at_ms: u64,
+}
 
 #[inline]
 pub fn encode_ino_key(prefix: &[u8; 2], ino: InodeId) -> [u8; 10] {
@@ -338,5 +363,41 @@ pub enum NamespaceCmd {
         target_dir_ino: InodeId,
         partition_shards: Vec<HomeShardId>,
         expected_partition_epoch: u64,
+    },
+    /// Appended at end to preserve positional compact codec compatibility for existing Raft logs.
+    UnlinkChecked {
+        req: CheckedUnlinkReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RmdirChecked {
+        req: CheckedRmdirReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RmdirSplitDirChecked {
+        parent: InodeId,
+        name: String,
+        target_dir_ino: InodeId,
+        partition_shards: Vec<HomeShardId>,
+        expected_partition_epoch: u64,
+        caller_uid: u32,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RenameChecked {
+        req: CheckedRenameReq,
+        remote_src_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SealAndAtomicRenameChecked {
+        req: CheckedSealAndAtomicRenameReq,
+        remote_tmp_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SyncDirOwnerMode(SyncDirOwnerModeReq),
+    CrossShardRenameCommitChecked {
+        req: CrossShardRenameCommitReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    ClearRenameSrcAuth {
+        intent_id: u64,
     },
 }

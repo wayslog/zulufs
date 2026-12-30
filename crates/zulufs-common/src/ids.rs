@@ -25,6 +25,48 @@ pub const DEFAULT_VIRTUAL_SLICES: u8 = 16;
 /// Maximum 48-bit local sequence number inside an [`InodeId`].
 pub const MAX_LOCAL_INODE_SEQ: u64 = 0x0000_FFFF_FFFF_FFFF;
 
+/// Maximum allowed POSIX path byte length (`PATH_MAX = 4096`).
+pub const MAX_POSIX_PATH_BYTES: usize = 4096;
+/// Maximum allowed byte length of a single POSIX path component (`NAME_MAX = 255`).
+pub const MAX_POSIX_COMPONENT_BYTES: usize = 255;
+/// Maximum allowed non-empty slash-separated path components in a single path.
+pub const MAX_POSIX_PATH_COMPONENTS: usize = 256;
+
+/// Validates POSIX byte-length (`<= 4096 B`), component-length (`<= 255 B`), component-count
+/// (`<= 256`), and NUL-byte limits without heap allocations, returning the non-empty component count.
+pub fn validate_posix_path(path: &str) -> Result<usize> {
+    if path.len() > MAX_POSIX_PATH_BYTES {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "path length {} exceeds maximum {MAX_POSIX_PATH_BYTES} bytes",
+            path.len()
+        )));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(ZulufsError::InvalidArgument(
+            "path contains embedded NUL byte".into(),
+        ));
+    }
+    let mut components = 0usize;
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.len() > MAX_POSIX_COMPONENT_BYTES {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "path component length {} exceeds maximum {MAX_POSIX_COMPONENT_BYTES} bytes",
+                seg.len()
+            )));
+        }
+        components += 1;
+        if components > MAX_POSIX_PATH_COMPONENTS {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "path component count exceeds maximum {MAX_POSIX_PATH_COMPONENTS}"
+            )));
+        }
+    }
+    Ok(components)
+}
+
 /// 16-bit Namespace Group home shard identifier embedded in [`InodeId`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -327,5 +369,59 @@ impl ChunkKvKey {
             ))
         })?;
         Ok(Self::from_be_bytes(arr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_posix_path_enforces_byte_component_and_nul_limits() {
+        assert_eq!(validate_posix_path("").unwrap(), 0);
+        assert_eq!(validate_posix_path("/").unwrap(), 0);
+        assert_eq!(validate_posix_path("///a//b/").unwrap(), 2);
+
+        let exact_component = "c".repeat(MAX_POSIX_COMPONENT_BYTES);
+        assert_eq!(validate_posix_path(&exact_component).unwrap(), 1);
+        let over_component = "c".repeat(MAX_POSIX_COMPONENT_BYTES + 1);
+        assert!(matches!(
+            validate_posix_path(&over_component),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        let exact_components = vec!["a"; MAX_POSIX_PATH_COMPONENTS].join("/");
+        assert_eq!(
+            validate_posix_path(&exact_components).unwrap(),
+            MAX_POSIX_PATH_COMPONENTS
+        );
+        let over_components = vec!["a"; MAX_POSIX_PATH_COMPONENTS + 1].join("/");
+        assert!(matches!(
+            validate_posix_path(&over_components),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        // Build an exact 4096-byte path with <= 255-byte components and <= 256 components.
+        let mut exact_path = String::new();
+        for _ in 0..16 {
+            exact_path.push('/');
+            exact_path.extend(std::iter::repeat_n('x', 255));
+        }
+        exact_path.truncate(MAX_POSIX_PATH_BYTES);
+        assert_eq!(exact_path.len(), MAX_POSIX_PATH_BYTES);
+        assert_eq!(validate_posix_path(&exact_path).unwrap(), 16);
+
+        let mut over_path = exact_path.clone();
+        over_path.push('z');
+        assert_eq!(over_path.len(), MAX_POSIX_PATH_BYTES + 1);
+        assert!(matches!(
+            validate_posix_path(&over_path),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
+
+        assert!(matches!(
+            validate_posix_path("/a\0b"),
+            Err(ZulufsError::InvalidArgument(_))
+        ));
     }
 }

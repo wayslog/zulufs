@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
@@ -12,7 +13,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 use zulufs_common::{
-    ChunkAllocMap, DurabilityPolicy, FileType, InodeAttr, InodeId, Result, StripeSeed, ZulufsError,
+    ChunkAllocMap, DurabilityPolicy, FileType, InodeAttr, InodeId, KvNamespaceId, Result,
+    StripeSeed, ZulufsError,
 };
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
 use zulufs_usrbio::scm_rights::{
@@ -507,6 +509,15 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
     let daemon = UsrbioDaemon::start(dcfg, backend_dyn, transport)
         .await
         .expect("start daemon");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(daemon.socket_path())
+            .expect("primary socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "primary USRBIO socket must be 0o600");
+    }
 
     let mut ccfg = UsrbioClientConfig::new(sock_path.clone());
     ccfg.upgrade_reconnect_timeout = Duration::from_secs(3);
@@ -525,6 +536,11 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
         recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("recv prewarm");
     let meta: PrewarmSessionMeta = zulufs_common::decode_compact(&meta_bytes).expect("meta");
     assert_eq!(meta.session_id, orig_sid);
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_eq!(meta.peer_uid, euid);
+    assert_eq!(meta.peer_gid, egid);
+    assert!(!meta.bound_scope);
     let prewarm_shm_fd = shm_fd_opt.expect("received shm_fd via SCM_RIGHTS");
     let layout = ShmLayout::compute(
         meta.ring_config.sq_capacity,
@@ -547,6 +563,9 @@ async fn scm_rights_prewarm_cursor_handoff_and_upgrading_transparent_reconnect()
     let (cur_bytes, sock_fd_opt) = recv_framed_with_fd(rx_sock.as_raw_fd(), 4096).expect("cursor");
     let cursor: HandoffSessionCursor = zulufs_common::decode_compact(&cur_bytes).expect("cursor");
     assert_eq!(cursor.session_id, orig_sid);
+    assert_eq!(cursor.peer_uid, euid);
+    assert_eq!(cursor.peer_gid, egid);
+    assert!(!cursor.bound_scope);
     assert!(sock_fd_opt.is_some(), "must receive live session_sock_fd");
 
     // 3. `RING_FLAG_DAEMON_UPGRADING` transparent reconnect fallback!
@@ -1026,5 +1045,1719 @@ async fn unfenced_write_slice_and_dma_barrier_quarantine_write_slab() {
     assert!(daemon.quarantine().is_empty());
 
     drop(client);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_enforces_handshake_timeout_and_pending_active_shm_quotas() {
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-quota-primary.sock");
+    let sock_a = tmp.path().join("listener-a.sock");
+    let sock_b = tmp.path().join("listener-b.sock");
+
+    let small_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let small_bytes = ShmLayout::compute(
+        small_ring.sq_capacity,
+        small_ring.cq_capacity,
+        small_ring.read_slab_count,
+        small_ring.write_slab_count,
+        small_ring.slab_size,
+    )
+    .expect("small layout")
+    .total_bytes;
+
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.handshake_timeout = Duration::from_millis(500);
+    dcfg.max_pending_handshakes_global = 8;
+    dcfg.max_pending_handshakes_per_uid = 4;
+    dcfg.max_pending_handshakes_per_listener = 2;
+    dcfg.max_active_sessions_global = 8;
+    dcfg.max_active_sessions_per_uid = 4;
+    dcfg.max_active_sessions_per_listener = 2;
+    dcfg.max_total_shm_bytes_global = small_bytes * 8;
+    dcfg.max_total_shm_bytes_per_uid = small_bytes * 4;
+    dcfg.max_total_shm_bytes_per_listener = small_bytes * 2;
+
+    let backend: Arc<dyn UsrbioBackend> = InMemoryBackend::new();
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, backend, transport)
+        .await
+        .expect("start quota daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(101))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(102))
+        .expect("bind listener B");
+
+    let connect_with_ring = |sock: std::path::PathBuf, ring: SessionRingConfig| {
+        let mut cfg = UsrbioClientConfig::new(sock);
+        cfg.ring_config = ring;
+        UsrbioClient::connect(cfg)
+    };
+
+    let wait_active = |daemon: &Arc<UsrbioDaemon>, expected: usize| {
+        let daemon = Arc::clone(daemon);
+        async move {
+            for _ in 0..100 {
+                if daemon.active_session_count() == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(daemon.active_session_count(), expected);
+        }
+    };
+
+    let is_closed_eof = |res: std::io::Result<usize>| match res {
+        Ok(0) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+        ),
+        Ok(_) => false,
+    };
+
+    // 1. Pending handshake quota + cross-listener isolation + handshake timeout.
+    let mut idle1 = StdUnixStream::connect(&sock_a).expect("idle1 connect");
+    let mut idle2 = StdUnixStream::connect(&sock_a).expect("idle2 connect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut rejected3 = StdUnixStream::connect(&sock_a).expect("3rd connect");
+    rejected3
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+    let mut buf = [0u8; 1];
+    let rej_res = tokio::task::spawn_blocking(move || rejected3.read(&mut buf))
+        .await
+        .unwrap();
+    assert!(
+        is_closed_eof(rej_res),
+        "3rd pending connection on listener A must be rejected pre-spawn"
+    );
+
+    // Listener B MUST stay usable under the same UID while listener A is saturated.
+    let sb = sock_b.clone();
+    let cb = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sb, small_ring).expect("listener B unaffected by listener A pending cap")
+    })
+    .await
+    .unwrap();
+    drop(cb);
+    wait_active(&daemon, 0).await;
+
+    // Idle sockets must be closed once `handshake_timeout` elapses.
+    let (r1, r2) = tokio::task::spawn_blocking(move || {
+        idle1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("idle1 timeout");
+        idle2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("idle2 timeout");
+        let mut b1 = [0u8; 1];
+        let mut b2 = [0u8; 1];
+        (idle1.read(&mut b1), idle2.read(&mut b2))
+    })
+    .await
+    .unwrap();
+    assert!(is_closed_eof(r1), "idle1 must time out and close");
+    assert!(is_closed_eof(r2), "idle2 must time out and close");
+
+    let sa = sock_a.clone();
+    let c_after_timeout = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa, small_ring).expect("listener A accepts again after pending timeouts")
+    })
+    .await
+    .unwrap();
+    drop(c_after_timeout);
+    wait_active(&daemon, 0).await;
+
+    // 2. Active session quota + listener isolation + slot release on disconnect.
+    let sa1 = sock_a.clone();
+    let sa2 = sock_a.clone();
+    let c1 = tokio::task::spawn_blocking(move || connect_with_ring(sa1, small_ring).unwrap())
+        .await
+        .unwrap();
+    let c2 = tokio::task::spawn_blocking(move || connect_with_ring(sa2, small_ring).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(daemon.active_session_count(), 2);
+
+    let sa3 = sock_a.clone();
+    let active_err = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa3, small_ring)
+            .err()
+            .expect("3rd active session on listener A must fail")
+    })
+    .await
+    .unwrap();
+    assert!(
+        active_err.to_string().contains("active session limit"),
+        "unexpected active quota error: {active_err}"
+    );
+
+    // Listener B remains available while listener A is at its active session cap.
+    let sb2 = sock_b.clone();
+    let cb2 = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sb2, small_ring).expect("listener B unaffected by listener A active cap")
+    })
+    .await
+    .unwrap();
+    drop(cb2);
+    wait_active(&daemon, 2).await;
+
+    drop(c1);
+    wait_active(&daemon, 1).await;
+
+    let sa4 = sock_a.clone();
+    let c3 = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa4, small_ring).expect("slot released after c1 disconnect")
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.active_session_count(), 2);
+    drop(c2);
+    drop(c3);
+    wait_active(&daemon, 0).await;
+
+    // 3. SHM byte quota enforced strictly before allocating `/dev/shm`.
+    let oversized_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 4,
+        write_slab_count: 4,
+        slab_size: 64 * 1024,
+    };
+    let sa5 = sock_a.clone();
+    let shm_err = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa5, oversized_ring)
+            .err()
+            .expect("oversized SHM request must be rejected")
+    })
+    .await
+    .unwrap();
+    assert!(
+        shm_err.to_string().contains("SHM byte quota"),
+        "unexpected SHM quota error: {shm_err}"
+    );
+    assert_eq!(daemon.active_session_count(), 0);
+
+    let sa6 = sock_a.clone();
+    let c_final = tokio::task::spawn_blocking(move || {
+        connect_with_ring(sa6, small_ring).expect("rejected SHM request must not leak quota")
+    })
+    .await
+    .unwrap();
+    drop(c_final);
+    wait_active(&daemon, 0).await;
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_retains_shm_quota_across_quarantined_disconnect_until_fence_completes() {
+    use std::any::Any;
+    use zulufs_common::WireFrameHeader;
+    use zulufs_transport::{
+        ExternalDmaRegion, QpDrainFenceToken, RmaBackend, RmaBufferOwner, SimulatedRdmaBackend,
+    };
+
+    struct GatedFenceRmaBackend {
+        inner: Arc<SimulatedRdmaBackend>,
+        gate: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl RmaBackend for GatedFenceRmaBackend {
+        fn call_rpc(
+            &self,
+            peer: &EndpointAddr,
+            header: WireFrameHeader,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<bytes::Bytes>> + Send + '_>> {
+            self.inner.call_rpc(peer, header, payload)
+        }
+
+        fn drain_and_fence_qp(
+            &self,
+            peer: &EndpointAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<QpDrainFenceToken>> + Send + '_>> {
+            let peer = peer.clone();
+            let inner = Arc::clone(&self.inner);
+            let mut gate = self.gate.clone();
+            Box::pin(async move {
+                let _ = gate.wait_for(|&released| released).await;
+                inner.drain_and_fence_qp(&peer).await
+            })
+        }
+
+        fn rebuild_qp(
+            &self,
+            peer: &EndpointAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            self.inner.rebuild_qp(peer)
+        }
+
+        fn is_peer_healthy(&self, peer: &EndpointAddr) -> bool {
+            self.inner.is_peer_healthy(peer)
+        }
+
+        fn uses_hardware_rdma(&self) -> bool {
+            self.inner.uses_hardware_rdma()
+        }
+
+        fn resolve_hw_rkey(&self, owner: &RmaBufferOwner) -> Result<Option<u32>> {
+            self.inner.resolve_hw_rkey(owner)
+        }
+
+        unsafe fn register_external_region(
+            &self,
+            base_ptr: *mut u8,
+            len: usize,
+            backing_owner: Arc<dyn Any + Send + Sync>,
+        ) -> Result<Option<Arc<dyn ExternalDmaRegion>>> {
+            // SAFETY: Forwards caller's pinned buffer contract directly to `SimulatedRdmaBackend`.
+            unsafe {
+                self.inner
+                    .register_external_region(base_ptr, len, backing_owner)
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-qhold-primary.sock");
+    let sock_a = tmp.path().join("qhold-listener-a.sock");
+    let peer = EndpointAddr::from("127.0.0.1:49991");
+
+    let small_ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let small_bytes = ShmLayout::compute(
+        small_ring.sq_capacity,
+        small_ring.cq_capacity,
+        small_ring.read_slab_count,
+        small_ring.write_slab_count,
+        small_ring.slab_size,
+    )
+    .expect("small layout")
+    .total_bytes;
+
+    let tcp = TcpTransport::new();
+    let cfg = DualModeConfig::default();
+    let sim_rdma = SimulatedRdmaBackend::new(Arc::clone(&tcp), cfg.rdma_rpc_timeout);
+    let (release_fence_tx, release_fence_rx) = tokio::sync::watch::channel(false);
+    let gated_rma: Arc<dyn RmaBackend> = Arc::new(GatedFenceRmaBackend {
+        inner: Arc::clone(&sim_rdma),
+        gate: release_fence_rx,
+    });
+    let transport = DualModeTransport::with_rma(tcp, gated_rma, cfg);
+
+    let mem_backend = InMemoryBackend::new();
+    mem_backend.set_delay("/slow.bin", Duration::from_secs(10), vec![peer]);
+
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_millis(80);
+    dcfg.max_active_sessions_per_listener = 4;
+    dcfg.max_total_shm_bytes_per_listener = small_bytes;
+    dcfg.max_total_shm_bytes_per_uid = small_bytes * 2;
+    dcfg.max_total_shm_bytes_global = small_bytes * 4;
+
+    let daemon = UsrbioDaemon::start(dcfg, mem_backend as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start gated-fence daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(201))
+        .expect("bind listener A");
+
+    let connect_small = move |sock: std::path::PathBuf| {
+        let mut ccfg = UsrbioClientConfig::new(sock);
+        ccfg.ring_config = small_ring;
+        UsrbioClient::connect(ccfg)
+    };
+
+    // Trigger an op timeout that quarantines a write slab against the gated storage peer.
+    let sa1 = sock_a.clone();
+    let c1 = tokio::task::spawn_blocking(move || {
+        let c = connect_small(sa1).expect("connect c1");
+        let err = c
+            .pwrite("/slow.bin", 0, &[0xAB; 128])
+            .expect_err("delayed write must time out and quarantine write slab");
+        assert!(
+            matches!(err, ZulufsError::Io(_)),
+            "expected timeout IO error, got {err:?}"
+        );
+        c
+    })
+    .await
+    .unwrap();
+    drop(c1);
+
+    // Wait for session disconnect cleanup while the fence remains gated.
+    for _ in 0..100 {
+        if daemon.active_session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(daemon.active_session_count(), 0);
+    assert!(
+        !daemon.quarantine().is_empty(),
+        "quarantined slab must remain pending while drain fence is gated"
+    );
+
+    // Reconnecting MUST fail with SHM byte quota exceeded even though active_session_count == 0.
+    let sa2 = sock_a.clone();
+    let shm_err = tokio::task::spawn_blocking(move || {
+        connect_small(sa2)
+            .err()
+            .expect("quarantined SHM must continue charging listener SHM byte quota")
+    })
+    .await
+    .unwrap();
+    assert!(
+        shm_err.to_string().contains("SHM byte quota"),
+        "expected SHM byte quota error, got: {shm_err}"
+    );
+
+    // Release the drain fence and confirm SHM quota is freed once quarantine empties.
+    let _ = release_fence_tx.send(true);
+    for _ in 0..100 {
+        if daemon.quarantine().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(daemon.quarantine().is_empty());
+
+    let sa3 = sock_a.clone();
+    let c2 = tokio::task::spawn_blocking(move || {
+        connect_small(sa3).expect("SHM quota must be released once quarantine drains")
+    })
+    .await
+    .unwrap();
+    drop(c2);
+    for _ in 0..100 {
+        if daemon.active_session_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(daemon.active_session_count(), 0);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_bounds_read_ranges_items_and_enforces_weighted_work_semaphores() {
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+    use zulufs_usrbio::{MAX_USRBIO_READ_RANGES_ITEMS, SqEntry, UsrbioOp};
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-work-primary.sock");
+    let sock_a = tmp.path().join("work-listener-a.sock");
+    let sock_b = tmp.path().join("work-listener-b.sock");
+
+    let ring = SessionRingConfig {
+        sq_capacity: 16,
+        cq_capacity: 16,
+        read_slab_count: 4,
+        write_slab_count: 4,
+        slab_size: 16 * 1024,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_millis(1200);
+    dcfg.max_inflight_work_per_session = 2;
+    dcfg.max_inflight_work_per_listener = 2;
+    dcfg.max_inflight_work_global = 6;
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    mem.seed_file("/slow.bin", b"slow-ok".to_vec());
+    let chunked_data: Vec<u8> = (0u8..200).collect();
+    mem.seed_file("/chunked.bin", chunked_data.clone());
+    mem.set_delay("/slow.bin", Duration::from_millis(350), vec![]);
+
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start work-limit daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(401))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(402))
+        .expect("bind listener B");
+
+    // 1. Raw wire-level ReadRanges cap & aggregate byte sum checks (bypassing client chunking).
+    let sa_raw = sock_a.clone();
+    tokio::task::spawn_blocking(move || {
+        let stream = StdUnixStream::connect(&sa_raw).expect("raw connect");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 401,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("recv ack");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode ack");
+        assert!(resp.accepted, "raw handshake rejected: {resp:?}");
+        let shm_fd = shm_fd_opt.expect("shm fd");
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .expect("layout");
+        let shm = ShmRegion::from_fd(shm_fd, layout).expect("map shm");
+        let slab_size = layout.slab_size as usize;
+
+        let submit_raw = |seq: u64, flags: u16, length: u64, payload: &[u8]| -> i32 {
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "free write slab timeout"
+                );
+                std::thread::yield_now();
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            shm.write_slab_bytes_volatile(tok.slab_index, 0, payload)
+                .expect("write payload");
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id: seq + 1,
+                    op: UsrbioOp::ReadRanges as u16,
+                    flags,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: payload.len() as u32,
+                    inode_id: 0,
+                    offset: 0,
+                    length,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                assert!(std::time::Instant::now() < deadline, "CQ reply timeout");
+                std::thread::yield_now();
+            }
+            let cqe = shm.read_cq_entry_volatile(cq_head);
+            shm.cq_head()
+                .store(cq_head.wrapping_add(1), Ordering::Release);
+            cqe.status_errno
+        };
+
+        // 1a. ReadRangesInode with MAX_USRBIO_READ_RANGES_ITEMS + 1 zero-length specs -> EINVAL.
+        let over_count = MAX_USRBIO_READ_RANGES_ITEMS + 1;
+        let mut inode_payload = Vec::with_capacity(4 + over_count * 24);
+        inode_payload.extend_from_slice(&(over_count as u32).to_le_bytes());
+        for _ in 0..over_count {
+            inode_payload.extend_from_slice(&1u64.to_le_bytes()); // inode_id
+            inode_payload.extend_from_slice(&0u64.to_le_bytes()); // offset
+            inode_payload.extend_from_slice(&0u32.to_le_bytes()); // len
+            inode_payload.extend_from_slice(&0u32.to_le_bytes()); // dst_offset
+        }
+        assert_eq!(submit_raw(0, 1, 0, &inode_payload), libc::EINVAL);
+
+        // 1b. ReadRangesPath with MAX_USRBIO_READ_RANGES_ITEMS + 1 zero-length items -> EINVAL.
+        let items: Vec<ReadRangeItem> = (0..over_count)
+            .map(|_| ReadRangeItem {
+                path: "/a".into(),
+                offset: 0,
+                len: 0,
+                dst_offset: 0,
+            })
+            .collect();
+        let path_payload = zulufs_common::encode_compact(&items).expect("encode path items");
+        assert!(
+            path_payload.len() <= slab_size,
+            "test payload must fit inside slab"
+        );
+        assert_eq!(submit_raw(1, 0, 0, &path_payload), libc::EINVAL);
+
+        // 1c. ReadRangesInode with overlapping ranges whose byte sum exceeds slab_size -> EINVAL.
+        let half_plus_one = (slab_size / 2 + 1) as u32;
+        let mut overlap_payload = Vec::with_capacity(4 + 2 * 24);
+        overlap_payload.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            overlap_payload.extend_from_slice(&1u64.to_le_bytes());
+            overlap_payload.extend_from_slice(&0u64.to_le_bytes());
+            overlap_payload.extend_from_slice(&half_plus_one.to_le_bytes());
+            overlap_payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert_eq!(
+            submit_raw(2, 1, half_plus_one as u64, &overlap_payload),
+            libc::EINVAL
+        );
+    })
+    .await
+    .unwrap();
+
+    // 2. Weighted work semaphore isolation across separate sessions: saturating listener A via
+    //    `ca_sess1` stalls a distinct session `ca_sess2` on listener A without starving listener B,
+    //    and listener A recovers immediately once slow ops finish.
+    let mut ccfg_a1 = UsrbioClientConfig::new(sock_a.clone());
+    ccfg_a1.ring_config = ring;
+    let mut ccfg_a2 = UsrbioClientConfig::new(sock_a.clone());
+    ccfg_a2.ring_config = ring;
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b.clone());
+    ccfg_b.ring_config = ring;
+    let ca_sess1 = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_a1).unwrap())
+            .await
+            .unwrap(),
+    );
+    let ca_sess1_b = Arc::clone(&ca_sess1);
+    let ca_sess2 = tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_a2).unwrap())
+        .await
+        .unwrap();
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let slow1 = tokio::task::spawn_blocking(move || {
+        let mut dst = [0u8; 7];
+        let n = ca_sess1
+            .pread_into("/slow.bin", 0, &mut dst)
+            .expect("slow1 ok");
+        assert_eq!(&dst[..n], b"slow-ok");
+    });
+    let slow2 = tokio::task::spawn_blocking(move || {
+        let mut dst = [0u8; 7];
+        let n = ca_sess1_b
+            .pread_into("/slow.bin", 0, &mut dst)
+            .expect("slow2 ok");
+        assert_eq!(&dst[..n], b"slow-ok");
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let a_fast_task = tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let mut dst = [0u8; 7];
+        let n = ca_sess2
+            .pread_into("/fast.bin", 0, &mut dst)
+            .expect("listener A second session op completes once permits free");
+        assert_eq!(&dst[..n], b"fast-ok");
+        (start.elapsed(), ca_sess2)
+    });
+    let cb_part2 = Arc::clone(&cb);
+    let b_fast_elapsed = tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let mut dst = [0u8; 7];
+        let n = cb_part2
+            .pread_into("/fast.bin", 0, &mut dst)
+            .expect("listener B fast op unstarved");
+        assert_eq!(&dst[..n], b"fast-ok");
+        start.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(
+        b_fast_elapsed < Duration::from_millis(220),
+        "listener B must not starve while listener A work permits are saturated (got {b_fast_elapsed:?})"
+    );
+
+    let (a_fast_elapsed, ca_after) = a_fast_task.await.unwrap();
+    assert!(
+        a_fast_elapsed >= Duration::from_millis(180),
+        "listener A second session op must wait behind listener A's 2 in-flight slow ops (got {a_fast_elapsed:?})"
+    );
+    slow1.await.unwrap();
+    slow2.await.unwrap();
+
+    let ca_after = Arc::new(ca_after);
+    let ca_rec = Arc::clone(&ca_after);
+    let after_elapsed = tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let mut dst = [0u8; 7];
+        let n = ca_rec
+            .pread_into("/fast.bin", 0, &mut dst)
+            .expect("listener A fast again after drain");
+        assert_eq!(&dst[..n], b"fast-ok");
+        start.elapsed()
+    })
+    .await
+    .unwrap();
+    assert!(
+        after_elapsed < Duration::from_millis(220),
+        "listener A must recover immediately after work permits release (got {after_elapsed:?})"
+    );
+
+    // 3. Read-slab hoarding non-starvation: a raw session exhausting its own Read slabs without
+    //    returning them on `return_read_ring` parks its 3rd Pread in timed `acquire_read_slab()`
+    //    holding ZERO shared work permits, so Listener A and B fast reads stay unstarved and the
+    //    parked 3rd read times out with ETIMEDOUT.
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let sa_hoard = sock_a.clone();
+    let hoard_task = tokio::task::spawn_blocking(move || {
+        let hoard_ring = SessionRingConfig {
+            sq_capacity: 8,
+            cq_capacity: 8,
+            read_slab_count: 2,
+            write_slab_count: 4,
+            slab_size: 4096,
+        };
+        let stream = StdUnixStream::connect(&sa_hoard).expect("hoard raw connect");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 401,
+            ring_config: hoard_ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode hoard handshake");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hoard handshake");
+        let (resp_bytes, shm_fd_opt) =
+            recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hoard ack");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode ack");
+        assert!(resp.accepted, "hoard handshake rejected: {resp:?}");
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .expect("hoard layout");
+        let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map hoard shm");
+
+        let submit_pread = |req_id: u64| {
+            let payload = b"/fast.bin";
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hoard free write slab timeout"
+                );
+                std::thread::yield_now();
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            shm.write_slab_bytes_volatile(tok.slab_index, 0, payload)
+                .expect("write pread path");
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id,
+                    op: UsrbioOp::Pread as u16,
+                    flags: 0,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: payload.len() as u32,
+                    inode_id: 0,
+                    offset: 0,
+                    length: 7,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+        };
+        let wait_cqe = |timeout: Duration| {
+            let deadline = std::time::Instant::now() + timeout;
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hoard CQ reply timeout"
+                );
+                std::thread::yield_now();
+            }
+            let cqe = shm.read_cq_entry_volatile(cq_head);
+            shm.cq_head()
+                .store(cq_head.wrapping_add(1), Ordering::Release);
+            cqe
+        };
+
+        // Exhaust both Read slabs and intentionally withhold them from `return_read_ring`.
+        assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 1), 0);
+        assert_eq!(wait_pread_ok(&submit_pread, &wait_cqe, 2), 0);
+
+        // Submit 2 reads (matching `max_inflight_work_per_listener = 2`) that must park in timed
+        // `acquire_read_slab()` with zero work permits.
+        submit_pread(3);
+        submit_pread(4);
+        let _ = parked_tx.send(());
+
+        let mut timed_out = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let cqe = wait_cqe(Duration::from_secs(3));
+            timed_out.insert(cqe.req_id, cqe.status_errno);
+        }
+        assert_eq!(timed_out.get(&3), Some(&libc::ETIMEDOUT));
+        assert_eq!(timed_out.get(&4), Some(&libc::ETIMEDOUT));
+    });
+
+    fn wait_pread_ok(
+        submit: &impl Fn(u64),
+        wait: &impl Fn(Duration) -> zulufs_usrbio::CqEntry,
+        req_id: u64,
+    ) -> i32 {
+        submit(req_id);
+        let cqe = wait(Duration::from_secs(2));
+        assert_eq!(cqe.req_id, req_id);
+        cqe.status_errno
+    }
+
+    parked_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let ca_hoard_check = Arc::clone(&ca_after);
+    let cb_hoard_check = Arc::clone(&cb);
+    let (a_hoard_elapsed, b_hoard_elapsed) = tokio::task::spawn_blocking(move || {
+        let mut dst_a = [0u8; 7];
+        let ta = std::time::Instant::now();
+        let na = ca_hoard_check
+            .pread_into("/fast.bin", 0, &mut dst_a)
+            .expect("listener A unstarved while raw client hoards Read slabs");
+        let a_elapsed = ta.elapsed();
+        assert_eq!(&dst_a[..na], b"fast-ok");
+
+        let mut dst_b = [0u8; 7];
+        let tb = std::time::Instant::now();
+        let nb = cb_hoard_check
+            .pread_into("/fast.bin", 0, &mut dst_b)
+            .expect("listener B unstarved while raw client hoards Read slabs");
+        let b_elapsed = tb.elapsed();
+        assert_eq!(&dst_b[..nb], b"fast-ok");
+        (a_elapsed, b_elapsed)
+    })
+    .await
+    .unwrap();
+    assert!(
+        a_hoard_elapsed < Duration::from_millis(200),
+        "listener A must not starve while another session hoards Read slabs (got {a_hoard_elapsed:?})"
+    );
+    assert!(
+        b_hoard_elapsed < Duration::from_millis(200),
+        "listener B must not starve while listener A session hoards Read slabs (got {b_hoard_elapsed:?})"
+    );
+    hoard_task.await.unwrap();
+
+    // 4. `slab_size = 4096` chunking in `read_inode_ranges_into`: 200 1-byte specs exceed the
+    //    4 KiB wire payload capacity (`(4096 - 4) / 24 = 170 < 200 <= 256`), and overlapping specs
+    //    whose aggregate bytes exceed 4096 also route through chunking cleanly.
+    let mut ccfg_small = UsrbioClientConfig::new(sock_b);
+    ccfg_small.ring_config = SessionRingConfig {
+        sq_capacity: 8,
+        cq_capacity: 8,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    tokio::task::spawn_blocking(move || {
+        let c_small = UsrbioClient::connect(ccfg_small).expect("connect 4 KiB slab client");
+        let ino = c_small
+            .stat("/chunked.bin")
+            .expect("stat /chunked.bin")
+            .inode_id
+            .as_raw();
+        let specs: Vec<ReadRangeSpec> = (0..200)
+            .map(|i| ReadRangeSpec {
+                inode_id: ino,
+                offset: i as u64,
+                len: 1,
+                dst_offset: i as u32,
+            })
+            .collect();
+        let mut dst = vec![0u8; 200];
+        let n = c_small
+            .read_inode_ranges_into(&specs, &mut dst)
+            .expect("200-spec read_inode_ranges_into on 4 KiB slab");
+        assert_eq!(n, 200);
+        assert_eq!(dst, chunked_data);
+
+        // 25 overlapping 200-byte specs -> max_end = 200 <= 4096, count = 25 <= 170,
+        // aggregate = 5000 > 4096 -> must chunk instead of hitting daemon EINVAL.
+        let overlap_specs: Vec<ReadRangeSpec> = (0..25)
+            .map(|_| ReadRangeSpec {
+                inode_id: ino,
+                offset: 0,
+                len: 200,
+                dst_offset: 0,
+            })
+            .collect();
+        let mut overlap_dst = vec![0u8; 200];
+        let overlap_n = c_small
+            .read_inode_ranges_into(&overlap_specs, &mut overlap_dst)
+            .expect("overlapping aggregate > slab_size read_inode_ranges_into");
+        assert_eq!(overlap_n, 5000);
+        assert_eq!(overlap_dst, chunked_data);
+    })
+    .await
+    .unwrap();
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_disconnects_on_oversized_return_read_tail_without_starving_peers() {
+    use std::io::Read;
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-rr-primary.sock");
+    let sock_a = tmp.path().join("rr-listener-a.sock");
+    let sock_b = tmp.path().join("rr-listener-b.sock");
+
+    let ring = SessionRingConfig {
+        sq_capacity: 8,
+        cq_capacity: 8,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(501))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(502))
+        .expect("bind listener B");
+
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b);
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(daemon.active_session_count(), 1);
+
+    for (label, use_max_u64) in [("u64::MAX", true), ("cap + 1", false)] {
+        let sa = sock_a.clone();
+        let mut attacker = tokio::task::spawn_blocking(move || {
+            let mut stream = StdUnixStream::connect(&sa).expect("attacker connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("set read timeout");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: "/tenant-a".into(),
+                kv_namespace_id: 501,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+            let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(resp.accepted, "attacker handshake rejected: {resp:?}");
+            let layout = ShmLayout::compute(
+                resp.ring_config.sq_capacity,
+                resp.ring_config.cq_capacity,
+                resp.ring_config.read_slab_count,
+                resp.ring_config.write_slab_count,
+                resp.ring_config.slab_size,
+            )
+            .expect("layout");
+            let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+            let bad_tail = if use_max_u64 {
+                u64::MAX
+            } else {
+                u64::from(layout.return_read_ring_cap) + 1
+            };
+            shm.return_read_tail().store(bad_tail, Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let mut buf = [0u8; 16];
+            let read_res = stream.read(&mut buf);
+            (read_res, shm)
+        })
+        .await
+        .unwrap();
+
+        match attacker.0 {
+            Ok(0) => {}
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("timed out waiting for attacker ({label}) disconnect: {e}"),
+            Ok(n) => panic!("expected attacker ({label}) disconnect, read {n} bytes"),
+        }
+        // Keep `shm` alive briefly while verifying daemon session cleanup finishes promptly.
+        let mut dropped = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < deadline {
+            if daemon.active_session_count() == 1 {
+                dropped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped,
+            "corrupted return_read_tail ({label}) session must be disconnected promptly"
+        );
+
+        let cb_check = Arc::clone(&cb);
+        let elapsed = tokio::task::spawn_blocking(move || {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_check
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B remains responsive");
+            assert_eq!(&dst[..n], b"fast-ok");
+            t0.elapsed()
+        })
+        .await
+        .unwrap();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "listener B must not be starved by {label} attacker (got {elapsed:?})"
+        );
+        // Explicitly release attacker's SHM mapping before next iteration.
+        let _ = &mut attacker.1;
+        drop(attacker.1);
+    }
+
+    // Exact boundary: `avail == layout.return_read_ring_cap` is legal and must NOT disconnect.
+    let sa = sock_a.clone();
+    let cb_conc = Arc::clone(&cb);
+    let peer_task = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let n = cb_conc
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B concurrent read during boundary test");
+            assert_eq!(&dst[..n], b"fast-ok");
+        }
+    });
+    let boundary = tokio::task::spawn_blocking(move || {
+        let mut stream = StdUnixStream::connect(&sa).expect("boundary connect");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .expect("set boundary read timeout");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+        assert!(resp.accepted, "boundary handshake rejected: {resp:?}");
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .expect("layout");
+        let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+        let cap = u64::from(layout.return_read_ring_cap);
+        shm.return_read_tail().store(cap, Ordering::Release);
+        ring_doorbell_nonblocking(stream.as_raw_fd());
+
+        let mut buf = [0u8; 16];
+        let read_res = stream.read(&mut buf);
+        let head_after = shm.return_read_head().load(Ordering::Acquire);
+        (read_res, head_after, cap, shm, stream)
+    })
+    .await
+    .unwrap();
+    peer_task.await.unwrap();
+    match &boundary.0 {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        other => {
+            panic!("exact boundary return_read_tail == cap must stay connected, got {other:?}")
+        }
+    }
+    assert_eq!(
+        daemon.active_session_count(),
+        2,
+        "exact boundary session must remain active"
+    );
+    assert_eq!(
+        boundary.1, boundary.2,
+        "daemon must drain exact cap return-read entries without disconnecting"
+    );
+    drop(boundary.3);
+    drop(boundary.4);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_disconnects_malformed_sqe_flood_and_yields_without_starving_peers() {
+    use std::io::Read;
+    use zulufs_usrbio::ring_abi::{NO_SLAB_INDEX, SqEntry};
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-sq-primary.sock");
+    let sock_a = tmp.path().join("sq-listener-a.sock");
+    let sock_b = tmp.path().join("sq-listener-b.sock");
+
+    let ring = SessionRingConfig {
+        sq_capacity: 64,
+        cq_capacity: 64,
+        read_slab_count: 2,
+        write_slab_count: 2,
+        slab_size: 4096,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary);
+    dcfg.shm_dir = tmp.path().join("shm");
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(dcfg, Arc::clone(&mem) as Arc<dyn UsrbioBackend>, transport)
+        .await
+        .expect("start daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(601))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(602))
+        .expect("bind listener B");
+
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b);
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(daemon.active_session_count(), 1);
+
+    // Spawn 2 attackers matching the 2 Tokio runtime workers to verify unknown `sqe.op` floods
+    // yield and hit the malformed-SQE disconnect budget without starving peer B.
+    let mut attackers = Vec::new();
+    for attacker_idx in 0..2u64 {
+        let sa = sock_a.clone();
+        attackers.push(tokio::task::spawn_blocking(move || {
+            let mut stream = StdUnixStream::connect(&sa).expect("attacker connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: "/tenant-a".into(),
+                kv_namespace_id: 601,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode handshake");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send handshake");
+            let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("ack");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(resp.accepted, "attacker handshake rejected: {resp:?}");
+            let layout = ShmLayout::compute(
+                resp.ring_config.sq_capacity,
+                resp.ring_config.cq_capacity,
+                resp.ring_config.read_slab_count,
+                resp.ring_config.write_slab_count,
+                resp.ring_config.slab_size,
+            )
+            .expect("layout");
+            let shm = ShmRegion::from_fd(shm_fd_opt.expect("shm fd"), layout).expect("map shm");
+            stream
+                .set_nonblocking(true)
+                .expect("set attacker stream nonblocking");
+
+            let sq_cap = u64::from(layout.sq_capacity);
+            let mut seq = 0u64;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut disconnected = false;
+            let mut buf = [0u8; 16];
+            while std::time::Instant::now() < deadline {
+                let cq_tail = shm.cq_tail().load(Ordering::Acquire);
+                let cq_head = shm.cq_head().load(Ordering::Acquire);
+                if cq_tail != cq_head {
+                    shm.cq_head().store(cq_tail, Ordering::Release);
+                }
+                let sq_head = shm.sq_head().load(Ordering::Acquire);
+                let mut sq_tail = shm.sq_tail().load(Ordering::Acquire);
+                let mut pushed = false;
+                while sq_tail.wrapping_sub(sq_head) < sq_cap && seq < 10_000 {
+                    shm.write_sq_entry_volatile(
+                        sq_tail,
+                        SqEntry {
+                            req_id: (attacker_idx << 32) | (seq + 1),
+                            op: 0xFFFF,
+                            flags: 0,
+                            slab_index: NO_SLAB_INDEX,
+                            slab_generation: 0,
+                            payload_len: 0,
+                            inode_id: 0,
+                            offset: 0,
+                            length: 0,
+                            aux_u64: 0,
+                            aux2_u64: 0,
+                        },
+                    );
+                    sq_tail = sq_tail.wrapping_add(1);
+                    seq += 1;
+                    pushed = true;
+                }
+                if pushed {
+                    shm.sq_tail().store(sq_tail, Ordering::Release);
+                    ring_doorbell_nonblocking(stream.as_raw_fd());
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => panic!("unexpected data from daemon on attacker socket: {n} bytes"),
+                }
+            }
+            assert!(
+                disconnected,
+                "malformed SQE flood attacker {attacker_idx} must be disconnected before timeout (sent {seq})"
+            );
+            drop(shm);
+            drop(stream);
+        }));
+    }
+
+    let cb_conc = Arc::clone(&cb);
+    let peer_check = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_conc
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("listener B remains responsive during malformed SQE flood");
+            assert_eq!(&dst[..n], b"fast-ok");
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "listener B read took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+    });
+    peer_check.await.unwrap();
+    for a in attackers {
+        a.await.unwrap();
+    }
+
+    let mut dropped = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if daemon.active_session_count() == 1 {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dropped,
+        "malformed SQE flood sessions must be cleaned up promptly"
+    );
+
+    // Burst of 80 valid reads (> MAX_SQ_DRAIN_BATCH = 64) succeeds cleanly without disconnecting.
+    let cb_burst = Arc::clone(&cb);
+    tokio::task::spawn_blocking(move || {
+        for i in 0..80 {
+            let mut dst = [0u8; 7];
+            let n = cb_burst
+                .pread_into("/fast.bin", 0, &mut dst)
+                .unwrap_or_else(|e| panic!("valid burst read {i} failed: {e}"));
+            assert_eq!(&dst[..n], b"fast-ok");
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.active_session_count(), 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usrbio_rejects_oversized_and_deep_paths_before_spawning_without_starving_peers() {
+    use zulufs_usrbio::scm_rights::{
+        HandshakeReq, HandshakeResp, recv_with_fd, ring_doorbell_nonblocking, send_with_fd,
+    };
+    use zulufs_usrbio::session_client::{UsrbioOpenPayload, UsrbioTwoPathPayload};
+    use zulufs_usrbio::{
+        MAX_USRBIO_PATH_BYTES, MAX_USRBIO_PATH_COMPONENTS,
+        MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, RING_FLAG_SESSION_CLOSED, SqEntry, UsrbioOp,
+    };
+
+    struct CountingUsrbioBackend {
+        inner: Arc<InMemoryBackend>,
+        calls: AtomicU64,
+    }
+    impl UsrbioBackend for CountingUsrbioBackend {
+        fn handle_op<'a>(
+            &'a self,
+            ctx: &'a SessionIsolationCtx,
+            req: UsrbioRequest,
+            active_peers: ActivePeersTracker,
+        ) -> Pin<Box<dyn Future<Output = Result<UsrbioResponse>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.handle_op(ctx, req, active_peers)
+        }
+        fn on_session_closed<'a>(
+            &'a self,
+            session_id: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.inner.on_session_closed(session_id)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock_primary = tmp.path().join("usrbio-pathcap-primary.sock");
+    let sock_a = tmp.path().join("pathcap-a.sock");
+    let sock_b = tmp.path().join("pathcap-b.sock");
+    let slab_size = 128 * 1024u32;
+    let ring = SessionRingConfig {
+        sq_capacity: 32,
+        cq_capacity: 32,
+        read_slab_count: 4,
+        write_slab_count: 4,
+        slab_size,
+    };
+    let mut dcfg = UsrbioDaemonConfig::new(sock_primary.clone());
+    dcfg.shm_dir = tmp.path().join("shm");
+    dcfg.op_timeout = Duration::from_secs(2);
+
+    let mem = InMemoryBackend::new();
+    mem.seed_file("/fast.bin", b"fast-ok".to_vec());
+    let mut deep_paths = Vec::new();
+    for i in 0..12usize {
+        let p = format!("d{i:02}/{}leaf", "a/".repeat(198));
+        assert_eq!(p.split('/').filter(|s| !s.is_empty()).count(), 200);
+        mem.seed_file(&p, format!("val-{i:02}").into_bytes());
+        deep_paths.push(p);
+    }
+    let counting = Arc::new(CountingUsrbioBackend {
+        inner: Arc::clone(&mem),
+        calls: AtomicU64::new(0),
+    });
+
+    let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let daemon = UsrbioDaemon::start(
+        dcfg,
+        Arc::clone(&counting) as Arc<dyn UsrbioBackend>,
+        transport,
+    )
+    .await
+    .expect("start pathcap daemon");
+    daemon
+        .add_bound_listener(sock_a.clone(), "/tenant-a".into(), KvNamespaceId(501))
+        .expect("bind listener A");
+    daemon
+        .add_bound_listener(sock_b.clone(), "/tenant-b".into(), KvNamespaceId(502))
+        .expect("bind listener B");
+
+    // 1. Handshake rejects oversized / overly deep mount_subpath on unbound primary listener.
+    let sp_hs = sock_primary.clone();
+    tokio::task::spawn_blocking(move || {
+        for bad_subpath in [
+            format!("/{}", "s".repeat(MAX_USRBIO_PATH_BYTES)),
+            format!("/{}", vec!["a"; MAX_USRBIO_PATH_COMPONENTS + 1].join("/")),
+        ] {
+            let stream = StdUnixStream::connect(&sp_hs).expect("connect primary");
+            let req = HandshakeReq {
+                client_pid: std::process::id(),
+                mount_subpath: bad_subpath,
+                kv_namespace_id: 500,
+                ring_config: ring,
+            };
+            let req_bytes = zulufs_common::encode_compact(&req).expect("encode hs");
+            send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hs");
+            let (resp_bytes, fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hs");
+            let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode");
+            assert!(!resp.accepted, "bad mount_subpath must be rejected");
+            assert!(fd_opt.is_none());
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Single-session raw SQE rejection checks (14 invalid SQEs * 2 = 28 < MAX_MALFORMED_SQE_STRIKES).
+    let sa_raw = sock_a.clone();
+    tokio::task::spawn_blocking(move || {
+        let stream = StdUnixStream::connect(&sa_raw).expect("raw connect A");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).expect("encode hs");
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).expect("send hs");
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).expect("recv hs");
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).expect("decode hs");
+        assert!(resp.accepted);
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .unwrap();
+        let shm = ShmRegion::from_fd(shm_fd_opt.unwrap(), layout).unwrap();
+
+        let submit_raw = |seq: u64, op: UsrbioOp, flags: u16, length: u64, payload: &[u8]| -> i32 {
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                assert!(std::time::Instant::now() < deadline, "free write timeout");
+                std::thread::yield_now();
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            if !payload.is_empty() {
+                shm.write_slab_bytes_volatile(tok.slab_index, 0, payload)
+                    .unwrap();
+            }
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id: seq + 1,
+                    op: op as u16,
+                    flags,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: payload.len() as u32,
+                    inode_id: 0,
+                    offset: 0,
+                    length,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                assert!(std::time::Instant::now() < deadline, "CQ timeout");
+                std::thread::yield_now();
+            }
+            let cqe = shm.read_cq_entry_volatile(cq_head);
+            shm.cq_head()
+                .store(cq_head.wrapping_add(1), Ordering::Release);
+            cqe.status_errno
+        };
+
+        let over_4096 = "x".repeat(MAX_USRBIO_PATH_BYTES + 1);
+        let over_comps = format!("{}a", "a/".repeat(MAX_USRBIO_PATH_COMPONENTS));
+        let over_seg = "c".repeat(256);
+        let mut seq = 0u64;
+        for (label, p) in [
+            ("stat >4096", over_4096.as_str()),
+            ("stat >256 comps", over_comps.as_str()),
+            ("stat >255 seg", over_seg.as_str()),
+            ("stat NUL", "/a\0b"),
+        ] {
+            assert_eq!(
+                submit_raw(seq, UsrbioOp::Stat, 0, 0, p.as_bytes()),
+                libc::EINVAL,
+                "{label}"
+            );
+            seq += 1;
+        }
+
+        let mut pwrite_payload = (4097u32).to_le_bytes().to_vec();
+        pwrite_payload.extend_from_slice(&vec![b'a'; 4097]);
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Pwrite, 0, 0, &pwrite_payload),
+            libc::EINVAL,
+            "PwritePath path_len=4097"
+        );
+        seq += 1;
+
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Open, 0, 0, &vec![0u8; 4161]),
+            libc::EINVAL,
+            "Open payload >4160"
+        );
+        seq += 1;
+
+        let open_deep = zulufs_common::encode_compact(&UsrbioOpenPayload {
+            path: over_comps.clone(),
+            write: false,
+            trunc: false,
+        })
+        .unwrap();
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Open, 0, 0, &open_deep),
+            libc::EINVAL,
+            "Open compact >256 comps"
+        );
+        seq += 1;
+
+        for (op, label) in [(UsrbioOp::Rename, "Rename"), (UsrbioOp::Symlink, "Symlink")] {
+            for (src, dst, side) in [
+                (over_comps.as_str(), "/ok", "src"),
+                ("/ok", over_comps.as_str(), "dst"),
+            ] {
+                let enc = zulufs_common::encode_compact(&UsrbioTwoPathPayload {
+                    src: src.into(),
+                    dst: dst.into(),
+                })
+                .unwrap();
+                assert_eq!(
+                    submit_raw(seq, op, 0, 0, &enc),
+                    libc::EINVAL,
+                    "{label} bad {side}"
+                );
+                seq += 1;
+            }
+        }
+
+        let rr_over_bytes = vec![0u8; MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES + 4096];
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::ReadRanges, 0, 0, &rr_over_bytes),
+            libc::EINVAL,
+            "ReadRangesPath >64 KiB payload"
+        );
+        seq += 1;
+
+        let rr_many_unique: Vec<ReadRangeItem> = (0..10usize)
+            .map(|i| ReadRangeItem {
+                path: format!("{}f{i}", "a/".repeat(255)),
+                offset: 0,
+                len: 0,
+                dst_offset: 0,
+            })
+            .collect();
+        let rr_unique_bytes = zulufs_common::encode_compact(&rr_many_unique).unwrap();
+        assert!(rr_unique_bytes.len() <= MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::ReadRanges, 0, 0, &rr_unique_bytes),
+            libc::EINVAL,
+            "ReadRangesPath >2048 unique components"
+        );
+        seq += 1;
+
+        assert_eq!(
+            submit_raw(seq, UsrbioOp::Ping, 0, 0, b"unexpected"),
+            libc::EINVAL,
+            "Ping with unexpected write slab"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        counting.calls.load(Ordering::Acquire),
+        0,
+        "all malformed path/payload SQEs must be rejected before spawning backend tasks"
+    );
+
+    // 3. Flooding 128 KiB `a/a/...` Stat SQEs disconnects attacker without starving listener B.
+    let mut ccfg_b = UsrbioClientConfig::new(sock_b.clone());
+    ccfg_b.ring_config = ring;
+    let cb = Arc::new(
+        tokio::task::spawn_blocking(move || UsrbioClient::connect(ccfg_b).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let sa_flood = sock_a.clone();
+    let flooder = tokio::task::spawn_blocking(move || {
+        let stream = StdUnixStream::connect(&sa_flood).expect("flood connect");
+        let req = HandshakeReq {
+            client_pid: std::process::id(),
+            mount_subpath: "/tenant-a".into(),
+            kv_namespace_id: 501,
+            ring_config: ring,
+        };
+        let req_bytes = zulufs_common::encode_compact(&req).unwrap();
+        send_with_fd(stream.as_raw_fd(), &req_bytes, None).unwrap();
+        let (resp_bytes, shm_fd_opt) = recv_with_fd(stream.as_raw_fd(), 8192).unwrap();
+        let resp: HandshakeResp = zulufs_common::decode_compact(&resp_bytes).unwrap();
+        assert!(resp.accepted);
+        let layout = ShmLayout::compute(
+            resp.ring_config.sq_capacity,
+            resp.ring_config.cq_capacity,
+            resp.ring_config.read_slab_count,
+            resp.ring_config.write_slab_count,
+            resp.ring_config.slab_size,
+        )
+        .unwrap();
+        let shm = ShmRegion::from_fd(shm_fd_opt.unwrap(), layout).unwrap();
+        let huge_path = "a/".repeat(64 * 1024);
+        assert_eq!(huge_path.len(), slab_size as usize);
+
+        let mut disconnected = false;
+        for seq in 0..32u64 {
+            if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0 {
+                disconnected = true;
+                break;
+            }
+            let fw_head = shm.free_write_head().load(Ordering::Acquire);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while shm.free_write_tail().load(Ordering::Acquire) == fw_head {
+                if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0
+                    || std::time::Instant::now() >= deadline
+                {
+                    disconnected = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if disconnected {
+                break;
+            }
+            let tok = shm.read_free_write_token_volatile(fw_head);
+            shm.free_write_head()
+                .store(fw_head.wrapping_add(1), Ordering::Release);
+            shm.write_slab_bytes_volatile(tok.slab_index, 0, huge_path.as_bytes())
+                .unwrap();
+            let sq_tail = shm.sq_tail().load(Ordering::Acquire);
+            shm.write_sq_entry_volatile(
+                sq_tail,
+                SqEntry {
+                    req_id: seq + 1,
+                    op: UsrbioOp::Stat as u16,
+                    flags: 0,
+                    slab_index: tok.slab_index,
+                    slab_generation: tok.generation,
+                    payload_len: slab_size,
+                    inode_id: 0,
+                    offset: 0,
+                    length: 0,
+                    aux_u64: 0,
+                    aux2_u64: 0,
+                },
+            );
+            shm.sq_tail()
+                .store(sq_tail.wrapping_add(1), Ordering::Release);
+            ring_doorbell_nonblocking(stream.as_raw_fd());
+
+            let cq_head = shm.cq_head().load(Ordering::Acquire);
+            while shm.cq_tail().load(Ordering::Acquire) == cq_head {
+                if (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0
+                    || std::time::Instant::now() >= deadline
+                {
+                    disconnected = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if !disconnected {
+                let cqe = shm.read_cq_entry_volatile(cq_head);
+                shm.cq_head()
+                    .store(cq_head.wrapping_add(1), Ordering::Release);
+                assert_eq!(cqe.status_errno, libc::EINVAL);
+            }
+        }
+        assert!(
+            disconnected || (shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0,
+            "128 KiB deep-path flood must hit malformed budget and disconnect"
+        );
+    });
+
+    let cb_check = Arc::clone(&cb);
+    let peer_b = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let mut dst = [0u8; 7];
+            let t0 = std::time::Instant::now();
+            let n = cb_check
+                .pread_into("/fast.bin", 0, &mut dst)
+                .expect("peer B unaffected by 128 KiB path flood");
+            assert_eq!(&dst[..n], b"fast-ok");
+            assert!(t0.elapsed() < Duration::from_millis(250));
+        }
+    });
+    peer_b.await.unwrap();
+    flooder.await.unwrap();
+    let calls_before_valid = counting.calls.load(Ordering::Acquire);
+    assert_eq!(
+        calls_before_valid, 8,
+        "only listener B's 8 reads should have reached backend"
+    );
+
+    // 4. Legitimate ReadRanges across 12 distinct 200-component paths (2400 > 2048 unique comps)
+    //    auto-splits batches in UsrbioClient and succeeds.
+    let cb_rr = Arc::clone(&cb);
+    tokio::task::spawn_blocking(move || {
+        let items: Vec<ReadRangeItem> = deep_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ReadRangeItem {
+                path: p.clone(),
+                offset: 0,
+                len: 6,
+                dst_offset: (i * 6) as u32,
+            })
+            .collect();
+        let mut out = vec![0u8; deep_paths.len() * 6];
+        let got = cb_rr
+            .read_ranges_into(&items, &mut out)
+            .expect("client auto-splits ReadRanges across unique-component budget");
+        assert_eq!(got, deep_paths.len() * 6);
+        for i in 0..deep_paths.len() {
+            assert_eq!(&out[i * 6..(i + 1) * 6], format!("val-{i:02}").as_bytes());
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        counting.calls.load(Ordering::Acquire) >= calls_before_valid + 2,
+        "12x200 unique components must split into at least 2 ReadRanges batches"
+    );
+
     daemon.shutdown().await;
 }

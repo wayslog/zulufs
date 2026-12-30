@@ -18,8 +18,8 @@ pub mod fuse_uring;
 
 pub use handle_table::{HandleTable, HandleTableSnapshot, OpenDirEntry, OpenFileEntry};
 pub use handoff::{
-    DaemonHandoffSnapshot, FdHolderClient, GracefulHandoffMarker, HandoffCutoverReport,
-    MountUpgradeCoordinator,
+    DaemonHandoffSnapshot, FdHolderClient, GracefulHandoffMarker, HANDOFF_PROTO_V2_HELLO,
+    HANDOFF_PROTO_V2_OK, HandoffCutoverReport, MountUpgradeCoordinator,
 };
 pub use notify_wire::{
     FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE, encode_fuse_notify_inval_entry,
@@ -55,7 +55,10 @@ pub use vfs_ops::{
 #[cfg(target_os = "linux")]
 pub use fuse_backend::{
     FuseMountHandle, KernelFuseNotifier, StandbyFuseSession, ZulufsFuseFs, adopt_and_serve_fuse,
-    mount_and_serve_fuse,
+    mount_and_serve_fuse, mount_and_serve_fuse_with_options,
+    mountinfo_has_fuse_default_permissions,
 };
 #[cfg(target_os = "linux")]
-pub use fuse_uring::{dispatch_fuse_uring_entry, mount_and_serve_fuse_uring};
+pub use fuse_uring::{
+    dispatch_fuse_uring_entry, mount_and_serve_fuse_uring, mount_and_serve_fuse_uring_with_options,
+};

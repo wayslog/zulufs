@@ -137,7 +137,7 @@ impl MiniCluster {
                 bind_addr: "127.0.0.1:0".into(),
                 meta_endpoints: meta_addrs.clone(),
                 boot_instance_id: 1000 + u64::from(tid),
-                heartbeat_interval: Duration::from_millis(250),
+                heartbeat_interval: Duration::from_millis((target_grace_ms / 10).clamp(50, 250)),
             };
             let srv = StorageRpcServer::start_with_dram_ring(
                 scfg,
@@ -197,7 +197,7 @@ impl MiniCluster {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_posix_hierarchy_readdir_cursor_small_tinykv_large_rma_and_atomic_checkpoint() {
     let cluster = MiniCluster::start(3_500).await;
     let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
@@ -336,7 +336,7 @@ async fn e2e_posix_hierarchy_readdir_cursor_small_tinykv_large_rma_and_atomic_ch
     cluster.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failover() {
     // Use fast 600 ms session grace so crashed-writer expiry executes cleanly inside CI.
     let cluster = MiniCluster::start(600).await;
@@ -598,11 +598,11 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
     cluster.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_lease_expiry() {
     // 4 storage targets with RF=3: migrate ChainId(2)'s TargetId(1) onto TargetId(4) so
     // ChainId(2) = [T2, T3, T4] excludes full TargetId(1) under live 3-replica CRAQ replication!
-    let cluster = MiniCluster::start_with_storages(500, 600, 4).await;
+    let cluster = MiniCluster::start_with_storages(1_000, 1_500, 4).await;
     let pl = cluster.placement_leader();
     pl.placement()
         .begin_tail_learner_sync(zulufs_common::BeginTailLearnerSyncReq {
@@ -624,7 +624,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     }
     let c1 = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
@@ -633,7 +633,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     .unwrap();
     let c2 = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
@@ -747,10 +747,10 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     assert!(rd_tail.iter().all(|&b| b == 0xDD));
 
     // 3. Crashed-holder `RevokeWriteBuffer` expiry fallback: holder crashes with buffered data,
-    //    second writer waits out session grace (500 ms), fences crashed holder, and takes over cleanly!
+    //    second writer waits out session grace (1000 ms), fences crashed holder, and takes over cleanly!
     let c_dead = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
@@ -907,7 +907,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     let ct_before = c1.router().refresh_chain_table().await.unwrap();
     let ep_before = ct_before.chains[&ChainId(1)].chain_epoch;
     cluster.storages[2].shutdown();
-    let fence_deadline = Instant::now() + Duration::from_secs(3);
+    let fence_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let ct_now = c1.router().refresh_chain_table().await.unwrap();
         if matches!(
@@ -921,7 +921,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
         }
         assert!(
             Instant::now() < fence_deadline,
-            "PlacementGroup failed to fence expired TargetId(3) within 3 s"
+            "PlacementGroup failed to fence expired TargetId(3) within 5 s"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

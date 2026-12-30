@@ -700,6 +700,52 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .await?,
                 )
             }
+            RpcOpCode::NsVerifyWriterHandle => {
+                let req: zulufs_common::VerifyWriterHandleReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.inode_id.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.verify_writer_handle(req).await?)
+            }
+            RpcOpCode::NsUnlinkChecked => {
+                let req: zulufs_common::CheckedUnlinkReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.req.parent.home_shard()));
+                self.ns_for_shard(sh)?.unlink_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsRmdirChecked => {
+                let req: zulufs_common::CheckedRmdirReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.req.parent.home_shard()));
+                self.ns_for_shard(sh)?.rmdir_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsRenameChecked => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                self.ns_for_shard(target_shard)?.rename_checked(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsSealAndAtomicRenameChecked => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .seal_and_atomic_rename_checked(req)
+                        .await?,
+                )
+            }
+            RpcOpCode::NsSyncDirOwnerMode => {
+                let req: zulufs_common::SyncDirOwnerModeReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                self.ns_for_shard(sh)?.sync_dir_owner_mode(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsGetDirOwnerMode => {
+                let req: zulufs_common::GetDirOwnerModeReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                let resp = self.ns_for_shard(sh)?.get_dir_owner_mode(req).await?;
+                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+            }
             RpcOpCode::RdmaExchangeQp => Err(ZulufsError::RdmaUnavailable(
                 "MetaServer serves control-plane RPCs over the TCP Control lane (ADR-0004)".into(),
             )),

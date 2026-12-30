@@ -181,6 +181,21 @@ async fn start_cluster(
         .expect("shard 0")
         .bootstrap_root()
         .await?;
+    // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let _ = meta
+        .namespace_shard(HomeShardId(0))
+        .expect("shard 0")
+        .setattr(zulufs_common::SetattrReq {
+            inode_id: zulufs_common::InodeId::ROOT,
+            mode: None,
+            uid: Some(euid),
+            gid: Some(egid),
+            atime_ns: None,
+            mtime_ns: None,
+            size: None,
+        })
+        .await?;
     let ep_str = meta.endpoint().as_str().to_owned();
     for sh in &shards {
         meta.placement()

@@ -80,6 +80,13 @@ pub enum RpcOpCode {
     NsPurgeTrash = 0x032D,
     NsListInodes = 0x032E,
     NsCrossShardRenameCommit = 0x032F,
+    NsVerifyWriterHandle = 0x0330,
+    NsUnlinkChecked = 0x0331,
+    NsRmdirChecked = 0x0332,
+    NsRenameChecked = 0x0333,
+    NsSealAndAtomicRenameChecked = 0x0334,
+    NsSyncDirOwnerMode = 0x0335,
+    NsGetDirOwnerMode = 0x0336,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -177,6 +184,13 @@ impl RpcOpCode {
             0x032D => Some(Self::NsPurgeTrash),
             0x032E => Some(Self::NsListInodes),
             0x032F => Some(Self::NsCrossShardRenameCommit),
+            0x0330 => Some(Self::NsVerifyWriterHandle),
+            0x0331 => Some(Self::NsUnlinkChecked),
+            0x0332 => Some(Self::NsRmdirChecked),
+            0x0333 => Some(Self::NsRenameChecked),
+            0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
+            0x0335 => Some(Self::NsSyncDirOwnerMode),
+            0x0336 => Some(Self::NsGetDirOwnerMode),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -855,6 +869,19 @@ pub struct CloseFileReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleReq {
+    pub inode_id: InodeId,
+    pub session_id: u64,
+    pub handle_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleResp {
+    pub attr: InodeAttr,
+    pub owns_writer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupReq {
     pub parent: InodeId,
     pub name: String,
@@ -1024,6 +1051,63 @@ pub struct SealAndAtomicRenameReq {
     pub dst_name: String,
     pub final_size: u64,
     pub observed_truncate_seq: u32,
+}
+
+/// Expected state of a directory entry verified atomically inside the Namespace Raft FSM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpectedDentry {
+    Absent,
+    Inode(InodeId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedUnlinkReq {
+    pub req: UnlinkReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRmdirReq {
+    pub req: RmdirReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRenameReq {
+    pub req: RenameReq,
+    pub caller_uid: u32,
+    pub expected_src_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedSealAndAtomicRenameReq {
+    pub req: SealAndAtomicRenameReq,
+    pub caller_uid: u32,
+    pub expected_tmp_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SyncDirOwnerModeReq {
+    pub dir_ino: InodeId,
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeReq {
+    pub dir_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeResp {
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1900,6 +1984,29 @@ pub enum CrossShardRenameAction {
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+    },
+    /// Appended at end to preserve positional compact codec compatibility for existing variants.
+    InstallDstChecked {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+        caller_uid: u32,
+        expected_dst: ExpectedDentry,
+    },
+    RemoveSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
+    AuthorizeSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
     },
 }
 

@@ -473,3 +473,58 @@ async fn symlink_sandbox_enforces_d064_on_relative_absolute_prefix_and_eloop() {
     client.shutdown();
     cluster.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_limits_reject_oversized_deep_and_nul_paths_early() {
+    let huge_2m = "a/".repeat(1_048_576);
+    let too_many_comps = format!("{}a", "a/".repeat(256));
+    let long_comp = "x".repeat(256);
+    let nul_path = "/a\0b";
+
+    let cluster = MiniCluster::start().await;
+    let client = cluster.connect_client(None).await;
+
+    for bad in [
+        huge_2m.as_str(),
+        too_many_comps.as_str(),
+        long_comp.as_str(),
+        nul_path,
+    ] {
+        assert!(
+            matches!(
+                validate_symlink_target(10, bad, None),
+                Err(ZulufsError::InvalidArgument(_))
+            ),
+            "validate_symlink_target must reject bad path (len={})",
+            bad.len()
+        );
+        assert!(
+            matches!(normalize_subpath(bad), Err(ZulufsError::InvalidArgument(_))),
+            "normalize_subpath must reject bad path (len={})",
+            bad.len()
+        );
+        assert!(
+            matches!(
+                client
+                    .resolve_path_sandboxed(InodeId::ROOT, bad, None, true)
+                    .await,
+                Err(ZulufsError::InvalidArgument(_))
+            ),
+            "resolve_path_sandboxed must reject bad path (len={})",
+            bad.len()
+        );
+        assert!(
+            matches!(
+                client
+                    .resolve_parent_sandboxed(InodeId::ROOT, bad, None)
+                    .await,
+                Err(ZulufsError::InvalidArgument(_))
+            ),
+            "resolve_parent_sandboxed must reject bad path (len={})",
+            bad.len()
+        );
+    }
+
+    client.shutdown();
+    cluster.shutdown().await;
+}
