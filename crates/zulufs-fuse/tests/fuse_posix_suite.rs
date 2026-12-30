@@ -405,11 +405,11 @@ async fn dual_plane_usrbio_to_fuse_coherence_tenant_isolation_and_cross_node_flu
 
     // Create two tenant directories `/tenant_a` and `/tenant_b`.
     let ta = client_a
-        .mkdir(InodeId::ROOT, "tenant_a", 0o755)
+        .mkdir(InodeId::ROOT, "tenant_a", 0o1777)
         .await
         .unwrap();
     let tb = client_a
-        .mkdir(InodeId::ROOT, "tenant_b", 0o755)
+        .mkdir(InodeId::ROOT, "tenant_b", 0o1777)
         .await
         .unwrap();
     let (bfh, battr) = client_a

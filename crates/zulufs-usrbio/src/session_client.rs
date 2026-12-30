@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{InodeAttr, InodeId, Result, ZulufsError};
 
 use crate::ring_abi::{
-    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
-    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion,
-    SlabToken, SqEntry, UsrbioOp, errno_to_error,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_READ_RANGES_ITEMS,
+    MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
+    SQE_FLAG_CHUNK_KV_HAS_TTL, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
 };
 use crate::scm_rights::{
     HandshakeReq, HandshakeResp, SessionRingConfig, configure_socket_nosigpipe,
@@ -1342,12 +1343,17 @@ impl UsrbioClient {
         }
 
         let slab_size = self.slab_size() as usize;
+        let max_req_payload = slab_size.min(MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
         let mut total_bytes = 0usize;
         let mut idx = 0usize;
         while idx < items.len() {
-            // Pack as many ranges into one Read slab as fit cleanly inside `slab_size`.
+            // Pack as many ranges into one Read slab as fit cleanly inside `slab_size`,
+            // the daemon's ReadRangesPath control-payload cap, and unique-component budget.
             let mut batch: Vec<ReadRangeItem> = Vec::new();
             let mut batch_dst_offsets: Vec<(usize, usize, usize)> = Vec::new(); // (slab_off, dst_off, len)
+            let mut unique_paths: HashSet<&str> = HashSet::new();
+            let mut unique_components = 0usize;
+            let mut est_payload_bytes = 8usize;
             let mut slab_cursor = 0usize;
 
             while idx < items.len() {
@@ -1364,9 +1370,25 @@ impl UsrbioClient {
                     }
                     break;
                 }
-                if slab_cursor + len > slab_size && !batch.is_empty() {
+                let added_comps = if unique_paths.contains(it.path.as_str()) {
+                    0
+                } else {
+                    it.path.split('/').filter(|s| !s.is_empty()).count()
+                };
+                let item_est_bytes = it.path.len().saturating_add(32);
+                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
+                    || slab_cursor.saturating_add(len) > slab_size
+                    || est_payload_bytes.saturating_add(item_est_bytes) > max_req_payload
+                    || unique_components.saturating_add(added_comps)
+                        > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS)
+                    && !batch.is_empty()
+                {
                     break;
                 }
+                if unique_paths.insert(it.path.as_str()) {
+                    unique_components = unique_components.saturating_add(added_comps);
+                }
+                est_payload_bytes = est_payload_bytes.saturating_add(item_est_bytes);
                 batch.push(ReadRangeItem {
                     path: it.path.clone(),
                     offset: it.offset,
@@ -1382,8 +1404,8 @@ impl UsrbioClient {
                 continue;
             }
             let req_bytes = zulufs_common::encode_compact(&batch)?;
-            if req_bytes.len() > slab_size {
-                // Fallback: issue each item individually if serialized metadata exceeds slab_size.
+            if req_bytes.len() > max_req_payload {
+                // Fallback: issue each item individually if serialized metadata exceeds cap.
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
                     let n =
                         self.pread_into(&it.path, it.offset, &mut dst[*dst_off..*dst_off + *len])?;
@@ -1435,20 +1457,107 @@ impl UsrbioClient {
             return Ok(0);
         }
         let slab_size = self.slab_size() as usize;
-        let mut req_bytes = Vec::with_capacity(4 + std::mem::size_of_val(specs));
-        req_bytes.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        // Each wire-encoded `ReadRangeSpec` takes 24 bytes after the 4-byte count header.
+        let max_specs = MAX_USRBIO_READ_RANGES_ITEMS
+            .min(slab_size.saturating_sub(4) / 24)
+            .max(1);
         let mut max_end = 0usize;
+        let mut aggregate_bytes = Some(0usize);
         for sp in specs {
+            let len = sp.len as usize;
             let end = (sp.dst_offset as usize)
-                .checked_add(sp.len as usize)
+                .checked_add(len)
                 .ok_or_else(|| ZulufsError::InvalidArgument("ReadRangeSpec overflow".into()))?;
-            if end > dst.len() || end > slab_size {
+            if end > dst.len() {
                 return Err(ZulufsError::InvalidArgument(format!(
-                    "ReadRangeSpec end {end} exceeds dst ({}) or slab ({slab_size})",
+                    "ReadRangeSpec end {end} exceeds dst ({})",
                     dst.len()
                 )));
             }
+            if len > slab_size {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ReadRangeSpec len {len} exceeds slab ({slab_size})"
+                )));
+            }
             max_end = max_end.max(end);
+            aggregate_bytes = aggregate_bytes.and_then(|acc| acc.checked_add(len));
+        }
+
+        if specs.len() > max_specs
+            || max_end > slab_size
+            || aggregate_bytes.is_none_or(|total| total > slab_size)
+        {
+            let mut total_bytes = 0usize;
+            let mut idx = 0usize;
+            while idx < specs.len() {
+                let mut batch: Vec<ReadRangeSpec> = Vec::new();
+                let mut batch_dst_offsets: Vec<(usize, usize, usize)> = Vec::new();
+                let mut slab_cursor = 0usize;
+                while idx < specs.len() {
+                    let sp = specs[idx];
+                    let len = sp.len as usize;
+                    if (batch.len() >= max_specs || slab_cursor.saturating_add(len) > slab_size)
+                        && !batch.is_empty()
+                    {
+                        break;
+                    }
+                    batch.push(ReadRangeSpec {
+                        inode_id: sp.inode_id,
+                        offset: sp.offset,
+                        len: sp.len,
+                        dst_offset: slab_cursor as u32,
+                    });
+                    batch_dst_offsets.push((slab_cursor, sp.dst_offset as usize, len));
+                    slab_cursor += len;
+                    idx += 1;
+                }
+                let mut req_bytes = Vec::with_capacity(4 + batch.len() * 24);
+                req_bytes.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+                for sp in &batch {
+                    req_bytes.extend_from_slice(&sp.inode_id.to_le_bytes());
+                    req_bytes.extend_from_slice(&sp.offset.to_le_bytes());
+                    req_bytes.extend_from_slice(&sp.len.to_le_bytes());
+                    req_bytes.extend_from_slice(&sp.dst_offset.to_le_bytes());
+                }
+                let dst_cell = std::cell::RefCell::new(&mut *dst);
+                let copied = self.execute_op(
+                    UsrbioOp::ReadRanges,
+                    1,
+                    0,
+                    0,
+                    slab_cursor as u64,
+                    batch.len() as u64,
+                    0,
+                    Some(&req_bytes),
+                    |shm, cqe| {
+                        let valid_bytes = cqe.bytes_transferred as usize;
+                        let mut out = dst_cell.borrow_mut();
+                        let mut sum = 0usize;
+                        for &(slab_off, dst_off, len) in &batch_dst_offsets {
+                            if len == 0 || slab_off >= valid_bytes {
+                                continue;
+                            }
+                            let avail = (valid_bytes - slab_off).min(len);
+                            if avail > 0 {
+                                shm.read_slab_bytes_volatile(
+                                    cqe.slab_index,
+                                    slab_off,
+                                    &mut out[dst_off..dst_off + avail],
+                                )?;
+                                sum += avail;
+                            }
+                        }
+                        Ok(sum)
+                    },
+                )?;
+                total_bytes += copied;
+            }
+            return Ok(total_bytes);
+        }
+
+        let mut req_bytes = Vec::with_capacity(4 + std::mem::size_of_val(specs));
+        req_bytes.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        for sp in specs {
             req_bytes.extend_from_slice(&sp.inode_id.to_le_bytes());
             req_bytes.extend_from_slice(&sp.offset.to_le_bytes());
             req_bytes.extend_from_slice(&sp.len.to_le_bytes());
@@ -1729,11 +1838,15 @@ impl UsrbioClient {
         }
 
         let slab_size = self.slab_size() as usize;
+        let max_req_payload = slab_size.min(MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES);
         let mut total_bytes = 0usize;
         let mut idx = 0usize;
         while idx < items.len() {
             let mut batch: Vec<ReadRangeItem> = Vec::new();
             let mut batch_dst_offsets: Vec<(usize, usize, usize)> = Vec::new();
+            let mut unique_paths: HashSet<&str> = HashSet::new();
+            let mut unique_components = 0usize;
+            let mut est_payload_bytes = 8usize;
             let mut slab_cursor = 0usize;
 
             while idx < items.len() {
@@ -1751,9 +1864,25 @@ impl UsrbioClient {
                     }
                     break;
                 }
-                if slab_cursor + len > slab_size && !batch.is_empty() {
+                let added_comps = if unique_paths.contains(it.path.as_str()) {
+                    0
+                } else {
+                    it.path.split('/').filter(|s| !s.is_empty()).count()
+                };
+                let item_est_bytes = it.path.len().saturating_add(32);
+                if (batch.len() >= MAX_USRBIO_READ_RANGES_ITEMS
+                    || slab_cursor.saturating_add(len) > slab_size
+                    || est_payload_bytes.saturating_add(item_est_bytes) > max_req_payload
+                    || unique_components.saturating_add(added_comps)
+                        > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS)
+                    && !batch.is_empty()
+                {
                     break;
                 }
+                if unique_paths.insert(it.path.as_str()) {
+                    unique_components = unique_components.saturating_add(added_comps);
+                }
+                est_payload_bytes = est_payload_bytes.saturating_add(item_est_bytes);
                 batch.push(ReadRangeItem {
                     path: it.path.clone(),
                     offset: it.offset,
@@ -1769,7 +1898,7 @@ impl UsrbioClient {
                 continue;
             }
             let req_bytes = zulufs_common::encode_compact(&batch)?;
-            if req_bytes.len() > slab_size {
+            if req_bytes.len() > max_req_payload {
                 for (it, (_, dst_off, len)) in batch.iter().zip(batch_dst_offsets.iter()) {
                     // SAFETY: `*dst_off + *len <= dst_len` verified above.
                     let n = unsafe {

@@ -35,8 +35,9 @@ pub use error::{PosixErrorKind, Result, ZulufsError};
 pub use ids::{
     CHUNK_SIZE_BYTES, CRC_BLOCK_SIZE_BYTES, CfId, ChainEpoch, ChainId, ChunkId, ChunkKvKey,
     ChunkVersion, DEFAULT_VIRTUAL_SLICES, HomeShardId, HostId, InodeId, KvNamespaceId,
-    MAX_LOCAL_INODE_SEQ, ModelLayoutSalt, RackId, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK,
-    SUBSLOT_256K_BYTES, SliceId, SliceSeq, TINY_KV_MAX_BYTES, TargetId,
+    MAX_LOCAL_INODE_SEQ, MAX_POSIX_COMPONENT_BYTES, MAX_POSIX_PATH_BYTES,
+    MAX_POSIX_PATH_COMPONENTS, ModelLayoutSalt, RackId, SUBBLOCK_SIZE_BYTES, SUBBLOCKS_PER_CHUNK,
+    SUBSLOT_256K_BYTES, SliceId, SliceSeq, TINY_KV_MAX_BYTES, TargetId, validate_posix_path,
 };
 pub use inode::{ChunkAllocMap, DirEntry, DurabilityPolicy, FileType, InodeAttr, StripeSeed};
 pub use protocol::{

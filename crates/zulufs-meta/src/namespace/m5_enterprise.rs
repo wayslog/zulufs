@@ -33,6 +33,14 @@ pub(crate) fn rename_dedup_key(is_remove_src: bool, intent_id: u64) -> [u8; 11] 
     key
 }
 
+/// Builds a source-side cross-shard rename authorization key (`b"NA/{intent_id_be8}"`).
+pub(crate) fn rename_src_auth_key(intent_id: u64) -> [u8; 11] {
+    let mut key = [0u8; 11];
+    key[0..3].copy_from_slice(b"NA/");
+    key[3..11].copy_from_slice(&intent_id.to_be_bytes());
+    key
+}
+
 /// Marks a cross-shard rename action executed in `b"N/I/"` or `b"N/R/"` (`R2 P0-2`).
 pub(crate) fn mark_rename_dedup_done<B: KvWriteBatch>(
     cfs: GroupCfHandles,
@@ -344,6 +352,10 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             batch.delete(cfs.state_cf, &encode_ino_key(b"D/", dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
             batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
+            batch.delete(
+                cfs.state_cf,
+                &encode_ino_key(PREFIX_DIR_OWNER_MODE, dir_ino),
+            );
         }
         CrossShardOutboxOp::AdjustQuota {
             quota_root_ino,

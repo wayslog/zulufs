@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -362,7 +363,9 @@ impl FileSystem for ZulufsFuseFs {
             None
         };
         let set = VfsSetattr {
-            mode: valid.contains(SetattrValid::MODE).then_some(attr.st_mode),
+            mode: valid
+                .contains(SetattrValid::MODE)
+                .then_some(attr.st_mode & 0o7777),
             uid: valid.contains(SetattrValid::UID).then_some(attr.st_uid),
             gid: valid.contains(SetattrValid::GID).then_some(attr.st_gid),
             size: valid
@@ -420,7 +423,7 @@ impl FileSystem for ZulufsFuseFs {
                 ctx_to_vfs(ctx),
                 InodeId::from_raw(parent),
                 name,
-                mode & !umask,
+                (mode & 0o7777) & !umask,
             ))
             .map_err(to_io_err)?;
         Ok(self.make_entry(&attr))
@@ -514,7 +517,7 @@ impl FileSystem for ZulufsFuseFs {
                 ctx_to_vfs(ctx),
                 InodeId::from_raw(parent),
                 name,
-                args.mode & !args.umask,
+                (args.mode & 0o7777) & !args.umask,
                 args.flags,
             ))
             .map_err(to_io_err)?;
@@ -731,15 +734,26 @@ impl FileSystem for ZulufsFuseFs {
 /// `canonicalize()`/`is_dir()` self-deadlock on the mountpoint during the `< 50 ms` cutover!
 pub struct StandbyFuseSession {
     session: FuseSession,
+    allow_other: bool,
 }
 
 impl StandbyFuseSession {
     pub fn prepare_during_prewarm(mountpoint: &Path) -> Result<Self> {
+        Self::prepare_during_prewarm_with_options(mountpoint, false)
+    }
+
+    pub fn prepare_during_prewarm_with_options(
+        mountpoint: &Path,
+        allow_other: bool,
+    ) -> Result<Self> {
         let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false).map_err(|e| {
             ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}")))
         })?;
-        session.set_allow_other(false);
-        Ok(Self { session })
+        session.set_allow_other(allow_other);
+        Ok(Self {
+            session,
+            allow_other,
+        })
     }
 }
 
@@ -982,18 +996,115 @@ pub fn mount_and_serve_fuse(
     threads: usize,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
+    mount_and_serve_fuse_with_options(vfs, mountpoint, threads, false, rt)
+}
+
+/// Escapes special path characters matching Linux `fs/seq_file.c:mangle_path` in `/proc/self/mountinfo`.
+pub(crate) fn mangle_mountinfo_path(path: &Path) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.as_os_str().as_bytes().len());
+    for &b in path.as_os_str().as_bytes() {
+        match b {
+            b' ' => out.extend_from_slice(br"\040"),
+            b'\t' => out.extend_from_slice(br"\011"),
+            b'\n' => out.extend_from_slice(br"\012"),
+            b'\\' => out.extend_from_slice(br"\134"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Parses `/proc/self/mountinfo` and returns `true` iff the topmost FUSE mount (`maj == 0`,
+/// `fs_type` `fuse` or `fuse.*`) at `mountpoint` has the exact `default_permissions` superblock
+/// mount option enabled.
+pub fn mountinfo_has_fuse_default_permissions(mountinfo: &[u8], mountpoint: &Path) -> bool {
+    let target = mangle_mountinfo_path(mountpoint);
+    let mut matched_has_default_perms = None;
+    for line in mountinfo.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(sep_pos) = line.windows(3).position(|w| w == b" - ") else {
+            continue;
+        };
+        let left = &line[..sep_pos];
+        let right = &line[sep_pos + 3..];
+        let mut right_fields = right.split(|&b| b == b' ');
+        let Some(fs_type) = right_fields.next() else {
+            continue;
+        };
+        let _source = right_fields.next();
+        let Some(super_opts) = right_fields.next() else {
+            continue;
+        };
+        if fs_type != b"fuse" && !fs_type.starts_with(b"fuse.") {
+            continue;
+        }
+        let mut left_fields = left.split(|&b| b == b' ');
+        let _mount_id = left_fields.next();
+        let _parent_id = left_fields.next();
+        let Some(maj_min) = left_fields.next() else {
+            continue;
+        };
+        let _root = left_fields.next();
+        let Some(mp_field) = left_fields.next() else {
+            continue;
+        };
+        if mp_field != target.as_slice() || !maj_min.starts_with(b"0:") {
+            continue;
+        }
+        matched_has_default_perms = Some(
+            super_opts
+                .split(|&b| b == b',')
+                .any(|opt| opt == b"default_permissions"),
+        );
+    }
+    matched_has_default_perms.unwrap_or(false)
+}
+
+/// Fail-closed verification that `/proc/self/mountinfo` reports kernel `default_permissions` on
+/// the topmost FUSE mount at `mountpoint` without invoking `stat()` on the mountpoint.
+pub(crate) fn verify_fuse_mount_default_permissions(mountpoint: &Path) -> Result<()> {
+    let data = std::fs::read("/proc/self/mountinfo").map_err(ZulufsError::Io)?;
+    if !mountinfo_has_fuse_default_permissions(&data, mountpoint) {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "refusing to serve FUSE mount {} with allow_other without kernel default_permissions",
+            mountpoint.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Mounts `vfs` onto `mountpoint` via `/dev/fuse` with explicit `allow_other` FUSE option (needed
+/// for Kubernetes non-root Pods accessing bind-mounted subpaths under the root-owned `Mount Daemon`
+/// FUSE mount). `fuse-backend-rs` passes `default_permissions` on mount so the Linux VFS enforces
+/// POSIX UID/GID/supplementary-group (`fsGroup`)/mode/sticky-bit checks; when `allow_other` is
+/// `true`, this function verifies `default_permissions` fail-closed against `/proc/self/mountinfo`
+/// before serving requests.
+pub fn mount_and_serve_fuse_with_options(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    threads: usize,
+    allow_other: bool,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
     let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
         .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
-    session.set_allow_other(false);
+    session.set_allow_other(allow_other);
     session.mount().map_err(|e| {
         ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
     })?;
+    if allow_other && let Err(err) = verify_fuse_mount_default_permissions(session.mountpoint()) {
+        let _ = session.umount();
+        return Err(err);
+    }
     spawn_fuse_workers(vfs, session, threads, rt)
 }
 
 /// Adopts an already-mounted `/dev/fuse` FD claimed from `zulufs-fd-holder` onto a pre-warmed
-/// [`StandbyFuseSession`], enforcing `O_NONBLOCK` (`F_GETFL`/`F_SETFL | O_NONBLOCK`) before
-/// attaching worker channels (`ADR-0007`, `R4 P0-1`).
+/// [`StandbyFuseSession`], verifying kernel `default_permissions` when `allow_other` is enabled
+/// and enforcing `O_NONBLOCK` (`F_GETFL`/`F_SETFL | O_NONBLOCK`) before attaching worker channels
+/// (`ADR-0007`, `R4 P0-1`).
 pub fn adopt_and_serve_fuse(
     vfs: Arc<ZulufsVfs>,
     mut prepared: StandbyFuseSession,
@@ -1001,6 +1112,10 @@ pub fn adopt_and_serve_fuse(
     threads: usize,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
+    if prepared.allow_other {
+        // Reading `/proc/self/mountinfo` does not `stat()` the mountpoint, avoiding self-deadlock.
+        verify_fuse_mount_default_permissions(prepared.session.mountpoint())?;
+    }
     let raw = fuse_fd.as_raw_fd();
     // SAFETY: `fcntl(F_GETFL/F_SETFL)` modifies file status flags on the owned `/dev/fuse` fd.
     unsafe {
@@ -1014,4 +1129,74 @@ pub fn adopt_and_serve_fuse(
     }
     prepared.session.set_fuse_file(File::from(fuse_fd));
     spawn_fuse_workers(vfs, prepared.session, threads, rt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mountinfo_has_fuse_default_permissions;
+    use std::path::Path;
+
+    #[test]
+    fn mountinfo_default_permissions_checks_exact_token_escapes_and_overmounts() {
+        let ok_mountinfo = b"\
+51 29 0:42 / /var/lib/zulufs/mnt rw,nosuid,nodev - fuse.zulufs zulufs rw,user_id=0,group_id=0,default_permissions,allow_other\n";
+        assert!(mountinfo_has_fuse_default_permissions(
+            ok_mountinfo,
+            Path::new("/var/lib/zulufs/mnt")
+        ));
+
+        let missing_default_perms = b"\
+51 29 0:42 / /var/lib/zulufs/mnt rw,nosuid,nodev - fuse.zulufs zulufs rw,user_id=0,group_id=0,allow_other\n";
+        assert!(!mountinfo_has_fuse_default_permissions(
+            missing_default_perms,
+            Path::new("/var/lib/zulufs/mnt")
+        ));
+
+        // Overmount where earlier entry has default_permissions but topmost entry lacks it -> false.
+        let overmount_downgrade = b"\
+51 29 0:42 / /mnt/zulufs rw,nosuid - fuse.zulufs zulufs rw,default_permissions,allow_other\n\
+52 29 0:54 / /mnt/zulufs rw,nosuid - fuse zulufs rw,allow_other\n";
+        assert!(!mountinfo_has_fuse_default_permissions(
+            overmount_downgrade,
+            Path::new("/mnt/zulufs")
+        ));
+
+        // Overmount where earlier entry lacks default_permissions but topmost entry enables it -> true.
+        let overmount_upgrade = b"\
+51 29 0:42 / /mnt/zulufs rw,nosuid - fuse.zulufs zulufs rw,allow_other\n\
+52 29 0:54 / /mnt/zulufs rw,nosuid - fuse.zulufs zulufs rw,default_permissions,allow_other\n";
+        assert!(mountinfo_has_fuse_default_permissions(
+            overmount_upgrade,
+            Path::new("/mnt/zulufs")
+        ));
+
+        // Escaped mountpoint path (\040, \011, \134).
+        let escaped = b"\
+53 29 0:61 / /mnt/dir\\040with\\011tab\\134slash rw,nosuid - fuse.zulufs zulufs rw,default_permissions,allow_other\n";
+        assert!(mountinfo_has_fuse_default_permissions(
+            escaped,
+            Path::new("/mnt/dir with\ttab\\slash")
+        ));
+
+        // Exact token matching must reject substring decoys.
+        let decoy_tokens = b"\
+54 29 0:62 / /mnt/decoy rw,nosuid - fuse.zulufs zulufs rw,no_default_permissions,default_permissions_extra,allow_other\n";
+        assert!(!mountinfo_has_fuse_default_permissions(
+            decoy_tokens,
+            Path::new("/mnt/decoy")
+        ));
+
+        // Non-FUSE fstype or non-zero major device must be rejected.
+        let wrong_fs_and_dev = b"\
+55 29 0:77 / /mnt/ext4 rw,relatime - ext4 /dev/vdb rw,default_permissions\n\
+56 29 254:9 / /mnt/nonzero rw,nosuid - fuse.zulufs zulufs rw,default_permissions,allow_other\n";
+        assert!(!mountinfo_has_fuse_default_permissions(
+            wrong_fs_and_dev,
+            Path::new("/mnt/ext4")
+        ));
+        assert!(!mountinfo_has_fuse_default_permissions(
+            wrong_fs_and_dev,
+            Path::new("/mnt/nonzero")
+        ));
+    }
 }

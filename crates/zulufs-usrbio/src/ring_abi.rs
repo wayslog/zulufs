@@ -9,7 +9,10 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use zulufs_common::{PosixErrorKind, Result, ZulufsError};
+use zulufs_common::{
+    MAX_POSIX_COMPONENT_BYTES, MAX_POSIX_PATH_BYTES, MAX_POSIX_PATH_COMPONENTS, PosixErrorKind,
+    Result, ZulufsError,
+};
 
 /// Magic bytes `"ZULURING"` identifying a valid USRBIO shared-memory header.
 pub const RING_MAGIC: u64 = 0x5A55_4C55_5249_4E47;
@@ -31,6 +34,18 @@ pub const DEFAULT_WRITE_SLABS: u32 = 16;
 pub const DEFAULT_SLAB_SIZE: u32 = 256 * 1024;
 /// Maximum number of items allowed in a single `UsrbioOp::ChunkKvBatchGet` SQE.
 pub const MAX_USRBIO_CHUNK_KV_BATCH_ITEMS: usize = 1024;
+/// Maximum number of range items/specs allowed in a single `UsrbioOp::ReadRanges` SQE.
+pub const MAX_USRBIO_READ_RANGES_ITEMS: usize = 256;
+/// Maximum allowed USRBIO path byte length (`PATH_MAX = 4096`).
+pub const MAX_USRBIO_PATH_BYTES: usize = MAX_POSIX_PATH_BYTES;
+/// Maximum allowed byte length of a single USRBIO path component (`NAME_MAX = 255`).
+pub const MAX_USRBIO_COMPONENT_BYTES: usize = MAX_POSIX_COMPONENT_BYTES;
+/// Maximum allowed non-empty slash-separated components in a single USRBIO path.
+pub const MAX_USRBIO_PATH_COMPONENTS: usize = MAX_POSIX_PATH_COMPONENTS;
+/// Maximum serialized request payload bytes for path-based `UsrbioOp::ReadRanges`.
+pub const MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Maximum unique non-empty path components across all distinct paths in one `ReadRangesPath` SQE.
+pub const MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS: usize = 2048;
 
 /// USRBIO submission opcode (`u16`).
 #[repr(u16)]

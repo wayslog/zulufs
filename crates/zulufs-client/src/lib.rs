@@ -25,17 +25,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CloseFileReq, CommitWriteBarrierReq, CreateReq,
-    DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, FileType, FlockMode, FlockReq,
-    GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId, InodeAttr,
-    InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
-    ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp,
-    PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq, PurgeTrashReq,
-    PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
+    CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CheckedRenameReq, CheckedRmdirReq,
+    CheckedSealAndAtomicRenameReq, CheckedUnlinkReq, CloseFileReq, CommitWriteBarrierReq,
+    CreateReq, DirCursor, DirMeta, DirQuota, DrainPendingZeroReq, ExpectedDentry, FileType,
+    FlockMode, FlockReq, GetDirQuotaReq, GetDirQuotaResp, GetattrReq, GetattrResp, HomeShardId,
+    InodeAttr, InodeAttrResp, InodeId, InodeTruncateFence, LinkReq, ListInodesReq, ListInodesResp,
+    ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MAX_POSIX_PATH_COMPONENTS, MkdirReq,
+    OpenFileReq, OpenFileResp, PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq,
+    PurgeTrashReq, PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
     ReserveChunksReq, ReserveChunksResp, RestoreTrashReq, Result, RmdirReq, RpcOpCode,
     SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp,
     SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode,
-    ZulufsError,
+    ZulufsError, validate_posix_path,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{
@@ -59,6 +60,10 @@ pub use session_agent::{LocalInodeState, SessionAgent, SessionAgentSnapshot};
 
 /// Maximum symlink expansion depth (`POSIX SYMLOOP_MAX = 40`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Maximum total component walk steps permitted in a single path resolution.
+const MAX_PATH_RESOLUTION_STEPS: usize = 1024;
+/// Maximum pending components queued in `resolve_path_sandboxed_with_check` across symlink expansion.
+const MAX_PENDING_PATH_COMPONENTS: usize = MAX_POSIX_PATH_COMPONENTS * 2;
 
 /// Configuration for [`ZulufsClient`].
 #[derive(Debug, Clone)]
@@ -102,6 +107,7 @@ pub struct FileHandle {
 /// Normalizes a relative mount subpath (`""` / `"/"` -> empty vec, `"/a/b"` -> `["a", "b"]`),
 /// strictly rejecting `..` or OS path prefixes (`#D064`, `P1-3`).
 pub fn normalize_subpath(raw: &str) -> Result<Vec<String>> {
+    validate_posix_path(raw)?;
     let trimmed = raw.trim_start_matches('/');
     let mut parts = Vec::new();
     for comp in Path::new(trimmed).components() {
@@ -142,6 +148,7 @@ pub fn validate_symlink_target(
             "symlink target cannot be empty".into(),
         ));
     }
+    validate_posix_path(target)?;
     if target.starts_with('/') {
         let Some(prefix) = mountpoint_prefix else {
             return Err(ZulufsError::PermissionDenied(format!(
@@ -154,7 +161,7 @@ pub fn validate_symlink_target(
                 "absolute symlink '{target}' rejected when mountpoint prefix is root '/'"
             )));
         }
-        let mut cur: Vec<String> = Vec::new();
+        let mut cur: Vec<&str> = Vec::new();
         let mut saw_prefix = false;
         for seg in target.split('/') {
             match seg {
@@ -169,9 +176,13 @@ pub fn validate_symlink_target(
                     cur.pop();
                 }
                 normal => {
-                    cur.push(normal.to_owned());
+                    cur.push(normal);
                     if !saw_prefix && cur.len() == prefix_segs.len() {
-                        if cur == prefix_segs {
+                        if cur
+                            .iter()
+                            .zip(prefix_segs.iter())
+                            .all(|(a, b)| *a == b.as_str())
+                        {
                             saw_prefix = true;
                         } else {
                             return Err(ZulufsError::PermissionDenied(format!(
@@ -183,7 +194,12 @@ pub fn validate_symlink_target(
                 }
             }
         }
-        if cur.len() < prefix_segs.len() || cur[..prefix_segs.len()] != prefix_segs[..] {
+        if cur.len() < prefix_segs.len()
+            || !cur[..prefix_segs.len()]
+                .iter()
+                .zip(prefix_segs.iter())
+                .all(|(a, b)| *a == b.as_str())
+        {
             return Err(ZulufsError::PermissionDenied(format!(
                 "absolute symlink '{target}' escapes mount root {}",
                 prefix.display()
@@ -1055,6 +1071,49 @@ impl ZulufsClient {
         Ok(())
     }
 
+    /// Checked variant of [`Self::unlink_with_origin`] enforcing caller UID and expected inode
+    /// atomically inside the Namespace FSM.
+    pub async fn unlink_checked_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        caller_uid: u32,
+        expected_inode: InodeId,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedUnlinkReq {
+            req: UnlinkReq {
+                parent,
+                name: name.to_owned(),
+            },
+            caller_uid,
+            expected_inode,
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsUnlinkChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.coherence
+            .on_entry_removed(origin, parent, name, Some(expected_inode), false)
+            .await;
+        Ok(())
+    }
+
     pub async fn rmdir(&self, parent: InodeId, name: &str) -> Result<()> {
         self.rmdir_with_origin(parent, name, None, MutationOrigin::Usrbio)
             .await
@@ -1095,6 +1154,50 @@ impl ZulufsClient {
         }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, true)
+            .await;
+        Ok(())
+    }
+
+    /// Checked variant of [`Self::rmdir_with_origin`] enforcing caller UID and expected inode
+    /// atomically inside the Namespace FSM.
+    pub async fn rmdir_checked_with_origin(
+        &self,
+        parent: InodeId,
+        name: &str,
+        caller_uid: u32,
+        expected_inode: InodeId,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedRmdirReq {
+            req: RmdirReq {
+                parent,
+                name: name.to_owned(),
+            },
+            caller_uid,
+            expected_inode,
+        };
+        for attempt in 0..3u8 {
+            let shard = self
+                .router
+                .resolve_dir_partition_shard(parent, name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(shard, RpcOpCode::NsRmdirChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.router.invalidate_dir_meta(expected_inode);
+        self.coherence
+            .on_entry_removed(origin, parent, name, Some(expected_inode), true)
             .await;
         Ok(())
     }
@@ -1373,6 +1476,64 @@ impl ZulufsClient {
         Ok(())
     }
 
+    /// Checked variant of [`Self::rename_with_origin`] verifying caller UID, expected source
+    /// inode, and expected destination state atomically inside the Namespace FSM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rename_checked_with_origin(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        caller_uid: u32,
+        expected_src_inode: InodeId,
+        expected_dst: ExpectedDentry,
+        origin: MutationOrigin,
+    ) -> Result<()> {
+        let req = CheckedRenameReq {
+            req: RenameReq {
+                src_parent,
+                src_name: src_name.to_owned(),
+                dst_parent,
+                dst_name: dst_name.to_owned(),
+            },
+            caller_uid,
+            expected_src_inode,
+            expected_dst,
+        };
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard::<_, ()>(dst_shard, RpcOpCode::NsRenameChecked, true, &req)
+                .await
+            {
+                Ok(()) => break,
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(src_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                src_parent,
+                src_name,
+                dst_parent,
+                dst_name,
+                Some(expected_src_inode),
+            )
+            .await;
+        Ok(())
+    }
+
     pub async fn symlink(
         &self,
         parent: InodeId,
@@ -1613,6 +1774,11 @@ impl ZulufsClient {
         dst_name: &str,
         origin: MutationOrigin,
     ) -> Result<InodeAttr> {
+        if !handle.writable {
+            return Err(ZulufsError::PermissionDenied(
+                "file handle not opened for writing".into(),
+            ));
+        }
         let (final_size, obs_seq) = file_io::flush_local_small_buffer(
             &self.router,
             &self.session,
@@ -1674,6 +1840,97 @@ impl ZulufsClient {
         Ok(res)
     }
 
+    /// Checked variant of [`Self::seal_and_atomic_rename_with_origin`] that verifies caller UID,
+    /// expected temp inode, and expected destination state atomically inside the Namespace FSM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_and_atomic_rename_checked_with_origin(
+        &self,
+        handle: &FileHandle,
+        tmp_parent: InodeId,
+        tmp_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        caller_uid: u32,
+        expected_tmp_inode: InodeId,
+        expected_dst: ExpectedDentry,
+        origin: MutationOrigin,
+    ) -> Result<InodeAttr> {
+        if !handle.writable {
+            return Err(ZulufsError::PermissionDenied(
+                "file handle not opened for writing".into(),
+            ));
+        }
+        let (final_size, obs_seq) = file_io::flush_local_small_buffer(
+            &self.router,
+            &self.session,
+            &self.pool,
+            handle.inode_id,
+            false,
+        )
+        .await?;
+        let req = CheckedSealAndAtomicRenameReq {
+            req: SealAndAtomicRenameReq {
+                session_id: self.session.session_id(),
+                handle_id: handle.handle_id,
+                tmp_parent,
+                tmp_name: tmp_name.to_owned(),
+                dst_parent,
+                dst_name: dst_name.to_owned(),
+                final_size,
+                observed_truncate_seq: obs_seq,
+            },
+            caller_uid,
+            expected_tmp_inode,
+            expected_dst,
+        };
+        let mut res_opt: Option<InodeAttr> = None;
+        for attempt in 0..3u8 {
+            let dst_shard = self
+                .router
+                .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
+                .await
+                .unwrap_or_else(|_| dst_parent.home_shard());
+            match self
+                .router
+                .call_meta_shard(
+                    dst_shard,
+                    RpcOpCode::NsSealAndAtomicRenameChecked,
+                    true,
+                    &req,
+                )
+                .await
+            {
+                Ok(a) => {
+                    res_opt = Some(a);
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                    self.router.invalidate_dir_meta(tmp_parent);
+                    self.router.invalidate_dir_meta(dst_parent);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let res = res_opt.ok_or_else(|| {
+            ZulufsError::Busy("seal_and_atomic_rename_checked exceeded partition retries".into())
+        })?;
+        // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`)!
+        self.coherence
+            .on_entry_renamed(
+                origin,
+                tmp_parent,
+                tmp_name,
+                dst_parent,
+                dst_name,
+                Some(handle.inode_id),
+            )
+            .await;
+        self.session
+            .release_inode_handle(handle.inode_id, handle.writable);
+        Ok(res)
+    }
+
     // =========================================================================
     // Mount-Root-Sandboxed Path Resolution (`#D064`)
     // =========================================================================
@@ -1688,6 +1945,30 @@ impl ZulufsClient {
         mountpoint_prefix: Option<&Path>,
         follow_last: bool,
     ) -> Result<(InodeId, InodeAttr, Vec<String>)> {
+        self.resolve_path_sandboxed_with_check(
+            root_ino,
+            rel_path,
+            mountpoint_prefix,
+            follow_last,
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// Resolves `rel_path` strictly within `root_ino`, invoking `check_dir_traverse` on every
+    /// directory traversed (including `..` transitions) before performing the next step.
+    pub async fn resolve_path_sandboxed_with_check<F>(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+        follow_last: bool,
+        mut check_dir_traverse: F,
+    ) -> Result<(InodeId, InodeAttr, Vec<String>)>
+    where
+        F: FnMut(&InodeAttr) -> Result<()>,
+    {
+        validate_posix_path(rel_path)?;
         let prefix_segs = match mountpoint_prefix {
             Some(p) => Some(normalize_abs_components(p)?),
             None => None,
@@ -1704,9 +1985,26 @@ impl ZulufsClient {
         let mut cur_ino = root_ino;
         let mut cur_attr = root_attr;
         let mut symlink_hops = 0usize;
+        let mut steps = 0usize;
 
         while let Some(seg) = queue.pop_front() {
+            steps += 1;
+            if steps > MAX_PATH_RESOLUTION_STEPS {
+                return if symlink_hops > 0 {
+                    Err(ZulufsError::SymlinkLoop(format!(
+                        "path resolution exceeded {MAX_PATH_RESOLUTION_STEPS} steps"
+                    )))
+                } else {
+                    Err(ZulufsError::InvalidArgument(format!(
+                        "path resolution exceeded {MAX_PATH_RESOLUTION_STEPS} steps"
+                    )))
+                };
+            }
             if seg == ".." {
+                if cur_attr.file_type != FileType::Directory {
+                    return Err(ZulufsError::NotADirectory(seg));
+                }
+                check_dir_traverse(&cur_attr)?;
                 if let Some((parent_ino, parent_attr, _)) = dir_stack.pop() {
                     cur_ino = parent_ino;
                     cur_attr = parent_attr;
@@ -1719,6 +2017,7 @@ impl ZulufsClient {
             if cur_attr.file_type != FileType::Directory {
                 return Err(ZulufsError::NotADirectory(seg));
             }
+            check_dir_traverse(&cur_attr)?;
             let child_attr = self.lookup(cur_ino, &seg).await?;
             let is_last = queue.is_empty();
             if child_attr.file_type == FileType::Symlink && (follow_last || !is_last) {
@@ -1736,7 +2035,7 @@ impl ZulufsClient {
                             "absolute symlink '{target}' disallowed"
                         )));
                     };
-                    let mut norm_target = Vec::new();
+                    let mut norm_target: Vec<&str> = Vec::new();
                     for tseg in target.split('/') {
                         match tseg {
                             "" | "." => continue,
@@ -1748,29 +2047,47 @@ impl ZulufsClient {
                                 }
                                 norm_target.pop();
                             }
-                            n => norm_target.push(n.to_owned()),
+                            n => norm_target.push(n),
                         }
                     }
                     let rel_suffix = &norm_target[p_segs.len()..];
+                    if queue.len().saturating_add(rel_suffix.len()) > MAX_PENDING_PATH_COMPONENTS {
+                        return Err(ZulufsError::SymlinkLoop(format!(
+                            "symlink expansion exceeded {MAX_PENDING_PATH_COMPONENTS} pending components"
+                        )));
+                    }
                     // Reset walk to `root_ino` with the stripped in-mount suffix prepended.
                     dir_stack.clear();
                     cur_ino = root_ino;
                     cur_attr = self.getattr(root_ino).await?.attr;
                     for s in rel_suffix.iter().rev() {
-                        queue.push_front(s.clone());
+                        queue.push_front((*s).to_owned());
                     }
                 } else {
                     // Relative symlink evaluated in `cur_ino`: prepend segments onto front of `queue`.
-                    let target_segs: Vec<String> = target
+                    let added = target
                         .split('/')
                         .filter(|s| !s.is_empty() && *s != ".")
-                        .map(ToOwned::to_owned)
-                        .collect();
-                    for s in target_segs.into_iter().rev() {
-                        queue.push_front(s);
+                        .count();
+                    if queue.len().saturating_add(added) > MAX_PENDING_PATH_COMPONENTS {
+                        return Err(ZulufsError::SymlinkLoop(format!(
+                            "symlink expansion exceeded {MAX_PENDING_PATH_COMPONENTS} pending components"
+                        )));
+                    }
+                    for s in target
+                        .split('/')
+                        .rev()
+                        .filter(|s| !s.is_empty() && *s != ".")
+                    {
+                        queue.push_front(s.to_owned());
                     }
                 }
             } else {
+                if dir_stack.len() >= MAX_POSIX_PATH_COMPONENTS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "path depth exceeds maximum {MAX_POSIX_PATH_COMPONENTS} components"
+                    )));
+                }
                 dir_stack.push((cur_ino, cur_attr, seg));
                 cur_ino = child_attr.inode_id;
                 cur_attr = child_attr;
@@ -1789,6 +2106,25 @@ impl ZulufsClient {
         rel_path: &str,
         mountpoint_prefix: Option<&Path>,
     ) -> Result<(InodeId, String, usize)> {
+        let (parent_ino, _parent_attr, leaf, depth) = self
+            .resolve_parent_sandboxed_with_check(root_ino, rel_path, mountpoint_prefix, |_| Ok(()))
+            .await?;
+        Ok((parent_ino, leaf, depth))
+    }
+
+    /// Resolves `(parent_ino, parent_attr, leaf_name, parent_depth)` strictly inside `root_ino`,
+    /// invoking `check_dir_traverse` on every directory traversed while locating the parent.
+    pub async fn resolve_parent_sandboxed_with_check<F>(
+        &self,
+        root_ino: InodeId,
+        rel_path: &str,
+        mountpoint_prefix: Option<&Path>,
+        check_dir_traverse: F,
+    ) -> Result<(InodeId, InodeAttr, String, usize)>
+    where
+        F: FnMut(&InodeAttr) -> Result<()>,
+    {
+        validate_posix_path(rel_path)?;
         let trimmed = rel_path.trim_end_matches('/');
         if trimmed.is_empty() || trimmed == "/" {
             return Err(ZulufsError::InvalidArgument(
@@ -1805,12 +2141,18 @@ impl ZulufsClient {
             )));
         }
         let (parent_ino, parent_attr, parts) = self
-            .resolve_path_sandboxed(root_ino, parent_rel, mountpoint_prefix, true)
+            .resolve_path_sandboxed_with_check(
+                root_ino,
+                parent_rel,
+                mountpoint_prefix,
+                true,
+                check_dir_traverse,
+            )
             .await?;
         if parent_attr.file_type != FileType::Directory {
             return Err(ZulufsError::NotADirectory(parent_rel.to_owned()));
         }
-        Ok((parent_ino, leaf.to_owned(), parts.len()))
+        Ok((parent_ino, parent_attr, leaf.to_owned(), parts.len()))
     }
 
     // =========================================================================

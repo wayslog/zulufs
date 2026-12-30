@@ -5,19 +5,20 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use zulufs_common::{
     InodeAttr, InodeId, KvNamespaceId, Result, ZulufsError, ephemeral_block_xxh3_64,
+    validate_posix_path,
 };
 use zulufs_transport::{
     DualModeTransport, EndpointAddr, ExternalRmaSlice, RegisteredDmaRegion, UnfencedPeersHandle,
@@ -26,15 +27,16 @@ use zulufs_transport::{
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
-    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
-    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
-    SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
-    default_shm_dir, error_to_errno,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, MAX_USRBIO_PATH_BYTES, MAX_USRBIO_READ_RANGES_ITEMS,
+    MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
+    SQE_FLAG_CHUNK_KV_HAS_TTL, SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken,
+    SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
-    HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    configure_socket_nosigpipe, recv_framed_with_fd, recv_with_fd, ring_doorbell_nonblocking,
-    send_framed_with_fd, send_with_fd, set_cloexec,
+    HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,
+    PrewarmSessionMeta, SessionRingConfig, configure_socket_nosigpipe, recv_framed_with_fd,
+    recv_with_fd, ring_doorbell_nonblocking, send_framed_with_fd, send_with_fd, set_cloexec,
 };
 use crate::session_client::{
     ReadRangeItem, UsrbioCreatePayload, UsrbioMkdirPayload, UsrbioOpenPayload,
@@ -44,6 +46,27 @@ use crate::slab_lease::{SlabAllocator, SlabLease, SlabPoolKind};
 
 static NEXT_USRBIO_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_USRBIO_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+async fn send_handshake_resp_timeout(
+    stream: &UnixStream,
+    payload: &[u8],
+    fd: Option<std::os::fd::RawFd>,
+    timeout: Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    tokio::select! {
+        _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => Err(
+            ZulufsError::TransportClosed("USRBIO daemon shutting down during handshake".into()),
+        ),
+        res = tokio::time::timeout(timeout, send_with_fd_async(stream, payload, fd)) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ZulufsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "USRBIO handshake response timed out",
+            ))),
+        },
+    }
+}
 
 async fn send_with_fd_async(
     stream: &UnixStream,
@@ -71,8 +94,81 @@ async fn send_with_fd_async(
 pub struct SessionIsolationCtx {
     pub session_id: u64,
     pub client_pid: u32,
+    pub peer_uid: u32,
+    pub peer_gid: u32,
+    pub supplementary_gids: Vec<u32>,
     pub mount_subpath: String,
     pub kv_namespace_id: KvNamespaceId,
+    pub readonly: bool,
+    pub bound_scope: bool,
+}
+
+impl SessionIsolationCtx {
+    /// Returns `true` if `gid` matches the peer's kernel-authenticated primary GID or any
+    /// captured supplementary GID (e.g. Kubernetes `fsGroup`).
+    #[inline]
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.peer_gid == gid || self.supplementary_gids.contains(&gid)
+    }
+}
+
+/// Captures kernel-authenticated supplementary GIDs via Linux `SO_PEERGROUPS`, failing closed
+/// to an empty list when unavailable so privileges are never escalated.
+#[cfg(target_os = "linux")]
+fn peer_supplementary_groups(fd: std::os::fd::RawFd) -> Vec<u32> {
+    const INITIAL_CAP: usize = 64;
+    const MAX_GROUPS: usize = 65_536;
+
+    let mut cap = INITIAL_CAP;
+    loop {
+        let mut buf: Vec<libc::gid_t> = vec![0; cap];
+        let mut optlen = match libc::socklen_t::try_from(
+            buf.len().saturating_mul(std::mem::size_of::<libc::gid_t>()),
+        ) {
+            Ok(len) => len,
+            Err(_) => return Vec::new(),
+        };
+        // SAFETY: `fd` is an open connected UNIX stream socket, `buf` provides `optlen` writable
+        // bytes properly aligned for `libc::gid_t`, and `optlen` is a valid in/out `socklen_t`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut optlen,
+            )
+        };
+        if rc == 0 {
+            let count = (optlen as usize) / std::mem::size_of::<libc::gid_t>();
+            buf.truncate(count.min(buf.len()));
+            buf.sort_unstable();
+            buf.dedup();
+            return buf;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ERANGE) {
+            let needed = (optlen as usize).div_ceil(std::mem::size_of::<libc::gid_t>());
+            let next_cap = needed.max(cap.saturating_mul(2));
+            if next_cap > MAX_GROUPS || next_cap <= cap {
+                tracing::warn!(
+                    needed,
+                    max = MAX_GROUPS,
+                    "SO_PEERGROUPS exceeded cap; failing closed to empty supplementary GIDs"
+                );
+                return Vec::new();
+            }
+            cap = next_cap;
+            continue;
+        }
+        tracing::debug!(error = %err, "SO_PEERGROUPS unavailable; failing closed to empty supplementary GIDs");
+        return Vec::new();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_supplementary_groups(_fd: std::os::fd::RawFd) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Request-scoped tracker recording every storage [`EndpointAddr`] touched BEFORE dispatching any
@@ -418,6 +514,39 @@ pub enum UsrbioRequest {
     },
 }
 
+impl UsrbioRequest {
+    /// Returns `true` if executing this request mutates POSIX filesystem state or `Chunk KV`.
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::Ping
+            | Self::Stat { .. }
+            | Self::Close { .. }
+            | Self::PreadPath { .. }
+            | Self::PreadHandle { .. }
+            | Self::ReadRangesPath { .. }
+            | Self::ReadRangesInode { .. }
+            | Self::Readlink { .. }
+            | Self::ChunkKvGet { .. }
+            | Self::ChunkKvBatchGet { .. } => false,
+            Self::Open { write, trunc, .. } => *write || *trunc,
+            Self::Fsync { .. }
+            | Self::Mkdir { .. }
+            | Self::Create { .. }
+            | Self::PwritePath { .. }
+            | Self::PwriteHandle { .. }
+            | Self::SealAndAtomicRename { .. }
+            | Self::Unlink { .. }
+            | Self::Rmdir { .. }
+            | Self::Rename { .. }
+            | Self::Symlink { .. }
+            | Self::Link { .. }
+            | Self::Truncate { .. }
+            | Self::ChunkKvPut { .. }
+            | Self::ChunkKvDelete { .. } => true,
+        }
+    }
+}
+
 /// Response returned by [`UsrbioBackend::handle_op`].
 #[derive(Debug, Clone)]
 pub enum UsrbioResponse {
@@ -471,6 +600,32 @@ pub struct UsrbioDaemonConfig {
     pub max_ring_capacity: u32,
     pub max_slabs_per_pool: u32,
     pub op_timeout: Duration,
+    /// Deadline for receiving the initial `HandshakeReq` and sending `HandshakeResp`.
+    pub handshake_timeout: Duration,
+    /// Global limit on concurrent pre-handshake UNIX connections across all listeners.
+    pub max_pending_handshakes_global: usize,
+    /// Per-listener limit on concurrent pre-handshake UNIX connections.
+    pub max_pending_handshakes_per_listener: usize,
+    /// Per-UID limit on concurrent pre-handshake UNIX connections.
+    pub max_pending_handshakes_per_uid: usize,
+    /// Global limit on concurrent active USRBIO sessions.
+    pub max_active_sessions_global: usize,
+    /// Per-listener limit on concurrent active USRBIO sessions.
+    pub max_active_sessions_per_listener: usize,
+    /// Per-UID limit on concurrent active USRBIO sessions.
+    pub max_active_sessions_per_uid: usize,
+    /// Global limit on total allocated SHM bytes across active/quarantined sessions.
+    pub max_total_shm_bytes_global: usize,
+    /// Per-listener limit on total allocated SHM bytes across active/quarantined sessions.
+    pub max_total_shm_bytes_per_listener: usize,
+    /// Per-UID limit on total allocated SHM bytes across active/quarantined sessions.
+    pub max_total_shm_bytes_per_uid: usize,
+    /// Per-session weighted in-flight USRBIO work budget (caps concurrent heavy ops per client).
+    pub max_inflight_work_per_session: usize,
+    /// Per-listener weighted in-flight USRBIO work budget (isolates tenants on separate sockets).
+    pub max_inflight_work_per_listener: usize,
+    /// Global weighted in-flight USRBIO work budget across the Mount Daemon.
+    pub max_inflight_work_global: usize,
 }
 
 impl UsrbioDaemonConfig {
@@ -482,7 +637,351 @@ impl UsrbioDaemonConfig {
             max_ring_capacity: 1024,
             max_slabs_per_pool: 64,
             op_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(5),
+            max_pending_handshakes_global: 256,
+            max_pending_handshakes_per_listener: 16,
+            max_pending_handshakes_per_uid: 128,
+            max_active_sessions_global: 1024,
+            max_active_sessions_per_listener: 64,
+            max_active_sessions_per_uid: 256,
+            max_total_shm_bytes_global: 4 * 1024 * 1024 * 1024,
+            max_total_shm_bytes_per_listener: 512 * 1024 * 1024,
+            max_total_shm_bytes_per_uid: 2 * 1024 * 1024 * 1024,
+            max_inflight_work_per_session: 64,
+            max_inflight_work_per_listener: 128,
+            max_inflight_work_global: 512,
         }
+    }
+}
+
+#[derive(Default)]
+struct QuotaCounters {
+    pending_global: usize,
+    pending_by_listener: HashMap<PathBuf, usize>,
+    pending_by_uid: HashMap<u32, usize>,
+    active_global: usize,
+    active_by_listener: HashMap<PathBuf, usize>,
+    active_by_uid: HashMap<u32, usize>,
+    shm_bytes_global: usize,
+    shm_bytes_by_listener: HashMap<PathBuf, usize>,
+    shm_bytes_by_uid: HashMap<u32, usize>,
+}
+
+fn dec_or_remove<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: &K, amount: usize) {
+    if let Some(val) = map.get_mut(key) {
+        *val = val.saturating_sub(amount);
+        if *val == 0 {
+            map.remove(key);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QuotaLimits {
+    pending_global: usize,
+    pending_per_listener: usize,
+    pending_per_uid: usize,
+    active_global: usize,
+    active_per_listener: usize,
+    active_per_uid: usize,
+    shm_global: usize,
+    shm_per_listener: usize,
+    shm_per_uid: usize,
+    work_per_session: usize,
+    work_per_listener: usize,
+    work_global: usize,
+}
+
+impl From<&UsrbioDaemonConfig> for QuotaLimits {
+    fn from(cfg: &UsrbioDaemonConfig) -> Self {
+        Self {
+            pending_global: cfg.max_pending_handshakes_global,
+            pending_per_listener: cfg.max_pending_handshakes_per_listener,
+            pending_per_uid: cfg.max_pending_handshakes_per_uid,
+            active_global: cfg.max_active_sessions_global,
+            active_per_listener: cfg.max_active_sessions_per_listener,
+            active_per_uid: cfg.max_active_sessions_per_uid,
+            shm_global: cfg.max_total_shm_bytes_global,
+            shm_per_listener: cfg.max_total_shm_bytes_per_listener,
+            shm_per_uid: cfg.max_total_shm_bytes_per_uid,
+            work_per_session: cfg.max_inflight_work_per_session,
+            work_per_listener: cfg.max_inflight_work_per_listener,
+            work_global: cfg.max_inflight_work_global,
+        }
+    }
+}
+
+struct SessionQuotaTracker {
+    limits: QuotaLimits,
+    counters: Mutex<QuotaCounters>,
+    global_work_semaphore: Arc<Semaphore>,
+    listener_work_semaphores: Mutex<HashMap<PathBuf, Weak<Semaphore>>>,
+}
+
+impl SessionQuotaTracker {
+    fn new(cfg: &UsrbioDaemonConfig) -> Arc<Self> {
+        let limits = QuotaLimits::from(cfg);
+        Arc::new(Self {
+            limits,
+            counters: Mutex::new(QuotaCounters::default()),
+            global_work_semaphore: Arc::new(Semaphore::new(limits.work_global.max(1))),
+            listener_work_semaphores: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn listener_work_semaphore(&self, listener_key: &Path) -> Arc<Semaphore> {
+        let mut map = self.listener_work_semaphores.lock();
+        if let Some(existing) = map.get(listener_key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let sem = Arc::new(Semaphore::new(self.limits.work_per_listener.max(1)));
+        map.insert(listener_key.to_path_buf(), Arc::downgrade(&sem));
+        sem
+    }
+
+    fn global_work_semaphore(&self) -> &Arc<Semaphore> {
+        &self.global_work_semaphore
+    }
+
+    fn new_session_work_semaphore(&self) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(self.limits.work_per_session.max(1)))
+    }
+
+    fn max_acquirable_work_weight(&self) -> u32 {
+        let cap = self
+            .limits
+            .work_per_session
+            .min(self.limits.work_per_listener)
+            .min(self.limits.work_global)
+            .max(1);
+        u32::try_from(cap).unwrap_or(u32::MAX)
+    }
+
+    fn try_acquire_pending(
+        self: &Arc<Self>,
+        listener_key: &Path,
+        uid: u32,
+    ) -> Result<PendingHandshakeGuard> {
+        let mut c = self.counters.lock();
+        if c.pending_global >= self.limits.pending_global {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO global pending handshake limit reached ({})",
+                self.limits.pending_global
+            )));
+        }
+        let l_cur = c
+            .pending_by_listener
+            .get(listener_key)
+            .copied()
+            .unwrap_or(0);
+        if l_cur >= self.limits.pending_per_listener {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO listener pending handshake limit reached ({}) on {}",
+                self.limits.pending_per_listener,
+                listener_key.display()
+            )));
+        }
+        let u_cur = c.pending_by_uid.get(&uid).copied().unwrap_or(0);
+        if u_cur >= self.limits.pending_per_uid {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO UID {uid} pending handshake limit reached ({})",
+                self.limits.pending_per_uid
+            )));
+        }
+        c.pending_global = c.pending_global.saturating_add(1);
+        *c.pending_by_listener
+            .entry(listener_key.to_path_buf())
+            .or_insert(0) += 1;
+        *c.pending_by_uid.entry(uid).or_insert(0) += 1;
+        Ok(PendingHandshakeGuard {
+            tracker: Arc::clone(self),
+            listener_key: listener_key.to_path_buf(),
+            uid,
+        })
+    }
+
+    fn try_acquire_active(
+        self: &Arc<Self>,
+        listener_key: &Path,
+        uid: u32,
+        shm_bytes: usize,
+    ) -> Result<ActiveSessionGuard> {
+        let mut c = self.counters.lock();
+        if c.active_global >= self.limits.active_global {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO global active session limit reached ({})",
+                self.limits.active_global
+            )));
+        }
+        let l_active = c.active_by_listener.get(listener_key).copied().unwrap_or(0);
+        if l_active >= self.limits.active_per_listener {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO listener active session limit reached ({}) on {}",
+                self.limits.active_per_listener,
+                listener_key.display()
+            )));
+        }
+        let u_active = c.active_by_uid.get(&uid).copied().unwrap_or(0);
+        if u_active >= self.limits.active_per_uid {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO UID {uid} active session limit reached ({})",
+                self.limits.active_per_uid
+            )));
+        }
+        if c.shm_bytes_global
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_global)
+        {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO global SHM byte quota exceeded ({} bytes)",
+                self.limits.shm_global
+            )));
+        }
+        let l_shm = c
+            .shm_bytes_by_listener
+            .get(listener_key)
+            .copied()
+            .unwrap_or(0);
+        if l_shm
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_per_listener)
+        {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO listener SHM byte quota exceeded ({} bytes) on {}",
+                self.limits.shm_per_listener,
+                listener_key.display()
+            )));
+        }
+        let u_shm = c.shm_bytes_by_uid.get(&uid).copied().unwrap_or(0);
+        if u_shm
+            .checked_add(shm_bytes)
+            .is_none_or(|n| n > self.limits.shm_per_uid)
+        {
+            return Err(ZulufsError::Busy(format!(
+                "USRBIO UID {uid} SHM byte quota exceeded ({} bytes)",
+                self.limits.shm_per_uid
+            )));
+        }
+        c.active_global = c.active_global.saturating_add(1);
+        *c.active_by_listener
+            .entry(listener_key.to_path_buf())
+            .or_insert(0) += 1;
+        *c.active_by_uid.entry(uid).or_insert(0) += 1;
+        c.shm_bytes_global = c.shm_bytes_global.saturating_add(shm_bytes);
+        *c.shm_bytes_by_listener
+            .entry(listener_key.to_path_buf())
+            .or_insert(0) += shm_bytes;
+        *c.shm_bytes_by_uid.entry(uid).or_insert(0) += shm_bytes;
+        let shm_hold = Arc::new(ShmQuotaHold {
+            tracker: Arc::clone(self),
+            listener_key: Some(listener_key.to_path_buf()),
+            uid,
+            shm_bytes,
+        });
+        Ok(ActiveSessionGuard {
+            shm_hold,
+            session_slot_released: AtomicBool::new(false),
+        })
+    }
+
+    fn record_adopted(
+        self: &Arc<Self>,
+        listener_key: Option<PathBuf>,
+        uid: u32,
+        shm_bytes: usize,
+    ) -> ActiveSessionGuard {
+        let mut c = self.counters.lock();
+        c.active_global = c.active_global.saturating_add(1);
+        if let Some(ref key) = listener_key {
+            *c.active_by_listener.entry(key.clone()).or_insert(0) += 1;
+            *c.shm_bytes_by_listener.entry(key.clone()).or_insert(0) += shm_bytes;
+        }
+        *c.active_by_uid.entry(uid).or_insert(0) += 1;
+        c.shm_bytes_global = c.shm_bytes_global.saturating_add(shm_bytes);
+        *c.shm_bytes_by_uid.entry(uid).or_insert(0) += shm_bytes;
+        let shm_hold = Arc::new(ShmQuotaHold {
+            tracker: Arc::clone(self),
+            listener_key,
+            uid,
+            shm_bytes,
+        });
+        ActiveSessionGuard {
+            shm_hold,
+            session_slot_released: AtomicBool::new(false),
+        }
+    }
+}
+
+struct PendingHandshakeGuard {
+    tracker: Arc<SessionQuotaTracker>,
+    listener_key: PathBuf,
+    uid: u32,
+}
+
+impl Drop for PendingHandshakeGuard {
+    fn drop(&mut self) {
+        let mut c = self.tracker.counters.lock();
+        c.pending_global = c.pending_global.saturating_sub(1);
+        dec_or_remove(&mut c.pending_by_listener, &self.listener_key, 1);
+        dec_or_remove(&mut c.pending_by_uid, &self.uid, 1);
+    }
+}
+
+/// Ref-counted reservation for a session's `/dev/shm` byte quota shared between
+/// [`ActiveSessionGuard`] and any quarantined [`SlabLease`] entries keeping `Arc<ShmRegion>`
+/// mapped past client disconnect until hardware/TCP drain fencing finishes.
+struct ShmQuotaHold {
+    tracker: Arc<SessionQuotaTracker>,
+    listener_key: Option<PathBuf>,
+    uid: u32,
+    shm_bytes: usize,
+}
+
+impl Drop for ShmQuotaHold {
+    fn drop(&mut self) {
+        let mut c = self.tracker.counters.lock();
+        c.shm_bytes_global = c.shm_bytes_global.saturating_sub(self.shm_bytes);
+        if let Some(ref key) = self.listener_key {
+            dec_or_remove(&mut c.shm_bytes_by_listener, key, self.shm_bytes);
+        }
+        dec_or_remove(&mut c.shm_bytes_by_uid, &self.uid, self.shm_bytes);
+    }
+}
+
+struct ActiveSessionGuard {
+    shm_hold: Arc<ShmQuotaHold>,
+    session_slot_released: AtomicBool,
+}
+
+impl ActiveSessionGuard {
+    fn shm_hold(&self) -> Arc<ShmQuotaHold> {
+        Arc::clone(&self.shm_hold)
+    }
+
+    fn listener_key(&self) -> Option<&PathBuf> {
+        self.shm_hold.listener_key.as_ref()
+    }
+
+    fn release_session_slot(&self) {
+        if self
+            .session_slot_released
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut c = self.shm_hold.tracker.counters.lock();
+            c.active_global = c.active_global.saturating_sub(1);
+            if let Some(ref key) = self.shm_hold.listener_key {
+                dec_or_remove(&mut c.active_by_listener, key, 1);
+            }
+            dec_or_remove(&mut c.active_by_uid, &self.shm_hold.uid, 1);
+        }
+    }
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.release_session_slot();
     }
 }
 
@@ -501,6 +1000,51 @@ type InFlightTaskEntry = (
 );
 type InFlightTasksMap = Arc<Mutex<HashMap<u64, InFlightTaskEntry>>>;
 
+struct WorkPermitsGuard {
+    _global: OwnedSemaphorePermit,
+    _listener: Option<OwnedSemaphorePermit>,
+    _session: OwnedSemaphorePermit,
+}
+
+async fn acquire_work_permits(
+    session: &ActiveSession,
+    global_sem: &Arc<Semaphore>,
+    weight: u32,
+) -> Result<WorkPermitsGuard> {
+    // Acquire strictly in monotonic hierarchy order: session -> listener -> global.
+    let session_permit = Arc::clone(&session.work_semaphore)
+        .acquire_many_owned(weight)
+        .await
+        .map_err(|_| ZulufsError::TransportClosed("USRBIO session work semaphore closed".into()))?;
+    let listener_permit =
+        match session.listener_work_semaphore {
+            Some(ref sem) => Some(Arc::clone(sem).acquire_many_owned(weight).await.map_err(
+                |_| ZulufsError::TransportClosed("USRBIO listener work semaphore closed".into()),
+            )?),
+            None => None,
+        };
+    let global_permit = Arc::clone(global_sem)
+        .acquire_many_owned(weight)
+        .await
+        .map_err(|_| ZulufsError::TransportClosed("USRBIO global work semaphore closed".into()))?;
+    Ok(WorkPermitsGuard {
+        _global: global_permit,
+        _listener: listener_permit,
+        _session: session_permit,
+    })
+}
+
+fn request_work_weight(req: &UsrbioRequest) -> u32 {
+    match req {
+        UsrbioRequest::ReadRangesPath { items, .. } => items.len().max(1).div_ceil(4) as u32,
+        UsrbioRequest::ReadRangesInode { specs, .. } => specs.len().max(1).div_ceil(4) as u32,
+        UsrbioRequest::ChunkKvBatchGet { prefix_hashes, .. } => {
+            prefix_hashes.len().max(1).div_ceil(16) as u32
+        }
+        _ => 1,
+    }
+}
+
 struct ActiveSession {
     ctx: SessionIsolationCtx,
     ring_config: SessionRingConfig,
@@ -508,9 +1052,13 @@ struct ActiveSession {
     /// Per-session `/dev/shm` RDMA `ibv_mr` registration (or zero-copy fallback view on TCP-only).
     registered_shm: RegisteredDmaRegion,
     allocator: Arc<SlabAllocator>,
+    quota_guard: ActiveSessionGuard,
+    work_semaphore: Arc<Semaphore>,
+    listener_work_semaphore: Option<Arc<Semaphore>>,
     cursors: Mutex<DaemonCursors>,
     in_flight_tasks: InFlightTasksMap,
     alive: AtomicBool,
+    protocol_violated: AtomicBool,
     handoff_paused: AtomicBool,
     loop_paused: AtomicBool,
     handoff_frozen: AtomicBool,
@@ -575,26 +1123,28 @@ impl ActiveSession {
         }
     }
 
-    fn drain_return_read_ring(&self) -> usize {
-        let rr_tail = self.shm.return_read_tail().load(Ordering::Acquire);
+    fn drain_return_read_ring(&self) -> std::result::Result<usize, u64> {
         let mut c = self.cursors.lock();
+        let rr_tail = self.shm.return_read_tail().load(Ordering::Acquire);
         let avail = rr_tail.wrapping_sub(c.return_read_head);
         let max_rr = u64::from(self.shm.layout().return_read_ring_cap);
-        let to_pop = avail.min(max_rr);
+        if avail > max_rr {
+            return Err(avail);
+        }
         let mut returned = 0usize;
-        for _ in 0..to_pop {
+        for _ in 0..avail {
             let tok = self.shm.read_return_read_token_volatile(c.return_read_head);
             c.return_read_head = c.return_read_head.wrapping_add(1);
             if self.allocator.complete_client_read_release(tok) {
                 returned += 1;
             }
         }
-        if to_pop > 0 {
+        if avail > 0 {
             self.shm
                 .return_read_head()
                 .store(c.return_read_head, Ordering::Release);
         }
-        returned
+        Ok(returned)
     }
 }
 
@@ -602,6 +1152,17 @@ impl ActiveSession {
 struct BoundListenerScope {
     enforced_mount_subpath: String,
     enforced_kv_namespace_id: KvNamespaceId,
+    enforced_readonly: bool,
+}
+
+struct BoundListenerEntry {
+    scope: BoundListenerScope,
+    /// Cloned standard `UnixListener` (`FD_CLOEXEC`) keeping the original kernel listening socket
+    /// inode (`S_IFSOCK`) open across `SIGHUP` cutover so standby adopts the exact same listening
+    /// FD via `SCM_RIGHTS` (preserving single-file bind-mounted `<target_path>/usrbio.sock` inside
+    /// running Pods without `ECONNREFUSED`), and enabling outgoing rollback if cutover aborts.
+    std_listener: std::os::unix::net::UnixListener,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 type PrewarmedShmEntry = (PrewarmSessionMeta, Arc<ShmRegion>, RegisteredDmaRegion);
@@ -612,6 +1173,7 @@ pub struct UsrbioDaemon {
     backend: Arc<dyn UsrbioBackend>,
     transport: Arc<DualModeTransport>,
     quarantine: Arc<UsrbioQuarantineQueue>,
+    quotas: Arc<SessionQuotaTracker>,
     sessions: Arc<Mutex<HashMap<u64, Arc<ActiveSession>>>>,
     /// Standby-side pre-warmed `shm_fd` mappings + `ibv_reg_mr` registrations keyed by
     /// `session_id` awaiting `< 50 ms` cutover (`ADR-0007`).
@@ -621,9 +1183,11 @@ pub struct UsrbioDaemon {
     upgrading: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    /// `(st_dev, st_ino)` of the bound primary socket so rollback can detect external unlink/replace.
+    primary_sock_inode: Mutex<Option<(u64, u64)>>,
     /// Per-Pod tenant-bound listeners whose sockets enforce daemon-side `mount_subpath` +
     /// `kv_namespace_id` regardless of untrusted client `HandshakeReq` values (`ADR-0005`).
-    bound_listeners: Mutex<HashMap<PathBuf, (BoundListenerScope, JoinHandle<()>)>>,
+    bound_listeners: Mutex<HashMap<PathBuf, BoundListenerEntry>>,
 }
 
 impl UsrbioDaemon {
@@ -634,25 +1198,93 @@ impl UsrbioDaemon {
         backend: Arc<dyn UsrbioBackend>,
         transport: Arc<DualModeTransport>,
     ) -> Arc<Self> {
+        let quotas = SessionQuotaTracker::new(&config);
         let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             config,
             backend,
             transport,
             quarantine: Arc::new(UsrbioQuarantineQueue::new()),
+            quotas,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             prewarmed_shms: Mutex::new(HashMap::new()),
             exported_prewarm_ids: Mutex::new(HashSet::new()),
             upgrading: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             accept_task: Mutex::new(None),
+            primary_sock_inode: Mutex::new(None),
             bound_listeners: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn accept_and_gate_connection(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        listener_key: PathBuf,
+        enforced_scope: Option<BoundListenerScope>,
+        shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    ) {
+        if let Err(err) = set_cloexec(stream.as_raw_fd()) {
+            tracing::debug!(error = %err, "failed to set cloexec on accepted USRBIO socket");
+            return;
+        }
+        configure_socket_nosigpipe(stream.as_raw_fd());
+        let peer_cred = match stream.peer_cred() {
+            Ok(cred) => cred,
+            Err(err) => {
+                tracing::debug!(error = %err, "failed reading peer_cred on accepted USRBIO socket");
+                return;
+            }
+        };
+        let peer_uid = peer_cred.uid();
+        if enforced_scope.is_none() {
+            // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+            let daemon_euid = unsafe { libc::geteuid() };
+            if peer_uid != daemon_euid && peer_uid != 0 {
+                tracing::debug!(
+                    uid = peer_uid,
+                    daemon_euid,
+                    "denied unbound primary USRBIO socket before spawn"
+                );
+                return;
+            }
+        }
+        let pending_guard = match self.quotas.try_acquire_pending(&listener_key, peer_uid) {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::debug!(
+                    sock = %listener_key.display(),
+                    uid = peer_uid,
+                    error = %err,
+                    "USRBIO connection rejected before spawn by pending handshake quota"
+                );
+                return;
+            }
+        };
+        let d = Arc::clone(self);
+        let sd_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = d
+                .handle_new_connection_with_scope(
+                    stream,
+                    sd_rx,
+                    listener_key,
+                    enforced_scope,
+                    peer_cred,
+                    pending_guard,
+                )
+                .await
+            {
+                tracing::debug!(error = %err, "USRBIO connection ended");
+            }
+        });
     }
 
     /// Activates the primary UNIX domain socket listener on a standby daemon AFTER outgoing
     /// has stopped accepting new handshakes (`ADR-0007`).
     pub fn activate_listeners_after_cutover(self: &Arc<Self>) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         if self.accept_task.lock().is_some() {
             return Ok(());
         }
@@ -663,9 +1295,22 @@ impl UsrbioDaemon {
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
         let listener = UnixListener::bind(&self.config.socket_path)?;
-        set_cloexec(listener.as_raw_fd())?;
+        if let Err(err) = set_cloexec(listener.as_raw_fd()).and_then(|()| {
+            std::fs::set_permissions(
+                &self.config.socket_path,
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .map_err(ZulufsError::Io)
+        }) {
+            let _ = std::fs::remove_file(&self.config.socket_path);
+            return Err(err);
+        }
+        let sock_id = std::fs::symlink_metadata(&self.config.socket_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
 
         let d = Arc::clone(self);
+        let sock_path = self.config.socket_path.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let handle = tokio::spawn(async move {
             loop {
@@ -674,13 +1319,12 @@ impl UsrbioDaemon {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _addr)) => {
-                                let d2 = Arc::clone(&d);
-                                let sd_rx = shutdown_rx.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) = d2.handle_new_connection_with_scope(stream, sd_rx, None).await {
-                                        tracing::debug!(error = %err, "USRBIO connection ended");
-                                    }
-                                });
+                                d.accept_and_gate_connection(
+                                    stream,
+                                    sock_path.clone(),
+                                    None,
+                                    &shutdown_rx,
+                                );
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "USRBIO accept failed");
@@ -692,6 +1336,7 @@ impl UsrbioDaemon {
             }
         });
         *self.accept_task.lock() = Some(handle);
+        *self.primary_sock_inode.lock() = sock_id;
         Ok(())
     }
 
@@ -715,40 +1360,35 @@ impl UsrbioDaemon {
         enforced_mount_subpath: String,
         enforced_kv_namespace_id: KvNamespaceId,
     ) -> Result<()> {
-        if let Some(parent) = sock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)?;
-        set_cloexec(listener.as_raw_fd())?;
-
-        let scope = BoundListenerScope {
+        self.add_bound_listener_with_readonly(
+            sock_path,
             enforced_mount_subpath,
             enforced_kv_namespace_id,
-        };
-        let scope_for_map = scope.clone();
+            false,
+        )
+    }
+
+    fn spawn_bound_listener_accept_task(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        listener: UnixListener,
+        scope: BoundListenerScope,
+    ) -> JoinHandle<()> {
         let d = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => break,
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _addr)) => {
-                                let d2 = Arc::clone(&d);
-                                let sd_rx = shutdown_rx.clone();
-                                let sc = scope.clone();
-                                tokio::spawn(async move {
-                                    if let Err(err) = d2
-                                        .handle_new_connection_with_scope(stream, sd_rx, Some(sc))
-                                        .await
-                                    {
-                                        tracing::debug!(error = %err, "USRBIO bound connection ended");
-                                    }
-                                });
+                                d.accept_and_gate_connection(
+                                    stream,
+                                    sock_path.clone(),
+                                    Some(scope.clone()),
+                                    &shutdown_rx,
+                                );
                             }
                             Err(err) => {
                                 tracing::warn!(error = %err, "USRBIO bound listener accept failed");
@@ -758,13 +1398,77 @@ impl UsrbioDaemon {
                     }
                 }
             }
-        });
-        if let Some((_, old)) = self
-            .bound_listeners
-            .lock()
-            .insert(sock_path, (scope_for_map, handle))
+        })
+    }
+
+    fn adopt_bound_listener_std(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        scope: BoundListenerScope,
+        std_listener: std::os::unix::net::UnixListener,
+    ) -> Result<()> {
+        set_cloexec(std_listener.as_raw_fd())?;
+        std_listener.set_nonblocking(true)?;
+        let retained_listener = std_listener.try_clone()?;
+        set_cloexec(retained_listener.as_raw_fd())?;
+        retained_listener.set_nonblocking(true)?;
+        let tokio_listener = UnixListener::from_std(std_listener)?;
+        let handle =
+            self.spawn_bound_listener_accept_task(sock_path.clone(), tokio_listener, scope.clone());
+        let entry = BoundListenerEntry {
+            scope,
+            std_listener: retained_listener,
+            accept_task: Some(handle),
+        };
+        if let Some(old) = self.bound_listeners.lock().insert(sock_path, entry)
+            && let Some(h) = old.accept_task
         {
-            old.abort();
+            h.abort();
+        }
+        Ok(())
+    }
+
+    /// Registers an additional CSI / per-Pod UNIX listener at `sock_path` with daemon-enforced
+    /// `enforced_mount_subpath`, `enforced_kv_namespace_id`, and `enforced_readonly` (`ADR-0005`).
+    /// When `enforced_readonly` is `true`, all mutating POSIX and `Chunk KV` USRBIO operations
+    /// fail immediately with `PermissionDenied` (`EACCES`).
+    pub fn add_bound_listener_with_readonly(
+        self: &Arc<Self>,
+        sock_path: PathBuf,
+        enforced_mount_subpath: String,
+        enforced_kv_namespace_id: KvNamespaceId,
+        enforced_readonly: bool,
+    ) -> Result<()> {
+        validate_posix_path(&enforced_mount_subpath)?;
+        if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        if let Err(err) = set_cloexec(std_listener.as_raw_fd()) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(err);
+        }
+        // Allow non-root Pod workloads to `connect(2)` via their bind-mounted `<target>/usrbio.sock`
+        // while the parent host `pod_socket_dir` stays `0o700` to isolate host-side socket discovery.
+        if let Err(err) = std::fs::set_permissions(
+            &sock_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o666),
+        ) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(ZulufsError::Io(err));
+        }
+
+        let scope = BoundListenerScope {
+            enforced_mount_subpath,
+            enforced_kv_namespace_id,
+            enforced_readonly,
+        };
+        if let Err(err) = self.adopt_bound_listener_std(sock_path.clone(), scope, std_listener) {
+            let _ = std::fs::remove_file(&sock_path);
+            return Err(err);
         }
         Ok(())
     }
@@ -773,12 +1477,188 @@ impl UsrbioDaemon {
     pub fn remove_bound_listener(&self, sock_path: &std::path::Path) -> bool {
         let removed = self.bound_listeners.lock().remove(sock_path);
         let _ = std::fs::remove_file(sock_path);
-        if let Some((_, handle)) = removed {
-            handle.abort();
+        if let Some(entry) = removed {
+            if let Some(handle) = entry.accept_task {
+                handle.abort();
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Stops all per-Pod bound-listener accept tasks WITHOUT closing the retained listening FDs
+    /// or unlinking socket paths so the kernel listen queue stays active while `SCM_RIGHTS`
+    /// transfers each listening FD to standby (`ADR-0005`, `ADR-0007`).
+    pub async fn pause_bound_listeners_for_handoff(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut map = self.bound_listeners.lock();
+            map.values_mut()
+                .filter_map(|entry| entry.accept_task.take())
+                .collect()
+        };
+        for h in tasks {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    /// Transfers every registered per-Pod bound listener's metadata and live listening `UnixListener`
+    /// FD via `SCM_RIGHTS` over `standby_sock` without unlinking `sock_path` (`ADR-0005`, `ADR-0007`).
+    pub fn handoff_bound_listeners(
+        &self,
+        standby_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let snapshot: Vec<(HandoffBoundListenerMeta, std::os::unix::net::UnixListener)> = {
+            let map = self.bound_listeners.lock();
+            let mut out = Vec::with_capacity(map.len());
+            for (path, entry) in map.iter() {
+                let dup = entry.std_listener.try_clone()?;
+                set_cloexec(dup.as_raw_fd())?;
+                out.push((
+                    HandoffBoundListenerMeta {
+                        sock_path: path.clone(),
+                        mount_subpath: entry.scope.enforced_mount_subpath.clone(),
+                        kv_namespace_id: entry.scope.enforced_kv_namespace_id.0,
+                        readonly: entry.scope.enforced_readonly,
+                    },
+                    dup,
+                ));
+            }
+            out
+        };
+        let count = snapshot.len();
+        send_framed_with_fd(
+            standby_sock.as_raw_fd(),
+            &(count as u32).to_le_bytes(),
+            None,
+        )?;
+        for (meta, listener) in snapshot {
+            let payload = zulufs_common::encode_compact(&meta)?;
+            send_framed_with_fd(
+                standby_sock.as_raw_fd(),
+                &payload,
+                Some(listener.as_raw_fd()),
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
+    /// Validates and stores each live listening `OwnedFd` in paused state (`accept_task: None`)
+    /// WITHOUT calling `remove_file`, `UnixListener::bind`, or spawning accept loops yet, so
+    /// standby never steals connections from the kernel listen queue if primary listener
+    /// activation fails before `CUTOVER_OK` (`ADR-0005`, `ADR-0007`).
+    ///
+    /// Call [`Self::activate_bound_listeners_after_cutover`] once standby is ready to serve.
+    pub fn adopt_bound_listeners_paused(
+        &self,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let (cnt_bytes, _) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64)?;
+        if cnt_bytes.len() != 4 {
+            return Err(ZulufsError::Codec("bad bound listener count frame".into()));
+        }
+        let count = u32::from_le_bytes(cnt_bytes.try_into().expect("4")) as usize;
+        let mut staged: Vec<(PathBuf, BoundListenerEntry)> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (meta_bytes, fd_opt) = recv_framed_with_fd(outgoing_sock.as_raw_fd(), 64 * 1024)?;
+            let meta: HandoffBoundListenerMeta = zulufs_common::decode_compact(&meta_bytes)?;
+            let fd = fd_opt.ok_or_else(|| {
+                ZulufsError::Codec(format!(
+                    "missing SCM_RIGHTS listening fd for bound listener {}",
+                    meta.sock_path.display()
+                ))
+            })?;
+            let std_listener = std::os::unix::net::UnixListener::from(fd);
+            set_cloexec(std_listener.as_raw_fd())?;
+            std_listener.set_nonblocking(true)?;
+            let scope = BoundListenerScope {
+                enforced_mount_subpath: meta.mount_subpath,
+                enforced_kv_namespace_id: KvNamespaceId(meta.kv_namespace_id),
+                enforced_readonly: meta.readonly,
+            };
+            staged.push((
+                meta.sock_path,
+                BoundListenerEntry {
+                    scope,
+                    std_listener,
+                    accept_task: None,
+                },
+            ));
+        }
+        let mut map = self.bound_listeners.lock();
+        for (sock_path, entry) in staged {
+            if let Some(old) = map.insert(sock_path, entry)
+                && let Some(h) = old.accept_task
+            {
+                h.abort();
+            }
+        }
+        Ok(count)
+    }
+
+    fn prepare_bound_listeners(&self) -> Result<Vec<(PathBuf, UnixListener, BoundListenerScope)>> {
+        let map = self.bound_listeners.lock();
+        let mut prepared = Vec::new();
+        for (sock_path, entry) in map.iter() {
+            if entry.accept_task.is_some() {
+                continue;
+            }
+            let cloned = entry.std_listener.try_clone()?;
+            set_cloexec(cloned.as_raw_fd())?;
+            cloned.set_nonblocking(true)?;
+            let tokio_listener = UnixListener::from_std(cloned)?;
+            prepared.push((sock_path.clone(), tokio_listener, entry.scope.clone()));
+        }
+        Ok(prepared)
+    }
+
+    fn attach_prepared_bound_listeners(
+        self: &Arc<Self>,
+        prepared: Vec<(PathBuf, UnixListener, BoundListenerScope)>,
+    ) -> usize {
+        let mut map = self.bound_listeners.lock();
+        let started = prepared.len();
+        for (sock_path, tokio_listener, scope) in prepared {
+            if let Some(entry) = map.get_mut(&sock_path) {
+                entry.accept_task = Some(self.spawn_bound_listener_accept_task(
+                    sock_path.clone(),
+                    tokio_listener,
+                    scope,
+                ));
+            }
+        }
+        started
+    }
+
+    /// Spawns accept loops for all paused bound UNIX listeners previously staged via
+    /// [`Self::adopt_bound_listeners_paused`], preserving each original `S_IFSOCK` inode.
+    pub fn activate_bound_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
+        let prepared = self.prepare_bound_listeners()?;
+        Ok(self.attach_prepared_bound_listeners(prepared))
+    }
+
+    /// Prepares all paused bound UNIX listeners BEFORE unlinking/binding the primary socket,
+    /// then activates the primary listener and attaches all bound-listener accept tasks so a
+    /// bound-listener clone error never replaces the outgoing daemon's live primary inode.
+    pub fn activate_all_listeners_after_cutover(self: &Arc<Self>) -> Result<usize> {
+        let prepared = self.prepare_bound_listeners()?;
+        self.activate_listeners_after_cutover()?;
+        Ok(self.attach_prepared_bound_listeners(prepared))
+    }
+
+    /// Standby-side adopter for per-Pod bound UNIX listeners transferred via `SCM_RIGHTS`.
+    /// Adopts each live listening `OwnedFd` directly into `tokio::net::UnixListener` WITHOUT
+    /// calling `remove_file` or `UnixListener::bind`, preserving the original `S_IFSOCK` inode
+    /// pinned by single-file bind-mounts (`<target_path>/usrbio.sock`) inside running Pods.
+    pub fn adopt_bound_listeners(
+        self: &Arc<Self>,
+        outgoing_sock: &std::os::unix::net::UnixStream,
+    ) -> Result<usize> {
+        let count = self.adopt_bound_listeners_paused(outgoing_sock)?;
+        let _ = self.activate_bound_listeners_after_cutover()?;
+        Ok(count)
     }
 
     /// Exports all registered per-Pod bound listener specs so standby re-binds them after cutover (`R1 P1-3`).
@@ -786,11 +1666,29 @@ impl UsrbioDaemon {
         self.bound_listeners
             .lock()
             .iter()
-            .map(|(path, (scope, _))| {
+            .map(|(path, entry)| {
                 (
                     path.clone(),
-                    scope.enforced_mount_subpath.clone(),
-                    scope.enforced_kv_namespace_id,
+                    entry.scope.enforced_mount_subpath.clone(),
+                    entry.scope.enforced_kv_namespace_id,
+                )
+            })
+            .collect()
+    }
+
+    /// Exports all registered per-Pod bound listener specs including read-only enforcement flags.
+    pub fn export_bound_listener_specs_with_readonly(
+        &self,
+    ) -> Vec<(PathBuf, String, KvNamespaceId, bool)> {
+        self.bound_listeners
+            .lock()
+            .iter()
+            .map(|(path, entry)| {
+                (
+                    path.clone(),
+                    entry.scope.enforced_mount_subpath.clone(),
+                    entry.scope.enforced_kv_namespace_id,
+                    entry.scope.enforced_readonly,
                 )
             })
             .collect()
@@ -897,8 +1795,7 @@ impl UsrbioDaemon {
         self.upgrading.store(reject, Ordering::SeqCst);
     }
 
-    /// Cleanly resumes all sessions and re-enables handshakes if a handoff aborts before cutover.
-    pub fn resume_after_aborted_handoff(&self) {
+    fn resume_sessions_after_aborted_handoff(&self) {
         let live: Vec<Arc<ActiveSession>> = {
             let map = self.sessions.lock();
             self.upgrading.store(false, Ordering::SeqCst);
@@ -908,6 +1805,63 @@ impl UsrbioDaemon {
             sess.handoff_frozen.store(false, Ordering::Release);
             sess.handoff_paused.store(false, Ordering::Release);
             sess.ring_notify.notify_waiters();
+        }
+    }
+
+    /// Cleanly resumes all sessions, re-enables handshakes, and re-spawns any paused bound
+    /// listener accept tasks from their retained `std::os::unix::net::UnixListener`s if a handoff
+    /// aborts before `CUTOVER_OK`.
+    pub fn resume_after_aborted_handoff(self: &Arc<Self>) {
+        use std::os::unix::fs::MetadataExt;
+
+        self.resume_sessions_after_aborted_handoff();
+        let expected_primary = *self.primary_sock_inode.lock();
+        if let Some(expected_id) = expected_primary {
+            let current_id = std::fs::symlink_metadata(&self.config.socket_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            if current_id != Some(expected_id) {
+                if let Some(stale) = self.accept_task.lock().take() {
+                    stale.abort();
+                }
+                if let Err(err) = self.activate_listeners_after_cutover() {
+                    tracing::warn!(
+                        sock = %self.config.socket_path.display(),
+                        error = %err,
+                        "failed to restore primary USRBIO listener after aborted handoff"
+                    );
+                }
+            }
+        }
+        let mut map = self.bound_listeners.lock();
+        for (sock_path, entry) in map.iter_mut() {
+            if entry.accept_task.is_some() {
+                continue;
+            }
+            match entry
+                .std_listener
+                .try_clone()
+                .map_err(ZulufsError::Io)
+                .and_then(|cloned| {
+                    set_cloexec(cloned.as_raw_fd())?;
+                    cloned.set_nonblocking(true)?;
+                    UnixListener::from_std(cloned).map_err(ZulufsError::Io)
+                }) {
+                Ok(tokio_listener) => {
+                    entry.accept_task = Some(self.spawn_bound_listener_accept_task(
+                        sock_path.clone(),
+                        tokio_listener,
+                        entry.scope.clone(),
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        sock = %sock_path.display(),
+                        error = %err,
+                        "failed to restore paused bound listener accept task after aborted handoff"
+                    );
+                }
+            }
         }
     }
 
@@ -930,7 +1884,23 @@ impl UsrbioDaemon {
                     if !sess.handoff_paused.load(Ordering::Acquire) {
                         sess.handoff_paused.store(true, Ordering::Release);
                     }
-                    sess.drain_return_read_ring();
+                    if sess.protocol_violated.load(Ordering::Acquire) {
+                        sess.ring_notify.notify_waiters();
+                        all_paused = false;
+                        continue;
+                    }
+                    if let Err(avail) = sess.drain_return_read_ring() {
+                        tracing::warn!(
+                            session_id = sess.ctx.session_id,
+                            avail,
+                            cap = sess.shm.layout().return_read_ring_cap,
+                            "untrusted client corrupted return_read_tail during handoff drain; disconnecting"
+                        );
+                        sess.protocol_violated.store(true, Ordering::Release);
+                        sess.ring_notify.notify_waiters();
+                        all_paused = false;
+                        continue;
+                    }
                     if !sess.loop_paused.load(Ordering::Acquire) {
                         all_paused = false;
                         // Re-notify on every tick until the idle session loop observes `handoff_paused`
@@ -941,15 +1911,35 @@ impl UsrbioDaemon {
                 }
             }
             if all_paused && in_flight == 0 && self.quarantine.is_empty() {
-                let map = self.sessions.lock();
-                for sess in map.values() {
-                    sess.handoff_frozen.store(true, Ordering::Release);
-                    sess.drain_return_read_ring();
+                let mut violated = false;
+                {
+                    let map = self.sessions.lock();
+                    for sess in map.values() {
+                        sess.handoff_frozen.store(true, Ordering::Release);
+                        if let Err(avail) = sess.drain_return_read_ring() {
+                            tracing::warn!(
+                                session_id = sess.ctx.session_id,
+                                avail,
+                                cap = sess.shm.layout().return_read_ring_cap,
+                                "untrusted client corrupted return_read_tail while freezing handoff; disconnecting"
+                            );
+                            sess.protocol_violated.store(true, Ordering::Release);
+                            sess.ring_notify.notify_waiters();
+                            violated = true;
+                        }
+                    }
+                    if violated {
+                        for sess in map.values() {
+                            sess.handoff_frozen.store(false, Ordering::Release);
+                        }
+                    }
                 }
-                return Ok(());
+                if !violated {
+                    return Ok(());
+                }
             }
             if Instant::now() >= drain_deadline {
-                self.resume_after_aborted_handoff();
+                self.resume_sessions_after_aborted_handoff();
                 return Err(ZulufsError::Busy(format!(
                     "USRBIO handoff drain deadline exceeded (all_paused={all_paused}, in_flight={in_flight}, quarantined={})",
                     self.quarantine.len()
@@ -975,8 +1965,13 @@ impl UsrbioDaemon {
         for sess in sessions {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -1008,8 +2003,13 @@ impl UsrbioDaemon {
         for sess in delta {
             let meta = PrewarmSessionMeta {
                 session_id: sess.ctx.session_id,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
                 ring_config: sess.ring_config,
             };
             let payload = zulufs_common::encode_compact(&meta)?;
@@ -1037,9 +2037,15 @@ impl UsrbioDaemon {
             let cursor = HandoffSessionCursor {
                 session_id: sess.ctx.session_id,
                 client_pid: sess.ctx.client_pid,
+                peer_uid: sess.ctx.peer_uid,
+                peer_gid: sess.ctx.peer_gid,
+                supplementary_gids: sess.ctx.supplementary_gids.clone(),
                 next_session_id,
                 mount_subpath: sess.ctx.mount_subpath.clone(),
                 kv_namespace_id: sess.ctx.kv_namespace_id.0,
+                readonly: sess.ctx.readonly,
+                bound_scope: sess.ctx.bound_scope,
+                listener_key: sess.quota_guard.listener_key().cloned(),
                 ring_config: sess.ring_config,
                 sq_head: c.sq_head,
                 cq_tail: c.cq_tail,
@@ -1150,17 +2156,34 @@ impl UsrbioDaemon {
             shm.flags()
                 .fetch_and(!RING_FLAG_DAEMON_UPGRADING, Ordering::AcqRel);
 
+            let listener_work_semaphore = cursor
+                .listener_key
+                .as_deref()
+                .map(|k| self.quotas.listener_work_semaphore(k));
+            let quota_guard = self.quotas.record_adopted(
+                cursor.listener_key,
+                cursor.peer_uid,
+                shm.layout().total_bytes,
+            );
             let session = Arc::new(ActiveSession {
                 ctx: SessionIsolationCtx {
                     session_id: cursor.session_id,
                     client_pid: cursor.client_pid,
+                    peer_uid: cursor.peer_uid,
+                    peer_gid: cursor.peer_gid,
+                    supplementary_gids: cursor.supplementary_gids,
                     mount_subpath: cursor.mount_subpath,
                     kv_namespace_id: KvNamespaceId(cursor.kv_namespace_id),
+                    readonly: cursor.readonly,
+                    bound_scope: cursor.bound_scope,
                 },
                 ring_config: cursor.ring_config,
                 shm: Arc::clone(&shm),
                 registered_shm,
                 allocator,
+                quota_guard,
+                work_semaphore: self.quotas.new_session_work_semaphore(),
+                listener_work_semaphore,
                 cursors: Mutex::new(DaemonCursors {
                     sq_head: cursor.sq_head,
                     cq_tail: cursor.cq_tail,
@@ -1169,6 +2192,7 @@ impl UsrbioDaemon {
                 }),
                 in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
                 alive: AtomicBool::new(true),
+                protocol_violated: AtomicBool::new(false),
                 handoff_paused: AtomicBool::new(false),
                 loop_paused: AtomicBool::new(false),
                 handoff_frozen: AtomicBool::new(false),
@@ -1205,13 +2229,21 @@ impl UsrbioDaemon {
             sess.ring_notify.notify_waiters();
         }
         let _ = self.shutdown_tx.send(true);
+        let mut tasks = Vec::new();
         if let Some(h) = self.accept_task.lock().take() {
-            h.abort();
+            tasks.push(h);
         }
-        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+        let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
-        for (_sock_path, (_, h)) in bound {
+        for (_sock_path, entry) in bound {
+            if let Some(h) = entry.accept_task {
+                tasks.push(h);
+            }
+            drop(entry.std_listener);
+        }
+        for h in tasks {
             h.abort();
+            let _ = h.await;
         }
         self.sessions.lock().clear();
     }
@@ -1243,8 +2275,9 @@ impl UsrbioDaemon {
         // and silently drop the slab release (R3 Part A P1 #1)!
         let q_id = self.quarantine.reserve_id();
         let _ = session.allocator.mark_quarantined(&lease, q_id);
+        let shm_hold: Arc<dyn std::any::Any + Send + Sync> = session.quota_guard.shm_hold();
         self.quarantine
-            .insert_quarantined(q_id, peers.clone(), lease);
+            .insert_quarantined_with_hold(q_id, peers.clone(), lease, Some(shm_hold));
 
         for peer in peers {
             let daemon = Arc::clone(self);
@@ -1293,13 +2326,25 @@ impl UsrbioDaemon {
             sess.ring_client_doorbell();
             sess.ring_notify.notify_waiters();
         }
+        let mut tasks = Vec::new();
         if let Some(h) = self.accept_task.lock().take() {
-            h.abort();
+            tasks.push(h);
         }
-        let bound: Vec<(PathBuf, (BoundListenerScope, JoinHandle<()>))> =
+        let bound: Vec<(PathBuf, BoundListenerEntry)> =
             self.bound_listeners.lock().drain().collect();
-        for (sock_path, (_, h)) in bound {
+        let mut bound_paths = Vec::with_capacity(bound.len());
+        for (sock_path, entry) in bound {
+            if let Some(h) = entry.accept_task {
+                tasks.push(h);
+            }
+            drop(entry.std_listener);
+            bound_paths.push(sock_path);
+        }
+        for h in tasks {
             h.abort();
+            let _ = h.await;
+        }
+        for sock_path in bound_paths {
             let _ = std::fs::remove_file(sock_path);
         }
         let _ = std::fs::remove_file(&self.config.socket_path);
@@ -1308,29 +2353,60 @@ impl UsrbioDaemon {
     async fn handle_new_connection_with_scope(
         self: Arc<Self>,
         stream: UnixStream,
-        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        listener_key: PathBuf,
         enforced_scope: Option<BoundListenerScope>,
+        peer_cred: tokio::net::unix::UCred,
+        pending_guard: PendingHandshakeGuard,
     ) -> Result<()> {
-        set_cloexec(stream.as_raw_fd())?;
-        configure_socket_nosigpipe(stream.as_raw_fd());
+        let peer_uid = peer_cred.uid();
+        let peer_gid = peer_cred.gid();
+        let peer_pid_from_kernel = peer_cred
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        let supplementary_gids = peer_supplementary_groups(stream.as_raw_fd());
 
         // Receive handshake payload via `stream.try_io(Interest::READABLE, ...)` so Tokio's
-        // edge-triggered readiness stays synchronized with `kqueue`/`epoll`.
-        let req_bytes = loop {
-            stream.readable().await?;
-            let fd = stream.as_raw_fd();
-            match stream.try_io(Interest::READABLE, || {
-                recv_with_fd(fd, 8192).map_err(|e| match e {
-                    ZulufsError::Io(ioe) => ioe,
-                    other => std::io::Error::other(other.to_string()),
-                })
-            }) {
-                Ok((bytes, _)) => break bytes,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(ZulufsError::Io(e)),
+        // edge-triggered readiness stays synchronized with `kqueue`/`epoll`, bounded by
+        // `handshake_timeout` and daemon shutdown so idle peers cannot pin tasks or slots.
+        let req_bytes = tokio::select! {
+            _ = async { let _ = shutdown_rx.wait_for(|&sd| sd).await; } => {
+                return Ok(());
+            }
+            res = tokio::time::timeout(self.config.handshake_timeout, async {
+                loop {
+                    stream.readable().await?;
+                    let fd = stream.as_raw_fd();
+                    match stream.try_io(Interest::READABLE, || {
+                        recv_with_fd(fd, 8192).map_err(|e| match e {
+                            ZulufsError::Io(ioe) => ioe,
+                            other => std::io::Error::other(other.to_string()),
+                        })
+                    }) {
+                        Ok((bytes, _)) => return Ok::<Vec<u8>, ZulufsError>(bytes),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) => return Err(ZulufsError::Io(e)),
+                    }
+                }
+            }) => {
+                match res {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_elapsed) => {
+                        return Err(ZulufsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "USRBIO handshake timed out after {:?}",
+                                self.config.handshake_timeout
+                            ),
+                        )));
+                    }
+                }
             }
         };
         let req: HandshakeReq = zulufs_common::decode_compact(&req_bytes)?;
+        let peer_pid = peer_pid_from_kernel.unwrap_or(req.client_pid);
 
         if self.upgrading.load(Ordering::Acquire) {
             let resp = HandshakeResp {
@@ -1342,7 +2418,14 @@ impl UsrbioDaemon {
                 ring_config: req.ring_config,
             };
             let bytes = zulufs_common::encode_compact(&resp)?;
-            let _ = send_with_fd_async(&stream, &bytes, None).await;
+            let _ = send_handshake_resp_timeout(
+                &stream,
+                &bytes,
+                None,
+                self.config.handshake_timeout,
+                &mut shutdown_rx,
+            )
+            .await;
             return Ok(());
         }
 
@@ -1381,11 +2464,67 @@ impl UsrbioDaemon {
             clamped_cfg.write_slab_count,
             clamped_cfg.slab_size,
         )?;
-        let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
-        let (eff_mount_subpath, eff_kv_namespace_id) = match enforced_scope {
-            Some(scope) => (scope.enforced_mount_subpath, scope.enforced_kv_namespace_id),
-            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id)),
+        let bound_scope = enforced_scope.is_some();
+        let (eff_mount_subpath, eff_kv_namespace_id, eff_readonly) = match enforced_scope {
+            Some(scope) => (
+                scope.enforced_mount_subpath,
+                scope.enforced_kv_namespace_id,
+                scope.enforced_readonly,
+            ),
+            None => (req.mount_subpath, KvNamespaceId(req.kv_namespace_id), false),
         };
+        if let Err(err) = validate_posix_path(&eff_mount_subpath) {
+            let resp = HandshakeResp {
+                accepted: false,
+                upgrading: false,
+                error_message: Some(err.to_string()),
+                session_id: 0,
+                daemon_epoch: 0,
+                ring_config: clamped_cfg,
+            };
+            if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
+                let _ = send_handshake_resp_timeout(
+                    &stream,
+                    &bytes,
+                    None,
+                    self.config.handshake_timeout,
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+        // Enforce active session and SHM byte quotas STRICTLY before allocating `/dev/shm` or
+        // registering an RDMA memory region (`ibv_reg_mr`).
+        let quota_guard =
+            match self
+                .quotas
+                .try_acquire_active(&listener_key, peer_uid, layout.total_bytes)
+            {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let resp = HandshakeResp {
+                        accepted: false,
+                        upgrading: false,
+                        error_message: Some(err.to_string()),
+                        session_id: 0,
+                        daemon_epoch: 0,
+                        ring_config: clamped_cfg,
+                    };
+                    if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
+                        let _ = send_handshake_resp_timeout(
+                            &stream,
+                            &bytes,
+                            None,
+                            self.config.handshake_timeout,
+                            &mut shutdown_rx,
+                        )
+                        .await;
+                    }
+                    return Err(err);
+                }
+            };
+        let session_id = NEXT_USRBIO_SESSION_ID.fetch_add(1, Ordering::AcqRel);
         let mount_root_hash = ephemeral_block_xxh3_64(eff_mount_subpath.as_bytes());
         let shm = match ShmRegion::create_isolated(
             &self.config.shm_dir,
@@ -1405,7 +2544,14 @@ impl UsrbioDaemon {
                     ring_config: clamped_cfg,
                 };
                 if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
-                    let _ = send_with_fd_async(&stream, &bytes, None).await;
+                    let _ = send_handshake_resp_timeout(
+                        &stream,
+                        &bytes,
+                        None,
+                        self.config.handshake_timeout,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                 }
                 return Err(err);
             }
@@ -1425,24 +2571,40 @@ impl UsrbioDaemon {
                     ring_config: clamped_cfg,
                 };
                 if let Ok(bytes) = zulufs_common::encode_compact(&resp) {
-                    let _ = send_with_fd_async(&stream, &bytes, None).await;
+                    let _ = send_handshake_resp_timeout(
+                        &stream,
+                        &bytes,
+                        None,
+                        self.config.handshake_timeout,
+                        &mut shutdown_rx,
+                    )
+                    .await;
                 }
                 return Err(err);
             }
         };
         let allocator = Arc::new(SlabAllocator::new(session_id, Arc::clone(&shm)));
 
+        let listener_work_semaphore = Some(self.quotas.listener_work_semaphore(&listener_key));
         let session = Arc::new(ActiveSession {
             ctx: SessionIsolationCtx {
                 session_id,
-                client_pid: req.client_pid,
+                client_pid: peer_pid,
+                peer_uid,
+                peer_gid,
+                supplementary_gids,
                 mount_subpath: eff_mount_subpath,
                 kv_namespace_id: eff_kv_namespace_id,
+                readonly: eff_readonly,
+                bound_scope,
             },
             ring_config: clamped_cfg,
             shm: Arc::clone(&shm),
             registered_shm,
             allocator: Arc::clone(&allocator),
+            quota_guard,
+            work_semaphore: self.quotas.new_session_work_semaphore(),
+            listener_work_semaphore,
             cursors: Mutex::new(DaemonCursors {
                 sq_head: 0,
                 cq_tail: 0,
@@ -1451,6 +2613,7 @@ impl UsrbioDaemon {
             }),
             in_flight_tasks: Arc::new(Mutex::new(HashMap::new())),
             alive: AtomicBool::new(true),
+            protocol_violated: AtomicBool::new(false),
             handoff_paused: AtomicBool::new(false),
             loop_paused: AtomicBool::new(false),
             handoff_frozen: AtomicBool::new(false),
@@ -1479,7 +2642,14 @@ impl UsrbioDaemon {
                     ring_config: clamped_cfg,
                 };
                 let bytes = zulufs_common::encode_compact(&resp)?;
-                let _ = send_with_fd_async(&stream, &bytes, None).await;
+                let _ = send_handshake_resp_timeout(
+                    &stream,
+                    &bytes,
+                    None,
+                    self.config.handshake_timeout,
+                    &mut shutdown_rx,
+                )
+                .await;
                 return Ok(());
             }
             map.insert(session_id, Arc::clone(&session));
@@ -1494,10 +2664,19 @@ impl UsrbioDaemon {
             ring_config: clamped_cfg,
         };
         let resp_bytes = zulufs_common::encode_compact(&resp)?;
-        if let Err(err) = send_with_fd_async(&stream, &resp_bytes, Some(shm.raw_fd())).await {
+        if let Err(err) = send_handshake_resp_timeout(
+            &stream,
+            &resp_bytes,
+            Some(shm.raw_fd()),
+            self.config.handshake_timeout,
+            &mut shutdown_rx,
+        )
+        .await
+        {
             self.sessions.lock().remove(&session_id);
             return Err(err);
         }
+        drop(pending_guard);
 
         self.run_session_loop(session, stream, shutdown_rx).await
     }
@@ -1508,17 +2687,33 @@ impl UsrbioDaemon {
         stream: UnixStream,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        const MAX_SQ_DRAIN_BATCH: usize = 64;
+        const MAX_MALFORMED_SQE_STRIKES: u32 = 32;
+
         let session_id = session.ctx.session_id;
         let layout = session.shm.layout();
         let in_flight_tasks = Arc::clone(&session.in_flight_tasks);
+        let mut malformed_sqe_strikes: u32 = 0;
 
         // Main per-session polling & `EPOLLHUP`/EOF crash-detection loop.
         loop {
+            if session.protocol_violated.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                break;
+            }
             // Drain `return_read_ring` while active or draining so in-flight read tasks awaiting
             // `acquire_read_slab().await` never starve; stop touching rings once `handoff_frozen`
             // is set so standby cursor export is 100% deterministic (`R1 P0-3`).
-            if !session.handoff_frozen.load(Ordering::Acquire) {
-                session.drain_return_read_ring();
+            if !session.handoff_frozen.load(Ordering::Acquire)
+                && let Err(avail) = session.drain_return_read_ring()
+            {
+                tracing::warn!(
+                    session_id,
+                    avail,
+                    cap = layout.return_read_ring_cap,
+                    "untrusted client corrupted return_read_tail; disconnecting session safely"
+                );
+                session.protocol_violated.store(true, Ordering::Release);
+                break;
             }
 
             if session.handoff_paused.load(Ordering::Acquire) {
@@ -1535,14 +2730,24 @@ impl UsrbioDaemon {
 
             let mut protocol_violation = false;
             let mut cq_backpressured = false;
+            let mut drained_sqes = 0usize;
+            let mut batch_limit_reached = false;
             loop {
                 if session.handoff_paused.load(Ordering::Acquire) {
                     break;
                 }
+                if drained_sqes >= MAX_SQ_DRAIN_BATCH {
+                    batch_limit_reached = true;
+                    break;
+                }
                 let sq_tail = session.shm.sq_tail().load(Ordering::Acquire);
-                let (sq_head, cq_tail) = {
+                let (sq_head, cq_tail, cq_head) = {
                     let c = session.cursors.lock();
-                    (c.sq_head, c.cq_tail)
+                    (
+                        c.sq_head,
+                        c.cq_tail,
+                        session.shm.cq_head().load(Ordering::Acquire),
+                    )
                 };
                 let avail = sq_tail.wrapping_sub(sq_head);
                 if avail == 0 {
@@ -1559,7 +2764,6 @@ impl UsrbioDaemon {
                     break;
                 }
                 // Bound `unconsumed_cq + in_flight < cq_capacity` so `cq_ring` can NEVER overflow!
-                let cq_head = session.shm.cq_head().load(Ordering::Acquire);
                 let cq_unconsumed = cq_tail.wrapping_sub(cq_head);
                 if cq_unconsumed > u64::from(layout.cq_capacity) {
                     tracing::warn!(
@@ -1583,13 +2787,35 @@ impl UsrbioDaemon {
                     session.shm.sq_head().store(c.sq_head, Ordering::Release);
                 }
 
-                self.spawn_sqe_task(Arc::clone(&session), sqe, Arc::clone(&in_flight_tasks));
+                drained_sqes += 1;
+                let valid_sqe =
+                    self.spawn_sqe_task(Arc::clone(&session), sqe, Arc::clone(&in_flight_tasks));
+                if valid_sqe {
+                    malformed_sqe_strikes = malformed_sqe_strikes.saturating_sub(1);
+                } else {
+                    malformed_sqe_strikes = malformed_sqe_strikes.saturating_add(2);
+                    if malformed_sqe_strikes >= MAX_MALFORMED_SQE_STRIKES {
+                        tracing::warn!(
+                            session_id,
+                            malformed_sqe_strikes,
+                            max_strikes = MAX_MALFORMED_SQE_STRIKES,
+                            "untrusted client exceeded malformed SQE budget; disconnecting session safely"
+                        );
+                        protocol_violation = true;
+                        break;
+                    }
+                }
             }
             if protocol_violation {
+                session.protocol_violated.store(true, Ordering::Release);
                 break;
             }
             if (session.shm.flags().load(Ordering::Acquire) & RING_FLAG_SESSION_CLOSED) != 0 {
                 break;
+            }
+            if batch_limit_reached {
+                tokio::task::yield_now().await;
+                continue;
             }
             if cq_backpressured {
                 let sock_eof = tokio::select! {
@@ -1600,10 +2826,16 @@ impl UsrbioDaemon {
                         match res {
                             Ok(()) => {
                                 let mut buf = [0u8; 64];
+                                let mut drained_reads = 0usize;
                                 loop {
                                     match stream.try_read(&mut buf) {
                                         Ok(0) => break true,
-                                        Ok(_) => continue,
+                                        Ok(_) => {
+                                            drained_reads += 1;
+                                            if drained_reads >= 64 {
+                                                break false;
+                                            }
+                                        }
                                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                             break false;
                                         }
@@ -1633,6 +2865,7 @@ impl UsrbioDaemon {
                 || session.shm.return_read_tail().load(Ordering::Acquire) != rr_head;
             if has_work {
                 session.shm.daemon_sleeping().store(0, Ordering::Relaxed);
+                tokio::task::yield_now().await;
                 continue;
             }
 
@@ -1644,10 +2877,16 @@ impl UsrbioDaemon {
                     match res {
                         Ok(()) => {
                             let mut buf = [0u8; 64];
+                            let mut drained_reads = 0usize;
                             loop {
                                 match stream.try_read(&mut buf) {
                                     Ok(0) => break true,
-                                    Ok(_) => continue,
+                                    Ok(_) => {
+                                        drained_reads += 1;
+                                        if drained_reads >= 64 {
+                                            break false;
+                                        }
+                                    }
                                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                         break false;
                                     }
@@ -1711,6 +2950,7 @@ impl UsrbioDaemon {
         // Close all Meta `FileHandle`s & per-session state asynchronously (`P1-2`).
         self.backend.on_session_closed(session_id).await;
         self.sessions.lock().remove(&session_id);
+        session.quota_guard.release_session_slot();
         Ok(())
     }
 
@@ -1719,7 +2959,7 @@ impl UsrbioDaemon {
         session: Arc<ActiveSession>,
         sqe: SqEntry,
         in_flight_tasks: InFlightTasksMap,
-    ) {
+    ) -> bool {
         let Some(op) = UsrbioOp::from_u16(sqe.op) else {
             session.post_cq_entry(CqEntry {
                 req_id: sqe.req_id,
@@ -1727,7 +2967,7 @@ impl UsrbioDaemon {
                 slab_index: NO_SLAB_INDEX,
                 ..CqEntry::default()
             });
-            return;
+            return false;
         };
 
         // Validate write slab ownership strictly against daemon RAM state (`P0-1`, `P0-2`)!
@@ -1744,7 +2984,7 @@ impl UsrbioDaemon {
                         slab_index: NO_SLAB_INDEX,
                         ..CqEntry::default()
                     });
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -1768,7 +3008,7 @@ impl UsrbioDaemon {
                     slab_index: NO_SLAB_INDEX,
                     ..CqEntry::default()
                 });
-                return;
+                return false;
             }
             decode_sqe_request_zero_copy(&session, op, &sqe, Some((w_lease, plen)), slab_size)
         } else {
@@ -1788,7 +3028,7 @@ impl UsrbioDaemon {
                     slab_index: NO_SLAB_INDEX,
                     ..CqEntry::default()
                 });
-                return;
+                return false;
             }
         };
 
@@ -1828,34 +3068,91 @@ impl UsrbioDaemon {
                 task_id,
             };
 
-            // Pre-acquire a `/dev/shm` Read slab for zero-copy read operations (`Pread*`,
-            // `ReadRanges*`, `ChunkKvGet`) and register it in `in_flight_tasks` BEFORE invoking
-            // `backend.handle_op` so timeout/crash cleanup quarantines it until `QpDrainFenceToken`!
+            // Enforce session-level read-only boundary BEFORE acquiring a Read slab or dispatching
+            // into the bridge; explicitly drop `decoded` so any `UsrbioWritePayload` slab view is
+            // released prior to returning the Write slab to `free_write_ring`.
             let mut decoded = decoded;
-            if let Some(read_len) = requested_dma_read_len(&decoded)
-                && read_len > 0
-                && read_len <= sess.shm.layout().slab_size as usize
-            {
-                let r_lease = sess.allocator.acquire_read_slab().await;
-                if !sess.alive.load(Ordering::Acquire) {
-                    sess.allocator.abort_read_slab_to_free(&r_lease);
-                    return;
+            let op_res = if sess.ctx.readonly && decoded.is_mutating() {
+                drop(decoded);
+                Ok(Err(ZulufsError::PermissionDenied(
+                    "USRBIO session is bound to a read-only volume".into(),
+                )))
+            } else {
+                struct PendingReadLeaseGuard {
+                    allocator: Arc<SlabAllocator>,
+                    lease: Option<SlabLease>,
                 }
-                match sess.slab_dma_slice(&r_lease, 0, read_len) {
-                    Ok(dma_slice) => {
-                        peers_for_task.attach_read_unfenced(dma_slice.unfenced_handle());
-                        {
-                            let mut m = map_ref.lock();
-                            let Some(entry) = m.get_mut(&task_id) else {
-                                sess.allocator.abort_read_slab_to_free(&r_lease);
-                                return;
-                            };
-                            entry.2 = Some(r_lease);
+                impl Drop for PendingReadLeaseGuard {
+                    fn drop(&mut self) {
+                        if let Some(l) = self.lease.take() {
+                            self.allocator.abort_read_slab_to_free(&l);
                         }
-                        attach_dma_read_target(&mut decoded, UsrbioReadTarget::new(dma_slice));
                     }
-                    Err(err) => {
-                        sess.allocator.abort_read_slab_to_free(&r_lease);
+                }
+
+                let deadline = tokio::time::Instant::now() + daemon.config.op_timeout;
+                let weight = request_work_weight(&decoded)
+                    .clamp(1, daemon.quotas.max_acquirable_work_weight());
+
+                // 1. Acquire any required `/dev/shm` Read slab FIRST (bounded by `deadline`) while
+                // holding ZERO shared listener/global work permits so a client hoarding its own
+                // Read slabs can never stall other tenants or exhaust daemon work capacity.
+                let mut pending_read_lease = if let Some(read_len) =
+                    requested_dma_read_len(&decoded)
+                    && read_len > 0
+                    && read_len <= sess.shm.layout().slab_size as usize
+                {
+                    let r_lease =
+                        match tokio::time::timeout_at(deadline, sess.allocator.acquire_read_slab())
+                            .await
+                        {
+                            Ok(lease) => lease,
+                            Err(_elapsed) => {
+                                drop(decoded);
+                                let claimed_w =
+                                    map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                                if let Some(ref wl) = claimed_w
+                                    && let Some(tok) =
+                                        sess.allocator.release_write_slab_for_reuse(wl)
+                                    && sess.alive.load(Ordering::Acquire)
+                                {
+                                    sess.push_free_write_token(tok);
+                                }
+                                if sess.alive.load(Ordering::Acquire) {
+                                    sess.post_cq_entry(CqEntry {
+                                        req_id,
+                                        status_errno: libc::ETIMEDOUT,
+                                        slab_index: NO_SLAB_INDEX,
+                                        ..CqEntry::default()
+                                    });
+                                }
+                                return;
+                            }
+                        };
+                    let guard = PendingReadLeaseGuard {
+                        allocator: Arc::clone(&sess.allocator),
+                        lease: Some(r_lease),
+                    };
+                    if !sess.alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    Some((guard, read_len))
+                } else {
+                    None
+                };
+
+                // 2. Acquire weighted `session -> listener -> global` work permits bounded by the
+                // same `deadline`. Dropping `pending_read_lease` auto-aborts `r_lease` to Free.
+                let _work_permits = match tokio::time::timeout_at(
+                    deadline,
+                    acquire_work_permits(&sess, daemon.quotas.global_work_semaphore(), weight),
+                )
+                .await
+                {
+                    Ok(Ok(guard)) => guard,
+                    Ok(Err(err)) => {
+                        drop(decoded);
+                        drop(pending_read_lease);
                         let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
                         if let Some(ref wl) = claimed_w
                             && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
@@ -1863,25 +3160,104 @@ impl UsrbioDaemon {
                         {
                             sess.push_free_write_token(tok);
                         }
-                        sess.post_cq_entry(CqEntry {
-                            req_id,
-                            status_errno: error_to_errno(&err),
-                            slab_index: NO_SLAB_INDEX,
-                            ..CqEntry::default()
-                        });
+                        if sess.alive.load(Ordering::Acquire) {
+                            sess.post_cq_entry(CqEntry {
+                                req_id,
+                                status_errno: error_to_errno(&err),
+                                slab_index: NO_SLAB_INDEX,
+                                ..CqEntry::default()
+                            });
+                        }
                         return;
                     }
-                }
-            }
+                    Err(_elapsed) => {
+                        drop(decoded);
+                        drop(pending_read_lease);
+                        let claimed_w = map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                        if let Some(ref wl) = claimed_w
+                            && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
+                            && sess.alive.load(Ordering::Acquire)
+                        {
+                            sess.push_free_write_token(tok);
+                        }
+                        if sess.alive.load(Ordering::Acquire) {
+                            sess.post_cq_entry(CqEntry {
+                                req_id,
+                                status_errno: libc::ETIMEDOUT,
+                                slab_index: NO_SLAB_INDEX,
+                                ..CqEntry::default()
+                            });
+                        }
+                        return;
+                    }
+                };
 
-            let timeout = daemon.config.op_timeout;
-            let op_res = tokio::time::timeout(
-                timeout,
-                daemon
-                    .backend
-                    .handle_op(&sess.ctx, decoded, peers_for_task.clone()),
-            )
-            .await;
+                // 3. Register the pre-acquired Read slab in `in_flight_tasks` strictly BEFORE
+                // invoking `backend.handle_op` so timeout/crash cleanup quarantines it until
+                // `QpDrainFenceToken`!
+                if let Some((ref mut guard, read_len)) = pending_read_lease {
+                    if !sess.alive.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let slice_res = {
+                        let r_lease = guard.lease.as_ref().expect("lease present");
+                        sess.slab_dma_slice(r_lease, 0, read_len)
+                    };
+                    match slice_res {
+                        Ok(dma_slice) => {
+                            peers_for_task.attach_read_unfenced(dma_slice.unfenced_handle());
+                            let inserted = {
+                                let mut m = map_ref.lock();
+                                if let Some(entry) = m.get_mut(&task_id) {
+                                    entry.2 = guard.lease.take();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !inserted {
+                                // `map_ref` lock is dropped; dropping `pending_read_lease` aborts
+                                // `r_lease` back to `Free` without lock nesting.
+                                return;
+                            }
+                            attach_dma_read_target(&mut decoded, UsrbioReadTarget::new(dma_slice));
+                        }
+                        Err(err) => {
+                            drop(decoded);
+                            drop(pending_read_lease);
+                            let claimed_w =
+                                map_ref.lock().get_mut(&task_id).and_then(|e| e.1.take());
+                            if let Some(ref wl) = claimed_w
+                                && let Some(tok) = sess.allocator.release_write_slab_for_reuse(wl)
+                                && sess.alive.load(Ordering::Acquire)
+                            {
+                                sess.push_free_write_token(tok);
+                            }
+                            if sess.alive.load(Ordering::Acquire) {
+                                sess.post_cq_entry(CqEntry {
+                                    req_id,
+                                    status_errno: error_to_errno(&err),
+                                    slab_index: NO_SLAB_INDEX,
+                                    ..CqEntry::default()
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                let res = tokio::time::timeout_at(
+                    deadline,
+                    daemon
+                        .backend
+                        .handle_op(&sess.ctx, decoded, peers_for_task.clone()),
+                )
+                .await;
+                // Keep weighted permits held until any detached bridge DMA task has stopped.
+                peers_for_task.wait_dma_stopped().await;
+                drop(_work_permits);
+                res
+            };
 
             // P0-5: Ensure any spawned bridge task has stopped its DMA future before we inspect
             // attributed/unfenced peers or release/quarantine `/dev/shm` slabs!
@@ -2064,6 +3440,7 @@ impl UsrbioDaemon {
         });
 
         tasks_guard.insert(task_id, (handle, w_lease_for_map, None, peers_tracker));
+        true
     }
 
     async fn send_success_cqe(&self, sess: &Arc<ActiveSession>, req_id: u64, resp: UsrbioResponse) {
@@ -2338,6 +3715,56 @@ fn extract_write_unfenced_handle(req: &UsrbioRequest) -> Option<UnfencedPeersHan
     }
 }
 
+const MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES: usize = MAX_USRBIO_PATH_BYTES + 64;
+const MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES: usize = MAX_USRBIO_PATH_BYTES * 2 + 64;
+const MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES: usize = 4 + MAX_USRBIO_READ_RANGES_ITEMS * 24;
+const MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES: usize = 4 + MAX_USRBIO_CHUNK_KV_BATCH_ITEMS * 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlPayloadPolicy {
+    Forbidden,
+    Required { max_bytes: usize },
+}
+
+const fn control_payload_policy(op: UsrbioOp, flags: u16) -> ControlPayloadPolicy {
+    match op {
+        UsrbioOp::Ping
+        | UsrbioOp::Close
+        | UsrbioOp::Fsync
+        | UsrbioOp::ChunkKvGet
+        | UsrbioOp::ChunkKvDelete => ControlPayloadPolicy::Forbidden,
+        UsrbioOp::Pread if flags == 1 => ControlPayloadPolicy::Forbidden,
+        UsrbioOp::Stat
+        | UsrbioOp::Lookup
+        | UsrbioOp::Pread
+        | UsrbioOp::Unlink
+        | UsrbioOp::Rmdir
+        | UsrbioOp::Readlink => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_PATH_BYTES,
+        },
+        UsrbioOp::Mkdir | UsrbioOp::Create | UsrbioOp::Open | UsrbioOp::Truncate => {
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES,
+            }
+        }
+        UsrbioOp::SealAndAtomicRename | UsrbioOp::Rename | UsrbioOp::Symlink | UsrbioOp::Link => {
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES,
+            }
+        }
+        UsrbioOp::ReadRanges if flags == 1 => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES,
+        },
+        UsrbioOp::ReadRanges => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES,
+        },
+        UsrbioOp::ChunkKvBatchGet => ControlPayloadPolicy::Required {
+            max_bytes: MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES,
+        },
+        UsrbioOp::Pwrite | UsrbioOp::ChunkKvPut => ControlPayloadPolicy::Forbidden,
+    }
+}
+
 fn decode_sqe_request_zero_copy(
     session: &ActiveSession,
     op: UsrbioOp,
@@ -2369,6 +3796,11 @@ fn decode_sqe_request_zero_copy(
                 .shm
                 .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut hdr_len)?;
             let path_len = u32::from_le_bytes(hdr_len) as usize;
+            if path_len > MAX_USRBIO_PATH_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "PwritePath length {path_len} exceeds maximum {MAX_USRBIO_PATH_BYTES} bytes"
+                )));
+            }
             let path_end = 4usize
                 .checked_add(path_len)
                 .filter(|&e| e <= plen)
@@ -2381,6 +3813,7 @@ fn decode_sqe_request_zero_copy(
             }
             let path = String::from_utf8(path_bytes)
                 .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 path: {e}")))?;
+            validate_posix_path(&path)?;
             let slice = session.slab_dma_slice(w_lease, path_end, plen - path_end)?;
             return Ok(UsrbioRequest::PwritePath {
                 path,
@@ -2406,36 +3839,55 @@ fn decode_sqe_request_zero_copy(
         _ => {}
     }
 
-    // Control/metadata ops carry tiny path/compact-binary payloads -> snapshot safely via volatile loads.
-    let payload_buf = if let Some((w_lease, plen)) = write_slab {
-        let mut buf = vec![0u8; plen];
-        if plen > 0 {
-            session
-                .shm
-                .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)?;
+    // Control/metadata ops carry bounded path/compact-binary payloads -> enforce per-op payload
+    // limits STRICTLY BEFORE allocating or volatile-copying from untrusted `/dev/shm`.
+    let payload_buf = match (control_payload_policy(op, sqe.flags), write_slab) {
+        (ControlPayloadPolicy::Forbidden, Some(_)) => {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op:?} does not accept payload slab"
+            )));
         }
-        Some(buf)
-    } else {
-        None
+        (ControlPayloadPolicy::Forbidden, None) => None,
+        (ControlPayloadPolicy::Required { .. }, None) => {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op:?} requires payload slab"
+            )));
+        }
+        (ControlPayloadPolicy::Required { max_bytes }, Some((w_lease, plen))) => {
+            if plen > max_bytes {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "{op:?} payload length {plen} exceeds maximum {max_bytes} bytes"
+                )));
+            }
+            let mut buf = vec![0u8; plen];
+            if plen > 0 {
+                session
+                    .shm
+                    .read_slab_bytes_volatile(w_lease.slab_index, 0, &mut buf)?;
+            }
+            Some(buf)
+        }
     };
     let payload = payload_buf.as_deref();
     let require_payload = || {
         payload.ok_or_else(|| ZulufsError::InvalidArgument(format!("{op:?} requires payload slab")))
     };
-    let require_str = || -> Result<String> {
+    let require_path = || -> Result<String> {
         let p = require_payload()?;
-        std::str::from_utf8(p)
-            .map(ToOwned::to_owned)
-            .map_err(|e| ZulufsError::InvalidArgument(format!("invalid UTF-8 path: {e}")))
+        let s = std::str::from_utf8(p)
+            .map_err(|e| ZulufsError::InvalidArgument(format!("invalid UTF-8 path: {e}")))?;
+        validate_posix_path(s)?;
+        Ok(s.to_owned())
     };
 
     match op {
         UsrbioOp::Ping => Ok(UsrbioRequest::Ping),
         UsrbioOp::Stat | UsrbioOp::Lookup => Ok(UsrbioRequest::Stat {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Mkdir => {
             let p: UsrbioMkdirPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Mkdir {
                 path: p.path,
                 mode: p.mode,
@@ -2443,6 +3895,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Create => {
             let p: UsrbioCreatePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Create {
                 path: p.path,
                 mode: p.mode,
@@ -2451,6 +3904,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Open => {
             let p: UsrbioOpenPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Open {
                 path: p.path,
                 write: p.write,
@@ -2480,7 +3934,7 @@ fn decode_sqe_request_zero_copy(
                 })
             } else {
                 Ok(UsrbioRequest::PreadPath {
-                    path: require_str()?,
+                    path: require_path()?,
                     offset: sqe.offset,
                     len,
                     dst: None,
@@ -2504,6 +3958,11 @@ fn decode_sqe_request_zero_copy(
                     ));
                 }
                 let count = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
+                if count > MAX_USRBIO_READ_RANGES_ITEMS {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "ReadRangesInode count {count} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                    )));
+                }
                 let expected = 4usize
                     .checked_add(count.saturating_mul(24))
                     .ok_or_else(|| {
@@ -2516,6 +3975,7 @@ fn decode_sqe_request_zero_copy(
                     )));
                 }
                 let mut specs = Vec::with_capacity(count);
+                let mut total_requested_bytes = 0usize;
                 for i in 0..count {
                     let b = &p[4 + i * 24..4 + (i + 1) * 24];
                     let sp = ReadRangeSpec {
@@ -2534,6 +3994,16 @@ fn decode_sqe_request_zero_copy(
                             "ReadRangeSpec end {end} exceeds total_slab_bytes {total_slab_bytes}"
                         )));
                     }
+                    total_requested_bytes = total_requested_bytes
+                        .checked_add(sp.len as usize)
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("ReadRangesInode byte sum overflow".into())
+                        })?;
+                    if total_requested_bytes > slab_size {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ReadRangesInode aggregate bytes {total_requested_bytes} exceeds slab_size {slab_size}"
+                        )));
+                    }
                     specs.push(sp);
                 }
                 Ok(UsrbioRequest::ReadRangesInode {
@@ -2542,8 +4012,79 @@ fn decode_sqe_request_zero_copy(
                     dst: None,
                 })
             } else {
-                let items: Vec<ReadRangeItem> = zulufs_common::decode_compact(p)?;
+                struct BoundedReadRangeItems(Vec<ReadRangeItem>);
+                impl<'de> serde::Deserialize<'de> for BoundedReadRangeItems {
+                    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+                    where
+                        D: serde::Deserializer<'de>,
+                    {
+                        struct BoundedVisitor;
+                        impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
+                            type Value = BoundedReadRangeItems;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                write!(f, "at most {MAX_USRBIO_READ_RANGES_ITEMS} ReadRangeItems")
+                            }
+                            fn visit_seq<A>(
+                                self,
+                                mut seq: A,
+                            ) -> std::result::Result<Self::Value, A::Error>
+                            where
+                                A: serde::de::SeqAccess<'de>,
+                            {
+                                let hint = seq.size_hint().unwrap_or(0);
+                                if hint > MAX_USRBIO_READ_RANGES_ITEMS {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "ReadRangesPath count {hint} exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                                    )));
+                                }
+                                let mut items =
+                                    Vec::with_capacity(hint.min(MAX_USRBIO_READ_RANGES_ITEMS));
+                                while let Some(it) = seq.next_element::<ReadRangeItem>()? {
+                                    if items.len() >= MAX_USRBIO_READ_RANGES_ITEMS {
+                                        return Err(serde::de::Error::custom(format!(
+                                            "ReadRangesPath count exceeds maximum {MAX_USRBIO_READ_RANGES_ITEMS}"
+                                        )));
+                                    }
+                                    if let Err(err) = validate_posix_path(&it.path) {
+                                        return Err(serde::de::Error::custom(format!(
+                                            "ReadRangesPath invalid path: {err}"
+                                        )));
+                                    }
+                                    items.push(it);
+                                }
+                                Ok(BoundedReadRangeItems(items))
+                            }
+                        }
+                        deserializer.deserialize_seq(BoundedVisitor)
+                    }
+                }
+                let items = zulufs_common::decode_compact::<BoundedReadRangeItems>(p)
+                    .map_err(|err| match err {
+                        ZulufsError::Codec(ref msg)
+                            if msg.contains("exceeds maximum")
+                                || msg.contains("ReadRangesPath invalid path:") =>
+                        {
+                            ZulufsError::InvalidArgument(msg.clone())
+                        }
+                        other => other,
+                    })?
+                    .0;
+                let mut seen_paths: HashSet<&str> = HashSet::new();
+                let mut unique_components = 0usize;
+                let mut total_requested_bytes = 0usize;
                 for it in &items {
+                    if seen_paths.insert(it.path.as_str()) {
+                        let comps = validate_posix_path(&it.path)?;
+                        unique_components = unique_components.saturating_add(comps);
+                        if unique_components > MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS {
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "ReadRangesPath unique components {unique_components} exceeds maximum {MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS}"
+                            )));
+                        }
+                    }
                     let end = (it.dst_offset as usize)
                         .checked_add(it.len as usize)
                         .ok_or_else(|| {
@@ -2552,6 +4093,16 @@ fn decode_sqe_request_zero_copy(
                     if end > total_slab_bytes {
                         return Err(ZulufsError::InvalidArgument(format!(
                             "ReadRangeItem end {end} exceeds total_slab_bytes {total_slab_bytes}"
+                        )));
+                    }
+                    total_requested_bytes = total_requested_bytes
+                        .checked_add(it.len as usize)
+                        .ok_or_else(|| {
+                            ZulufsError::InvalidArgument("ReadRangesPath byte sum overflow".into())
+                        })?;
+                    if total_requested_bytes > slab_size {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ReadRangesPath aggregate bytes {total_requested_bytes} exceeds slab_size {slab_size}"
                         )));
                     }
                 }
@@ -2564,6 +4115,8 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::SealAndAtomicRename => {
             let p: UsrbioSealRenamePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.tmp_path)?;
+            validate_posix_path(&p.dst_path)?;
             Ok(UsrbioRequest::SealAndAtomicRename {
                 handle_id: p.handle_id,
                 tmp_path: p.tmp_path,
@@ -2571,13 +4124,15 @@ fn decode_sqe_request_zero_copy(
             })
         }
         UsrbioOp::Unlink => Ok(UsrbioRequest::Unlink {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Rmdir => Ok(UsrbioRequest::Rmdir {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Rename => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Rename {
                 src: p.src,
                 dst: p.dst,
@@ -2585,16 +4140,20 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Symlink => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Symlink {
                 target: p.src,
                 link_path: p.dst,
             })
         }
         UsrbioOp::Readlink => Ok(UsrbioRequest::Readlink {
-            path: require_str()?,
+            path: require_path()?,
         }),
         UsrbioOp::Link => {
             let p: UsrbioTwoPathPayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.src)?;
+            validate_posix_path(&p.dst)?;
             Ok(UsrbioRequest::Link {
                 src: p.src,
                 dst: p.dst,
@@ -2602,6 +4161,7 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::Truncate => {
             let p: UsrbioTruncatePayload = zulufs_common::decode_compact(require_payload()?)?;
+            validate_posix_path(&p.path)?;
             Ok(UsrbioRequest::Truncate {
                 path: p.path,
                 new_size: p.new_size,
@@ -2734,6 +4294,85 @@ fn decode_chunk_kv_flags(op: UsrbioOp, flags: u16, offset: u64) -> Result<(u8, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_payload_policy_bounds_every_op() {
+        for op in [
+            UsrbioOp::Ping,
+            UsrbioOp::Close,
+            UsrbioOp::Fsync,
+            UsrbioOp::ChunkKvGet,
+            UsrbioOp::ChunkKvDelete,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Forbidden
+            );
+        }
+        assert_eq!(
+            control_payload_policy(UsrbioOp::Pread, 1),
+            ControlPayloadPolicy::Forbidden
+        );
+        for op in [
+            UsrbioOp::Stat,
+            UsrbioOp::Lookup,
+            UsrbioOp::Pread,
+            UsrbioOp::Unlink,
+            UsrbioOp::Rmdir,
+            UsrbioOp::Readlink,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_PATH_BYTES,
+                }
+            );
+        }
+        for op in [
+            UsrbioOp::Mkdir,
+            UsrbioOp::Create,
+            UsrbioOp::Open,
+            UsrbioOp::Truncate,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_SINGLE_PATH_PAYLOAD_BYTES,
+                }
+            );
+        }
+        for op in [
+            UsrbioOp::SealAndAtomicRename,
+            UsrbioOp::Rename,
+            UsrbioOp::Symlink,
+            UsrbioOp::Link,
+        ] {
+            assert_eq!(
+                control_payload_policy(op, 0),
+                ControlPayloadPolicy::Required {
+                    max_bytes: MAX_USRBIO_TWO_PATH_PAYLOAD_BYTES,
+                }
+            );
+        }
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ReadRanges, 1),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_READ_RANGES_INODE_PAYLOAD_BYTES,
+            }
+        );
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ReadRanges, 0),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES,
+            }
+        );
+        assert_eq!(
+            control_payload_policy(UsrbioOp::ChunkKvBatchGet, 0),
+            ControlPayloadPolicy::Required {
+                max_bytes: MAX_USRBIO_CHUNK_KV_BATCH_PAYLOAD_BYTES,
+            }
+        );
+    }
 
     #[test]
     fn chunk_kv_batch_get_bounds_reject_oom_amplification_and_overflow() {

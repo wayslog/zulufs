@@ -20,13 +20,17 @@ pub mod slab_lease;
 
 pub use ring_abi::{
     CqEntry, DEFAULT_CQ_CAPACITY, DEFAULT_READ_SLABS, DEFAULT_SLAB_SIZE, DEFAULT_SQ_CAPACITY,
-    DEFAULT_WRITE_SLABS, RING_ABI_VERSION, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED,
-    RING_MAGIC, ReadRangeSpec, RingHeader, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
-    errno_to_error, error_to_errno,
+    DEFAULT_WRITE_SLABS, MAX_USRBIO_COMPONENT_BYTES, MAX_USRBIO_PATH_BYTES,
+    MAX_USRBIO_PATH_COMPONENTS, MAX_USRBIO_READ_RANGES_ITEMS,
+    MAX_USRBIO_READ_RANGES_PATH_PAYLOAD_BYTES, MAX_USRBIO_READ_RANGES_UNIQUE_COMPONENTS,
+    RING_ABI_VERSION, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, RING_MAGIC,
+    ReadRangeSpec, RingHeader, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, errno_to_error,
+    error_to_errno,
 };
 pub use scm_rights::{
-    HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
-    SlabAllocatorSnapshot, SlabPoolKind, SlabState, recv_framed_with_fd, send_framed_with_fd,
+    HandoffBoundListenerMeta, HandoffSessionCursor, HandshakeReq, HandshakeResp,
+    PrewarmSessionMeta, SessionRingConfig, SlabAllocatorSnapshot, SlabPoolKind, SlabState,
+    recv_framed_with_fd, send_framed_with_fd,
 };
 pub use session_client::{ReadRangeItem, UsrbioClient, UsrbioClientConfig};
 

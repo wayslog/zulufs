@@ -141,7 +141,7 @@ impl MiniCluster {
                 bind_addr: "127.0.0.1:0".into(),
                 meta_endpoints: meta_addrs.clone(),
                 boot_instance_id: 1000 + u64::from(tid),
-                heartbeat_interval: Duration::from_millis(150),
+                heartbeat_interval: Duration::from_millis((target_grace_ms / 10).clamp(50, 150)),
             };
             let srv = StorageRpcServer::start_with_dram_ring(
                 scfg,
@@ -606,7 +606,7 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
 async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_lease_expiry() {
     // 4 storage targets with RF=3: migrate ChainId(2)'s TargetId(1) onto TargetId(4) so
     // ChainId(2) = [T2, T3, T4] excludes full TargetId(1) under live 3-replica CRAQ replication!
-    let cluster = MiniCluster::start_with_storages(500, 1_500, 4).await;
+    let cluster = MiniCluster::start_with_storages(1_000, 1_500, 4).await;
     let pl = cluster.placement_leader();
     pl.placement()
         .begin_tail_learner_sync(zulufs_common::BeginTailLearnerSyncReq {
@@ -628,7 +628,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     }
     let c1 = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
@@ -637,7 +637,7 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     .unwrap();
     let c2 = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,
@@ -766,10 +766,10 @@ async fn e2e_nonzero_stream_subblock_enospc_redirect_crashed_revoke_and_target_l
     assert!(rd_tail.iter().all(|&b| b == 0xDD));
 
     // 3. Crashed-holder `RevokeWriteBuffer` expiry fallback: holder crashes with buffered data,
-    //    second writer waits out session grace (500 ms), fences crashed holder, and takes over cleanly!
+    //    second writer waits out session grace (1000 ms), fences crashed holder, and takes over cleanly!
     let c_dead = ZulufsClient::connect(ZulufsClientConfig {
         meta_endpoints: cluster.meta_addrs.clone(),
-        heartbeat_interval: Duration::from_millis(120),
+        heartbeat_interval: Duration::from_millis(100),
         buffer_pool: BufferPoolConfig::default(),
         l1_cache: None,
         negative_dentry_ttl: zulufs_client::DEFAULT_NEGATIVE_DENTRY_TTL,

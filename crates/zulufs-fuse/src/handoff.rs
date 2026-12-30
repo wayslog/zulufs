@@ -27,6 +27,14 @@ const OP_REGISTER_FUSE: u8 = 1;
 const OP_MARK_GRACEFUL: u8 = 2;
 const OP_CLAIM_FUSE: u8 = 3;
 
+/// Explicit Phase-0 handoff protocol version hello sent BEFORE Phase 1 prewarm.
+/// Length is intentionally != 4 bytes so legacy unversioned `v1` standbys (expecting a
+/// 4-byte `u32` prewarm count) immediately reject the upgrade before outgoing detaches FUSE.
+pub const HANDOFF_PROTO_V2_HELLO: &[u8] = b"ZULUFS_HANDOFF_V2";
+/// Phase-0 acknowledgement returned by a `v2` standby before entering Phase 1 prewarm.
+pub const HANDOFF_PROTO_V2_OK: &[u8] = b"ZULUFS_HANDOFF_V2_OK";
+const HANDOFF_PROTO_ERR_INCOMPATIBLE: &[u8] = b"HANDOFF_ERR_INCOMPATIBLE";
+
 /// CRC32C-verified marker written atomically during planned `SIGHUP` handoff and unlinked by
 /// `zulufs-fd-holder` upon successful standby claim (`ADR-0007`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +97,7 @@ pub struct DaemonHandoffSnapshot {
     pub handle_table: HandleTableSnapshot,
     pub usrbio_bridge: UsrbioClientBridgeSnapshot,
     pub bound_listeners: Vec<(PathBuf, String, KvNamespaceId)>,
+    pub readonly_bound_listeners: Vec<(PathBuf, String, KvNamespaceId, bool)>,
 }
 
 /// Client connection to the standalone `< 300`-line `zulufs-fd-holder` sidecar (`ADR-0007`).
@@ -268,6 +277,43 @@ impl MountUpgradeCoordinator {
     where
         F: FnOnce() -> Result<()>,
     {
+        Self::execute_outgoing_handoff_with_async_hook(
+            outgoing_sock,
+            client,
+            vfs,
+            bridge,
+            daemon,
+            drain_timeout,
+            move || std::future::ready(pre_snapshot_hook()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_outgoing_handoff_with_async_hook<F, Fut>(
+        outgoing_sock: &UnixStream,
+        client: &Arc<ZulufsClient>,
+        vfs: &Arc<ZulufsVfs>,
+        bridge: &Arc<UsrbioClientBridge>,
+        daemon: &Arc<UsrbioDaemon>,
+        drain_timeout: Duration,
+        pre_snapshot_hook: F,
+    ) -> Result<HandoffCutoverReport>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        // Phase 0: Explicit version negotiation BEFORE Phase 1 prewarm or any FUSE detach so
+        // mismatched legacy `v1` daemons abort cleanly while outgoing keeps serving traffic.
+        send_framed_async(outgoing_sock, HANDOFF_PROTO_V2_HELLO.to_vec(), None).await?;
+        let (hello_ack, _) = recv_framed_async(outgoing_sock, 64).await?;
+        if hello_ack.as_slice() != HANDOFF_PROTO_V2_OK {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "incompatible standby handoff protocol response ({} bytes; v2 required)",
+                hello_ack.len()
+            )));
+        }
+
         // Phase 1 (0 ms pause): Pre-warm standby with all active `shm_fd`s.
         let sock_pw = outgoing_sock.try_clone()?;
         let d_pw = Arc::clone(daemon);
@@ -294,14 +340,19 @@ impl MountUpgradeCoordinator {
         }
 
         let phase2_res: Result<(usize, usize)> = async {
-            pre_snapshot_hook()?;
+            pre_snapshot_hook().await?;
             client.flush_all_buffered_writes().await?;
+            // Stop outgoing bound-listener accept loops WITHOUT closing the retained listening
+            // socket FDs so the kernel listen queue stays open while `SCM_RIGHTS` transfers each
+            // `S_IFSOCK` listener inode intact to standby.
+            daemon.pause_bound_listeners_for_handoff().await;
 
             let snap = DaemonHandoffSnapshot {
                 session_agent: client.session().export_snapshot(),
                 handle_table: vfs.handles().export_snapshot(),
                 usrbio_bridge: bridge.export_snapshot(),
                 bound_listeners: daemon.export_bound_listener_specs(),
+                readonly_bound_listeners: daemon.export_bound_listener_specs_with_readonly(),
             };
             let snap_bytes = zulufs_common::encode_compact(&snap)?;
             send_framed_async(outgoing_sock, snap_bytes, None).await?;
@@ -312,6 +363,7 @@ impl MountUpgradeCoordinator {
                 tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
                     let delta = d_cut.export_delta_sessions_for_cutover(&sock_cut)?;
                     let cursors = d_cut.handoff_sessions_cursors(&sock_cut)?;
+                    let _bound = d_cut.handoff_bound_listeners(&sock_cut)?;
                     Ok((delta, cursors))
                 })
                 .await
@@ -406,6 +458,20 @@ impl MountUpgradeCoordinator {
         Arc<UsrbioDaemon>,
         usize,
     )> {
+        // Phase 0: Verify explicit `v2` protocol hello BEFORE Phase 1 prewarm so legacy `v1`
+        // outgoing daemons never detach FUSE against an incompatible snapshot schema.
+        let (hello, _) = recv_framed_async(standby_sock, 64).await?;
+        if hello.as_slice() != HANDOFF_PROTO_V2_HELLO {
+            let _ = send_framed_async(standby_sock, HANDOFF_PROTO_ERR_INCOMPATIBLE.to_vec(), None)
+                .await;
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(ZulufsError::InvalidArgument(
+                "incompatible outgoing handoff protocol version (legacy v1 or unknown; v2 required)"
+                    .into(),
+            ));
+        }
+        send_framed_async(standby_sock, HANDOFF_PROTO_V2_OK.to_vec(), None).await?;
+
         // Phase 1 (0 ms pause): Receive, `mmap`, AND `ibv_reg_mr`-pin EVERY active `shm_fd`
         // BEFORE sending `PREWARM_OK` (`ADR-0007`)!
         let sock_pw = standby_sock.try_clone()?;
@@ -477,13 +543,20 @@ impl MountUpgradeCoordinator {
         let (snap_bytes, _) = recv_framed_async(standby_sock, 16 * 1024 * 1024).await?;
         let snap: DaemonHandoffSnapshot = zulufs_common::decode_compact(&snap_bytes)?;
 
-        let client = ZulufsClient::connect_adopting_session_with_transport_and_pool(
+        let client = match ZulufsClient::connect_adopting_session_with_transport_and_pool(
             client_cfg,
             Arc::clone(&transport),
             pool,
             snap.session_agent,
         )
-        .await?;
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+                return Err(err);
+            }
+        };
         let vfs = ZulufsVfs::new(Arc::clone(&client), vfs_cfg);
         vfs.handles().import_snapshot(snap.handle_table);
         let bridge = UsrbioClientBridge::new(Arc::clone(&client), bridge_cfg);
@@ -498,23 +571,44 @@ impl MountUpgradeCoordinator {
             daemon.insert_prewarmed_shm_with_mr(meta, shm, registered);
         }
 
-        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s!
+        // Adopt delta `shm_fd`s + live `HandoffSessionCursor`s + `session_sock_fd`s + paused bound
+        // per-Pod `UnixListener` FDs (preserving original `S_IFSOCK` inodes across upgrades without
+        // stealing queued kernel-backlog connections before primary listener activation succeeds)!
         let sock_adopt = standby_sock.try_clone()?;
         let d_adopt = Arc::clone(&daemon);
         let handle = tokio::runtime::Handle::current();
-        let adopted = tokio::task::spawn_blocking(move || {
+        let adopted_res = tokio::task::spawn_blocking(move || -> Result<usize> {
             let _guard = handle.enter();
-            d_adopt.adopt_handoff_sessions(&sock_adopt)
+            let adopted = d_adopt.adopt_handoff_sessions(&sock_adopt)?;
+            let _bound = d_adopt.adopt_bound_listeners_paused(&sock_adopt)?;
+            Ok(adopted)
         })
         .await
-        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
-        // Bind primary + CSI per-Pod bound UNIX socket listeners BEFORE sending `CUTOVER_OK` so
-        // any standby bind failure cleanly aborts & rolls back outgoing (`R2 P2-2`).
-        daemon.activate_listeners_after_cutover()?;
-        for (sock_path, mount_subpath, kv_ns) in snap.bound_listeners {
-            daemon.add_bound_listener(sock_path, mount_subpath, kv_ns)?;
+        .map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())));
+        let adopted = match adopted_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) | Err(err) => {
+                daemon.shutdown_for_handoff().await;
+                client.shutdown_for_handoff();
+                let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+                return Err(err);
+            }
+        };
+        // Pre-clone paused bound listeners BEFORE unlinking/rebinding the primary socket so any
+        // bound-listener failure aborts standby without replacing outgoing's live primary inode.
+        if let Err(err) = daemon.activate_all_listeners_after_cutover().map(|_| ()) {
+            daemon.shutdown_for_handoff().await;
+            client.shutdown_for_handoff();
+            let _ = send_framed_async(standby_sock, b"CUTOVER_ERR".to_vec(), None).await;
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(err);
         }
-        send_framed_async(standby_sock, b"CUTOVER_OK".to_vec(), None).await?;
+        if let Err(err) = send_framed_async(standby_sock, b"CUTOVER_OK".to_vec(), None).await {
+            daemon.shutdown_for_handoff().await;
+            client.shutdown_for_handoff();
+            let _ = standby_sock.shutdown(std::net::Shutdown::Both);
+            return Err(err);
+        }
         Ok((client, vfs, bridge, daemon, adopted))
     }
 }

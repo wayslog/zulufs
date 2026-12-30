@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tempfile::TempDir;
+use zulufs_cli::csi::MountControlServer;
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{L1CacheConfig, ZulufsClient, ZulufsClientConfig};
 use zulufs_common::{DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, TargetId};
@@ -49,9 +50,16 @@ struct MountCli {
     /// UNIX domain socket path for USRBIO client handshakes and doorbells.
     #[arg(long)]
     usrbio_sock: PathBuf,
+    /// Optional local UNIX control socket allowing `zulufs-csi node --mount-ctl-sock` to register
+    /// per-Pod bound USRBIO listeners directly on this `Mount Daemon`'s single `UsrbioDaemon`.
+    #[arg(long)]
+    csi_ctl_sock: Option<PathBuf>,
     /// Optional Linux FUSE mountpoint directory.
     #[arg(long)]
     mountpoint: Option<PathBuf>,
+    /// Enable FUSE `allow_other` mount option so non-root users/Pods can access bind-mounted subpaths.
+    #[arg(long, default_value_t = false)]
+    allow_other: bool,
     /// Optional directory for local NVMe L1 read disk cache (`256 KiB` aligned sub-chunks).
     #[arg(long)]
     l1_cache_dir: Option<PathBuf>,
@@ -122,6 +130,20 @@ impl EmbeddedCluster {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         meta.namespace().bootstrap_root().await?;
+        // SAFETY: `geteuid` and `getegid` are thread-safe libc queries with no preconditions.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let _ = meta
+            .namespace()
+            .setattr(zulufs_common::SetattrReq {
+                inode_id: zulufs_common::InodeId::ROOT,
+                mode: None,
+                uid: Some(euid),
+                gid: Some(egid),
+                atime_ns: None,
+                mtime_ns: None,
+                size: None,
+            })
+            .await?;
 
         let mut tcfg = StorageTargetConfig::miniaturized_for_test(tmp.path().join("t1"));
         tcfg.target_id = TargetId(1);
@@ -284,6 +306,57 @@ async fn main() -> ExitCode {
     ccfg.l1_cache = l1_cache;
     ccfg.negative_dentry_ttl = Duration::from_millis(args.negative_dentry_ttl_ms);
 
+    // On non-standby Linux startup, detach any stale aborted FUSE mount (`ENOTCONN`, e.g. after an
+    // unexpected `Mount Daemon` crash where `zulufs-fd-holder` closed `/dev/fuse`) BEFORE calling
+    // `canonicalize()` or mounting fresh. Probe `read_dir` when `symlink_metadata` succeeds on a
+    // directory so a cached `attr_timeout` stat cannot mask an aborted FUSE superblock.
+    #[cfg(target_os = "linux")]
+    if args.standby_upgrade_sock.is_none()
+        && let Some(ref mp) = args.mountpoint
+        && match std::fs::symlink_metadata(mp) {
+            Err(err) => err.raw_os_error() == Some(libc::ENOTCONN),
+            Ok(meta) if meta.is_dir() => matches!(
+                std::fs::read_dir(mp),
+                Err(err) if err.raw_os_error() == Some(libc::ENOTCONN)
+            ),
+            Ok(_) => false,
+        }
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_mp) = std::ffi::CString::new(mp.as_os_str().as_bytes()) {
+            tracing::warn!(
+                mountpoint = %mp.display(),
+                "detected stale aborted FUSE mount (ENOTCONN) on startup; detaching before remount"
+            );
+            // SAFETY: `c_mp` is a valid NUL-terminated C string.
+            let rc =
+                unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
+            if rc != 0 {
+                tracing::warn!(
+                    mountpoint = %mp.display(),
+                    error = %std::io::Error::last_os_error(),
+                    "stale FUSE detach umount2 returned error"
+                );
+            }
+        }
+    }
+
+    // Ensure `--mountpoint` exists (e.g. child `/var/lib/zulufs/mnt` beneath the DaemonSet's
+    // `/var/lib/zulufs` `Bidirectional` hostPath mount) before `canonicalize()` / `FuseSession::new()`.
+    if args.standby_upgrade_sock.is_none()
+        && let Some(ref mp) = args.mountpoint
+        && let Err(e) = std::fs::create_dir_all(mp)
+    {
+        eprintln!(
+            "zulufs-mount failed to create mountpoint directory {}: {e}",
+            mp.display()
+        );
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     let canonical_mp = args
         .mountpoint
         .as_ref()
@@ -312,7 +385,10 @@ async fn main() -> ExitCode {
         if let Some(ref upg_sock) = args.standby_upgrade_sock {
             #[cfg(target_os = "linux")]
             if let Some(ref mp) = args.mountpoint {
-                match zulufs_fuse::StandbyFuseSession::prepare_during_prewarm(mp) {
+                match zulufs_fuse::StandbyFuseSession::prepare_during_prewarm_with_options(
+                    mp,
+                    args.allow_other,
+                ) {
                     Ok(prep) => prewarmed_fuse_session = Some(prep),
                     Err(e) => {
                         eprintln!("zulufs-mount standby FuseSession prewarm failed: {e}");
@@ -408,10 +484,11 @@ async fn main() -> ExitCode {
                 }
             }
         } else if args.fuse_uring {
-            match zulufs_fuse::mount_and_serve_fuse_uring(
+            match zulufs_fuse::mount_and_serve_fuse_uring_with_options(
                 Arc::clone(&vfs),
                 mp,
                 zulufs_fuse::FuseUringConfig::with_queue_depth(args.fuse_uring_queue_depth),
+                args.allow_other,
                 tokio::runtime::Handle::current(),
             ) {
                 Ok(h) => Some(h),
@@ -429,10 +506,11 @@ async fn main() -> ExitCode {
                 }
             }
         } else {
-            match zulufs_fuse::mount_and_serve_fuse(
+            match zulufs_fuse::mount_and_serve_fuse_with_options(
                 Arc::clone(&vfs),
                 mp,
                 args.fuse_threads,
+                args.allow_other,
                 tokio::runtime::Handle::current(),
             ) {
                 Ok(h) => {
@@ -512,6 +590,47 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let mut ctl_server = if let Some(ref ctl_sock) = args.csi_ctl_sock {
+        match MountControlServer::start(ctl_sock.clone(), Arc::clone(&daemon)) {
+            Ok(srv) => Some(srv),
+            Err(e) => {
+                eprintln!(
+                    "zulufs-mount failed to start CSI control socket {}: {e}",
+                    ctl_sock.display()
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(h) = fuse_handle {
+                    let _ = h.unmount();
+                }
+                daemon.shutdown().await;
+                client.shutdown();
+                if let Some(emb) = embedded {
+                    emb.shutdown().await;
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    if let Some(err) = fuse_handle.as_ref().and_then(|h| h.fatal_error()) {
+        eprintln!("zulufs-mount fatal FUSE transport error before ready, aborting mount: {err}");
+        if let Some(ctl) = ctl_server.take() {
+            ctl.shutdown().await;
+        }
+        if let Some(h) = fuse_handle {
+            let _ = h.unmount();
+        }
+        daemon.shutdown().await;
+        client.shutdown();
+        if let Some(emb) = embedded {
+            emb.shutdown().await;
+        }
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref rf) = args.ready_file
         && let Err(e) = write_ready_file_atomic(rf)
     {
@@ -519,6 +638,9 @@ async fn main() -> ExitCode {
             "zulufs-mount failed to write ready file {}: {e}",
             rf.display()
         );
+        if let Some(ctl) = ctl_server.take() {
+            ctl.shutdown().await;
+        }
         #[cfg(target_os = "linux")]
         if let Some(h) = fuse_handle {
             let _ = h.unmount();
@@ -565,6 +687,16 @@ async fn main() -> ExitCode {
             .handoff_marker
             .clone()
             .unwrap_or_else(|| upg_sock.with_extension("handoff.marker"));
+        if let Some(parent) = upg_sock.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "zulufs-mount failed to create parent directory for upgrade socket {}: {err}",
+                upg_sock.display()
+            );
+            continue;
+        }
         let _ = std::fs::remove_file(upg_sock);
         let listener = match tokio::net::UnixListener::bind(upg_sock) {
             Ok(l) => l,
@@ -576,24 +708,60 @@ async fn main() -> ExitCode {
                 continue;
             }
         };
-        let accept_stream = tokio::select! {
-            res = listener.accept() => match res {
-                Ok((s, _)) => Some(s),
-                Err(err) => {
-                    eprintln!("zulufs-mount upgrade accept failed: {err}");
-                    None
+        if let Err(err) = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(upg_sock, std::fs::Permissions::from_mode(0o600))
+        } {
+            let _ = std::fs::remove_file(upg_sock);
+            eprintln!(
+                "zulufs-mount failed to chmod 0o600 on outgoing upgrade socket {}: {err}",
+                upg_sock.display()
+            );
+            continue;
+        }
+        // SAFETY: `geteuid` is a thread-safe libc query with no preconditions.
+        let daemon_euid = unsafe { libc::geteuid() };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut shutdown_requested = false;
+        let accept_stream = loop {
+            let candidate = tokio::select! {
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(err) => {
+                        eprintln!("zulufs-mount upgrade accept failed: {err}");
+                        break None;
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    eprintln!("zulufs-mount timed out waiting for standby upgrade connection");
+                    break None;
                 }
-            },
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                eprintln!("zulufs-mount timed out waiting for standby upgrade connection");
-                None
-            }
-            _ = tokio::signal::ctrl_c() => {
-                let _ = std::fs::remove_file(upg_sock);
-                break;
+                _ = tokio::signal::ctrl_c() => {
+                    shutdown_requested = true;
+                    break None;
+                }
+            };
+            match candidate.peer_cred() {
+                Ok(cred) if cred.uid() == daemon_euid || cred.uid() == 0 => {
+                    break Some(candidate);
+                }
+                Ok(cred) => {
+                    eprintln!(
+                        "zulufs-mount rejected unauthorized upgrade connection from UID {} (expected {} or 0)",
+                        cred.uid(),
+                        daemon_euid
+                    );
+                }
+                Err(err) => {
+                    eprintln!("zulufs-mount failed to verify upgrade peer credentials: {err}");
+                }
             }
         };
         drop(listener);
+        if shutdown_requested {
+            let _ = std::fs::remove_file(upg_sock);
+            break;
+        }
         let Some(tokio_stream) = accept_stream else {
             let _ = std::fs::remove_file(upg_sock);
             continue;
@@ -614,18 +782,27 @@ async fn main() -> ExitCode {
         let mut fuse_detached = false;
         #[cfg(not(target_os = "linux"))]
         let fuse_detached = false;
-        let handoff_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_hook(
+        let handoff_res = MountUpgradeCoordinator::execute_outgoing_handoff_with_async_hook(
             &std_stream,
             &client,
             &vfs,
             &bridge,
             &daemon,
             Duration::from_secs(1),
-            || {
+            || async {
+                // Keep the CSI control server live during Phase 1 `PREWARM_OK` (which may take
+                // > 2s for RDMA `ibv_reg_mr`), then stop accepting new mutations and drain
+                // in-flight requests strictly before Phase 2 snapshot export (`--csi-ctl-sock` is
+                // preserved so standby can immediately re-bind it after cutover).
+                if let Some(ctl) = ctl_server.take() {
+                    ctl.stop_without_unlink().await;
+                }
                 #[cfg(target_os = "linux")]
                 if let Some(h) = fuse_handle.take() {
-                    h.detach_for_handoff()?;
+                    // Once `fuse_handle` is taken, even a failed `detach_for_handoff()` drops and
+                    // unmounts the FUSE session; never continue running without a live FUSE mount.
                     fuse_detached = true;
+                    h.detach_for_handoff()?;
                 }
                 let marker = GracefulHandoffMarker::new(client.session_id());
                 let (_, crc) = marker.write_atomic(&marker_path)?;
@@ -642,13 +819,33 @@ async fn main() -> ExitCode {
             Err(err) => {
                 eprintln!("zulufs-mount outgoing handoff failed: {err}");
                 if fuse_detached {
+                    #[cfg(target_os = "linux")]
+                    {
+                        exit_code = ExitCode::FAILURE;
+                    }
                     break;
+                }
+                if ctl_server.is_none()
+                    && let Some(ref ctl_sock) = args.csi_ctl_sock
+                {
+                    match MountControlServer::start(ctl_sock.clone(), Arc::clone(&daemon)) {
+                        Ok(srv) => ctl_server = Some(srv),
+                        Err(e) => {
+                            eprintln!(
+                                "zulufs-mount failed to restore CSI control socket {} after aborted handoff: {e}",
+                                ctl_sock.display()
+                            );
+                        }
+                    }
                 }
                 continue;
             }
         }
     }
 
+    if let Some(ctl) = ctl_server.take() {
+        ctl.shutdown().await;
+    }
     #[cfg(target_os = "linux")]
     if let Some(h) = fuse_handle {
         let _ = h.unmount();
