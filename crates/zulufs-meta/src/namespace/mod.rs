@@ -125,8 +125,9 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     auto_split_lock: tokio::sync::Mutex<()>,
     /// Coalesces concurrent remote `Quota Grant` batch requests on this shard (`ADR-0016`).
     quota_grant_lock: tokio::sync::Mutex<()>,
-    /// Serializes root `Quota Grant` allocations, `< 10%` headroom recalls, and FIFO trash eviction.
-    quota_coord_lock: tokio::sync::Mutex<()>,
+    /// Per-quota-root locks serializing `Quota Grant` allocations, `< 10%` headroom recalls, and
+    /// FIFO trash eviction without blocking unrelated quota roots (`PRRT_kwDOWc4Yj87KWAj9`).
+    quota_coord_locks: Mutex<HashMap<InodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes concurrent `run_outbox_delivery_pass` executions so background sweeps and
     /// foreground flushes never send duplicate `NsApplyOutboxOp` batches or race watermark pushes.
     outbox_delivery_lock: tokio::sync::Mutex<()>,
@@ -163,7 +164,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             lease_op_lock: tokio::sync::Mutex::new(()),
             auto_split_lock: tokio::sync::Mutex::new(()),
             quota_grant_lock: tokio::sync::Mutex::new(()),
-            quota_coord_lock: tokio::sync::Mutex::new(()),
+            quota_coord_locks: Mutex::new(HashMap::new()),
             outbox_delivery_lock: tokio::sync::Mutex::new(()),
             saga_alloc_lock: tokio::sync::Mutex::new(()),
             saga_tracker: Mutex::new(SagaTracker {
@@ -5208,11 +5209,33 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok(())
     }
 
+    fn quota_coord_lock_for(&self, qroot: InodeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.quota_coord_locks.lock();
+        if map.len() >= 256 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(qroot)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    #[inline]
+    fn is_quota_request_impossible(
+        q: &zulufs_common::DirQuota,
+        need_bytes: u64,
+        need_inodes: u64,
+    ) -> bool {
+        (q.max_bytes > 0 && need_bytes > q.max_bytes)
+            || (q.max_inodes > 0 && need_inodes > q.max_inodes)
+    }
+
     pub async fn set_dir_quota(
         &self,
         req: zulufs_common::SetDirQuotaReq,
     ) -> zulufs_common::Result<zulufs_common::DirQuota> {
-        let _coord_guard = self.quota_coord_lock.lock().await;
+        let coord_lock = self.quota_coord_lock_for(req.dir_ino);
+        let _coord_guard = coord_lock.lock().await;
         let dir_ino = req.dir_ino;
         let raw = self
             .propose_internal(NamespaceCmd::SetDirQuota(req))
@@ -5567,7 +5590,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::AcquireQuotaGrantReq,
     ) -> zulufs_common::Result<zulufs_common::AcquireQuotaGrantResp> {
-        let _coord_guard = self.quota_coord_lock.lock().await;
+        let coord_lock = self.quota_coord_lock_for(req.quota_root_ino);
+        let _coord_guard = coord_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
 
         // Reconcile any shards (including `req.requester_shard`!) that have not yet synced to
@@ -5610,6 +5634,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
         if let Some(q) =
             m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, req.quota_root_ino).await?
+            && !Self::is_quota_request_impossible(&q, req.min_bytes, req.min_inodes)
         {
             let rem_b = q.max_bytes.saturating_sub(q.used_bytes);
             let rem_i = q.max_inodes.saturating_sub(q.used_inodes);
@@ -5780,8 +5805,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         op_need_bytes: u64,
         op_need_inodes: u64,
     ) -> zulufs_common::Result<bool> {
-        let _coord_guard = self.quota_coord_lock.lock().await;
+        let coord_lock = self.quota_coord_lock_for(qroot);
+        let _coord_guard = coord_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
+        let q_pre = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await?;
+        if q_pre
+            .as_ref()
+            .is_some_and(|q| Self::is_quota_request_impossible(q, op_need_bytes, op_need_inodes))
+        {
+            return Ok(false);
+        }
         let (rec_b, rec_i) = self
             .recall_remote_grants_with_extra_locked(qroot, None, None, true, 0, 0)
             .await?;
@@ -5972,7 +6005,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
         let mut synced_roots = 0usize;
         for qroot in candidates {
-            let _coord_guard = self.quota_coord_lock.lock().await;
+            let coord_lock = self.quota_coord_lock_for(qroot);
+            let _coord_guard = coord_lock.lock().await;
             if self.ensure_linearizable_leader().await.is_err() {
                 break;
             }
@@ -6363,6 +6397,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
         let track_b = def_bytes > 0;
         let track_i = def_inodes > 0;
+        if let Some(ref q) =
+            m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, qroot).await?
+            && (Self::is_quota_request_impossible(q, need_headroom_b, need_headroom_i)
+                || (track_b && q.max_bytes > 0 && def_bytes > q.used_bytes)
+                || (track_i && q.max_inodes > 0 && def_inodes > q.used_inodes))
+        {
+            return Ok(false);
+        }
         let self_shard = self.fsm.config().home_shard;
         let routes = self.placement.resolve_shard_routes(None, false).await;
         let mut all_shards: Vec<zulufs_common::HomeShardId> = routes.keys().copied().collect();
@@ -6371,6 +6413,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         }
         all_shards.sort_by_key(|s| s.0);
         all_shards.dedup();
+
+        const MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
+        const MAX_QUOTA_TRASH_SCAN_DURATION: Duration = Duration::from_secs(2);
+        let max_scan_pages: usize = all_shards.len().saturating_mul(4).clamp(16, 128);
+        let scan_start = Instant::now();
+        let mut scanned_items: usize = 0;
+        let mut fetched_pages: usize = 0;
 
         let page_limit: usize = zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT;
         struct ShardTrashStream {
@@ -6400,6 +6449,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if def_bytes == 0 && def_inodes == 0 {
                 break;
             }
+            if scanned_items >= MAX_QUOTA_TRASH_SCAN_ITEMS
+                || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+            {
+                return Ok(freed_any);
+            }
             let mut plan: Vec<(zulufs_common::QuotaTrashSummary, u64, u64)> = Vec::new();
             let mut plan_free_b = 0u64;
             let mut plan_free_i = 0u64;
@@ -6408,11 +6462,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
                     break plan;
                 }
+                if scanned_items >= MAX_QUOTA_TRASH_SCAN_ITEMS
+                    || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                {
+                    return Ok(freed_any);
+                }
                 // Refill any non-exhausted shard stream whose local page buffer is empty,
                 // using bounded `<= 2,048` cursor pagination and NEVER discarding items already
                 // fetched from earlier pages if a subsequent page RPC fails!
                 for st in &mut streams {
                     if st.buf.is_empty() && !st.exhausted {
+                        if fetched_pages >= max_scan_pages
+                            || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                        {
+                            st.exhausted = true;
+                            continue;
+                        }
                         let lreq = zulufs_common::ListQuotaTrashReq {
                             quota_root_ino: qroot,
                             limit: page_limit,
@@ -6420,9 +6485,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         };
                         let mut page_opt = None;
                         for try_idx in 0..2u8 {
+                            if fetched_pages >= max_scan_pages
+                                || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                            {
+                                break;
+                            }
                             if try_idx > 0 {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
+                            fetched_pages += 1;
                             let res = if st.shard == self_shard {
                                 self.list_quota_trash(lreq).await
                             } else {
@@ -6516,6 +6587,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             .collect();
                         cand_inos.sort_unstable();
                         for (_, _, _, ino) in cand_inos {
+                            if scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION {
+                                break;
+                            }
                             let approx_b = pending_hardlinks
                                 .get(&ino)
                                 .and_then(|g| g.last())
@@ -6594,10 +6668,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             break plan;
                         }
                     }
-                    return Ok(false);
+                    return Ok(freed_any);
                 };
 
                 let it = streams[win_idx].buf.pop_front().expect("non-empty");
+                scanned_items += 1;
+                if scanned_items > MAX_QUOTA_TRASH_SCAN_ITEMS
+                    || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                {
+                    return Ok(freed_any);
+                }
                 if purged_op_ids.contains(&it.op_id) || !seen_op_ids.insert(it.op_id) {
                     continue;
                 }

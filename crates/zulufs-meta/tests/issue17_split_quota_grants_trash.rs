@@ -21367,3 +21367,378 @@ async fn cross_shard_same_slot_rename_noop_and_sweep_never_deletes_sole_dentry()
 
     srv.shutdown().await;
 }
+
+/// Regression test for Codex Security Review (`PRRT_kwDOWc4Yj87KWAj9`):
+/// 1. Provably impossible sparse expansion (`truncate > max_bytes`) on both root and remote shards
+///    is rejected with `QuotaExceeded` and `0` `NsListQuotaTrash` RPCs, leaving retained trash intact.
+/// 2. Deficit `<= max_bytes` that exceeds retained trash rejects with `QuotaExceeded` while keeping
+///    retained trash intact and bounding total `NsListQuotaTrash` page RPCs.
+/// 3. Operations on an unrelated quota root (`qroot_b`) succeed cleanly alongside `qroot` pressure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_pressure_rejects_impossible_expansion_without_trash_scan_and_bounds_scan_budget() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zulufs_common::{PlacementRegisterShardReq, RpcOpCode, TruncateReq};
+
+    let srv_s0 = start_manual_sweep_meta(&[0], 0, 3_600_000).await;
+    let s0 = srv_s0.namespace_shard(HomeShardId(0)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv_s0.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    struct TrashCallCounterProxy {
+        fwd_tcp: Arc<zulufs_transport::TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        list_trash_calls: AtomicU64,
+    }
+    impl zulufs_transport::RpcHandler for TrashCallCounterProxy {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsListQuotaTrash as u16 {
+                    self.list_trash_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let proxy_tcp = zulufs_transport::TcpTransport::new();
+    let proxy = Arc::new(TrashCallCounterProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        list_trash_calls: AtomicU64::new(0),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv_s0
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let qroot = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qroot_bounded".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qroot,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot,
+        max_bytes: 200_000,
+        max_inodes: 4_096,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // Populate retained trash on Shard 1 (4 files * 10,000 B = 40,000 B total).
+    for i in 0..4u32 {
+        let nm = find_name_for_half("qtrash", true, i);
+        let a = s1
+            .create(CreateReq {
+                parent: qroot,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 990,
+                handle_id: (i + 1) as u64,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s1.close_file(CloseFileReq {
+            inode_id: a.inode_id,
+            session_id: 990,
+            handle_id: (i + 1) as u64,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: a.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s1.truncate(TruncateReq {
+            inode_id: a.inode_id,
+            new_size: 10_000,
+        })
+        .await
+        .unwrap();
+        s1.unlink(UnlinkReq {
+            parent: qroot,
+            name: nm,
+        })
+        .await
+        .unwrap();
+    }
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let initial_trash_count = s1
+        .list_trash()
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .filter(|r| r.original_parent == qroot)
+        .count();
+    assert_eq!(initial_trash_count, 4);
+
+    // Live files on Shard 0 and Shard 1.
+    let f0_nm = find_name_for_half("qlive_s0", false, 0);
+    let f0_a = s0
+        .create(CreateReq {
+            parent: qroot,
+            name: f0_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 991,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f0_a.inode_id,
+        session_id: 991,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f0_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    let f1_nm = find_name_for_half("qlive_s1", true, 0);
+    let f1_a = s1
+        .create(CreateReq {
+            parent: qroot,
+            name: f1_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 992,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: f1_a.inode_id,
+        session_id: 992,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f1_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Part A: Provably impossible sparse expansion (> max_bytes) performs 0 NsListQuotaTrash RPCs!
+    proxy.list_trash_calls.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        s0.truncate(TruncateReq {
+            inode_id: f0_a.inode_id,
+            new_size: 500_000,
+        })
+        .await,
+        Err(ZulufsError::QuotaExceeded(_))
+    ));
+    assert!(matches!(
+        s1.truncate(TruncateReq {
+            inode_id: f1_a.inode_id,
+            new_size: 500_000,
+        })
+        .await,
+        Err(ZulufsError::QuotaExceeded(_))
+    ));
+    assert_eq!(
+        proxy.list_trash_calls.load(Ordering::SeqCst),
+        0,
+        "provably impossible expansion (> max_bytes) must not scan retained trash"
+    );
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qroot)
+            .count(),
+        4
+    );
+
+    // Part B: Deficit <= max_bytes that exceeds retained trash (< 50,000 B) fails cleanly,
+    // preserves retained trash, and keeps page RPC count strictly bounded.
+    s0.truncate(TruncateReq {
+        inode_id: f0_a.inode_id,
+        new_size: 150_000,
+    })
+    .await
+    .unwrap();
+    let f0_second_nm = find_name_for_half("qlive_s0_b", false, 1);
+    let f0_b_a = s0
+        .create(CreateReq {
+            parent: qroot,
+            name: f0_second_nm,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 993,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f0_b_a.inode_id,
+        session_id: 993,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f0_b_a.truncate_seq,
+    })
+    .await
+    .unwrap();
+    proxy.list_trash_calls.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        s0.truncate(TruncateReq {
+            inode_id: f0_b_a.inode_id,
+            new_size: 120_000,
+        })
+        .await,
+        Err(ZulufsError::QuotaExceeded(_))
+    ));
+    let calls_b = proxy.list_trash_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_b <= 16,
+        "expected bounded NsListQuotaTrash calls, got {calls_b}"
+    );
+    assert_eq!(
+        s1.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .filter(|r| r.original_parent == qroot)
+            .count(),
+        4,
+        "unreclaimable quota deficit must leave retained trash untouched"
+    );
+
+    // Part C: Unrelated quota root operates cleanly under its own per-root lock.
+    let qroot_b = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "qroot_unrelated".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qroot_b,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let fb = s0
+        .create(CreateReq {
+            parent: qroot_b,
+            name: "ok.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 994,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: fb.inode_id,
+        session_id: 994,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: fb.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: fb.inode_id,
+        new_size: 40_000,
+    })
+    .await
+    .unwrap();
+
+    proxy_tcp.shutdown();
+    srv_s1.shutdown().await;
+    srv_s0.shutdown().await;
+}
