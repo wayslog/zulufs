@@ -137,7 +137,7 @@ impl M3Cluster {
         let srv = StorageRpcServer::start_with_autonomy(
             scfg,
             target,
-            zulufs_storage::Tier0DramRingConfig::default(),
+            zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
             zulufs_storage::StorageAutonomyConfig {
                 enabled: false,
                 ..zulufs_storage::StorageAutonomyConfig::default()

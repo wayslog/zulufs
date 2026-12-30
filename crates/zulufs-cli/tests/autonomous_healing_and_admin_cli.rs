@@ -76,7 +76,7 @@ async fn spawn_autonomous_storage(
     StorageRpcServer::start_with_autonomy(
         scfg,
         target,
-        Tier0DramRingConfig::default(),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
         fast_autonomy(rack_id),
     )
     .await
@@ -745,7 +745,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             let bad_res = StorageRpcServer::start_with_autonomy_and_auth(
                 scfg.clone(),
                 Arc::clone(&target),
-                Tier0DramRingConfig::default(),
+                Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
                 acfg.clone(),
                 NodeAuthCredential::parse_token_str(&t1_tok).unwrap(),
                 admin_secret,
@@ -762,7 +762,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         let srv = StorageRpcServer::start_with_autonomy_and_auth(
             scfg,
             target,
-            Tier0DramRingConfig::default(),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
             acfg,
             scoped_cred,
             admin_secret,
@@ -1525,19 +1525,167 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     );
     let mut acfg_bg = fast_autonomy(1);
     acfg_bg.enabled = false;
+    let probe_bg = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bg_ep_str = probe_bg.local_addr().unwrap().to_string();
+    drop(probe_bg);
+    let bg_tok =
+        meta_bg.issue_target_admission_token(TargetId(1), HostId(1), RackId(1), &bg_ep_str);
+    let bg_cred = NodeAuthCredential::parse_token_str(&bg_tok).unwrap();
+    assert!(matches!(bg_cred, NodeAuthCredential::TargetScoped(_)));
+
+    // 6c) `ClusterNode` (`node_secret`) MUST be rejected on `PlacementRegisterTarget` and
+    //     `PlacementTargetHeartbeat` (only target-scoped `TargetNode` credentials are accepted).
+    let cluster_reg_inner = zulufs_common::encode_compact(&RegisterTargetReq {
+        target_id: TargetId(77),
+        host_id: HostId(77),
+        rack_id: RackId(77),
+        endpoint: "127.0.0.1:29977".into(),
+        boot_instance_id: 1,
+        total_bytes: 1_000_000,
+        free_bytes: 1_000_000,
+    })
+    .unwrap();
+    let cluster_reg_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        current_wall_ms(),
+        &cluster_reg_inner,
+    ));
+    let cluster_reg_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementRegisterTarget as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        940,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        cluster_reg_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_bg_ep, cluster_reg_hdr, cluster_reg_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "ClusterNode secret MUST NOT authorize PlacementRegisterTarget"
+    );
+
+    let cluster_hb_inner = zulufs_common::encode_compact(&zulufs_common::TargetHeartbeatReq {
+        target_id: TargetId(1),
+        boot_instance_id: 701,
+        heartbeat_seq: 1,
+        free_bytes: 1_000_000,
+        total_bytes: 1_000_000,
+        worker_progress_tickets: Vec::new(),
+    })
+    .unwrap();
+    let cluster_hb_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        current_wall_ms(),
+        &cluster_hb_inner,
+    ));
+    let cluster_hb_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        941,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        cluster_hb_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_bg_ep, cluster_hb_hdr, cluster_hb_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "ClusterNode secret MUST NOT authorize PlacementTargetHeartbeat"
+    );
+
+    // 6d) `StorageRpcServer::start_with_autonomy_and_auth` MUST reject `ClusterSecret`.
+    let rejected_srv_res = StorageRpcServer::start_with_autonomy_and_auth(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: bg_ep_str.clone(),
+            meta_endpoints: vec![meta_bg_ep.clone()],
+            boot_instance_id: 700,
+            heartbeat_interval: Duration::from_secs(3600),
+        },
+        Arc::clone(&target_bg),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+        acfg_bg.clone(),
+        NodeAuthCredential::ClusterSecret(node_secret),
+        admin_secret,
+        Some(break_glass_secret),
+    )
+    .await;
+    assert!(
+        matches!(rejected_srv_res, Err(ZulufsError::PermissionDenied(_))),
+        "StorageRpcServer MUST reject ClusterSecret credentials"
+    );
+
+    // 6e) `zulufs-storage serve` MUST reject cluster-wide secrets passed via `--node-token-file`
+    //     or `ZULUFS_NODE_AUTH_TOKEN` before creating/opening RocksDB in `--data-dir`.
+    let storage_bin = env!("CARGO_BIN_EXE_zulufs-storage");
+    let secret_file = td_bg.path().join("cluster_node.token");
+    std::fs::write(&secret_file, hex_encode_32(&node_secret)).unwrap();
+    for via_env in [false, true] {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(storage_bin);
+        cmd.args(["serve", "--data-dir"])
+            .arg(empty_dir.path())
+            .args([
+                "--meta-addrs",
+                meta_bg_ep.as_str(),
+                "--dram-ring-mb",
+                "16",
+                "--portable-io",
+            ]);
+        if via_env {
+            cmd.env("ZULUFS_NODE_AUTH_TOKEN", hex_encode_32(&node_secret))
+                .env_remove("ZULUFS_TARGET_AUTH_TOKEN");
+        } else {
+            cmd.args(["--node-token-file", secret_file.to_str().unwrap()])
+                .env_remove("ZULUFS_NODE_AUTH_TOKEN")
+                .env_remove("ZULUFS_TARGET_AUTH_TOKEN");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "zulufs-storage serve must reject cluster secret (via_env={via_env})"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("zulufs target issue-token") || stderr.contains("cluster-wide"),
+            "expected target-scoped token guidance (via_env={via_env}), got: {stderr}"
+        );
+        assert!(
+            std::fs::read_dir(empty_dir.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "zulufs-storage serve must fail before opening RocksDB (via_env={via_env})"
+        );
+    }
+
     let srv_bg = StorageRpcServer::start_with_autonomy_and_auth(
         StorageRpcServerConfig {
             target_id: TargetId(1),
             host_id: HostId(1),
-            bind_addr: "127.0.0.1:0".into(),
+            bind_addr: bg_ep_str,
             meta_endpoints: vec![meta_bg_ep.clone()],
             boot_instance_id: 701,
             heartbeat_interval: Duration::from_secs(3600),
         },
         target_bg,
-        Tier0DramRingConfig::default(),
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
         acfg_bg,
-        NodeAuthCredential::ClusterSecret(node_secret),
+        bg_cred,
         admin_secret,
         Some(break_glass_secret),
     )

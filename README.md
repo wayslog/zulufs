@@ -113,6 +113,7 @@ flowchart TD
 
 - Canonical domain glossary: [CONTEXT.md](CONTEXT.md)
 - System architecture and core mechanisms: [docs/architecture.md](docs/architecture.md)
+- Tier-0 DRAM Ring async spill and TTL design: [docs/tier0-dram-ring-design.md](docs/tier0-dram-ring-design.md)
 - Master engineering blueprint: [docs/master-plan.md](docs/master-plan.md)
 - Module development plan: [docs/module-development-plan.md](docs/module-development-plan.md)
 - Architecture Decision Records (ADR 0001–0016): [docs/adr/](docs/adr/)
@@ -264,7 +265,10 @@ zulufs-storage serve \
   --host-id 1 \
   --listen 10.0.0.11:9101 \
   --meta-addrs 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
-  --workers 4
+  --workers 4 \
+  --dram-ring-mb 1024 \
+  --dram-high-watermark-pct 80 \
+  --chunk-kv-max-ttl-ms 86400000
 ```
 
 #### Step C: Start `FD Holder` and `Mount Daemon` (`zulufs-fd-holder` + `zulufs-mount`)
@@ -284,6 +288,7 @@ zulufs-mount \
   --l1-cache-dir /mnt/local-nvme/zulufs-l1 \
   --l1-cache-mb 4096 \
   --negative-dentry-ttl-ms 3000 \
+  --chunk-kv-max-ttl-ms 86400000 \
   --fuse-threads 4 \
   --outgoing-upgrade-sock /var/run/zulufs/upgrade.sock \
   --handoff-marker /var/run/zulufs/handoff.marker \
@@ -368,11 +373,11 @@ with zulufs.ZulufsStorageReader(SOCK) as reader:
     out = bytearray(28)
     reader.read_into("/step_1000.safetensors", 0, out)
 
-# 4) Disaggregated 256-bit Chunk KV (vLLM / LMCache KVCache offloading)
+# 4) Disaggregated 256-bit Chunk KV (vLLM / LMCache KVCache offloading with optional per-entry `ttl_ms`)
 with zulufs.ZulufsKvConnector(SOCK, model_id="deepseek-v3", dtype="bf16", tp_size=8) as kv:
     prefix_hash = zulufs.compute_prefix_hash_128([101, 2024, 9981, 42])
     payload = b"KVCacheBlockBytes" * 256
-    kv.store_kv_block(prefix_hash, payload, replicas=1)
+    kv.store_kv_block(prefix_hash, payload, replicas=1, ttl_ms=300_000)
 
     recv = bytearray(len(payload))
     loaded = kv.load_kv_block(prefix_hash, recv, replicas=1)

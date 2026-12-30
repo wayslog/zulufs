@@ -17,11 +17,12 @@ use zulufs_cli::{
     load_optional_secret_token_from_file_or_env, wait_for_shutdown_signal,
 };
 use zulufs_common::{
-    HostId, NodeAuthCredential, TargetId, default_admin_auth_secret, default_node_auth_secret,
+    DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, NodeAuthCredential, RackId, TargetId,
+    default_admin_auth_secret, default_node_auth_secret, derive_target_node_key,
 };
 use zulufs_storage::{
-    IoDriverMode, StorageAutonomyConfig, StorageRpcServer, StorageRpcServerConfig, StorageTarget,
-    Tier0DramRingConfig,
+    DEFAULT_TIER0_HIGH_WATERMARK_PCT, IoDriverMode, StorageAutonomyConfig, StorageRpcServer,
+    StorageRpcServerConfig, StorageTarget, Tier0DramRingConfig,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -105,14 +106,24 @@ struct ServeArgs {
     /// Optional override for number of runtime worker contexts (`None` uses manifest or `4`).
     #[arg(long)]
     workers: Option<usize>,
-    /// Path to file containing a target-scoped (`zulufs-target-v1:<64-hex>`) or cluster node token
-    /// (required when `--meta-addrs` is non-empty, or set `ZULUFS_NODE_AUTH_TOKEN`).
-    #[arg(long)]
-    node_token_file: Option<PathBuf>,
+    /// Path to file containing a target-scoped admission token (`zulufs-target-v1:<64-hex>`;
+    /// cluster-wide node secrets are rejected). Required when `--meta-addrs` is non-empty, or set
+    /// `ZULUFS_TARGET_AUTH_TOKEN`.
+    #[arg(long, alias = "node-token-file")]
+    target_token_file: Option<PathBuf>,
     /// Optional path to file containing the operator admin token for authenticating `zulufs target scrub`
     /// (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
     #[arg(long)]
     admin_token_file: Option<PathBuf>,
+    /// Pre-registered Tier-0 DRAM Ring capacity in MiB (multiple of 2 MiB; default 1024 MiB = 1 GiB).
+    #[arg(long, default_value_t = 1024)]
+    dram_ring_mb: usize,
+    /// High watermark percentage (`1..=99`, default `80`) triggering async background NVMe spilling.
+    #[arg(long, default_value_t = DEFAULT_TIER0_HIGH_WATERMARK_PCT)]
+    dram_high_watermark_pct: u8,
+    /// Daemon-configured maximum `ttl_ms` ceiling for ephemeral `Chunk KV` entries (default 24h).
+    #[arg(long, default_value_t = DEFAULT_CHUNK_KV_MAX_TTL_MS)]
+    chunk_kv_max_ttl_ms: u64,
     /// Explicitly opt into portable bounded-thread-pool pread/pwrite fallback instead of Linux
     /// per-worker io_uring FixedBuffers reactors.
     #[arg(long, default_value_t = false)]
@@ -157,22 +168,59 @@ async fn main() -> ExitCode {
             )
         }
         StorageCommand::Serve(args) => {
-            let node_cred = if !args.meta_addrs.is_empty() || args.node_token_file.is_some() {
+            if args.dram_ring_mb < 2 {
+                eprintln!("zulufs-storage serve failed: --dram-ring-mb must be >= 2");
+                return ExitCode::FAILURE;
+            }
+            if args.chunk_kv_max_ttl_ms == 0 {
+                eprintln!("zulufs-storage serve failed: --chunk-kv-max-ttl-ms must be > 0");
+                return ExitCode::FAILURE;
+            }
+            let Some(cap_bytes) = args
+                .dram_ring_mb
+                .checked_mul(1024 * 1024)
+                .and_then(|b| b.checked_next_multiple_of(2 * 1024 * 1024))
+            else {
+                eprintln!(
+                    "zulufs-storage serve failed: --dram-ring-mb {} overflows addressable bytes",
+                    args.dram_ring_mb
+                );
+                return ExitCode::FAILURE;
+            };
+            let mut dram_cfg = Tier0DramRingConfig {
+                capacity_bytes: cap_bytes,
+                high_watermark_pct: args.dram_high_watermark_pct,
+                max_ttl_ms: args.chunk_kv_max_ttl_ms,
+                ..Tier0DramRingConfig::default()
+            };
+            if dram_cfg.low_watermark_pct >= dram_cfg.high_watermark_pct {
+                dram_cfg.low_watermark_pct = dram_cfg.high_watermark_pct.saturating_sub(20);
+            }
+            if let Err(e) = dram_cfg.validate() {
+                eprintln!("zulufs-storage serve invalid DRAM ring config: {e}");
+                return ExitCode::FAILURE;
+            }
+
+            let has_explicit_token = args.target_token_file.is_some()
+                || std::env::var("ZULUFS_TARGET_AUTH_TOKEN")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                || std::env::var("ZULUFS_NODE_AUTH_TOKEN")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+            let explicit_node_cred = if !args.meta_addrs.is_empty() || has_explicit_token {
                 match load_node_credential_from_file_or_env(
-                    args.node_token_file.as_deref(),
+                    args.target_token_file.as_deref(),
                     "ZULUFS_NODE_AUTH_TOKEN",
                 ) {
-                    Ok(c) => c,
+                    Ok(c) => Some(c),
                     Err(e) => {
                         eprintln!("zulufs-storage serve authentication error: {e}");
                         return ExitCode::FAILURE;
                     }
                 }
             } else {
-                load_node_credential_from_file_or_env(None, "ZULUFS_NODE_AUTH_TOKEN")
-                    .unwrap_or_else(|_| {
-                        NodeAuthCredential::ClusterSecret(default_node_auth_secret())
-                    })
+                None
             };
             let admin_secret = match load_optional_secret_token_from_file_or_env(
                 args.admin_token_file.as_deref(),
@@ -185,6 +233,15 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let break_glass_secret =
+                match load_optional_secret_token_from_file_or_env(None, "ZULUFS_BREAK_GLASS_TOKEN")
+                {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        eprintln!("zulufs-storage serve break-glass token error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let (mut cfg, rack_id) = match build_storage_serve_config(
                 &args.data_dir,
                 TargetId(args.target_id),
@@ -198,6 +255,19 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let node_cred = explicit_node_cred.unwrap_or_else(|| {
+                let mut ephemeral_secret = default_node_auth_secret();
+                let eff_rack = rack_id.unwrap_or(RackId(args.host_id as u16));
+                let derived = derive_target_node_key(
+                    &ephemeral_secret,
+                    TargetId(args.target_id),
+                    HostId(args.host_id),
+                    eff_rack,
+                    &args.listen,
+                );
+                ephemeral_secret.fill(0);
+                NodeAuthCredential::TargetScoped(derived)
+            });
             cfg.io_driver_mode = if args.portable_io {
                 tracing::warn!(
                     "zulufs-storage serve starting with explicit --portable-io fallback"
@@ -238,19 +308,10 @@ async fn main() -> ExitCode {
                 rack_id,
                 ..StorageAutonomyConfig::default()
             };
-            let break_glass_secret =
-                match load_optional_secret_token_from_file_or_env(None, "ZULUFS_BREAK_GLASS_TOKEN")
-                {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        eprintln!("zulufs-storage serve break-glass token error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
             match StorageRpcServer::start_with_autonomy_and_auth(
                 srv_cfg,
                 Arc::clone(&target),
-                Tier0DramRingConfig::default(),
+                dram_cfg,
                 autonomy_cfg,
                 node_cred,
                 admin_secret,

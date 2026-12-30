@@ -26,8 +26,10 @@ use zulufs_transport::{
 
 use crate::quarantine::UsrbioQuarantineQueue;
 use crate::ring_abi::{
-    CqEntry, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING, RING_FLAG_SESSION_CLOSED, ReadRangeSpec,
-    ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp, default_shm_dir, error_to_errno,
+    CqEntry, MAX_USRBIO_CHUNK_KV_BATCH_ITEMS, NO_SLAB_INDEX, RING_FLAG_DAEMON_UPGRADING,
+    RING_FLAG_SESSION_CLOSED, ReadRangeSpec, SQE_FLAG_CHUNK_KV_HAS_TTL,
+    SQE_FLAG_CHUNK_KV_REPLICAS_MASK, ShmLayout, ShmRegion, SlabToken, SqEntry, UsrbioOp,
+    default_shm_dir, error_to_errno,
 };
 use crate::scm_rights::{
     HandoffSessionCursor, HandshakeReq, HandshakeResp, PrewarmSessionMeta, SessionRingConfig,
@@ -390,6 +392,7 @@ pub enum UsrbioRequest {
         model_layout_salt: u64,
         prefix_hash_128: u128,
         replicas: u8,
+        ttl_ms: Option<u64>,
         data: UsrbioWritePayload,
     },
     /// `256-bit` `Chunk KV` get (`0` Write slab consumed — 24 B inline in `SqEntry`).
@@ -2390,12 +2393,13 @@ fn decode_sqe_request_zero_copy(
                 ZulufsError::InvalidArgument("ChunkKvPut requires payload slab".into())
             })?;
             let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
-            let replicas = (sqe.flags as u8).clamp(1, 3);
+            let (replicas, ttl_ms) = decode_chunk_kv_flags(op, sqe.flags, sqe.offset)?;
             let slice = session.slab_dma_slice(w_lease, 0, plen)?;
             return Ok(UsrbioRequest::ChunkKvPut {
                 model_layout_salt: sqe.inode_id,
                 prefix_hash_128,
                 replicas,
+                ttl_ms,
                 data: UsrbioWritePayload::new(slice),
             });
         }
@@ -2612,7 +2616,7 @@ fn decode_sqe_request_zero_copy(
                 )));
             }
             let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
-            let replicas = (sqe.flags as u8).clamp(1, 3);
+            let (replicas, _) = decode_chunk_kv_flags(op, sqe.flags, sqe.offset)?;
             Ok(UsrbioRequest::ChunkKvGet {
                 model_layout_salt: sqe.inode_id,
                 prefix_hash_128,
@@ -2629,8 +2633,9 @@ fn decode_sqe_request_zero_copy(
                 ));
             }
             let count = u32::from_le_bytes(p[0..4].try_into().expect("4")) as usize;
-            let expected = 4usize
-                .checked_add(count.saturating_mul(16))
+            let expected = count
+                .checked_mul(16)
+                .and_then(|n| 4usize.checked_add(n))
                 .ok_or_else(|| ZulufsError::InvalidArgument("ChunkKvBatchGet overflow".into()))?;
             if p.len() != expected {
                 return Err(ZulufsError::InvalidArgument(format!(
@@ -2638,6 +2643,11 @@ fn decode_sqe_request_zero_copy(
                     p.len()
                 )));
             }
+            let max_item_len = usize::try_from(sqe.length).map_err(|_| {
+                ZulufsError::InvalidArgument("ChunkKvBatchGet max_item_len overflow".into())
+            })?;
+            validate_chunk_kv_batch_get_bounds(count, max_item_len, slab_size)?;
+            let (replicas, _) = decode_chunk_kv_flags(op, sqe.flags, sqe.offset)?;
             let mut prefix_hashes = Vec::with_capacity(count);
             for i in 0..count {
                 let off = 4 + i * 16;
@@ -2645,15 +2655,6 @@ fn decode_sqe_request_zero_copy(
                 let lo = u64::from_le_bytes(p[off + 8..off + 16].try_into().expect("8"));
                 prefix_hashes.push((u128::from(hi) << 64) | u128::from(lo));
             }
-            let max_item_len = usize::try_from(sqe.length).map_err(|_| {
-                ZulufsError::InvalidArgument("ChunkKvBatchGet max_item_len overflow".into())
-            })?;
-            if max_item_len > slab_size {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "ChunkKvBatchGet max_item_len {max_item_len} exceeds slab_size {slab_size}"
-                )));
-            }
-            let replicas = (sqe.flags as u8).clamp(1, 3);
             Ok(UsrbioRequest::ChunkKvBatchGet {
                 model_layout_salt: sqe.inode_id,
                 prefix_hashes,
@@ -2663,12 +2664,113 @@ fn decode_sqe_request_zero_copy(
         }
         UsrbioOp::ChunkKvDelete => {
             let prefix_hash_128 = (u128::from(sqe.aux_u64) << 64) | u128::from(sqe.aux2_u64);
-            let replicas = (sqe.flags as u8).clamp(1, 3);
+            let (replicas, _) = decode_chunk_kv_flags(op, sqe.flags, sqe.offset)?;
             Ok(UsrbioRequest::ChunkKvDelete {
                 model_layout_salt: sqe.inode_id,
                 prefix_hash_128,
                 replicas,
             })
+        }
+    }
+}
+
+fn validate_chunk_kv_batch_get_bounds(
+    count: usize,
+    max_item_len: usize,
+    slab_size: usize,
+) -> Result<()> {
+    if count > MAX_USRBIO_CHUNK_KV_BATCH_ITEMS {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ChunkKvBatchGet count {count} exceeds maximum {MAX_USRBIO_CHUNK_KV_BATCH_ITEMS}"
+        )));
+    }
+    if max_item_len > slab_size {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ChunkKvBatchGet max_item_len {max_item_len} exceeds slab_size {slab_size}"
+        )));
+    }
+    let worst_resp = 5usize
+        .checked_add(max_item_len)
+        .and_then(|per_item| count.checked_mul(per_item))
+        .and_then(|body| 4usize.checked_add(body))
+        .ok_or_else(|| {
+            ZulufsError::InvalidArgument("ChunkKvBatchGet worst-case response overflow".into())
+        })?;
+    if worst_resp > slab_size {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "ChunkKvBatchGet worst-case response {worst_resp} B exceeds slab_size {slab_size} B"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_chunk_kv_flags(op: UsrbioOp, flags: u16, offset: u64) -> Result<(u8, Option<u64>)> {
+    let allowed = match op {
+        UsrbioOp::ChunkKvPut => SQE_FLAG_CHUNK_KV_REPLICAS_MASK | SQE_FLAG_CHUNK_KV_HAS_TTL,
+        UsrbioOp::ChunkKvGet | UsrbioOp::ChunkKvBatchGet | UsrbioOp::ChunkKvDelete => {
+            SQE_FLAG_CHUNK_KV_REPLICAS_MASK
+        }
+        _ => return Err(ZulufsError::InvalidArgument("unexpected ChunkKv op".into())),
+    };
+    if (flags & !allowed) != 0 {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "{op:?} contains reserved flags bits: {flags:#x}"
+        )));
+    }
+    let replicas = ((flags & SQE_FLAG_CHUNK_KV_REPLICAS_MASK) as u8).clamp(1, 3);
+    let ttl_ms = if op == UsrbioOp::ChunkKvPut && (flags & SQE_FLAG_CHUNK_KV_HAS_TTL) != 0 {
+        if offset == 0 {
+            return Err(ZulufsError::InvalidArgument(
+                "ChunkKvPut ttl_ms must be > 0".into(),
+            ));
+        }
+        Some(offset)
+    } else {
+        None
+    };
+    Ok((replicas, ttl_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_kv_batch_get_bounds_reject_oom_amplification_and_overflow() {
+        let m2 = 2 * 1024 * 1024;
+        assert!(validate_chunk_kv_batch_get_bounds(131_071, m2, m2).is_err());
+        let k256 = 256 * 1024;
+        assert!(validate_chunk_kv_batch_get_bounds(16_383, k256, k256).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1025, 1, m2).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1024, 1, m2).is_ok());
+        assert!(validate_chunk_kv_batch_get_bounds(usize::MAX, 1024, m2).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1, m2, m2).is_err());
+        assert!(validate_chunk_kv_batch_get_bounds(1, m2 - 9, m2).is_ok());
+        assert!(validate_chunk_kv_batch_get_bounds(4, 40 * 1024, k256).is_ok());
+        assert!(validate_chunk_kv_batch_get_bounds(0, 0, k256).is_ok());
+    }
+
+    #[test]
+    fn chunk_kv_flags_reject_reserved_bits_and_zero_ttl() {
+        assert_eq!(
+            decode_chunk_kv_flags(UsrbioOp::ChunkKvPut, 2, 0).unwrap(),
+            (2, None)
+        );
+        assert_eq!(
+            decode_chunk_kv_flags(UsrbioOp::ChunkKvPut, 3 | SQE_FLAG_CHUNK_KV_HAS_TTL, 5_000,)
+                .unwrap(),
+            (3, Some(5_000))
+        );
+        assert!(decode_chunk_kv_flags(UsrbioOp::ChunkKvPut, SQE_FLAG_CHUNK_KV_HAS_TTL, 0).is_err());
+        assert!(decode_chunk_kv_flags(UsrbioOp::ChunkKvPut, 0x0200, 0).is_err());
+        for op in [
+            UsrbioOp::ChunkKvGet,
+            UsrbioOp::ChunkKvBatchGet,
+            UsrbioOp::ChunkKvDelete,
+        ] {
+            assert_eq!(decode_chunk_kv_flags(op, 1, 0).unwrap(), (1, None));
+            assert!(decode_chunk_kv_flags(op, SQE_FLAG_CHUNK_KV_HAS_TTL, 10).is_err());
+            assert!(decode_chunk_kv_flags(op, 0x0100, 0).is_err());
         }
     }
 }

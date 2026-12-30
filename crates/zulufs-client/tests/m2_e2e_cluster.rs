@@ -143,9 +143,13 @@ impl MiniCluster {
                 boot_instance_id: 1000 + u64::from(tid),
                 heartbeat_interval: Duration::from_millis(150),
             };
-            let srv = StorageRpcServer::start(scfg, target)
-                .await
-                .expect("start storage rpc server");
+            let srv = StorageRpcServer::start_with_dram_ring(
+                scfg,
+                target,
+                zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+            )
+            .await
+            .expect("start storage rpc server");
             storages.push(srv);
             dirs.push(td);
         }

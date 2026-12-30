@@ -15,7 +15,7 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
     CfId, ChainId, ChainMutationEntry, ChunkId, ChunkKvKey, ChunkVersion, DirtyOpKind, ExtentRun,
-    LocalChunkMeta, PhysicalSlotAddr, Result, SliceId, SlotTier, ZulufsError,
+    LocalChunkMeta, PhysicalSlotAddr, Result, SliceId, SlotTier, ZulufsError, is_ephemeral_expired,
 };
 use zulufs_kv::{CfOptions, KvEngine, KvWriteBatch, RmwOp, SliceSegMeta, SliceSegMetaDelta};
 
@@ -486,12 +486,16 @@ pub enum EphemeralEntryMeta {
         byte_len: u32,
         block_count_4k: u32,
         xxh3_64_digest: u64,
+        /// Monotonic expiration timestamp in ms (`0` = no TTL expiry).
+        expires_at_ms: u64,
     },
     Slot2M64M {
         segment_id: u16,
         extents: Vec<ExtentRun>,
         byte_len: u32,
         xxh3_64_digest: u64,
+        /// Monotonic expiration timestamp in ms (`0` = no TTL expiry).
+        expires_at_ms: u64,
     },
 }
 
@@ -517,6 +521,22 @@ impl EphemeralEntryMeta {
         }
     }
 
+    /// Returns the monotonic expiration deadline in ms (`0` = no expiry).
+    #[inline]
+    pub const fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Fifo4K { expires_at_ms, .. } | Self::Slot2M64M { expires_at_ms, .. } => {
+                *expires_at_ms
+            }
+        }
+    }
+
+    /// Returns `true` iff this entry has expired at monotonic timestamp `now_ms`.
+    #[inline]
+    pub const fn is_expired_at(&self, now_ms: u64) -> bool {
+        is_ephemeral_expired(self.expires_at_ms(), now_ms)
+    }
+
     /// Returns `Some(ring_generation_block)` if this entry belongs to the `Fifo4K` ring.
     #[inline]
     pub const fn fifo_ring_gen(&self) -> Option<u64> {
@@ -539,8 +559,9 @@ impl EphemeralEntryMeta {
                 byte_len,
                 block_count_4k,
                 xxh3_64_digest,
+                expires_at_ms,
             } => {
-                let mut out = Vec::with_capacity(35);
+                let mut out = Vec::with_capacity(43);
                 out.push(Self::TAG_FIFO_4K);
                 out.extend_from_slice(&segment_id.to_le_bytes());
                 out.extend_from_slice(&ring_generation_block.to_le_bytes());
@@ -548,6 +569,7 @@ impl EphemeralEntryMeta {
                 out.extend_from_slice(&byte_len.to_le_bytes());
                 out.extend_from_slice(&block_count_4k.to_le_bytes());
                 out.extend_from_slice(&xxh3_64_digest.to_le_bytes());
+                out.extend_from_slice(&expires_at_ms.to_le_bytes());
                 out
             }
             Self::Slot2M64M {
@@ -555,12 +577,14 @@ impl EphemeralEntryMeta {
                 extents,
                 byte_len,
                 xxh3_64_digest,
+                expires_at_ms,
             } => {
-                let mut out = Vec::with_capacity(17 + extents.len() * ExtentRun::ENCODED_LEN);
+                let mut out = Vec::with_capacity(25 + extents.len() * ExtentRun::ENCODED_LEN);
                 out.push(Self::TAG_SLOT_2M_64M);
                 out.extend_from_slice(&segment_id.to_le_bytes());
                 out.extend_from_slice(&byte_len.to_le_bytes());
                 out.extend_from_slice(&xxh3_64_digest.to_le_bytes());
+                out.extend_from_slice(&expires_at_ms.to_le_bytes());
                 out.extend_from_slice(&(extents.len() as u16).to_le_bytes());
                 for run in extents {
                     out.extend_from_slice(&run.to_bytes());
@@ -577,9 +601,9 @@ impl EphemeralEntryMeta {
         };
         match tag {
             Self::TAG_FIFO_4K => {
-                if rest.len() != 34 {
+                if rest.len() != 42 {
                     return Err(ZulufsError::Codec(format!(
-                        "EphemeralEntryMeta::Fifo4K expects 34 payload bytes, got {}",
+                        "EphemeralEntryMeta::Fifo4K expects 42 payload bytes, got {}",
                         rest.len()
                     )));
                 }
@@ -590,10 +614,11 @@ impl EphemeralEntryMeta {
                     byte_len: u32::from_le_bytes(rest[18..22].try_into().expect("4")),
                     block_count_4k: u32::from_le_bytes(rest[22..26].try_into().expect("4")),
                     xxh3_64_digest: u64::from_le_bytes(rest[26..34].try_into().expect("8")),
+                    expires_at_ms: u64::from_le_bytes(rest[34..42].try_into().expect("8")),
                 })
             }
             Self::TAG_SLOT_2M_64M => {
-                if rest.len() < 16 {
+                if rest.len() < 24 {
                     return Err(ZulufsError::Codec(format!(
                         "EphemeralEntryMeta::Slot2M64M header truncated ({} bytes)",
                         rest.len()
@@ -602,8 +627,9 @@ impl EphemeralEntryMeta {
                 let segment_id = u16::from_le_bytes(rest[0..2].try_into().expect("2"));
                 let byte_len = u32::from_le_bytes(rest[2..6].try_into().expect("4"));
                 let xxh3_64_digest = u64::from_le_bytes(rest[6..14].try_into().expect("8"));
-                let count = u16::from_le_bytes(rest[14..16].try_into().expect("2")) as usize;
-                let expected = 16 + count * ExtentRun::ENCODED_LEN;
+                let expires_at_ms = u64::from_le_bytes(rest[14..22].try_into().expect("8"));
+                let count = u16::from_le_bytes(rest[22..24].try_into().expect("2")) as usize;
+                let expected = 24 + count * ExtentRun::ENCODED_LEN;
                 if rest.len() != expected {
                     return Err(ZulufsError::Codec(format!(
                         "EphemeralEntryMeta::Slot2M64M expects {expected} bytes, got {}",
@@ -611,7 +637,7 @@ impl EphemeralEntryMeta {
                     )));
                 }
                 let mut extents = Vec::with_capacity(count);
-                let mut pos = 16;
+                let mut pos = 24;
                 for _ in 0..count {
                     let raw: [u8; ExtentRun::ENCODED_LEN] = rest[pos..pos + ExtentRun::ENCODED_LEN]
                         .try_into()
@@ -624,6 +650,7 @@ impl EphemeralEntryMeta {
                     extents,
                     byte_len,
                     xxh3_64_digest,
+                    expires_at_ms,
                 })
             }
             other => Err(ZulufsError::Codec(format!(

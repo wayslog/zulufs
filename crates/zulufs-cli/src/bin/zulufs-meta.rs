@@ -56,8 +56,8 @@ struct MetaCli {
     #[arg(long)]
     break_glass_token_file: Option<PathBuf>,
     /// Require every StorageTarget to be pre-enrolled (`zulufs target enroll` or `--enrolled-targets`)
-    /// before admission and automatic chain expansion.
-    #[arg(long, default_value_t = false)]
+    /// before admission and automatic chain expansion (defaults to `true`).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     require_target_enrollment: bool,
     /// Comma-separated initial target enrollment specs (`TID@HID:RID=HOST:PORT,...`) committed on bootstrap.
     #[arg(long, value_delimiter = ',')]

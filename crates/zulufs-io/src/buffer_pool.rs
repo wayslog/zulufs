@@ -955,6 +955,21 @@ impl BufferPoolInner {
         class: BufClass,
         sub_class_idx: usize,
     ) -> Option<(u32, u8, u32)> {
+        self.try_alloc_from_core_slabs_filtered(core_idx, channel, class, sub_class_idx, &|_, _| {
+            true
+        })
+    }
+
+    /// Attempts to claim a free sub-slot from an existing partial page cached in `core_idx` whose
+    /// `(super_region_id, base_page_idx)` satisfies `page_filter`.
+    fn try_alloc_from_core_slabs_filtered(
+        &self,
+        core_idx: usize,
+        channel: HopChannel,
+        class: BufClass,
+        sub_class_idx: usize,
+        page_filter: &impl Fn(u16, u32) -> bool,
+    ) -> Option<(u32, u8, u32)> {
         let slots = &self.cores[core_idx].active_slabs[channel.index()][sub_class_idx];
         for slot in slots {
             let entry = slot.load(Ordering::Acquire);
@@ -963,6 +978,12 @@ impl BufferPoolInner {
             }
             let (entry_gen, page_idx) = CoreShard::unpack_slab(entry);
             let page = &self.pages[page_idx as usize];
+            if !page_filter(
+                page.super_region_id,
+                page.region_offset / BASE_PAGE_BYTES as u32,
+            ) {
+                continue;
+            }
 
             // Pin `live_slots` before inspecting page ownership or bitmask so the page cannot
             // retire underneath us.
@@ -1232,6 +1253,70 @@ impl BufferPoolInner {
         self.active_buffers.fetch_add(1, Ordering::Relaxed);
 
         Ok(SlotLease {
+            pool: Arc::clone(self),
+            page_idx,
+            sub_idx,
+            generation,
+            buf_class: class,
+            channel,
+            super_region_id: page.super_region_id,
+            partition_id: page.partition_id,
+            partition_buf_index: page.partition_buf_index,
+            region_offset,
+            ptr,
+        })
+    }
+
+    /// Attempts to claim a sub-page slot strictly from existing partial slabs across local and
+    /// peer cores whose `(super_region_id, base_page_idx)` satisfies `page_filter`, without
+    /// reserving or popping any new `2 MiB` base page.
+    fn try_alloc_existing_slab_slot(
+        self: &Arc<Self>,
+        bound_partition: Option<u16>,
+        channel: HopChannel,
+        class: BufClass,
+        page_filter: &impl Fn(u16, u32) -> bool,
+    ) -> Option<SlotLease> {
+        let sub_class_idx = class.sub_class_index()?;
+        let found = if self.partitions.len() > 1
+            && let Some(p) = bound_partition
+        {
+            self.try_alloc_from_core_slabs_filtered(
+                p as usize,
+                channel,
+                class,
+                sub_class_idx,
+                page_filter,
+            )
+        } else {
+            let core_idx = self.current_core_idx();
+            let mut hit_opt = None;
+            for offset in 0..self.cores.len() {
+                let core = (core_idx + offset) % self.cores.len();
+                if let Some(hit) = self.try_alloc_from_core_slabs_filtered(
+                    core,
+                    channel,
+                    class,
+                    sub_class_idx,
+                    page_filter,
+                ) {
+                    hit_opt = Some(hit);
+                    break;
+                }
+            }
+            hit_opt
+        };
+        let (page_idx, sub_idx, generation) = found?;
+        let page = &self.pages[page_idx as usize];
+        let sub_offset = (sub_idx as usize) * class.bytes();
+        let region_offset = page.region_offset + sub_offset as u32;
+        // SAFETY: `sub_offset + class.bytes() <= BASE_PAGE_BYTES`, and `page.base_ptr` points to
+        // a valid `2 MiB` slice inside its `SuperRegion`.
+        let ptr = unsafe { NonNull::new_unchecked(page.base_ptr.as_ptr().add(sub_offset)) };
+
+        self.active_buffers.fetch_add(1, Ordering::Relaxed);
+
+        Some(SlotLease {
             pool: Arc::clone(self),
             page_idx,
             sub_idx,
@@ -1694,6 +1779,33 @@ impl AlignedBufferPool {
         self.alloc(channel, class)
     }
 
+    /// Attempts to allocate a sub-page [`BufClass`] buffer (`class != BufClass::Size2M`) strictly
+    /// from already-active partial slabs on `channel` across the current and peer cores whose
+    /// `(super_region_id, base_page_index)` satisfies `page_filter`, WITHOUT reserving any new
+    /// `2 MiB` base page from `channel`'s quota (`R2 P1-2`).
+    pub fn try_alloc_from_existing_slabs<F>(
+        &self,
+        channel: HopChannel,
+        class: BufClass,
+        page_filter: F,
+    ) -> Option<FixedBufMut>
+    where
+        F: Fn(u16, u32) -> bool,
+    {
+        let lease = self.inner.try_alloc_existing_slab_slot(
+            self.bound_partition,
+            channel,
+            class,
+            &page_filter,
+        )?;
+        let cap = class.bytes() as u32;
+        Some(FixedBufMut {
+            lease,
+            capacity: cap,
+            len: cap,
+        })
+    }
+
     /// Returns one `libc::iovec` per `SuperRegion` (`buf_index == super_region_id`) suitable
     /// for Linux `io_uring_register_buffers` and RDMA `ibv_reg_mr` registration.
     pub fn super_region_iovecs(&self) -> Vec<libc::iovec> {
@@ -1965,10 +2077,40 @@ impl FixedBufSlice {
         Arc::strong_count(&self.shared) as u32
     }
 
+    /// Current number of live sub-slot allocations on this buffer's underlying `2 MiB` base page.
+    ///
+    /// When `dma_pins() == 1` and `base_page_live_slots() == 1` under exclusive pool allocation
+    /// control, dropping this [`FixedBufSlice`] is guaranteed to immediately retire its `2 MiB`
+    /// base page back to the pool.
+    #[inline]
+    pub fn base_page_live_slots(&self) -> u32 {
+        self.shared.lease.pool.pages[self.shared.lease.page_idx as usize]
+            .live_slots
+            .load(Ordering::Acquire)
+            & !PAGE_RETIRED_BIT
+    }
+
     /// Acquires an explicit [`FixedBufDmaGuard`] lease pinning the buffer until dropped.
     #[inline]
     pub fn pin_dma(&self) -> FixedBufDmaGuard {
         self.clone()
+    }
+
+    /// Attempts to reclaim exclusive mutable ownership of this buffer slot with zero copies and
+    /// without returning the underlying slot/page to the pool, succeeding iff `dma_pins() == 1`
+    /// (`R2 P2-2`).
+    ///
+    /// On success, the returned [`FixedBufMut`] exposes full `capacity()` bytes so callers can
+    /// overwrite in place and re-freeze via [`FixedBufMut::freeze_len`].
+    pub fn try_into_mut(self) -> std::result::Result<FixedBufMut, Self> {
+        match Arc::try_unwrap(self.shared) {
+            Ok(shared) => Ok(FixedBufMut {
+                lease: shared.lease,
+                capacity: shared.capacity,
+                len: shared.capacity,
+            }),
+            Err(shared) => Err(Self { shared }),
+        }
     }
 }
 
@@ -2460,6 +2602,91 @@ mod tests {
             }),
             Err(ZulufsError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn try_into_mut_and_filtered_existing_slab_alloc_work_zero_copy() {
+        let pool = AlignedBufferPool::new(BufferPoolConfig {
+            super_region_bytes: 8 * 1024 * 1024, // 4 pages
+            super_region_count: 1,
+            num_cores: 4,
+            quotas: Some(ChannelQuotas {
+                client_hop1_pages: 4,
+                chain_hop2_pages: 0,
+                tail_hop3_pages: 0,
+                read_staging_pages: 0,
+                admin_bg_pages: 0,
+            }),
+        })
+        .expect("pool");
+
+        let mut b1 = pool
+            .alloc(HopChannel::ClientHop1, BufClass::Size64K)
+            .unwrap();
+        let p1 = (
+            b1.super_region_id(),
+            b1.region_offset() / BASE_PAGE_BYTES as u32,
+        );
+        b1[..128].fill(0xAA);
+        let s1 = b1.freeze_len(128).unwrap();
+        assert_eq!(s1.len(), 128);
+
+        // Pinned clone blocks `try_into_mut`.
+        let pin = s1.pin_dma();
+        let s1 = s1
+            .try_into_mut()
+            .expect_err("pinned slice cannot become mut");
+        drop(pin);
+
+        // Unpinned (`dma_pins == 1`) reclaims full capacity without touching pool quota.
+        let mut reclaimed = s1.try_into_mut().expect("unpinned slice becomes mut");
+        assert_eq!(reclaimed.len(), BufClass::Size64K.bytes());
+        assert_eq!(
+            (
+                reclaimed.super_region_id(),
+                reclaimed.region_offset() / BASE_PAGE_BYTES as u32,
+            ),
+            p1
+        );
+        reclaimed[..256].fill(0xBB);
+        let s1_re = reclaimed.freeze_len(256).unwrap();
+
+        // Filtered existing-slab allocation ignores non-matching pages and packs into `p1`.
+        let none = pool.try_alloc_from_existing_slabs(
+            HopChannel::ClientHop1,
+            BufClass::Size64K,
+            |sr, pg| (sr, pg) != p1,
+        );
+        assert!(none.is_none());
+
+        let b2 = pool
+            .try_alloc_from_existing_slabs(HopChannel::ClientHop1, BufClass::Size64K, |sr, pg| {
+                (sr, pg) == p1
+            })
+            .expect("must pack into existing matching slab");
+        assert_eq!(
+            (
+                b2.super_region_id(),
+                b2.region_offset() / BASE_PAGE_BYTES as u32
+            ),
+            p1
+        );
+        assert_eq!(s1_re.base_page_live_slots(), 2);
+        assert_eq!(pool.channel_pages_in_use(HopChannel::ClientHop1), 1);
+
+        // `Size2M` returns `None` from `try_alloc_from_existing_slabs`.
+        assert!(
+            pool.try_alloc_from_existing_slabs(HopChannel::ClientHop1, BufClass::Size2M, |_, _| {
+                true
+            })
+            .is_none()
+        );
+
+        drop(b2);
+        assert_eq!(s1_re.base_page_live_slots(), 1);
+        drop(s1_re);
+        assert_eq!(pool.channel_pages_in_use(HopChannel::ClientHop1), 0);
+        assert_eq!(pool.stats().active_buffers, 0);
     }
 
     #[test]

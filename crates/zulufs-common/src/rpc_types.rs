@@ -1592,6 +1592,15 @@ pub struct ChunkKvPutReq {
     pub total_byte_len: Option<u32>,
     /// When `total_byte_len.is_some()`, commits staged payload to `Tier0DramRing` on `Some(true)`.
     pub commit_final: Option<bool>,
+    /// Monotonic per-put stream identifier isolating concurrent multi-window RMA puts for the
+    /// same key originating from one `ZulufsClient` / `Mount Daemon` (`R2 P0-1`).
+    pub stream_id: Option<u64>,
+    /// Optional whole-payload `xxh3_64` digest attached on the final multi-window commit
+    /// (`commit_final == Some(true)`) so torn/spliced reassembly is rejected before installation
+    /// into `Tier0DramRing` (`ADR-0005` anti-`NaN` guard).
+    pub expected_xxh3_64: Option<u64>,
+    /// Optional per-entry TTL in milliseconds (bounded by the daemon-configured max TTL ceiling).
+    pub ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1599,6 +1608,8 @@ pub struct ChunkKvPutResp {
     pub stored_in_dram: bool,
     pub byte_len: u32,
     pub xxh3_64_digest: u64,
+    /// Effective TTL in milliseconds applied after daemon ceiling clamping (`None` = no expiry).
+    pub effective_ttl_ms: Option<u64>,
 }
 
 /// Reads a `256-bit` KVCache block from Tier-0 DRAM Ring (DMA-pinned) or NVMe spill (`0x0521`).
@@ -1619,6 +1630,9 @@ pub struct ChunkKvGetResp {
     pub byte_len: u32,
     #[serde(with = "crate::codec::opt_bytes")]
     pub inline_data: Option<Vec<u8>>,
+    /// Verified whole-block `xxh3_64` anti-`NaN` digest (`ADR-0005`), used by multi-window RMA
+    /// readers to detect concurrent overwrites across `2 MiB` windows without returning torn data.
+    pub xxh3_64_digest: Option<u64>,
 }
 
 /// Deletes a `256-bit` KVCache block from Tier-0 DRAM Ring and NVMe spill (`0x0522`).
@@ -1643,6 +1657,9 @@ pub struct ChunkKvBatchGetItemReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkKvBatchGetReq {
     pub items: Vec<ChunkKvBatchGetItemReq>,
+    /// Optional per-item byte cap for inline (`rma_window == None`) items so oversized values
+    /// are never serialized over TCP Control or allowed to overflow USRBIO SHM slabs.
+    pub max_item_len: Option<u32>,
 }
 
 /// One item in a [`ChunkKvBatchGetResp`].

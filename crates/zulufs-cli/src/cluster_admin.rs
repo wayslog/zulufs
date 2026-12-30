@@ -130,28 +130,40 @@ pub fn load_optional_secret_token_from_file_or_env(
     Ok(None)
 }
 
-/// Loads either a cluster node secret or a per-target `zulufs-target-v1:<64-hex>` admission token.
+/// Loads a per-target `zulufs-target-v1:<64-hex>` admission token from `file`,
+/// `ZULUFS_TARGET_AUTH_TOKEN`, or `env_var`. Strictly rejects cluster-wide node secrets.
 pub fn load_node_credential_from_file_or_env(
     file: Option<&Path>,
     env_var: &str,
 ) -> Result<NodeAuthCredential> {
-    if let Some(path) = file {
+    let cred = if let Some(path) = file {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             ZulufsError::InvalidArgument(format!(
-                "failed to read node token file {}: {e}",
+                "failed to read target token file {}: {e}",
                 path.display()
             ))
         })?;
-        return NodeAuthCredential::parse_token_str(&raw);
-    }
-    if let Ok(raw) = std::env::var(env_var)
+        NodeAuthCredential::parse_token_str(&raw)?
+    } else if let Ok(raw) = std::env::var("ZULUFS_TARGET_AUTH_TOKEN")
         && !raw.trim().is_empty()
     {
-        return NodeAuthCredential::parse_token_str(&raw);
+        NodeAuthCredential::parse_token_str(&raw)?
+    } else if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        NodeAuthCredential::parse_token_str(&raw)?
+    } else {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "missing target-scoped credential (zulufs-target-v1:<64-hex>): pass --target-token-file or set ZULUFS_TARGET_AUTH_TOKEN (or {env_var})"
+        )));
+    };
+    match cred {
+        NodeAuthCredential::TargetScoped(_) => Ok(cred),
+        NodeAuthCredential::ClusterSecret(_) => Err(ZulufsError::PermissionDenied(
+            "storage daemons refuse cluster-wide node secrets; mint a target-scoped token (zulufs-target-v1:<64-hex>) via 'zulufs target issue-token'"
+                .into(),
+        )),
     }
-    Err(ZulufsError::PermissionDenied(format!(
-        "missing storage node credential: pass --node-token-file or set {env_var}"
-    )))
 }
 
 /// Parses an enrolled target identity spec of the form `TID@HID:RID=HOST:PORT` (e.g. `1@1:1=10.0.0.11:9101`).

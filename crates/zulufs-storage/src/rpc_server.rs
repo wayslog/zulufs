@@ -57,7 +57,9 @@ use crate::craq::pipeline::{
     local_to_wire_checksums, wire_to_local_checksums,
 };
 use crate::craq::{ChunkHeadCoordinator, SpliceGate, TailCommitQueue, VersionArbiterBatcher};
-use crate::ephemeral::{Tier0DramRing, Tier0DramRingConfig, Tier0RmaGetOutcome};
+use crate::ephemeral::{
+    BackgroundSpillHandle, Tier0DramRing, Tier0DramRingConfig, Tier0RmaGetOutcome,
+};
 use crate::scrubber::{BackgroundScrubber, ScrubReport};
 use crate::worker::slice_state::touched_subblock_mask;
 use crate::worker::{
@@ -67,6 +69,13 @@ use crate::worker::{
 const STREAM_STAGING_TTL: Duration = Duration::from_secs(30);
 const MAX_STAGED_STREAMS: usize = 32;
 const MAX_STAGED_STREAM_BYTES: usize = 128 * 1024 * 1024;
+const SPILL_CACHE_GEN_STRIPES: usize = 256;
+
+#[inline]
+fn spill_cache_gen_stripe(key: &zulufs_common::ChunkKvKey) -> usize {
+    (zulufs_common::ephemeral_block_xxh3_64(&key.to_be_bytes()) as usize)
+        & (SPILL_CACHE_GEN_STRIPES - 1)
+}
 
 /// Configuration for [`StorageRpcServer`].
 #[derive(Debug, Clone)]
@@ -183,13 +192,88 @@ impl StagedStream {
     }
 }
 
-const MAX_STAGED_CHUNK_KV_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_BYTES_PER_PEER: usize = 128 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SPILLED_READ_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER: usize = 32;
+const MAX_STAGED_CHUNK_KV_STREAMS: usize = 64;
+const MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES: usize = zulufs_common::TINY_KV_MAX_BYTES;
+const CHUNK_KV_STAGING_IDLE_TTL: Duration = Duration::from_secs(5);
+const CHUNK_KV_STAGING_MAX_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_BATCH_INLINE_CHUNK_KV_BYTES: usize = 512 * 1024;
+const MAX_CHUNK_KV_BATCH_GET_ITEMS: usize = 1024;
+
+type ChunkKvStageKey = (u128, zulufs_common::ChunkKvKey, u64);
 
 struct StagedChunkKv {
     total_len: usize,
     expected_next_offset: usize,
     buf: Vec<u8>,
+    ttl_ms: Option<u64>,
+    created_at: Instant,
     last_touch: Instant,
+}
+
+fn chunk_kv_staging_admits(
+    staging: &HashMap<ChunkKvStageKey, StagedChunkKv>,
+    stage_key: &ChunkKvStageKey,
+    total_len: usize,
+) -> bool {
+    let peer = stage_key.0;
+    let mut active_streams = 0usize;
+    let mut cur_bytes = 0usize;
+    let mut peer_streams = 0usize;
+    let mut peer_bytes = 0usize;
+    for (k, v) in staging {
+        if k == stage_key {
+            continue;
+        }
+        active_streams += 1;
+        cur_bytes = cur_bytes.saturating_add(v.total_len);
+        if k.0 == peer {
+            peer_streams += 1;
+            peer_bytes = peer_bytes.saturating_add(v.total_len);
+        }
+    }
+    active_streams < MAX_STAGED_CHUNK_KV_STREAMS
+        && cur_bytes.saturating_add(total_len) <= MAX_STAGED_CHUNK_KV_BYTES
+        && peer_streams < MAX_STAGED_CHUNK_KV_STREAMS_PER_PEER
+        && peer_bytes.saturating_add(total_len) <= MAX_STAGED_CHUNK_KV_BYTES_PER_PEER
+}
+
+struct StagedSpillRead {
+    data: Bytes,
+    xxh3_64_digest: u64,
+    expires_at_ms: u64,
+    last_touch: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChunkKvServeOpts {
+    rma_window: Option<zulufs_common::RmaWindowDesc>,
+    offset: u32,
+    max_len: Option<u32>,
+    skip_oversized_inline: Option<usize>,
+}
+
+struct ServedChunkKvItem {
+    hit: bool,
+    from_dram: bool,
+    byte_len: u32,
+    xxh3_64_digest: Option<u64>,
+    inline_data: Option<Vec<u8>>,
+}
+
+impl ServedChunkKvItem {
+    const fn miss() -> Self {
+        Self {
+            hit: false,
+            from_dram: false,
+            byte_len: 0,
+            xxh3_64_digest: None,
+            inline_data: None,
+        }
+    }
 }
 
 /// Networked `StorageTarget` server with `TargetLeaseAnchor` fencing, `PlacementGroup` heartbeats,
@@ -223,17 +307,27 @@ pub struct StorageRpcServer<K: KvEngine> {
     refresh_lock: tokio::sync::Mutex<()>,
     /// Active multi-subblock streaming chunk assemblies keyed by `(peer_instance_id, chain_id, chunk_id, stream_id)`.
     stream_staging: Mutex<HashMap<(u128, ChainId, ChunkId, u64), StagedStream>>,
-    /// Active multi-window `<= 2 MiB` RMA `Slot2M64M` `ChunkKvPut` assemblies (`R1 P0-9`).
-    chunk_kv_staging: Mutex<HashMap<(u128, zulufs_common::ChunkKvKey), StagedChunkKv>>,
+    /// Active multi-window `<= 2 MiB` RMA `Slot2M64M` `ChunkKvPut` assemblies keyed by
+    /// `(peer_instance_id, key, stream_id)` so concurrent writers never collide (`R1 P0-9`, `R2 P0-1`).
+    chunk_kv_staging: Mutex<HashMap<(u128, zulufs_common::ChunkKvKey, u64), StagedChunkKv>>,
+    /// Bounded (`<= 128 MiB`) per-peer read-continuation cache for multi-window (`> 2 MiB`)
+    /// NVMe `SpillHit`s so windows `1..32` serve `O(1)` slices with `1.0x` NVMe I/O.
+    spill_read_cache: Mutex<HashMap<(u128, zulufs_common::ChunkKvKey), StagedSpillRead>>,
+    /// 256-way striped invalidation generations preventing TOCTOU stale insertion into
+    /// `spill_read_cache` across `serve_spill_bytes(...).await` (`R2 P1-3`).
+    spill_cache_gen: Box<[AtomicU64; SPILL_CACHE_GEN_STRIPES]>,
     /// Tier-0 DRAM Ring serving `256-bit` `Chunk KV` reads/writes with CQE-bounded DMA leases.
     dram_ring: Arc<Tier0DramRing>,
     /// Autonomous background health, healing, bit-rot repair, and `< 1 ms` fatal-I/O fencing state.
     autonomy: Arc<StorageAutonomyState>,
+    /// Background high-watermark async NVMe spill worker handle for [`Self::dram_ring`].
+    dram_spill_handle: Mutex<Option<BackgroundSpillHandle>>,
     /// Optional pre-shared cluster authentication token for `Peer-Cluster PD` admission (`ADR-0015`).
     rdma_cluster_token: RwLock<Option<String>>,
-    /// Node credential used to authenticate control-plane RPCs with `PlacementGroup` and verify
-    /// coordinator-issued `StorageFenceChainRead` requests.
-    node_auth_cred: Arc<RwLock<NodeAuthCredential>>,
+    /// Target-bound admission key used to authenticate control-plane RPCs with `PlacementGroup`
+    /// and derive the coordinator fence key for `StorageFenceChainRead` (never holds a cluster-wide
+    /// node secret).
+    target_admission_key: Arc<RwLock<[u8; 32]>>,
     /// Operator-admin secret required for on-demand `StorageTriggerScrub` RPCs.
     admin_auth_secret: RwLock<[u8; 32]>,
     /// Optional break-glass secret also accepted for operator scrub RPCs (rejected by
@@ -273,29 +367,79 @@ impl<K: KvEngine> StorageRpcServer<K> {
         dram_ring_config: Tier0DramRingConfig,
         autonomy_config: StorageAutonomyConfig,
     ) -> Result<Arc<Self>> {
-        let default_node_cred = match std::env::var("ZULUFS_NODE_AUTH_TOKEN") {
-            Ok(raw) if !raw.trim().is_empty() => NodeAuthCredential::parse_token(&raw)?,
-            _ => NodeAuthCredential::ClusterSecret(default_node_auth_secret()),
+        let explicit_target_key = match std::env::var("ZULUFS_TARGET_AUTH_TOKEN") {
+            Ok(raw) if !raw.trim().is_empty() => match NodeAuthCredential::parse_token(&raw)? {
+                NodeAuthCredential::TargetScoped(key) => Some(key),
+                NodeAuthCredential::ClusterSecret(_) => {
+                    return Err(ZulufsError::PermissionDenied(
+                        "StorageRpcServer requires target-scoped credentials (zulufs-target-v1:<64-hex>); cluster-wide node secrets are rejected"
+                            .into(),
+                    ));
+                }
+            },
+            _ => match std::env::var("ZULUFS_NODE_AUTH_TOKEN") {
+                Ok(raw) if !raw.trim().is_empty() => match NodeAuthCredential::parse_token(&raw)? {
+                    NodeAuthCredential::TargetScoped(key) => Some(key),
+                    NodeAuthCredential::ClusterSecret(_) => {
+                        return Err(ZulufsError::PermissionDenied(
+                            "StorageRpcServer requires target-scoped credentials (zulufs-target-v1:<64-hex>); cluster-wide node secrets are rejected"
+                                .into(),
+                        ));
+                    }
+                },
+                _ => None,
+            },
         };
-        Self::start_with_autonomy_and_auth(
+        Self::start_with_autonomy_and_auth_inner(
             config,
             target,
             dram_ring_config,
             autonomy_config,
-            default_node_cred,
+            explicit_target_key,
             default_admin_auth_secret(),
             default_break_glass_auth_secret(),
         )
         .await
     }
 
-    /// Starts [`StorageRpcServer`] with explicit control-plane node and operator-admin credentials.
+    /// Starts [`StorageRpcServer`] with explicit target-scoped node and operator-admin credentials.
+    /// Cluster-wide node secrets are strictly rejected.
     pub async fn start_with_autonomy_and_auth(
         config: StorageRpcServerConfig,
         target: Arc<StorageTarget<K>>,
         dram_ring_config: Tier0DramRingConfig,
         autonomy_config: StorageAutonomyConfig,
         node_auth_cred: NodeAuthCredential,
+        admin_auth_secret: [u8; 32],
+        break_glass_auth_secret: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>> {
+        let target_key = match node_auth_cred {
+            NodeAuthCredential::TargetScoped(key) => key,
+            NodeAuthCredential::ClusterSecret(_) => {
+                return Err(ZulufsError::PermissionDenied(
+                    "StorageRpcServer requires target-scoped credentials (zulufs-target-v1:<64-hex>); cluster-wide node secrets are rejected"
+                        .into(),
+                ));
+            }
+        };
+        Self::start_with_autonomy_and_auth_inner(
+            config,
+            target,
+            dram_ring_config,
+            autonomy_config,
+            Some(target_key),
+            admin_auth_secret,
+            break_glass_auth_secret,
+        )
+        .await
+    }
+
+    async fn start_with_autonomy_and_auth_inner(
+        config: StorageRpcServerConfig,
+        target: Arc<StorageTarget<K>>,
+        dram_ring_config: Tier0DramRingConfig,
+        autonomy_config: StorageAutonomyConfig,
+        explicit_target_key: Option<[u8; 32]>,
         admin_auth_secret: [u8; 32],
         break_glass_auth_secret: Option<[u8; 32]>,
     ) -> Result<Arc<Self>> {
@@ -355,10 +499,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .ok()
             .filter(|s| !s.is_empty());
         peer_client.set_rdma_cluster_token(default_cluster_token.clone());
-        let dram_ring = Arc::new(Tier0DramRing::new_with_rdma(
+        let dram_ring = Arc::new(Tier0DramRing::try_new_with_rdma(
             dram_ring_config,
             rdma_dual_pd.as_deref(),
-        ));
+        )?);
+        let dram_spill_handle = dram_ring.spawn_bg_spill_worker(Arc::clone(&target));
         let state = Arc::new(RwLock::new(LeaseAndTopology::new()));
         let dedup = Arc::new(RpcDedupCache::new(4096));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -408,10 +553,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             refresh_lock: tokio::sync::Mutex::new(()),
             stream_staging: Mutex::new(HashMap::new()),
             chunk_kv_staging: Mutex::new(HashMap::new()),
+            spill_read_cache: Mutex::new(HashMap::new()),
+            spill_cache_gen: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             dram_ring,
             autonomy,
+            dram_spill_handle: Mutex::new(Some(dram_spill_handle)),
             rdma_cluster_token: RwLock::new(default_cluster_token),
-            node_auth_cred: Arc::new(RwLock::new(node_auth_cred)),
+            target_admission_key: Arc::new(RwLock::new([0u8; 32])),
             admin_auth_secret: RwLock::new(admin_auth_secret),
             break_glass_auth_secret: RwLock::new(break_glass_auth_secret),
         });
@@ -422,6 +570,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let bound_ep = tcp
             .bind_and_serve(&config.bind_addr, handler, Some(checker))
             .await?;
+        if let Some(key) = explicit_target_key {
+            *server.target_admission_key.write() = key;
+        } else {
+            let mut secret = default_node_auth_secret();
+            let derived = derive_target_node_key(
+                &secret,
+                config.target_id,
+                config.host_id,
+                server.rack_id(),
+                bound_ep.as_str(),
+            );
+            secret.fill(0);
+            *server.target_admission_key.write() = derived;
+        }
         let _ = server.endpoint.set(bound_ep);
 
         if !server.config.meta_endpoints.is_empty() {
@@ -591,16 +753,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     fn target_node_auth_key(&self) -> [u8; 32] {
-        match *self.node_auth_cred.read() {
-            NodeAuthCredential::ClusterSecret(ref node_secret) => derive_target_node_key(
-                node_secret,
-                self.config.target_id,
-                self.config.host_id,
-                self.rack_id(),
-                self.endpoint().as_str(),
-            ),
-            NodeAuthCredential::TargetScoped(key) => key,
-        }
+        *self.target_admission_key.read()
     }
 
     fn target_fence_auth_key(&self) -> [u8; 32] {
@@ -1186,6 +1339,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
     pub fn shutdown(&self) {
         self.state.write().lease = None;
         let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.dram_spill_handle.lock().take() {
+            handle.signal_stop();
+        }
         self.tcp.shutdown();
     }
 
@@ -1349,9 +1505,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         self.peer_client.set_rdma_cluster_token(token);
     }
 
-    /// Updates the control-plane [`NodeAuthCredential`] used by this storage server.
-    pub fn set_node_auth_credential(&self, cred: NodeAuthCredential) {
-        *self.node_auth_cred.write() = cred;
+    /// Updates the target-bound admission key used by this storage server.
+    pub fn set_target_admission_key(&self, key: [u8; 32]) {
+        *self.target_admission_key.write() = key;
     }
 
     /// Updates the operator-admin secret enforced on inbound `StorageTriggerScrub` RPCs.
@@ -2486,12 +2642,55 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     async fn handle_chunk_kv_put(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: ChunkKvPutReq = zulufs_common::decode_compact(&payload)?;
+        if req.ttl_ms == Some(0) {
+            return Err(ZulufsError::InvalidArgument(
+                "ChunkKvPut ttl_ms must be > 0".into(),
+            ));
+        }
         let slice_len = req.byte_len as usize;
         if slice_len == 0 || slice_len > CHUNK_SIZE_BYTES {
             return Err(ZulufsError::InvalidArgument(format!(
                 "ChunkKvPutReq byte_len {slice_len} out of range 1..={CHUNK_SIZE_BYTES}"
             )));
         }
+        let staged_meta = if let Some(total_len_u32) = req.total_byte_len {
+            let total_len = total_len_u32 as usize;
+            if total_len == 0 || total_len > CHUNK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut total_byte_len {total_len} out of range 1..={CHUNK_SIZE_BYTES}"
+                )));
+            }
+            let off = req.stream_offset as usize;
+            let end = off.saturating_add(slice_len);
+            if end > total_len {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut stream slice [{off}..{end}) exceeds total_byte_len {total_len}"
+                )));
+            }
+            if req.commit_final == Some(true) && end != total_len {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut commit_final received {end} != total_byte_len {total_len}"
+                )));
+            }
+            if end == total_len && req.commit_final != Some(true) {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut final stream slice reaching total_byte_len {total_len} must set commit_final=true"
+                )));
+            }
+            let stage_key = (ctx.peer_instance_id, req.key, req.stream_id.unwrap_or(0));
+            let single_window_commit = off == 0 && req.commit_final == Some(true);
+            if req.commit_final != Some(true)
+                && slice_len < MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES
+            {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvPut non-final window len {slice_len} < minimum {MIN_STAGED_CHUNK_KV_NON_FINAL_WINDOW_BYTES}"
+                )));
+            }
+            Some((total_len, off, stage_key, single_window_commit))
+        } else {
+            None
+        };
+
         let slice_bytes: Bytes = if let Some(inline) = req.inline_data {
             if inline.len() != slice_len {
                 return Err(ZulufsError::InvalidArgument(format!(
@@ -2512,222 +2711,400 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     win.len
                 )));
             }
-            if slice_len <= zulufs_common::SUBBLOCK_SIZE_BYTES {
-                let dst = self
-                    .alloc_client_hop1_with_stream_pressure(
-                        self.target.pool(),
-                        BufClass::for_len(slice_len)?,
-                    )
-                    .await?;
-                let filled = ctx
-                    .rma
-                    .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
-                    .await?;
-                Bytes::from_owner(filled.freeze_len(slice_len)?)
-            } else {
-                let mut out = Vec::with_capacity(slice_len);
-                let mut off = 0u32;
-                while off < req.byte_len {
-                    let step = (req.byte_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES as u32);
-                    let dst = self
-                        .alloc_client_hop1_with_stream_pressure(
-                            self.target.pool(),
-                            BufClass::for_len(step as usize)?,
-                        )
-                        .await?;
-                    let filled = ctx
-                        .rma
-                        .rma_read_into_pinned(ctx.peer_instance_id, win, off, dst, step)
-                        .await?;
-                    out.extend_from_slice(&filled[..step as usize]);
-                    off = off.saturating_add(step);
-                }
-                Bytes::from(out)
-            }
-        };
-
-        let final_data: Bytes = if let Some(total_len_u32) = req.total_byte_len {
-            let total_len = total_len_u32 as usize;
-            if total_len == 0 || total_len > CHUNK_SIZE_BYTES {
+            if slice_len > zulufs_common::SUBBLOCK_SIZE_BYTES {
                 return Err(ZulufsError::InvalidArgument(format!(
-                    "ChunkKvPut total_byte_len {total_len} out of range 1..={CHUNK_SIZE_BYTES}"
+                    "ChunkKvPut rma_window byte_len {slice_len} exceeds maximum {}",
+                    zulufs_common::SUBBLOCK_SIZE_BYTES
                 )));
             }
-            let off = req.stream_offset as usize;
-            if off.saturating_add(slice_len) > total_len {
-                return Err(ZulufsError::InvalidArgument(format!(
-                    "ChunkKvPut stream slice [{off}..{}) exceeds total_byte_len {total_len}",
-                    off.saturating_add(slice_len)
-                )));
-            }
-            let stage_key = (ctx.peer_instance_id, req.key);
-            let now = Instant::now();
-            let mut staging = self.chunk_kv_staging.lock();
-            staging.retain(|_, v| now.duration_since(v.last_touch) < Duration::from_secs(30));
-
-            if off == 0 {
-                // Evict oldest entries before allocating until aggregate RESERVED staging RAM
-                // (`sum(v.total_len)`) stays <= 128 MiB (`R2 P0-1`, `R3 P1-1`).
-                staging.remove(&stage_key);
-                let mut cur_bytes: usize = staging.values().map(|v| v.total_len).sum();
-                while (staging.len() >= 64
-                    || cur_bytes.saturating_add(total_len) > MAX_STAGED_CHUNK_KV_BYTES)
-                    && let Some(oldest) = staging
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_touch)
-                        .map(|(k, _)| *k)
-                {
-                    if let Some(evicted) = staging.remove(&oldest) {
-                        cur_bytes = cur_bytes.saturating_sub(evicted.total_len);
+            if let Some((total_len, off, stage_key, false)) = staged_meta {
+                // Fast pre-check before pulling a 2 MiB RMA window so saturated Window-0 retries
+                // avoid wasted bandwidth and orphaned `off > 0` windows fail fast.
+                let mut staging = self.chunk_kv_staging.lock();
+                let now = Instant::now();
+                staging.retain(|_, v| {
+                    now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
+                        && now.saturating_duration_since(v.created_at)
+                            < CHUNK_KV_STAGING_MAX_LIFETIME
+                });
+                if off == 0 {
+                    if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
+                        return Err(ZulufsError::Busy(
+                            "ChunkKv staging memory budget exhausted".into(),
+                        ));
                     }
-                }
-                if cur_bytes.saturating_add(total_len) > MAX_STAGED_CHUNK_KV_BYTES {
-                    return Err(ZulufsError::Busy(
-                        "ChunkKv staging memory budget exhausted".into(),
-                    ));
-                }
-                let mut buf = Vec::with_capacity(total_len);
-                buf.extend_from_slice(&slice_bytes);
-                staging.insert(
-                    stage_key,
-                    StagedChunkKv {
-                        total_len,
-                        expected_next_offset: slice_len,
-                        buf,
-                        last_touch: now,
-                    },
-                );
-            } else {
-                // Strict contiguous window delivery: never allocate a zero-filled buffer for an
-                // orphaned/evicted mid-stream or final window (`R2 P0-1`)!
-                let Some(entry) = staging.get_mut(&stage_key) else {
+                } else if !staging.contains_key(&stage_key) {
                     return Err(ZulufsError::InvalidArgument(format!(
                         "ChunkKvPut missing prior stream state at offset {off}"
                     )));
-                };
-                if entry.total_len != total_len || entry.expected_next_offset != off {
-                    let exp = entry.expected_next_offset;
-                    staging.remove(&stage_key);
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "ChunkKvPut out-of-order stream offset {off} (expected {exp}, total={total_len})"
-                    )));
                 }
-                entry.buf.extend_from_slice(&slice_bytes);
-                entry.expected_next_offset = off + slice_len;
-                entry.last_touch = now;
             }
-
-            if req.commit_final == Some(true) {
-                let completed = staging.remove(&stage_key).expect("just updated");
-                if completed.expected_next_offset != completed.total_len
-                    || completed.buf.len() != completed.total_len
-                {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "ChunkKvPut commit_final received {} != total_byte_len {}",
-                        completed.expected_next_offset, completed.total_len
-                    )));
-                }
-                Bytes::from(completed.buf)
-            } else {
-                let resp = ChunkKvPutResp {
-                    stored_in_dram: false,
-                    byte_len: req.byte_len,
-                    xxh3_64_digest: 0,
-                };
-                return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
-            }
-        } else {
-            slice_bytes
+            let dst = self
+                .alloc_client_hop1_with_stream_pressure(
+                    self.target.pool(),
+                    BufClass::for_len(slice_len)?,
+                )
+                .await?;
+            let filled = ctx
+                .rma
+                .rma_read_into_pinned(ctx.peer_instance_id, win, 0, dst, req.byte_len)
+                .await?;
+            // Copy out and immediately release `target.pool()` `ClientHop1` buffer so
+            // `put_or_spill_with_ttl` / `alloc_ephemeral_write_buf` cannot self-deadlock
+            // waiting on the very `ClientHop1` page held by this request.
+            Bytes::copy_from_slice(&filled[..slice_len])
         };
 
+        let (final_data, final_ttl_ms): (Bytes, Option<u64>) = if let Some((
+            total_len,
+            off,
+            stage_key,
+            single_window_commit,
+        )) = staged_meta
+        {
+            if single_window_commit {
+                // Single-window framed commit (`off == 0`, `slice_len == total_len`,
+                // `commit_final == Some(true)`): bypass `chunk_kv_staging` completely so it
+                // never incurs an extra copy or fails with spurious `Busy` under saturation.
+                self.chunk_kv_staging.lock().remove(&stage_key);
+                (slice_bytes, req.ttl_ms)
+            } else {
+                let mut staging = self.chunk_kv_staging.lock();
+                let now = Instant::now();
+                staging.retain(|_, v| {
+                    now.saturating_duration_since(v.last_touch) < CHUNK_KV_STAGING_IDLE_TTL
+                        && now.saturating_duration_since(v.created_at)
+                            < CHUNK_KV_STAGING_MAX_LIFETIME
+                });
+
+                if off == 0 {
+                    // Non-evicting admission control (`[P1-R3-1]`): never cannibalize active
+                    // non-expired streams (including an existing entry under `stage_key` if this
+                    // competing Window 0 is rejected); reserve full `total_len` against the
+                    // `128 MiB` per-peer (`32` streams) / `256 MiB` global (`64` streams) caps
+                    // and return `Busy` when saturated.
+                    if !chunk_kv_staging_admits(&staging, &stage_key, total_len) {
+                        return Err(ZulufsError::Busy(
+                            "ChunkKv staging memory budget exhausted".into(),
+                        ));
+                    }
+                    let mut buf = Vec::with_capacity(slice_len);
+                    buf.extend_from_slice(&slice_bytes);
+                    staging.insert(
+                        stage_key,
+                        StagedChunkKv {
+                            total_len,
+                            expected_next_offset: slice_len,
+                            buf,
+                            ttl_ms: req.ttl_ms,
+                            created_at: now,
+                            last_touch: now,
+                        },
+                    );
+                } else {
+                    // Strict contiguous window delivery: never allocate a zero-filled buffer for an
+                    // orphaned/expired mid-stream or final window (`R2 P0-1`).
+                    let Some(entry) = staging.get_mut(&stage_key) else {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvPut missing prior stream state at offset {off}"
+                        )));
+                    };
+                    if entry.total_len != total_len || entry.expected_next_offset != off {
+                        let exp = entry.expected_next_offset;
+                        staging.remove(&stage_key);
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvPut out-of-order stream offset {off} (expected {exp}, total={total_len})"
+                        )));
+                    }
+                    if let Some(w_ttl) = req.ttl_ms {
+                        if let Some(prev_ttl) = entry.ttl_ms
+                            && prev_ttl != w_ttl
+                        {
+                            staging.remove(&stage_key);
+                            return Err(ZulufsError::InvalidArgument(format!(
+                                "ChunkKvPut inconsistent stream ttl_ms {w_ttl} != {prev_ttl}"
+                            )));
+                        }
+                        entry.ttl_ms = Some(w_ttl);
+                    }
+                    let new_len = off + slice_len;
+                    if new_len > entry.buf.capacity() {
+                        let target_cap = entry
+                            .buf
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(new_len)
+                            .min(total_len);
+                        entry
+                            .buf
+                            .reserve_exact(target_cap.saturating_sub(entry.buf.len()));
+                    }
+                    entry.buf.extend_from_slice(&slice_bytes);
+                    entry.expected_next_offset = new_len;
+                    entry.last_touch = now;
+                }
+
+                if req.commit_final == Some(true) {
+                    let completed = staging.remove(&stage_key).expect("just updated");
+                    if completed.expected_next_offset != completed.total_len
+                        || completed.buf.len() != completed.total_len
+                    {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvPut commit_final received {} != total_byte_len {}",
+                            completed.expected_next_offset, completed.total_len
+                        )));
+                    }
+                    (Bytes::from(completed.buf), completed.ttl_ms)
+                } else {
+                    let resp = ChunkKvPutResp {
+                        stored_in_dram: false,
+                        byte_len: req.byte_len,
+                        xxh3_64_digest: 0,
+                        effective_ttl_ms: None,
+                    };
+                    return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
+                }
+            }
+        } else {
+            (slice_bytes, req.ttl_ms)
+        };
+
+        if let Some(expected_digest) = req.expected_xxh3_64 {
+            zulufs_common::verify_ephemeral_block_xxh3_64(&final_data, expected_digest)?;
+        }
+
+        self.invalidate_spill_read_cache_key(&req.key);
+        let _post_invalidate = SpillCacheInvalidateGuard {
+            server: self,
+            key: req.key,
+        };
         let outcome = self
             .dram_ring
-            .put_or_spill(&self.target, req.key, &final_data)
+            .put_or_spill_with_ttl(&self.target, req.key, &final_data, final_ttl_ms)
             .await?;
+        drop(_post_invalidate);
         let resp = ChunkKvPutResp {
             stored_in_dram: outcome.stored_in_dram,
             byte_len: outcome.byte_len,
             xxh3_64_digest: outcome.xxh3_64_digest,
+            effective_ttl_ms: outcome.effective_ttl_ms,
         };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+    }
+
+    fn invalidate_spill_read_cache_key(&self, key: &zulufs_common::ChunkKvKey) {
+        let stripe = spill_cache_gen_stripe(key);
+        let mut cache = self.spill_read_cache.lock();
+        self.spill_cache_gen[stripe].fetch_add(1, Ordering::AcqRel);
+        cache.retain(|(_, k), _| k != key);
+    }
+
+    async fn serve_spill_bytes(
+        &self,
+        ctx: &RpcContext,
+        data: Bytes,
+        xxh3_64_digest: u64,
+        opts: ChunkKvServeOpts,
+    ) -> Result<ServedChunkKvItem> {
+        let total_len = data.len();
+        let start = opts.offset as usize;
+        if opts.offset > 0 && start >= total_len {
+            return Ok(ServedChunkKvItem::miss());
+        }
+        if start > total_len {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ChunkKvGet spill offset {start} exceeds item len {total_len}"
+            )));
+        }
+        let end = match opts.max_len {
+            Some(m) => start.saturating_add(m as usize).min(total_len),
+            None => total_len,
+        };
+        let slice = data.slice(start..end);
+        let inline_data = if let Some(win) = opts.rma_window {
+            if slice.len() > win.len as usize {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvGet spill payload {} B exceeds rma_window len {} B",
+                    slice.len(),
+                    win.len
+                )));
+            }
+            let mut off = 0usize;
+            while off < slice.len() {
+                let step = (slice.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
+                let chunk = slice.slice(off..off + step);
+                ctx.rma
+                    .rma_write_to_remote(
+                        ctx.peer_instance_id,
+                        win,
+                        off as u32,
+                        RmaWriteSource::Inline(chunk),
+                    )
+                    .await?;
+                off += step;
+            }
+            None
+        } else if let Some(cap) = opts.skip_oversized_inline {
+            if slice.len() > cap || slice.len() > zulufs_common::TINY_KV_MAX_BYTES {
+                None
+            } else {
+                Some(slice.to_vec())
+            }
+        } else {
+            if slice.len() > zulufs_common::TINY_KV_MAX_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "ChunkKvGet inline payload {} B exceeds TINY_KV_MAX_BYTES ({}) — use rma_window",
+                    slice.len(),
+                    zulufs_common::TINY_KV_MAX_BYTES
+                )));
+            }
+            Some(slice.to_vec())
+        };
+        Ok(ServedChunkKvItem {
+            hit: true,
+            from_dram: false,
+            byte_len: total_len as u32,
+            xxh3_64_digest: Some(xxh3_64_digest),
+            inline_data,
+        })
     }
 
     async fn serve_chunk_kv_item(
         &self,
         ctx: &RpcContext,
         key: zulufs_common::ChunkKvKey,
-        rma_window: Option<zulufs_common::RmaWindowDesc>,
-        offset: u32,
-        max_len: Option<u32>,
-    ) -> Result<(bool, bool, u32, Option<Vec<u8>>)> {
+        opts: ChunkKvServeOpts,
+    ) -> Result<ServedChunkKvItem> {
+        let cache_key = (ctx.peer_instance_id, key);
+        let gen_stripe = spill_cache_gen_stripe(&key);
+        if opts.offset > 0 {
+            let now_ms = zulufs_common::monotonic_now_ms();
+            let cached = {
+                let mut cache = self.spill_read_cache.lock();
+                let now = Instant::now();
+                cache.retain(|_, v| {
+                    now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL
+                        && !zulufs_common::is_ephemeral_expired(v.expires_at_ms, now_ms)
+                });
+                if let Some(entry) = cache.get_mut(&cache_key) {
+                    entry.last_touch = now;
+                    Some((entry.data.clone(), entry.xxh3_64_digest))
+                } else {
+                    None
+                }
+            };
+            if let Some((data, digest)) = cached {
+                return self.serve_spill_bytes(ctx, data, digest, opts).await;
+            }
+        }
+
+        let gen_before = self.spill_cache_gen[gen_stripe].load(Ordering::Acquire);
         match self
             .dram_ring
             .get_pinned_or_spill_rma(&self.target, key)
             .await?
         {
             Tier0RmaGetOutcome::DramHit(pinned) => {
+                self.spill_read_cache.lock().remove(&cache_key);
                 // Keep `pinned` (`DramDmaReadLease`) alive across the entire RMA/inline transfer!
-                let full = pinned.as_slice();
-                let total_len = full.len();
-                let start = offset as usize;
+                let total_len = pinned.len();
+                let digest = pinned.xxh3_64_digest();
+                let start = opts.offset as usize;
+                if opts.offset > 0 && start >= total_len {
+                    drop(pinned);
+                    return Ok(ServedChunkKvItem::miss());
+                }
                 if start > total_len {
                     return Err(ZulufsError::InvalidArgument(format!(
                         "ChunkKvGet offset {start} exceeds item len {total_len}"
                     )));
                 }
-                let end = match max_len {
+                let end = match opts.max_len {
                     Some(m) => start.saturating_add(m as usize).min(total_len),
                     None => total_len,
                 };
                 let slice_len = end - start;
-                let inline_data = if let Some(win) = rma_window {
+                let inline_data = if let Some(win) = opts.rma_window {
                     if slice_len > win.len as usize {
                         return Err(ZulufsError::InvalidArgument(format!(
                             "ChunkKvGet payload {slice_len} B exceeds rma_window len {} B",
                             win.len
                         )));
                     }
-                    // Pass `pinned` (`DramDmaReadLease`) + hardware `lkey` directly inside
-                    // `ExternalRmaSlice` so zero copy occurs and the slot stays pinned until CQE!
-                    let ext = pinned.into_external_rma_slice(start, slice_len)?;
-                    let mut off = 0usize;
-                    while off < slice_len {
-                        let step = (slice_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
-                        let sub = ext.subslice(off, step)?;
-                        ctx.rma
-                            .rma_write_to_remote(
-                                ctx.peer_instance_id,
-                                win,
-                                off as u32,
-                                RmaWriteSource::External(sub),
-                            )
-                            .await?;
-                        off += step;
+                    // Pass `pinned` (`DramDmaReadLease`) + hardware `lkey` per Super-Region
+                    // directly inside `ExternalRmaSlice`s so zero copy occurs and each slot stays
+                    // pinned strictly until CQE (`ADR-0005`, `P1-2`, `R2 P2-15`)!
+                    let slices = pinned.into_external_rma_slices(start, slice_len)?;
+                    let mut rma_off = 0usize;
+                    for ext in slices {
+                        let ext_len = ext.len();
+                        let mut off = 0usize;
+                        while off < ext_len {
+                            let step = (ext_len - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
+                            let sub = ext.subslice(off, step)?;
+                            ctx.rma
+                                .rma_write_to_remote(
+                                    ctx.peer_instance_id,
+                                    win,
+                                    rma_off as u32,
+                                    RmaWriteSource::External(sub),
+                                )
+                                .await?;
+                            off += step;
+                            rma_off += step;
+                        }
                     }
-                    drop(ext);
                     None
+                } else if let Some(cap) = opts.skip_oversized_inline {
+                    let out = if slice_len > cap || slice_len > zulufs_common::TINY_KV_MAX_BYTES {
+                        None
+                    } else {
+                        Some(pinned.copy_range_to_bytes(start, end).to_vec())
+                    };
+                    drop(pinned);
+                    out
                 } else {
-                    let bytes = pinned.as_slice()[start..end].to_vec();
+                    if slice_len > zulufs_common::TINY_KV_MAX_BYTES {
+                        drop(pinned);
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvGet inline payload {slice_len} B exceeds TINY_KV_MAX_BYTES ({}) — use rma_window",
+                            zulufs_common::TINY_KV_MAX_BYTES
+                        )));
+                    }
+                    let bytes = pinned.copy_range_to_bytes(start, end).to_vec();
                     drop(pinned);
                     Some(bytes)
                 };
-                Ok((true, true, total_len as u32, inline_data))
+                Ok(ServedChunkKvItem {
+                    hit: true,
+                    from_dram: true,
+                    byte_len: total_len as u32,
+                    xxh3_64_digest: Some(digest),
+                    inline_data,
+                })
             }
-            Tier0RmaGetOutcome::SpillHitPinned(buf) => {
+            Tier0RmaGetOutcome::SpillHitPinned {
+                buf,
+                xxh3_64_digest,
+                expires_at_ms: _,
+            } => {
                 // P1-2: `< 2 MiB` `Fifo4K` NVMe spill hit pushes directly via `PinnedPool` (0 copies)!
                 let total_len = buf.len();
-                let start = offset as usize;
+                let start = opts.offset as usize;
+                if opts.offset > 0 && start >= total_len {
+                    return Ok(ServedChunkKvItem::miss());
+                }
                 if start > total_len {
                     return Err(ZulufsError::InvalidArgument(format!(
                         "ChunkKvGet spill offset {start} exceeds item len {total_len}"
                     )));
                 }
-                let end = match max_len {
+                let end = match opts.max_len {
                     Some(m) => start.saturating_add(m as usize).min(total_len),
                     None => total_len,
                 };
                 let slice_len = end - start;
-                let inline_data = if let Some(win) = rma_window {
+                let inline_data = if let Some(win) = opts.rma_window {
                     if slice_len > win.len as usize {
                         return Err(ZulufsError::InvalidArgument(format!(
                             "ChunkKvGet spill payload {slice_len} B exceeds rma_window len {} B",
@@ -2741,89 +3118,172 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .await?;
                     }
                     None
+                } else if let Some(cap) = opts.skip_oversized_inline {
+                    if slice_len > cap || slice_len > zulufs_common::TINY_KV_MAX_BYTES {
+                        None
+                    } else {
+                        Some(buf[start..end].to_vec())
+                    }
                 } else {
+                    if slice_len > zulufs_common::TINY_KV_MAX_BYTES {
+                        return Err(ZulufsError::InvalidArgument(format!(
+                            "ChunkKvGet inline payload {slice_len} B exceeds TINY_KV_MAX_BYTES ({}) — use rma_window",
+                            zulufs_common::TINY_KV_MAX_BYTES
+                        )));
+                    }
                     Some(buf[start..end].to_vec())
                 };
-                Ok((true, false, total_len as u32, inline_data))
+                Ok(ServedChunkKvItem {
+                    hit: true,
+                    from_dram: false,
+                    byte_len: total_len as u32,
+                    xxh3_64_digest: Some(xxh3_64_digest),
+                    inline_data,
+                })
             }
-            Tier0RmaGetOutcome::SpillHitBytes(data) => {
+            Tier0RmaGetOutcome::SpillHitBytes {
+                data,
+                xxh3_64_digest,
+                expires_at_ms,
+            } => {
                 let total_len = data.len();
-                let start = offset as usize;
-                if start > total_len {
-                    return Err(ZulufsError::InvalidArgument(format!(
-                        "ChunkKvGet spill offset {start} exceeds item len {total_len}"
-                    )));
-                }
-                let end = match max_len {
+                let start = opts.offset as usize;
+                let end = match opts.max_len {
                     Some(m) => start.saturating_add(m as usize).min(total_len),
                     None => total_len,
                 };
-                let slice = data.slice(start..end);
-                let inline_data = if let Some(win) = rma_window {
-                    if slice.len() > win.len as usize {
-                        return Err(ZulufsError::InvalidArgument(format!(
-                            "ChunkKvGet spill payload {} B exceeds rma_window len {} B",
-                            slice.len(),
-                            win.len
-                        )));
+                let should_stage = opts.rma_window.is_some()
+                    && total_len > zulufs_common::SUBBLOCK_SIZE_BYTES
+                    && end < total_len
+                    && total_len <= MAX_SPILLED_READ_CACHE_BYTES;
+                let staged_data = should_stage.then(|| data.clone());
+                let served = self
+                    .serve_spill_bytes(ctx, data, xxh3_64_digest, opts)
+                    .await?;
+                // Stage verified `> 2 MiB` `SpillHit` ONLY after window RMA transfer succeeds
+                // AND only if no invalidation occurred on `key`'s generation stripe while
+                // awaiting `serve_spill_bytes` (`R2 P1-3`).
+                if let Some(cached_bytes) = staged_data {
+                    let now_ms = zulufs_common::monotonic_now_ms();
+                    let mut cache = self.spill_read_cache.lock();
+                    let now = Instant::now();
+                    if self.spill_cache_gen[gen_stripe].load(Ordering::Acquire) == gen_before
+                        && !zulufs_common::is_ephemeral_expired(expires_at_ms, now_ms)
+                    {
+                        cache.retain(|_, v| {
+                            now.saturating_duration_since(v.last_touch) < STREAM_STAGING_TTL
+                                && !zulufs_common::is_ephemeral_expired(v.expires_at_ms, now_ms)
+                        });
+                        cache.remove(&cache_key);
+                        let mut cur_bytes: usize = cache.values().map(|v| v.data.len()).sum();
+                        while (cache.len() >= 64
+                            || cur_bytes.saturating_add(total_len) > MAX_SPILLED_READ_CACHE_BYTES)
+                            && let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, v)| v.last_touch)
+                                .map(|(k, _)| *k)
+                        {
+                            if let Some(evicted) = cache.remove(&oldest) {
+                                cur_bytes = cur_bytes.saturating_sub(evicted.data.len());
+                            }
+                        }
+                        if cur_bytes.saturating_add(total_len) <= MAX_SPILLED_READ_CACHE_BYTES {
+                            cache.insert(
+                                cache_key,
+                                StagedSpillRead {
+                                    data: cached_bytes,
+                                    xxh3_64_digest,
+                                    expires_at_ms,
+                                    last_touch: now,
+                                },
+                            );
+                        }
                     }
-                    let mut off = 0usize;
-                    while off < slice.len() {
-                        let step = (slice.len() - off).min(zulufs_common::SUBBLOCK_SIZE_BYTES);
-                        let chunk = slice.slice(off..off + step);
-                        ctx.rma
-                            .rma_write_to_remote(
-                                ctx.peer_instance_id,
-                                win,
-                                off as u32,
-                                RmaWriteSource::Inline(chunk),
-                            )
-                            .await?;
-                        off += step;
-                    }
-                    None
-                } else {
-                    Some(slice.to_vec())
-                };
-                Ok((true, false, total_len as u32, inline_data))
+                }
+                Ok(served)
             }
-            Tier0RmaGetOutcome::Miss => Ok((false, false, 0, None)),
+            Tier0RmaGetOutcome::Miss => {
+                self.spill_read_cache.lock().remove(&cache_key);
+                Ok(ServedChunkKvItem::miss())
+            }
         }
     }
 
     async fn handle_chunk_kv_get(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: ChunkKvGetReq = zulufs_common::decode_compact(&payload)?;
-        let (hit, from_dram, byte_len, inline_data) = self
-            .serve_chunk_kv_item(ctx, req.key, req.rma_window, req.offset, req.max_len)
+        let served = self
+            .serve_chunk_kv_item(
+                ctx,
+                req.key,
+                ChunkKvServeOpts {
+                    rma_window: req.rma_window,
+                    offset: req.offset,
+                    max_len: req.max_len,
+                    skip_oversized_inline: None,
+                },
+            )
             .await?;
         let resp = ChunkKvGetResp {
-            hit,
-            from_dram,
-            byte_len,
-            inline_data,
+            hit: served.hit,
+            from_dram: served.from_dram,
+            byte_len: served.byte_len,
+            inline_data: served.inline_data,
+            xxh3_64_digest: served.xxh3_64_digest,
         };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn handle_chunk_kv_delete(&self, payload: Bytes) -> Result<Bytes> {
         let req: ChunkKvDeleteReq = zulufs_common::decode_compact(&payload)?;
+        self.invalidate_spill_read_cache_key(&req.key);
+        let _post_invalidate = SpillCacheInvalidateGuard {
+            server: self,
+            key: req.key,
+        };
         let existed = self.dram_ring.delete(&self.target, req.key).await?;
+        drop(_post_invalidate);
         let resp = ChunkKvDeleteResp { existed };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
     }
 
     async fn handle_chunk_kv_batch_get(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         let req: ChunkKvBatchGetReq = zulufs_common::decode_compact(&payload)?;
+        if req.items.len() > MAX_CHUNK_KV_BATCH_GET_ITEMS {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "ChunkKvBatchGet item count {} exceeds maximum {MAX_CHUNK_KV_BATCH_GET_ITEMS}",
+                req.items.len()
+            )));
+        }
+        let item_inline_cap = req
+            .max_item_len
+            .map_or(zulufs_common::TINY_KV_MAX_BYTES, |m| {
+                (m as usize).min(zulufs_common::TINY_KV_MAX_BYTES)
+            });
+        let mut batch_inline_bytes = 0usize;
         let mut items = Vec::with_capacity(req.items.len());
         for item in req.items {
-            let (hit, from_dram, byte_len, inline_data) = self
-                .serve_chunk_kv_item(ctx, item.key, item.rma_window, 0, None)
+            let remaining_cap = item_inline_cap
+                .min(MAX_BATCH_INLINE_CHUNK_KV_BYTES.saturating_sub(batch_inline_bytes));
+            let served = self
+                .serve_chunk_kv_item(
+                    ctx,
+                    item.key,
+                    ChunkKvServeOpts {
+                        rma_window: item.rma_window,
+                        offset: 0,
+                        max_len: None,
+                        skip_oversized_inline: Some(remaining_cap),
+                    },
+                )
                 .await?;
+            if let Some(ref data) = served.inline_data {
+                batch_inline_bytes = batch_inline_bytes.saturating_add(data.len());
+            }
             items.push(ChunkKvBatchGetItemResp {
-                hit,
-                from_dram,
-                byte_len,
-                inline_data,
+                hit: served.hit,
+                from_dram: served.from_dram,
+                byte_len: served.byte_len,
+                inline_data: served.inline_data,
             });
         }
         let resp = ChunkKvBatchGetResp { items };
@@ -2857,6 +3317,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
             chunks,
         };
         Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+    }
+}
+
+struct SpillCacheInvalidateGuard<'a, K: KvEngine> {
+    server: &'a StorageRpcServer<K>,
+    key: zulufs_common::ChunkKvKey,
+}
+
+impl<K: KvEngine> Drop for SpillCacheInvalidateGuard<'_, K> {
+    fn drop(&mut self) {
+        self.server.invalidate_spill_read_cache_key(&self.key);
     }
 }
 
@@ -3111,7 +3582,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let srv = StorageRpcServer::start(
+        let srv = StorageRpcServer::start_with_dram_ring(
             StorageRpcServerConfig {
                 target_id: TargetId(2),
                 host_id: HostId(2),
@@ -3121,6 +3592,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(1),
             },
             target,
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
         )
         .await
         .unwrap();
@@ -3479,7 +3951,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(60),
             },
             target1,
-            Tier0DramRingConfig::default(),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
             auto_cfg.clone(),
         )
         .await
@@ -3494,7 +3966,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(60),
             },
             target2,
-            Tier0DramRingConfig::default(),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
             auto_cfg,
         )
         .await
@@ -3797,7 +4269,7 @@ mod tests {
                 heartbeat_interval: Duration::from_secs(60),
             },
             target,
-            Tier0DramRingConfig::default(),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
             StorageAutonomyConfig {
                 enabled: true,
                 healing_poll_interval: Duration::from_secs(60),

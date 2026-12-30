@@ -163,7 +163,7 @@ impl PyZulufsChunkKv {
     }
 
     /// Writes a KVCache block directly from a contiguous CPython buffer (`bytes`/`memoryview`/NumPy/PyTorch).
-    #[pyo3(signature = (model_layout_salt, prefix_hash, buf, replicas=1))]
+    #[pyo3(signature = (model_layout_salt, prefix_hash, buf, replicas=1, ttl_ms=None))]
     fn put(
         &self,
         py: Python<'_>,
@@ -171,6 +171,7 @@ impl PyZulufsChunkKv {
         prefix_hash: &Bound<'_, PyAny>,
         buf: &Bound<'_, PyAny>,
         replicas: u8,
+        ttl_ms: Option<u64>,
     ) -> PyResult<usize> {
         let ph = parse_prefix_hash_128(prefix_hash)?;
         let client = self.ensure_client(py)?;
@@ -180,7 +181,16 @@ impl PyZulufsChunkKv {
             .detach(move || {
                 let (ptr, len) = send_ptr.parts();
                 // SAFETY: `guard` pins the CPython buffer alive outside `py.detach(...)`.
-                unsafe { client.chunk_kv_put_raw(model_layout_salt, ph, ptr, len, replicas) }
+                unsafe {
+                    client.chunk_kv_put_raw_with_ttl(
+                        model_layout_salt,
+                        ph,
+                        ptr,
+                        len,
+                        replicas,
+                        ttl_ms,
+                    )
+                }
             })
             .map_err(to_py_err)?;
         drop(guard);

@@ -512,20 +512,64 @@ pub enum EphemeralCaller {
     PosixScratch,
 }
 
-/// Request to write an `Ephemeral1NoFsync` block into the `4 KiB`-aligned FIFO spill ring.
+/// Request to write an `Ephemeral1NoFsync` block into the `4 KiB`-aligned FIFO spill ring
+/// or segregated `Slot2M64M` ephemeral tier.
 #[derive(Debug, Clone)]
 pub struct EphemeralWriteReq {
     pub key: EphemeralKey,
     pub data: Bytes,
+    /// Optional monotonic expiration deadline in ms (`0` = no TTL expiry; `> 0` = expires when
+    /// `monotonic_now_ms() > expires_at_ms`). Ignored when `ttl_ms` is `Some`.
+    pub expires_at_ms: u64,
+    /// Optional relative TTL in ms anchored at post-I/O publication commit time
+    /// (`monotonic_now_ms().saturating_add(ttl_ms)`). When `Some`, takes precedence over
+    /// `expires_at_ms` so staging-buffer waits and NVMe write latency cannot cause a freshly
+    /// published write to be born expired.
+    pub ttl_ms: Option<u64>,
+}
+
+impl EphemeralWriteReq {
+    /// Creates an ephemeral write request without TTL expiration (`expires_at_ms = 0`).
+    pub fn new(key: EphemeralKey, data: impl Into<Bytes>) -> Self {
+        Self {
+            key,
+            data: data.into(),
+            expires_at_ms: 0,
+            ttl_ms: None,
+        }
+    }
+
+    /// Attaches a monotonic expiration deadline (`0` = no expiry).
+    #[inline]
+    pub const fn with_expires_at_ms(mut self, expires_at_ms: u64) -> Self {
+        self.expires_at_ms = expires_at_ms;
+        self
+    }
+
+    /// Attaches a relative TTL in ms anchored at post-I/O publication commit time.
+    #[inline]
+    pub const fn with_ttl_ms(mut self, ttl_ms: Option<u64>) -> Self {
+        self.ttl_ms = ttl_ms;
+        self
+    }
 }
 
 /// Result of writing an ephemeral block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EphemeralWriteResp {
     pub slice_id: SliceId,
     pub physical_offset: u64,
     pub byte_len: u32,
     pub xxh3_64_digest: u64,
+    /// Effective monotonic expiration deadline persisted in RAM allocator and `ephemeral_meta`
+    /// (`0` = no expiry).
+    pub expires_at_ms: u64,
+    /// Monotonic tier-tagged token identifying this exact NVMe entry generation (`None` if the
+    /// block was already expired on arrival and dropped without writing to NVMe, or if `Fifo4K`
+    /// wrapped past the slot generation before `record_entry` completed).
+    pub nvme_token: Option<u64>,
+    /// Exact `(key, nvme_token)` entries evicted by ring wrap-around or `Slot2M64M` FIFO reclaim.
+    pub evicted_keys: Vec<(EphemeralKey, u64)>,
 }
 
 /// Request to read an ephemeral block from the `4 KiB`-aligned FIFO spill ring.
@@ -538,15 +582,27 @@ pub struct EphemeralReadReq {
 /// Outcome of an ephemeral read with whole-block `xxh3_64` anti-`NaN` digest verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EphemeralReadOutcome {
-    Hit(Bytes),
+    Hit {
+        data: Bytes,
+        xxh3_64_digest: u64,
+        expires_at_ms: u64,
+    },
     CacheMiss,
 }
 
 /// Zero-copy pinned ephemeral read outcome keeping `< 2 MiB` `Fifo4K` hits directly in
 /// `AlignedBufferPool` (`FixedBufSlice`) for zero-copy `RmaWriteSource::PinnedPool` (`P1-2`).
 pub enum PinnedEphemeralReadOutcome {
-    HitPinned(zulufs_io::FixedBufSlice),
-    HitBytes(Bytes),
+    HitPinned {
+        buf: zulufs_io::FixedBufSlice,
+        xxh3_64_digest: u64,
+        expires_at_ms: u64,
+    },
+    HitBytes {
+        data: Bytes,
+        xxh3_64_digest: u64,
+        expires_at_ms: u64,
+    },
     CacheMiss,
 }
 

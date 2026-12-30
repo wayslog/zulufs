@@ -667,9 +667,8 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             req.rack_id,
                             &req.endpoint,
                         )),
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementRegisterTarget requires TargetNode or ClusterNode credentials"
+                            "PlacementRegisterTarget requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
                         )),
                     }
@@ -681,9 +680,8 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementTargetHeartbeat requires TargetNode or ClusterNode credentials"
+                            "PlacementTargetHeartbeat requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
                         )),
                     }
@@ -696,9 +694,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.reporter_target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementReportHealthAndWitness requires node credentials".into(),
+                            "PlacementReportHealthAndWitness requires target-scoped TargetNode credentials"
+                                .into(),
                         )),
                     }
                 }
@@ -709,9 +707,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementReportFatalIo requires node credentials".into(),
+                            "PlacementReportFatalIo requires target-scoped TargetNode credentials"
+                                .into(),
                         )),
                     }
                 }
@@ -722,9 +720,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementPollHealingTasks requires node credentials".into(),
+                            "PlacementPollHealingTasks requires target-scoped TargetNode credentials"
+                                .into(),
                         )),
                     }
                 }
@@ -735,9 +733,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementCompleteProbation requires node credentials".into(),
+                            "PlacementCompleteProbation requires target-scoped TargetNode credentials"
+                                .into(),
                         )),
                     }
                 }
@@ -748,9 +746,8 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             let st = self.placement.fsm().snapshot_state();
                             self.resolve_registered_target_key(&st, req.target_id)
                         }
-                        ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         _ => Err(ZulufsError::PermissionDenied(
-                            "PlacementVerifyRetirementFence requires TargetNode or ClusterNode credentials"
+                            "PlacementVerifyRetirementFence requires target-scoped TargetNode credentials"
                                 .into(),
                         )),
                     }
