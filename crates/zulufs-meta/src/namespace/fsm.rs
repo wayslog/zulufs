@@ -1016,6 +1016,8 @@ impl NamespaceFsm {
                             expected_old_parent: rec.observed_parent.or(Some(rec.src_parent)),
                             src_parent: Some(rec.src_parent),
                             observed_parent_gen: rec.observed_parent_gen,
+                            lock_intent_id: (rec.src_parent != rec.dst_parent)
+                                .then_some(rec.intent_id),
                         },
                     )?;
                     self.stage_counters(cfs, batch, &counters)?;

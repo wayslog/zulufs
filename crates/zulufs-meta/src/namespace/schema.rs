@@ -147,6 +147,7 @@ impl From<RenameIntentRecordV1> for RenameIntentRecord {
             expires_at_ms: v1.expires_at_ms,
             observed_parent: None,
             observed_parent_gen: None,
+            locked_dirs: Vec::new(),
         }
     }
 }
@@ -205,6 +206,7 @@ impl From<CrossShardOutboxOpV1> for CrossShardOutboxOp {
                 expected_old_parent: None,
                 src_parent: None,
                 observed_parent_gen: None,
+                lock_intent_id: None,
             },
             CrossShardOutboxOpV1::UpdateDirPartitionTable {
                 dir_ino,
@@ -403,6 +405,7 @@ impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
                 dst_name,
                 entry,
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
             CrossShardRenameActionV1::RemoveSrc {
                 intent_id,
@@ -440,6 +443,7 @@ impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
                 caller_uid,
                 expected_dst,
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
             CrossShardRenameActionV1::RemoveSrcChecked {
                 intent_id,

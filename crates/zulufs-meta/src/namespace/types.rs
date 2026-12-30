@@ -251,6 +251,7 @@ pub struct RenameIntentRecord {
     pub expires_at_ms: u64,
     pub observed_parent: Option<InodeId>,
     pub observed_parent_gen: Option<u64>,
+    pub locked_dirs: Vec<InodeId>,
 }
 
 /// Persisted short-lease cross-shard `LinkIntent` (`b"ML/{intent_id}"`, `ADR-0013`).

@@ -1891,8 +1891,11 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             expected_old_parent,
             src_parent,
             observed_parent_gen,
+            lock_intent_id: _,
         } => {
-            if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+            if new_parent != dir_ino
+                && let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
+            {
                 let cur_gen = load_dir_parent_gen(kv, cfs, dir_ino).await?;
                 let can_apply = match observed_parent_gen {
                     Some(obs_gen) => {

@@ -4306,6 +4306,7 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
                 name: bytes::Bytes::from_static(b"moved_into_s2"),
             },
             overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
         },
     })
     .await
@@ -4327,6 +4328,7 @@ async fn post_split_rmdir_nonhome_unlink_deterministic_trash_concurrent_rename_r
                     expires_at_ms: 1,
                     observed_parent: None,
                     observed_parent_gen: None,
+                    locked_dirs: Vec::new(),
                 },
             ))
             .unwrap(),
@@ -6951,6 +6953,7 @@ async fn post_commit_dropped_response_preserves_restore_and_rename_intents_and_s
                     expires_at_ms: 1,
                     observed_parent: None,
                     observed_parent_gen: None,
+                    locked_dirs: Vec::new(),
                 },
             ))
             .unwrap(),
@@ -7131,6 +7134,7 @@ async fn post_commit_dropped_response_preserves_restore_and_rename_intents_and_s
                     expires_at_ms: 1,
                     observed_parent: None,
                     observed_parent_gen: None,
+                    locked_dirs: Vec::new(),
                 },
             ))
             .unwrap(),
@@ -7150,6 +7154,7 @@ async fn post_commit_dropped_response_preserves_restore_and_rename_intents_and_s
                     name: bytes::Bytes::from_static(b"late_fenced_dst.bin"),
                 },
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -9125,6 +9130,7 @@ async fn abort_trash_restore_and_abort_rename_install_fence_delayed_commits_and_
                     name: bytes::Bytes::from_static(b"free_after_abort"),
                 },
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -11518,6 +11524,7 @@ async fn chained_dir_rename_sweep_outbox_per_target_fifo_link_abort_fence_and_ho
                     expires_at_ms: 1,
                     observed_parent: Some(dir_a),
                     observed_parent_gen: Some(0),
+                    locked_dirs: Vec::new(),
                 },
             ))
             .unwrap(),
@@ -11535,6 +11542,7 @@ async fn chained_dir_rename_sweep_outbox_per_target_fifo_link_abort_fence_and_ho
                 name: bytes::Bytes::from_static(b"sub_bc"),
             },
             overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
         },
     })
     .await
@@ -12353,6 +12361,7 @@ async fn displaced_home_partition_revert_intradir_rename_parent_cas_and_remote_h
                         expires_at_ms: 1,
                         observed_parent: Some(dir_a),
                         observed_parent_gen: Some(0),
+                        locked_dirs: Vec::new(),
                     },
                 ))
                 .unwrap(),
@@ -12370,6 +12379,7 @@ async fn displaced_home_partition_revert_intradir_rename_parent_cas_and_remote_h
                     name: bytes::Bytes::from_static(b"d1"),
                 },
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -12444,6 +12454,7 @@ async fn displaced_home_partition_revert_intradir_rename_parent_cas_and_remote_h
                         expected_old_parent: Some(dir_a),
                         src_parent: Some(dir_a),
                         observed_parent_gen: Some(0),
+                        lock_intent_id: None,
                     },
                 },
                 sender_acked_watermark: None,
@@ -14383,6 +14394,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                     expires_at_ms: now_ms + 60_000,
                     observed_parent: Some(dir_a),
                     observed_parent_gen: Some(1),
+                    locked_dirs: Vec::new(),
                 },
             ))
             .unwrap(),
@@ -14400,6 +14412,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 name: bytes::Bytes::from_static(b"d_in_b"),
             },
             overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
         },
     })
     .await
@@ -14505,6 +14518,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_a),
                 src_parent: Some(dir_a),
                 observed_parent_gen: Some(1),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14534,6 +14548,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_a),
                 src_parent: Some(dir_b),
                 observed_parent_gen: Some(3),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14558,6 +14573,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_a),
                 src_parent: Some(dir_a),
                 observed_parent_gen: Some(3),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14587,6 +14603,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_a),
                 src_parent: Some(dir_a),
                 observed_parent_gen: Some(4),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14603,6 +14620,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_a),
                 src_parent: Some(dir_b),
                 observed_parent_gen: Some(4),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14628,6 +14646,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_c),
                 src_parent: Some(dir_b),
                 observed_parent_gen: Some(6),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -14644,6 +14663,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
                 expected_old_parent: Some(dir_c),
                 src_parent: Some(dir_c),
                 observed_parent_gen: Some(6),
+                lock_intent_id: None,
             },
         },
         sender_acked_watermark: None,
@@ -15285,6 +15305,7 @@ async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_re
                     ],
                     freeze_expires_at_ms: u64::MAX,
                 }),
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -21021,6 +21042,7 @@ async fn cycle2_quota_grant_pin_drop_empty_guard_and_same_inode_rename_noop() {
                     name: bytes::Bytes::from(src_name.clone()),
                 },
                 overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -21061,6 +21083,7 @@ async fn cycle2_quota_grant_pin_drop_empty_guard_and_same_inode_rename_noop() {
                 expires_at_ms: 1,
                 observed_parent: Some(ren_dir),
                 observed_parent_gen: Some(1),
+                locked_dirs: Vec::new(),
             })
             .unwrap(),
         )
@@ -21308,6 +21331,7 @@ async fn cross_shard_same_slot_rename_noop_and_sweep_never_deletes_sole_dentry()
                 expires_at_ms: 1,
                 observed_parent: Some(dir),
                 observed_parent_gen: Some(1),
+                locked_dirs: Vec::new(),
             })
             .unwrap(),
         )
@@ -21330,6 +21354,7 @@ async fn cross_shard_same_slot_rename_noop_and_sweep_never_deletes_sole_dentry()
                 expires_at_ms: 1,
                 observed_parent: Some(dir),
                 observed_parent_gen: Some(1),
+                locked_dirs: Vec::new(),
             })
             .unwrap(),
         )
@@ -23152,6 +23177,872 @@ async fn cycle5_pre_shard_recovery_qroot_authority_multipass_trash_and_skipped_g
     );
 
     srv_s2.shutdown().await;
+    srv_s1.shutdown().await;
+    srv_s0.shutdown().await;
+}
+
+/// Cycle 7 regression test for Codex Security Review (`PRRT_kwDOWc4Yj87KX90S`):
+/// 1. Strict `DirRenameLockAction::Renew` extends active locks and rejects missing, expired, or
+///    wrong-intent locks with `Busy`.
+/// 2. `InstallDst` with expired `dir_lock_expires_at_ms` or missing/wrong co-located `b"DL/"` lock
+///    is atomically rejected with `Busy` without installing the destination dentry.
+/// 3. Cross-shard `mv /a /b/a` stalling on `RemoveSrc` past `DIR_RENAME_LOCK_RENEW_INTERVAL` (2.5s)
+///    sends `Renew` RPCs, extends `b"DL/"` leases, blocks concurrent `mv /b /a/b` with `Busy`, and
+///    completes with `a.parent_ino == b` and all `b"DL/"` locks released.
+/// 4. Post-`InstallDst` lock expiry + concurrent `mv /b /a/b` causes strict `Renew` to fail,
+///    re-verify to detect the `B -> A` cycle, revert `b/a`, clear intent without `UpdateDirParent`,
+///    return `InvalidArgument`, and preserve an acyclic tree (`a.parent_ino == ROOT`, `b.parent_ino == a`).
+/// 5. Both `run_outbox_delivery_pass` on a stale cyclic `UpdateDirParent(a -> b)` (matching `a`'s
+///    CAS) and `sweep_expired_freezes_and_trash` on an expired cyclic `RenameIntentRecord` refuse
+///    to mutate `a.parent_ino` (and sweep reverts `b/a`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle7_rename_lock_strict_renewal_expiry_fencing_and_post_expiry_cycle_abort() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use zulufs_common::{
+        CrossShardOutboxItem, CrossShardOutboxOp, CrossShardRenameAction,
+        CrossShardRenameCommitReq, DirEntry, DirRenameLockAction, DirRenameLockReq, FileType,
+        PlacementRegisterShardReq, RpcOpCode,
+    };
+    use zulufs_meta::namespace::types::{
+        DirRenameLockRecord, PREFIX_OUTBOX, PREFIX_RENAME_INTENT, RenameIntentRecord,
+        encode_ino_key3, encode_u64_key,
+    };
+    use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
+
+    let srv_s0 = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv_s0.namespace_shard(HomeShardId(0)).unwrap();
+
+    let srv_s1 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![srv_s0.endpoint().clone()],
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(1),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 0,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut mem_s1 = BTreeMap::new();
+    mem_s1.insert(1, srv_s1.endpoint().clone());
+    srv_s1.initialize_cluster(mem_s1).await.unwrap();
+    while !srv_s1.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = srv_s1.namespace_shard(HomeShardId(1)).unwrap();
+
+    s0.bootstrap_root().await.unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: InodeId::ROOT,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Strict `DirRenameLockAction::Renew` semantics
+    // -------------------------------------------------------------------------
+    let lock_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c7_lk_dir", false, 0),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let lk_key = encode_ino_key3(b"DL/", lock_dir);
+    // Missing lock -> Busy.
+    let err = s0
+        .dir_rename_lock(DirRenameLockReq {
+            dir_ino: lock_dir,
+            intent_id: 700_001,
+            action: DirRenameLockAction::Renew { lease_ms: 5_000 },
+        })
+        .await
+        .expect_err("Renew on missing lock must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // Acquire and verify Renew extends expires_at_ms.
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: lock_dir,
+        intent_id: 700_001,
+        action: DirRenameLockAction::Acquire { lease_ms: 2_000 },
+    })
+    .await
+    .unwrap();
+    let rec_before: DirRenameLockRecord = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &lk_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: lock_dir,
+        intent_id: 700_001,
+        action: DirRenameLockAction::Renew { lease_ms: 10_000 },
+    })
+    .await
+    .unwrap();
+    let rec_after: DirRenameLockRecord = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &lk_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        rec_after.expires_at_ms > rec_before.expires_at_ms,
+        "Renew must extend expires_at_ms ({} -> {})",
+        rec_before.expires_at_ms,
+        rec_after.expires_at_ms
+    );
+
+    // Wrong intent_id -> Busy.
+    let err = s0
+        .dir_rename_lock(DirRenameLockReq {
+            dir_ino: lock_dir,
+            intent_id: 700_002,
+            action: DirRenameLockAction::Renew { lease_ms: 5_000 },
+        })
+        .await
+        .expect_err("Renew with wrong intent_id must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // Expired lock -> Busy.
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &lk_key,
+            &zulufs_common::encode_compact(&DirRenameLockRecord {
+                intent_id: 700_001,
+                expires_at_ms: 1,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let err = s0
+        .dir_rename_lock(DirRenameLockReq {
+            dir_ino: lock_dir,
+            intent_id: 700_001,
+            action: DirRenameLockAction::Renew { lease_ms: 5_000 },
+        })
+        .await
+        .expect_err("Renew on expired lock must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // Released lock -> Busy.
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: lock_dir,
+        intent_id: 700_001,
+        action: DirRenameLockAction::Release,
+    })
+    .await
+    .unwrap();
+    let err = s0
+        .dir_rename_lock(DirRenameLockReq {
+            dir_ino: lock_dir,
+            intent_id: 700_001,
+            action: DirRenameLockAction::Renew { lease_ms: 5_000 },
+        })
+        .await
+        .expect_err("Renew on released lock must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: `InstallDst` lock fencing (expired timestamp & missing/wrong co-located DL/)
+    // -------------------------------------------------------------------------
+    let fence_dst = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c7_fence_dst", false, 0),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let fence_moved = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("c7_fence_mv", true, 0),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // Expired `dir_lock_expires_at_ms`.
+    let err = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: 700_100,
+                dst_parent: fence_dst,
+                dst_name: "blocked_exp".into(),
+                entry: DirEntry {
+                    inode_id: fence_moved,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"blocked_exp"),
+                },
+                overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: Some(1),
+            },
+        })
+        .await
+        .expect_err("InstallDst with expired dir_lock_expires_at_ms must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // Missing co-located `b"DL/{fence_dst}"`.
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 30_000;
+    let err = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: 700_101,
+                dst_parent: fence_dst,
+                dst_name: "blocked_missing".into(),
+                entry: DirEntry {
+                    inode_id: fence_moved,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"blocked_missing"),
+                },
+                overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: Some(future_ms),
+            },
+        })
+        .await
+        .expect_err("InstallDst without co-located b\"DL/\" lock must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+
+    // Wrong intent holding co-located `b"DL/{fence_dst}"`.
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: fence_dst,
+        intent_id: 700_999,
+        action: DirRenameLockAction::Acquire { lease_ms: 10_000 },
+    })
+    .await
+    .unwrap();
+    let err = s0
+        .cross_shard_rename_commit(CrossShardRenameCommitReq {
+            action: CrossShardRenameAction::InstallDst {
+                intent_id: 700_102,
+                dst_parent: fence_dst,
+                dst_name: "blocked_wrong".into(),
+                entry: DirEntry {
+                    inode_id: fence_moved,
+                    file_type: FileType::Directory,
+                    name: bytes::Bytes::from_static(b"blocked_wrong"),
+                },
+                overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: Some(future_ms),
+            },
+        })
+        .await
+        .expect_err("InstallDst with wrong co-located b\"DL/\" owner must fail with Busy");
+    assert!(matches!(err, ZulufsError::Busy(_)), "got {err:?}");
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: fence_dst,
+        intent_id: 700_999,
+        action: DirRenameLockAction::Release,
+    })
+    .await
+    .unwrap();
+    for blocked in ["blocked_exp", "blocked_missing", "blocked_wrong"] {
+        assert!(
+            s0.lookup_dentry(LookupReq {
+                parent: fence_dst,
+                name: blocked.into(),
+            })
+            .await
+            .unwrap()
+            .attr
+            .is_none(),
+            "{blocked} must not have been installed"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared proxy setup for Scenarios 3 & 4 (`a` on Shard 1, `b` on Shard 0)
+    // -------------------------------------------------------------------------
+    struct RenameStallProxy {
+        fwd: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        s0: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+        s1: Arc<zulufs_meta::NamespaceService<MemoryEngine>>,
+        stall_rm_until_ms: AtomicU64,
+        renew_count: AtomicUsize,
+        first_a_exp_ms: AtomicU64,
+        latest_a_exp_ms: AtomicU64,
+        expire_and_reverse_on_renew: AtomicBool,
+        reversed_once: AtomicBool,
+        dir_a: InodeId,
+        dir_b: InodeId,
+        b_name: String,
+        b_in_a_name: String,
+        saw_concurrent_busy: AtomicBool,
+        check_concurrent_busy: AtomicBool,
+    }
+    impl RpcHandler for RenameStallProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                if ctx.header.op_code == RpcOpCode::NsCrossShardRenameCommit as u16
+                    && let Ok(req) =
+                        zulufs_common::decode_compact::<CrossShardRenameCommitReq>(&payload)
+                    && matches!(req.action, CrossShardRenameAction::RemoveSrc { .. })
+                    && now_ms < self.stall_rm_until_ms.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::StaleDirPartitionEpoch {
+                        expected: 2,
+                        actual: 1,
+                    });
+                }
+                if ctx.header.op_code == RpcOpCode::NsDirRenameLock as u16
+                    && let Ok(lreq) = zulufs_common::decode_compact::<DirRenameLockReq>(&payload)
+                    && matches!(lreq.action, DirRenameLockAction::Renew { .. })
+                    && lreq.dir_ino == self.dir_a
+                {
+                    let n = self.renew_count.fetch_add(1, Ordering::SeqCst);
+                    if self.expire_and_reverse_on_renew.load(Ordering::SeqCst)
+                        && n >= 1
+                        && !self.reversed_once.swap(true, Ordering::SeqCst)
+                    {
+                        // Expire BOTH `b"DL/{a}"` on s1 and `b"DL/{b}"` on s0 and commit `mv /b /a/b`
+                        // before forwarding `Renew` (so strict `Renew` MUST fail with `Busy`)!
+                        for (ns, ino) in [(&self.s1, self.dir_a), (&self.s0, self.dir_b)] {
+                            ns.kv()
+                                .put(
+                                    ns.cfs().state_cf,
+                                    &encode_ino_key3(b"DL/", ino),
+                                    &zulufs_common::encode_compact(&DirRenameLockRecord {
+                                        intent_id: lreq.intent_id,
+                                        expires_at_ms: 1,
+                                    })
+                                    .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        self.s0
+                            .rename(RenameReq {
+                                src_parent: InodeId::ROOT,
+                                src_name: self.b_name.clone(),
+                                dst_parent: self.dir_a,
+                                dst_name: self.b_in_a_name.clone(),
+                            })
+                            .await
+                            .unwrap();
+                        return self
+                            .fwd
+                            .call_rpc_frame(
+                                &self.real_ep,
+                                ctx.header,
+                                payload,
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                    let resp = self
+                        .fwd
+                        .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                        .await?;
+                    if let Ok(Some(raw)) = self
+                        .s1
+                        .kv()
+                        .get(self.s1.cfs().state_cf, &encode_ino_key3(b"DL/", self.dir_a))
+                        .await
+                        && let Ok(rec) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                    {
+                        let _ = self.first_a_exp_ms.compare_exchange(
+                            0,
+                            rec.expires_at_ms,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        self.latest_a_exp_ms
+                            .store(rec.expires_at_ms, Ordering::SeqCst);
+                    }
+                    if self.check_concurrent_busy.swap(false, Ordering::SeqCst) {
+                        let rev = self
+                            .s0
+                            .rename(RenameReq {
+                                src_parent: InodeId::ROOT,
+                                src_name: self.b_name.clone(),
+                                dst_parent: self.dir_a,
+                                dst_name: self.b_in_a_name.clone(),
+                            })
+                            .await;
+                        if matches!(rev, Err(ZulufsError::Busy(_))) {
+                            self.saw_concurrent_busy.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    return Ok(resp);
+                }
+                self.fwd
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Live `Renew` during 3.2s `RemoveSrc` stall blocks `mv /b /a/b` & succeeds cleanly
+    // -------------------------------------------------------------------------
+    let a_name = find_name_for_half("c7_a", true, 0);
+    let b_name = find_name_for_half("c7_b", false, 0);
+    let a_in_b_name = find_name_for_half("c7_a_in_b", false, 1);
+    let b_in_a_name = find_name_for_half("c7_b_in_a", false, 2);
+    let dir_a = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: a_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let dir_b = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: b_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s1.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir_a,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: dir_b,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+
+    let proxy_tcp = TcpTransport::new();
+    let now_s3 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let proxy = Arc::new(RenameStallProxy {
+        fwd: Arc::clone(&proxy_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        s0: Arc::clone(s0),
+        s1: Arc::clone(s1),
+        stall_rm_until_ms: AtomicU64::new(now_s3 + 3_200),
+        renew_count: AtomicUsize::new(0),
+        first_a_exp_ms: AtomicU64::new(0),
+        latest_a_exp_ms: AtomicU64::new(0),
+        expire_and_reverse_on_renew: AtomicBool::new(false),
+        reversed_once: AtomicBool::new(false),
+        dir_a,
+        dir_b,
+        b_name: b_name.clone(),
+        b_in_a_name: b_in_a_name.clone(),
+        saw_concurrent_busy: AtomicBool::new(false),
+        check_concurrent_busy: AtomicBool::new(false),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv_s0
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    // Flip `check_concurrent_busy` on the 2nd Renew (which fires inside `RemoveSrc` after 2.5s).
+    let proxy_bg = Arc::clone(&proxy);
+    let busy_arm = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        proxy_bg.check_concurrent_busy.store(true, Ordering::SeqCst);
+    });
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: a_name.clone(),
+        dst_parent: dir_b,
+        dst_name: a_in_b_name.clone(),
+    })
+    .await
+    .unwrap();
+    busy_arm.await.unwrap();
+    assert!(
+        proxy.renew_count.load(Ordering::SeqCst) >= 2,
+        "expected >=2 Renew RPCs (pre-commit + RemoveSrc stall), got {}",
+        proxy.renew_count.load(Ordering::SeqCst)
+    );
+    assert!(
+        proxy.latest_a_exp_ms.load(Ordering::SeqCst) > proxy.first_a_exp_ms.load(Ordering::SeqCst),
+        "expected Renew to extend b\"DL/{{a}}\" expires_at_ms ({} -> {})",
+        proxy.first_a_exp_ms.load(Ordering::SeqCst),
+        proxy.latest_a_exp_ms.load(Ordering::SeqCst)
+    );
+    assert!(
+        proxy.saw_concurrent_busy.load(Ordering::SeqCst),
+        "concurrent mv /b /a/b must be rejected with Busy while Renew keeps locks alive"
+    );
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: dir_a })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        dir_b
+    );
+    for (ns, ino) in [(s1, dir_a), (s0, dir_b)] {
+        assert!(
+            ns.kv()
+                .get(ns.cfs().state_cf, &encode_ino_key3(b"DL/", ino))
+                .await
+                .unwrap()
+                .is_none(),
+            "b\"DL/\" lock on {ino:?} must be released after rename completion"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Scenario 4: Post-InstallDst lock expiry + concurrent `mv /b /a/b` aborts cycle cleanly
+    // -------------------------------------------------------------------------
+    let a4_name = find_name_for_half("c7_a4", true, 3);
+    let b4_name = find_name_for_half("c7_b4", false, 3);
+    let a4_in_b4 = find_name_for_half("c7_a4_in_b4", false, 4);
+    let b4_in_a4 = find_name_for_half("c7_b4_in_a4", false, 5);
+    let a4 = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: a4_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let b4 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: b4_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s1.pre_shard_dir(PreShardDirReq {
+        dir_ino: a4,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: b4,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+
+    proxy_tcp.shutdown();
+    let proxy4_tcp = TcpTransport::new();
+    let now_s4 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let proxy4 = Arc::new(RenameStallProxy {
+        fwd: Arc::clone(&proxy4_tcp),
+        real_ep: srv_s1.endpoint().clone(),
+        s0: Arc::clone(s0),
+        s1: Arc::clone(s1),
+        stall_rm_until_ms: AtomicU64::new(now_s4 + 2_700),
+        renew_count: AtomicUsize::new(0),
+        first_a_exp_ms: AtomicU64::new(0),
+        latest_a_exp_ms: AtomicU64::new(0),
+        expire_and_reverse_on_renew: AtomicBool::new(true),
+        reversed_once: AtomicBool::new(false),
+        dir_a: a4,
+        dir_b: b4,
+        b_name: b4_name.clone(),
+        b_in_a_name: b4_in_a4.clone(),
+        saw_concurrent_busy: AtomicBool::new(false),
+        check_concurrent_busy: AtomicBool::new(false),
+    });
+    let proxy4_ep = proxy4_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy4) as _, None)
+        .await
+        .unwrap();
+    srv_s0
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy4_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let cyc_err = s0
+        .rename(RenameReq {
+            src_parent: InodeId::ROOT,
+            src_name: a4_name.clone(),
+            dst_parent: b4,
+            dst_name: a4_in_b4.clone(),
+        })
+        .await
+        .expect_err("post-expiry cycle must abort with InvalidArgument");
+    assert!(
+        matches!(cyc_err, ZulufsError::InvalidArgument(_)),
+        "expected InvalidArgument for post-expiry cycle abort, got {cyc_err:?}"
+    );
+    assert!(proxy4.reversed_once.load(Ordering::SeqCst));
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: a4 })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        InodeId::ROOT
+    );
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: b4 })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        a4
+    );
+    assert!(
+        s1.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: a4_name.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some()
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: a4,
+            name: b4_in_a4.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_some()
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: b4,
+            name: a4_in_b4.clone(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "cyclic destination b4/a4 must be reverted"
+    );
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, PREFIX_RENAME_INTENT)
+            .await
+            .unwrap()
+            .is_empty(),
+        "rename intent must be cleared after cyclic revert"
+    );
+    assert!(
+        s0.kv()
+            .scan_prefix(s0.cfs().state_cf, PREFIX_OUTBOX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "cyclic abort must not leave an UpdateDirParent outbox item"
+    );
+
+    // Restore direct Shard 1 endpoint for Scenario 5.
+    proxy4_tcp.shutdown();
+    srv_s0
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![srv_s1.endpoint().as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: Outbox delivery & sweep reject stale cyclic UpdateDirParent / RenameIntent
+    // -------------------------------------------------------------------------
+    let a4_meta = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: a4 })
+        .await
+        .unwrap();
+    assert_eq!(a4_meta.dir_meta.parent_ino, InodeId::ROOT);
+    let cyc_op_id = 700_500_001u64;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"U/", cyc_op_id),
+            &zulufs_common::encode_compact(&CrossShardOutboxItem {
+                op_id: cyc_op_id,
+                target_shard: HomeShardId(1),
+                op: CrossShardOutboxOp::UpdateDirParent {
+                    dir_ino: a4,
+                    new_parent: b4,
+                    expected_old_parent: Some(InodeId::ROOT),
+                    src_parent: Some(InodeId::ROOT),
+                    observed_parent_gen: Some(a4_meta.parent_gen),
+                    lock_intent_id: None,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: a4 })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        InodeId::ROOT,
+        "run_outbox_delivery_pass must drop cyclic UpdateDirParent even when CAS matches"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"U/", cyc_op_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "stale cyclic UpdateDirParent outbox item must be completed/dropped"
+    );
+
+    // Seed stale cyclic `b4/a4 -> a4` + expired `RenameIntentRecord` and run sweep:
+    let sweep_intent_id = 700_500_002u64;
+    s0.cross_shard_rename_commit(CrossShardRenameCommitReq {
+        action: CrossShardRenameAction::InstallDst {
+            intent_id: sweep_intent_id,
+            dst_parent: b4,
+            dst_name: a4_in_b4.clone(),
+            entry: DirEntry {
+                inode_id: a4,
+                file_type: FileType::Directory,
+                name: bytes::Bytes::from(a4_in_b4.clone()),
+            },
+            overwritten_dir_freeze: None,
+            dir_lock_expires_at_ms: None,
+        },
+    })
+    .await
+    .unwrap();
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_u64_key(b"M/", sweep_intent_id),
+            &zulufs_common::encode_compact(&RenameIntentRecord {
+                intent_id: sweep_intent_id,
+                src_parent: InodeId::ROOT,
+                src_name: a4_name.clone(),
+                src_partition_shard: HomeShardId(1),
+                dst_parent: b4,
+                dst_name: a4_in_b4.clone(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: a4,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+                observed_parent: Some(InodeId::ROOT),
+                observed_parent_gen: Some(a4_meta.parent_gen),
+                locked_dirs: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: a4 })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        InodeId::ROOT,
+        "sweep must not update a4.parent_ino to b4 when b4 is under a4"
+    );
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: b4 })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        a4
+    );
+    assert!(
+        s0.lookup_dentry(LookupReq {
+            parent: b4,
+            name: a4_in_b4,
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "sweep must revert cyclic b4/a4 destination"
+    );
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_u64_key(b"M/", sweep_intent_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "sweep must clear expired cyclic RenameIntentRecord"
+    );
+
     srv_s1.shutdown().await;
     srv_s0.shutdown().await;
 }

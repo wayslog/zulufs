@@ -1561,6 +1561,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             dst_name,
             entry,
             overwritten_dir_freeze,
+            dir_lock_expires_at_ms,
         } => {
             apply_install_dst(
                 fsm,
@@ -1572,6 +1573,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 dst_name,
                 entry,
                 overwritten_dir_freeze,
+                dir_lock_expires_at_ms,
                 None,
                 ts_ms,
                 now_ns,
@@ -1586,6 +1588,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             caller_uid,
             expected_dst,
             overwritten_dir_freeze,
+            dir_lock_expires_at_ms,
         } => {
             apply_install_dst(
                 fsm,
@@ -1597,6 +1600,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 dst_name,
                 entry,
                 overwritten_dir_freeze,
+                dir_lock_expires_at_ms,
                 Some((caller_uid, expected_dst, remote_target_uid)),
                 ts_ms,
                 now_ns,
@@ -1894,6 +1898,24 @@ pub(crate) async fn apply_dir_rename_lock<K: KvEngine>(
                 batch.delete(cfs.state_cf, &key);
             }
         }
+        zulufs_common::DirRenameLockAction::Renew { lease_ms } => {
+            match existing {
+                Some(lk) if lk.intent_id == req.intent_id && ts_ms < lk.expires_at_ms => {}
+                _ => {
+                    return Err(ZulufsError::Busy(format!(
+                        "dir {:?} rename lock for intent {} is missing, expired, or held by another intent",
+                        req.dir_ino, req.intent_id
+                    )));
+                }
+            }
+            let clamped = lease_ms.clamp(1_000, 15_000);
+            let rec = DirRenameLockRecord {
+                intent_id: req.intent_id,
+                expires_at_ms: ts_ms.saturating_add(clamped),
+            };
+            let raw = zulufs_common::encode_compact(&rec)?;
+            batch.put(cfs.state_cf, &key, &raw);
+        }
     }
     Ok(Vec::new())
 }
@@ -2069,6 +2091,7 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
     dst_name: String,
     entry: zulufs_common::DirEntry,
     overwritten_dir_freeze: Option<zulufs_common::OverwrittenDirFreeze>,
+    dir_lock_expires_at_ms: Option<u64>,
     guard: Option<InstallDstGuard>,
     ts_ms: u64,
     now_ns: i64,
@@ -2098,6 +2121,29 @@ async fn apply_install_dst<K: KvEngine + DirIndexStore>(
         .await?;
     let h16 = dir_name_hash16(dst_name.as_bytes());
     validate_partition_writable(self_shard, &dst_dm, h16, ts_ms)?;
+    if let Some(lock_exp_ms) = dir_lock_expires_at_ms {
+        if ts_ms >= lock_exp_ms {
+            return Err(ZulufsError::Busy(
+                "cross-shard directory rename lock lease expired before InstallDst commit".into(),
+            ));
+        }
+        for ino in [dst_parent, entry.inode_id] {
+            if ino == InodeId::ROOT || ino.home_shard() != self_shard {
+                continue;
+            }
+            let key = encode_ino_key3(b"DL/", ino);
+            let valid = match kv.get(cfs.state_cf, &key).await? {
+                Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                    .is_ok_and(|lk| lk.intent_id == intent_id && ts_ms < lk.expires_at_ms),
+                None => false,
+            };
+            if !valid {
+                return Err(ZulufsError::Busy(format!(
+                    "cross-shard directory rename lock for {ino:?} intent {intent_id} is missing, expired, or held by another intent"
+                )));
+            }
+        }
+    }
 
     let existing = kv
         .get_dentry(cfs.dir_cf, dst_parent, h16, dst_name.as_bytes())

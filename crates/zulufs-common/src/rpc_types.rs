@@ -1888,6 +1888,7 @@ pub enum CrossShardOutboxOp {
         expected_old_parent: Option<InodeId>,
         src_parent: Option<InodeId>,
         observed_parent_gen: Option<u64>,
+        lock_intent_id: Option<u64>,
     },
     UpdateDirPartitionTable {
         dir_ino: InodeId,
@@ -2089,6 +2090,7 @@ pub enum CrossShardRenameAction {
         dst_name: String,
         entry: DirEntry,
         overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     RemoveSrc {
         intent_id: u64,
@@ -2111,6 +2113,7 @@ pub enum CrossShardRenameAction {
         caller_uid: u32,
         expected_dst: ExpectedDentry,
         overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     RemoveSrcChecked {
         intent_id: u64,
@@ -2347,6 +2350,7 @@ pub struct ListQuotaTrashResp {
 pub enum DirRenameLockAction {
     Acquire { lease_ms: u64 },
     Release,
+    Renew { lease_ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
