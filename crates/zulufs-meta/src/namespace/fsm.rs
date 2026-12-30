@@ -41,11 +41,21 @@ pub(crate) enum PendingTrashIndexOp {
         expires_at_ms: u64,
         op_id: u64,
         quota_root_ino: Option<InodeId>,
+        unresolved: bool,
     },
     Remove {
         expires_at_ms: u64,
         op_id: u64,
         quota_root_ino: Option<InodeId>,
+    },
+    Reconcile {
+        expires_at_ms: u64,
+        op_id: u64,
+        old_quota_root_ino: Option<InodeId>,
+        new_quota_root_ino: Option<InodeId>,
+    },
+    ClearUnresolved {
+        op_id: u64,
     },
 }
 
@@ -53,6 +63,7 @@ pub(crate) enum PendingTrashIndexOp {
 pub(crate) struct TrashIndexState {
     pub(crate) by_expiry: BTreeMap<(u64, u64), Option<InodeId>>,
     pub(crate) by_quota_root: BTreeSet<(InodeId, u64, u64)>,
+    pub(crate) unresolved: BTreeSet<(u64, u64)>,
 }
 
 /// Thread-safe deterministic FSM for a `NamespaceGroup` shard (`HomeShardId`).
@@ -155,6 +166,21 @@ impl NamespaceFsm {
             .take(max_scan)
             .map(|&(_qr, exp_ms, op_id)| (exp_ms, op_id))
             .collect()
+    }
+
+    pub(crate) fn unresolved_trash_entries_after(
+        &self,
+        after: Option<(u64, u64)>,
+        max_items: usize,
+    ) -> Vec<(u64, u64)> {
+        let idx = self.trash_index.read();
+        let iter = match after {
+            Some(c) => idx
+                .unresolved
+                .range((std::ops::Bound::Excluded(c), std::ops::Bound::Unbounded)),
+            None => idx.unresolved.range(..),
+        };
+        iter.copied().take(max_items).collect()
     }
 
     pub(crate) fn stage_trash_index_op(&self, op: PendingTrashIndexOp) {
@@ -1055,6 +1081,22 @@ impl NamespaceFsm {
                 }
                 Ok(Vec::new())
             }
+            NamespaceCmd::ReconcileTrashQuotaRoot {
+                op_id,
+                quota_root_ino,
+                quota_bytes,
+            } => {
+                super::m5_enterprise::apply_reconcile_trash_quota_root(
+                    self,
+                    kv,
+                    cfs,
+                    batch,
+                    op_id,
+                    quota_root_ino,
+                    quota_bytes,
+                )
+                .await
+            }
             NamespaceCmd::ClearRenameIntent {
                 intent_id,
                 stage_parent_update_outbox,
@@ -1773,10 +1815,14 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                             expires_at_ms,
                             op_id,
                             quota_root_ino,
+                            unresolved,
                         } => {
                             idx.by_expiry.insert((expires_at_ms, op_id), quota_root_ino);
                             if let Some(qr) = quota_root_ino {
                                 idx.by_quota_root.insert((qr, expires_at_ms, op_id));
+                            }
+                            if unresolved {
+                                idx.unresolved.insert((expires_at_ms, op_id));
                             }
                         }
                         PendingTrashIndexOp::Remove {
@@ -1788,6 +1834,31 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                             if let Some(qr) = quota_root_ino.or(prev_qr) {
                                 idx.by_quota_root.remove(&(qr, expires_at_ms, op_id));
                             }
+                            idx.unresolved.remove(&(expires_at_ms, op_id));
+                        }
+                        PendingTrashIndexOp::Reconcile {
+                            expires_at_ms,
+                            op_id,
+                            old_quota_root_ino,
+                            new_quota_root_ino,
+                        } => {
+                            if let Some(old_qr) = old_quota_root_ino {
+                                idx.by_quota_root.remove(&(old_qr, expires_at_ms, op_id));
+                            }
+                            if let Some(prev_qr) = idx
+                                .by_expiry
+                                .insert((expires_at_ms, op_id), new_quota_root_ino)
+                                .flatten()
+                            {
+                                idx.by_quota_root.remove(&(prev_qr, expires_at_ms, op_id));
+                            }
+                            if let Some(new_qr) = new_quota_root_ino {
+                                idx.by_quota_root.insert((new_qr, expires_at_ms, op_id));
+                            }
+                            idx.unresolved.remove(&(expires_at_ms, op_id));
+                        }
+                        PendingTrashIndexOp::ClearUnresolved { op_id } => {
+                            idx.unresolved.retain(|&(_, id)| id != op_id);
                         }
                     }
                 }
@@ -1916,14 +1987,17 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                     trash_idx.by_expiry.entry((rec.expires_at_ms, rec.op_id))
             {
                 let mut qroot = rec.quota_root_ino;
+                let mut unresolved = false;
                 if qroot.is_none() {
-                    if rec.inode_id.home_shard() == self.config.home_shard
-                        && let Ok(Some(attr)) = self.load_inode(kv, cfs, rec.inode_id).await
-                    {
-                        qroot = attr.quota_root_ino;
-                    }
-                    if qroot.is_none() {
-                        qroot = dir_qroots.get(&rec.original_parent).copied();
+                    if rec.inode_id.home_shard() == self.config.home_shard {
+                        if let Ok(Some(attr)) = self.load_inode(kv, cfs, rec.inode_id).await {
+                            qroot = attr.quota_root_ino;
+                        }
+                        if qroot.is_none() {
+                            qroot = dir_qroots.get(&rec.original_parent).copied();
+                        }
+                    } else {
+                        unresolved = true;
                     }
                 }
                 e.insert(qroot);
@@ -1932,6 +2006,19 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
                         .by_quota_root
                         .insert((qr, rec.expires_at_ms, rec.op_id));
                 }
+                if unresolved {
+                    trash_idx.unresolved.insert((rec.expires_at_ms, rec.op_id));
+                }
+            }
+        }
+        for (k, v) in kv
+            .scan_prefix(cfs.state_cf, PREFIX_TRASH_UNRESOLVED)
+            .await?
+        {
+            if k.len() == 11 && v.len() == 8 {
+                let op_id = u64::from_be_bytes(k[3..11].try_into().expect("8"));
+                let exp_ms = u64::from_be_bytes(v[0..8].try_into().expect("8"));
+                trash_idx.unresolved.insert((exp_ms, op_id));
             }
         }
         *self.trash_index.write() = trash_idx;

@@ -3185,6 +3185,7 @@ pub(crate) fn stage_trash_move<B: KvWriteBatch>(
     expires_at_ms: u64,
     quota_root_ino: Option<InodeId>,
     quota_bytes: u64,
+    unresolved_quota_root: bool,
 ) -> Result<TrashRecord> {
     let seq = counters.next_outbox_op_id;
     counters.next_outbox_op_id = counters.next_outbox_op_id.saturating_add(1);
@@ -3211,12 +3212,59 @@ pub(crate) fn stage_trash_move<B: KvWriteBatch>(
         &encode_trash_expiry_key(expires_at_ms, op_id),
         &idx_raw,
     );
+    if unresolved_quota_root {
+        batch.put(
+            cfs.state_cf,
+            &encode_u64_key3(b"HU/", op_id),
+            &expires_at_ms.to_be_bytes(),
+        );
+    }
     fsm.stage_trash_index_op(PendingTrashIndexOp::Insert {
         expires_at_ms,
         op_id,
         quota_root_ino,
+        unresolved: unresolved_quota_root,
     });
     Ok(rec)
+}
+
+/// Reconciles an unresolved remote-home `Trash Entry`'s authoritative `(quota_root_ino, quota_bytes)`.
+pub(crate) async fn apply_reconcile_trash_quota_root<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    op_id: u64,
+    quota_root_ino: Option<InodeId>,
+    quota_bytes: u64,
+) -> Result<Vec<u8>> {
+    batch.delete(cfs.state_cf, &encode_u64_key3(b"HU/", op_id));
+    let key = encode_u64_key(b"H/", op_id);
+    let Some(raw) = kv.get(cfs.state_cf, &key).await? else {
+        fsm.stage_trash_index_op(PendingTrashIndexOp::ClearUnresolved { op_id });
+        return Ok(Vec::new());
+    };
+    let mut rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
+    let old_quota_root_ino = rec.quota_root_ino;
+    rec.quota_root_ino = quota_root_ino;
+    rec.quota_bytes = quota_bytes;
+    let updated_raw = zulufs_common::encode_compact(&rec)?;
+    batch.put(cfs.state_cf, &key, &updated_raw);
+
+    let idx_val = TrashExpiryIndexVal { quota_root_ino };
+    let idx_raw = zulufs_common::encode_compact(&idx_val)?;
+    batch.put(
+        cfs.state_cf,
+        &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
+        &idx_raw,
+    );
+    fsm.stage_trash_index_op(PendingTrashIndexOp::Reconcile {
+        expires_at_ms: rec.expires_at_ms,
+        op_id: rec.op_id,
+        old_quota_root_ino,
+        new_quota_root_ino: quota_root_ino,
+    });
+    Ok(Vec::new())
 }
 
 /// Restores a trashed entry back into its original parent directory on the local shard (`R1 P1-3`).
@@ -3274,6 +3322,7 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
         &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
     );
     batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", rec.op_id));
+    batch.delete(cfs.state_cf, &encode_u64_key3(b"HU/", rec.op_id));
     fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
         expires_at_ms: rec.expires_at_ms,
         op_id: rec.op_id,
@@ -3293,7 +3342,9 @@ pub(crate) async fn apply_complete_cross_shard_trash_restore<K: KvEngine>(
 ) -> Result<Vec<u8>> {
     let key = encode_u64_key(b"H/", op_id);
     batch.delete(cfs.state_cf, &encode_u64_key3(b"HI/", op_id));
+    batch.delete(cfs.state_cf, &encode_u64_key3(b"HU/", op_id));
     let Some(raw) = kv.get(cfs.state_cf, &key).await? else {
+        fsm.stage_trash_index_op(PendingTrashIndexOp::ClearUnresolved { op_id });
         return Ok(Vec::new());
     };
     let rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
@@ -3357,6 +3408,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                 }
             } else {
                 batch.delete(cfs.state_cf, &encode_trash_expiry_key(exp_ms, op_id));
+                batch.delete(cfs.state_cf, &encode_u64_key3(b"HU/", op_id));
                 fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
                     expires_at_ms: exp_ms,
                     op_id,
@@ -3376,6 +3428,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
             cfs.state_cf,
             &encode_trash_expiry_key(rec.expires_at_ms, rec.op_id),
         );
+        batch.delete(cfs.state_cf, &encode_u64_key3(b"HU/", rec.op_id));
         fsm.stage_trash_index_op(PendingTrashIndexOp::Remove {
             expires_at_ms: rec.expires_at_ms,
             op_id: rec.op_id,

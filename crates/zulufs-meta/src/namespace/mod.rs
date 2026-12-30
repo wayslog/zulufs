@@ -1654,16 +1654,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await?
                 && entry.file_type != FileType::Directory
                 && entry.inode_id.home_shard() != self_shard
-                && let Ok(ga) = self
-                    .call_remote_shard::<_, GetattrResp>(
+                && let Ok(Ok(ga)) = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.call_remote_shard::<_, GetattrResp>(
                         entry.inode_id.home_shard(),
                         RpcOpCode::NsGetattr,
                         false,
                         &GetattrReq {
                             inode_id: entry.inode_id,
                         },
-                    )
-                    .await
+                    ),
+                )
+                .await
             {
                 resolved_for_inode = Some(entry.inode_id);
                 resolved_quota_root_ino = ga.attr.quota_root_ino;
@@ -4503,31 +4505,41 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
         let mut fenced_inodes: Vec<FencedInodeNotice> = Vec::new();
         if !coalesced_sizes.is_empty() || cb_changed {
-            match self
-                .propose_quota_aware(NamespaceCmd::ReportSessionState {
+            const HEARTBEAT_PRIMARY_QUOTA_BUDGET: Duration = Duration::from_millis(400);
+            const HEARTBEAT_TOTAL_QUOTA_BUDGET: Duration = Duration::from_millis(550);
+            const HEARTBEAT_FALLBACK_ROOT_BUDGET: Duration = Duration::from_millis(120);
+            let hb_start = Instant::now();
+            let primary_deadline = hb_start + HEARTBEAT_PRIMARY_QUOTA_BUDGET;
+            let total_deadline = hb_start + HEARTBEAT_TOTAL_QUOTA_BUDGET;
+
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(primary_deadline),
+                self.propose_quota_aware(NamespaceCmd::ReportSessionState {
                     session_id: req.session_id,
                     callback_endpoint: req.callback_endpoint.clone(),
                     reported_sizes: coalesced_sizes.clone(),
                     skip_over_quota: false,
-                })
-                .await
+                }),
+            )
+            .await
             {
-                Ok(raw) => {
+                Ok(Ok(raw)) => {
                     if !raw.is_empty() {
                         fenced_inodes = zulufs_common::decode_compact(&raw)?;
                     }
                 }
-                Err(e @ ZulufsError::ClientLeaseExpired { .. }) => return Err(e),
-                Err(e) if self.is_local_not_leader(&e) => return Err(e),
-                Err(_) => {
+                Ok(Err(e @ ZulufsError::ClientLeaseExpired { .. })) => return Err(e),
+                Ok(Err(e)) if self.is_local_not_leader(&e) => return Err(e),
+                Ok(Err(_)) | Err(_) => {
                     // Genuine `EDQUOT` or remote quota-root shard unavailability on one or more
                     // dirty open files must NEVER kill the compute node's `ClientSessionLease` on
                     // a healthy shard (which would drop healthy files and `flock` locks across the
                     // entire node!). Order multi-inode reports by progressive delta ascending,
-                    // opportunistically pre-fetch fitting grants/trash headroom per quota root,
-                    // and commit `skip_over_quota: true` so `callback_endpoint` and within-quota
-                    // sizes persist while over-quota/ungranted files stay at committed `attr.size`
-                    // (`0` overdraft) with `crashed_writer_pending_trim = true`.
+                    // opportunistically pre-fetch fitting grants/trash headroom per quota root
+                    // within strict heartbeat deadlines, and commit `skip_over_quota: true` so
+                    // `callback_endpoint` and within-quota sizes persist while over-quota/ungranted
+                    // files stay at committed `attr.size` (`0` overdraft) with
+                    // `crashed_writer_pending_trim = true`.
                     let mut fallback_sizes = coalesced_sizes;
                     if fallback_sizes.len() > 1 {
                         let self_shard = self.fsm.config().home_shard;
@@ -4536,12 +4548,30 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         fallback_sizes.sort_by_key(|r| (r.inode_id.as_raw(), r.size));
                         let mut sim_base: HashMap<InodeId, (u64, u32, Option<InodeId>)> =
                             HashMap::new();
+                        let mut owns_writer_cache: HashMap<InodeId, bool> = HashMap::new();
                         let mut annotated: Vec<(
                             u64,
                             Option<InodeId>,
                             zulufs_common::ReportedInodeSize,
                         )> = Vec::with_capacity(fallback_sizes.len());
                         for rep in fallback_sizes {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                owns_writer_cache.entry(rep.inode_id)
+                            {
+                                let owns = self
+                                    .fsm
+                                    .load_open_state(self.kv.as_ref(), self.cfs, rep.inode_id)
+                                    .await
+                                    .is_ok_and(|st| {
+                                        st.writer_handles
+                                            .get(&req.session_id)
+                                            .is_some_and(|h| !h.is_empty())
+                                    });
+                                e.insert(owns);
+                            }
+                            if !*owns_writer_cache.get(&rep.inode_id).unwrap_or(&false) {
+                                continue;
+                            }
                             if let std::collections::hash_map::Entry::Vacant(e) =
                                 sim_base.entry(rep.inode_id)
                                 && let Some(attr) = self
@@ -4583,15 +4613,32 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             skip_over_quota: true,
                         };
                         for (qr, deltas) in deltas_by_root {
+                            let Some(rem_total) =
+                                total_deadline.checked_duration_since(Instant::now())
+                            else {
+                                break;
+                            };
+                            let root_deadline =
+                                Instant::now() + rem_total.min(HEARTBEAT_FALLBACK_ROOT_BUDGET);
                             let mut cum = 0u64;
                             for d in deltas {
+                                let Some(rem_root) =
+                                    root_deadline.checked_duration_since(Instant::now())
+                                else {
+                                    break;
+                                };
                                 cum = cum.saturating_add(d);
                                 if qr.home_shard() != self_shard {
-                                    if self
-                                        .acquire_remote_quota_grant(qr, cum, 0, 0, &probe_cmd)
-                                        .await
-                                        .is_err()
-                                    {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            rem_root,
+                                            self.acquire_remote_quota_grant(
+                                                qr, cum, 0, 0, &probe_cmd,
+                                            ),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
                                         break;
                                     }
                                 } else {
@@ -4606,9 +4653,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                             if q.used_bytes.saturating_add(cum) <= q.max_bytes {
                                                 true
                                             } else {
-                                                self.reclaim_home_quota_headroom(qr, cum, 0)
-                                                    .await
-                                                    .unwrap_or(false)
+                                                let Some(rem_h) = root_deadline
+                                                    .checked_duration_since(Instant::now())
+                                                else {
+                                                    break;
+                                                };
+                                                matches!(
+                                                    tokio::time::timeout(
+                                                        rem_h,
+                                                        self.reclaim_home_quota_headroom(
+                                                            qr, cum, 0,
+                                                        ),
+                                                    )
+                                                    .await,
+                                                    Ok(Ok(true))
+                                                )
                                             }
                                         }
                                         Ok(_) => true,
@@ -7226,6 +7285,143 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok((total_b, total_i, total_flushed_outbox))
     }
 
+    async fn reconcile_unresolved_trash_quota_roots(&self, max_items: usize) {
+        if !self.is_leader() || max_items == 0 {
+            return;
+        }
+        let self_shard = self.fsm.config().home_shard;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut unreachable_shards = HashSet::new();
+        let mut cursor: Option<(u64, u64)> = None;
+        let mut reconciled = 0usize;
+        let mut inspected = 0usize;
+        let mut lost_leadership = false;
+        while reconciled < max_items && inspected < 4096 && !lost_leadership {
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                break;
+            }
+            let page = self.fsm.unresolved_trash_entries_after(cursor, 128);
+            if page.is_empty() {
+                break;
+            }
+            let fetched_len = page.len();
+            for (exp_ms, op_id) in page {
+                cursor = Some((exp_ms, op_id));
+                if reconciled >= max_items || inspected >= 4096 {
+                    break;
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                inspected += 1;
+                let raw = match self
+                    .kv
+                    .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
+                    .await
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => {
+                        // Record was already purged or restored; clear the stale unresolved marker.
+                        match self
+                            .propose_internal(NamespaceCmd::ReconcileTrashQuotaRoot {
+                                op_id,
+                                quota_root_ino: None,
+                                quota_bytes: 0,
+                            })
+                            .await
+                        {
+                            Ok(_) => reconciled += 1,
+                            Err(e) if self.is_local_not_leader(&e) => {
+                                lost_leadership = true;
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                let Ok(rec) = schema::decode_persisted_trash_record(&raw) else {
+                    continue;
+                };
+                let home_shard = rec.inode_id.home_shard();
+                let resolved = if home_shard == self_shard {
+                    match self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+                        .await
+                    {
+                        Ok(Some(attr)) => Some((
+                            attr.quota_root_ino,
+                            if attr.file_type == FileType::Regular {
+                                attr.size
+                            } else {
+                                0
+                            },
+                        )),
+                        Ok(None) => Some((None, 0)),
+                        Err(_) => None,
+                    }
+                } else if unreachable_shards.contains(&home_shard) {
+                    None
+                } else {
+                    let rpc_budget = remaining.min(Duration::from_millis(250));
+                    match tokio::time::timeout(
+                        rpc_budget,
+                        self.call_remote_shard::<_, GetattrResp>(
+                            home_shard,
+                            RpcOpCode::NsGetattr,
+                            false,
+                            &GetattrReq {
+                                inode_id: rec.inode_id,
+                            },
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(ga)) => Some((
+                            ga.attr.quota_root_ino,
+                            if ga.attr.file_type == FileType::Regular {
+                                ga.attr.size
+                            } else {
+                                0
+                            },
+                        )),
+                        Ok(Err(ZulufsError::EntryNotFound(ref msg)))
+                            if !Self::is_shard_routing_not_found(msg) =>
+                        {
+                            Some((None, 0))
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            unreachable_shards.insert(home_shard);
+                            None
+                        }
+                    }
+                };
+                if let Some((quota_root_ino, quota_bytes)) = resolved {
+                    match self
+                        .propose_internal(NamespaceCmd::ReconcileTrashQuotaRoot {
+                            op_id,
+                            quota_root_ino,
+                            quota_bytes,
+                        })
+                        .await
+                    {
+                        Ok(_) => reconciled += 1,
+                        Err(e) if self.is_local_not_leader(&e) => {
+                            lost_leadership = true;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if fetched_len < 128 {
+                break;
+            }
+        }
+    }
+
     /// Lists `Trash Entry` summaries belonging to `req.quota_root_ino` in FIFO expiration order (`0x033C`),
     /// bounded to `<= MAX_QUOTA_TRASH_PAGE_LIMIT` (`2,048`) items per page with `(expires_at_ms, op_id)` cursor.
     pub async fn list_quota_trash(
@@ -7233,6 +7429,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::ListQuotaTrashReq,
     ) -> zulufs_common::Result<zulufs_common::ListQuotaTrashResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.reconcile_unresolved_trash_quota_roots(128).await;
         let self_shard = self.fsm.config().home_shard;
         let cap = req
             .limit
@@ -10337,6 +10534,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if !self.is_leader() {
             return Ok(0);
         }
+        self.reconcile_unresolved_trash_quota_roots(128).await;
         let now_ms = now_wall_ms();
         let mut swept = 0usize;
         let mut expired_splits = 0usize;

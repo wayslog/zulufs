@@ -2667,3 +2667,169 @@ async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_pre
     client.shutdown();
     cluster.shutdown().await;
 }
+
+/// Regression test for Cycle 17 (`PRRT_kwDOWc4Yj87KgpeT`):
+/// When a client spans multiple Namespace Groups (`Shard 0` + `Shard 1`) and `Shard 0` (the remote
+/// quota root) blackholes TCP connections without replying, `Shard 1`'s `session_heartbeat_v2` must
+/// bound remote grant probes inside the client's `800 ms` multi-shard heartbeat deadline so
+/// `Shard 1`'s local write lease and exclusive `flock` stay healthy past `2.5 s`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_lease() {
+    use zulufs_common::{
+        FlockMode, HomeShardId, InodeId, PlacementRegisterShardReq, PreShardDirReq, SetDirQuotaReq,
+        ZulufsError,
+    };
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(750, 0, Duration::from_secs(3_600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = cluster.meta.namespace_shard(HomeShardId(1)).unwrap();
+
+    let mut cfg_a = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg_a.heartbeat_interval = Duration::from_millis(100);
+    let mut cfg_b = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg_b.heartbeat_interval = Duration::from_millis(100);
+
+    let client_a = ZulufsClient::connect(cfg_a)
+        .await
+        .expect("connect client_a");
+    let client_b = ZulufsClient::connect(cfg_b)
+        .await
+        .expect("connect client_b");
+
+    // Pre-shard `remote_q` across Shard 0 & Shard 1 with a 96 KiB quota.
+    let remote_q = client_a
+        .mkdir(InodeId::ROOT, "c17_bh_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: remote_q,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: remote_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+
+    // Open one file on Shard 0 and one healthy file + exclusive flock on Shard 1 so `client_a`
+    // spans BOTH shards (`target_shards.len() == 2`, engaging the 800 ms per-shard timeout).
+    let s0_anchor_name = find_name_for_upper_half("c17_s0_anc", false, 0);
+    let (_fh_s0_anc, _s0_anc_attr) = client_a
+        .create(remote_q, &s0_anchor_name, 0o644, None)
+        .await
+        .unwrap();
+
+    let ok_dir = client_a
+        .mkdir(InodeId::ROOT, "c17_ok_s1", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: ok_dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let ok_name = find_name_for_upper_half("c17_ok_f", true, 0);
+    let (fh_ok, ok_attr) = client_a
+        .create(ok_dir, &ok_name, 0o644, None)
+        .await
+        .unwrap();
+    assert_eq!(ok_attr.inode_id.home_shard(), HomeShardId(1));
+    client_a
+        .flock(ok_attr.inode_id, 777, FlockMode::Exclusive, true)
+        .await
+        .unwrap();
+
+    // Create `f_q` on Shard 1 under `remote_q` and write 72 KiB (<= 96 KiB grant) while Shard 0 is
+    // still healthy so chunk 0 allocates without risking an early 100 ms heartbeat fencing `fh_q`.
+    let q_name = find_name_for_upper_half("c17_q_f", true, 0);
+    let (fh_q, q_attr) = client_a
+        .create(remote_q, &q_name, 0o644, None)
+        .await
+        .unwrap();
+    assert_eq!(q_attr.inode_id.home_shard(), HomeShardId(1));
+    assert_eq!(q_attr.quota_root_ino, Some(remote_q));
+    client_a
+        .pwrite(&fh_q, 0, &vec![0xAB; 72 * 1024])
+        .await
+        .unwrap();
+
+    // Blackhole Shard 0: accept TCP connections and hold them open silently without replying.
+    let blackhole_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap().to_string();
+    let blackhole_accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blackhole_accepted_task = Arc::clone(&blackhole_accepted);
+    let blackhole_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            blackhole_accepted_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            held.push(sock);
+        }
+    });
+    let orig_meta_ep = cluster.meta.endpoint().as_str().to_owned();
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![blackhole_addr],
+        })
+        .await
+        .unwrap();
+
+    // Extend `fh_q` to 128 KiB (> 96 KiB grant) AFTER blackholing Shard 0 so the next Shard 1
+    // heartbeat attempts a remote quota-grant RPC directly against the blackhole.
+    client_a
+        .pwrite(&fh_q, 72 * 1024, &vec![0xCD; 56 * 1024])
+        .await
+        .unwrap();
+
+    // Actively sweep Shard 1 sessions across 3.0 s (4x the 750 ms session_grace_ms): Shard 1
+    // heartbeats MUST stay bounded under 800 ms and keep client_a's lease + flock alive!
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = s1.sweep_expired_sessions_once().await.unwrap();
+    }
+
+    assert!(
+        blackhole_accepted.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "Shard 1 heartbeat must have actually attempted RPC against the blackholed Shard 0"
+    );
+    assert!(
+        client_a.session().is_quota_fenced(q_attr.inode_id),
+        "over-quota file under blackholed remote root must be fenced while healthy Shard 1 files survive"
+    );
+    assert!(
+        client_a.session().is_locally_writable_for(HomeShardId(1)),
+        "healthy Shard 1 local write lease must stay alive while remote quota root Shard 0 is blackholed"
+    );
+    client_a.pwrite(&fh_ok, 0, &vec![0x55; 4096]).await.expect(
+        "healthy Shard 1 write must not fail with ClientLeaseExpired during Shard 0 blackhole",
+    );
+    let flock_err = client_b
+        .flock(ok_attr.inode_id, 888, FlockMode::Exclusive, true)
+        .await
+        .expect_err("Shard 1 exclusive flock must survive Shard 0 blackhole");
+    assert!(matches!(flock_err, ZulufsError::LockConflict(_)));
+
+    cluster
+        .meta
+        .placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![orig_meta_ep],
+        })
+        .await
+        .unwrap();
+    blackhole_task.abort();
+    client_a.shutdown();
+    client_b.shutdown();
+    cluster.shutdown().await;
+}

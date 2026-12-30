@@ -386,7 +386,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
             None
         };
         let resolved_matches = resolved_for_inode == Some(entry.inode_id);
-        let (qroot, qbytes) = if let Some(ref a) = local_attr {
+        let (qroot, qbytes, unresolved_quota_root) = if let Some(ref a) = local_attr {
             (
                 a.quota_root_ino,
                 if a.file_type == FileType::Regular {
@@ -394,11 +394,14 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
                 } else {
                     0
                 },
+                false,
             )
+        } else if entry.inode_id.home_shard() == fsm.config().home_shard {
+            (None, 0, false)
         } else if resolved_matches && let Some(bytes) = resolved_quota_bytes {
-            (resolved_quota_root_ino, bytes)
+            (resolved_quota_root_ino, bytes, false)
         } else {
-            (parent_dm.quota_root_ino, 0)
+            (None, 0, true)
         };
         let mut counters = fsm.load_counters(kv, cfs).await?;
         let expires_at_ms = ts_ms.saturating_add(trash_retention_ms);
@@ -413,6 +416,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
             expires_at_ms,
             qroot,
             qbytes,
+            unresolved_quota_root,
         )?;
         fsm.stage_counters(cfs, batch, &counters)?;
         return Ok(Vec::new());
@@ -2116,6 +2120,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             let mut quota_cache = QuotaBatchCache::default();
             let mut inode_cache: std::collections::HashMap<InodeId, Option<InodeAttr>> =
                 std::collections::HashMap::new();
+            let mut open_cache: std::collections::HashMap<InodeId, InodeOpenState> =
+                std::collections::HashMap::new();
             let mut qr_cache: std::collections::HashMap<InodeId, u64> =
                 std::collections::HashMap::new();
             let mut any_updated = false;
@@ -2133,6 +2139,19 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 }
             };
             for rep in reported_sizes {
+                if let std::collections::hash_map::Entry::Vacant(e) = open_cache.entry(rep.inode_id)
+                {
+                    let loaded = fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                    e.insert(loaded);
+                }
+                let owns_writer = open_cache.get(&rep.inode_id).is_some_and(|st| {
+                    st.writer_handles
+                        .get(&session_id)
+                        .is_some_and(|h| !h.is_empty())
+                });
+                if !owns_writer {
+                    continue;
+                }
                 if let std::collections::hash_map::Entry::Vacant(e) =
                     inode_cache.entry(rep.inode_id)
                 {
@@ -2171,12 +2190,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 attr.mtime_ns = now_ns;
                                 fsm.stage_inode(cfs, batch, attr)?;
                                 any_updated = true;
-                                let mut open_st =
-                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                let open_st = open_cache.get_mut(&rep.inode_id).expect("inserted");
                                 if open_st.crashed_writer_pending_trim {
                                     if reserved_bytes_fully_charged(attr) {
                                         open_st.crashed_writer_pending_trim = false;
-                                        fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                        fsm.stage_open_state(cfs, batch, rep.inode_id, open_st)?;
                                         fenced_inodes.retain(|n| n.inode_id != rep.inode_id);
                                     } else {
                                         upsert_fence_notice(
@@ -2188,13 +2206,12 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 }
                             }
                             Err(ZulufsError::QuotaExceeded(_)) if skip_over_quota => {
-                                let mut open_st =
-                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                let open_st = open_cache.get_mut(&rep.inode_id).expect("inserted");
                                 if open_st.total_writer_handles() > 0
                                     && !open_st.crashed_writer_pending_trim
                                 {
                                     open_st.crashed_writer_pending_trim = true;
-                                    fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                    fsm.stage_open_state(cfs, batch, rep.inode_id, open_st)?;
                                 }
                                 upsert_fence_notice(
                                     &mut fenced_inodes,
@@ -2203,13 +2220,12 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 );
                             }
                             Err(ZulufsError::InvalidArgument(_)) if skip_over_quota => {
-                                let mut open_st =
-                                    fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                                let open_st = open_cache.get_mut(&rep.inode_id).expect("inserted");
                                 if open_st.total_writer_handles() > 0
                                     && !open_st.crashed_writer_pending_trim
                                 {
                                     open_st.crashed_writer_pending_trim = true;
-                                    fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                    fsm.stage_open_state(cfs, batch, rep.inode_id, open_st)?;
                                 }
                                 upsert_fence_notice(
                                     &mut fenced_inodes,
@@ -2220,11 +2236,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             Err(e) => return Err(e),
                         }
                     } else {
-                        let mut open_st = fsm.load_open_state(kv, cfs, rep.inode_id).await?;
+                        let open_st = open_cache.get_mut(&rep.inode_id).expect("inserted");
                         if open_st.crashed_writer_pending_trim {
                             if reserved_bytes_fully_charged(attr) {
                                 open_st.crashed_writer_pending_trim = false;
-                                fsm.stage_open_state(cfs, batch, rep.inode_id, &open_st)?;
+                                fsm.stage_open_state(cfs, batch, rep.inode_id, open_st)?;
                                 fenced_inodes.retain(|n| n.inode_id != rep.inode_id);
                             } else {
                                 upsert_fence_notice(

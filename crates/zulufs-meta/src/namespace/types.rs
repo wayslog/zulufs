@@ -73,6 +73,8 @@ pub const PREFIX_TRASH_EXPIRY: &[u8] = b"HE/";
 pub const PREFIX_TRASH_RESTORE_INTENT: &[u8] = b"HI/";
 /// Persisted cross-shard `RestoreTrashDentry` idempotency markers (`b"HR/{trash_shard_be2}{op_id_be8}"`).
 pub const PREFIX_TRASH_RESTORE_DEDUP: &[u8] = b"HR/";
+/// Persisted unresolved remote-home `Trash Entry` quota-root obligations (`b"HU/{op_id_be8}"`).
+pub const PREFIX_TRASH_UNRESOLVED: &[u8] = b"HU/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
 
@@ -720,5 +722,11 @@ pub enum NamespaceCmd {
         intent_id: u64,
         new_expires_at_ms: u64,
         locked_dirs: Option<Vec<InodeId>>,
+    },
+    /// Reconciles an unresolved remote-home `Trash Entry`'s authoritative `(quota_root_ino, quota_bytes)`.
+    ReconcileTrashQuotaRoot {
+        op_id: u64,
+        quota_root_ino: Option<InodeId>,
+        quota_bytes: u64,
     },
 }

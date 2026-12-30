@@ -13245,14 +13245,56 @@ async fn seal_and_atomic_rename_remote_home_pre_close_guards_unlink_binding_pres
         .find(|r| r.inode_id == swapped_actual.inode_id)
         .expect("swapped_remote.bin must be in Shard 0 trash");
     assert_eq!(
-        rec_b.quota_root_ino,
-        Some(qdir_a),
-        "mismatched resolved_for_inode must fall back to parent_dm.quota_root_ino"
+        rec_b.quota_root_ino, None,
+        "mismatched resolved_for_inode must leave quota_root_ino unresolved rather than guessing parent_dm.quota_root_ino"
     );
     assert_eq!(
         rec_b.quota_bytes, 0,
-        "mismatched resolved_for_inode must fall back to 0 quota_bytes instead of stale 888_888"
+        "mismatched resolved_for_inode must leave quota_bytes at 0 instead of stale 888_888"
     );
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &zulufs_meta::namespace::types::encode_u64_key3(b"HU/", rec_b.op_id,),
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "mismatched remote unlink must persist durable b\"HU/\" reconciliation marker"
+    );
+    let qtrash_a = s0
+        .list_quota_trash(zulufs_common::ListQuotaTrashReq {
+            quota_root_ino: qdir_a,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    let qt_b = qtrash_a
+        .iter()
+        .find(|i| i.inode_id == swapped_actual.inode_id)
+        .expect("list_quota_trash(qdir_a) must reconcile and discover swapped_actual");
+    assert_eq!(qt_b.quota_bytes, 128);
+    assert!(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &zulufs_meta::namespace::types::encode_u64_key3(b"HU/", rec_b.op_id,),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "b\"HU/\" marker must be deleted once reconciled"
+    );
+    let trash_after_rec = s0.list_trash().await.unwrap().items;
+    let rec_b_after = trash_after_rec
+        .iter()
+        .find(|r| r.inode_id == swapped_actual.inode_id)
+        .unwrap();
+    assert_eq!(rec_b_after.quota_root_ino, Some(qdir_a));
+    assert_eq!(rec_b_after.quota_bytes, 128);
 
     // --- 3) Local `apply_restore_trash` updates `original_parent` `mtime_ns`/`ctime_ns` ---
     let pre_restore_parent = s0
@@ -31113,5 +31155,382 @@ async fn cycle16_atomic_chunk_reservation_quota_blocks_multifile_burst_and_relea
     );
 
     cb_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Regression test for Cycle 17 (`PRRT_kwDOWc4Yj87KgpeP` + `PRRT_kwDOWc4Yj87Kgq5u`):
+/// - Part A: When a directory split moves a file's dentry off its home shard and its parent later
+///   receives a child quota `q_b`, unlinking while the inode's home shard is unreachable persists
+///   a durable `b"HU/{op_id}"` unresolved obligation instead of guessing `q_b`, survives FSM
+///   reload, stays absent from `list_quota_trash(q_b)`, and once connectivity returns is
+///   reconciled to `q_a` and FIFO-evicted on quota pressure.
+/// - Part B: An attacker session sending `session_heartbeat_v2` with oversized/dirty sizes for a
+///   victim's open inode/truncate_seq MUST NOT mutate `crashed_writer_pending_trim`, `attr.size`,
+///   or emit `FencedInodeNotice`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle17_unresolved_trash_quota_reconciliation_and_heartbeat_writer_ownership_guard() {
+    use zulufs_common::{
+        CloseFileReq, CommitWriteBarrierReq, CreateReq, GetDirQuotaReq, GetattrReq, HomeShardId,
+        InodeId, ListQuotaTrashReq, MkdirReq, PlacementRegisterShardReq, PreShardDirReq, RenameReq,
+        ReportedInodeSize, ReserveChunksReq, SessionHeartbeatReq, SetDirQuotaReq, UnlinkReq,
+    };
+    use zulufs_meta::namespace::types::{InodeOpenState, encode_ino_key, encode_u64_key3};
+    use zulufs_meta::raft_adaptor::GroupFsm;
+
+    // --- Part A (`PRRT_kwDOWc4Yj87KgpeP`) ---
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let q_a = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c17_qa".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_a,
+        max_bytes: 8_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let sub = s0
+        .mkdir(MkdirReq {
+            parent: q_a,
+            name: "sub".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // Pre-shard empty `sub` across Shard 0 & Shard 1 first so upper-half dentries live on Shard 1.
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sub,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    // Create `f` on Shard 0 (inherits `q_a`) and rename its upper-half dentry into `sub`'s Shard 1
+    // partition while its inode stays homed on Shard 0 with `quota_root_ino == Some(q_a)`.
+    let f_name = find_name_for_half("c17_inh", true, 0);
+    let f_attr = s0
+        .create(CreateReq {
+            parent: q_a,
+            name: f_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1700,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_attr.inode_id.home_shard(), HomeShardId(0));
+    assert_eq!(f_attr.quota_root_ino, Some(q_a));
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_attr.inode_id,
+        session_id: 1700,
+        min_size: 5_000,
+        observed_truncate_seq: f_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: f_attr.inode_id,
+        session_id: 1700,
+        handle_id: 1,
+        write: true,
+        final_size: Some(5_000),
+        observed_truncate_seq: f_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: q_a,
+        src_name: f_name.clone(),
+        dst_parent: sub,
+        dst_name: f_name.clone(),
+    })
+    .await
+    .unwrap();
+    // Assign a separate quota `q_b` to `sub` (`f_attr` keeps inherited `q_a`).
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: sub,
+        max_bytes: 50_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // Temporarily break Shard 0's placement route so `s1.unlink` cannot reach `NsGetattr`.
+    let orig_ep = srv.endpoint().as_str().to_owned();
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec!["127.0.0.1:1".to_owned()],
+        })
+        .await
+        .unwrap();
+
+    s1.unlink(UnlinkReq {
+        parent: sub,
+        name: f_name,
+    })
+    .await
+    .expect("unlink with unreachable home shard must succeed using durable b\"HU/\" marker");
+
+    let trash_s1 = s1.list_trash().await.unwrap().items;
+    let rec = trash_s1
+        .iter()
+        .find(|r| r.inode_id == f_attr.inode_id)
+        .expect("unlinked file must be in Shard 1 trash");
+    assert_eq!(rec.quota_root_ino, None);
+    assert_eq!(rec.quota_bytes, 0);
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", rec.op_id))
+            .await
+            .unwrap()
+            .is_some(),
+        "b\"HU/{}\" must be persisted when remote NsGetattr fails",
+        rec.op_id
+    );
+
+    // Reload Shard 1 FSM from KV and confirm `b"HU/"` survives and `q_b` never sees `f`.
+    s1.fsm()
+        .reload_from_kv(s1.kv().as_ref(), s1.cfs())
+        .await
+        .unwrap();
+    assert!(
+        s1.list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: sub,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .all(|i| i.inode_id != f_attr.inode_id),
+        "unresolved trash entry must NOT be indexed under parent quota q_b"
+    );
+
+    // Restore Shard 0 route; writing 5_000 B into `q_a` must reconcile `b"HU/"` to `q_a`,
+    // FIFO-evict `f`, and succeed without EDQUOT!
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![orig_ep],
+        })
+        .await
+        .unwrap();
+    let new_f = s0
+        .create(CreateReq {
+            parent: q_a,
+            name: "new_5k.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1700,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: new_f.inode_id,
+        session_id: 1700,
+        min_size: 5_000,
+        observed_truncate_seq: new_f.truncate_seq,
+    })
+    .await
+    .expect("write into q_a must reconcile unresolved trash on Shard 1 and FIFO-evict f");
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", rec.op_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "b\"HU/{}\" must be cleared after reconciliation",
+        rec.op_id
+    );
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_a })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        5_000
+    );
+
+    // --- Part B (`PRRT_kwDOWc4Yj87Kgq5u`) ---
+    let q_b_sec = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c17_qb_sec".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let mib = 1024u64 * 1024;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_b_sec,
+        max_bytes: 256 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let victim = s0
+        .create(CreateReq {
+            parent: q_b_sec,
+            name: "victim.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1701,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: victim.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+
+    // Establish an active session lease for attacker session 1702 on its own file.
+    let _atk_own = s0
+        .create(CreateReq {
+            parent: q_b_sec,
+            name: "atk_own.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1702,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+
+    // Attacker session 1702 sends oversized, small dirty, and over-quota reports for victim inode.
+    let atk_resp = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1702,
+            heartbeat_seq: 1,
+            callback_endpoint: None,
+            reported_sizes: vec![
+                ReportedInodeSize {
+                    inode_id: victim.inode_id,
+                    size: i64::MAX as u64 + 100,
+                    observed_truncate_seq: victim.truncate_seq,
+                },
+                ReportedInodeSize {
+                    inode_id: victim.inode_id,
+                    size: 4_096,
+                    observed_truncate_seq: victim.truncate_seq,
+                },
+                ReportedInodeSize {
+                    inode_id: victim.inode_id,
+                    size: 500 * mib,
+                    observed_truncate_seq: victim.truncate_seq,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(
+        atk_resp.fenced_inodes.is_empty(),
+        "non-owning session must not emit FencedInodeNotice for victim inode"
+    );
+    let victim_open: InodeOpenState = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key(b"O/", victim.inode_id))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !victim_open.crashed_writer_pending_trim,
+        "non-owning session heartbeat must NOT fence victim inode"
+    );
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: victim.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        0,
+        "non-owning session heartbeat must NOT mutate victim attr.size"
+    );
+
+    // Victim session 1701 can still reserve chunk 1 and commit its own dirty heartbeat unfenced.
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: victim.inode_id,
+        target_chunk_idx: 1,
+        sparse: false,
+    })
+    .await
+    .expect("victim must remain unfenced after attacker heartbeat");
+    let vic_hb = s0
+        .session_heartbeat_v2(SessionHeartbeatReq {
+            session_id: 1701,
+            heartbeat_seq: 1,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: victim.inode_id,
+                size: 8_192,
+                observed_truncate_seq: victim.truncate_seq,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(vic_hb.fenced_inodes.is_empty());
+    assert_eq!(
+        s0.getattr(GetattrReq {
+            inode_id: victim.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        8_192
+    );
+
     srv.shutdown().await;
 }
