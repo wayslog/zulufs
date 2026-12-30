@@ -144,12 +144,13 @@ impl PlacementExtState {
         }
     }
 
-    /// Returns `true` if `target_id` currently has an unconfirmed retirement barrier requiring
-    /// target-wide lease renewal withholding (`withhold_lease && !confirmed`).
-    pub fn has_unconfirmed_retirement(&self, target_id: TargetId) -> bool {
+    /// Returns `true` if `target_id` currently has a retirement barrier requiring target-wide
+    /// lease renewal withholding (`f.withhold_lease`), including after `confirmed = true` until
+    /// `PromoteTailLearner` commits and removes the record (or detach/eviction clears it).
+    pub fn has_lease_withholding_retirement(&self, target_id: TargetId) -> bool {
         self.fenced_retiring_members
             .values()
-            .any(|f| f.target_id == target_id && f.withhold_lease && !f.confirmed)
+            .any(|f| f.target_id == target_id && f.withhold_lease)
     }
 
     /// Verifies whether `target_id` at `boot_instance_id` has an active quorum-committed retirement

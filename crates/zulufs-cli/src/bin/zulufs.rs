@@ -479,7 +479,7 @@ async fn main() -> ExitCode {
                     target_id: TargetId(target_id),
                     host_id: HostId(host_id),
                     rack_id: RackId(rack_id),
-                    endpoint,
+                    endpoint: endpoint.trim().to_owned(),
                 };
                 let res =
                     match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
@@ -513,7 +513,7 @@ async fn main() -> ExitCode {
                             TargetId(target_id),
                             HostId(host_id),
                             RackId(rack_id),
-                            &endpoint,
+                            endpoint.trim(),
                         );
                         println!("{tok}");
                         ExitCode::SUCCESS
@@ -542,7 +542,7 @@ async fn main() -> ExitCode {
                             TargetId(target_id),
                             HostId(host_id),
                             RackId(rack_id),
-                            &endpoint,
+                            endpoint.trim(),
                         );
                         println!("{tok}");
                         ExitCode::SUCCESS

@@ -224,14 +224,15 @@ async fn main() -> ExitCode {
             } else {
                 None
             };
-            if std::env::var("ZULUFS_ADMIN_AUTH_TOKEN")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                eprintln!(
-                    "zulufs-storage serve scrub token error: storage daemons refuse raw shared ZULUFS_ADMIN_AUTH_TOKEN secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token' and pass --scrub-token-file or ZULUFS_SCRUB_AUTH_TOKEN"
-                );
-                return ExitCode::FAILURE;
+            for forbidden_env in ["ZULUFS_ADMIN_AUTH_TOKEN", "ZULUFS_BREAK_GLASS_TOKEN"] {
+                if std::env::var_os(forbidden_env)
+                    .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+                {
+                    eprintln!(
+                        "zulufs-storage serve scrub token error: storage daemons refuse raw shared {forbidden_env} secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token' and pass --scrub-token-file or ZULUFS_SCRUB_AUTH_TOKEN"
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
             let explicit_scrub_key = match load_optional_target_scrub_key_from_file_or_env(
                 args.scrub_token_file.as_deref(),
@@ -243,6 +244,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let listen_addr = args.listen.trim().to_owned();
             let (mut cfg, rack_id) = match build_storage_serve_config(
                 &args.data_dir,
                 TargetId(args.target_id),
@@ -264,7 +266,7 @@ async fn main() -> ExitCode {
                     TargetId(args.target_id),
                     HostId(args.host_id),
                     eff_rack,
-                    &args.listen,
+                    &listen_addr,
                 );
                 ephemeral_secret.fill(0);
                 NodeAuthCredential::TargetScoped(derived)
@@ -276,7 +278,7 @@ async fn main() -> ExitCode {
                     TargetId(args.target_id),
                     HostId(args.host_id),
                     eff_rack,
-                    &args.listen,
+                    &listen_addr,
                 );
                 ephemeral_admin.fill(0);
                 derived
@@ -312,7 +314,7 @@ async fn main() -> ExitCode {
             let srv_cfg = StorageRpcServerConfig {
                 target_id: TargetId(args.target_id),
                 host_id: HostId(args.host_id),
-                bind_addr: args.listen,
+                bind_addr: listen_addr,
                 meta_endpoints: args.meta_addrs.into_iter().map(EndpointAddr).collect(),
                 boot_instance_id: boot_id,
                 heartbeat_interval: Duration::from_millis(500),

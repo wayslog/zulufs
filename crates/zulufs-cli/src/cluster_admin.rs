@@ -618,6 +618,12 @@ pub async fn run_target_scrub_with_auth(
         .targets
         .get(&target_id)
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("unknown target {target_id:?}")))?;
+    if tinfo.target_id != target_id {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "ChainTable target metadata mismatch: requested {target_id:?}, got {:?}",
+            tinfo.target_id
+        )));
+    }
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
     let rpc_timeout = if timeout_secs == 0 {
         Duration::from_secs(86_400 * 365)
@@ -662,7 +668,14 @@ pub async fn run_target_scrub_with_auth(
         0,
     );
     let raw = transport.call_rpc(&ep, hdr, sealed).await?;
-    zulufs_common::decode_compact(&raw)
+    let resp: StorageTriggerScrubResp = zulufs_common::decode_compact(&raw)?;
+    if resp.target_id != target_id {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "StorageTriggerScrub response target mismatch: requested {target_id:?}, got {:?}",
+            resp.target_id
+        )));
+    }
+    Ok(resp)
 }
 
 /// Evaluates an explicit `4-Gate` single-shot mid-rebuild pivot (`PlacementTryPivotRebuild`).

@@ -101,6 +101,36 @@ pub struct StorageRpcServerConfig {
     pub heartbeat_interval: Duration,
 }
 
+/// Preserves a configured hostname (e.g., `localhost:9101` or `storage-1.internal:9101`)
+/// instead of collapsing it to `TcpListener::local_addr()`'s numeric IP, while substituting
+/// the OS-assigned ephemeral port when `bind_addr` specifies `:0` (e.g., `localhost:0` ->
+/// `localhost:<port>`). Numeric IP literals continue using `bound_ep`.
+fn advertised_endpoint_for_bind(bind_addr: &str, bound_ep: &EndpointAddr) -> EndpointAddr {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() || trimmed.parse::<std::net::SocketAddr>().is_ok() {
+        return bound_ep.clone();
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(cfg_port) = port_str.parse::<u16>()
+    {
+        let actual_port = if cfg_port == 0 {
+            bound_ep
+                .as_str()
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .unwrap_or(0)
+        } else {
+            cfg_port
+        };
+        if actual_port != 0 {
+            return EndpointAddr::from(format!("{host}:{actual_port}"));
+        }
+    }
+    bound_ep.clone()
+}
+
 struct LeaseAndTopology {
     origin: Instant,
     /// `None` at boot until initial `RegisterTarget` + `TargetHeartbeat` ACK (`ADR-0012`).
@@ -624,9 +654,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
         let checker: Arc<dyn PrePayloadEpochChecker> =
             Arc::new(ServerEpochChecker(Arc::clone(&server)));
+        let bind_addr = config.bind_addr.trim();
         let bound_ep = tcp
-            .bind_and_serve(&config.bind_addr, handler, Some(checker))
+            .bind_and_serve(bind_addr, handler, Some(checker))
             .await?;
+        let advertised_ep = advertised_endpoint_for_bind(bind_addr, &bound_ep);
         if let Some(key) = explicit_target_key {
             *server.target_admission_key.write() = key;
         } else {
@@ -636,7 +668,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 config.target_id,
                 config.host_id,
                 server.rack_id(),
-                bound_ep.as_str(),
+                advertised_ep.as_str(),
             );
             secret.fill(0);
             *server.target_admission_key.write() = derived;
@@ -656,7 +688,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     config.target_id,
                     config.host_id,
                     rack,
-                    bound_ep.as_str(),
+                    advertised_ep.as_str(),
                 );
                 admin.fill(0);
                 let derived_bg = break_glass.as_mut().map(|bg| {
@@ -665,7 +697,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         config.target_id,
                         config.host_id,
                         rack,
-                        bound_ep.as_str(),
+                        advertised_ep.as_str(),
                     );
                     bg.fill(0);
                     k
@@ -674,7 +706,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 *server.target_scrub_break_glass_key.write() = derived_bg;
             }
         }
-        let _ = server.endpoint.set(bound_ep);
+        let _ = server.endpoint.set(advertised_ep);
 
         if !server.config.meta_endpoints.is_empty() {
             if let Err(err) = server.register_and_heartbeat_once().await {
@@ -6115,5 +6147,58 @@ mod tests {
                 "{label} read payload mismatch"
             );
         }
+    }
+
+    #[test]
+    fn advertised_endpoint_for_bind_preserves_hostnames_and_handles_ephemeral_ports() {
+        assert_eq!(
+            advertised_endpoint_for_bind("localhost:9101", &EndpointAddr::from("127.0.0.1:9101"))
+                .as_str(),
+            "localhost:9101"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("localhost:9101", &EndpointAddr::from("[::1]:9101"))
+                .as_str(),
+            "localhost:9101"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("localhost:0", &EndpointAddr::from("127.0.0.1:54321"))
+                .as_str(),
+            "localhost:54321"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind(
+                "storage-7.prod.internal:9101",
+                &EndpointAddr::from("10.0.1.7:9101"),
+            )
+            .as_str(),
+            "storage-7.prod.internal:9101"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind(
+                "  localhost:9101  ",
+                &EndpointAddr::from("127.0.0.1:9101")
+            )
+            .as_str(),
+            "localhost:9101"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("127.0.0.1:0", &EndpointAddr::from("127.0.0.1:45678"))
+                .as_str(),
+            "127.0.0.1:45678"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("127.0.0.1:9101", &EndpointAddr::from("127.0.0.1:9101"))
+                .as_str(),
+            "127.0.0.1:9101"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("[::1]:0", &EndpointAddr::from("[::1]:45679")).as_str(),
+            "[::1]:45679"
+        );
+        assert_eq!(
+            advertised_endpoint_for_bind("[::1]:9101", &EndpointAddr::from("[::1]:9101")).as_str(),
+            "[::1]:9101"
+        );
     }
 }

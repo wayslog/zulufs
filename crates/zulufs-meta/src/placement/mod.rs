@@ -189,7 +189,7 @@ impl PlacementService {
 
     /// Verifies quorum linearizability (`openraft 0.9.26` `ensure_linearizable()`) and seeds
     /// a full `target_grace_ms` (`2.5 s`) window for all persisted active targets upon Leader term change,
-    /// withholding leases for any target undergoing an unconfirmed retirement barrier.
+    /// withholding leases for any target undergoing a lease-withholding retirement barrier.
     async fn ensure_linearizable_leader(&self) -> Result<u64> {
         self.raft
             .ensure_linearizable()
@@ -207,7 +207,7 @@ impl PlacementService {
                 if !matches!(
                     info.state,
                     TargetState::TransientSuspect | TargetState::EvictedRebuilding
-                ) && !st.ext.has_unconfirmed_retirement(tid)
+                ) && !st.ext.has_lease_withholding_retirement(tid)
                 {
                     leases.expiries_ms.insert(tid, now_ms.saturating_add(grace));
                 }
@@ -342,7 +342,7 @@ impl PlacementService {
                 t.state,
                 TargetState::TransientSuspect | TargetState::EvictedRebuilding
             )
-        }) && !st_after.ext.has_unconfirmed_retirement(target_id);
+        }) && !st_after.ext.has_lease_withholding_retirement(target_id);
         {
             let mut leases = self.leases.lock();
             // P1-8 / A-P1-2: Clear stale worker stall history ONLY when `boot_instance_id` changed!
@@ -440,14 +440,14 @@ impl PlacementService {
         };
 
         // Evaluate lease eligibility AFTER `UpdateTargetCapacity` commits so a restarted draining
-        // target fenced to `EvictedRebuilding` or undergoing an unconfirmed retirement barrier
+        // target fenced to `EvictedRebuilding` or undergoing a lease-withholding retirement barrier
         // never receives a renewed coordinator lease!
-        let has_unconfirmed_retirement = self
+        let has_lease_withholding_retirement = self
             .fsm
             .snapshot_state()
             .ext
-            .has_unconfirmed_retirement(req.target_id);
-        let allow_lease_renew = !has_unconfirmed_retirement
+            .has_lease_withholding_retirement(req.target_id);
+        let allow_lease_renew = !has_lease_withholding_retirement
             && chain_table.targets.get(&req.target_id).is_some_and(|t| {
                 !matches!(
                     t.state,
@@ -509,7 +509,7 @@ impl PlacementService {
                 .fsm
                 .snapshot_state()
                 .ext
-                .has_unconfirmed_retirement(orig_tid)
+                .has_lease_withholding_retirement(orig_tid)
         {
             // P1-8: Seed lease expiry for pivoted original target so crash before next heartbeat is fenced!
             let grace = self.fsm.config().target_grace_ms;
@@ -545,7 +545,7 @@ impl PlacementService {
         let st = self.fsm.snapshot_state();
         let mut leases = self.leases.lock();
         leases.expiries_ms.retain(|tid, _| {
-            !st.ext.has_unconfirmed_retirement(*tid)
+            !st.ext.has_lease_withholding_retirement(*tid)
                 && ct.targets.get(tid).is_some_and(|t| {
                     !matches!(
                         t.state,
@@ -952,7 +952,7 @@ impl PlacementService {
             if !matches!(
                 info.state,
                 TargetState::TransientSuspect | TargetState::EvictedRebuilding
-            ) && !st.ext.has_unconfirmed_retirement(tid)
+            ) && !st.ext.has_lease_withholding_retirement(tid)
             {
                 leases.expiries_ms.entry(tid).or_insert(deadline);
             }
@@ -1072,5 +1072,195 @@ impl PlacementService {
             self.fsm.config(),
             now_wall_ms(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft_adaptor::{
+        KvRaftLogStore, KvRaftStateMachine, TransportRaftNetworkFactory, open_group_cfs,
+    };
+    use openraft::Config as RaftConfig;
+    use std::collections::BTreeMap;
+    use zulufs_common::{HostId, RackId};
+    use zulufs_kv::MemoryEngine;
+
+    #[tokio::test]
+    async fn lease_withheld_after_expiry_confirmation_across_leader_term_until_promotion_commits() {
+        let kv = Arc::new(MemoryEngine::new());
+        let p_cfs = open_group_cfs(kv.as_ref(), PLACEMENT_GROUP_ID, None)
+            .await
+            .unwrap();
+        let p_log = KvRaftLogStore::open(Arc::clone(&kv), p_cfs.raft_cf)
+            .await
+            .unwrap();
+        let cfg = PlacementConfig {
+            replication_factor: 3,
+            target_grace_ms: 80,
+            ..PlacementConfig::default()
+        };
+        let p_fsm = Arc::new(PlacementFsm::new(cfg));
+        let p_sm = KvRaftStateMachine::open(Arc::clone(&kv), p_cfs, Arc::clone(&p_fsm))
+            .await
+            .unwrap();
+        let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let p_net = TransportRaftNetworkFactory::new_with_auth(
+            PLACEMENT_GROUP_ID,
+            Arc::clone(&transport),
+            default_node_auth_secret(),
+        );
+        let raft_cfg = Arc::new(
+            RaftConfig {
+                cluster_name: "zulufs-placement-test".into(),
+                heartbeat_interval: 50,
+                election_timeout_min: 150,
+                election_timeout_max: 300,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+        );
+        let raft = Raft::new(1, raft_cfg, p_net, p_log, p_sm).await.unwrap();
+        raft.initialize(BTreeMap::from([(
+            1u64,
+            BasicNode {
+                addr: "127.0.0.1:0".into(),
+            },
+        )]))
+        .await
+        .unwrap();
+        let placement = PlacementService::new_with_transport(
+            raft,
+            p_fsm,
+            transport,
+            default_node_auth_secret(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !placement.is_leader() {
+            assert!(
+                Instant::now() < deadline,
+                "single-node PlacementGroup failed to elect leader"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Register 4 targets (RF=3) so there is a chain excluding TargetId(4).
+        for tid in 1u32..=4 {
+            placement
+                .register_target(RegisterTargetReq {
+                    target_id: TargetId(tid),
+                    host_id: HostId(tid),
+                    rack_id: RackId(tid as u16),
+                    endpoint: format!("127.0.0.1:{}", 31000 + tid),
+                    boot_instance_id: 1,
+                    total_bytes: 100 * 1024 * 1024 * 1024,
+                    free_bytes: 90 * 1024 * 1024 * 1024,
+                })
+                .await
+                .unwrap();
+        }
+        let st0 = placement.fsm().snapshot_state();
+        let (cid, retiring) = st0
+            .chain_table
+            .chains
+            .values()
+            .find(|c| !c.members.contains(&TargetId(4)))
+            .map(|c| (c.chain_id, c.members[2]))
+            .expect("chain without TargetId(4)");
+
+        placement
+            .begin_tail_learner_sync(BeginTailLearnerSyncReq {
+                chain_id: cid,
+                learner_target: TargetId(4),
+            })
+            .await
+            .unwrap();
+        let ep_4b = placement.fsm().snapshot_state().chain_table.chains[&cid].chain_epoch;
+
+        // Commit lease-withholding retirement fence, wait out grace, and commit confirmation
+        // WITHOUT promoting yet.
+        placement
+            .propose(PlacementCmd::InitiateChainMemberRetirement {
+                chain_id: cid,
+                target_id: retiring,
+                expected_chain_epoch: ep_4b,
+                revoke_target_lease: false,
+                withhold_lease: true,
+            })
+            .await
+            .unwrap();
+        placement.leases.lock().expiries_ms.remove(&retiring);
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let retiring_boot =
+            placement.fsm().snapshot_state().chain_table.targets[&retiring].boot_instance_id;
+        placement
+            .propose(PlacementCmd::ConfirmChainMemberRetirement {
+                chain_id: cid,
+                target_id: retiring,
+                boot_instance_id: retiring_boot,
+                fenced_up_to_epoch: ep_4b,
+                via_lease_expiry: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            placement
+                .fsm()
+                .snapshot_state()
+                .ext
+                .has_lease_withholding_retirement(retiring)
+        );
+
+        // Simulate Raft leadership change: new leader re-seeds term leases and receives heartbeat.
+        placement.leases.lock().seeded_term = 0;
+        let hb_before_promote = placement
+            .target_heartbeat(TargetHeartbeatReq {
+                target_id: retiring,
+                boot_instance_id: retiring_boot,
+                heartbeat_seq: 1,
+                free_bytes: 90 * 1024 * 1024 * 1024,
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                worker_progress_tickets: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !hb_before_promote.lease_renewed,
+            "new leader must withhold lease renewal after expiry confirmation until PromoteTailLearner commits"
+        );
+        assert!(
+            !placement.leases.lock().expiries_ms.contains_key(&retiring),
+            "retiring target must not be seeded in new leader expiries_ms before promotion commits"
+        );
+
+        // Once PromoteTailLearner commits and removes the retirement record, renewal resumes with
+        // the post-promotion ChainTable excluding `retiring` from `cid`.
+        placement
+            .promote_tail_learner(PromoteTailLearnerReq {
+                chain_id: cid,
+                replace_member: retiring,
+                expected_chain_epoch: Some(ep_4b),
+            })
+            .await
+            .unwrap();
+        let hb_after_promote = placement
+            .target_heartbeat(TargetHeartbeatReq {
+                target_id: retiring,
+                boot_instance_id: retiring_boot,
+                heartbeat_seq: 2,
+                free_bytes: 90 * 1024 * 1024 * 1024,
+                total_bytes: 100 * 1024 * 1024 * 1024,
+                worker_progress_tickets: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(hb_after_promote.lease_renewed);
+        assert!(
+            !hb_after_promote.chain_table.chains[&cid]
+                .members
+                .contains(&retiring)
+        );
+        let _ = placement.raft().shutdown().await;
     }
 }

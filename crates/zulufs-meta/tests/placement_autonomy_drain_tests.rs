@@ -1593,7 +1593,7 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     assert!(
         !fsm.snapshot_state()
             .ext
-            .has_unconfirmed_retirement(test_retiring),
+            .has_lease_withholding_retirement(test_retiring),
         "fast-path pending retirement must not withhold target-wide lease for sibling chains"
     );
     assert!(
@@ -1626,7 +1626,7 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     assert!(
         fsm.snapshot_state()
             .ext
-            .has_unconfirmed_retirement(test_retiring)
+            .has_lease_withholding_retirement(test_retiring)
     );
 
     // Premature confirmation (`elapsed = 2_499 ms < 2_500 ms target_grace_ms` from t=5_000, NOT t=4_800!) MUST be rejected!
@@ -1661,7 +1661,8 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
         Err(ZulufsError::StaleChainEpoch { .. })
     ));
 
-    // At `elapsed = 2_500 ms`, confirmation succeeds and `PromoteTailLearner` opens `ep_4b + 1`!
+    // At `elapsed = 2_500 ms`, confirmation succeeds, but lease renewal MUST remain withheld
+    // until `PromoteTailLearner` commits and removes the retirement record!
     fsm.apply_cmd_for_test(
         PlacementCmd::ConfirmChainMemberRetirement {
             chain_id: test_cid,
@@ -1674,9 +1675,10 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     )
     .unwrap();
     assert!(
-        !fsm.snapshot_state()
+        fsm.snapshot_state()
             .ext
-            .has_unconfirmed_retirement(test_retiring)
+            .has_lease_withholding_retirement(test_retiring),
+        "lease renewal must remain withheld after expiry confirmation until PromoteTailLearner commits"
     );
 
     fsm.apply_cmd_for_test(
@@ -1689,6 +1691,14 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
     )
     .unwrap();
     let after = fsm.snapshot_state();
+    assert!(
+        !after.ext.has_lease_withholding_retirement(test_retiring),
+        "PromoteTailLearner must clear lease-withholding retirement record"
+    );
+    assert!(
+        !after.ext.fenced_retiring_members.contains_key(&test_cid.0),
+        "PromoteTailLearner must remove fenced_retiring_members entry"
+    );
     assert_eq!(
         after.chain_table.chains[&test_cid].chain_epoch,
         zulufs_common::ChainEpoch(ep_4b.0 + 1)
@@ -1702,6 +1712,56 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
         after.chain_table.chains[&test_cid]
             .members
             .contains(&TargetId(4))
+    );
+
+    // 4. Aborting a pending promotion via `DetachTailLearner` must immediately clear any
+    //    non-`revoke_target_lease` lease-withholding retirement fence for that chain.
+    fsm.apply_cmd_for_test(
+        PlacementCmd::BeginTailLearnerSync(zulufs_common::BeginTailLearnerSyncReq {
+            chain_id: test_cid,
+            learner_target: test_retiring,
+        }),
+        8_000,
+    )
+    .unwrap();
+    let detach_ep = fsm.snapshot_state().chain_table.chains[&test_cid].chain_epoch;
+    let detach_victim = fsm.snapshot_state().chain_table.chains[&test_cid].members[0];
+    fsm.apply_cmd_for_test(
+        PlacementCmd::InitiateChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: detach_victim,
+            expected_chain_epoch: detach_ep,
+            revoke_target_lease: false,
+            withhold_lease: true,
+        },
+        8_100,
+    )
+    .unwrap();
+    assert!(
+        fsm.snapshot_state()
+            .ext
+            .has_lease_withholding_retirement(detach_victim)
+    );
+    fsm.apply_cmd_for_test(
+        PlacementCmd::DetachTailLearner(zulufs_common::DetachTailLearnerReq {
+            chain_id: test_cid,
+            learner_target: test_retiring,
+            reason: "test abort promotion".into(),
+        }),
+        8_200,
+    )
+    .unwrap();
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .has_lease_withholding_retirement(detach_victim),
+        "DetachTailLearner must clear non-revoke_target_lease retirement barrier immediately"
+    );
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .fenced_retiring_members
+            .contains_key(&test_cid.0)
     );
 }
 

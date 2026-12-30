@@ -1190,7 +1190,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             .fsm()
             .snapshot_state()
             .ext
-            .has_unconfirmed_retirement(unreachable_tid)
+            .has_lease_withholding_retirement(unreachable_tid)
         {
             break;
         }
@@ -1983,18 +1983,26 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         );
     }
 
-    // `zulufs-storage serve` refuses raw shared admin secrets via `--scrub-token-file`,
-    // `--admin-token-file`, `ZULUFS_SCRUB_AUTH_TOKEN`, or `ZULUFS_ADMIN_AUTH_TOKEN` before RocksDB.
+    // `zulufs-storage serve` refuses raw shared admin/break-glass secrets via `--scrub-token-file`,
+    // `--admin-token-file`, `ZULUFS_SCRUB_AUTH_TOKEN`, `ZULUFS_ADMIN_AUTH_TOKEN`, or
+    // `ZULUFS_BREAK_GLASS_TOKEN` before opening RocksDB.
     let raw_admin_file = td_bg.path().join("raw_admin.token");
     std::fs::write(&raw_admin_file, hex_encode_32(&admin_secret)).unwrap();
-    for mode in ["scrub-file", "admin-file", "scrub-env", "admin-env"] {
+    for mode in [
+        "scrub-file",
+        "admin-file",
+        "scrub-env",
+        "admin-env",
+        "break-glass-env",
+    ] {
         let empty_scrub_dir = tempfile::tempdir().unwrap();
         let mut cmd = Command::new(storage_bin);
         cmd.args(["serve", "--data-dir"])
             .arg(empty_scrub_dir.path())
             .args(["--dram-ring-mb", "16", "--portable-io"])
             .env_remove("ZULUFS_SCRUB_AUTH_TOKEN")
-            .env_remove("ZULUFS_ADMIN_AUTH_TOKEN");
+            .env_remove("ZULUFS_ADMIN_AUTH_TOKEN")
+            .env_remove("ZULUFS_BREAK_GLASS_TOKEN");
         match mode {
             "scrub-file" => {
                 cmd.args(["--scrub-token-file", raw_admin_file.to_str().unwrap()]);
@@ -2007,6 +2015,12 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             }
             "admin-env" => {
                 cmd.env("ZULUFS_ADMIN_AUTH_TOKEN", hex_encode_32(&admin_secret));
+            }
+            "break-glass-env" => {
+                cmd.env(
+                    "ZULUFS_BREAK_GLASS_TOKEN",
+                    hex_encode_32(&break_glass_secret),
+                );
             }
             _ => unreachable!(),
         }
@@ -2059,6 +2073,130 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         scrub_key_1
     );
 
+    // 6g) Hostname-provisioned `localhost:<port>` target preserves its hostname across
+    //     `StorageRpcServer::endpoint()`, `operator_locked` enrollment, scoped registration, and
+    //     `zulufs target scrub` (`PRRT_kwDOWc4Yj87KUKkI`).
+    let td_host = tempfile::tempdir().unwrap();
+    let mut tcfg_host = StorageTargetConfig::miniaturized_for_test(td_host.path());
+    tcfg_host.target_id = TargetId(77);
+    tcfg_host.virtual_slices = 4;
+    tcfg_host.workers = 2;
+    tcfg_host.direct_io = false;
+    tcfg_host.sync_wal = false;
+    tcfg_host.sync_data_on_write = false;
+    tcfg_host.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+    tcfg_host.buffer_pool_config.super_region_count = 2;
+    let target_host = Arc::new(
+        StorageTarget::open_with_kv(
+            tcfg_host,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut acfg_host = fast_autonomy(77);
+    acfg_host.enabled = false;
+    acfg_host.rack_id = Some(RackId(77));
+    let mut srv_host_opt = None;
+    let mut host_ep = String::new();
+    for attempt in 0..3 {
+        let probe = std::net::TcpListener::bind("localhost:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let ep_str = format!("localhost:{port}");
+        zulufs_cli::run_target_enroll_with_auth(
+            vec![meta_bg_ep.clone()],
+            EnrollTargetReq {
+                target_id: TargetId(77),
+                host_id: HostId(77),
+                rack_id: RackId(77),
+                endpoint: ep_str.clone(),
+            },
+            AdminRpcAuth {
+                role: ControlAuthRole::OperatorAdmin,
+                secret: admin_secret,
+            },
+        )
+        .await
+        .unwrap();
+        let node_tok_host = zulufs_common::format_target_node_token(
+            &node_secret,
+            TargetId(77),
+            HostId(77),
+            RackId(77),
+            &ep_str,
+        );
+        let node_cred_host = NodeAuthCredential::parse_token_str(&node_tok_host).unwrap();
+        let scrub_tok_host = zulufs_common::format_target_scrub_token(
+            &admin_secret,
+            TargetId(77),
+            HostId(77),
+            RackId(77),
+            &ep_str,
+        );
+        let scrub_key_host = zulufs_common::parse_target_scrub_token(&scrub_tok_host).unwrap();
+        match StorageRpcServer::start_with_autonomy_and_scoped_keys(
+            StorageRpcServerConfig {
+                target_id: TargetId(77),
+                host_id: HostId(77),
+                bind_addr: ep_str.clone(),
+                meta_endpoints: vec![meta_bg_ep.clone()],
+                boot_instance_id: 770 + attempt as u64,
+                heartbeat_interval: Duration::from_secs(3600),
+            },
+            Arc::clone(&target_host),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+            acfg_host.clone(),
+            node_cred_host,
+            scrub_key_host,
+            None,
+        )
+        .await
+        {
+            Ok(srv) => {
+                host_ep = ep_str;
+                srv_host_opt = Some(srv);
+                break;
+            }
+            Err(ZulufsError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 2 => {
+                continue;
+            }
+            Err(e) => panic!("hostname-provisioned StorageRpcServer start failed: {e:?}"),
+        }
+    }
+    let srv_host = srv_host_opt.expect("hostname-provisioned StorageRpcServer started");
+    assert_eq!(
+        srv_host.endpoint().as_str(),
+        host_ep,
+        "StorageRpcServer must preserve provisioned hostname rather than numeric local_addr()"
+    );
+    let host_st = meta_bg.placement().fsm().snapshot_state();
+    let host_tinfo = host_st
+        .chain_table
+        .targets
+        .get(&TargetId(77))
+        .expect("TargetId(77) registered in PlacementGroup");
+    assert_eq!(host_tinfo.endpoint, host_ep);
+    assert!(
+        host_st.ext.is_target_identity_enrolled(host_tinfo, true),
+        "operator_locked enrollment must match preserved hostname endpoint verbatim"
+    );
+    let host_scrub = zulufs_cli::run_target_scrub_with_auth(
+        vec![meta_bg_ep.clone()],
+        TargetId(77),
+        0,
+        10,
+        AdminRpcAuth {
+            role: ControlAuthRole::OperatorAdmin,
+            secret: admin_secret,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(host_scrub.target_id, TargetId(77));
+
+    srv_host.shutdown();
     srv_b.shutdown();
     srv_bg.shutdown();
     meta_bg.shutdown().await;

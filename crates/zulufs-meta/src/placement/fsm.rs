@@ -938,6 +938,14 @@ impl PlacementFsm {
                         &fcfg,
                     );
                     detach_learner_to_4a(st, req.chain_id, req.learner_target);
+                    if st
+                        .ext
+                        .fenced_retiring_members
+                        .get(&req.chain_id.0)
+                        .is_some_and(|f| !f.revoke_target_lease)
+                    {
+                        st.ext.fenced_retiring_members.remove(&req.chain_id.0);
+                    }
                     st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
                 }
                 let resp = DetachTailLearnerResp {
