@@ -1365,6 +1365,12 @@ impl PlacementFsm {
                 }
                 st.fault
                     .set_chain_stage(req.chain_id, learner, ChainMemberStage::Serving);
+                if let Some(missing) = st.ext.evicted_missing.get_mut(&req.chain_id.0) {
+                    missing.retain(|&tid| tid != learner && tid != req.replace_member);
+                    if missing.is_empty() {
+                        st.ext.evicted_missing.remove(&req.chain_id.0);
+                    }
+                }
                 if req.replace_member != learner {
                     st.fault
                         .remove_chain_stage(req.chain_id, req.replace_member);

@@ -2881,3 +2881,197 @@ fn auth_nonce_scopes_isolate_admin_from_target_flood_and_bound_per_target_capaci
         Err(ZulufsError::PermissionDenied(_))
     ));
 }
+
+#[test]
+fn restored_evicted_original_is_removed_from_evicted_missing_before_second_vacancy_rebuild() {
+    let mut cfg = PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        ..PlacementConfig::default()
+    };
+    cfg.fault.min_in_ratio_x1000 = 0;
+    cfg.fault.min_up_ratio_x1000 = 0;
+    cfg.fault.evict_after_offline_ms = 5_000;
+    let fsm = PlacementFsm::new(cfg);
+
+    // Register 4 targets on distinct hosts/racks: T1, T2, T3 form ChainId(1); T4 is a spare.
+    for tid in 1..=4u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(reg_req(tid, tid, tid as u16, 1)),
+            1_000,
+        )
+        .unwrap();
+    }
+    let st0 = fsm.snapshot_state();
+    assert_eq!(st0.chain_table.chains[&ChainId(1)].members.len(), 3);
+    let m0 = st0.chain_table.chains[&ChainId(1)].members[0];
+    let m1 = st0.chain_table.chains[&ChainId(1)].members[1];
+    let m2 = st0.chain_table.chains[&ChainId(1)].members[2];
+
+    // Lose TWO members (`m0` and `m1`) to fatal IO -> both evicted and recorded in `evicted_missing`,
+    // leaving only `m2` in `ChainId(1)`.
+    for (idx, dead) in [m0, m1].into_iter().enumerate() {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ReportFatalIo(ReportFatalIoReq {
+                target_id: dead,
+                boot_instance_id: 1,
+                errno_code: 5,
+                reason: "disk failed".into(),
+            }),
+            2_000 + (idx as u64) * 10,
+        )
+        .unwrap();
+    }
+    let st_two_down = fsm.snapshot_state();
+    assert_eq!(
+        st_two_down.chain_table.chains[&ChainId(1)].members,
+        vec![m2]
+    );
+    assert_eq!(
+        st_two_down.ext.evicted_missing.get(&1),
+        Some(&vec![m0, m1]),
+        "both evicted members must be tracked in evicted_missing"
+    );
+
+    // Reconcile assigns spare T4 to replace `m0`.
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 2_500)
+        .unwrap();
+    let plan1 = fsm.snapshot_state().ext.healing_plans[&1].clone();
+    assert_eq!(plan1.replace_member, m0);
+
+    // `m0` returns healthy, soaks >= 30 s, and pivots back onto ChainId(1) via CompleteProbation ->
+    // PromoteTailLearner, leaving ChainId(1) at 2/3 replicas (`[m2, m0]`).
+    let gib = 1024 * 1024 * 1024u64;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::RegisterTarget(reg_req(m0.0, m0.0, m0.0 as u16, 2)),
+        3_000,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: plan1.learner_target,
+            boot_instance_id: 1,
+            progress_reports: vec![CatchUpProgressReport {
+                chain_id: ChainId(1),
+                progress_pct: 10,
+                remaining_bytes: 512 * gib,
+            }],
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        }),
+        3_100,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PollHealingTasks(PollHealingTasksReq {
+            target_id: m0,
+            boot_instance_id: 2,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: vec![CatchUpDeltaReport {
+                chain_id: ChainId(1),
+                delta_bytes: 1_000,
+            }],
+            capacity_failed_chains: Vec::new(),
+        }),
+        40_000,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 40_100)
+        .unwrap();
+    assert_eq!(
+        fsm.snapshot_state().ext.healing_plans[&1].learner_target,
+        m0,
+        "4-gate pivot must switch learner to returning original m0"
+    );
+
+    let cp_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                chain_id: ChainId(1),
+                target_id: m0,
+                residual_delta_bytes: 0,
+            }),
+            40_200,
+        )
+        .unwrap();
+    let cp: CompleteProbationResp = zulufs_common::decode_compact(&cp_raw).unwrap();
+    assert!(cp.attached);
+    let ep_4b = fsm.snapshot_state().chain_table.chains[&ChainId(1)].chain_epoch;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+            chain_id: ChainId(1),
+            replace_member: m0,
+            expected_chain_epoch: Some(ep_4b),
+        }),
+        40_300,
+    )
+    .unwrap();
+
+    // After restoring `m0`, `m0` MUST be pruned from `evicted_missing` so only `m1` remains.
+    let st_restored = fsm.snapshot_state();
+    assert_eq!(
+        st_restored.chain_table.chains[&ChainId(1)].members,
+        vec![m2, m0]
+    );
+    assert_eq!(
+        st_restored.ext.evicted_missing.get(&1),
+        Some(&vec![m1]),
+        "restored member m0 must be pruned from evicted_missing"
+    );
+
+    // Next reconcile must schedule the spare to fill `m1`'s vacancy — NOT replace freshly restored `m0`!
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 40_400)
+        .unwrap();
+    let plan2 = fsm.snapshot_state().ext.healing_plans[&1].clone();
+    assert_eq!(
+        plan2.replace_member, m1,
+        "subsequent rebuild must target still-missing m1, never restored active member m0"
+    );
+
+    // Promoting the spare completes full RF=3 without retiring `m0`.
+    let cp2_raw = fsm
+        .apply_cmd_for_test(
+            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                chain_id: ChainId(1),
+                target_id: plan2.learner_target,
+                residual_delta_bytes: 0,
+            }),
+            3_700,
+        )
+        .unwrap();
+    let cp2: CompleteProbationResp = zulufs_common::decode_compact(&cp2_raw).unwrap();
+    assert!(cp2.attached);
+    let ep2 = fsm.snapshot_state().chain_table.chains[&ChainId(1)].chain_epoch;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::PromoteTailLearner(PromoteTailLearnerReq {
+            chain_id: ChainId(1),
+            replace_member: m1,
+            expected_chain_epoch: Some(ep2),
+        }),
+        3_800,
+    )
+    .unwrap();
+    let st_final = fsm.snapshot_state();
+    assert_eq!(
+        st_final.chain_table.chains[&ChainId(1)].members.len(),
+        3,
+        "chain must reach full RF=3"
+    );
+    assert!(
+        st_final.chain_table.chains[&ChainId(1)]
+            .members
+            .contains(&m0)
+    );
+    assert!(
+        st_final.chain_table.chains[&ChainId(1)]
+            .members
+            .contains(&m2)
+    );
+    assert!(
+        !st_final.ext.evicted_missing.contains_key(&1),
+        "ChainId(1) evicted_missing entry must be cleared once RF=3 is restored"
+    );
+}

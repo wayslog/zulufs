@@ -1608,7 +1608,7 @@ pub fn reconcile_healing_and_drains_in_state(
                 .ext
                 .evicted_missing
                 .get(&cid.0)
-                .and_then(|v| v.first().copied())
+                .and_then(|v| v.iter().copied().find(|tid| !chain.members.contains(tid)))
                 .or_else(|| {
                     st.fault.chain_stages.get(&cid.0).and_then(|m| {
                         m.keys().find_map(|&raw_tid| {
@@ -1727,11 +1727,15 @@ pub fn reconcile_healing_and_drains_in_state(
     }
 
     // 4. Clean `evicted_missing`, capacity hints, and obsolete `fenced_retiring_members`.
-    st.ext.evicted_missing.retain(|&raw_cid, _| {
-        st.chain_table
-            .chains
-            .get(&ChainId(raw_cid))
-            .is_some_and(|c| c.members.len() < rf)
+    st.ext.evicted_missing.retain(|&raw_cid, list| {
+        let Some(c) = st.chain_table.chains.get(&ChainId(raw_cid)) else {
+            return false;
+        };
+        if c.members.len() >= rf {
+            return false;
+        }
+        list.retain(|tid| !c.members.contains(tid));
+        !list.is_empty()
     });
     let keep_cap_tracking =
         |raw_cid: u32,

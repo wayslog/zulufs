@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -36,6 +36,45 @@ use crate::craq::pipeline::fetch_chunk_raw_from_peer;
 use crate::rpc_server::StorageRpcServer;
 
 const LATENCY_RING_LEN: usize = 256;
+const HEAL_RETRY_BASE_BACKOFF_MS: u64 = 250;
+const HEAL_RETRY_MAX_BACKOFF_MS: u64 = 4_000;
+
+#[inline]
+const fn healing_task_chain_id(task: &HealingTask) -> ChainId {
+    match *task {
+        HealingTask::RunCatchUp4a { chain_id, .. }
+        | HealingTask::RunPromote4b { chain_id, .. }
+        | HealingTask::PurgeRetiredChain { chain_id, .. }
+        | HealingTask::EstimateCatchUpDelta { chain_id } => chain_id,
+    }
+}
+
+fn order_eligible_healing_tasks(
+    tasks: &[HealingTask],
+    active: &HashMap<ChainId, ActiveHealHandle>,
+    retry_backoff: &HashMap<ChainId, (u32, Instant)>,
+    now: Instant,
+    rr_cursor: usize,
+) -> Vec<HealingTask> {
+    let mut eligible: Vec<HealingTask> = tasks
+        .iter()
+        .copied()
+        .filter(|task| {
+            let cid = healing_task_chain_id(task);
+            if active.contains_key(&cid) {
+                return false;
+            }
+            retry_backoff
+                .get(&cid)
+                .is_none_or(|&(_, next_eligible_at)| now >= next_eligible_at)
+        })
+        .collect();
+    if eligible.len() > 1 {
+        let shift = rr_cursor % eligible.len();
+        eligible.rotate_left(shift);
+    }
+    eligible
+}
 
 fn capacity_failure_required_bytes(err: &ZulufsError) -> Option<u64> {
     match err {
@@ -194,6 +233,8 @@ pub struct StorageAutonomyState {
     completed_purges: Mutex<HashSet<ChainId>>,
     capacity_failed_heals: Mutex<HashMap<ChainId, u64>>,
     active_heals: Mutex<HashMap<ChainId, ActiveHealHandle>>,
+    heal_retry_backoff: Mutex<HashMap<ChainId, (u32, Instant)>>,
+    heal_rr_cursor: AtomicUsize,
 }
 
 impl StorageAutonomyState {
@@ -219,9 +260,26 @@ impl StorageAutonomyState {
                 completed_purges: Mutex::new(HashSet::new()),
                 capacity_failed_heals: Mutex::new(HashMap::new()),
                 active_heals: Mutex::new(HashMap::new()),
+                heal_retry_backoff: Mutex::new(HashMap::new()),
+                heal_rr_cursor: AtomicUsize::new(0),
             }),
             rx,
         )
+    }
+
+    pub(crate) fn record_heal_retry_failure(&self, chain_id: ChainId, now: Instant) {
+        let mut backoff = self.heal_retry_backoff.lock();
+        let failures = backoff
+            .get(&chain_id)
+            .map_or(1u32, |(prev, _)| prev.saturating_add(1));
+        let delay_ms = HEAL_RETRY_BASE_BACKOFF_MS
+            .saturating_mul(1u64 << failures.saturating_sub(1).min(4))
+            .min(HEAL_RETRY_MAX_BACKOFF_MS);
+        backoff.insert(chain_id, (failures, now + Duration::from_millis(delay_ms)));
+    }
+
+    pub(crate) fn clear_heal_retry_backoff(&self, chain_id: ChainId) {
+        self.heal_retry_backoff.lock().remove(&chain_id);
     }
 
     #[inline]
@@ -838,13 +896,28 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
         }
     }
 
-    for task in resp.tasks {
-        let chain_id = match task {
-            HealingTask::RunCatchUp4a { chain_id, .. }
-            | HealingTask::RunPromote4b { chain_id, .. }
-            | HealingTask::PurgeRetiredChain { chain_id, .. }
-            | HealingTask::EstimateCatchUpDelta { chain_id } => chain_id,
-        };
+    // Prune stale retry backoffs for chains that are no longer assigned to this target.
+    {
+        let assigned_chains: HashSet<ChainId> =
+            resp.tasks.iter().map(healing_task_chain_id).collect();
+        server
+            .autonomy()
+            .heal_retry_backoff
+            .lock()
+            .retain(|cid, _| assigned_chains.contains(cid));
+    }
+
+    let ordered_tasks = {
+        let now = Instant::now();
+        let rr_cursor = server.autonomy().heal_rr_cursor.load(Ordering::Relaxed);
+        let active = server.autonomy().active_heals.lock();
+        let backoff = server.autonomy().heal_retry_backoff.lock();
+        order_eligible_healing_tasks(&resp.tasks, &active, &backoff, now, rr_cursor)
+    };
+
+    let mut dispatched = 0usize;
+    for task in ordered_tasks {
+        let chain_id = healing_task_chain_id(&task);
         if server
             .autonomy()
             .active_heals
@@ -871,6 +944,7 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                 },
             );
         }
+        dispatched += 1;
 
         let srv = Arc::clone(server);
         tokio::spawn(async move {
@@ -905,43 +979,61 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     match res {
                         Ok(cp) if !cancel.load(Ordering::Acquire) => {
                             if cp.attached {
-                                if let Err(ref prom_err) = srv
+                                match srv
                                     .run_tail_sync_4b_and_promote(chain_id, replace_member)
                                     .await
-                                    && let Some(req_hint) =
-                                        capacity_failure_required_bytes(prom_err)
                                 {
-                                    srv.detach_slow_4b_learner(
-                                        chain_id,
-                                        srv.target_id(),
-                                        "4b catch-up capacity exhausted; rescheduling",
-                                    )
-                                    .await;
-                                    let _ = srv.send_heartbeat_once().await;
-                                    srv.autonomy()
-                                        .capacity_failed_heals
-                                        .lock()
-                                        .insert(chain_id, req_hint);
-                                    notify_reschedule = true;
+                                    Ok(_) => {
+                                        srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                    }
+                                    Err(ref prom_err) => {
+                                        if let Some(req_hint) =
+                                            capacity_failure_required_bytes(prom_err)
+                                        {
+                                            srv.detach_slow_4b_learner(
+                                                chain_id,
+                                                srv.target_id(),
+                                                "4b catch-up capacity exhausted; rescheduling",
+                                            )
+                                            .await;
+                                            let _ = srv.send_heartbeat_once().await;
+                                            srv.autonomy()
+                                                .capacity_failed_heals
+                                                .lock()
+                                                .insert(chain_id, req_hint);
+                                            srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                        } else {
+                                            srv.autonomy().record_heal_retry_failure(
+                                                chain_id,
+                                                Instant::now(),
+                                            );
+                                        }
+                                        notify_reschedule = true;
+                                    }
                                 }
-                            } else if cp.retry_after_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(
-                                    cp.retry_after_ms.min(1_000),
-                                ))
-                                .await;
+                            } else {
+                                srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                if cp.retry_after_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        cp.retry_after_ms.min(1_000),
+                                    ))
+                                    .await;
+                                }
                             }
                         }
-                        Err(ref err)
-                            if !cancel.load(Ordering::Acquire)
-                                && capacity_failure_required_bytes(err).is_some() =>
-                        {
-                            let req_hint = capacity_failure_required_bytes(err).unwrap_or(0);
-                            let needed = last_rem.load(Ordering::Acquire).max(req_hint);
-                            let _ = srv.send_heartbeat_once().await;
-                            srv.autonomy()
-                                .capacity_failed_heals
-                                .lock()
-                                .insert(chain_id, needed);
+                        Err(ref err) if !cancel.load(Ordering::Acquire) => {
+                            if let Some(req_hint) = capacity_failure_required_bytes(err) {
+                                let needed = last_rem.load(Ordering::Acquire).max(req_hint);
+                                let _ = srv.send_heartbeat_once().await;
+                                srv.autonomy()
+                                    .capacity_failed_heals
+                                    .lock()
+                                    .insert(chain_id, needed);
+                                srv.autonomy().clear_heal_retry_backoff(chain_id);
+                            } else {
+                                srv.autonomy()
+                                    .record_heal_retry_failure(chain_id, Instant::now());
+                            }
                             notify_reschedule = true;
                         }
                         _ => {}
@@ -953,58 +1045,87 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                     ..
                 } => {
                     srv.autonomy().live_4a_progress.lock().remove(&chain_id);
-                    if !cancel.load(Ordering::Acquire)
-                        && let Err(ref prom_err) = srv
+                    if !cancel.load(Ordering::Acquire) {
+                        match srv
                             .run_tail_sync_4b_and_promote(chain_id, replace_member)
                             .await
-                        && let Some(req_hint) = capacity_failure_required_bytes(prom_err)
-                    {
-                        srv.detach_slow_4b_learner(
-                            chain_id,
-                            srv.target_id(),
-                            "4b catch-up capacity exhausted; rescheduling",
-                        )
-                        .await;
-                        let _ = srv.send_heartbeat_once().await;
-                        srv.autonomy()
-                            .capacity_failed_heals
-                            .lock()
-                            .insert(chain_id, req_hint);
-                        notify_reschedule = true;
+                        {
+                            Ok(_) => {
+                                srv.autonomy().clear_heal_retry_backoff(chain_id);
+                            }
+                            Err(ref prom_err) => {
+                                if let Some(req_hint) = capacity_failure_required_bytes(prom_err) {
+                                    srv.detach_slow_4b_learner(
+                                        chain_id,
+                                        srv.target_id(),
+                                        "4b catch-up capacity exhausted; rescheduling",
+                                    )
+                                    .await;
+                                    let _ = srv.send_heartbeat_once().await;
+                                    srv.autonomy()
+                                        .capacity_failed_heals
+                                        .lock()
+                                        .insert(chain_id, req_hint);
+                                    srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                } else {
+                                    srv.autonomy()
+                                        .record_heal_retry_failure(chain_id, Instant::now());
+                                }
+                                notify_reschedule = true;
+                            }
+                        }
                     }
                 }
                 HealingTask::PurgeRetiredChain {
                     chain_id,
                     min_safe_table_epoch,
                 } => {
-                    if !cancel.load(Ordering::Acquire)
-                        && matches!(
-                            srv.purge_retired_chain_chunks_cancellable(
+                    if !cancel.load(Ordering::Acquire) {
+                        match srv
+                            .purge_retired_chain_chunks_cancellable(
                                 chain_id,
                                 min_safe_table_epoch,
                                 Some(&cancel),
                             )
-                            .await,
-                            Ok(Some(_))
-                        )
-                    {
-                        srv.autonomy().completed_purges.lock().insert(chain_id);
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                srv.autonomy().completed_purges.lock().insert(chain_id);
+                            }
+                            Ok(None) | Err(_) => {
+                                srv.autonomy()
+                                    .record_heal_retry_failure(chain_id, Instant::now());
+                                notify_reschedule = true;
+                            }
+                        }
                     }
                 }
                 HealingTask::EstimateCatchUpDelta { chain_id } => {
-                    if !cancel.load(Ordering::Acquire)
-                        && let Ok(delta) = srv.estimate_catchup_delta_bytes(chain_id).await
-                        && !cancel.load(Ordering::Acquire)
-                    {
-                        srv.autonomy()
-                            .completed_delta_estimates
-                            .lock()
-                            .insert(chain_id, delta);
-                        srv.autonomy().notify_topology_changed();
+                    if !cancel.load(Ordering::Acquire) {
+                        match srv.estimate_catchup_delta_bytes(chain_id).await {
+                            Ok(delta) if !cancel.load(Ordering::Acquire) => {
+                                srv.autonomy().clear_heal_retry_backoff(chain_id);
+                                srv.autonomy()
+                                    .completed_delta_estimates
+                                    .lock()
+                                    .insert(chain_id, delta);
+                                srv.autonomy().notify_topology_changed();
+                            }
+                            Err(_) if !cancel.load(Ordering::Acquire) => {
+                                srv.autonomy()
+                                    .record_heal_retry_failure(chain_id, Instant::now());
+                                notify_reschedule = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             let was_cancelled = cancel.load(Ordering::Acquire);
+            if was_cancelled {
+                srv.autonomy().clear_heal_retry_backoff(chain_id);
+            }
             {
                 let mut active = srv.autonomy().active_heals.lock();
                 if active
@@ -1018,6 +1139,12 @@ async fn poll_and_dispatch_healing_once<K: KvEngine>(
                 srv.autonomy().notify_topology_changed();
             }
         });
+    }
+    if dispatched > 0 {
+        server
+            .autonomy()
+            .heal_rr_cursor
+            .fetch_add(dispatched, Ordering::Relaxed);
     }
 
     Ok(())
@@ -1106,4 +1233,69 @@ async fn probe_neighbors_and_report_health<K: KvEngine>(
     };
     let _ = server.report_health_and_witness(req).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healing_scheduler_backs_off_failing_low_id_chains_and_rotates_fairly() {
+        let (autonomy, _rx) = StorageAutonomyState::new(StorageAutonomyConfig::default());
+        let tasks = vec![
+            HealingTask::RunCatchUp4a {
+                chain_id: ChainId(1),
+                replace_member: TargetId(10),
+            },
+            HealingTask::RunCatchUp4a {
+                chain_id: ChainId(2),
+                replace_member: TargetId(11),
+            },
+            HealingTask::PurgeRetiredChain {
+                chain_id: ChainId(3),
+                min_safe_table_epoch: 5,
+            },
+        ];
+        let active = HashMap::new();
+        let t0 = Instant::now();
+
+        // Round 1: ChainId(1) fails immediately (e.g. 0 active serving members on ChainId(1)).
+        let r1 = {
+            let b = autonomy.heal_retry_backoff.lock();
+            order_eligible_healing_tasks(&tasks, &active, &b, t0, 0)
+        };
+        assert_eq!(healing_task_chain_id(&r1[0]), ChainId(1));
+        autonomy.record_heal_retry_failure(ChainId(1), t0);
+
+        // Round 2 (immediate reschedule): ChainId(1) is in backoff; ChainId(2) and Purge(3) run!
+        let r2 = {
+            let b = autonomy.heal_retry_backoff.lock();
+            order_eligible_healing_tasks(&tasks, &active, &b, t0 + Duration::from_millis(50), 1)
+        };
+        let r2_cids: Vec<ChainId> = r2.iter().map(healing_task_chain_id).collect();
+        assert_eq!(r2_cids.len(), 2);
+        assert!(
+            !r2_cids.contains(&ChainId(1)),
+            "backed-off failing ChainId(1) must not starve ChainId(2) or PurgeRetiredChain(3)"
+        );
+        assert!(r2_cids.contains(&ChainId(2)));
+        assert!(r2_cids.contains(&ChainId(3)));
+
+        // Round 3 (after ChainId(1) backoff expires): round-robin cursor still ensures every chain
+        // gets a turn at the head of the dispatch list.
+        let t_after = t0 + Duration::from_millis(HEAL_RETRY_BASE_BACKOFF_MS + 10);
+        let mut heads = Vec::new();
+        for cursor in 0..3 {
+            let ordered = {
+                let b = autonomy.heal_retry_backoff.lock();
+                order_eligible_healing_tasks(&tasks, &active, &b, t_after, cursor)
+            };
+            heads.push(healing_task_chain_id(&ordered[0]));
+        }
+        assert_eq!(heads, vec![ChainId(1), ChainId(2), ChainId(3)]);
+
+        // Success clears backoff immediately.
+        autonomy.clear_heal_retry_backoff(ChainId(1));
+        assert!(autonomy.heal_retry_backoff.lock().is_empty());
+    }
 }
