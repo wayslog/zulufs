@@ -55,6 +55,17 @@ pub async fn run_online_fsck(
     meta_endpoints: Vec<EndpointAddr>,
     repair: bool,
 ) -> Result<FsckReport> {
+    let auth = crate::cluster_admin::AdminRpcAuth::in_process_default(false)?;
+    run_online_fsck_with_auth(meta_endpoints, repair, auth).await
+}
+
+/// Runs an online scan (and optional double-verified `--repair` orphan chunk reclamation)
+/// against a live `zulufs` cluster using explicit operator/break-glass credentials.
+pub async fn run_online_fsck_with_auth(
+    meta_endpoints: Vec<EndpointAddr>,
+    repair: bool,
+    auth: crate::cluster_admin::AdminRpcAuth,
+) -> Result<FsckReport> {
     let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
     let router = RouterCache::new(Arc::clone(&transport), meta_endpoints);
     let chain_table = router.refresh_chain_table().await?;
@@ -69,7 +80,14 @@ pub async fn run_online_fsck(
     let mut graveyard_inodes: HashSet<InodeId> = HashSet::new();
     for &sh in &shard_ids {
         let resp: ListInodesResp = router
-            .call_meta_shard(sh, RpcOpCode::NsListInodes, false, &ListInodesReq {})
+            .call_meta_shard_authenticated(
+                sh,
+                RpcOpCode::NsListInodes,
+                false,
+                auth.role,
+                &auth.secret,
+                &ListInodesReq {},
+            )
             .await?;
         live_inodes.extend(resp.live_inodes);
         graveyard_inodes.extend(resp.graveyard_inodes);
@@ -131,10 +149,12 @@ pub async fn run_online_fsck(
             let home_shard = cand.chunk_id.inode_id.home_shard();
             if verified_shards.insert(home_shard) {
                 match router
-                    .call_meta_shard::<_, ListInodesResp>(
+                    .call_meta_shard_authenticated::<_, ListInodesResp>(
                         home_shard,
                         RpcOpCode::NsListInodes,
                         false,
+                        auth.role,
+                        &auth.secret,
                         &ListInodesReq {},
                     )
                     .await

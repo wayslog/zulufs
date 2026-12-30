@@ -242,10 +242,28 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
         .await
         .expect("mkdir job_ckpts");
     let dir_ino = dir_attr.inode_id;
-    client
+    let admin_secret = zulufs_common::secret_from_token_str(ADMIN_TOKEN).expect("admin secret");
+    let unauth_q_err = client
         .set_dir_quota(dir_ino, 10 * 1024 * 1024, 48)
         .await
-        .expect("set_dir_quota");
+        .expect_err("default-secret set_dir_quota must be rejected against custom-token cluster");
+    assert!(
+        matches!(
+            unauth_q_err,
+            zulufs_common::ZulufsError::PermissionDenied(_)
+        ),
+        "expected PermissionDenied, got {unauth_q_err:?}"
+    );
+    client
+        .set_dir_quota_with_auth(
+            dir_ino,
+            10 * 1024 * 1024,
+            48,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &admin_secret,
+        )
+        .await
+        .expect("set_dir_quota_with_auth");
 
     for i in 0..48u32 {
         let name = format!("step_{i:04}.ckpt");
@@ -321,7 +339,17 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
         .expect("parse quota json");
     assert_eq!(q_parsed.unwrap().used_inodes, 48);
 
+    let unauth_t_out = Command::new(admin_bin)
+        .args(["trash", "list", "--meta", &addr1, "--shard", "0"])
+        .output()
+        .expect("run unauthenticated zulufs trash list");
+    assert!(
+        !unauth_t_out.status.success(),
+        "zulufs trash list without ZULUFS_ADMIN_AUTH_TOKEN must fail"
+    );
+
     let t_out = Command::new(admin_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
         .args(["trash", "list", "--meta", &addr1, "--shard", "0"])
         .output()
         .expect("run zulufs trash list shard 0");
@@ -330,6 +358,7 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
         serde_json::from_slice(&t_out.stdout).expect("parse trash list json");
 
     let t1_out = Command::new(admin_bin)
+        .env("ZULUFS_ADMIN_AUTH_TOKEN", ADMIN_TOKEN)
         .args(["trash", "list", "--meta", &addr1, "--shard", "1"])
         .output()
         .expect("run zulufs trash list shard 1 via Node Set A seed");
@@ -344,9 +373,24 @@ async fn multishard_cli_distinct_node_sets_auto_split_quota_grants_and_trash_evi
     )]))
     .await
     .expect("connect cold client via Node Set A");
+    let unauth_cold_err = cold_client
+        .list_trash(HomeShardId(1))
+        .await
+        .expect_err("default-secret list_trash must be rejected against custom-token cluster");
+    assert!(
+        matches!(
+            unauth_cold_err,
+            zulufs_common::ZulufsError::PermissionDenied(_)
+        ),
+        "expected PermissionDenied, got {unauth_cold_err:?}"
+    );
     let t_cold = Instant::now();
     let _ = cold_client
-        .list_trash(HomeShardId(1))
+        .list_trash_with_auth(
+            HomeShardId(1),
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &admin_secret,
+        )
         .await
         .expect("cold client must discover Shard 1 via PlacementGetShardMap immediately");
     assert!(

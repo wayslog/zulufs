@@ -34076,3 +34076,794 @@ async fn cycle25_spilled_hardlink_verify_retains_progress_beyond_link_cap_and_st
 
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 26 Codex Security findings (`PRRT_kwDOWc4Yj87Klw2z` [P1] and
+/// `PRRT_kwDOWc4Yj87Klw2_` [P2]):
+/// - Part A: Enforces `OperatorAdmin`/`BreakGlassAdmin`/`ClusterNode` auth + nonce replay
+///   protection + sealed responses across `NsSetDirQuota`, `NsListTrash`, `NsRestoreTrash`,
+///   `NsPurgeTrash`, and `NsListInodes` over TCP.
+/// - Part B: Requires full writable chunk tail headroom on cross-quota renames (both home shard
+///   and remote shard) for open files with reserved chunks, while allowing trimmed closed files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge() {
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, CloseFileReq, CommitWriteBarrierReq, ControlAuthRole, CreateReq,
+        DirQuota, GetDirQuotaReq, HomeShardId, InodeId, ListInodesReq, ListInodesResp,
+        ListTrashReq, ListTrashResp, MkdirReq, PosixErrorKind, PreShardDirReq, PurgeTrashReq,
+        PurgeTrashResp, RenameReq, ReserveChunksReq, RestoreTrashReq, RpcOpCode, SetDirQuotaReq,
+        TrashRecord, UnlinkReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader,
+        ZulufsError, current_wall_ms, open_authenticated_admin_response,
+        seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_meta::MetaAuthConfig;
+    use zulufs_meta::namespace::types::encode_ino_key3;
+    use zulufs_transport::TcpTransport;
+
+    // --- Part A: Auth enforcement on quota/trash/list_inodes RPCs ---
+    let admin_secret = [0x26u8; 32];
+    let wrong_secret = [0x99u8; 32];
+    let node_secret = [0x62u8; 32];
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        shards: vec![HomeShardId(0)],
+        namespace: NamespaceConfig {
+            home_shard: HomeShardId(0),
+            session_grace_ms: 60_000,
+            split_threshold: 0,
+            trash_retention_ms: 3_600_000,
+        },
+        auth: MetaAuthConfig {
+            node_secret,
+            admin_secret,
+            break_glass_secret: None,
+        },
+        background_sweep_interval: Duration::from_secs(3_600),
+        ..MetaServerConfig::default()
+    };
+    let srv_a = MetaServer::start(cfg, Arc::new(MemoryEngine::new()))
+        .await
+        .unwrap();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, srv_a.endpoint().clone());
+    srv_a.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if srv_a.placement().is_leader()
+            && srv_a.namespace_shard(HomeShardId(0)).unwrap().is_leader()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sa = srv_a.namespace_shard(HomeShardId(0)).unwrap();
+    sa.bootstrap_root().await.unwrap();
+
+    let qa = sa
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c26_auth_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let f1 = sa
+        .create(CreateReq {
+            parent: qa,
+            name: "t1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2600,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    sa.close_file(CloseFileReq {
+        inode_id: f1.inode_id,
+        session_id: 2600,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f1.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let f2 = sa
+        .create(CreateReq {
+            parent: qa,
+            name: "t2.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2600,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    sa.close_file(CloseFileReq {
+        inode_id: f2.inode_id,
+        session_id: 2600,
+        handle_id: 2,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f2.truncate_seq,
+    })
+    .await
+    .unwrap();
+    sa.unlink(UnlinkReq {
+        parent: qa,
+        name: "t1.bin".into(),
+    })
+    .await
+    .unwrap();
+    sa.unlink(UnlinkReq {
+        parent: qa,
+        name: "t2.bin".into(),
+    })
+    .await
+    .unwrap();
+    let trash_init = sa.list_trash().await.unwrap().items;
+    assert_eq!(trash_init.len(), 2);
+    let op_purge = trash_init
+        .iter()
+        .find(|t| t.inode_id == f1.inode_id)
+        .unwrap()
+        .op_id;
+    let op_restore = trash_init
+        .iter()
+        .find(|t| t.inode_id == f2.inode_id)
+        .unwrap()
+        .op_id;
+
+    let tcp = TcpTransport::new();
+    let ep = srv_a.endpoint().clone();
+    let rpc_timeout = Duration::from_secs(5);
+    let cases: Vec<(RpcOpCode, bool, bytes::Bytes)> = vec![
+        (
+            RpcOpCode::NsSetDirQuota,
+            true,
+            bytes::Bytes::from(
+                zulufs_common::encode_compact(&SetDirQuotaReq {
+                    dir_ino: qa,
+                    max_bytes: 0,
+                    max_inodes: 0,
+                })
+                .unwrap(),
+            ),
+        ),
+        (
+            RpcOpCode::NsListTrash,
+            false,
+            bytes::Bytes::from(zulufs_common::encode_compact(&ListTrashReq {}).unwrap()),
+        ),
+        (
+            RpcOpCode::NsRestoreTrash,
+            true,
+            bytes::Bytes::from(
+                zulufs_common::encode_compact(&RestoreTrashReq { op_id: op_restore }).unwrap(),
+            ),
+        ),
+        (
+            RpcOpCode::NsPurgeTrash,
+            true,
+            bytes::Bytes::from(
+                zulufs_common::encode_compact(&PurgeTrashReq {
+                    op_id: Some(op_purge),
+                })
+                .unwrap(),
+            ),
+        ),
+        (
+            RpcOpCode::NsListInodes,
+            false,
+            bytes::Bytes::from(zulufs_common::encode_compact(&ListInodesReq {}).unwrap()),
+        ),
+    ];
+
+    let mut req_id = 1u64;
+    for (idx, (op, mutating, body)) in cases.iter().enumerate() {
+        let base_flag = if *mutating { WIRE_FLAG_MUTATING } else { 0 };
+        let hdr_unauth = WireFrameHeader::new(
+            *op as u16,
+            base_flag,
+            req_id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0));
+        req_id += 1;
+        let err_unauth = tcp
+            .call_rpc_frame(&ep, hdr_unauth, body.clone(), rpc_timeout)
+            .await
+            .expect_err("unauthenticated admin RPC must be rejected");
+        assert!(
+            matches!(err_unauth, ZulufsError::PermissionDenied(_)),
+            "{op:?} unauth got {err_unauth:?}"
+        );
+
+        let target_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+            ControlAuthRole::TargetNode,
+            &admin_secret,
+            *op as u16,
+            current_wall_ms(),
+            [0x10 + idx as u8; 16],
+            body,
+        ));
+        let hdr_auth = WireFrameHeader::new(
+            *op as u16,
+            base_flag | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            req_id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0));
+        req_id += 1;
+        let err_role = tcp
+            .call_rpc_frame(&ep, hdr_auth, target_env, rpc_timeout)
+            .await
+            .expect_err("TargetNode role must be rejected on admin RPC");
+        assert!(
+            matches!(err_role, ZulufsError::PermissionDenied(_)),
+            "{op:?} TargetNode got {err_role:?}"
+        );
+
+        let wrong_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+            ControlAuthRole::OperatorAdmin,
+            &wrong_secret,
+            *op as u16,
+            current_wall_ms(),
+            [0x30 + idx as u8; 16],
+            body,
+        ));
+        let hdr_wrong = WireFrameHeader::new(
+            *op as u16,
+            base_flag | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            req_id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0));
+        req_id += 1;
+        let err_wrong = tcp
+            .call_rpc_frame(&ep, hdr_wrong, wrong_env, rpc_timeout)
+            .await
+            .expect_err("wrong OperatorAdmin secret must be rejected on admin RPC");
+        assert!(
+            matches!(err_wrong, ZulufsError::PermissionDenied(_)),
+            "{op:?} wrong secret got {err_wrong:?}"
+        );
+    }
+    assert!(
+        sa.get_dir_quota(GetDirQuotaReq { dir_ino: qa })
+            .await
+            .unwrap()
+            .quota
+            .is_none()
+    );
+    assert_eq!(sa.list_trash().await.unwrap().items.len(), 2);
+
+    // Valid OperatorAdmin calls succeed with sealed responses, and replay is rejected.
+    let call_admin =
+        |op: RpcOpCode, mutating: bool, body: &bytes::Bytes, nonce: [u8; 16], id: u64| {
+            let tcp = tcp.clone();
+            let ep = ep.clone();
+            let env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+                ControlAuthRole::OperatorAdmin,
+                &admin_secret,
+                op as u16,
+                current_wall_ms(),
+                nonce,
+                body,
+            ));
+            let flags = if mutating {
+                WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE
+            } else {
+                WIRE_FLAG_HAS_AUTH_ENVELOPE
+            };
+            let hdr = WireFrameHeader::new(
+                op as u16,
+                flags,
+                id,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_target_shard(HomeShardId(0));
+            async move {
+                let sealed = tcp
+                    .call_rpc_frame(&ep, hdr, env.clone(), rpc_timeout)
+                    .await
+                    .unwrap();
+                let (_nid, inner) = open_authenticated_admin_response(
+                    &sealed,
+                    &admin_secret,
+                    ControlAuthRole::OperatorAdmin,
+                    op as u16,
+                    &nonce,
+                )
+                .unwrap();
+                (inner.to_vec(), env, hdr)
+            }
+        };
+
+    let set_q_body = bytes::Bytes::from(
+        zulufs_common::encode_compact(&SetDirQuotaReq {
+            dir_ino: qa,
+            max_bytes: 1_048_576,
+            max_inodes: 16,
+        })
+        .unwrap(),
+    );
+    let (raw_q, set_q_env, set_q_hdr) = call_admin(
+        RpcOpCode::NsSetDirQuota,
+        true,
+        &set_q_body,
+        [0x51; 16],
+        req_id,
+    )
+    .await;
+    req_id += 1;
+    let q_resp: DirQuota = zulufs_common::decode_compact(&raw_q).unwrap();
+    assert_eq!(q_resp.max_bytes, 1_048_576);
+    let replay_err = tcp
+        .call_rpc_frame(&ep, set_q_hdr, set_q_env, rpc_timeout)
+        .await
+        .expect_err("replayed OperatorAdmin NsSetDirQuota nonce must be rejected");
+    assert!(matches!(replay_err, ZulufsError::PermissionDenied(_)));
+
+    let (raw_lt, _, _) = call_admin(
+        RpcOpCode::NsListTrash,
+        false,
+        &cases[1].2,
+        [0x52; 16],
+        req_id,
+    )
+    .await;
+    req_id += 1;
+    let lt_resp: ListTrashResp = zulufs_common::decode_compact(&raw_lt).unwrap();
+    assert_eq!(lt_resp.items.len(), 2);
+
+    let (raw_li, _, _) = call_admin(
+        RpcOpCode::NsListInodes,
+        false,
+        &cases[4].2,
+        [0x53; 16],
+        req_id,
+    )
+    .await;
+    req_id += 1;
+    let li_resp: ListInodesResp = zulufs_common::decode_compact(&raw_li).unwrap();
+    assert!(li_resp.live_inodes.contains(&f1.inode_id));
+
+    let (raw_pt, _, _) = call_admin(
+        RpcOpCode::NsPurgeTrash,
+        true,
+        &cases[3].2,
+        [0x54; 16],
+        req_id,
+    )
+    .await;
+    req_id += 1;
+    let pt_resp: PurgeTrashResp = zulufs_common::decode_compact(&raw_pt).unwrap();
+    assert_eq!(pt_resp.purged, 1);
+
+    let (raw_rt, _, _) = call_admin(
+        RpcOpCode::NsRestoreTrash,
+        true,
+        &cases[2].2,
+        [0x55; 16],
+        req_id,
+    )
+    .await;
+    let rt_resp: TrashRecord = zulufs_common::decode_compact(&raw_rt).unwrap();
+    assert_eq!(rt_resp.inode_id, f2.inode_id);
+
+    srv_a.shutdown().await;
+
+    // --- Part B: Full writable tail charged on cross-quota renames ---
+    let mib = 1024 * 1024u64;
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let mk_home = |name: &str| {
+        let s0 = Arc::clone(s0);
+        let name = name.to_owned();
+        async move {
+            s0.mkdir(MkdirReq {
+                parent: InodeId::ROOT,
+                name,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            })
+            .await
+            .unwrap()
+            .attr
+            .inode_id
+        }
+    };
+
+    let src_dir = mk_home("c26_src").await;
+    let dst_1b = mk_home("c26_dst_1b").await;
+    let dst_short = mk_home("c26_dst_short").await;
+    let dst_part = mk_home("c26_dst_part").await;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: dst_1b,
+        max_bytes: 1,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: dst_short,
+        max_bytes: 64 * mib - 1,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: dst_part,
+        max_bytes: 63 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    // Open empty 1-chunk file (`size = 0`, `tail = 64 MiB`).
+    let f_empty = s0
+        .create(CreateReq {
+            parent: src_dir,
+            name: "empty1c.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2610,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f_empty.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+
+    for (dst, label) in [(dst_1b, "dst_1b"), (dst_short, "dst_short")] {
+        let err = s0
+            .rename(RenameReq {
+                src_parent: src_dir,
+                src_name: "empty1c.bin".into(),
+                dst_parent: dst,
+                dst_name: "moved.bin".into(),
+            })
+            .await
+            .expect_err(&format!(
+                "rename into {label} without full 64 MiB tail must fail"
+            ));
+        assert_eq!(err.posix_error_kind(), PosixErrorKind::Edquot);
+        let q = s0
+            .get_dir_quota(GetDirQuotaReq { dir_ino: dst })
+            .await
+            .unwrap()
+            .quota
+            .unwrap();
+        assert_eq!(q.used_bytes, 0);
+        assert_eq!(q.used_inodes, 0);
+    }
+
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: dst_short,
+        max_bytes: 64 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: src_dir,
+        src_name: "empty1c.bin".into(),
+        dst_parent: dst_short,
+        dst_name: "moved.bin".into(),
+    })
+    .await
+    .expect("rename into 64 MiB quota must succeed and charge full tail");
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: dst_short })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        64 * mib
+    );
+    let kb_empty = u64::from_be_bytes(
+        s0.kv()
+            .get(
+                s0.cfs().state_cf,
+                &encode_ino_key3(b"KB/", f_empty.inode_id),
+            )
+            .await
+            .unwrap()
+            .expect("KB/ must persist full 64 MiB reservation")
+            .as_ref()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(kb_empty, 64 * mib);
+
+    // Open partial file (`size = 10 MiB`, `alloc_map = Dense { 1 }`, `tail = 54 MiB`).
+    let f_part = s0
+        .create(CreateReq {
+            parent: src_dir,
+            name: "part10m.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2610,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f_part.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    s0.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f_part.inode_id,
+        session_id: 2610,
+        min_size: 10 * mib,
+        observed_truncate_seq: f_part.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.rename(RenameReq {
+            src_parent: src_dir,
+            src_name: "part10m.bin".into(),
+            dst_parent: dst_part,
+            dst_name: "part_moved.bin".into(),
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: dst_part,
+        max_bytes: 64 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: src_dir,
+        src_name: "part10m.bin".into(),
+        dst_parent: dst_part,
+        dst_name: "part_moved.bin".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: dst_part })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        64 * mib
+    );
+    let kb_part = u64::from_be_bytes(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f_part.inode_id))
+            .await
+            .unwrap()
+            .expect("KB/ must persist 54 MiB tail")
+            .as_ref()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(kb_part, 54 * mib);
+
+    // Closed empty 1-chunk file (trimmed to Dense { 0 }) renames cleanly into 1-byte quota.
+    let f_closed = s0
+        .create(CreateReq {
+            parent: src_dir,
+            name: "closed_empty.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2610,
+            handle_id: 3,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.reserve_chunks(ReserveChunksReq {
+        inode_id: f_closed.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: f_closed.inode_id,
+        session_id: 2610,
+        handle_id: 3,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: f_closed.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.rename(RenameReq {
+        src_parent: src_dir,
+        src_name: "closed_empty.bin".into(),
+        dst_parent: dst_1b,
+        dst_name: "closed_moved.bin".into(),
+    })
+    .await
+    .expect("trimmed closed empty file must rename into 1-byte quota");
+
+    // Remote shard (Shard 1-homed dirs and file moving into a remote Shard 0-rooted quota domain).
+    let rem_noq_root = mk_home("c26_rem_noq_root").await;
+    let rem_qroot = mk_home("c26_rem_qroot").await;
+    for d in [rem_noq_root, rem_qroot] {
+        s0.pre_shard_dir(PreShardDirReq {
+            dir_ino: d,
+            shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+        })
+        .await
+        .unwrap();
+    }
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: rem_qroot,
+        max_bytes: 1,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    let rem_src_name = find_name_for_half("c26_rsrc_dir", true, 0);
+    let rem_dst_name = find_name_for_half("c26_rdst_dir", true, 0);
+    let rem_src = s1
+        .mkdir(MkdirReq {
+            parent: rem_noq_root,
+            name: rem_src_name,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let rem_dst = s1
+        .mkdir(MkdirReq {
+            parent: rem_qroot,
+            name: rem_dst_name,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    assert_eq!(rem_src.home_shard(), HomeShardId(1));
+    assert_eq!(rem_dst.home_shard(), HomeShardId(1));
+
+    let rs_name = "c26_rs.bin".to_owned();
+    let rd_name = "c26_rd.bin".to_owned();
+    let f_rem = s1
+        .create(CreateReq {
+            parent: rem_src,
+            name: rs_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2611,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_rem.inode_id.home_shard(), HomeShardId(1));
+    s1.reserve_chunks(ReserveChunksReq {
+        inode_id: f_rem.inode_id,
+        target_chunk_idx: 0,
+        sparse: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s1.rename(RenameReq {
+            src_parent: rem_src,
+            src_name: rs_name.clone(),
+            dst_parent: rem_dst,
+            dst_name: rd_name.clone(),
+        })
+        .await
+        .unwrap_err()
+        .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: rem_qroot,
+        max_bytes: 64 * mib,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    s1.rename(RenameReq {
+        src_parent: rem_src,
+        src_name: rs_name,
+        dst_parent: rem_dst,
+        dst_name: rd_name,
+    })
+    .await
+    .expect("remote rename with 64 MiB quota must succeed and charge full tail");
+    let kb_rem = u64::from_be_bytes(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_ino_key3(b"KB/", f_rem.inode_id))
+            .await
+            .unwrap()
+            .expect("remote KB/ must persist full 64 MiB tail")
+            .as_ref()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(kb_rem, 64 * mib);
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: rem_qroot })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        64 * mib
+    );
+
+    srv.shutdown().await;
+}

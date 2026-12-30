@@ -48,6 +48,9 @@ enum CsiCommand {
         endpoint: String,
         #[arg(long, default_value = "csi_volumes")]
         volumes_root: String,
+        /// Optional path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
     /// Run CSI v1 Identity + Node Protobuf gRPC service over a UNIX domain socket backed by a
     /// node-shared Mount Daemon FUSE mountpoint and USRBIO daemon.
@@ -119,11 +122,29 @@ async fn main() -> ExitCode {
             meta_endpoints,
             endpoint,
             volumes_root,
+            admin_token_file,
         } => {
             if let Err(e) = validate_volumes_root(&volumes_root) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
+            let admin_auth = if admin_token_file.is_some()
+                || std::env::var_os("ZULUFS_ADMIN_AUTH_TOKEN").is_some()
+            {
+                match zulufs_cli::AdminRpcAuth::resolve_for_cli(
+                    admin_token_file.as_deref(),
+                    None,
+                    false,
+                ) {
+                    Ok(auth) => Some(auth),
+                    Err(e) => {
+                        eprintln!("zulufs-csi controller admin auth error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
             let eps = meta_endpoints
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
@@ -136,7 +157,13 @@ async fn main() -> ExitCode {
                 }
             };
             let svc = match CsiControllerService::try_new(Arc::clone(&client), volumes_root) {
-                Ok(s) => Arc::new(s),
+                Ok(s) => {
+                    let s = match admin_auth {
+                        Some(auth) => s.with_admin_auth(auth),
+                        None => s,
+                    };
+                    Arc::new(s)
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     client.shutdown();

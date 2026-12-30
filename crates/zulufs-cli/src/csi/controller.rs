@@ -53,6 +53,7 @@ pub struct DeleteVolumeReq {
 pub struct CsiControllerService {
     client: Arc<ZulufsClient>,
     volumes_root_name: String,
+    admin_auth: crate::cluster_admin::AdminRpcAuth,
     volumes: Mutex<HashMap<String, CsiVolumeInfo>>,
     in_flight: Mutex<HashSet<String>>,
 }
@@ -94,9 +95,20 @@ impl CsiControllerService {
         Self {
             client,
             volumes_root_name: volumes_root_name.into(),
+            admin_auth: crate::cluster_admin::AdminRpcAuth {
+                role: zulufs_common::ControlAuthRole::OperatorAdmin,
+                secret: zulufs_common::default_admin_auth_secret(),
+            },
             volumes: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Configures explicit operator/break-glass credentials for CSI `pre_shard_dir` and
+    /// `set_dir_quota` Namespace admin RPCs.
+    pub fn with_admin_auth(mut self, auth: crate::cluster_admin::AdminRpcAuth) -> Self {
+        self.admin_auth = auth;
+        self
     }
 
     /// Creates a [`CsiControllerService`] after validating that `volumes_root_name` is a single
@@ -364,7 +376,12 @@ impl CsiControllerService {
                     if should_pre_shard
                         && let Err(err) = self
                             .client
-                            .pre_shard_dir(dir_ino, req.dir_shards.clone())
+                            .pre_shard_dir_with_auth(
+                                dir_ino,
+                                req.dir_shards.clone(),
+                                self.admin_auth.role,
+                                &self.admin_auth.secret,
+                            )
                             .await
                     {
                         if newly_created {
@@ -378,7 +395,13 @@ impl CsiControllerService {
                 // remote partitions installed by `pre_shard_dir`.
                 if let Err(err) = self
                     .client
-                    .set_dir_quota(dir_ino, req.capacity_bytes, req.max_inodes)
+                    .set_dir_quota_with_auth(
+                        dir_ino,
+                        req.capacity_bytes,
+                        req.max_inodes,
+                        self.admin_auth.role,
+                        &self.admin_auth.secret,
+                    )
                     .await
                 {
                     if newly_created {
@@ -537,7 +560,13 @@ impl CsiControllerService {
         if effective_capacity > 0 || max_inodes > 0 {
             let _ = self
                 .client
-                .set_dir_quota(attr.inode_id, effective_capacity, max_inodes)
+                .set_dir_quota_with_auth(
+                    attr.inode_id,
+                    effective_capacity,
+                    max_inodes,
+                    self.admin_auth.role,
+                    &self.admin_auth.secret,
+                )
                 .await
                 .map_err(ExpandVolumeError::Zulufs)?;
         }

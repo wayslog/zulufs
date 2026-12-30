@@ -833,10 +833,11 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             let tail = inode_max_writable_tail_bytes(&src_attr.alloc_map, src_attr.size);
             if tail > 0 {
                 let max_chunk = src_attr.alloc_map.reserved_upper_bound().max(1);
-                let min_write_end = u64::from(max_chunk - 1)
-                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
-                    .saturating_add(1)
-                    .max(src_attr.size.saturating_add(1));
+                let min_write_end = src_attr.size.saturating_add(tail).max(
+                    u64::from(max_chunk - 1)
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                        .saturating_add(1),
+                );
                 let plan = plan_chunk_reservation_quota_headroom(
                     fsm,
                     kv,
@@ -851,7 +852,9 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                     true,
                 )
                 .await?;
-                if let Some((rem, _)) = plan {
+                if let Some((rem, _)) = plan
+                    && rem > 0
+                {
                     commit_chunk_reservation_charge_cached(
                         fsm,
                         kv,

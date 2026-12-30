@@ -488,7 +488,16 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
 }
 
 pub(crate) const fn is_operator_admin_ns_rpc(op: RpcOpCode) -> bool {
-    matches!(op, RpcOpCode::NsPreShardDir | RpcOpCode::NsSplitDirSubrange)
+    matches!(
+        op,
+        RpcOpCode::NsPreShardDir
+            | RpcOpCode::NsSplitDirSubrange
+            | RpcOpCode::NsSetDirQuota
+            | RpcOpCode::NsListTrash
+            | RpcOpCode::NsRestoreTrash
+            | RpcOpCode::NsPurgeTrash
+            | RpcOpCode::NsListInodes
+    )
 }
 
 /// Hard capacity bound for authenticated `ClusterNode` shard-to-shard Namespace RPC replay
@@ -862,7 +871,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     op if is_operator_admin_ns_rpc(op) => match role {
                         ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
                         ControlAuthRole::BreakGlassAdmin => {
-                            self.require_break_glass_key("Namespace topology admin RPC")
+                            self.require_break_glass_key("Namespace admin RPC")
                         }
                         ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         ControlAuthRole::TargetNode | ControlAuthRole::CoordinatorFence => {

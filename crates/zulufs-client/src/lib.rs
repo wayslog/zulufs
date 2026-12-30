@@ -3911,17 +3911,21 @@ impl ZulufsClient {
         .await
     }
 
-    pub async fn set_dir_quota(
+    pub async fn set_dir_quota_with_auth(
         &self,
         dir_ino: InodeId,
         max_bytes: u64,
         max_inodes: u64,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<DirQuota> {
         self.router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsSetDirQuota,
                 true,
+                role,
+                secret,
                 &SetDirQuotaReq {
                     dir_ino,
                     max_bytes,
@@ -3929,6 +3933,23 @@ impl ZulufsClient {
                 },
             )
             .await
+    }
+
+    pub async fn set_dir_quota(
+        &self,
+        dir_ino: InodeId,
+        max_bytes: u64,
+        max_inodes: u64,
+    ) -> Result<DirQuota> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.set_dir_quota_with_auth(
+            dir_ino,
+            max_bytes,
+            max_inodes,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
     pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
@@ -3944,19 +3965,49 @@ impl ZulufsClient {
         Ok(resp.quota)
     }
 
-    pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
+    pub async fn list_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<ListTrashResp> {
         self.router
-            .call_meta_shard(shard, RpcOpCode::NsListTrash, false, &ListTrashReq {})
+            .call_meta_shard_authenticated(
+                shard,
+                RpcOpCode::NsListTrash,
+                false,
+                role,
+                secret,
+                &ListTrashReq {},
+            )
             .await
     }
 
-    pub async fn restore_trash(&self, shard: HomeShardId, op_id: u64) -> Result<InodeId> {
+    pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.list_trash_with_auth(
+            shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn restore_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        op_id: u64,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<InodeId> {
         let rec: zulufs_common::TrashRecord = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 shard,
                 RpcOpCode::NsRestoreTrash,
                 true,
+                role,
+                secret,
                 &RestoreTrashReq { op_id },
             )
             .await?;
@@ -3973,23 +4024,75 @@ impl ZulufsClient {
         Ok(rec.inode_id)
     }
 
-    pub async fn purge_trash(&self, shard: HomeShardId, op_id: Option<u64>) -> Result<u64> {
+    pub async fn restore_trash(&self, shard: HomeShardId, op_id: u64) -> Result<InodeId> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.restore_trash_with_auth(
+            shard,
+            op_id,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn purge_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        op_id: Option<u64>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<u64> {
         let resp: PurgeTrashResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 shard,
                 RpcOpCode::NsPurgeTrash,
                 true,
+                role,
+                secret,
                 &PurgeTrashReq { op_id },
             )
             .await?;
         Ok(resp.purged)
     }
 
-    pub async fn list_inodes(&self, shard: HomeShardId) -> Result<ListInodesResp> {
+    pub async fn purge_trash(&self, shard: HomeShardId, op_id: Option<u64>) -> Result<u64> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.purge_trash_with_auth(
+            shard,
+            op_id,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn list_inodes_with_auth(
+        &self,
+        shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<ListInodesResp> {
         self.router
-            .call_meta_shard(shard, RpcOpCode::NsListInodes, false, &ListInodesReq {})
+            .call_meta_shard_authenticated(
+                shard,
+                RpcOpCode::NsListInodes,
+                false,
+                role,
+                secret,
+                &ListInodesReq {},
+            )
             .await
+    }
+
+    pub async fn list_inodes(&self, shard: HomeShardId) -> Result<ListInodesResp> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.list_inodes_with_auth(
+            shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 }
 

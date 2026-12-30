@@ -48,6 +48,7 @@ pub use cluster_admin::{
 };
 pub use fsck::{
     FsckReport, OrphanChunkCandidate, connect_admin_client, format_fsck_table, run_online_fsck,
+    run_online_fsck_with_auth,
 };
 pub use storage_admin::{
     StorageInitOptions, StorageInspectReport, build_storage_serve_config,

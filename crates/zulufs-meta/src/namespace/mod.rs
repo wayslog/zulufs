@@ -4958,7 +4958,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             })?
             .clone();
         let payload = Bytes::from(zulufs_common::encode_compact(req)?);
-        let use_cluster_auth = crate::server::is_cluster_node_ns_rpc(op);
+        let use_cluster_auth = crate::server::is_cluster_node_ns_rpc(op)
+            || crate::server::is_operator_admin_ns_rpc(op);
         let flags = if mutating {
             zulufs_common::WIRE_FLAG_MUTATING
         } else {
