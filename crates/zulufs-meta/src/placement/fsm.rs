@@ -4,26 +4,31 @@
 //! - `TailSyncing -> PromoteTailLearner` replica migration bumping `ChainEpoch`
 //! - Gated content-immutable `2,048`-slot `AllocView` minting (`>= 20%` skew + `>= 1 h` cooldown)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use parking_lot::{Mutex, RwLock};
 use zulufs_common::{
-    AllocView, ChainEntry, ChainEpoch, ChainId, ChainTable, CompleteProbationResp,
+    AllocView, CfId, ChainEntry, ChainEpoch, ChainId, ChainTable, CompleteProbationResp,
     DetachTailLearnerResp, EnrollTargetResp, GetChainTableResp, RegisterTargetResp,
     ReportFatalIoResp, ReportHealthAndWitnessResp, Result, TargetId, TargetInfo, TargetState,
     TryPivotRebuildResp, WireRpcError, ZulufsError, endpoint_host_part,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, KvWriteBatch};
 
-use crate::placement::autonomy::{ChainRetirementFence, EnrolledTargetIdentity};
+use crate::placement::autonomy::{
+    ChainRetirementFence, EnrolledTargetIdentity, MAX_ADMIN_CONSUMED_AUTH_NONCES,
+    MAX_RAFT_NONCES_PER_TARGET,
+};
 use crate::placement::fault_state::{
     ChainMemberStage, check_min_in_ratio, is_active_serving_state, is_fatal_media_errno,
 };
-use crate::placement::types::{PlacementCmd, PlacementConfig, PlacementState};
+use crate::placement::types::{AuthNonceScope, PlacementCmd, PlacementConfig, PlacementState};
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
 
 const KEY_PLACEMENT_STATE: &[u8] = b"placement/state";
 const PREFIX_ALLOC_VIEW: &[u8] = b"alloc_view/";
+const PREFIX_AUTH_NONCE: &[u8] = b"placement/auth_nonce/";
+const AUTH_NONCE_KEY_LEN: usize = PREFIX_AUTH_NONCE.len() + 21;
 
 fn encode_alloc_view_key(id: u32) -> [u8; 15] {
     let mut out = [0u8; 15];
@@ -32,13 +37,120 @@ fn encode_alloc_view_key(id: u32) -> [u8; 15] {
     out
 }
 
+fn encode_auth_nonce_key(scope: AuthNonceScope, nonce: &[u8; 16]) -> [u8; AUTH_NONCE_KEY_LEN] {
+    let mut out = [0u8; AUTH_NONCE_KEY_LEN];
+    let p = PREFIX_AUTH_NONCE.len();
+    out[..p].copy_from_slice(PREFIX_AUTH_NONCE);
+    match scope {
+        AuthNonceScope::Admin => {
+            out[p] = 0;
+            out[p + 1..p + 5].copy_from_slice(&0u32.to_be_bytes());
+        }
+        AuthNonceScope::Target(tid) => {
+            out[p] = 1;
+            out[p + 1..p + 5].copy_from_slice(&tid.0.to_be_bytes());
+        }
+    }
+    out[p + 5..p + 21].copy_from_slice(nonce);
+    out
+}
+
+fn decode_auth_nonce_key(key: &[u8]) -> Result<(AuthNonceScope, [u8; 16])> {
+    let p = PREFIX_AUTH_NONCE.len();
+    if key.len() != AUTH_NONCE_KEY_LEN || !key.starts_with(PREFIX_AUTH_NONCE) {
+        return Err(ZulufsError::Codec(format!(
+            "invalid auth nonce key length {}",
+            key.len()
+        )));
+    }
+    let id = u32::from_be_bytes(key[p + 1..p + 5].try_into().expect("4 bytes"));
+    let scope = match key[p] {
+        0 => AuthNonceScope::Admin,
+        1 => AuthNonceScope::Target(TargetId(id)),
+        tag => {
+            return Err(ZulufsError::Codec(format!(
+                "invalid auth nonce scope tag {tag}"
+            )));
+        }
+    };
+    let nonce: [u8; 16] = key[p + 5..p + 21].try_into().expect("16 bytes");
+    Ok((scope, nonce))
+}
+
+#[inline]
+fn cap_for_raft_scope(scope: AuthNonceScope) -> usize {
+    match scope {
+        AuthNonceScope::Admin => MAX_ADMIN_CONSUMED_AUTH_NONCES,
+        AuthNonceScope::Target(_) => MAX_RAFT_NONCES_PER_TARGET,
+    }
+}
+
+#[derive(Default)]
+struct ScopeNonceBucket {
+    nonces: HashMap<[u8; 16], u64>,
+    by_expiry: BTreeSet<(u64, [u8; 16])>,
+}
+
+#[derive(Default)]
+struct AuthNonceLedger {
+    scopes: HashMap<AuthNonceScope, ScopeNonceBucket>,
+}
+
+struct StagedNonceDelta {
+    scope: AuthNonceScope,
+    nonce: [u8; 16],
+    expires_at_wall_ms: u64,
+    pruned: Vec<(u64, [u8; 16])>,
+}
+
+fn apply_staged_nonce_delta(ledger: &mut AuthNonceLedger, delta: StagedNonceDelta) {
+    let remove_bucket = if let Some(bucket) = ledger.scopes.get_mut(&delta.scope) {
+        for (exp, old_nonce) in delta.pruned {
+            bucket.by_expiry.remove(&(exp, old_nonce));
+            if bucket.nonces.get(&old_nonce) == Some(&exp) {
+                bucket.nonces.remove(&old_nonce);
+            }
+        }
+        bucket.nonces.is_empty()
+    } else {
+        false
+    };
+    if remove_bucket {
+        ledger.scopes.remove(&delta.scope);
+    }
+    let bucket = ledger.scopes.entry(delta.scope).or_default();
+    if let Some(prev_exp) = bucket.nonces.insert(delta.nonce, delta.expires_at_wall_ms) {
+        bucket.by_expiry.remove(&(prev_exp, delta.nonce));
+    }
+    bucket
+        .by_expiry
+        .insert((delta.expires_at_wall_ms, delta.nonce));
+}
+
+fn stage_nonce_delta_in_batch<B: KvWriteBatch>(
+    batch: &mut B,
+    state_cf: CfId,
+    delta: &StagedNonceDelta,
+) {
+    for &(_exp, old_nonce) in &delta.pruned {
+        let old_key = encode_auth_nonce_key(delta.scope, &old_nonce);
+        batch.delete(state_cf, &old_key);
+    }
+    let new_key = encode_auth_nonce_key(delta.scope, &delta.nonce);
+    batch.put(state_cf, &new_key, &delta.expires_at_wall_ms.to_le_bytes());
+}
+
 /// Thread-safe deterministic FSM for `PlacementGroup` (`gid = 0`).
 pub struct PlacementFsm {
     config: PlacementConfig,
     state: RwLock<PlacementState>,
+    /// Per-scope cluster-wide single-use auth nonces persisted under `PREFIX_AUTH_NONCE`.
+    nonces: RwLock<AuthNonceLedger>,
     /// Candidate state staged during `apply_command()` and swapped into `state` strictly in
     /// `post_commit()` so a failed `commit_batch` never diverges RAM from durable WAL.
     staged: Mutex<Option<PlacementState>>,
+    /// Staged auth nonce delta swapped into `nonces` strictly in `post_commit()`.
+    staged_nonce: Mutex<Option<StagedNonceDelta>>,
 }
 
 impl PlacementFsm {
@@ -49,7 +161,9 @@ impl PlacementFsm {
                 next_chain_id: 1,
                 ..PlacementState::default()
             }),
+            nonces: RwLock::new(AuthNonceLedger::default()),
             staged: Mutex::new(None),
+            staged_nonce: Mutex::new(None),
         }
     }
 
@@ -64,6 +178,58 @@ impl PlacementFsm {
 
     pub fn get_alloc_view(&self, id: u32) -> Option<AllocView> {
         self.state.read().alloc_views.get(&id).cloned()
+    }
+
+    pub fn has_consumed_auth_nonce(&self, scope: AuthNonceScope, nonce: &[u8; 16]) -> bool {
+        self.nonces
+            .read()
+            .scopes
+            .get(&scope)
+            .is_some_and(|b| b.nonces.contains_key(nonce))
+    }
+
+    fn prepare_auth_nonce(
+        &self,
+        scope: AuthNonceScope,
+        nonce: [u8; 16],
+        expires_at_wall_ms: u64,
+        proposed_ts_ms: u64,
+    ) -> Result<StagedNonceDelta> {
+        if nonce == [0u8; 16] {
+            return Err(ZulufsError::PermissionDenied(
+                "control-plane auth nonce must be non-zero".into(),
+            ));
+        }
+        let guard = self.nonces.read();
+        let mut pruned = Vec::new();
+        let mut cur_len = 0usize;
+        if let Some(bucket) = guard.scopes.get(&scope) {
+            if bucket.nonces.contains_key(&nonce) {
+                return Err(ZulufsError::PermissionDenied(
+                    "replayed control-plane auth nonce rejected".into(),
+                ));
+            }
+            cur_len = bucket.nonces.len();
+            for &(exp, old_nonce) in &bucket.by_expiry {
+                if exp < proposed_ts_ms {
+                    pruned.push((exp, old_nonce));
+                } else {
+                    break;
+                }
+            }
+        }
+        let remaining = cur_len.saturating_sub(pruned.len());
+        if remaining >= cap_for_raft_scope(scope) {
+            return Err(ZulufsError::Busy(format!(
+                "cluster-wide control-plane auth nonce cache full for scope {scope:?}"
+            )));
+        }
+        Ok(StagedNonceDelta {
+            scope,
+            nonce,
+            expires_at_wall_ms,
+            pruned,
+        })
     }
 
     pub fn active_target_ids(&self) -> Vec<TargetId> {
@@ -91,36 +257,45 @@ impl PlacementFsm {
 
     /// Direct deterministic FSM application helper for unit tests and Raft apply path.
     pub fn apply_cmd_for_test(&self, cmd: PlacementCmd, proposed_ts_ms: u64) -> Result<Vec<u8>> {
-        if let PlacementCmd::WithAuthNonce {
-            nonce,
-            expires_at_wall_ms,
-            inner,
-        } = cmd
-        {
-            let mut candidate = self.state.read().clone();
-            check_and_record_auth_nonce(&mut candidate, nonce, expires_at_wall_ms, proposed_ts_ms)?;
-            return match self.apply_inner(&mut candidate, *inner, proposed_ts_ms) {
-                Ok((resp, _)) => {
-                    *self.state.write() = candidate;
-                    Ok(resp)
+        match cmd {
+            PlacementCmd::ConsumeAuthNonce {
+                scope,
+                nonce,
+                expires_at_wall_ms,
+            } => {
+                let delta =
+                    self.prepare_auth_nonce(scope, nonce, expires_at_wall_ms, proposed_ts_ms)?;
+                apply_staged_nonce_delta(&mut self.nonces.write(), delta);
+                Ok(Vec::new())
+            }
+            PlacementCmd::WithAuthNonce {
+                scope,
+                nonce,
+                expires_at_wall_ms,
+                inner,
+            } => {
+                let delta =
+                    self.prepare_auth_nonce(scope, nonce, expires_at_wall_ms, proposed_ts_ms)?;
+                let mut candidate = self.state.read().clone();
+                match self.apply_inner(&mut candidate, *inner, proposed_ts_ms) {
+                    Ok((resp, _)) => {
+                        *self.state.write() = candidate;
+                        apply_staged_nonce_delta(&mut self.nonces.write(), delta);
+                        Ok(resp)
+                    }
+                    Err(err) => {
+                        apply_staged_nonce_delta(&mut self.nonces.write(), delta);
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    let mut nonce_only = self.state.read().clone();
-                    check_and_record_auth_nonce(
-                        &mut nonce_only,
-                        nonce,
-                        expires_at_wall_ms,
-                        proposed_ts_ms,
-                    )?;
-                    *self.state.write() = nonce_only;
-                    Err(err)
-                }
-            };
+            }
+            other => {
+                let mut candidate = self.state.read().clone();
+                let (resp, _) = self.apply_inner(&mut candidate, other, proposed_ts_ms)?;
+                *self.state.write() = candidate;
+                Ok(resp)
+            }
         }
-        let mut candidate = self.state.read().clone();
-        let (resp, _) = self.apply_inner(&mut candidate, cmd, proposed_ts_ms)?;
-        *self.state.write() = candidate;
-        Ok(resp)
     }
 
     fn apply_inner(
@@ -1622,53 +1797,13 @@ impl PlacementFsm {
                 }
                 Ok((Vec::new(), None))
             }
-            PlacementCmd::ConsumeAuthNonce {
-                nonce,
-                expires_at_wall_ms,
-            } => {
-                check_and_record_auth_nonce(st, nonce, expires_at_wall_ms, proposed_ts_ms)?;
-                Ok((Vec::new(), None))
-            }
-            PlacementCmd::WithAuthNonce {
-                nonce,
-                expires_at_wall_ms,
-                inner,
-            } => {
-                check_and_record_auth_nonce(st, nonce, expires_at_wall_ms, proposed_ts_ms)?;
-                self.apply_inner(st, *inner, proposed_ts_ms)
+            PlacementCmd::ConsumeAuthNonce { .. } | PlacementCmd::WithAuthNonce { .. } => {
+                Err(ZulufsError::InvalidArgument(
+                    "auth nonce wrapper must be handled at PlacementFsm entry point".into(),
+                ))
             }
         }
     }
-}
-
-fn check_and_record_auth_nonce(
-    st: &mut PlacementState,
-    nonce: [u8; 16],
-    expires_at_wall_ms: u64,
-    proposed_ts_ms: u64,
-) -> Result<()> {
-    if nonce == [0u8; 16] {
-        return Err(ZulufsError::PermissionDenied(
-            "control-plane auth nonce must be non-zero".into(),
-        ));
-    }
-    st.ext
-        .consumed_auth_nonces
-        .retain(|_, exp| *exp >= proposed_ts_ms);
-    if st.ext.consumed_auth_nonces.contains_key(&nonce) {
-        return Err(ZulufsError::PermissionDenied(
-            "replayed control-plane auth nonce rejected".into(),
-        ));
-    }
-    if st.ext.consumed_auth_nonces.len() >= crate::placement::autonomy::MAX_CONSUMED_AUTH_NONCES {
-        return Err(ZulufsError::Busy(
-            "cluster-wide control-plane auth nonce cache full".into(),
-        ));
-    }
-    st.ext
-        .consumed_auth_nonces
-        .insert(nonce, expires_at_wall_ms);
-    Ok(())
 }
 
 fn fence_restarted_draining_target(
@@ -2097,79 +2232,51 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
         req: &MetaRaftRequest,
     ) -> MetaRaftResponse {
         *self.staged.lock() = None;
+        *self.staged_nonce.lock() = None;
         let cmd: PlacementCmd = match zulufs_common::decode_compact(&req.payload) {
             Ok(c) => c,
             Err(e) => return MetaRaftResponse::Err(WireRpcError::Codec(e.to_string())),
         };
-        if let PlacementCmd::WithAuthNonce {
-            nonce,
-            expires_at_wall_ms,
-            inner,
-        } = cmd
-        {
-            let mut candidate = self.state.read().clone();
-            if let Err(err) = check_and_record_auth_nonce(
-                &mut candidate,
+        let (nonce_delta, inner_cmd) = match cmd {
+            PlacementCmd::ConsumeAuthNonce {
+                scope,
                 nonce,
                 expires_at_wall_ms,
-                req.proposed_ts_ms,
-            ) {
-                *self.staged.lock() = None;
-                return MetaRaftResponse::Err(WireRpcError::from(&err));
+            } => {
+                let delta = match self.prepare_auth_nonce(
+                    scope,
+                    nonce,
+                    expires_at_wall_ms,
+                    req.proposed_ts_ms,
+                ) {
+                    Ok(d) => d,
+                    Err(err) => return MetaRaftResponse::Err(WireRpcError::from(&err)),
+                };
+                stage_nonce_delta_in_batch(batch, cfs.state_cf, &delta);
+                *self.staged_nonce.lock() = Some(delta);
+                return MetaRaftResponse::Ok(Vec::new());
             }
-            return match self.apply_inner(&mut candidate, *inner, req.proposed_ts_ms) {
-                Ok((resp_bytes, newly_minted)) => {
-                    let Ok(encoded_state) = zulufs_common::encode_compact(&candidate) else {
-                        return MetaRaftResponse::Err(WireRpcError::Codec(
-                            "failed encoding PlacementState".into(),
-                        ));
-                    };
-                    let Ok(encoded_ext) = zulufs_common::encode_compact(&candidate.ext) else {
-                        return MetaRaftResponse::Err(WireRpcError::Codec(
-                            "failed encoding PlacementExtState".into(),
-                        ));
-                    };
-                    batch.put(cfs.state_cf, KEY_PLACEMENT_STATE, &encoded_state);
-                    batch.put(
-                        cfs.state_cf,
-                        crate::placement::autonomy::KEY_PLACEMENT_EXT_STATE,
-                        &encoded_ext,
-                    );
-                    if let Some(view) = newly_minted {
-                        let key = encode_alloc_view_key(view.alloc_view_id);
-                        batch.put(cfs.state_cf, &key, &view.encode());
-                    }
-                    *self.staged.lock() = Some(candidate);
-                    MetaRaftResponse::Ok(resp_bytes)
-                }
-                Err(err) => {
-                    let mut nonce_only = self.state.read().clone();
-                    if let Err(nonce_err) = check_and_record_auth_nonce(
-                        &mut nonce_only,
-                        nonce,
-                        expires_at_wall_ms,
-                        req.proposed_ts_ms,
-                    ) {
-                        *self.staged.lock() = None;
-                        return MetaRaftResponse::Err(WireRpcError::from(&nonce_err));
-                    }
-                    let Ok(encoded_ext) = zulufs_common::encode_compact(&nonce_only.ext) else {
-                        return MetaRaftResponse::Err(WireRpcError::Codec(
-                            "failed encoding PlacementExtState".into(),
-                        ));
-                    };
-                    batch.put(
-                        cfs.state_cf,
-                        crate::placement::autonomy::KEY_PLACEMENT_EXT_STATE,
-                        &encoded_ext,
-                    );
-                    *self.staged.lock() = Some(nonce_only);
-                    MetaRaftResponse::Err(WireRpcError::from(&err))
-                }
-            };
-        }
+            PlacementCmd::WithAuthNonce {
+                scope,
+                nonce,
+                expires_at_wall_ms,
+                inner,
+            } => {
+                let delta = match self.prepare_auth_nonce(
+                    scope,
+                    nonce,
+                    expires_at_wall_ms,
+                    req.proposed_ts_ms,
+                ) {
+                    Ok(d) => d,
+                    Err(err) => return MetaRaftResponse::Err(WireRpcError::from(&err)),
+                };
+                (Some(delta), *inner)
+            }
+            other => (None, other),
+        };
         let mut candidate = self.state.read().clone();
-        match self.apply_inner(&mut candidate, cmd, req.proposed_ts_ms) {
+        match self.apply_inner(&mut candidate, inner_cmd, req.proposed_ts_ms) {
             Ok((resp_bytes, newly_minted)) => {
                 let Ok(encoded_state) = zulufs_common::encode_compact(&candidate) else {
                     return MetaRaftResponse::Err(WireRpcError::Codec(
@@ -2191,11 +2298,19 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
                     let key = encode_alloc_view_key(view.alloc_view_id);
                     batch.put(cfs.state_cf, &key, &view.encode());
                 }
+                if let Some(delta) = nonce_delta {
+                    stage_nonce_delta_in_batch(batch, cfs.state_cf, &delta);
+                    *self.staged_nonce.lock() = Some(delta);
+                }
                 *self.staged.lock() = Some(candidate);
                 MetaRaftResponse::Ok(resp_bytes)
             }
             Err(err) => {
                 *self.staged.lock() = None;
+                if let Some(delta) = nonce_delta {
+                    stage_nonce_delta_in_batch(batch, cfs.state_cf, &delta);
+                    *self.staged_nonce.lock() = Some(delta);
+                }
                 MetaRaftResponse::Err(WireRpcError::from(&err))
             }
         }
@@ -2205,14 +2320,18 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
         if let Some(committed) = self.staged.lock().take() {
             *self.state.write() = committed;
         }
+        if let Some(delta) = self.staged_nonce.lock().take() {
+            apply_staged_nonce_delta(&mut self.nonces.write(), delta);
+        }
     }
 
     fn has_staged_commit_on_err(&self) -> bool {
-        self.staged.lock().is_some()
+        self.staged_nonce.lock().is_some()
     }
 
     async fn reload_from_kv(&self, kv: &K, cfs: GroupCfHandles) -> Result<()> {
         *self.staged.lock() = None;
+        *self.staged_nonce.lock() = None;
         let mut loaded = match kv.get(cfs.state_cf, KEY_PLACEMENT_STATE).await? {
             Some(raw) => zulufs_common::decode_compact::<PlacementState>(&raw)?,
             None => PlacementState {
@@ -2234,7 +2353,25 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for PlacementFsm {
             let view = AllocView::decode(&v)?;
             loaded.alloc_views.insert(view.alloc_view_id, view);
         }
+        let mut loaded_nonces = AuthNonceLedger::default();
+        let nonce_rows = kv.scan_prefix(cfs.state_cf, PREFIX_AUTH_NONCE).await?;
+        for (k, v) in nonce_rows {
+            if v.len() != 8 {
+                return Err(ZulufsError::Codec(format!(
+                    "invalid auth nonce value length {}",
+                    v.len()
+                )));
+            }
+            let (scope, nonce) = decode_auth_nonce_key(&k)?;
+            let exp_wall = u64::from_le_bytes(v[..8].try_into().expect("8 bytes"));
+            let bucket = loaded_nonces.scopes.entry(scope).or_default();
+            if let Some(prev_exp) = bucket.nonces.insert(nonce, exp_wall) {
+                bucket.by_expiry.remove(&(prev_exp, nonce));
+            }
+            bucket.by_expiry.insert((exp_wall, nonce));
+        }
         *self.state.write() = loaded;
+        *self.nonces.write() = loaded_nonces;
         Ok(())
     }
 }

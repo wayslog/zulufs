@@ -645,11 +645,15 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         )
                     {
                         let exp_wall = ts_ms
-                            .max(now_ms)
-                            .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2));
+                            .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
+                            .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
                         return Ok(VerifiedAuth {
                             inner_payload: Bytes::copy_from_slice(inner),
-                            auth_nonce: Some((nonce, exp_wall)),
+                            auth_nonce: Some((
+                                crate::placement::AuthNonceScope::Target(cand),
+                                nonce,
+                                exp_wall,
+                            )),
                             target_resp_seal: Some((key, cand, nonce)),
                         });
                     }
@@ -933,12 +937,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             verify_peer_matches_advertised_endpoint(ctx.peer_addr, &ep)?;
         }
 
-        let auth_nonce = (!is_raft).then_some((
-            nonce,
-            ts_ms
-                .max(now_ms)
-                .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2)),
-        ));
+        let scope = match resolved_target_seal {
+            Some((_, tid)) => crate::placement::AuthNonceScope::Target(tid),
+            None => crate::placement::AuthNonceScope::Admin,
+        };
+        let exp_wall = ts_ms
+            .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
+            .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
+        let auth_nonce = (!is_raft).then_some((scope, nonce, exp_wall));
         Ok(VerifiedAuth {
             inner_payload: Bytes::copy_from_slice(inner),
             auth_nonce,

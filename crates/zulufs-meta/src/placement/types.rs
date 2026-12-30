@@ -96,14 +96,23 @@ pub enum PlacementCmd {
     },
     /// Appended at end to preserve positional compact codec indices for existing variants.
     ConsumeAuthNonce {
+        scope: AuthNonceScope,
         nonce: [u8; 16],
         expires_at_wall_ms: u64,
     },
     WithAuthNonce {
+        scope: AuthNonceScope,
         nonce: [u8; 16],
         expires_at_wall_ms: u64,
         inner: Box<PlacementCmd>,
     },
+}
+
+/// Partitioning scope isolating high-frequency per-target auth nonces from privileged admin nonces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AuthNonceScope {
+    Admin,
+    Target(TargetId),
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.

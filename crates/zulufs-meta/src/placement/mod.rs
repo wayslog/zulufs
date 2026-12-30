@@ -7,7 +7,7 @@ pub mod fault_state;
 pub mod fsm;
 pub mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,7 +39,7 @@ pub use fault_state::{
     is_active_serving_state, is_fatal_media_errno, ms_until_reuse,
 };
 pub use fsm::PlacementFsm;
-pub use types::{PlacementCmd, PlacementConfig, PlacementState};
+pub use types::{AuthNonceScope, PlacementCmd, PlacementConfig, PlacementState};
 
 use crate::raft_adaptor::{MetaRaftRequest, MetaRaftResponse, MetaTypeConfig, PLACEMENT_GROUP_ID};
 
@@ -57,6 +57,9 @@ struct LeaderTargetLeases {
     /// detection (`audit.md` Defect 6, `A-P1-2`, `A-P1-4`). Per-worker stall tracking ensures a
     /// single deadlocked worker thread is never masked by healthy sibling workers!
     worker_tickets: HashMap<TargetId, (u64, Vec<u64>, Vec<u32>)>,
+    /// Tracks `(boot_instance_id, max_heartbeat_seq)` for authenticated replay rejection across
+    /// leader-local fast-path heartbeats.
+    last_heartbeat_seq: HashMap<TargetId, (u64, u64)>,
 }
 
 impl LeaderTargetLeases {
@@ -66,11 +69,33 @@ impl LeaderTargetLeases {
             seeded_term: 0,
             expiries_ms: HashMap::new(),
             worker_tickets: HashMap::new(),
+            last_heartbeat_seq: HashMap::new(),
         }
     }
 
     fn now_mono_ms(&self) -> u64 {
         self.epoch_origin.elapsed().as_millis() as u64
+    }
+
+    /// Rejects non-monotonic authenticated `heartbeat_seq` values within the same `boot_instance_id`
+    /// or from an older `boot_instance_id` (`seq == 0` is ignored for unsequenced synthetic callers).
+    fn check_and_record_heartbeat_seq(
+        &mut self,
+        target_id: TargetId,
+        boot_instance_id: u64,
+        seq: u64,
+    ) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if let Some(&(prev_boot, prev_seq)) = self.last_heartbeat_seq.get(&target_id)
+            && (boot_instance_id < prev_boot || (boot_instance_id == prev_boot && seq <= prev_seq))
+        {
+            return false;
+        }
+        self.last_heartbeat_seq
+            .insert(target_id, (boot_instance_id, seq));
+        true
     }
 
     /// Returns `true` if ANY pinned worker thread stalled across `>= max_stalls` heartbeats.
@@ -112,8 +137,27 @@ impl LeaderTargetLeases {
     }
 }
 
-/// Consumed authentication nonce metadata `(nonce, expires_at_wall_ms)`.
-pub(crate) type AuthNonce = ([u8; 16], u64);
+/// Consumed authentication nonce metadata `(scope, nonce, expires_at_wall_ms)`.
+pub(crate) type AuthNonce = (AuthNonceScope, [u8; 16], u64);
+
+#[inline]
+fn cap_for_local_scope(scope: AuthNonceScope) -> usize {
+    match scope {
+        AuthNonceScope::Admin => autonomy::MAX_ADMIN_CONSUMED_AUTH_NONCES,
+        AuthNonceScope::Target(_) => autonomy::MAX_LOCAL_NONCES_PER_TARGET,
+    }
+}
+
+#[derive(Default)]
+struct LocalScopeNonceBucket {
+    nonces: HashMap<[u8; 16], (u64, Instant)>,
+    by_mono_expiry: BTreeSet<(Instant, [u8; 16])>,
+}
+
+#[derive(Default)]
+struct LocalNonceCache {
+    scopes: HashMap<AuthNonceScope, LocalScopeNonceBucket>,
+}
 
 /// High-level `PlacementGroup` (`gid = 0`) Raft service.
 pub struct PlacementService {
@@ -122,8 +166,8 @@ pub struct PlacementService {
     transport: Arc<DualModeTransport>,
     node_secret: [u8; 32],
     leases: Mutex<LeaderTargetLeases>,
-    /// Leader-local replay cache for read-only / non-mutating authenticated control RPCs.
-    seen_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
+    /// Leader-local per-scope replay cache for read-only / non-mutating authenticated control RPCs.
+    seen_nonces: Mutex<LocalNonceCache>,
     /// Serializes `target_heartbeat` lease renewals against `sweep_expired_targets_once` fencing
     /// so an ACK can never race an in-flight `FenceExpiredTargets` Raft entry (`ADR-0012`).
     lease_op_lock: tokio::sync::Mutex<()>,
@@ -148,7 +192,7 @@ impl PlacementService {
             transport,
             node_secret,
             leases: Mutex::new(LeaderTargetLeases::new()),
-            seen_nonces: Mutex::new(HashMap::new()),
+            seen_nonces: Mutex::new(LocalNonceCache::default()),
             lease_op_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -232,7 +276,8 @@ impl PlacementService {
         auth_nonce: Option<AuthNonce>,
     ) -> Result<Vec<u8>> {
         let wrapped = match auth_nonce {
-            Some((nonce, expires_at_wall_ms)) => PlacementCmd::WithAuthNonce {
+            Some((scope, nonce, expires_at_wall_ms)) => PlacementCmd::WithAuthNonce {
+                scope,
                 nonce,
                 expires_at_wall_ms,
                 inner: Box::new(cmd),
@@ -256,9 +301,10 @@ impl PlacementService {
     }
 
     async fn consume_auth_nonce_cluster_wide(&self, auth_nonce: Option<AuthNonce>) -> Result<()> {
-        if let Some((nonce, expires_at_wall_ms)) = auth_nonce {
+        if let Some((scope, nonce, expires_at_wall_ms)) = auth_nonce {
             let _ = self
                 .propose(PlacementCmd::ConsumeAuthNonce {
+                    scope,
                     nonce,
                     expires_at_wall_ms,
                 })
@@ -268,7 +314,7 @@ impl PlacementService {
     }
 
     fn consume_local_auth_nonce(&self, auth_nonce: Option<AuthNonce>) -> Result<()> {
-        let Some((nonce, expires_at_wall_ms)) = auth_nonce else {
+        let Some((scope, nonce, expires_at_wall_ms)) = auth_nonce else {
             return Ok(());
         };
         if nonce == [0u8; 16] {
@@ -276,41 +322,65 @@ impl PlacementService {
                 "control-plane auth nonce must be non-zero".into(),
             ));
         }
-        if self
-            .fsm
-            .snapshot_state()
-            .ext
-            .consumed_auth_nonces
-            .contains_key(&nonce)
-        {
+        if self.fsm.has_consumed_auth_nonce(scope, &nonce) {
             return Err(ZulufsError::PermissionDenied(
                 "replayed control-plane auth nonce rejected".into(),
             ));
         }
         let now_wall = now_wall_ms();
         let now_mono = Instant::now();
-        let mut seen = self.seen_nonces.lock();
-        seen.retain(|_, (exp_wall, exp_mono)| !(now_wall > *exp_wall && now_mono >= *exp_mono));
-        if seen.contains_key(&nonce) {
-            return Err(ZulufsError::PermissionDenied(
-                "replayed control-plane auth nonce rejected".into(),
-            ));
+        let mut cache = self.seen_nonces.lock();
+        let remove_bucket = if let Some(bucket) = cache.scopes.get_mut(&scope) {
+            if bucket.nonces.contains_key(&nonce) {
+                return Err(ZulufsError::PermissionDenied(
+                    "replayed control-plane auth nonce rejected".into(),
+                ));
+            }
+            let mut due = Vec::new();
+            for &(exp_mono, old_nonce) in &bucket.by_mono_expiry {
+                if exp_mono <= now_mono {
+                    due.push((exp_mono, old_nonce));
+                } else {
+                    break;
+                }
+            }
+            for (exp_mono, old_nonce) in due {
+                bucket.by_mono_expiry.remove(&(exp_mono, old_nonce));
+                if let Some(&(exp_wall, cur_mono)) = bucket.nonces.get(&old_nonce)
+                    && cur_mono == exp_mono
+                {
+                    if now_wall > exp_wall {
+                        bucket.nonces.remove(&old_nonce);
+                    } else {
+                        // Wall clock moved backward relative to monotonic timer: defer re-check by 5 s.
+                        let deferred = now_mono + Duration::from_secs(5);
+                        bucket.nonces.insert(old_nonce, (exp_wall, deferred));
+                        bucket.by_mono_expiry.insert((deferred, old_nonce));
+                    }
+                }
+            }
+            bucket.nonces.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            cache.scopes.remove(&scope);
         }
-        if seen.len() >= autonomy::MAX_CONSUMED_AUTH_NONCES {
-            return Err(ZulufsError::Busy(
-                "leader control-plane auth nonce cache full".into(),
-            ));
+        let bucket = cache.scopes.entry(scope).or_default();
+        if bucket.nonces.len() >= cap_for_local_scope(scope) {
+            return Err(ZulufsError::Busy(format!(
+                "leader control-plane auth nonce cache full for scope {scope:?}"
+            )));
         }
-        seen.insert(
-            nonce,
-            (
-                expires_at_wall_ms,
-                now_mono
-                    + Duration::from_millis(
-                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2),
-                    ),
-            ),
+        let rem_ms = expires_at_wall_ms.saturating_sub(now_wall).clamp(
+            autonomy::AUTH_NONCE_CLOCK_MARGIN_MS,
+            zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS
+                .saturating_mul(2)
+                .saturating_add(autonomy::AUTH_NONCE_CLOCK_MARGIN_MS),
         );
+        let exp_mono = now_mono + Duration::from_millis(rem_ms);
+        bucket.nonces.insert(nonce, (expires_at_wall_ms, exp_mono));
+        bucket.by_mono_expiry.insert((exp_mono, nonce));
         Ok(())
     }
 
@@ -463,6 +533,13 @@ impl PlacementService {
             {
                 leases.worker_tickets.remove(&target_id);
             }
+            if leases
+                .last_heartbeat_seq
+                .get(&target_id)
+                .is_some_and(|(prev_boot, _)| *prev_boot != boot_instance_id)
+            {
+                leases.last_heartbeat_seq.remove(&target_id);
+            }
             if allow_lease {
                 let now_ms = leases.now_mono_ms();
                 let new_exp = now_ms.saturating_add(grace);
@@ -529,6 +606,19 @@ impl PlacementService {
                 }
             }
         };
+
+        if auth_nonce.is_some()
+            && !self.leases.lock().check_and_record_heartbeat_seq(
+                req.target_id,
+                req.boot_instance_id,
+                req.heartbeat_seq,
+            )
+        {
+            self.consume_local_auth_nonce(auth_nonce)?;
+            return Err(ZulufsError::PermissionDenied(
+                "stale or replayed heartbeat_seq rejected".into(),
+            ));
+        }
 
         let (chain_table, active_alloc_view_id) = if needs_write {
             let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;

@@ -2687,21 +2687,16 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
             "preflight drain with no spare must fail with domain error, got {first_fail:?}"
         );
         assert!(
-            srv.placement()
-                .fsm()
-                .snapshot_state()
-                .ext
-                .consumed_auth_nonces
-                .contains_key(&fail_nonce),
-            "failed WithAuthNonce mutation must persist consumed nonce in PlacementExtState"
+            srv.placement().fsm().has_consumed_auth_nonce(
+                zulufs_meta::placement::AuthNonceScope::Admin,
+                &fail_nonce
+            ),
+            "failed WithAuthNonce mutation must persist consumed nonce under PREFIX_AUTH_NONCE"
         );
         assert!(
             srv.placement()
                 .fsm()
-                .snapshot_state()
-                .ext
-                .consumed_auth_nonces
-                .contains_key(&ok_nonce)
+                .has_consumed_auth_nonce(zulufs_meta::placement::AuthNonceScope::Admin, &ok_nonce)
         );
         raw_client.tcp().drop_peer(&ep).await;
         raw_client.tcp().shutdown();
@@ -2735,6 +2730,16 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(
+        srv2.placement()
+            .fsm()
+            .has_consumed_auth_nonce(zulufs_meta::placement::AuthNonceScope::Admin, &fail_nonce)
+    );
+    assert!(
+        srv2.placement()
+            .fsm()
+            .has_consumed_auth_nonce(zulufs_meta::placement::AuthNonceScope::Admin, &ok_nonce)
+    );
     let ep2 = srv2.endpoint().clone();
     srv2.placement()
         .register_target(reg_req(4, 4, 4, 1))
@@ -2786,4 +2791,93 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
     raw_client_after.tcp().drop_peer(&ep2).await;
     raw_client_after.tcp().shutdown();
     srv2.shutdown().await;
+}
+
+#[test]
+fn auth_nonce_scopes_isolate_admin_from_target_flood_and_bound_per_target_capacity() {
+    use zulufs_meta::placement::AuthNonceScope;
+    use zulufs_meta::placement::autonomy::MAX_RAFT_NONCES_PER_TARGET;
+
+    let fsm = PlacementFsm::new(PlacementConfig::default());
+    let make_nonce = |tag: u8, idx: u64| -> [u8; 16] {
+        let mut n = [0u8; 16];
+        n[0] = tag;
+        n[8..16].copy_from_slice(&idx.to_le_bytes());
+        n
+    };
+
+    // Saturate Target(1) up to MAX_RAFT_NONCES_PER_TARGET at t = 10_000 (exp = 340_000).
+    for i in 1..=(MAX_RAFT_NONCES_PER_TARGET as u64) {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ConsumeAuthNonce {
+                scope: AuthNonceScope::Target(TargetId(1)),
+                nonce: make_nonce(1, i),
+                expires_at_wall_ms: 340_000,
+            },
+            10_000,
+        )
+        .unwrap();
+    }
+    // 4,097th nonce for Target(1) must fail with Busy.
+    let overflow = fsm.apply_cmd_for_test(
+        PlacementCmd::ConsumeAuthNonce {
+            scope: AuthNonceScope::Target(TargetId(1)),
+            nonce: make_nonce(1, (MAX_RAFT_NONCES_PER_TARGET as u64) + 1),
+            expires_at_wall_ms: 340_000,
+        },
+        10_000,
+    );
+    assert!(
+        matches!(overflow, Err(ZulufsError::Busy(_))),
+        "expected Busy when Target(1) bucket is full, got {overflow:?}"
+    );
+
+    // Target(2) and Admin MUST remain completely unaffected while Target(1) is saturated!
+    let t2_nonce = make_nonce(2, 1);
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ConsumeAuthNonce {
+            scope: AuthNonceScope::Target(TargetId(2)),
+            nonce: t2_nonce,
+            expires_at_wall_ms: 340_000,
+        },
+        10_000,
+    )
+    .unwrap();
+    let admin_nonce = make_nonce(9, 1);
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ConsumeAuthNonce {
+            scope: AuthNonceScope::Admin,
+            nonce: admin_nonce,
+            expires_at_wall_ms: 400_000,
+        },
+        10_000,
+    )
+    .unwrap();
+    assert!(fsm.has_consumed_auth_nonce(AuthNonceScope::Target(TargetId(2)), &t2_nonce));
+    assert!(fsm.has_consumed_auth_nonce(AuthNonceScope::Admin, &admin_nonce));
+
+    // At t = 350_000 (past Target(1)'s 340_000 expiry, before Admin's 400_000 expiry):
+    // Target(1) prunes expired entries and accepts a fresh nonce, while replaying Admin fails closed.
+    let t1_fresh = make_nonce(1, 999_999);
+    fsm.apply_cmd_for_test(
+        PlacementCmd::ConsumeAuthNonce {
+            scope: AuthNonceScope::Target(TargetId(1)),
+            nonce: t1_fresh,
+            expires_at_wall_ms: 680_000,
+        },
+        350_000,
+    )
+    .unwrap();
+    assert!(fsm.has_consumed_auth_nonce(AuthNonceScope::Target(TargetId(1)), &t1_fresh));
+    assert!(matches!(
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ConsumeAuthNonce {
+                scope: AuthNonceScope::Admin,
+                nonce: admin_nonce,
+                expires_at_wall_ms: 680_000,
+            },
+            350_000,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
 }

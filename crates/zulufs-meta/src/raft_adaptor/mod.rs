@@ -265,7 +265,7 @@ impl<K: KvEngine + DirIndexStore, F: GroupFsm<K>> RaftStateMachine<MetaTypeConfi
                 .await
                 .map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
             *self.applied.lock() = next_applied;
-            if persist_fsm_state {
+            if matches!(entry.payload, EntryPayload::Normal(_)) && persist_fsm_state {
                 self.fsm.post_commit();
             }
             responses.push(resp);

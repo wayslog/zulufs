@@ -3654,21 +3654,26 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
                     ..
                 }) => {
                     let lep = EndpointAddr::from(addr.as_str());
+                    let is_configured = meta_endpoints.iter().any(|configured| configured == &lep);
                     let moved_to_other = lep != ep;
-                    state.write().cached_meta_leader = Some(lep.clone());
-                    if let Some(pos) = candidates.iter().position(|c| c == &lep) {
-                        candidates.remove(pos);
-                    }
-                    candidates.insert(0, lep);
-                    if moved_to_other && round < 2 {
-                        retry_immediately = true;
+                    if is_configured {
+                        state.write().cached_meta_leader = Some(lep.clone());
+                        if let Some(pos) = candidates.iter().position(|c| c == &lep) {
+                            candidates.remove(pos);
+                        }
+                        candidates.insert(0, lep);
+                        if moved_to_other && round < 2 {
+                            retry_immediately = true;
+                        }
                     }
                     last_err = ZulufsError::NotLeader {
                         group_id: 0,
                         leader_id: None,
                         leader_addr: Some(addr),
                     };
-                    break;
+                    if is_configured {
+                        break;
+                    }
                 }
                 Err(e @ ZulufsError::NotLeader { .. })
                 | Err(e @ ZulufsError::TransportClosed(_))
@@ -6377,7 +6382,7 @@ mod tests {
                             // Mode 0: unauthenticated poisoned table_epoch=u64::MAX-1 + PurgeRetiredChain.
                             // Mode 1: wrong-nonce MAC poisoned response.
                             // Mode 2: valid authenticated response with NO PurgeRetiredChain task.
-                            let (mut ct, tasks) = if cur_mode < 2 {
+                            let (ct, tasks) = if cur_mode < 2 {
                                 let poisoned = ChainTable {
                                     table_epoch: u64::MAX - 1,
                                     ..ChainTable::default()
@@ -6396,8 +6401,12 @@ mod tests {
                                 };
                                 (valid, Vec::new())
                             };
-                            if cur_mode == 2 {
-                                ct.table_epoch = 12;
+                            if cur_mode == 3 {
+                                return Err(ZulufsError::NotLeader {
+                                    group_id: 0,
+                                    leader_id: Some(99),
+                                    leader_addr: Some("127.0.0.1:1".into()),
+                                });
                             }
                             let raw = zulufs_common::encode_compact(
                                 &zulufs_common::PollHealingTasksResp {
@@ -6538,6 +6547,17 @@ mod tests {
                 .len(),
             1
         );
+
+        // Mode 3: unauthenticated NotLeader pointing outside configured meta_endpoints must NOT
+        // overwrite cached_meta_leader.
+        let expected_leader = srv.state.read().cached_meta_leader.clone();
+        assert!(expected_leader.is_some());
+        mode.store(3, std::sync::atomic::Ordering::Release);
+        let nl_res: Result<zulufs_common::PollHealingTasksResp> = srv
+            .call_meta_leader_public(RpcOpCode::PlacementPollHealingTasks, &poll_req)
+            .await;
+        assert!(matches!(nl_res, Err(ZulufsError::NotLeader { .. })));
+        assert_eq!(srv.state.read().cached_meta_leader, expected_leader);
 
         srv.shutdown();
         meta_tcp.shutdown();

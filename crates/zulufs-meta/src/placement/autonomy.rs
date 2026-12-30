@@ -78,8 +78,15 @@ pub struct ChainRetirementFence {
     pub initiated_ts_ms: u64,
 }
 
-/// Maximum cluster-wide persisted single-use control-plane auth nonces retained in [`PlacementExtState`].
-pub const MAX_CONSUMED_AUTH_NONCES: usize = 32_768;
+/// Maximum cluster-wide or leader-local single-use nonces reserved exclusively for
+/// privileged `OperatorAdmin`, `BreakGlassAdmin`, and `ClusterNode` control RPCs.
+pub const MAX_ADMIN_CONSUMED_AUTH_NONCES: usize = 16_384;
+/// Maximum cluster-wide Raft-persisted nonces per `TargetId` (~3-4 mutating RPCs/s * 330 s = ~1,320).
+pub const MAX_RAFT_NONCES_PER_TARGET: usize = 4_096;
+/// Maximum leader-local nonces per `TargetId` (~7 fast-path RPCs/s * 330 s = ~2,310).
+pub const MAX_LOCAL_NONCES_PER_TARGET: usize = 8_192;
+/// Extra 30 s retention margin beyond `ts_ms + DEFAULT_AUTH_MAX_SKEW_MS` for minor cross-node drift.
+pub const AUTH_NONCE_CLOCK_MARGIN_MS: u64 = 30_000;
 
 /// Extended `PlacementGroup` orchestration state persisted under [`KEY_PLACEMENT_EXT_STATE`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +107,6 @@ pub struct PlacementExtState {
     pub chain_rebuild_bytes_hint: BTreeMap<u32, u64>,
     /// Learners that failed catch-up on `chain_id` due to `ENOSPC` (`chain_id.0 -> (target_id.0 -> free_bytes_at_failure)`).
     pub capacity_rejected_learners: BTreeMap<u32, BTreeMap<u32, u64>>,
-    /// Cluster-wide consumed single-use control-plane auth nonces (`nonce -> expires_at_wall_ms`).
-    pub consumed_auth_nonces: BTreeMap<[u8; 16], u64>,
 }
 
 impl PlacementExtState {
