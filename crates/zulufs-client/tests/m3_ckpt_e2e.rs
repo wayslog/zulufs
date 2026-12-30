@@ -44,6 +44,7 @@ impl M3Cluster {
                 placement: PlacementConfig {
                     replication_factor: 3,
                     target_grace_ms,
+                    auto_expand_chains: false,
                     ..PlacementConfig::default()
                 },
                 namespace: NamespaceConfig {
@@ -133,10 +134,14 @@ impl M3Cluster {
             boot_instance_id,
             heartbeat_interval: Duration::from_millis(200),
         };
-        let srv = StorageRpcServer::start_with_dram_ring(
+        let srv = StorageRpcServer::start_with_autonomy(
             scfg,
             target,
             zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+            zulufs_storage::StorageAutonomyConfig {
+                enabled: false,
+                ..zulufs_storage::StorageAutonomyConfig::default()
+            },
         )
         .await
         .unwrap();

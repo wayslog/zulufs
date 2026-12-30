@@ -12,4 +12,4 @@ pub use raft_adaptor::{
     GroupCfHandles, GroupFsm, KvRaftLogStore, KvRaftStateMachine, MetaRaftRequest,
     MetaRaftResponse, MetaTypeConfig, PLACEMENT_GROUP_ID, namespace_group_id, open_group_cfs,
 };
-pub use server::{MetaServer, MetaServerConfig};
+pub use server::{MetaAuthConfig, MetaServer, MetaServerConfig};

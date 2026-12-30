@@ -591,3 +591,532 @@ proptest! {
         prop_assert_eq!((h1, p1, t1).cmp(&(h2, p2, t2)), c1.cmp(&c2));
     }
 }
+
+#[test]
+fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
+    use zulufs_common::{
+        ControlAuthRole, HmacSha256, HostId, NodeAuthCredential, RackId, RpcOpCode, Sha256,
+        TargetId, ZulufsError, derive_target_node_key, endpoint_host_part,
+        format_target_node_token, hex_decode_32, hex_encode_32, open_authenticated_payload,
+        secret_from_token_str,
+    };
+
+    // 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 448-bit multi-block).
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex_encode_32(&Sha256::digest(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // 2. RFC 4231 HMAC-SHA256 Test Cases 1 & 2.
+    assert_eq!(
+        hex_encode_32(&HmacSha256::compute(&[0x0bu8; 20], b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        hex_encode_32(&HmacSha256::compute(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // 3. Token parsing, high-entropy 256-bit hex enforcement, and target-scoped identity binding.
+    assert!(secret_from_token_str("too-short").is_err());
+    assert!(
+        secret_from_token_str("cluster-node-secret-passphrase-2026").is_err(),
+        "human-memorable passphrases must be rejected"
+    );
+    assert!(
+        secret_from_token_str(&"00".repeat(32)).is_err(),
+        "all-zero 64-hex key must be rejected"
+    );
+    assert!(
+        secret_from_token_str(&"aa".repeat(32)).is_err(),
+        "uniform-byte 64-hex key must be rejected"
+    );
+    let cluster_key =
+        secret_from_token_str("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+            .unwrap();
+    assert_eq!(
+        hex_decode_32(&hex_encode_32(&cluster_key)).unwrap(),
+        cluster_key
+    );
+    let scoped_tok = format_target_node_token(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    match NodeAuthCredential::parse_token_str(&scoped_tok).unwrap() {
+        NodeAuthCredential::TargetScoped(k) => {
+            assert_eq!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(2),
+                    "10.10.2.4:9101"
+                )
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(5),
+                    RackId(2),
+                    "10.10.2.4:9101"
+                ),
+                "host_id change must invalidate target-scoped key"
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(3),
+                    "10.10.2.4:9101"
+                ),
+                "rack_id change must invalidate target-scoped key"
+            );
+            assert_ne!(
+                k,
+                derive_target_node_key(
+                    &cluster_key,
+                    TargetId(4),
+                    HostId(4),
+                    RackId(2),
+                    "10.10.2.5:9101"
+                ),
+                "endpoint change must invalidate target-scoped key"
+            );
+        }
+        NodeAuthCredential::ClusterSecret(_) => panic!("expected TargetScoped credential"),
+    }
+    assert_eq!(endpoint_host_part("127.0.0.1:9101"), "127.0.0.1");
+    assert_eq!(endpoint_host_part("[::1]:9101"), "::1");
+
+    // 4. Replay-bounded v2 nonce-bound HMAC-SHA256 envelope verification and tamper rejection.
+    assert_eq!(zulufs_common::CONTROL_AUTH_ENVELOPE_LEN, 57);
+    let admin_key =
+        secret_from_token_str("4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a")
+            .unwrap();
+    let body = b"drain-target-3";
+    let nonce = [0x42u8; 16];
+    let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_key,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_000_000,
+        nonce,
+        body,
+    );
+    let (role, ts, got_nonce, opened) = zulufs_common::open_authenticated_payload_with_meta(
+        &sealed,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_005_000,
+        30_000,
+        |r, _| {
+            assert_eq!(r, ControlAuthRole::OperatorAdmin);
+            Ok(admin_key)
+        },
+    )
+    .unwrap();
+    assert_eq!(role, ControlAuthRole::OperatorAdmin);
+    assert_eq!(ts, 1_000_000);
+    assert_eq!(got_nonce, nonce);
+    assert_eq!(opened, body);
+
+    let (role2, opened2) = open_authenticated_payload(
+        &sealed,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_005_000,
+        30_000,
+        |_, _| Ok(admin_key),
+    )
+    .unwrap();
+    assert_eq!(role2, ControlAuthRole::OperatorAdmin);
+    assert_eq!(opened2, body);
+
+    // Zero nonce must fail closed with PermissionDenied.
+    let zero_nonce_sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_key,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        1_000_000,
+        [0u8; 16],
+        body,
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_payload_with_meta(
+            &zero_nonce_sealed,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // Tampered nonce byte must fail closed with PermissionDenied.
+    let mut bad_nonce = sealed.clone();
+    bad_nonce[9] ^= 0x01;
+    assert!(matches!(
+        open_authenticated_payload(
+            &bad_nonce,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // Skew > max_skew_ms must fail closed with PermissionDenied.
+    assert!(matches!(
+        open_authenticated_payload(
+            &sealed,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_100_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // Wrong opcode or tampered payload byte must fail closed with PermissionDenied.
+    assert!(matches!(
+        open_authenticated_payload(
+            &sealed,
+            RpcOpCode::PlacementCancelTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 0x01;
+    assert!(matches!(
+        open_authenticated_payload(
+            &tampered,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // Nonce-bound authenticated response roundtrip and tamper/binding rejections.
+    let resp_body = b"healing-tasks-resp";
+    let sealed_resp = zulufs_common::seal_authenticated_response(
+        &admin_key,
+        RpcOpCode::PlacementPollHealingTasks as u16,
+        &nonce,
+        TargetId(7),
+        resp_body,
+    );
+    assert_eq!(
+        zulufs_common::open_authenticated_response(
+            &sealed_resp,
+            &admin_key,
+            RpcOpCode::PlacementPollHealingTasks as u16,
+            &nonce,
+            TargetId(7),
+        )
+        .unwrap(),
+        resp_body
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_response(
+            &sealed_resp[..10],
+            &admin_key,
+            RpcOpCode::PlacementPollHealingTasks as u16,
+            &nonce,
+            TargetId(7),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let mut tampered_resp = sealed_resp.clone();
+    tampered_resp[0] ^= 0x80;
+    assert!(matches!(
+        zulufs_common::open_authenticated_response(
+            &tampered_resp,
+            &admin_key,
+            RpcOpCode::PlacementPollHealingTasks as u16,
+            &nonce,
+            TargetId(7),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_response(
+            &sealed_resp,
+            &admin_key,
+            RpcOpCode::PlacementTargetHeartbeat as u16,
+            &nonce,
+            TargetId(7),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_response(
+            &sealed_resp,
+            &admin_key,
+            RpcOpCode::PlacementPollHealingTasks as u16,
+            &[0x99u8; 16],
+            TargetId(7),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_response(
+            &sealed_resp,
+            &admin_key,
+            RpcOpCode::PlacementPollHealingTasks as u16,
+            &nonce,
+            TargetId(8),
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    let peer_resp_body = b"raft-vote-resp";
+    let sealed_peer_resp = zulufs_common::seal_authenticated_peer_response(
+        &cluster_key,
+        RpcOpCode::RaftVote as u16,
+        &nonce,
+        2,
+        peer_resp_body,
+    );
+    assert_eq!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &nonce,
+            2,
+        )
+        .unwrap(),
+        peer_resp_body
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &nonce,
+            3,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftAppendEntries as u16,
+            &nonce,
+            2,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_peer_response(
+            &sealed_peer_resp,
+            &cluster_key,
+            RpcOpCode::RaftVote as u16,
+            &[0x77u8; 16],
+            2,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    let admin_resp_body = b"drain-completed-resp";
+    let sealed_admin_resp = zulufs_common::seal_authenticated_admin_response(
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+        1,
+        admin_resp_body,
+    );
+    assert_eq!(
+        sealed_admin_resp.len(),
+        zulufs_common::CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN + admin_resp_body.len()
+    );
+    let (responder_id, opened_admin_resp) = zulufs_common::open_authenticated_admin_response(
+        &sealed_admin_resp,
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+    )
+    .unwrap();
+    assert_eq!(responder_id, 1);
+    assert_eq!(opened_admin_resp, admin_resp_body);
+    // Role mismatch, opcode mismatch, nonce mismatch, zero responder_node_id, and tampered responder_node_id must fail closed.
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::BreakGlassAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &[0x13u8; 16],
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let zero_node_admin_resp = zulufs_common::seal_authenticated_admin_response(
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+        0,
+        admin_resp_body,
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &zero_node_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let mut tampered_admin_node = sealed_admin_resp.clone();
+    tampered_admin_node[0] = 2;
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &tampered_admin_node,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // 5. Domain separation between TargetNode admission keys and CoordinatorFence keys (`PRRT_kwDOWc4Yj87J-oes`).
+    assert_eq!(
+        ControlAuthRole::from_u8(5),
+        Some(ControlAuthRole::CoordinatorFence)
+    );
+    let admission_key = zulufs_common::derive_target_node_key(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let fence_key = zulufs_common::derive_target_fence_key(
+        &cluster_key,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_ne!(
+        admission_key, fence_key,
+        "CoordinatorFence key must be cryptographically domain-separated from TargetNode admission key"
+    );
+    assert_eq!(
+        fence_key,
+        zulufs_common::derive_target_fence_key_from_admission_key(&admission_key)
+    );
+
+    // 6. Per-target scrub key domain separation, token parsing, and non-zero unique nonces.
+    let op_secret = [0x5Au8; 32];
+    let scrub_key_a = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let scrub_key_b = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(5),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let scrub_key_ep = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9102",
+    );
+    let adm_same_secret = zulufs_common::derive_target_node_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let fence_same_secret = zulufs_common::derive_target_fence_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_ne!(scrub_key_a, scrub_key_b);
+    assert_ne!(scrub_key_a, scrub_key_ep);
+    assert_ne!(scrub_key_a, adm_same_secret);
+    assert_ne!(scrub_key_a, fence_same_secret);
+
+    let scrub_tok = zulufs_common::format_target_scrub_token(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_eq!(
+        zulufs_common::parse_target_scrub_token(&scrub_tok).unwrap(),
+        scrub_key_a
+    );
+    assert!(matches!(
+        zulufs_common::parse_target_scrub_token(&hex_encode_32(&op_secret)),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let n1 = zulufs_common::random_auth_nonce();
+    let n2 = zulufs_common::random_auth_nonce();
+    assert_ne!(n1, [0u8; 16]);
+    assert_ne!(n2, [0u8; 16]);
+    assert_ne!(n1, n2);
+}

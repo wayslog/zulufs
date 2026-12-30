@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -407,11 +408,28 @@ impl RouterCache {
         req: &Req,
     ) -> Result<Resp> {
         if is_placement {
-            self.call_meta_inner(None, op, mutating, req).await
+            self.call_meta_inner(None, op, mutating, None, req).await
         } else {
             self.call_meta_shard(HomeShardId(0), op, mutating, req)
                 .await
         }
+    }
+
+    /// Calls a `PlacementGroup` or `NamespaceGroup` RPC signed with a v2 nonce-bound
+    /// `HMAC-SHA256` control-plane authentication envelope (reusing one nonce across `NotLeader`
+    /// redirect retries for at-most-once execution).
+    pub async fn call_meta_authenticated<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        is_placement: bool,
+        op: RpcOpCode,
+        mutating: bool,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+        req: &Req,
+    ) -> Result<Resp> {
+        let target_shard = (!is_placement).then_some(HomeShardId(0));
+        self.call_meta_inner(target_shard, op, mutating, Some((role, secret)), req)
+            .await
     }
 
     /// Calls a `NamespaceGroup` RPC routed explicitly to `shard` via `WireFrameHeader::with_target_shard`
@@ -424,11 +442,15 @@ impl RouterCache {
         mutating: bool,
         req: &Req,
     ) -> Result<Resp> {
-        match self.call_meta_inner(Some(shard), op, mutating, req).await {
+        match self
+            .call_meta_inner(Some(shard), op, mutating, None, req)
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(ZulufsError::EntryNotFound(msg)) if msg.contains("is not hosted on this") => {
                 let _ = self.refresh_shard_map().await;
-                self.call_meta_inner(Some(shard), op, mutating, req).await
+                self.call_meta_inner(Some(shard), op, mutating, None, req)
+                    .await
             }
             Err(other) => Err(other),
         }
@@ -439,14 +461,20 @@ impl RouterCache {
         target_shard: Option<HomeShardId>,
         op: RpcOpCode,
         mutating: bool,
+        auth: Option<(zulufs_common::ControlAuthRole, &[u8; 32])>,
         req: &Req,
     ) -> Result<Resp> {
-        let payload = zulufs_common::encode_compact_bytes(req)?;
+        let inner_payload = zulufs_common::encode_compact_bytes(req)?;
         let req_id = self.transport.tcp().next_request_id();
-        let flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+        let mut flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+        let nonce = auth.map(|_| zulufs_common::random_auth_nonce());
+        if auth.is_some() {
+            flags |= zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE;
+        }
         let is_placement = target_shard.is_none();
 
         let mut last_err: Option<ZulufsError> = None;
+        let mut followed_redirects: Vec<EndpointAddr> = Vec::new();
         for attempt in 0..35u64 {
             let candidates = {
                 let st = self.state.read();
@@ -483,6 +511,19 @@ impl RouterCache {
             let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
             for ep in candidates {
                 tried_in_round.push(ep.clone());
+                let payload = match (auth, nonce) {
+                    (Some((role, secret)), Some(n)) => {
+                        Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+                            role,
+                            secret,
+                            op as u16,
+                            zulufs_common::current_wall_ms(),
+                            n,
+                            &inner_payload,
+                        ))
+                    }
+                    _ => inner_payload.clone(),
+                };
                 let mut hdr = WireFrameHeader::new(
                     op as u16,
                     flags,
@@ -495,8 +536,18 @@ impl RouterCache {
                 if let Some(sh) = target_shard {
                     hdr = hdr.with_target_shard(sh);
                 }
-                match self.transport.call_rpc(&ep, hdr, payload.clone()).await {
+                match self.transport.call_rpc(&ep, hdr, payload).await {
                     Ok(bytes) => {
+                        let body = match (auth, nonce) {
+                            (Some((role, secret)), Some(n)) => {
+                                let (_responder_id, verified) =
+                                    zulufs_common::open_authenticated_admin_response(
+                                        &bytes, secret, role, op as u16, &n,
+                                    )?;
+                                verified
+                            }
+                            _ => bytes.as_ref(),
+                        };
                         {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
@@ -505,22 +556,37 @@ impl RouterCache {
                                 st.placement_leader = Some(ep);
                             }
                         }
-                        return zulufs_common::decode_compact_or_empty_unit(&bytes);
+                        return zulufs_common::decode_compact_or_empty_unit(body);
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),
                         ..
                     }) => {
                         let lep = EndpointAddr::from(addr.as_str());
+                        let moved = lep != ep;
                         let already_tried = tried_in_round.contains(&lep);
-                        {
+                        let is_known_endpoint = if moved {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
-                                st.namespace_leaders.insert(sh, lep);
+                                let allowed = st.meta_endpoints.contains(&lep)
+                                    || st
+                                        .shard_routes
+                                        .get(&sh)
+                                        .is_some_and(|eps| eps.contains(&lep));
+                                if allowed {
+                                    st.namespace_leaders.insert(sh, lep.clone());
+                                }
+                                allowed
                             } else {
-                                st.placement_leader = Some(lep);
+                                let allowed = st.meta_endpoints.contains(&lep);
+                                if allowed {
+                                    st.placement_leader = Some(lep.clone());
+                                }
+                                allowed
                             }
-                        }
+                        } else {
+                            false
+                        };
                         let nl = ZulufsError::NotLeader {
                             group_id: if is_placement {
                                 0
@@ -530,10 +596,10 @@ impl RouterCache {
                             leader_id: None,
                             leader_addr: Some(addr),
                         };
-                        if !already_tried {
-                            if attempt < 2 {
-                                retry_immediately = true;
-                            }
+                        if is_known_endpoint && !already_tried && !followed_redirects.contains(&lep)
+                        {
+                            followed_redirects.push(lep);
+                            retry_immediately = true;
                             last_err = Some(nl);
                             break;
                         } else {
@@ -564,11 +630,11 @@ impl RouterCache {
             .unwrap_or_else(|| ZulufsError::TransportClosed("no meta endpoints configured".into())))
     }
 
-    /// Refreshes the Multi-Raft `HomeShardId -> Vec<EndpointAddr>` route map from `PlacementGroup`.
-    pub async fn refresh_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
-        let resp: PlacementGetShardMapResp = self
-            .call_meta_inner(None, RpcOpCode::PlacementGetShardMap, false, &())
-            .await?;
+    /// Applies an authoritative `PlacementGetShardMapResp` to the cached shard route map.
+    pub fn apply_shard_map(
+        &self,
+        resp: PlacementGetShardMapResp,
+    ) -> BTreeMap<HomeShardId, Vec<EndpointAddr>> {
         let mut routes: BTreeMap<HomeShardId, Vec<EndpointAddr>> = BTreeMap::new();
         for (sh, eps) in resp.shard_routes {
             routes.insert(
@@ -579,7 +645,15 @@ impl RouterCache {
             );
         }
         self.state.write().shard_routes = routes.clone();
-        Ok(routes)
+        routes
+    }
+
+    /// Refreshes the Multi-Raft `HomeShardId -> Vec<EndpointAddr>` route map from `PlacementGroup`.
+    pub async fn refresh_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
+        let resp: PlacementGetShardMapResp = self
+            .call_meta_inner(None, RpcOpCode::PlacementGetShardMap, false, None, &())
+            .await?;
+        Ok(self.apply_shard_map(resp))
     }
 
     /// Returns cached or freshly fetched [`DirMeta`] for `dir_ino` from `dir_ino.home_shard()`.

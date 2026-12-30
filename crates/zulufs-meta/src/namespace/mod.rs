@@ -160,7 +160,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
-        let leader_id = m.current_leader;
+        let leader_id = m.current_leader.filter(|&lid| lid != m.id);
         let leader_addr = leader_id.and_then(|lid| {
             m.membership_config
                 .membership()
@@ -2365,7 +2365,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         leader_addr: Some(addr),
                         ..
                     }) => {
-                        leader_hint = Some(EndpointAddr::from(addr.as_str()));
+                        let lep = EndpointAddr::from(addr.as_str());
+                        if eps.iter().any(|s| s == lep.as_str()) {
+                            leader_hint = Some(lep);
+                        }
                         last_err = ZulufsError::NotLeader {
                             group_id: u32::from(target_shard.0) + 1,
                             leader_id: None,

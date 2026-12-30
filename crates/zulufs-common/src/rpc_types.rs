@@ -36,6 +36,13 @@ pub enum RpcOpCode {
     PlacementDetachTailLearner = 0x020C,
     PlacementGetShardMap = 0x020D,
     PlacementRegisterShard = 0x020E,
+    PlacementPollHealingTasks = 0x0220,
+    PlacementStartTargetDrain = 0x0221,
+    PlacementCancelTargetDrain = 0x0222,
+    PlacementGetDrainStatus = 0x0223,
+    PlacementGetClusterStatus = 0x0224,
+    PlacementEnrollTarget = 0x0225,
+    PlacementVerifyRetirementFence = 0x0226,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -115,6 +122,8 @@ pub enum RpcOpCode {
     ChunkKvDelete = 0x0522,
     ChunkKvBatchGet = 0x0523,
     StorageListChunks = 0x0524,
+    StorageTriggerScrub = 0x0530,
+    StorageFenceChainRead = 0x0531,
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
@@ -142,6 +151,13 @@ impl RpcOpCode {
             0x020C => Some(Self::PlacementDetachTailLearner),
             0x020D => Some(Self::PlacementGetShardMap),
             0x020E => Some(Self::PlacementRegisterShard),
+            0x0220 => Some(Self::PlacementPollHealingTasks),
+            0x0221 => Some(Self::PlacementStartTargetDrain),
+            0x0222 => Some(Self::PlacementCancelTargetDrain),
+            0x0223 => Some(Self::PlacementGetDrainStatus),
+            0x0224 => Some(Self::PlacementGetClusterStatus),
+            0x0225 => Some(Self::PlacementEnrollTarget),
+            0x0226 => Some(Self::PlacementVerifyRetirementFence),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -215,6 +231,8 @@ impl RpcOpCode {
             0x0522 => Some(Self::ChunkKvDelete),
             0x0523 => Some(Self::ChunkKvBatchGet),
             0x0524 => Some(Self::StorageListChunks),
+            0x0530 => Some(Self::StorageTriggerScrub),
+            0x0531 => Some(Self::StorageFenceChainRead),
             0x0601 => Some(Self::RdmaExchangeQp),
             0x0602 => Some(Self::RdmaVerifyPeer),
             _ => None,
@@ -2036,4 +2054,234 @@ pub struct StorageChunkRecord {
 pub struct StorageListChunksResp {
     pub target_id: TargetId,
     pub chunks: Vec<StorageChunkRecord>,
+}
+
+/// Live `4a` catch-up byte progress reported by a learner `Storage Target` (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpProgressReport {
+    pub chain_id: ChainId,
+    pub progress_pct: u8,
+    pub remaining_bytes: u64,
+}
+
+/// Estimated `4a` catch-up byte delta reported by a returning evicted original `Storage Target`
+/// so `PlacementGroup` can evaluate actual `4-Gate` byte savings (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpDeltaReport {
+    pub chain_id: ChainId,
+    pub delta_bytes: u64,
+}
+
+/// Autonomous healing or retired-slot reclamation task assigned to a `Storage Target` (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HealingTask {
+    /// Run off-path `4a. ProbationCatchUp` for `chain_id` and transition to `4b` on completion.
+    RunCatchUp4a {
+        chain_id: ChainId,
+        replace_member: TargetId,
+    },
+    /// Run on-path `4b. TailSyncing` final drain (`e4b_cut_seq`) and promote replacing `replace_member`.
+    RunPromote4b {
+        chain_id: ChainId,
+        replace_member: TargetId,
+        expected_chain_epoch: ChainEpoch,
+    },
+    /// Safely reclaim local slots of `chain_id` after full `RF` replication on distinct peers.
+    PurgeRetiredChain {
+        chain_id: ChainId,
+        min_safe_table_epoch: u64,
+    },
+    /// Read-only `Tail` digest diff estimating `delta_bytes` on a soaking evicted original target.
+    EstimateCatchUpDelta { chain_id: ChainId },
+}
+
+/// Learner-reported capacity exhaustion during `4a` / `4b` rebuild on `chain_id` (`0x0220`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityFailedHealReport {
+    pub chain_id: ChainId,
+    /// Known remaining bytes required on `chain_id` (`0` if unknown).
+    pub required_bytes: u64,
+}
+
+/// Polls `PlacementGroup` for healing tasks while reporting `4a` progress, delta estimates,
+/// completed purges, and capacity-failed rebuild assignments (`0x0220`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollHealingTasksReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub progress_reports: Vec<CatchUpProgressReport>,
+    pub purged_chains: Vec<ChainId>,
+    pub delta_reports: Vec<CatchUpDeltaReport>,
+    pub capacity_failed_chains: Vec<CapacityFailedHealReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollHealingTasksResp {
+    pub chain_table: ChainTable,
+    pub active_alloc_view_id: u32,
+    pub tasks: Vec<HealingTask>,
+}
+
+/// Planned drain lifecycle state of a `Storage Target` (`0x0221..=0x0224`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TargetDrainPhase {
+    #[default]
+    NotDraining,
+    Draining,
+    Completed,
+}
+
+/// Starts a preflight-validated non-destructive `Target Drain` (or `--force` immediate eviction) (`0x0221`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTargetDrainReq {
+    pub target_id: TargetId,
+    pub force: bool,
+}
+
+/// Cancels an in-progress `Target Drain` (`undrain`) and restores `AllocView` weights (`0x0222`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTargetDrainReq {
+    pub target_id: TargetId,
+}
+
+/// Queries the live `Target Drain` status of `target_id` (`0x0223`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetDrainStatusReq {
+    pub target_id: TargetId,
+}
+
+/// Per-chain migration progress for a draining `Storage Target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainDrainProgress {
+    pub chain_id: ChainId,
+    pub replacement_target: Option<TargetId>,
+    pub progress_pct: u8,
+    pub remaining_bytes: u64,
+}
+
+/// Live drain status returned by `PlacementStartTargetDrain` / `PlacementCancelTargetDrain` / `PlacementGetDrainStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetDrainStatusResp {
+    pub target_id: TargetId,
+    pub phase: TargetDrainPhase,
+    pub total_initial_chains: u32,
+    pub remaining_chains: Vec<ChainDrainProgress>,
+    pub active_alloc_view_id: u32,
+    pub table_epoch: u64,
+}
+
+/// Queries cluster-wide topology, target 5-state health, chain healing, and `AllocView` distribution (`0x0224`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetClusterStatusReq {}
+
+/// Per-target operational summary inside [`GetClusterStatusResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetStatusSummary {
+    pub info: crate::topology::TargetInfo,
+    pub drain_phase: TargetDrainPhase,
+    pub flap_penalty: u64,
+    pub flap_suppressed: bool,
+    pub p99_local_us: u64,
+    pub queue_depth: u32,
+    pub leading_chains: u32,
+    pub member_chains: u32,
+}
+
+/// Per-chain operational summary inside [`GetClusterStatusResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStatusSummary {
+    pub entry: crate::topology::ChainEntry,
+    pub catchup_learner: Option<TargetId>,
+    pub replace_member: Option<TargetId>,
+    pub catchup_progress_pct: u8,
+    pub alloc_view_slots: u32,
+}
+
+/// Cluster-wide status snapshot returned by `PlacementGetClusterStatus` (`0x0224`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetClusterStatusResp {
+    pub table_epoch: u64,
+    pub active_alloc_view_id: u32,
+    pub replication_factor: u32,
+    pub chains_per_target: u32,
+    pub targets: Vec<TargetStatusSummary>,
+    pub chains: Vec<ChainStatusSummary>,
+    pub registered_shards: Vec<HomeShardId>,
+}
+
+/// Triggers an on-demand `BackgroundScrubber` pass on a `Storage Target` (`0x0530`), bound to the
+/// destination `(target_id, boot_instance_id, endpoint)` and a single-use 128-bit `nonce` covered
+/// by the `HMAC-SHA256` envelope MAC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTriggerScrubReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub endpoint: String,
+    pub nonce: [u8; 16],
+    pub throttle_per_chunk_ms: u64,
+}
+
+/// Structured telemetry returned by `StorageTriggerScrub` (`0x0530`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageTriggerScrubResp {
+    pub target_id: TargetId,
+    pub bitmap_consistent: bool,
+    pub bitmap_chunks_checked: u64,
+    pub bitmap_segments_checked: u64,
+    pub bitmap_mismatches: Vec<String>,
+    pub chunks_scrubbed: u64,
+    pub corrupt_chunks_detected: u64,
+    pub chunks_repaired: u64,
+    pub repair_errors: Vec<String>,
+}
+
+/// Operator-managed target identity enrollment binding `(target_id -> host_id, rack_id, endpoint)` (`0x0225`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollTargetReq {
+    pub target_id: TargetId,
+    pub host_id: HostId,
+    pub rack_id: RackId,
+    pub endpoint: String,
+}
+
+/// Response to [`EnrollTargetReq`] (`0x0225`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollTargetResp {
+    pub enrolled_count: u32,
+    pub table_epoch: u64,
+}
+
+/// Per-chain read-retirement fence sent to a retiring replica before opening the promoted `ChainEpoch` (`0x0531`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageFenceChainReadReq {
+    pub chain_id: ChainId,
+    pub target_id: TargetId,
+    pub expected_boot_instance_id: u64,
+    pub fence_up_to_epoch: ChainEpoch,
+    pub revoke_target_lease: bool,
+}
+
+/// Boot-instance-bound retirement acknowledgement returned by `StorageFenceChainRead` (`0x0531`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageFenceChainReadResp {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub fenced_up_to_epoch: ChainEpoch,
+}
+
+/// Queries linearizable `PlacementGroup` Leader confirmation that `(chain_id, target_id, boot_instance_id)`
+/// currently has a quorum-committed pending retirement fence (`0x0226`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRetirementFenceReq {
+    pub chain_id: ChainId,
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+}
+
+/// Authoritative pending-retirement verification response returned by `PlacementVerifyRetirementFence` (`0x0226`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRetirementFenceResp {
+    pub authorized: bool,
+    pub fenced_up_to_epoch: ChainEpoch,
+    pub revoke_target_lease: bool,
 }

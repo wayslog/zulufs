@@ -15,7 +15,10 @@ use openraft::raft::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zulufs_common::{ChainEpoch, ChunkVersion, RpcOpCode, WireFrameHeader};
+use zulufs_common::{
+    ChainEpoch, ChunkVersion, ControlAuthRole, RpcOpCode, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+    WireFrameHeader, current_wall_ms, default_node_auth_secret,
+};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
 
 use crate::raft_adaptor::types::{MetaTypeConfig, RaftGroupWireReq};
@@ -25,13 +28,23 @@ use crate::raft_adaptor::types::{MetaTypeConfig, RaftGroupWireReq};
 pub struct TransportRaftNetworkFactory {
     group_id: u32,
     transport: Arc<DualModeTransport>,
+    node_secret: [u8; 32],
 }
 
 impl TransportRaftNetworkFactory {
     pub fn new(group_id: u32, transport: Arc<DualModeTransport>) -> Self {
+        Self::new_with_auth(group_id, transport, default_node_auth_secret())
+    }
+
+    pub fn new_with_auth(
+        group_id: u32,
+        transport: Arc<DualModeTransport>,
+        node_secret: [u8; 32],
+    ) -> Self {
         Self {
             group_id,
             transport,
+            node_secret,
         }
     }
 }
@@ -45,6 +58,7 @@ impl RaftNetworkFactory<MetaTypeConfig> for TransportRaftNetworkFactory {
             target_id: target,
             target_addr: EndpointAddr::from(node.addr.as_str()),
             transport: Arc::clone(&self.transport),
+            node_secret: self.node_secret,
         }
     }
 }
@@ -55,6 +69,7 @@ pub struct TransportRaftNetwork {
     target_id: u64,
     target_addr: EndpointAddr,
     transport: Arc<DualModeTransport>,
+    node_secret: [u8; 32],
 }
 
 impl TransportRaftNetwork {
@@ -73,23 +88,40 @@ impl TransportRaftNetwork {
             group_id: self.group_id,
             rpc,
         };
-        let payload = zulufs_common::encode_compact(&wire)
+        let inner = zulufs_common::encode_compact(&wire)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let req_nonce = zulufs_common::random_auth_nonce();
+        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+            ControlAuthRole::ClusterNode,
+            &self.node_secret,
+            op_code as u16,
+            current_wall_ms(),
+            req_nonce,
+            &inner,
+        );
         let hdr = WireFrameHeader::new(
             op_code as u16,
-            0,
+            WIRE_FLAG_HAS_AUTH_ENVELOPE,
             0,
             ChainEpoch(0),
             ChunkVersion::ZERO,
-            0,
+            sealed.len() as u32,
             0,
         );
         let resp_bytes = self
             .transport
-            .call_rpc(&self.target_addr, hdr, Bytes::from(payload))
+            .call_rpc(&self.target_addr, hdr, Bytes::from(sealed))
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
-        let remote_res: Result<Resp, E> = zulufs_common::decode_compact(&resp_bytes)
+        let verified_resp = zulufs_common::open_authenticated_peer_response(
+            &resp_bytes,
+            &self.node_secret,
+            op_code as u16,
+            &req_nonce,
+            self.target_id,
+        )
+        .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let remote_res: Result<Resp, E> = zulufs_common::decode_compact(verified_resp)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         remote_res
             .map_err(|raft_err| RPCError::RemoteError(RemoteError::new(self.target_id, raft_err)))

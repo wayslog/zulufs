@@ -11,13 +11,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use zulufs_cli::{
-    emit_cli_report, format_storage_inspect_table, init_cli_tracing,
-    init_storage_target_with_io_mode, inspect_storage_target_with_io_mode,
+    StorageInitOptions, build_storage_serve_config, emit_cli_report, format_storage_inspect_table,
+    init_cli_tracing, init_storage_target_with_options_and_io_mode,
+    inspect_storage_target_with_io_mode, load_node_credential_from_file_or_env,
+    load_optional_target_scrub_key_from_file_or_env, wait_for_shutdown_signal,
 };
-use zulufs_common::{DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, TargetId};
+use zulufs_common::{
+    DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, NodeAuthCredential, RackId, TargetId,
+    default_admin_auth_secret, default_node_auth_secret, derive_target_node_key,
+    derive_target_scrub_key,
+};
 use zulufs_storage::{
-    DEFAULT_TIER0_HIGH_WATERMARK_PCT, IoDriverMode, StorageRpcServer, StorageRpcServerConfig,
-    StorageTarget, StorageTargetConfig, Tier0DramRingConfig,
+    DEFAULT_TIER0_HIGH_WATERMARK_PCT, IoDriverMode, StorageAutonomyConfig, StorageRpcServer,
+    StorageRpcServerConfig, StorageTarget, Tier0DramRingConfig,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -49,6 +55,12 @@ struct InitArgs {
     /// Number of runtime worker contexts owning virtual slices M:1.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+    /// Optional explicit physical drive capacity override in bytes (defaults to `statvfs` probing).
+    #[arg(long)]
+    capacity_bytes: Option<u64>,
+    /// Optional failure-domain RackId persisted in `zulufs_target_manifest.json`.
+    #[arg(long)]
+    rack_id: Option<u16>,
     /// Explicitly fall back to portable bounded-thread-pool pread/pwrite I/O instead of Linux
     /// io_uring FixedBuffers.
     #[arg(long, default_value_t = false)]
@@ -86,9 +98,25 @@ struct ServeArgs {
     /// Physical HostId owning this NVMe drive.
     #[arg(long, default_value_t = 1)]
     host_id: u32,
-    /// Number of runtime worker contexts owning virtual slices M:1.
-    #[arg(long, default_value_t = 4)]
-    workers: usize,
+    /// Optional failure-domain RackId (`None` uses manifest or `host_id`).
+    #[arg(long)]
+    rack_id: Option<u16>,
+    /// Optional explicit physical drive capacity override in bytes (defaults to manifest or `statvfs`).
+    #[arg(long)]
+    capacity_bytes: Option<u64>,
+    /// Optional override for number of runtime worker contexts (`None` uses manifest or `4`).
+    #[arg(long)]
+    workers: Option<usize>,
+    /// Path to file containing a target-scoped admission token (`zulufs-target-v1:<64-hex>`;
+    /// cluster-wide node secrets are rejected). Required when `--meta-addrs` is non-empty, or set
+    /// `ZULUFS_TARGET_AUTH_TOKEN`.
+    #[arg(long, alias = "node-token-file")]
+    target_token_file: Option<PathBuf>,
+    /// Optional path to file containing a target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`;
+    /// raw shared operator-admin secrets are rejected) for authenticating `zulufs target scrub`
+    /// (or set `ZULUFS_SCRUB_AUTH_TOKEN`).
+    #[arg(long, alias = "admin-token-file")]
+    scrub_token_file: Option<PathBuf>,
     /// Pre-registered Tier-0 DRAM Ring capacity in MiB (multiple of 2 MiB; default 1024 MiB = 1 GiB).
     #[arg(long, default_value_t = 1024)]
     dram_ring_mb: usize,
@@ -117,7 +145,16 @@ async fn main() -> ExitCode {
                 IoDriverMode::Auto
             };
             (
-                init_storage_target_with_io_mode(&args.data_dir, args.workers, io_mode).await,
+                init_storage_target_with_options_and_io_mode(
+                    &args.data_dir,
+                    StorageInitOptions {
+                        workers: args.workers,
+                        capacity_bytes: args.capacity_bytes,
+                        rack_id: args.rack_id,
+                    },
+                    io_mode,
+                )
+                .await,
                 false,
             )
         }
@@ -165,13 +202,87 @@ async fn main() -> ExitCode {
                 eprintln!("zulufs-storage serve invalid DRAM ring config: {e}");
                 return ExitCode::FAILURE;
             }
-            let mut cfg = StorageTargetConfig::production(&args.data_dir);
-            cfg.target_id = TargetId(args.target_id);
-            cfg.workers = args.workers;
-            if let Err(e) = cfg.validate() {
-                eprintln!("zulufs-storage serve invalid configuration: {e}");
-                return ExitCode::FAILURE;
+
+            let has_explicit_token = args.target_token_file.is_some()
+                || std::env::var("ZULUFS_TARGET_AUTH_TOKEN")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                || std::env::var("ZULUFS_NODE_AUTH_TOKEN")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+            let explicit_node_cred = if !args.meta_addrs.is_empty() || has_explicit_token {
+                match load_node_credential_from_file_or_env(
+                    args.target_token_file.as_deref(),
+                    "ZULUFS_NODE_AUTH_TOKEN",
+                ) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("zulufs-storage serve authentication error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+            for forbidden_env in ["ZULUFS_ADMIN_AUTH_TOKEN", "ZULUFS_BREAK_GLASS_TOKEN"] {
+                if std::env::var_os(forbidden_env)
+                    .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+                {
+                    eprintln!(
+                        "zulufs-storage serve scrub token error: storage daemons refuse raw shared {forbidden_env} secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token' and pass --scrub-token-file or ZULUFS_SCRUB_AUTH_TOKEN"
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
+            let explicit_scrub_key = match load_optional_target_scrub_key_from_file_or_env(
+                args.scrub_token_file.as_deref(),
+                "ZULUFS_SCRUB_AUTH_TOKEN",
+            ) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    eprintln!("zulufs-storage serve scrub token error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let listen_addr = args.listen.trim().to_owned();
+            let (mut cfg, rack_id) = match build_storage_serve_config(
+                &args.data_dir,
+                TargetId(args.target_id),
+                args.workers,
+                args.capacity_bytes,
+                args.rack_id,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("zulufs-storage serve invalid target configuration: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let eff_rack = rack_id.unwrap_or(RackId(args.host_id as u16));
+            let node_cred = explicit_node_cred.unwrap_or_else(|| {
+                let mut ephemeral_secret = default_node_auth_secret();
+                let derived = derive_target_node_key(
+                    &ephemeral_secret,
+                    TargetId(args.target_id),
+                    HostId(args.host_id),
+                    eff_rack,
+                    &listen_addr,
+                );
+                ephemeral_secret.fill(0);
+                NodeAuthCredential::TargetScoped(derived)
+            });
+            let scrub_key = explicit_scrub_key.unwrap_or_else(|| {
+                let mut ephemeral_admin = default_admin_auth_secret();
+                let derived = derive_target_scrub_key(
+                    &ephemeral_admin,
+                    TargetId(args.target_id),
+                    HostId(args.host_id),
+                    eff_rack,
+                    &listen_addr,
+                );
+                ephemeral_admin.fill(0);
+                derived
+            });
             cfg.io_driver_mode = if args.portable_io {
                 tracing::warn!(
                     "zulufs-storage serve starting with explicit --portable-io fallback"
@@ -203,24 +314,37 @@ async fn main() -> ExitCode {
             let srv_cfg = StorageRpcServerConfig {
                 target_id: TargetId(args.target_id),
                 host_id: HostId(args.host_id),
-                bind_addr: args.listen,
+                bind_addr: listen_addr,
                 meta_endpoints: args.meta_addrs.into_iter().map(EndpointAddr).collect(),
                 boot_instance_id: boot_id,
                 heartbeat_interval: Duration::from_millis(500),
             };
-            match StorageRpcServer::start_with_dram_ring(srv_cfg, Arc::clone(&target), dram_cfg)
-                .await
+            let autonomy_cfg = StorageAutonomyConfig {
+                rack_id,
+                ..StorageAutonomyConfig::default()
+            };
+            match StorageRpcServer::start_with_autonomy_and_scoped_keys(
+                srv_cfg,
+                Arc::clone(&target),
+                dram_cfg,
+                autonomy_cfg,
+                node_cred,
+                scrub_key,
+                None,
+            )
+            .await
             {
                 Ok(srv) => {
                     tracing::info!(
                         target_id = args.target_id,
+                        rack_id = srv.rack_id().0,
                         endpoint = %srv.endpoint(),
                         workers = target.config().workers,
                         io_backend = target.io_backend().as_str(),
                         registered_memlock_bytes = target.total_registered_memlock_bytes(),
                         "zulufs-storage daemon listening"
                     );
-                    let _ = tokio::signal::ctrl_c().await;
+                    wait_for_shutdown_signal().await;
                     srv.shutdown();
                     return ExitCode::SUCCESS;
                 }

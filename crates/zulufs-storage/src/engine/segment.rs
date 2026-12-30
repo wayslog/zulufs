@@ -330,6 +330,17 @@ impl StorageTargetConfig {
             .min(max_slabs)
     }
 
+    /// Maximum user-allocatable new-chunk bytes across all virtual slices (excluding XFS headroom
+    /// and CoW turnover reserve slabs, in the exact accounting domain of `lock_free_available_bytes`).
+    pub fn user_allocatable_capacity_bytes(&self) -> u64 {
+        let alloc_slabs = self
+            .max_durable_slabs_per_slice()
+            .saturating_sub(self.cow_reserve_slabs_per_slice());
+        u64::from(self.virtual_slices.max(1))
+            .saturating_mul(u64::from(alloc_slabs))
+            .saturating_mul(CHUNK_SIZE_BYTES as u64)
+    }
+
     /// Path of durable segment file `slice_{slice_id:02}/seg_{segment_id:05}.dat`.
     pub fn durable_segment_path(&self, slice_id: SliceId, segment_id: u16) -> PathBuf {
         self.root_dir
@@ -453,13 +464,16 @@ impl SegmentFile {
         crc_raw_bytes: u64,
     ) -> Result<()> {
         let mut offset = 0u64;
+        let step_cap = (crc_raw_bytes as usize)
+            .next_multiple_of(CRC_BLOCK_SIZE_BYTES)
+            .clamp(CRC_BLOCK_SIZE_BYTES, BufClass::Size2M.bytes());
         // Prefer `AdminBg` so lazy segment opens do not consume foreground quota when idle, but
         // fall back to the caller's `hop` on `BufferPoolExhausted` so background `AdminBg`
         // pressure (or `admin_bg_pages == 0` configs) can never starve foreground opens.
-        let mut buf = match pool.alloc(HopChannel::AdminBg, BufClass::Size2M) {
+        let mut buf = match pool.alloc_for_len(HopChannel::AdminBg, step_cap) {
             Ok(b) => b,
             Err(ZulufsError::BufferPoolExhausted { .. }) if hop != HopChannel::AdminBg => {
-                pool.alloc(hop, BufClass::Size2M)?
+                pool.alloc_for_len(hop, step_cap)?
             }
             Err(err) => return Err(err),
         };

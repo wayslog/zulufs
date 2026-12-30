@@ -521,10 +521,10 @@ impl FaultTrackerState {
         targets: &BTreeMap<TargetId, TargetInfo>,
         cfg: &FaultConfig,
     ) -> Option<TargetState> {
-        // Ignore idle cold drives (`QD < Q_min`) so `0 µs` samples never poison peer median,
-        // and clear in-progress outlier/recovery timers so an idle period cannot bridge two
-        // isolated samples into a false 0-ms transition (`A-P2-2`)!
-        if queue_depth < cfg.perseus_min_queue_depth {
+        // Ignore idle cold drives (`QD < Q_min`) and intervals with zero fresh local completions
+        // (`p99_local_us == 0`) so `0 µs` reports never poison peer median or falsely advance
+        // slow/severe/recovery timers while RPCs wait on remote peers (`A-P2-2`).
+        if queue_depth < cfg.perseus_min_queue_depth || p99_local_us == 0 {
             if let Some(entry) = self.perseus.get_mut(&reporter_id.0) {
                 entry.slow_since_ms = None;
                 entry.severe_since_ms = None;
