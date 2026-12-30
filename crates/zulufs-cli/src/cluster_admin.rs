@@ -17,7 +17,8 @@ use zulufs_common::{
     TargetDrainStatusResp, TargetId, TryPivotRebuildReq, TryPivotRebuildResp,
     WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms,
     default_admin_auth_secret, default_break_glass_auth_secret, derive_target_scrub_key,
-    parse_target_scrub_token, random_auth_nonce, seal_authenticated_payload, secret_from_token_str,
+    open_authenticated_admin_response, open_authenticated_response, parse_target_scrub_token,
+    random_auth_nonce, seal_authenticated_payload_with_nonce, secret_from_token_str,
 };
 use zulufs_storage::{DEFAULT_DRIVE_BYTES, StorageTargetConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
@@ -343,7 +344,7 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
     meta_endpoints: &[EndpointAddr],
     op: RpcOpCode,
     mutating: bool,
-    auth: Option<&AdminRpcAuth>,
+    auth: &AdminRpcAuth,
     req: &Req,
 ) -> Result<Resp> {
     if meta_endpoints.is_empty() {
@@ -360,27 +361,21 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
     );
     let inner_payload = zulufs_common::encode_compact(req)?;
     let mut candidates: Vec<EndpointAddr> = meta_endpoints.to_vec();
-    let base_flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+    let flags = (if mutating { WIRE_FLAG_MUTATING } else { 0 }) | WIRE_FLAG_HAS_AUTH_ENVELOPE;
     let nonce = random_auth_nonce();
     let mut last_err = ZulufsError::TransportClosed("no reachable PlacementGroup leader".into());
 
     for round in 0..20 {
         let mut retry_immediately = false;
         for ep in candidates.clone() {
-            let (flags, payload) = match auth {
-                Some(a) => (
-                    base_flags | WIRE_FLAG_HAS_AUTH_ENVELOPE,
-                    Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
-                        a.role,
-                        &a.secret,
-                        op as u16,
-                        current_wall_ms(),
-                        nonce,
-                        &inner_payload,
-                    )),
-                ),
-                None => (base_flags, Bytes::copy_from_slice(&inner_payload)),
-            };
+            let payload = Bytes::from(seal_authenticated_payload_with_nonce(
+                auth.role,
+                &auth.secret,
+                op as u16,
+                current_wall_ms(),
+                nonce,
+                &inner_payload,
+            ));
             let hdr = WireFrameHeader::new(
                 op as u16,
                 flags,
@@ -392,20 +387,29 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
             );
             match transport.call_rpc(&ep, hdr, payload).await {
                 Ok(raw) => {
-                    return zulufs_common::decode_compact(&raw);
+                    let (_responder_node_id, verified) = open_authenticated_admin_response(
+                        &raw,
+                        &auth.secret,
+                        auth.role,
+                        op as u16,
+                        &nonce,
+                    )?;
+                    return zulufs_common::decode_compact(verified);
                 }
                 Err(ZulufsError::NotLeader {
                     leader_addr: Some(addr),
                     ..
                 }) => {
                     let lep = EndpointAddr::from(addr.as_str());
-                    let moved = lep != ep;
-                    if let Some(pos) = candidates.iter().position(|c| c == &lep) {
-                        candidates.remove(pos);
-                    }
-                    candidates.insert(0, lep);
-                    if moved && round < 3 {
-                        retry_immediately = true;
+                    if meta_endpoints.contains(&lep) {
+                        let moved = lep != ep;
+                        if let Some(pos) = candidates.iter().position(|c| c == &lep) {
+                            candidates.remove(pos);
+                        }
+                        candidates.insert(0, lep);
+                        if moved && round < 3 {
+                            retry_immediately = true;
+                        }
                     }
                     last_err = ZulufsError::NotLeader {
                         group_id: 0,
@@ -444,7 +448,7 @@ pub async fn run_cluster_status_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementGetClusterStatus,
         false,
-        Some(&auth),
+        &auth,
         &GetClusterStatusReq {},
     )
     .await
@@ -469,7 +473,7 @@ pub async fn run_target_enroll_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementEnrollTarget,
         true,
-        Some(&auth),
+        &auth,
         &req,
     )
     .await
@@ -501,7 +505,7 @@ pub async fn run_target_drain_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementStartTargetDrain,
         true,
-        Some(&auth),
+        &auth,
         &StartTargetDrainReq { target_id, force },
     )
     .await?;
@@ -517,7 +521,7 @@ pub async fn run_target_drain_with_auth(
             &meta_endpoints,
             RpcOpCode::PlacementGetDrainStatus,
             false,
-            Some(&auth),
+            &auth,
             &GetDrainStatusReq { target_id },
         )
         .await?;
@@ -556,7 +560,7 @@ pub async fn run_target_undrain_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementCancelTargetDrain,
         true,
-        Some(&auth),
+        &auth,
         &CancelTargetDrainReq { target_id },
     )
     .await
@@ -581,7 +585,7 @@ pub async fn run_target_drain_status_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementGetDrainStatus,
         false,
-        Some(&auth),
+        &auth,
         &GetDrainStatusReq { target_id },
     )
     .await
@@ -621,7 +625,7 @@ pub async fn run_target_scrub_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementGetChainTable,
         false,
-        None,
+        &auth,
         &GetChainTableReq { min_epoch: None },
     )
     .await?;
@@ -656,18 +660,20 @@ pub async fn run_target_scrub_with_auth(
         tinfo.rack_id,
         &tinfo.endpoint,
     );
+    let req_nonce = random_auth_nonce();
     let inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
         target_id: tinfo.target_id,
         boot_instance_id: tinfo.boot_instance_id,
         endpoint: tinfo.endpoint.clone(),
-        nonce: random_auth_nonce(),
+        nonce: req_nonce,
         throttle_per_chunk_ms,
     })?;
-    let sealed = Bytes::from(seal_authenticated_payload(
+    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
         auth.role,
         &scrub_key,
         RpcOpCode::StorageTriggerScrub as u16,
         current_wall_ms(),
+        req_nonce,
         &inner,
     ));
     let hdr = WireFrameHeader::new(
@@ -680,7 +686,14 @@ pub async fn run_target_scrub_with_auth(
         0,
     );
     let raw = transport.call_rpc(&ep, hdr, sealed).await?;
-    let resp: StorageTriggerScrubResp = zulufs_common::decode_compact(&raw)?;
+    let verified = open_authenticated_response(
+        &raw,
+        &scrub_key,
+        RpcOpCode::StorageTriggerScrub as u16,
+        &req_nonce,
+        tinfo.target_id,
+    )?;
+    let resp: StorageTriggerScrubResp = zulufs_common::decode_compact(verified)?;
     if resp.target_id != target_id {
         return Err(ZulufsError::PermissionDenied(format!(
             "StorageTriggerScrub response target mismatch: requested {target_id:?}, got {:?}",
@@ -709,7 +722,7 @@ pub async fn run_target_pivot_rebuild_with_auth(
         &meta_endpoints,
         RpcOpCode::PlacementTryPivotRebuild,
         true,
-        Some(&auth),
+        &auth,
         &req,
     )
     .await

@@ -928,6 +928,91 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         Err(ZulufsError::PermissionDenied(_))
     ));
 
+    let admin_resp_body = b"drain-completed-resp";
+    let sealed_admin_resp = zulufs_common::seal_authenticated_admin_response(
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+        1,
+        admin_resp_body,
+    );
+    assert_eq!(
+        sealed_admin_resp.len(),
+        zulufs_common::CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN + admin_resp_body.len()
+    );
+    let (responder_id, opened_admin_resp) = zulufs_common::open_authenticated_admin_response(
+        &sealed_admin_resp,
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+    )
+    .unwrap();
+    assert_eq!(responder_id, 1);
+    assert_eq!(opened_admin_resp, admin_resp_body);
+    // Role mismatch, opcode mismatch, nonce mismatch, zero responder_node_id, and tampered responder_node_id must fail closed.
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::BreakGlassAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &sealed_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &[0x13u8; 16],
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let zero_node_admin_resp = zulufs_common::seal_authenticated_admin_response(
+        &admin_key,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementGetDrainStatus as u16,
+        &nonce,
+        0,
+        admin_resp_body,
+    );
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &zero_node_admin_resp,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let mut tampered_admin_node = sealed_admin_resp.clone();
+    tampered_admin_node[0] = 2;
+    assert!(matches!(
+        zulufs_common::open_authenticated_admin_response(
+            &tampered_admin_node,
+            &admin_key,
+            ControlAuthRole::OperatorAdmin,
+            RpcOpCode::PlacementGetDrainStatus as u16,
+            &nonce,
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
     // 5. Domain separation between TargetNode admission keys and CoordinatorFence keys (`PRRT_kwDOWc4Yj87J-oes`).
     assert_eq!(
         ControlAuthRole::from_u8(5),

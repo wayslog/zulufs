@@ -21,6 +21,9 @@ pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 16 + 32;
 /// Encoded byte length of the response MAC prefix produced by [`seal_authenticated_response`].
 pub const CONTROL_AUTH_RESP_ENVELOPE_LEN: usize = 32;
 
+/// Encoded byte length of [`seal_authenticated_admin_response`] (`8 B responder_node_id + 32 B HMAC-SHA256`).
+pub const CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN: usize = 8 + 32;
+
 /// Default maximum allowed wall-clock skew (`5 min`) for replay-bounded control-plane frames.
 pub const DEFAULT_AUTH_MAX_SKEW_MS: u64 = 300_000;
 
@@ -828,6 +831,79 @@ pub fn open_authenticated_peer_response<'a>(
         ));
     }
     Ok(inner_resp)
+}
+
+fn compute_admin_response_mac(
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    responder_node_id: u64,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-admin-resp-v1");
+    mac.update(&[role as u8]);
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&responder_node_id.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
+    mac.finalize()
+}
+
+/// Prepends a `40 B` (`[responder_node_id: 8 B LE][mac: 32 B]`) `HMAC-SHA256` response
+/// authenticator bound to `(role, op_code, req_nonce, responder_node_id)`.
+pub fn seal_authenticated_admin_response(
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    responder_node_id: u64,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag =
+        compute_admin_response_mac(key, role, op_code, req_nonce, responder_node_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&responder_node_id.to_le_bytes());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `40 B` `HMAC-SHA256` admin/cluster-control response authenticator bound
+/// to `(role, op_code, req_nonce, responder_node_id)`, rejecting zero `responder_node_id` and
+/// returning `(responder_node_id, inner_resp)`.
+pub fn open_authenticated_admin_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    role: ControlAuthRole,
+    op_code: u16,
+    req_nonce: &[u8; 16],
+) -> Result<(u64, &'a [u8])> {
+    if raw.len() < CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let responder_node_id = u64::from_le_bytes(raw[..8].try_into().expect("8 bytes"));
+    if responder_node_id == 0 {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response responder_node_id must be non-zero".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[8..CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_ADMIN_RESP_ENVELOPE_LEN..];
+    let expected_mac =
+        compute_admin_response_mac(key, role, op_code, req_nonce, responder_node_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "admin RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok((responder_node_id, inner_resp))
 }
 
 fn generate_csprng_secret(domain: &[u8]) -> [u8; 32] {

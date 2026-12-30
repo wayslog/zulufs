@@ -208,6 +208,10 @@ impl PlacementService {
         &self.fsm
     }
 
+    pub(crate) const fn node_secret(&self) -> &[u8; 32] {
+        &self.node_secret
+    }
+
     /// Returns the currently known PlacementGroup Leader network endpoint, if elected.
     pub fn is_leader(&self) -> bool {
         let metrics = self.raft.metrics();
@@ -870,7 +874,15 @@ impl PlacementService {
     }
 
     pub async fn get_chain_table(&self) -> Result<GetChainTableResp> {
+        self.get_chain_table_with_nonce(None).await
+    }
+
+    pub(crate) async fn get_chain_table_with_nonce(
+        &self,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetChainTableResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let (chain_table, active_alloc_view_id) = self.fsm.snapshot_chain_table();
         Ok(GetChainTableResp {
             chain_table,
@@ -879,7 +891,16 @@ impl PlacementService {
     }
 
     pub async fn get_alloc_view(&self, req: GetAllocViewReq) -> Result<GetAllocViewResp> {
+        self.get_alloc_view_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn get_alloc_view_with_nonce(
+        &self,
+        req: GetAllocViewReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetAllocViewResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let alloc_view = self.fsm.get_alloc_view(req.alloc_view_id).ok_or_else(|| {
             ZulufsError::EntryNotFound(format!("AllocView {} not found", req.alloc_view_id))
         })?;

@@ -537,6 +537,16 @@ impl RouterCache {
                 }
                 match self.transport.call_rpc(&ep, hdr, payload).await {
                     Ok(bytes) => {
+                        let body = match (auth, nonce) {
+                            (Some((role, secret)), Some(n)) => {
+                                let (_responder_id, verified) =
+                                    zulufs_common::open_authenticated_admin_response(
+                                        &bytes, secret, role, op as u16, &n,
+                                    )?;
+                                verified
+                            }
+                            _ => bytes.as_ref(),
+                        };
                         {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
@@ -545,7 +555,7 @@ impl RouterCache {
                                 st.placement_leader = Some(ep);
                             }
                         }
-                        return zulufs_common::decode_compact_or_empty_unit(&bytes);
+                        return zulufs_common::decode_compact_or_empty_unit(body);
                     }
                     Err(ZulufsError::NotLeader {
                         leader_addr: Some(addr),

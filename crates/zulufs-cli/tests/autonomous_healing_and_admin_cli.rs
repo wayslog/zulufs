@@ -1865,19 +1865,21 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         RackId(1),
         srv_bg.endpoint().as_str(),
     );
+    let valid_scrub_nonce = zulufs_common::random_auth_nonce();
     let valid_scrub_inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
         target_id: TargetId(1),
         boot_instance_id: 701,
         endpoint: srv_bg.endpoint().as_str().to_owned(),
-        nonce: zulufs_common::random_auth_nonce(),
+        nonce: valid_scrub_nonce,
         throttle_per_chunk_ms: 0,
     })
     .unwrap();
-    let valid_scrub_sealed = Bytes::from(seal_authenticated_payload(
+    let valid_scrub_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
         ControlAuthRole::OperatorAdmin,
         &scrub_key_1,
         RpcOpCode::StorageTriggerScrub as u16,
         current_wall_ms(),
+        valid_scrub_nonce,
         &valid_scrub_inner,
     ));
     let mk_scrub_hdr = |req_id: u64, len: usize| {
@@ -1891,7 +1893,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             0,
         )
     };
-    // First valid request to TargetId(1) succeeds.
+    // First valid request to TargetId(1) succeeds and returns a target-bound authenticated MAC.
     let ok_scrub_raw = raw_client
         .call_rpc(
             srv_bg.endpoint(),
@@ -1900,8 +1902,16 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         )
         .await
         .expect("valid destination-bound scrub with fresh nonce must succeed");
+    let ok_scrub_verified = zulufs_common::open_authenticated_response(
+        &ok_scrub_raw,
+        &scrub_key_1,
+        RpcOpCode::StorageTriggerScrub as u16,
+        &valid_scrub_nonce,
+        TargetId(1),
+    )
+    .expect("StorageTriggerScrub response must carry valid target-bound MAC");
     let ok_scrub: zulufs_common::StorageTriggerScrubResp =
-        zulufs_common::decode_compact(&ok_scrub_raw).unwrap();
+        zulufs_common::decode_compact(ok_scrub_verified).unwrap();
     assert_eq!(ok_scrub.target_id, TargetId(1));
 
     // Replaying exact envelope to TargetId(1) fails (single-use nonce).
@@ -2287,8 +2297,17 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         .call_rpc(&meta_bg_ep, drain_78_hdr, drain_78_sealed.clone())
         .await
         .expect("first authenticated start_target_drain must succeed");
+    let (drain_78_responder, drain_78_verified) = zulufs_common::open_authenticated_admin_response(
+        &drain_78_resp_raw,
+        &admin_secret,
+        ControlAuthRole::OperatorAdmin,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        &replay_nonce,
+    )
+    .expect("PlacementStartTargetDrain response must carry valid admin MAC");
+    assert_eq!(drain_78_responder, 1);
     let drain_78_resp: TargetDrainStatusResp =
-        zulufs_common::decode_compact(&drain_78_resp_raw).unwrap();
+        zulufs_common::decode_compact(drain_78_verified).unwrap();
     assert_eq!(drain_78_resp.phase, TargetDrainPhase::Draining);
 
     let cancelled_78 = zulufs_cli::run_target_undrain_with_auth(
@@ -2409,6 +2428,235 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     let smap_after = meta_bg.placement().get_shard_map().await.unwrap();
     assert_eq!(smap_after.shard_routes.get(&shard2), Some(&expected_eps));
     client_bg.shutdown();
+
+    // 6j) `PRRT_kwDOWc4Yj87KXDHS`: Admin CLI helpers (`run_target_drain_with_auth --wait`,
+    //     `run_target_drain_status_with_auth`, `run_target_scrub_with_auth`) MUST reject
+    //     unauthenticated, wrong-nonce (replayed), wrong-role, or zero-responder-id responses!
+    struct MitmAdminHandler {
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        admin_secret: [u8; 32],
+        node_secret: [u8; 32],
+        fake_storage_ep: String,
+    }
+    impl zulufs_transport::RpcHandler for MitmAdminHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let req_nonce: [u8; 16] = payload[9..25].try_into().unwrap();
+                let m = self.mode.load(std::sync::atomic::Ordering::Acquire);
+                let op = RpcOpCode::from_u16(ctx.header.op_code).unwrap();
+                match op {
+                    RpcOpCode::PlacementStartTargetDrain | RpcOpCode::PlacementGetDrainStatus => {
+                        let phase = if op == RpcOpCode::PlacementStartTargetDrain && m == 1 {
+                            TargetDrainPhase::Draining
+                        } else {
+                            TargetDrainPhase::Completed
+                        };
+                        let raw = zulufs_common::encode_compact(&TargetDrainStatusResp {
+                            target_id: TargetId(78),
+                            phase,
+                            total_initial_chains: 1,
+                            remaining_chains: Vec::new(),
+                            active_alloc_view_id: 1,
+                            table_epoch: 10,
+                        })?;
+                        match m {
+                            // Mode 0: unauthenticated raw `Completed` response.
+                            0 => Ok(Bytes::from(raw)),
+                            // Mode 1: valid StartTargetDrain (`Draining`), then replayed wrong-nonce `Completed` on GetDrainStatus!
+                            1 if op == RpcOpCode::PlacementStartTargetDrain => Ok(Bytes::from(
+                                zulufs_common::seal_authenticated_admin_response(
+                                    &self.admin_secret,
+                                    ControlAuthRole::OperatorAdmin,
+                                    ctx.header.op_code,
+                                    &req_nonce,
+                                    1,
+                                    &raw,
+                                ),
+                            )),
+                            1 => Ok(Bytes::from(
+                                zulufs_common::seal_authenticated_admin_response(
+                                    &self.admin_secret,
+                                    ControlAuthRole::OperatorAdmin,
+                                    ctx.header.op_code,
+                                    &[0xEEu8; 16],
+                                    1,
+                                    &raw,
+                                ),
+                            )),
+                            // Mode 2: ClusterNode secret instead of OperatorAdmin secret.
+                            2 => Ok(Bytes::from(
+                                zulufs_common::seal_authenticated_admin_response(
+                                    &self.node_secret,
+                                    ControlAuthRole::OperatorAdmin,
+                                    ctx.header.op_code,
+                                    &req_nonce,
+                                    1,
+                                    &raw,
+                                ),
+                            )),
+                            // Mode 3: responder_node_id == 0.
+                            3 => Ok(Bytes::from(
+                                zulufs_common::seal_authenticated_admin_response(
+                                    &self.admin_secret,
+                                    ControlAuthRole::OperatorAdmin,
+                                    ctx.header.op_code,
+                                    &req_nonce,
+                                    0,
+                                    &raw,
+                                ),
+                            )),
+                            // Mode 4: genuine OperatorAdmin MAC bound to (role, op_code, req_nonce, node_id=1).
+                            _ => Ok(Bytes::from(
+                                zulufs_common::seal_authenticated_admin_response(
+                                    &self.admin_secret,
+                                    ControlAuthRole::OperatorAdmin,
+                                    ctx.header.op_code,
+                                    &req_nonce,
+                                    1,
+                                    &raw,
+                                ),
+                            )),
+                        }
+                    }
+                    RpcOpCode::PlacementGetChainTable => {
+                        let mut ct = zulufs_common::ChainTable::default();
+                        ct.targets.insert(
+                            TargetId(78),
+                            zulufs_common::TargetInfo {
+                                target_id: TargetId(78),
+                                host_id: HostId(78),
+                                rack_id: RackId(78),
+                                endpoint: self.fake_storage_ep.clone(),
+                                state: zulufs_common::TargetState::HealthyActive,
+                                boot_instance_id: 778,
+                                capacity_bytes: 1_000_000_000,
+                                free_bytes: 900_000_000,
+                            },
+                        );
+                        let raw =
+                            zulufs_common::encode_compact(&zulufs_common::GetChainTableResp {
+                                chain_table: ct,
+                                active_alloc_view_id: 1,
+                            })?;
+                        Ok(Bytes::from(
+                            zulufs_common::seal_authenticated_admin_response(
+                                &self.admin_secret,
+                                ControlAuthRole::OperatorAdmin,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                1,
+                                &raw,
+                            ),
+                        ))
+                    }
+                    RpcOpCode::StorageTriggerScrub => {
+                        // Unauthenticated raw StorageTriggerScrubResp forged by on-path attacker.
+                        let raw = zulufs_common::encode_compact(&StorageTriggerScrubResp {
+                            target_id: TargetId(78),
+                            bitmap_consistent: true,
+                            bitmap_chunks_checked: 100,
+                            bitmap_segments_checked: 10,
+                            bitmap_mismatches: Vec::new(),
+                            chunks_scrubbed: 100,
+                            corrupt_chunks_detected: 0,
+                            chunks_repaired: 0,
+                            repair_errors: Vec::new(),
+                        })?;
+                        Ok(Bytes::from(raw))
+                    }
+                    other => panic!("unexpected MITM RPC {other:?}"),
+                }
+            })
+        }
+    }
+
+    let mitm_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mitm_storage_tcp = TcpTransport::new();
+    let mitm_meta_tcp = TcpTransport::new();
+    // Bind fake storage endpoint first so PlacementGetChainTable can advertise it.
+    let dummy_storage_handler = Arc::new(MitmAdminHandler {
+        mode: Arc::clone(&mitm_mode),
+        admin_secret,
+        node_secret,
+        fake_storage_ep: String::new(),
+    });
+    let mitm_storage_ep = mitm_storage_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            dummy_storage_handler as Arc<dyn zulufs_transport::RpcHandler>,
+            None,
+        )
+        .await
+        .unwrap();
+    let mitm_meta_handler = Arc::new(MitmAdminHandler {
+        mode: Arc::clone(&mitm_mode),
+        admin_secret,
+        node_secret,
+        fake_storage_ep: mitm_storage_ep.as_str().to_owned(),
+    });
+    let mitm_meta_ep = mitm_meta_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            mitm_meta_handler as Arc<dyn zulufs_transport::RpcHandler>,
+            None,
+        )
+        .await
+        .unwrap();
+    let op_auth = AdminRpcAuth {
+        role: ControlAuthRole::OperatorAdmin,
+        secret: admin_secret,
+    };
+
+    for bad_m in [0u8, 1, 2, 3] {
+        mitm_mode.store(bad_m, std::sync::atomic::Ordering::Release);
+        let forged_drain = zulufs_cli::run_target_drain_with_auth(
+            vec![mitm_meta_ep.clone()],
+            TargetId(78),
+            false,
+            true,
+            Duration::from_secs(2),
+            op_auth,
+        )
+        .await;
+        assert!(
+            matches!(forged_drain, Err(ZulufsError::PermissionDenied(_))),
+            "forged drain completion mode {bad_m} MUST fail closed with PermissionDenied, got {forged_drain:?}"
+        );
+    }
+    // Forged unauthenticated StorageTriggerScrubResp MUST also fail closed with PermissionDenied.
+    let forged_scrub = zulufs_cli::run_target_scrub_with_auth(
+        vec![mitm_meta_ep.clone()],
+        TargetId(78),
+        0,
+        5,
+        op_auth,
+    )
+    .await;
+    assert!(
+        matches!(forged_scrub, Err(ZulufsError::PermissionDenied(_))),
+        "unauthenticated StorageTriggerScrubResp MUST fail closed with PermissionDenied, got {forged_scrub:?}"
+    );
+    // Mode 4: genuine OperatorAdmin MAC succeeds!
+    mitm_mode.store(4, std::sync::atomic::Ordering::Release);
+    let genuine_drain = zulufs_cli::run_target_drain_with_auth(
+        vec![mitm_meta_ep.clone()],
+        TargetId(78),
+        false,
+        true,
+        Duration::from_secs(2),
+        op_auth,
+    )
+    .await
+    .expect("genuine MAC-authenticated drain completion must succeed");
+    assert_eq!(genuine_drain.phase, TargetDrainPhase::Completed);
+    mitm_storage_tcp.shutdown();
+    mitm_meta_tcp.shutdown();
 
     srv_host.shutdown();
     srv_b.shutdown();

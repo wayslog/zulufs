@@ -13,9 +13,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zulufs_common::{
     AllocView, ChainEpoch, ChainId, ChainTable, ChunkAllocMap, ChunkId, ChunkStripeRecord,
-    ChunkVersion, GetAllocViewReq, GetAllocViewResp, GetChainTableReq, GetChainTableResp, Result,
-    RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageTruncateChunkReq,
-    StripeSeed, TargetState, WireFrameHeader, ZulufsError,
+    ChunkVersion, ControlAuthRole, GetAllocViewReq, GetAllocViewResp, GetChainTableReq,
+    GetChainTableResp, Result, RpcOpCode, StorageDeleteChunkReq, StorageTombstoneRedirectedReq,
+    StorageTruncateChunkReq, StripeSeed, TargetState, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader,
+    ZulufsError, current_wall_ms, open_authenticated_admin_response, random_auth_nonce,
+    seal_authenticated_payload_with_nonce,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -41,18 +43,34 @@ pub(crate) async fn fetch_chain_table(
         return Ok(local_ct);
     }
     if let Some(ep) = placement.leader_endpoint() {
-        let payload = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
+        let inner = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
+        let req_nonce = random_auth_nonce();
+        let sealed = seal_authenticated_payload_with_nonce(
+            ControlAuthRole::ClusterNode,
+            placement.node_secret(),
+            RpcOpCode::PlacementGetChainTable as u16,
+            current_wall_ms(),
+            req_nonce,
+            &inner,
+        );
         let hdr = WireFrameHeader::new(
             RpcOpCode::PlacementGetChainTable as u16,
-            0,
-            0,
+            WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            transport.tcp().next_request_id(),
             ChainEpoch(0),
             ChunkVersion::ZERO,
-            0,
+            sealed.len() as u32,
             0,
         );
-        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(&bytes)
+        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await
+            && let Ok((_responder_id, verified)) = open_authenticated_admin_response(
+                &bytes,
+                placement.node_secret(),
+                ControlAuthRole::ClusterNode,
+                RpcOpCode::PlacementGetChainTable as u16,
+                &req_nonce,
+            )
+            && let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(verified)
         {
             return Ok(resp.chain_table);
         }
@@ -76,20 +94,36 @@ pub(crate) async fn fetch_alloc_view(
         return Ok(view);
     }
     if let Some(ep) = placement.leader_endpoint() {
-        let payload = zulufs_common::encode_compact(&GetAllocViewReq {
+        let inner = zulufs_common::encode_compact(&GetAllocViewReq {
             alloc_view_id: view_id,
         })?;
+        let req_nonce = random_auth_nonce();
+        let sealed = seal_authenticated_payload_with_nonce(
+            ControlAuthRole::ClusterNode,
+            placement.node_secret(),
+            RpcOpCode::PlacementGetAllocView as u16,
+            current_wall_ms(),
+            req_nonce,
+            &inner,
+        );
         let hdr = WireFrameHeader::new(
             RpcOpCode::PlacementGetAllocView as u16,
-            0,
-            0,
+            WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            transport.tcp().next_request_id(),
             ChainEpoch(0),
             ChunkVersion::ZERO,
-            0,
+            sealed.len() as u32,
             0,
         );
-        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(payload)).await
-            && let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(&bytes)
+        if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await
+            && let Ok((_responder_id, verified)) = open_authenticated_admin_response(
+                &bytes,
+                placement.node_secret(),
+                ControlAuthRole::ClusterNode,
+                RpcOpCode::PlacementGetAllocView as u16,
+                &req_nonce,
+            )
+            && let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(verified)
         {
             return Ok(resp.alloc_view);
         }

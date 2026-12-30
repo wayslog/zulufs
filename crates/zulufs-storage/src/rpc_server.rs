@@ -320,6 +320,13 @@ impl ServedChunkKvItem {
     }
 }
 
+struct VerifiedScrubAuth<'a> {
+    scrub_key: [u8; 32],
+    envelope_ts_ms: u64,
+    req_nonce: [u8; 16],
+    inner: &'a [u8],
+}
+
 /// Networked `StorageTarget` server with `TargetLeaseAnchor` fencing, `PlacementGroup` heartbeats,
 /// and full 3-replica CRAQ replication / `VersionArbiter` / healing / scrubber integration.
 pub struct StorageRpcServer<K: KvEngine> {
@@ -1847,7 +1854,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         "StorageTriggerScrub target endpoint not initialized".into(),
                     ));
                 };
-                let (envelope_ts_ms, inner) = self.verify_operator_storage_rpc(&ctx, &payload)?;
+                let VerifiedScrubAuth {
+                    scrub_key,
+                    envelope_ts_ms,
+                    req_nonce,
+                    inner,
+                } = self.verify_operator_storage_rpc(&ctx, &payload)?;
                 let req: StorageTriggerScrubReq = zulufs_common::decode_compact(inner)?;
                 if req.target_id != self.config.target_id
                     || req.boot_instance_id != self.config.boot_instance_id
@@ -1866,12 +1878,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         !(now_wall > ts.saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
                             && now_mono >= *mono_exp)
                     });
-                    if seen.contains_key(&req.nonce) {
+                    if seen.contains_key(&req.nonce) || seen.contains_key(&req_nonce) {
                         return Err(ZulufsError::PermissionDenied(
                             "replayed StorageTriggerScrub nonce".into(),
                         ));
                     }
-                    if seen.len() >= MAX_SEEN_SCRUB_NONCES {
+                    let needed = if req.nonce == req_nonce { 1 } else { 2 };
+                    if seen.len().saturating_add(needed) > MAX_SEEN_SCRUB_NONCES {
                         return Err(ZulufsError::PermissionDenied(
                             "StorageTriggerScrub replay cache full".into(),
                         ));
@@ -1879,6 +1892,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     let mono_exp = now_mono
                         + Duration::from_millis(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2));
                     seen.insert(req.nonce, (envelope_ts_ms, mono_exp));
+                    seen.insert(req_nonce, (envelope_ts_ms, mono_exp));
                 }
                 let Ok(_scrub_guard) = self.scrub_lock.try_lock() else {
                     return Err(ZulufsError::InvalidArgument(
@@ -1899,7 +1913,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     chunks_repaired: report.chunks_repaired as u64,
                     repair_errors: report.repair_errors,
                 };
-                Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                let raw = zulufs_common::encode_compact(&resp)?;
+                Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                    &scrub_key,
+                    ctx.header.op_code,
+                    &req_nonce,
+                    self.config.target_id,
+                    &raw,
+                )))
             }
             RpcOpCode::StorageFenceChainRead => {
                 self.handle_storage_fence_chain_read(&ctx, payload).await
@@ -1916,7 +1937,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         ctx: &RpcContext,
         payload: &'a [u8],
-    ) -> Result<(u64, &'a [u8])> {
+    ) -> Result<VerifiedScrubAuth<'a>> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) == 0 {
             return Err(ZulufsError::PermissionDenied(
                 "StorageTriggerScrub requires authenticated operator authorization".into(),
@@ -1924,25 +1945,35 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
         let admin_key = *self.target_scrub_admin_key.read();
         let break_glass_key = *self.target_scrub_break_glass_key.read();
-        let (_role, envelope_ts_ms, _nonce, inner) =
+        let mut resolved_key = [0u8; 32];
+        let (_role, envelope_ts_ms, req_nonce, inner) =
             zulufs_common::open_authenticated_payload_with_meta(
                 payload,
                 ctx.header.op_code,
                 current_wall_ms(),
                 DEFAULT_AUTH_MAX_SKEW_MS,
-                |role, _| match role {
-                    ControlAuthRole::OperatorAdmin => Ok(admin_key),
-                    ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
-                        ZulufsError::PermissionDenied(
-                            "break-glass credential not configured".into(),
-                        )
-                    }),
-                    _ => Err(ZulufsError::PermissionDenied(
-                        "StorageTriggerScrub requires OperatorAdmin role".into(),
-                    )),
+                |role, _| {
+                    let k = match role {
+                        ControlAuthRole::OperatorAdmin => Ok(admin_key),
+                        ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
+                            ZulufsError::PermissionDenied(
+                                "break-glass credential not configured".into(),
+                            )
+                        }),
+                        _ => Err(ZulufsError::PermissionDenied(
+                            "StorageTriggerScrub requires OperatorAdmin role".into(),
+                        )),
+                    }?;
+                    resolved_key = k;
+                    Ok(k)
                 },
             )?;
-        Ok((envelope_ts_ms, inner))
+        Ok(VerifiedScrubAuth {
+            scrub_key: resolved_key,
+            envelope_ts_ms,
+            req_nonce,
+            inner,
+        })
     }
 
     async fn handle_storage_fence_chain_read(
