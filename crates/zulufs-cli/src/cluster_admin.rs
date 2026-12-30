@@ -290,19 +290,29 @@ pub fn apply_drive_capacity_to_config(
             min_viable, cfg.virtual_slices
         )));
     }
-    cfg.total_drive_bytes = drive_bytes;
-    if cfg.xfs_headroom_min_bytes >= drive_bytes / 2 {
-        cfg.xfs_headroom_min_bytes = (drive_bytes / 20).max(16 * 1024 * 1024);
+    let mut next = cfg.clone();
+    next.total_drive_bytes = drive_bytes;
+    if next.xfs_headroom_min_bytes >= drive_bytes / 2 {
+        next.xfs_headroom_min_bytes = (drive_bytes / 20).max(16 * 1024 * 1024);
     }
-    let max_slabs = cfg.max_durable_slabs_per_slice();
+    let max_slabs = next.max_durable_slabs_per_slice();
     if max_slabs == 0 {
         return Err(ZulufsError::InvalidArgument(format!(
             "drive capacity {drive_bytes} B leaves 0 durable 64 MiB slabs per slice"
         )));
     }
-    if cfg.min_cow_reserve_slabs_per_slice >= max_slabs {
-        cfg.min_cow_reserve_slabs_per_slice = (max_slabs / 4).max(1).min(max_slabs - 1);
+    if next.min_cow_reserve_slabs_per_slice >= max_slabs {
+        next.min_cow_reserve_slabs_per_slice = (max_slabs / 4).max(1).min(max_slabs - 1);
     }
+    let user_bytes = next.user_allocatable_capacity_bytes();
+    if user_bytes == 0 {
+        return Err(ZulufsError::InvalidArgument(format!(
+            "drive capacity {drive_bytes} B leaves 0 user-allocatable slabs per slice (V={}, max_durable_slabs_per_slice={max_slabs}, cow_reserve_slabs_per_slice={})",
+            next.virtual_slices,
+            next.cow_reserve_slabs_per_slice()
+        )));
+    }
+    *cfg = next;
     Ok(())
 }
 
@@ -351,6 +361,7 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
     let inner_payload = zulufs_common::encode_compact(req)?;
     let mut candidates: Vec<EndpointAddr> = meta_endpoints.to_vec();
     let base_flags = if mutating { WIRE_FLAG_MUTATING } else { 0 };
+    let nonce = random_auth_nonce();
     let mut last_err = ZulufsError::TransportClosed("no reachable PlacementGroup leader".into());
 
     for round in 0..20 {
@@ -359,11 +370,12 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
             let (flags, payload) = match auth {
                 Some(a) => (
                     base_flags | WIRE_FLAG_HAS_AUTH_ENVELOPE,
-                    Bytes::from(seal_authenticated_payload(
+                    Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
                         a.role,
                         &a.secret,
                         op as u16,
                         current_wall_ms(),
+                        nonce,
                         &inner_payload,
                     )),
                 ),

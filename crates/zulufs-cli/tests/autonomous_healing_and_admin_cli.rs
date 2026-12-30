@@ -118,6 +118,28 @@ async fn statvfs_probing_and_capacity_rack_manifest_persistence() {
         zulufs_cli::build_storage_serve_config(td.path(), TargetId(9), Some(6), None, None)
             .unwrap();
     assert_eq!(override_cfg.workers, 6);
+
+    // Production default V=16 with 2 GiB leaves 1 durable slab/slice and 1 CoW reserve slab (0 user-allocatable):
+    // must return InvalidArgument without partially mutating `cfg`.
+    let mut cap_cfg = StorageTargetConfig::production(td.path());
+    assert_eq!(cap_cfg.virtual_slices, 16);
+    let cap_before = cap_cfg.clone();
+    assert!(matches!(
+        zulufs_cli::apply_drive_capacity_to_config(&mut cap_cfg, 2 * 1024 * 1024 * 1024),
+        Err(zulufs_common::ZulufsError::InvalidArgument(_))
+    ));
+    assert_eq!(cap_cfg.total_drive_bytes, cap_before.total_drive_bytes);
+    assert_eq!(
+        cap_cfg.xfs_headroom_min_bytes,
+        cap_before.xfs_headroom_min_bytes
+    );
+    assert_eq!(
+        cap_cfg.min_cow_reserve_slabs_per_slice,
+        cap_before.min_cow_reserve_slabs_per_slice
+    );
+
+    zulufs_cli::apply_drive_capacity_to_config(&mut cap_cfg, 4 * 1024 * 1024 * 1024).unwrap();
+    assert!(cap_cfg.user_allocatable_capacity_bytes() > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2195,6 +2217,198 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     .await
     .unwrap();
     assert_eq!(host_scrub.target_id, TargetId(77));
+
+    // 6h) Captured `PlacementStartTargetDrain` envelope MUST be rejected on replay:
+    //     - on the SAME transport & request_id (dedup must not bypass nonce replay checks),
+    //     - on a NEW `TcpTransport` (new peer_instance_id / request_id) WITH WIRE_FLAG_MUTATING,
+    //     - on a NEW `TcpTransport` WITH WIRE_FLAG_MUTATING cleared!
+    for (tid, port) in [(78u32, 29978u16), (79, 29979)] {
+        meta_bg
+            .placement()
+            .enroll_target(EnrollTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: format!("127.0.0.1:{port}"),
+            })
+            .await
+            .unwrap();
+        meta_bg
+            .placement()
+            .register_target(RegisterTargetReq {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                rack_id: RackId(tid as u16),
+                endpoint: format!("127.0.0.1:{port}"),
+                boot_instance_id: 1,
+                total_bytes: 1_000_000_000_000,
+                free_bytes: 900_000_000_000,
+            })
+            .await
+            .unwrap();
+    }
+    let t78_chains = meta_bg
+        .placement()
+        .fsm()
+        .snapshot_state()
+        .chain_table
+        .chains
+        .values()
+        .filter(|c| c.members.contains(&TargetId(78)))
+        .count();
+    assert!(
+        t78_chains >= 1,
+        "TargetId(78) must host at least one chain so non-force drain enters Draining"
+    );
+    let replay_nonce = zulufs_common::random_auth_nonce();
+    let drain_78_inner = zulufs_common::encode_compact(&StartTargetDrainReq {
+        target_id: TargetId(78),
+        force: false,
+    })
+    .unwrap();
+    let drain_78_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        current_wall_ms(),
+        replay_nonce,
+        &drain_78_inner,
+    ));
+    let drain_78_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        980,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        drain_78_sealed.len() as u32,
+        0,
+    );
+    let drain_78_resp_raw = raw_client
+        .call_rpc(&meta_bg_ep, drain_78_hdr, drain_78_sealed.clone())
+        .await
+        .expect("first authenticated start_target_drain must succeed");
+    let drain_78_resp: TargetDrainStatusResp =
+        zulufs_common::decode_compact(&drain_78_resp_raw).unwrap();
+    assert_eq!(drain_78_resp.phase, TargetDrainPhase::Draining);
+
+    let cancelled_78 = zulufs_cli::run_target_undrain_with_auth(
+        vec![meta_bg_ep.clone()],
+        TargetId(78),
+        AdminRpcAuth {
+            role: ControlAuthRole::OperatorAdmin,
+            secret: admin_secret,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled_78.phase, TargetDrainPhase::NotDraining);
+
+    // Replay 1: identical transport + request_id + WIRE_FLAG_MUTATING.
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(&meta_bg_ep, drain_78_hdr, drain_78_sealed.clone())
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "replayed PlacementStartTargetDrain on same transport/request_id must fail PermissionDenied"
+    );
+
+    // Replay 2 & 3: fresh TcpTransport (new peer_instance_id/request_id), with and without WIRE_FLAG_MUTATING.
+    let raw_client_2 = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let replay_hdr_mut = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        981,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        drain_78_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client_2
+                .call_rpc(&meta_bg_ep, replay_hdr_mut, drain_78_sealed.clone())
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "replayed PlacementStartTargetDrain on new transport with WIRE_FLAG_MUTATING must fail PermissionDenied"
+    );
+    let replay_hdr_nomut = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        982,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        drain_78_sealed.len() as u32,
+        0,
+    );
+    assert!(
+        matches!(
+            raw_client_2
+                .call_rpc(&meta_bg_ep, replay_hdr_nomut, drain_78_sealed)
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "replayed PlacementStartTargetDrain with WIRE_FLAG_MUTATING cleared must fail PermissionDenied"
+    );
+    let status_after_replay = zulufs_cli::run_target_drain_status_with_auth(
+        vec![meta_bg_ep.clone()],
+        TargetId(78),
+        AdminRpcAuth {
+            role: ControlAuthRole::OperatorAdmin,
+            secret: admin_secret,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_after_replay.phase, TargetDrainPhase::NotDraining);
+
+    // 6i) `ZulufsClient::register_shard_with_auth` succeeds with custom `admin_secret` and
+    //     rejects wrong secret or `TargetNode` role without overwriting the shard map.
+    let client_bg = ZulufsClient::connect(ZulufsClientConfig::new(vec![meta_bg_ep.clone()]))
+        .await
+        .unwrap();
+    let shard2 = zulufs_common::HomeShardId(2);
+    let expected_eps = vec!["127.0.0.1:29202".to_owned()];
+    client_bg
+        .register_shard_with_auth(
+            shard2,
+            expected_eps.clone(),
+            ControlAuthRole::OperatorAdmin,
+            &admin_secret,
+        )
+        .await
+        .unwrap();
+    let smap = meta_bg.placement().get_shard_map().await.unwrap();
+    assert_eq!(smap.shard_routes.get(&shard2), Some(&expected_eps));
+
+    let wrong_secret = [0x42u8; 32];
+    assert!(matches!(
+        client_bg
+            .register_shard_with_auth(
+                shard2,
+                vec!["127.0.0.1:29999".to_owned()],
+                ControlAuthRole::OperatorAdmin,
+                &wrong_secret,
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        client_bg
+            .register_shard_with_auth(
+                shard2,
+                vec!["127.0.0.1:29998".to_owned()],
+                ControlAuthRole::TargetNode,
+                &admin_secret,
+            )
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let smap_after = meta_bg.placement().get_shard_map().await.unwrap();
+    assert_eq!(smap_after.shard_routes.get(&shard2), Some(&expected_eps));
+    client_bg.shutdown();
 
     srv_host.shutdown();
     srv_b.shutdown();

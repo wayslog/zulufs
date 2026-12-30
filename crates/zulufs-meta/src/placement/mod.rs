@@ -112,6 +112,9 @@ impl LeaderTargetLeases {
     }
 }
 
+/// Consumed authentication nonce metadata `(nonce, expires_at_wall_ms)`.
+pub(crate) type AuthNonce = ([u8; 16], u64);
+
 /// High-level `PlacementGroup` (`gid = 0`) Raft service.
 pub struct PlacementService {
     raft: Raft<MetaTypeConfig>,
@@ -119,6 +122,8 @@ pub struct PlacementService {
     transport: Arc<DualModeTransport>,
     node_secret: [u8; 32],
     leases: Mutex<LeaderTargetLeases>,
+    /// Leader-local replay cache for read-only / non-mutating authenticated control RPCs.
+    seen_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
     /// Serializes `target_heartbeat` lease renewals against `sweep_expired_targets_once` fencing
     /// so an ACK can never race an in-flight `FenceExpiredTargets` Raft entry (`ADR-0012`).
     lease_op_lock: tokio::sync::Mutex<()>,
@@ -143,6 +148,7 @@ impl PlacementService {
             transport,
             node_secret,
             leases: Mutex::new(LeaderTargetLeases::new()),
+            seen_nonces: Mutex::new(HashMap::new()),
             lease_op_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -217,7 +223,23 @@ impl PlacementService {
     }
 
     async fn propose(&self, cmd: PlacementCmd) -> Result<Vec<u8>> {
-        let payload = zulufs_common::encode_compact(&cmd)?;
+        self.propose_with_nonce(cmd, None).await
+    }
+
+    async fn propose_with_nonce(
+        &self,
+        cmd: PlacementCmd,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<Vec<u8>> {
+        let wrapped = match auth_nonce {
+            Some((nonce, expires_at_wall_ms)) => PlacementCmd::WithAuthNonce {
+                nonce,
+                expires_at_wall_ms,
+                inner: Box::new(cmd),
+            },
+            None => cmd,
+        };
+        let payload = zulufs_common::encode_compact(&wrapped)?;
         let req = MetaRaftRequest {
             proposed_ts_ms: now_wall_ms(),
             payload,
@@ -233,10 +255,79 @@ impl PlacementService {
         }
     }
 
+    async fn consume_auth_nonce_cluster_wide(&self, auth_nonce: Option<AuthNonce>) -> Result<()> {
+        if let Some((nonce, expires_at_wall_ms)) = auth_nonce {
+            let _ = self
+                .propose(PlacementCmd::ConsumeAuthNonce {
+                    nonce,
+                    expires_at_wall_ms,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn consume_local_auth_nonce(&self, auth_nonce: Option<AuthNonce>) -> Result<()> {
+        let Some((nonce, expires_at_wall_ms)) = auth_nonce else {
+            return Ok(());
+        };
+        if nonce == [0u8; 16] {
+            return Err(ZulufsError::PermissionDenied(
+                "control-plane auth nonce must be non-zero".into(),
+            ));
+        }
+        if self
+            .fsm
+            .snapshot_state()
+            .ext
+            .consumed_auth_nonces
+            .contains_key(&nonce)
+        {
+            return Err(ZulufsError::PermissionDenied(
+                "replayed control-plane auth nonce rejected".into(),
+            ));
+        }
+        let now_wall = now_wall_ms();
+        let now_mono = Instant::now();
+        let mut seen = self.seen_nonces.lock();
+        seen.retain(|_, (exp_wall, exp_mono)| !(now_wall > *exp_wall && now_mono >= *exp_mono));
+        if seen.contains_key(&nonce) {
+            return Err(ZulufsError::PermissionDenied(
+                "replayed control-plane auth nonce rejected".into(),
+            ));
+        }
+        if seen.len() >= autonomy::MAX_CONSUMED_AUTH_NONCES {
+            return Err(ZulufsError::Busy(
+                "leader control-plane auth nonce cache full".into(),
+            ));
+        }
+        seen.insert(
+            nonce,
+            (
+                expires_at_wall_ms,
+                now_mono
+                    + Duration::from_millis(
+                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2),
+                    ),
+            ),
+        );
+        Ok(())
+    }
+
     pub async fn enroll_target(&self, req: EnrollTargetReq) -> Result<EnrollTargetResp> {
+        self.enroll_target_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn enroll_target_with_nonce(
+        &self,
+        req: EnrollTargetReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<EnrollTargetResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::EnrollTarget(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::EnrollTarget(req), auth_nonce)
+            .await?;
         zulufs_common::decode_compact(&raw)
     }
 
@@ -299,7 +390,16 @@ impl PlacementService {
         &self,
         req: VerifyRetirementFenceReq,
     ) -> Result<VerifyRetirementFenceResp> {
+        self.verify_retirement_fence_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn verify_retirement_fence_with_nonce(
+        &self,
+        req: VerifyRetirementFenceReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<VerifyRetirementFenceResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let st = self.fsm.snapshot_state();
         let auth_info = st.chain_table.chains.get(&req.chain_id).and_then(|chain| {
             if !chain.members.contains(&req.target_id) {
@@ -327,13 +427,23 @@ impl PlacementService {
     }
 
     pub async fn register_target(&self, req: RegisterTargetReq) -> Result<RegisterTargetResp> {
+        self.register_target_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn register_target_with_nonce(
+        &self,
+        req: RegisterTargetReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<RegisterTargetResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let target_id = req.target_id;
         let boot_instance_id = req.boot_instance_id;
         // Verify leadership and properly clear/re-seed all active target leases on term change
         // BEFORE registering so stale expired timestamps from an earlier term are wiped cleanly!
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::RegisterTarget(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::RegisterTarget(req), auth_nonce)
+            .await?;
         let resp: RegisterTargetResp = zulufs_common::decode_compact(&raw)?;
         let grace = self.fsm.config().target_grace_ms;
         let st_after = self.fsm.snapshot_state();
@@ -371,6 +481,14 @@ impl PlacementService {
     /// checks pinned-worker progress stall detection (`audit.md` Defect 6), serializes with expiry
     /// sweeps via `lease_op_lock`, and anchors `t_recv_leader_mono` before returning ACK (`ADR-0012`).
     pub async fn target_heartbeat(&self, req: TargetHeartbeatReq) -> Result<TargetHeartbeatResp> {
+        self.target_heartbeat_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn target_heartbeat_with_nonce(
+        &self,
+        req: TargetHeartbeatReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<TargetHeartbeatResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let t_recv = self.ensure_linearizable_leader().await?;
 
@@ -378,6 +496,7 @@ impl PlacementService {
             let st = self.fsm.snapshot_state();
             match st.chain_table.targets.get(&req.target_id) {
                 None => {
+                    self.consume_auth_nonce_cluster_wide(auth_nonce).await?;
                     return Err(ZulufsError::EntryNotFound(format!(
                         "unregistered StorageTarget {:?}",
                         req.target_id
@@ -387,6 +506,7 @@ impl PlacementService {
                     // A-P1-2: Reject delayed pre-reboot heartbeats strictly BEFORE recording
                     // `worker_progress_tickets` so stale packets can never wipe live stall counts!
                     if req.boot_instance_id < info.boot_instance_id {
+                        self.consume_local_auth_nonce(auth_nonce)?;
                         return Err(ZulufsError::TargetLeaseExpired {
                             target_id: req.target_id,
                         });
@@ -410,32 +530,48 @@ impl PlacementService {
             }
         };
 
-        let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;
-        let worker_stalled = self.leases.lock().record_worker_tickets(
-            req.target_id,
-            req.boot_instance_id,
-            &req.worker_progress_tickets,
-            max_stalls,
-        );
-        if worker_stalled {
-            // Withhold lease renewal when pinned workers are deadlocked (`audit.md` Defect 6).
-            return Err(ZulufsError::TargetLeaseExpired {
-                target_id: req.target_id,
-            });
-        }
-
         let (chain_table, active_alloc_view_id) = if needs_write {
-            let raw = self
-                .propose(PlacementCmd::UpdateTargetCapacity {
+            let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;
+            let worker_stalled = self.leases.lock().record_worker_tickets(
+                req.target_id,
+                req.boot_instance_id,
+                &req.worker_progress_tickets,
+                max_stalls,
+            );
+            if worker_stalled {
+                self.consume_local_auth_nonce(auth_nonce)?;
+                return Err(ZulufsError::TargetLeaseExpired {
                     target_id: req.target_id,
-                    boot_instance_id: req.boot_instance_id,
-                    free_bytes: req.free_bytes,
-                    total_bytes: req.total_bytes,
-                })
+                });
+            }
+            let raw = self
+                .propose_with_nonce(
+                    PlacementCmd::UpdateTargetCapacity {
+                        target_id: req.target_id,
+                        boot_instance_id: req.boot_instance_id,
+                        free_bytes: req.free_bytes,
+                        total_bytes: req.total_bytes,
+                    },
+                    auth_nonce,
+                )
                 .await?;
             let resp: GetChainTableResp = zulufs_common::decode_compact(&raw)?;
             (resp.chain_table, resp.active_alloc_view_id)
         } else {
+            self.consume_local_auth_nonce(auth_nonce)?;
+            let max_stalls = self.fsm.config().fault.worker_stall_max_heartbeats;
+            let worker_stalled = self.leases.lock().record_worker_tickets(
+                req.target_id,
+                req.boot_instance_id,
+                &req.worker_progress_tickets,
+                max_stalls,
+            );
+            if worker_stalled {
+                // Withhold lease renewal when pinned workers are deadlocked (`audit.md` Defect 6).
+                return Err(ZulufsError::TargetLeaseExpired {
+                    target_id: req.target_id,
+                });
+            }
             self.fsm.snapshot_chain_table()
         };
 
@@ -479,10 +615,18 @@ impl PlacementService {
         &self,
         req: ReportHealthAndWitnessReq,
     ) -> Result<ReportHealthAndWitnessResp> {
+        self.report_health_and_witness_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn report_health_and_witness_with_nonce(
+        &self,
+        req: ReportHealthAndWitnessReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<ReportHealthAndWitnessResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self
-            .propose(PlacementCmd::ReportHealthAndWitness(req))
+            .propose_with_nonce(PlacementCmd::ReportHealthAndWitness(req), auth_nonce)
             .await?;
         let resp: ReportHealthAndWitnessResp = zulufs_common::decode_compact(&raw)?;
         self.prune_fenced_leases(&resp.chain_table);
@@ -490,19 +634,39 @@ impl PlacementService {
     }
 
     pub async fn report_fatal_io(&self, req: ReportFatalIoReq) -> Result<ReportFatalIoResp> {
+        self.report_fatal_io_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn report_fatal_io_with_nonce(
+        &self,
+        req: ReportFatalIoReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<ReportFatalIoResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::ReportFatalIo(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::ReportFatalIo(req), auth_nonce)
+            .await?;
         let resp: ReportFatalIoResp = zulufs_common::decode_compact(&raw)?;
         self.prune_fenced_leases(&resp.chain_table);
         Ok(resp)
     }
 
     pub async fn try_pivot_rebuild(&self, req: TryPivotRebuildReq) -> Result<TryPivotRebuildResp> {
+        self.try_pivot_rebuild_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn try_pivot_rebuild_with_nonce(
+        &self,
+        req: TryPivotRebuildReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<TryPivotRebuildResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let now_ms = self.ensure_linearizable_leader().await?;
         let orig_tid = req.original_target;
-        let raw = self.propose(PlacementCmd::TryPivotRebuild(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::TryPivotRebuild(req), auth_nonce)
+            .await?;
         let resp: TryPivotRebuildResp = zulufs_common::decode_compact(&raw)?;
         if resp.pivoted
             && !self
@@ -525,9 +689,19 @@ impl PlacementService {
         &self,
         req: CompleteProbationReq,
     ) -> Result<CompleteProbationResp> {
+        self.complete_probation_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn complete_probation_with_nonce(
+        &self,
+        req: CompleteProbationReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<CompleteProbationResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::CompleteProbation(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::CompleteProbation(req), auth_nonce)
+            .await?;
         zulufs_common::decode_compact(&raw)
     }
 
@@ -535,9 +709,19 @@ impl PlacementService {
         &self,
         req: DetachTailLearnerReq,
     ) -> Result<DetachTailLearnerResp> {
+        self.detach_tail_learner_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn detach_tail_learner_with_nonce(
+        &self,
+        req: DetachTailLearnerReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<DetachTailLearnerResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::DetachTailLearner(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::DetachTailLearner(req), auth_nonce)
+            .await?;
         zulufs_common::decode_compact(&raw)
     }
 
@@ -576,10 +760,18 @@ impl PlacementService {
         &self,
         req: BeginTailLearnerSyncReq,
     ) -> Result<GetChainTableResp> {
+        self.begin_tail_learner_sync_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn begin_tail_learner_sync_with_nonce(
+        &self,
+        req: BeginTailLearnerSyncReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetChainTableResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
         let raw = self
-            .propose(PlacementCmd::BeginTailLearnerSync(req))
+            .propose_with_nonce(PlacementCmd::BeginTailLearnerSync(req), auth_nonce)
             .await?;
         zulufs_common::decode_compact(&raw)
     }
@@ -592,9 +784,18 @@ impl PlacementService {
         &self,
         req: PromoteTailLearnerReq,
     ) -> Result<GetChainTableResp> {
+        self.promote_tail_learner_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn promote_tail_learner_with_nonce(
+        &self,
+        req: PromoteTailLearnerReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetChainTableResp> {
         let fence_target: Option<(TargetInfo, ChainEpoch)> = {
             let _op_guard = self.lease_op_lock.lock().await;
             let _ = self.ensure_linearizable_leader().await?;
+            self.consume_auth_nonce_cluster_wide(auth_nonce).await?;
             let st = self.fsm.snapshot_state();
             let chain = st.chain_table.chains.get(&req.chain_id).ok_or_else(|| {
                 ZulufsError::EntryNotFound(format!("chain {:?} not found", req.chain_id))
@@ -836,7 +1037,20 @@ impl PlacementService {
         &self,
         req: DecommissionTargetReq,
     ) -> Result<GetChainTableResp> {
+        self.decommission_target_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn decommission_target_with_nonce(
+        &self,
+        req: DecommissionTargetReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetChainTableResp> {
         let tid = req.target_id;
+        {
+            let _op_guard = self.lease_op_lock.lock().await;
+            let _ = self.ensure_linearizable_leader().await?;
+            self.consume_auth_nonce_cluster_wide(auth_nonce).await?;
+        }
         self.fence_target_before_destructive_eviction(tid).await?;
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
@@ -850,8 +1064,18 @@ impl PlacementService {
         &self,
         req: zulufs_common::PlacementRegisterShardReq,
     ) -> Result<zulufs_common::PlacementGetShardMapResp> {
+        self.register_shard_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn register_shard_with_nonce(
+        &self,
+        req: zulufs_common::PlacementRegisterShardReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<zulufs_common::PlacementGetShardMapResp> {
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::RegisterShard(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::RegisterShard(req), auth_nonce)
+            .await?;
         zulufs_common::decode_compact(&raw)
     }
 
@@ -966,6 +1190,14 @@ impl PlacementService {
         &self,
         req: PollHealingTasksReq,
     ) -> Result<PollHealingTasksResp> {
+        self.poll_healing_tasks_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn poll_healing_tasks_with_nonce(
+        &self,
+        req: PollHealingTasksReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<PollHealingTasksResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let now_ms = self.ensure_linearizable_leader().await?;
 
@@ -983,6 +1215,7 @@ impl PlacementService {
                 now_wall_ms(),
             );
             if !mutated {
+                self.consume_local_auth_nonce(auth_nonce)?;
                 let valid_instance = sim
                     .chain_table
                     .targets
@@ -1007,7 +1240,9 @@ impl PlacementService {
         };
 
         debug_assert!(needs_commit);
-        let raw = self.propose(PlacementCmd::PollHealingTasks(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::PollHealingTasks(req), auth_nonce)
+            .await?;
         let resp: PollHealingTasksResp = zulufs_common::decode_compact(&raw)?;
         self.prune_fenced_leases(&resp.chain_table);
         self.seed_missing_leases_for_active_targets(&resp.chain_table, now_ms);
@@ -1019,14 +1254,32 @@ impl PlacementService {
         &self,
         req: StartTargetDrainReq,
     ) -> Result<TargetDrainStatusResp> {
+        self.start_target_drain_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn start_target_drain_with_nonce(
+        &self,
+        req: StartTargetDrainReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<TargetDrainStatusResp> {
         let force = req.force;
         let tid = req.target_id;
         if force {
+            {
+                let _op_guard = self.lease_op_lock.lock().await;
+                let _ = self.ensure_linearizable_leader().await?;
+                self.consume_auth_nonce_cluster_wide(auth_nonce).await?;
+            }
             self.fence_target_before_destructive_eviction(tid).await?;
         }
         let _op_guard = self.lease_op_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::StartTargetDrain(req)).await?;
+        let raw = if force {
+            self.propose(PlacementCmd::StartTargetDrain(req)).await?
+        } else {
+            self.propose_with_nonce(PlacementCmd::StartTargetDrain(req), auth_nonce)
+                .await?
+        };
         let resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw)?;
         if force || resp.phase == zulufs_common::TargetDrainPhase::Completed {
             self.leases.lock().expiries_ms.remove(&tid);
@@ -1039,9 +1292,19 @@ impl PlacementService {
         &self,
         req: CancelTargetDrainReq,
     ) -> Result<TargetDrainStatusResp> {
+        self.cancel_target_drain_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn cancel_target_drain_with_nonce(
+        &self,
+        req: CancelTargetDrainReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<TargetDrainStatusResp> {
         let _op_guard = self.lease_op_lock.lock().await;
         let now_ms = self.ensure_linearizable_leader().await?;
-        let raw = self.propose(PlacementCmd::CancelTargetDrain(req)).await?;
+        let raw = self
+            .propose_with_nonce(PlacementCmd::CancelTargetDrain(req), auth_nonce)
+            .await?;
         let resp: TargetDrainStatusResp = zulufs_common::decode_compact(&raw)?;
         let (ct, _) = self.fsm.snapshot_chain_table();
         self.prune_fenced_leases(&ct);
@@ -1051,7 +1314,16 @@ impl PlacementService {
 
     /// Queries linearizable `Target Drain` progress for `req.target_id`.
     pub async fn get_drain_status(&self, req: GetDrainStatusReq) -> Result<TargetDrainStatusResp> {
+        self.get_drain_status_with_nonce(req, None).await
+    }
+
+    pub(crate) async fn get_drain_status_with_nonce(
+        &self,
+        req: GetDrainStatusReq,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<TargetDrainStatusResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let st = self.fsm.snapshot_state();
         if !st.chain_table.targets.contains_key(&req.target_id) {
             return Err(ZulufsError::EntryNotFound(format!(
@@ -1065,7 +1337,15 @@ impl PlacementService {
 
     /// Queries linearizable cluster-wide topology, target health, healing plans, and `AllocView` slots.
     pub async fn get_cluster_status(&self) -> Result<GetClusterStatusResp> {
+        self.get_cluster_status_with_nonce(None).await
+    }
+
+    pub(crate) async fn get_cluster_status_with_nonce(
+        &self,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<GetClusterStatusResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let st = self.fsm.snapshot_state();
         Ok(autonomy::build_cluster_status_resp(
             &st,

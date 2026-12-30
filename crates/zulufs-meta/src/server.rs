@@ -22,8 +22,7 @@ use zulufs_common::{
     StartTargetDrainReq, TargetHeartbeatReq, TargetId, VerifyRetirementFenceReq,
     WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError, ct_eq_32, current_wall_ms, default_admin_auth_secret,
     default_break_glass_auth_secret, default_node_auth_secret, derive_target_node_key,
-    endpoint_host_part, format_target_node_token, open_authenticated_payload,
-    seal_authenticated_payload,
+    endpoint_host_part, format_target_node_token, seal_authenticated_payload,
 };
 use zulufs_kv::{DirIndexStore, KvEngine, PurgedInodeCompactionFilter};
 use zulufs_transport::{
@@ -467,6 +466,12 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     dedup: Arc<RpcDedupCache>,
 }
 
+struct VerifiedAuth {
+    inner_payload: Bytes,
+    auth_nonce: Option<crate::placement::AuthNonce>,
+    target_resp_seal: Option<([u8; 32], TargetId, [u8; 16])>,
+}
+
 fn encode_ok<T: Serialize>(val: &T) -> Result<Bytes> {
     zulufs_common::encode_compact_bytes(val)
 }
@@ -553,7 +558,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         op: RpcOpCode,
         ctx: &RpcContext,
         payload: Bytes,
-    ) -> Result<Bytes> {
+    ) -> Result<VerifiedAuth> {
         let has_env = (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0;
         let requires_auth = matches!(
             op,
@@ -581,7 +586,11 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         );
 
         if !requires_auth && !has_env {
-            return Ok(payload);
+            return Ok(VerifiedAuth {
+                inner_payload: payload,
+                auth_nonce: None,
+                target_resp_seal: None,
+            });
         }
         if !has_env {
             return Err(ZulufsError::PermissionDenied(format!(
@@ -590,6 +599,10 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         }
 
         let now_ms = current_wall_ms();
+        let is_raft = matches!(
+            op,
+            RpcOpCode::RaftAppendEntries | RpcOpCode::RaftVote | RpcOpCode::RaftInstallSnapshot
+        );
 
         // `PlacementDetachTailLearner` may be invoked under `TargetNode` either by `learner_target`
         // (self-detach on log expiry / capacity failure) or by the chain's `Tail` (detaching a
@@ -622,14 +635,23 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         info.rack_id,
                         &info.endpoint,
                     );
-                    if let Ok((_role, inner)) = open_authenticated_payload(
-                        &payload,
-                        ctx.header.op_code,
-                        now_ms,
-                        DEFAULT_AUTH_MAX_SKEW_MS,
-                        |_, _| Ok(key),
-                    ) {
-                        return Ok(Bytes::copy_from_slice(inner));
+                    if let Ok((_role, ts_ms, nonce, inner)) =
+                        zulufs_common::open_authenticated_payload_with_meta(
+                            &payload,
+                            ctx.header.op_code,
+                            now_ms,
+                            DEFAULT_AUTH_MAX_SKEW_MS,
+                            |_, _| Ok(key),
+                        )
+                    {
+                        let exp_wall = ts_ms
+                            .max(now_ms)
+                            .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2));
+                        return Ok(VerifiedAuth {
+                            inner_payload: Bytes::copy_from_slice(inner),
+                            auth_nonce: Some((nonce, exp_wall)),
+                            target_resp_seal: Some((key, cand, nonce)),
+                        });
                     }
                 }
             }
@@ -642,7 +664,8 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         }
 
         let mut post_check_endpoint: Option<String> = None;
-        let (_role, inner) = open_authenticated_payload(
+        let mut resolved_target_seal: Option<([u8; 32], TargetId)> = None;
+        let (_role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
             &payload,
             ctx.header.op_code,
             now_ms,
@@ -660,13 +683,17 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     let req: RegisterTargetReq = zulufs_common::decode_compact(inner_bytes)?;
                     post_check_endpoint = Some(req.endpoint.clone());
                     match role {
-                        ControlAuthRole::TargetNode => Ok(derive_target_node_key(
-                            &self.auth.node_secret,
-                            req.target_id,
-                            req.host_id,
-                            req.rack_id,
-                            &req.endpoint,
-                        )),
+                        ControlAuthRole::TargetNode => {
+                            let key = derive_target_node_key(
+                                &self.auth.node_secret,
+                                req.target_id,
+                                req.host_id,
+                                req.rack_id,
+                                &req.endpoint,
+                            );
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
+                        }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementRegisterTarget requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
                                 .into(),
@@ -678,7 +705,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.target_id)
+                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementTargetHeartbeat requires target-scoped TargetNode credentials (ClusterNode secrets rejected)"
@@ -692,7 +721,10 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.reporter_target_id)
+                            let key = self
+                                .resolve_registered_target_key(&st, req.reporter_target_id)?;
+                            resolved_target_seal = Some((key, req.reporter_target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementReportHealthAndWitness requires target-scoped TargetNode credentials"
@@ -705,7 +737,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.target_id)
+                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementReportFatalIo requires target-scoped TargetNode credentials"
@@ -718,7 +752,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.target_id)
+                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementPollHealingTasks requires target-scoped TargetNode credentials"
@@ -731,7 +767,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.target_id)
+                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementCompleteProbation requires target-scoped TargetNode credentials"
@@ -744,7 +782,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     match role {
                         ControlAuthRole::TargetNode => {
                             let st = self.placement.fsm().snapshot_state();
-                            self.resolve_registered_target_key(&st, req.target_id)
+                            let key = self.resolve_registered_target_key(&st, req.target_id)?;
+                            resolved_target_seal = Some((key, req.target_id));
+                            Ok(key)
                         }
                         _ => Err(ZulufsError::PermissionDenied(
                             "PlacementVerifyRetirementFence requires target-scoped TargetNode credentials"
@@ -781,7 +821,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                                         learner_tid, req.replace_member, req.chain_id
                                     )));
                                 }
-                                self.resolve_registered_target_key(&st, learner_tid)
+                                let key = self.resolve_registered_target_key(&st, learner_tid)?;
+                                resolved_target_seal = Some((key, learner_tid));
+                                Ok(key)
                             } else if !self.placement.is_leader() {
                                 Err(self.placement.not_leader_err())
                             } else {
@@ -891,7 +933,17 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             verify_peer_matches_advertised_endpoint(ctx.peer_addr, &ep)?;
         }
 
-        Ok(Bytes::copy_from_slice(inner))
+        let auth_nonce = (!is_raft).then_some((
+            nonce,
+            ts_ms
+                .max(now_ms)
+                .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2)),
+        ));
+        Ok(VerifiedAuth {
+            inner_payload: Bytes::copy_from_slice(inner),
+            auth_nonce,
+            target_resp_seal: resolved_target_seal.map(|(k, tid)| (k, tid, nonce)),
+        })
     }
 
     fn raft_for_group(&self, gid: u32) -> Result<&Raft<MetaTypeConfig>> {
@@ -922,6 +974,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         op: RpcOpCode,
         target_shard: Option<HomeShardId>,
         payload: Bytes,
+        auth_nonce: Option<crate::placement::AuthNonce>,
     ) -> Result<Bytes> {
         match op {
             // --- Multi-Raft consensus RPCs (preserve `Result<Resp, RaftError>` losslessly!) ---
@@ -953,11 +1006,21 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             // --- PlacementGroup RPCs ---
             RpcOpCode::PlacementRegisterTarget => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.register_target(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .register_target_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementTargetHeartbeat => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.target_heartbeat(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .target_heartbeat_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementGetChainTable => {
                 encode_ok(&self.placement.get_chain_table().await?)
@@ -968,67 +1031,145 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             }
             RpcOpCode::PlacementBeginTailLearnerSync => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.begin_tail_learner_sync(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .begin_tail_learner_sync_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementPromoteTailLearner => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.promote_tail_learner(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .promote_tail_learner_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementDecommissionTarget => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.decommission_target(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .decommission_target_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementReportHealthAndWitness => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.report_health_and_witness(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .report_health_and_witness_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementReportFatalIo => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.report_fatal_io(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .report_fatal_io_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementTryPivotRebuild => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.try_pivot_rebuild(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .try_pivot_rebuild_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementCompleteProbation => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.complete_probation(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .complete_probation_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementDetachTailLearner => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.detach_tail_learner(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .detach_tail_learner_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementGetShardMap => encode_ok(&self.placement.get_shard_map().await?),
             RpcOpCode::PlacementRegisterShard => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.register_shard(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .register_shard_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementPollHealingTasks => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.poll_healing_tasks(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .poll_healing_tasks_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementStartTargetDrain => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.start_target_drain(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .start_target_drain_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementCancelTargetDrain => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.cancel_target_drain(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .cancel_target_drain_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementGetDrainStatus => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.get_drain_status(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .get_drain_status_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
-            RpcOpCode::PlacementGetClusterStatus => {
-                encode_ok(&self.placement.get_cluster_status().await?)
-            }
+            RpcOpCode::PlacementGetClusterStatus => encode_ok(
+                &self
+                    .placement
+                    .get_cluster_status_with_nonce(auth_nonce)
+                    .await?,
+            ),
             RpcOpCode::PlacementEnrollTarget => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.enroll_target(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .enroll_target_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
             RpcOpCode::PlacementVerifyRetirementFence => {
                 let req = zulufs_common::decode_compact(&payload)?;
-                encode_ok(&self.placement.verify_retirement_fence(req).await?)
+                encode_ok(
+                    &self
+                        .placement
+                        .verify_retirement_fence_with_nonce(req, auth_nonce)
+                        .await?,
+                )
             }
 
             // --- NamespaceGroup RPCs ---
@@ -1345,8 +1486,8 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
             let op = RpcOpCode::from_u16(ctx.header.op_code).ok_or_else(|| {
                 ZulufsError::InvalidArgument(format!("unknown op_code {}", ctx.header.op_code))
             })?;
-            let inner_payload = self.authorize_and_unwrap(op, &ctx, payload)?;
-            let use_dedup = ctx.header.is_mutating();
+            let verified = self.authorize_and_unwrap(op, &ctx, payload)?;
+            let use_dedup = ctx.header.is_mutating() && verified.auth_nonce.is_none();
             let guard = if use_dedup {
                 match self
                     .dedup
@@ -1360,12 +1501,27 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
                 None
             };
             let bytes = self
-                .dispatch(op, ctx.header.target_shard(), inner_payload)
+                .dispatch(
+                    op,
+                    ctx.header.target_shard(),
+                    verified.inner_payload,
+                    verified.auth_nonce,
+                )
                 .await?;
             if let Some(g) = guard {
                 g.finish_ok(bytes.clone());
             }
-            Ok(bytes)
+            if let Some((key, tid, req_nonce)) = verified.target_resp_seal {
+                Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                    &key,
+                    ctx.header.op_code,
+                    &req_nonce,
+                    tid,
+                    &bytes,
+                )))
+            } else {
+                Ok(bytes)
+            }
         })
     }
 }

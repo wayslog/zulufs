@@ -1810,6 +1810,20 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
             .fenced_retiring_members
             .contains_key(&test_cid.0)
     );
+    // Past the bounded grace window (`target_grace_ms * 4`, min `10_000 ms`), reconcile clears it.
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 18_500)
+        .unwrap();
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .has_lease_withholding_retirement(detach_victim)
+    );
+    assert!(
+        !fsm.snapshot_state()
+            .ext
+            .fenced_retiring_members
+            .contains_key(&test_cid.0)
+    );
 }
 
 #[test]
@@ -2402,4 +2416,374 @@ fn capacity_rebuild_guards_against_mid_pull_eviction_probation_strand_and_hint_p
         TargetState::HealthyActive,
         "removing final recovery stages must clear state back to HealthyActive"
     );
+}
+
+#[test]
+fn degraded_slow_unattached_learner_is_reassigned_to_healthy_spare() {
+    use zulufs_common::ReportHealthAndWitnessReq;
+
+    let gib = 1024u64 * 1024 * 1024;
+    let make_reg = |tid: u32, host: u32, rack: u16, free_gib: u64| RegisterTargetReq {
+        target_id: TargetId(tid),
+        host_id: HostId(host),
+        rack_id: RackId(rack),
+        endpoint: format!("127.0.0.1:{}", 27000 + tid),
+        boot_instance_id: 1,
+        total_bytes: 1_000 * gib,
+        free_bytes: free_gib * gib,
+    };
+
+    let fsm = PlacementFsm::new(PlacementConfig {
+        replication_factor: 3,
+        chains_per_target: 1,
+        auto_expand_chains: false,
+        fault: FaultConfig {
+            perseus_slow_duration_ms: 100,
+            ..FaultConfig::default()
+        },
+        ..PlacementConfig::default()
+    });
+    for i in 1..=3u32 {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::RegisterTarget(make_reg(i, i, i as u16, 550)),
+            1_000,
+        )
+        .unwrap();
+    }
+    // Distinct-rack spare T4 is preferred initially; fallback healthy spare T5 is on rack 1.
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(4, 4, 4, 800)), 1_050)
+        .unwrap();
+    fsm.apply_cmd_for_test(PlacementCmd::RegisterTarget(make_reg(5, 5, 1, 800)), 1_051)
+        .unwrap();
+
+    fsm.apply_cmd_for_test(
+        PlacementCmd::StartTargetDrain(StartTargetDrainReq {
+            target_id: TargetId(3),
+            force: false,
+        }),
+        1_100,
+    )
+    .unwrap();
+    let st_init = fsm.snapshot_state();
+    let plan_cid = st_init
+        .ext
+        .healing_plans
+        .values()
+        .find(|p| p.learner_target == TargetId(4))
+        .expect("rack-preferred T4 must initially receive the 4a healing plan")
+        .chain_id;
+    assert_eq!(
+        st_init.chain_table.chains[&plan_cid].tail_learner, None,
+        "learner must still be unattached in 4a"
+    );
+    assert_eq!(
+        st_init.chain_table.targets[&TargetId(4)].state,
+        TargetState::HealthyActive
+    );
+
+    // Healthy peer latency baseline from T1, T2, T5.
+    for (tid, rack) in [(1u32, 1u16), (2, 2), (5, 1)] {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ReportHealthAndWitness(ReportHealthAndWitnessReq {
+                reporter_target_id: TargetId(tid),
+                reporter_rack_id: RackId(rack),
+                boot_instance_id: 1,
+                p99_local_us: 100,
+                queue_depth: 1,
+                worker_progress_tickets: Vec::new(),
+                peer_witnesses: Vec::new(),
+            }),
+            1_200,
+        )
+        .unwrap();
+    }
+    // Sustained 6x latency on T4 transitions it from HealthyActive -> DegradedSlow.
+    for ts in [1_250u64, 1_450u64] {
+        fsm.apply_cmd_for_test(
+            PlacementCmd::ReportHealthAndWitness(ReportHealthAndWitnessReq {
+                reporter_target_id: TargetId(4),
+                reporter_rack_id: RackId(4),
+                boot_instance_id: 1,
+                p99_local_us: 600,
+                queue_depth: 1,
+                worker_progress_tickets: Vec::new(),
+                peer_witnesses: Vec::new(),
+            }),
+            ts,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fsm.snapshot_state().chain_table.targets[&TargetId(4)].state,
+        TargetState::DegradedSlow
+    );
+
+    // CompleteProbation rejects DegradedSlow learners.
+    assert!(matches!(
+        fsm.apply_cmd_for_test(
+            PlacementCmd::CompleteProbation(CompleteProbationReq {
+                chain_id: plan_cid,
+                target_id: TargetId(4),
+                residual_delta_bytes: 0,
+            }),
+            1_500,
+        ),
+        Err(ZulufsError::InvalidArgument(_))
+    ));
+
+    // Reconcile must revoke T4's unattached healing plan, queue purge, clear CatchUp4a stage,
+    // preserve T4's DegradedSlow state, and reassign the chain to healthy spare T5.
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 1_550)
+        .unwrap();
+    let st_after = fsm.snapshot_state();
+    assert_eq!(
+        st_after.chain_table.targets[&TargetId(4)].state,
+        TargetState::DegradedSlow
+    );
+    assert!(
+        !st_after
+            .fault
+            .chain_stages
+            .get(&plan_cid.0)
+            .is_some_and(|m| m.contains_key(&4)),
+        "T4 CatchUp4a stage must be cleared after revocation"
+    );
+    assert!(
+        st_after.ext.has_pending_purge(TargetId(4), plan_cid),
+        "T4 must be queued to purge partial 4a data for the reassigned chain"
+    );
+    assert_eq!(
+        st_after.ext.healing_plans[&plan_cid.0].learner_target,
+        TargetId(5),
+        "chain must be reassigned to healthy spare T5"
+    );
+}
+
+#[tokio::test]
+async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_mutations() {
+    use bytes::Bytes;
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, ControlAuthRole, RpcOpCode, WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        WIRE_FLAG_MUTATING, WireFrameHeader, current_wall_ms, default_admin_auth_secret,
+        random_auth_nonce, seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
+
+    let td = tempfile::tempdir().unwrap();
+    let admin_secret = default_admin_auth_secret();
+
+    let enroll_inner = zulufs_common::encode_compact(&zulufs_common::EnrollTargetReq {
+        target_id: TargetId(10),
+        host_id: HostId(10),
+        rack_id: RackId(1),
+        endpoint: "127.0.0.1:28010".into(),
+    })
+    .unwrap();
+    let ok_nonce = random_auth_nonce();
+    let ok_sealed = Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementEnrollTarget as u16,
+        current_wall_ms(),
+        ok_nonce,
+        &enroll_inner,
+    ));
+
+    let drain_inner = zulufs_common::encode_compact(&StartTargetDrainReq {
+        target_id: TargetId(3),
+        force: false,
+    })
+    .unwrap();
+    let fail_nonce = random_auth_nonce();
+    let fail_sealed = Bytes::from(seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        current_wall_ms(),
+        fail_nonce,
+        &drain_inner,
+    ));
+
+    let addr_str;
+    let weak_kv;
+    {
+        let raw_client =
+            DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let kv = Arc::new(RocksDbEngine::open(td.path(), RocksDbConfig::default()).unwrap());
+        weak_kv = Arc::downgrade(&kv);
+        let srv = MetaServer::start(
+            MetaServerConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                ..MetaServerConfig::default()
+            },
+            kv,
+        )
+        .await
+        .unwrap();
+        let ep = srv.endpoint().clone();
+        addr_str = ep.as_str().to_owned();
+        let mut members = BTreeMap::new();
+        members.insert(1, ep.clone());
+        srv.initialize_cluster(members).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !srv.placement().is_leader() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for i in 1..=3u32 {
+            srv.placement()
+                .register_target(reg_req(i, i, i as u16, 1))
+                .await
+                .unwrap();
+        }
+
+        // a) Successful Raft mutation with auth nonce succeeds once; immediate replay is rejected.
+        let hdr_ok = WireFrameHeader::new(
+            RpcOpCode::PlacementEnrollTarget as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            101,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            ok_sealed.len() as u32,
+            0,
+        );
+        raw_client
+            .call_rpc(&ep, hdr_ok, ok_sealed.clone())
+            .await
+            .expect("first authenticated enroll must succeed");
+        let hdr_ok_replay = WireFrameHeader::new(
+            RpcOpCode::PlacementEnrollTarget as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            102,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            ok_sealed.len() as u32,
+            0,
+        );
+        assert!(matches!(
+            raw_client
+                .call_rpc(&ep, hdr_ok_replay, ok_sealed.clone())
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+
+        // b) Failed Raft mutation (non-force drain with 3 targets and RF=3 has zero spares)
+        //    returns preflight error, yet MUST commit `fail_nonce` into Raft-persisted state!
+        let hdr_fail = WireFrameHeader::new(
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            103,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            fail_sealed.len() as u32,
+            0,
+        );
+        let first_fail = raw_client
+            .call_rpc(&ep, hdr_fail, fail_sealed.clone())
+            .await;
+        assert!(
+            first_fail.is_err() && !matches!(first_fail, Err(ZulufsError::PermissionDenied(_))),
+            "preflight drain with no spare must fail with domain error, got {first_fail:?}"
+        );
+        assert!(
+            srv.placement()
+                .fsm()
+                .snapshot_state()
+                .ext
+                .consumed_auth_nonces
+                .contains_key(&fail_nonce),
+            "failed WithAuthNonce mutation must persist consumed nonce in PlacementExtState"
+        );
+        assert!(
+            srv.placement()
+                .fsm()
+                .snapshot_state()
+                .ext
+                .consumed_auth_nonces
+                .contains_key(&ok_nonce)
+        );
+        raw_client.tcp().drop_peer(&ep).await;
+        raw_client.tcp().shutdown();
+        srv.shutdown().await;
+    }
+
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    while weak_kv.upgrade().is_some() {
+        assert!(
+            Instant::now() < drop_deadline,
+            "RocksDbEngine Arc still held"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // c) Reopen MetaServer from RocksDB, add a 4th spare so drain WOULD now pass preflight, and
+    //    verify BOTH consumed nonces are still rejected cluster-wide after restart!
+    let kv2 = Arc::new(RocksDbEngine::open(td.path(), RocksDbConfig::default()).unwrap());
+    let srv2 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 1,
+            bind_addr: addr_str,
+            ..MetaServerConfig::default()
+        },
+        kv2,
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !srv2.placement().is_leader() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ep2 = srv2.endpoint().clone();
+    srv2.placement()
+        .register_target(reg_req(4, 4, 4, 1))
+        .await
+        .unwrap();
+
+    let raw_client_after =
+        DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+    let hdr_ok_after = WireFrameHeader::new(
+        RpcOpCode::PlacementEnrollTarget as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        201,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        ok_sealed.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client_after
+            .call_rpc(&ep2, hdr_ok_after, ok_sealed)
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    let hdr_fail_after = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        202,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        fail_sealed.len() as u32,
+        0,
+    );
+    assert!(matches!(
+        raw_client_after
+            .call_rpc(&ep2, hdr_fail_after, fail_sealed)
+            .await,
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let drain_st = srv2
+        .placement()
+        .get_drain_status(zulufs_common::GetDrainStatusReq {
+            target_id: TargetId(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(drain_st.phase, TargetDrainPhase::NotDraining);
+
+    raw_client_after.tcp().drop_peer(&ep2).await;
+    raw_client_after.tcp().shutdown();
+    srv2.shutdown().await;
 }

@@ -78,6 +78,9 @@ pub struct ChainRetirementFence {
     pub initiated_ts_ms: u64,
 }
 
+/// Maximum cluster-wide persisted single-use control-plane auth nonces retained in [`PlacementExtState`].
+pub const MAX_CONSUMED_AUTH_NONCES: usize = 32_768;
+
 /// Extended `PlacementGroup` orchestration state persisted under [`KEY_PLACEMENT_EXT_STATE`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementExtState {
@@ -97,6 +100,8 @@ pub struct PlacementExtState {
     pub chain_rebuild_bytes_hint: BTreeMap<u32, u64>,
     /// Learners that failed catch-up on `chain_id` due to `ENOSPC` (`chain_id.0 -> (target_id.0 -> free_bytes_at_failure)`).
     pub capacity_rejected_learners: BTreeMap<u32, BTreeMap<u32, u64>>,
+    /// Cluster-wide consumed single-use control-plane auth nonces (`nonce -> expires_at_wall_ms`).
+    pub consumed_auth_nonces: BTreeMap<[u8; 16], u64>,
 }
 
 impl PlacementExtState {
@@ -1394,7 +1399,9 @@ pub fn reconcile_healing_and_drains_in_state(
         let learner_usable = learner_state.is_some_and(|s| {
             !matches!(
                 s,
-                TargetState::TransientSuspect | TargetState::EvictedRebuilding
+                TargetState::TransientSuspect
+                    | TargetState::EvictedRebuilding
+                    | TargetState::DegradedSlow
             )
         }) && !learner_draining;
 
@@ -1432,6 +1439,14 @@ pub fn reconcile_healing_and_drains_in_state(
             {
                 cmut.tail_learner = None;
                 cmut.chain_epoch = ChainEpoch(cmut.chain_epoch.0.saturating_add(1));
+                if st
+                    .ext
+                    .fenced_retiring_members
+                    .get(&raw_cid)
+                    .is_some_and(|f| !f.revoke_target_lease)
+                {
+                    st.ext.fenced_retiring_members.remove(&raw_cid);
+                }
                 st.chain_table.table_epoch = st.chain_table.table_epoch.saturating_add(1);
             }
             if plan.replace_member != plan.learner_target {

@@ -15,8 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{Result, ZulufsError};
 use crate::ids::{HostId, RackId, TargetId};
 
-/// Encoded byte length of [`seal_authenticated_payload`] (`1 B role + 8 B timestamp_ms + 32 B HMAC-SHA256`).
-pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 32;
+/// Encoded byte length of [`seal_authenticated_payload`] (`1 B role + 8 B timestamp_ms + 16 B nonce + 32 B HMAC-SHA256`).
+pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 16 + 32;
+
+/// Encoded byte length of the response MAC prefix produced by [`seal_authenticated_response`].
+pub const CONTROL_AUTH_RESP_ENVELOPE_LEN: usize = 32;
 
 /// Default maximum allowed wall-clock skew (`5 min`) for replay-bounded control-plane frames.
 pub const DEFAULT_AUTH_MAX_SKEW_MS: u64 = 300_000;
@@ -580,15 +583,34 @@ fn compute_envelope_mac(
     op_code: u16,
     role: ControlAuthRole,
     timestamp_ms: u64,
+    nonce: &[u8; 16],
     inner_payload: &[u8],
 ) -> [u8; 32] {
     let mut mac = HmacSha256::new(key);
-    mac.update(b"zulufs-rpc-auth-envelope-v1");
+    mac.update(b"zulufs-rpc-auth-envelope-v2");
     mac.update(&op_code.to_le_bytes());
     mac.update(&[role as u8]);
     mac.update(&timestamp_ms.to_le_bytes());
+    mac.update(nonce);
     mac.update(&(inner_payload.len() as u64).to_le_bytes());
     mac.update(inner_payload);
+    mac.finalize()
+}
+
+fn compute_response_mac(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+    inner_resp: &[u8],
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(b"zulufs-rpc-auth-resp-v1");
+    mac.update(&op_code.to_le_bytes());
+    mac.update(req_nonce);
+    mac.update(&target_id.0.to_le_bytes());
+    mac.update(&(inner_resp.len() as u64).to_le_bytes());
+    mac.update(inner_resp);
     mac.finalize()
 }
 
@@ -600,7 +622,28 @@ pub fn current_wall_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Prepends a `41 B` replay-bounded `HMAC-SHA256` authentication envelope to `inner_payload`.
+/// Prepends a `57 B` nonce-bound replay-protected `HMAC-SHA256` authentication envelope to
+/// `inner_payload` using an explicit `nonce` (used when retrying `NotLeader` redirects).
+pub fn seal_authenticated_payload_with_nonce(
+    role: ControlAuthRole,
+    key: &[u8; 32],
+    op_code: u16,
+    timestamp_ms: u64,
+    nonce: [u8; 16],
+    inner_payload: &[u8],
+) -> Vec<u8> {
+    let tag = compute_envelope_mac(key, op_code, role, timestamp_ms, &nonce, inner_payload);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_ENVELOPE_LEN + inner_payload.len());
+    out.push(role as u8);
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_payload);
+    out
+}
+
+/// Prepends a `57 B` replay-bounded `HMAC-SHA256` authentication envelope with a fresh random
+/// 128-bit single-use nonce to `inner_payload`.
 pub fn seal_authenticated_payload(
     role: ControlAuthRole,
     key: &[u8; 32],
@@ -608,24 +651,26 @@ pub fn seal_authenticated_payload(
     timestamp_ms: u64,
     inner_payload: &[u8],
 ) -> Vec<u8> {
-    let tag = compute_envelope_mac(key, op_code, role, timestamp_ms, inner_payload);
-    let mut out = Vec::with_capacity(CONTROL_AUTH_ENVELOPE_LEN + inner_payload.len());
-    out.push(role as u8);
-    out.extend_from_slice(&timestamp_ms.to_le_bytes());
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(inner_payload);
-    out
+    seal_authenticated_payload_with_nonce(
+        role,
+        key,
+        op_code,
+        timestamp_ms,
+        random_auth_nonce(),
+        inner_payload,
+    )
 }
 
-/// Verifies and strips a `41 B` `HMAC-SHA256` authentication envelope from `raw`, checking
-/// timestamp freshness (`|now_wall_ms - timestamp_ms| <= max_skew_ms`) and constant-time MAC equality.
-pub fn open_authenticated_payload<'a, F>(
+/// Verifies and strips a `57 B` v2 `HMAC-SHA256` authentication envelope from `raw`, checking
+/// non-zero nonce, timestamp freshness (`|now_wall_ms - timestamp_ms| <= max_skew_ms`), and
+/// constant-time MAC equality, returning `(role, timestamp_ms, nonce, inner_payload)`.
+pub fn open_authenticated_payload_with_meta<'a, F>(
     raw: &'a [u8],
     op_code: u16,
     now_wall_ms: u64,
     max_skew_ms: u64,
     resolve_key: F,
-) -> Result<(ControlAuthRole, &'a [u8])>
+) -> Result<(ControlAuthRole, u64, [u8; 16], &'a [u8])>
 where
     F: FnOnce(ControlAuthRole, &'a [u8]) -> Result<[u8; 32]>,
 {
@@ -638,7 +683,13 @@ where
         ZulufsError::PermissionDenied(format!("unknown control-plane auth role {}", raw[0]))
     })?;
     let timestamp_ms = u64::from_le_bytes(raw[1..9].try_into().expect("8 bytes"));
-    let claimed_mac: [u8; 32] = raw[9..CONTROL_AUTH_ENVELOPE_LEN]
+    let nonce: [u8; 16] = raw[9..25].try_into().expect("16 bytes");
+    if nonce == [0u8; 16] {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane auth nonce must be non-zero".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[25..CONTROL_AUTH_ENVELOPE_LEN]
         .try_into()
         .expect("32 bytes");
     let inner_payload = &raw[CONTROL_AUTH_ENVELOPE_LEN..];
@@ -651,13 +702,73 @@ where
     }
 
     let key = resolve_key(role, inner_payload)?;
-    let expected_mac = compute_envelope_mac(&key, op_code, role, timestamp_ms, inner_payload);
+    let expected_mac =
+        compute_envelope_mac(&key, op_code, role, timestamp_ms, &nonce, inner_payload);
     if !ct_eq_32(&claimed_mac, &expected_mac) {
         return Err(ZulufsError::PermissionDenied(
             "control-plane HMAC-SHA256 authentication failed".into(),
         ));
     }
-    Ok((role, inner_payload))
+    Ok((role, timestamp_ms, nonce, inner_payload))
+}
+
+/// Verifies and strips a `57 B` `HMAC-SHA256` authentication envelope from `raw`, checking
+/// non-zero nonce, timestamp freshness, and constant-time MAC equality.
+pub fn open_authenticated_payload<'a, F>(
+    raw: &'a [u8],
+    op_code: u16,
+    now_wall_ms: u64,
+    max_skew_ms: u64,
+    resolve_key: F,
+) -> Result<(ControlAuthRole, &'a [u8])>
+where
+    F: FnOnce(ControlAuthRole, &'a [u8]) -> Result<[u8; 32]>,
+{
+    let (role, _ts, _nonce, inner) =
+        open_authenticated_payload_with_meta(raw, op_code, now_wall_ms, max_skew_ms, resolve_key)?;
+    Ok((role, inner))
+}
+
+/// Prepends a `32 B` `HMAC-SHA256` response authenticator bound to `(op_code, req_nonce, target_id)`.
+pub fn seal_authenticated_response(
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+    inner_resp: &[u8],
+) -> Vec<u8> {
+    let tag = compute_response_mac(key, op_code, req_nonce, target_id, inner_resp);
+    let mut out = Vec::with_capacity(CONTROL_AUTH_RESP_ENVELOPE_LEN + inner_resp.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(inner_resp);
+    out
+}
+
+/// Verifies and strips a `32 B` `HMAC-SHA256` response authenticator bound to
+/// `(op_code, req_nonce, target_id)`.
+pub fn open_authenticated_response<'a>(
+    raw: &'a [u8],
+    key: &[u8; 32],
+    op_code: u16,
+    req_nonce: &[u8; 16],
+    target_id: TargetId,
+) -> Result<&'a [u8]> {
+    if raw.len() < CONTROL_AUTH_RESP_ENVELOPE_LEN {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane RPC response missing valid authentication MAC".into(),
+        ));
+    }
+    let claimed_mac: [u8; 32] = raw[..CONTROL_AUTH_RESP_ENVELOPE_LEN]
+        .try_into()
+        .expect("32 bytes");
+    let inner_resp = &raw[CONTROL_AUTH_RESP_ENVELOPE_LEN..];
+    let expected_mac = compute_response_mac(key, op_code, req_nonce, target_id, inner_resp);
+    if !ct_eq_32(&claimed_mac, &expected_mac) {
+        return Err(ZulufsError::PermissionDenied(
+            "control-plane RPC response HMAC-SHA256 verification failed".into(),
+        ));
+    }
+    Ok(inner_resp)
 }
 
 fn generate_csprng_secret(domain: &[u8]) -> [u8; 32] {

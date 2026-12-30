@@ -26,11 +26,11 @@ use zulufs_common::{
     ChunkKvDeleteResp, ChunkKvGetReq, ChunkKvGetResp, ChunkKvPutReq, ChunkKvPutResp, ChunkVersion,
     ControlAuthRole, CraqCommittedVersionItem, CraqQueryCommittedVersionReq,
     CraqQueryCommittedVersionResp, DEFAULT_AUTH_MAX_SKEW_MS, DetachTailLearnerReq,
-    DetachTailLearnerResp, GetChainTableReq, GetChainTableResp, HostId, NodeAuthCredential, RackId,
-    RdmaExchangeQpReq, RdmaProtectionDomain, RdmaVerifyPeerReq, RdmaVerifyPeerResp,
-    RegisterTargetReq, RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp,
-    ReportHealthAndWitnessReq, ReportHealthAndWitnessResp, Result, RmaWindowDesc, RpcOpCode,
-    StorageChunkRecord, StorageDeleteChunkReq, StorageFenceChainReadReq, StorageFenceChainReadResp,
+    DetachTailLearnerResp, HostId, NodeAuthCredential, RackId, RdmaExchangeQpReq,
+    RdmaProtectionDomain, RdmaVerifyPeerReq, RdmaVerifyPeerResp, RegisterTargetReq,
+    RegisterTargetResp, ReportFatalIoReq, ReportFatalIoResp, ReportHealthAndWitnessReq,
+    ReportHealthAndWitnessResp, Result, RmaWindowDesc, RpcOpCode, StorageChunkRecord,
+    StorageDeleteChunkReq, StorageFenceChainReadReq, StorageFenceChainReadResp,
     StorageListChunksResp, StorageReadChunkReq, StorageReadChunkResp,
     StorageTombstoneRedirectedReq, StorageTriggerScrubReq, StorageTriggerScrubResp,
     StorageTruncateChunkReq, StorageWriteChunkReq, TINY_KV_MAX_BYTES, TargetHeartbeatReq,
@@ -38,7 +38,7 @@ use zulufs_common::{
     VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError,
     current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
     default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
-    derive_target_scrub_key, open_authenticated_payload, seal_authenticated_payload,
+    derive_target_scrub_key, open_authenticated_payload,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -1021,7 +1021,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     &meta_client,
                     &state,
                     &meta_endpoints,
-                    Some((ControlAuthRole::TargetNode, auth_key)),
+                    Some((ControlAuthRole::TargetNode, my_tid, auth_key)),
                     RpcOpCode::PlacementDetachTailLearner,
                     &req,
                 )
@@ -1112,7 +1112,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     &meta_client,
                     &state,
                     &meta_endpoints,
-                    Some((ControlAuthRole::TargetNode, auth_key)),
+                    Some((ControlAuthRole::TargetNode, my_tid, auth_key)),
                     RpcOpCode::PlacementDetachTailLearner,
                     &req,
                 )
@@ -1401,9 +1401,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
         Ok(())
     }
 
-    /// Singleflight-coalesced `ChainTable` pull from `PlacementGroup` (invoked on
-    /// `req_epoch > local_epoch` or explicit topology sync). Skips a duplicate RPC ONLY when a
-    /// concurrent caller already advanced `table_epoch` while we waited on `refresh_lock`.
+    /// Singleflight-coalesced authenticated `ChainTable` pull from `PlacementGroup` via
+    /// `PlacementPollHealingTasks` so both the outbound request and inbound `ChainTable` response
+    /// are cryptographically verified against this target's scoped key and single-use request nonce.
     pub async fn refresh_chain_table(&self) -> Result<()> {
         if self.config.meta_endpoints.is_empty() {
             return Ok(());
@@ -1413,16 +1413,23 @@ impl<K: KvEngine> StorageRpcServer<K> {
         if epoch_before > 0 && self.state.read().chain_table.table_epoch > epoch_before {
             return Ok(());
         }
-        let resp: GetChainTableResp = tokio::time::timeout(
+        let req = zulufs_common::PollHealingTasksReq {
+            target_id: self.config.target_id,
+            boot_instance_id: self.config.boot_instance_id,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        };
+        let resp: zulufs_common::PollHealingTasksResp = tokio::time::timeout(
             Duration::from_secs(2),
-            self.call_meta_leader(
-                RpcOpCode::PlacementGetChainTable,
-                &GetChainTableReq { min_epoch: None },
-            ),
+            self.call_meta_leader(RpcOpCode::PlacementPollHealingTasks, &req),
         )
         .await
         .map_err(|_| {
-            ZulufsError::TransportClosed("PlacementGetChainTable refresh timed out".into())
+            ZulufsError::TransportClosed(
+                "PlacementPollHealingTasks chain-table refresh timed out".into(),
+            )
         })??;
         self.apply_fresh_chain_table(resp.chain_table);
         Ok(())
@@ -1445,7 +1452,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ) {
             None
         } else {
-            Some((ControlAuthRole::TargetNode, self.target_node_auth_key()))
+            Some((
+                ControlAuthRole::TargetNode,
+                self.config.target_id,
+                self.target_node_auth_key(),
+            ))
         };
         call_meta_leader_shared(
             &self.meta_client,
@@ -1909,22 +1920,24 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
         let admin_key = *self.target_scrub_admin_key.read();
         let break_glass_key = *self.target_scrub_break_glass_key.read();
-        let (_role, inner) = open_authenticated_payload(
-            payload,
-            ctx.header.op_code,
-            current_wall_ms(),
-            DEFAULT_AUTH_MAX_SKEW_MS,
-            |role, _| match role {
-                ControlAuthRole::OperatorAdmin => Ok(admin_key),
-                ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
-                    ZulufsError::PermissionDenied("break-glass credential not configured".into())
-                }),
-                _ => Err(ZulufsError::PermissionDenied(
-                    "StorageTriggerScrub requires OperatorAdmin role".into(),
-                )),
-            },
-        )?;
-        let envelope_ts_ms = u64::from_le_bytes(payload[1..9].try_into().expect("8 bytes"));
+        let (_role, envelope_ts_ms, _nonce, inner) =
+            zulufs_common::open_authenticated_payload_with_meta(
+                payload,
+                ctx.header.op_code,
+                current_wall_ms(),
+                DEFAULT_AUTH_MAX_SKEW_MS,
+                |role, _| match role {
+                    ControlAuthRole::OperatorAdmin => Ok(admin_key),
+                    ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
+                        ZulufsError::PermissionDenied(
+                            "break-glass credential not configured".into(),
+                        )
+                    }),
+                    _ => Err(ZulufsError::PermissionDenied(
+                        "StorageTriggerScrub requires OperatorAdmin role".into(),
+                    )),
+                },
+            )?;
         Ok((envelope_ts_ms, inner))
     }
 
@@ -3583,23 +3596,16 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
     meta_client: &Arc<DualModeTransport>,
     state: &Arc<RwLock<LeaseAndTopology>>,
     meta_endpoints: &[EndpointAddr],
-    auth: Option<(ControlAuthRole, [u8; 32])>,
+    auth: Option<(ControlAuthRole, TargetId, [u8; 32])>,
     op: RpcOpCode,
     req: &Req,
 ) -> Result<Resp> {
     let inner_payload = zulufs_common::encode_compact(req)?;
-    let (flags, payload) = match auth {
-        Some((role, ref key)) => (
-            WIRE_FLAG_HAS_AUTH_ENVELOPE,
-            Bytes::from(seal_authenticated_payload(
-                role,
-                key,
-                op as u16,
-                current_wall_ms(),
-                &inner_payload,
-            )),
-        ),
-        None => (0, Bytes::from(inner_payload)),
+    let req_nonce = zulufs_common::random_auth_nonce();
+    let flags = if auth.is_some() {
+        WIRE_FLAG_HAS_AUTH_ENVELOPE
+    } else {
+        0
     };
     let mut candidates = Vec::new();
     if let Some(cached) = state.read().cached_meta_leader.clone() {
@@ -3614,12 +3620,34 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
     for round in 0..15 {
         let mut retry_immediately = false;
         for ep in candidates.clone() {
+            let payload = match auth {
+                Some((role, _tid, ref key)) => {
+                    Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+                        role,
+                        key,
+                        op as u16,
+                        current_wall_ms(),
+                        req_nonce,
+                        &inner_payload,
+                    ))
+                }
+                None => Bytes::copy_from_slice(&inner_payload),
+            };
             let hdr =
                 WireFrameHeader::new(op as u16, flags, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
-            match meta_client.call_rpc(&ep, hdr, payload.clone()).await {
+            match meta_client.call_rpc(&ep, hdr, payload).await {
                 Ok(bytes) => {
+                    let resp: Resp = match auth {
+                        Some((ControlAuthRole::TargetNode, self_tid, ref key)) => {
+                            let verified = zulufs_common::open_authenticated_response(
+                                &bytes, key, op as u16, &req_nonce, self_tid,
+                            )?;
+                            zulufs_common::decode_compact(verified)?
+                        }
+                        _ => zulufs_common::decode_compact(&bytes)?,
+                    };
                     state.write().cached_meta_leader = Some(ep);
-                    return zulufs_common::decode_compact(&bytes);
+                    return Ok(resp);
                 }
                 Err(ZulufsError::NotLeader {
                     leader_addr: Some(addr),
@@ -4319,6 +4347,7 @@ mod tests {
     struct MockMetaFatalIoCollector {
         reported: Arc<Mutex<Option<ReportFatalIoReq>>>,
         notify: Arc<tokio::sync::Notify>,
+        target_keys: Arc<Mutex<HashMap<TargetId, [u8; 32]>>>,
     }
 
     impl RpcHandler for MockMetaFatalIoCollector {
@@ -4329,29 +4358,54 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
             let reported = Arc::clone(&self.reported);
             let notify = Arc::clone(&self.notify);
+            let target_keys = Arc::clone(&self.target_keys);
             Box::pin(async move {
                 let op = RpcOpCode::from_u16(ctx.header.op_code)
                     .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
-                let inner = if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-                    if payload.len() < zulufs_common::CONTROL_AUTH_ENVELOPE_LEN {
-                        return Err(ZulufsError::PermissionDenied("short auth envelope".into()));
-                    }
-                    &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..]
-                } else {
+                if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) == 0
+                    || payload.len() < zulufs_common::CONTROL_AUTH_ENVELOPE_LEN
+                {
                     return Err(ZulufsError::PermissionDenied(
                         "expected control-plane auth envelope".into(),
                     ));
+                }
+                let req_nonce: [u8; 16] = payload[9..25].try_into().expect("16 bytes");
+                let inner = &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..];
+                let seal_with_key = |key: &[u8; 32], tid: TargetId, raw: Vec<u8>| {
+                    Bytes::from(zulufs_common::seal_authenticated_response(
+                        key,
+                        ctx.header.op_code,
+                        &req_nonce,
+                        tid,
+                        &raw,
+                    ))
                 };
                 match op {
                     RpcOpCode::PlacementRegisterTarget => {
+                        let req: RegisterTargetReq = zulufs_common::decode_compact(inner)?;
+                        let key = zulufs_common::derive_target_node_key(
+                            &default_node_auth_secret(),
+                            req.target_id,
+                            req.host_id,
+                            req.rack_id,
+                            &req.endpoint,
+                        );
+                        target_keys.lock().insert(req.target_id, key);
                         let resp = RegisterTargetResp {
                             chain_table: ChainTable::default(),
                             active_alloc_view_id: 0,
                         };
-                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                        Ok(seal_with_key(
+                            &key,
+                            req.target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
                     }
                     RpcOpCode::PlacementTargetHeartbeat => {
                         let req: TargetHeartbeatReq = zulufs_common::decode_compact(inner)?;
+                        let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
+                            ZulufsError::EntryNotFound("unregistered mock target".into())
+                        })?;
                         let resp = TargetHeartbeatResp {
                             heartbeat_seq: req.heartbeat_seq,
                             chain_table: ChainTable::default(),
@@ -4359,33 +4413,65 @@ mod tests {
                             lease_renewed: true,
                             coordinator_grace_ms: 1500,
                         };
-                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                        Ok(seal_with_key(
+                            &key,
+                            req.target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
                     }
                     RpcOpCode::PlacementReportFatalIo => {
                         let req: ReportFatalIoReq = zulufs_common::decode_compact(inner)?;
-                        *reported.lock() = Some(req);
+                        let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
+                            ZulufsError::EntryNotFound("unregistered mock target".into())
+                        })?;
+                        *reported.lock() = Some(req.clone());
                         notify.notify_one();
                         let resp = ReportFatalIoResp {
                             fenced: true,
                             chain_table: ChainTable::default(),
                             active_alloc_view_id: 0,
                         };
-                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                        Ok(seal_with_key(
+                            &key,
+                            req.target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
                     }
                     RpcOpCode::PlacementReportHealthAndWitness => {
+                        let req: ReportHealthAndWitnessReq = zulufs_common::decode_compact(inner)?;
+                        let key =
+                            *target_keys
+                                .lock()
+                                .get(&req.reporter_target_id)
+                                .ok_or_else(|| {
+                                    ZulufsError::EntryNotFound("unregistered mock target".into())
+                                })?;
                         let resp = ReportHealthAndWitnessResp {
                             chain_table: ChainTable::default(),
                             active_alloc_view_id: 0,
                         };
-                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                        Ok(seal_with_key(
+                            &key,
+                            req.reporter_target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
                     }
                     RpcOpCode::PlacementPollHealingTasks => {
+                        let req: zulufs_common::PollHealingTasksReq =
+                            zulufs_common::decode_compact(inner)?;
+                        let key = *target_keys.lock().get(&req.target_id).ok_or_else(|| {
+                            ZulufsError::EntryNotFound("unregistered mock target".into())
+                        })?;
                         let resp = zulufs_common::PollHealingTasksResp {
                             tasks: Vec::new(),
                             chain_table: ChainTable::default(),
                             active_alloc_view_id: 0,
                         };
-                        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                        Ok(seal_with_key(
+                            &key,
+                            req.target_id,
+                            zulufs_common::encode_compact(&resp)?,
+                        ))
                     }
                     other => Err(ZulufsError::InvalidArgument(format!(
                         "unexpected MockMeta op {other:?}"
@@ -4417,6 +4503,7 @@ mod tests {
         let meta_handler: Arc<dyn RpcHandler> = Arc::new(MockMetaFatalIoCollector {
             reported: Arc::clone(&reported),
             notify: Arc::clone(&got_report),
+            target_keys: Arc::new(Mutex::new(HashMap::new())),
         });
         let meta_ep = meta_tcp
             .bind_and_serve("127.0.0.1:0", meta_handler, None)
@@ -6200,5 +6287,259 @@ mod tests {
             advertised_endpoint_for_bind("[::1]:9101", &EndpointAddr::from("[::1]:9101")).as_str(),
             "[::1]:9101"
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_or_forged_healing_response_is_rejected_without_poisoning_chain_table_or_purging()
+     {
+        struct MaliciousMeta {
+            mode: Arc<std::sync::atomic::AtomicU8>,
+            target_keys: Arc<Mutex<HashMap<TargetId, [u8; 32]>>>,
+        }
+        impl RpcHandler for MaliciousMeta {
+            fn handle_rpc(
+                &self,
+                ctx: RpcContext,
+                payload: Bytes,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                let mode = Arc::clone(&self.mode);
+                let target_keys = Arc::clone(&self.target_keys);
+                Box::pin(async move {
+                    let op = RpcOpCode::from_u16(ctx.header.op_code)
+                        .ok_or_else(|| ZulufsError::InvalidArgument("unknown op".into()))?;
+                    let req_nonce: [u8; 16] = payload[9..25].try_into().expect("16 bytes");
+                    let inner = &payload[zulufs_common::CONTROL_AUTH_ENVELOPE_LEN..];
+                    match op {
+                        RpcOpCode::PlacementRegisterTarget => {
+                            let req: RegisterTargetReq = zulufs_common::decode_compact(inner)?;
+                            let key = zulufs_common::derive_target_node_key(
+                                &default_node_auth_secret(),
+                                req.target_id,
+                                req.host_id,
+                                req.rack_id,
+                                &req.endpoint,
+                            );
+                            target_keys.lock().insert(req.target_id, key);
+                            let mut ct = ChainTable {
+                                table_epoch: 5,
+                                ..ChainTable::default()
+                            };
+                            ct.chains.insert(
+                                ChainId(1),
+                                ChainEntry {
+                                    chain_id: ChainId(1),
+                                    chain_epoch: ChainEpoch(1),
+                                    members: vec![req.target_id],
+                                    tail_learner: None,
+                                    last_serving: vec![req.target_id],
+                                    read_only_degraded: false,
+                                },
+                            );
+                            let raw = zulufs_common::encode_compact(&RegisterTargetResp {
+                                chain_table: ct,
+                                active_alloc_view_id: 1,
+                            })?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        RpcOpCode::PlacementTargetHeartbeat => {
+                            let req: TargetHeartbeatReq = zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let ct = ChainTable {
+                                table_epoch: 5,
+                                ..ChainTable::default()
+                            };
+                            let raw = zulufs_common::encode_compact(&TargetHeartbeatResp {
+                                heartbeat_seq: req.heartbeat_seq,
+                                chain_table: ct,
+                                active_alloc_view_id: 1,
+                                lease_renewed: true,
+                                coordinator_grace_ms: 1500,
+                            })?;
+                            Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                &key,
+                                ctx.header.op_code,
+                                &req_nonce,
+                                req.target_id,
+                                &raw,
+                            )))
+                        }
+                        RpcOpCode::PlacementPollHealingTasks => {
+                            let req: zulufs_common::PollHealingTasksReq =
+                                zulufs_common::decode_compact(inner)?;
+                            let key = *target_keys.lock().get(&req.target_id).unwrap();
+                            let cur_mode = mode.load(std::sync::atomic::Ordering::Acquire);
+                            // Mode 0: unauthenticated poisoned table_epoch=u64::MAX-1 + PurgeRetiredChain.
+                            // Mode 1: wrong-nonce MAC poisoned response.
+                            // Mode 2: valid authenticated response with NO PurgeRetiredChain task.
+                            let (mut ct, tasks) = if cur_mode < 2 {
+                                let poisoned = ChainTable {
+                                    table_epoch: u64::MAX - 1,
+                                    ..ChainTable::default()
+                                };
+                                (
+                                    poisoned,
+                                    vec![zulufs_common::HealingTask::PurgeRetiredChain {
+                                        chain_id: ChainId(1),
+                                        min_safe_table_epoch: 5,
+                                    }],
+                                )
+                            } else {
+                                let valid = ChainTable {
+                                    table_epoch: 12,
+                                    ..ChainTable::default()
+                                };
+                                (valid, Vec::new())
+                            };
+                            if cur_mode == 2 {
+                                ct.table_epoch = 12;
+                            }
+                            let raw = zulufs_common::encode_compact(
+                                &zulufs_common::PollHealingTasksResp {
+                                    tasks,
+                                    chain_table: ct,
+                                    active_alloc_view_id: 1,
+                                },
+                            )?;
+                            match cur_mode {
+                                0 => Ok(Bytes::from(raw)),
+                                1 => {
+                                    let wrong_nonce = [0xAAu8; 16];
+                                    Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                        &key,
+                                        ctx.header.op_code,
+                                        &wrong_nonce,
+                                        req.target_id,
+                                        &raw,
+                                    )))
+                                }
+                                _ => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
+                                    &key,
+                                    ctx.header.op_code,
+                                    &req_nonce,
+                                    req.target_id,
+                                    &raw,
+                                ))),
+                            }
+                        }
+                        other => Err(ZulufsError::InvalidArgument(format!(
+                            "unexpected MaliciousMeta op {other:?}"
+                        ))),
+                    }
+                })
+            }
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 2;
+        tcfg.workers = 1;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        tcfg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+        tcfg.buffer_pool_config.super_region_count = 1;
+        let target = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::new(MemoryEngine::new()),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let chunk_id = ChunkId::new(zulufs_common::InodeId(1), 0);
+        target
+            .install_full_chunk_snapshot_scoped(
+                ChainId(1),
+                chunk_id,
+                ChunkVersion::new(ChainEpoch(1), zulufs_common::SliceSeq(1)),
+                0,
+                &vec![0x5Au8; 4096],
+                HopChannel::AdminBg,
+            )
+            .await
+            .unwrap();
+
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let meta_tcp = TcpTransport::new();
+        let meta_ep = meta_tcp
+            .bind_and_serve(
+                "127.0.0.1:0",
+                Arc::new(MaliciousMeta {
+                    mode: Arc::clone(&mode),
+                    target_keys: Arc::new(Mutex::new(HashMap::new())),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let acfg = StorageAutonomyConfig {
+            enabled: false,
+            ..StorageAutonomyConfig::default()
+        };
+        let srv = StorageRpcServer::start_with_autonomy(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: vec![meta_ep],
+                boot_instance_id: 901,
+                heartbeat_interval: Duration::from_secs(3600),
+            },
+            Arc::clone(&target),
+            Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+            acfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv.chain_table_snapshot().table_epoch, 5);
+
+        let poll_req = zulufs_common::PollHealingTasksReq {
+            target_id: TargetId(1),
+            boot_instance_id: 901,
+            progress_reports: Vec::new(),
+            purged_chains: Vec::new(),
+            delta_reports: Vec::new(),
+            capacity_failed_chains: Vec::new(),
+        };
+        // Mode 0 (unauthenticated) and Mode 1 (wrong-nonce MAC) must fail closed.
+        for bad_mode in [0u8, 1u8] {
+            mode.store(bad_mode, std::sync::atomic::Ordering::Release);
+            let res: Result<zulufs_common::PollHealingTasksResp> = srv
+                .call_meta_leader_public(RpcOpCode::PlacementPollHealingTasks, &poll_req)
+                .await;
+            assert!(
+                matches!(res, Err(ZulufsError::PermissionDenied(_))),
+                "bad healing response mode {bad_mode} must fail with PermissionDenied: {res:?}"
+            );
+            assert_eq!(srv.chain_table_snapshot().table_epoch, 5);
+        }
+
+        // Mode 2: authenticated response omitting PurgeRetiredChain must refuse deletion.
+        mode.store(2, std::sync::atomic::Ordering::Release);
+        let purge_res = srv
+            .purge_retired_chain_chunks_cancellable(ChainId(1), 5, None)
+            .await
+            .unwrap();
+        assert_eq!(purge_res, None);
+        assert_eq!(
+            target
+                .meta_store()
+                .scan_chain_chunk_metas(&**target.kv(), ChainId(1))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        srv.shutdown();
+        meta_tcp.shutdown();
     }
 }

@@ -1002,11 +1002,62 @@ impl<K: KvEngine> StorageRpcServer<K> {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Option<usize>> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
-        self.refresh_chain_table().await?;
-        if is_cancelled() {
-            return Ok(None);
-        }
-        {
+        if self.has_meta_endpoints() {
+            let auth_req = zulufs_common::PollHealingTasksReq {
+                target_id: self.target_id(),
+                boot_instance_id: self.boot_instance_id(),
+                progress_reports: Vec::new(),
+                purged_chains: Vec::new(),
+                delta_reports: Vec::new(),
+                capacity_failed_chains: Vec::new(),
+            };
+            let fresh_resp: zulufs_common::PollHealingTasksResp = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.call_meta_leader_public(
+                    zulufs_common::RpcOpCode::PlacementPollHealingTasks,
+                    &auth_req,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ZulufsError::TransportClosed(
+                    "PlacementPollHealingTasks purge authorization timed out".into(),
+                )
+            })??;
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let authorized_min_ep = fresh_resp.tasks.iter().find_map(|t| match t {
+                zulufs_common::HealingTask::PurgeRetiredChain {
+                    chain_id: cid,
+                    min_safe_table_epoch: auth_min_ep,
+                } if *cid == chain_id => Some(*auth_min_ep),
+                _ => None,
+            });
+            let Some(auth_min_ep) = authorized_min_ep else {
+                self.apply_fresh_chain_table(fresh_resp.chain_table);
+                return Ok(None);
+            };
+            let required_ep = min_safe_table_epoch.max(auth_min_ep);
+            let safe_to_purge = fresh_resp.chain_table.table_epoch >= required_ep
+                && fresh_resp
+                    .chain_table
+                    .chains
+                    .get(&chain_id)
+                    .is_none_or(|entry| {
+                        !entry.members.contains(&self.target_id())
+                            && entry.tail_learner != Some(self.target_id())
+                            && !entry.last_serving.contains(&self.target_id())
+                    });
+            self.apply_fresh_chain_table(fresh_resp.chain_table);
+            if !safe_to_purge {
+                return Ok(None);
+            }
+        } else {
+            self.refresh_chain_table().await?;
+            if is_cancelled() {
+                return Ok(None);
+            }
             let ct = self.chain_table_snapshot();
             if ct.table_epoch < min_safe_table_epoch {
                 return Ok(None);

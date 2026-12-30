@@ -3238,17 +3238,23 @@ impl ZulufsClient {
         self.router.refresh_shard_map().await
     }
 
-    pub async fn register_shard(
+    /// Registers a `NamespaceGroup` shard using explicit control-plane credentials
+    /// (`ClusterNode`, `OperatorAdmin`, or `BreakGlassAdmin`).
+    pub async fn register_shard_with_auth(
         &self,
         shard_id: HomeShardId,
         endpoints: Vec<String>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<()> {
         let _: PlacementGetShardMapResp = self
             .router
-            .call_meta(
+            .call_meta_authenticated(
                 true,
                 RpcOpCode::PlacementRegisterShard,
                 true,
+                role,
+                secret,
                 &PlacementRegisterShardReq {
                     shard_id,
                     endpoints,
@@ -3257,6 +3263,23 @@ impl ZulufsClient {
             .await?;
         let _ = self.router.refresh_shard_map().await;
         Ok(())
+    }
+
+    /// Registers a `NamespaceGroup` shard using the in-process default `OperatorAdmin` secret;
+    /// clusters configured with custom secrets should use [`Self::register_shard_with_auth`].
+    pub async fn register_shard(
+        &self,
+        shard_id: HomeShardId,
+        endpoints: Vec<String>,
+    ) -> Result<()> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.register_shard_with_auth(
+            shard_id,
+            endpoints,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
     pub async fn get_dir_meta(&self, dir_ino: InodeId) -> Result<DirMeta> {

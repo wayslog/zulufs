@@ -94,6 +94,16 @@ pub enum PlacementCmd {
         fenced_up_to_epoch: ChainEpoch,
         via_lease_expiry: bool,
     },
+    /// Appended at end to preserve positional compact codec indices for existing variants.
+    ConsumeAuthNonce {
+        nonce: [u8; 16],
+        expires_at_wall_ms: u64,
+    },
+    WithAuthNonce {
+        nonce: [u8; 16],
+        expires_at_wall_ms: u64,
+        inner: Box<PlacementCmd>,
+    },
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.
