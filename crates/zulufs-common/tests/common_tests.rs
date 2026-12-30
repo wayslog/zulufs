@@ -782,4 +782,67 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         fence_key,
         zulufs_common::derive_target_fence_key_from_admission_key(&admission_key)
     );
+
+    // 6. Per-target scrub key domain separation, token parsing, and non-zero unique nonces.
+    let op_secret = [0x5Au8; 32];
+    let scrub_key_a = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let scrub_key_b = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(5),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let scrub_key_ep = zulufs_common::derive_target_scrub_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9102",
+    );
+    let adm_same_secret = zulufs_common::derive_target_node_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    let fence_same_secret = zulufs_common::derive_target_fence_key(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_ne!(scrub_key_a, scrub_key_b);
+    assert_ne!(scrub_key_a, scrub_key_ep);
+    assert_ne!(scrub_key_a, adm_same_secret);
+    assert_ne!(scrub_key_a, fence_same_secret);
+
+    let scrub_tok = zulufs_common::format_target_scrub_token(
+        &op_secret,
+        TargetId(4),
+        HostId(4),
+        RackId(2),
+        "10.10.2.4:9101",
+    );
+    assert_eq!(
+        zulufs_common::parse_target_scrub_token(&scrub_tok).unwrap(),
+        scrub_key_a
+    );
+    assert!(matches!(
+        zulufs_common::parse_target_scrub_token(&hex_encode_32(&op_secret)),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+    let n1 = zulufs_common::random_auth_nonce();
+    let n2 = zulufs_common::random_auth_nonce();
+    assert_ne!(n1, [0u8; 16]);
+    assert_ne!(n2, [0u8; 16]);
+    assert_ne!(n1, n2);
 }

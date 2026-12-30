@@ -14,11 +14,12 @@ use zulufs_cli::{
     StorageInitOptions, build_storage_serve_config, emit_cli_report, format_storage_inspect_table,
     init_cli_tracing, init_storage_target_with_options_and_io_mode,
     inspect_storage_target_with_io_mode, load_node_credential_from_file_or_env,
-    load_optional_secret_token_from_file_or_env, wait_for_shutdown_signal,
+    load_optional_target_scrub_key_from_file_or_env, wait_for_shutdown_signal,
 };
 use zulufs_common::{
     DEFAULT_CHUNK_KV_MAX_TTL_MS, HostId, NodeAuthCredential, RackId, TargetId,
     default_admin_auth_secret, default_node_auth_secret, derive_target_node_key,
+    derive_target_scrub_key,
 };
 use zulufs_storage::{
     DEFAULT_TIER0_HIGH_WATERMARK_PCT, IoDriverMode, StorageAutonomyConfig, StorageRpcServer,
@@ -111,10 +112,11 @@ struct ServeArgs {
     /// `ZULUFS_TARGET_AUTH_TOKEN`.
     #[arg(long, alias = "node-token-file")]
     target_token_file: Option<PathBuf>,
-    /// Optional path to file containing the operator admin token for authenticating `zulufs target scrub`
-    /// (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
-    #[arg(long)]
-    admin_token_file: Option<PathBuf>,
+    /// Optional path to file containing a target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`;
+    /// raw shared operator-admin secrets are rejected) for authenticating `zulufs target scrub`
+    /// (or set `ZULUFS_SCRUB_AUTH_TOKEN`).
+    #[arg(long, alias = "admin-token-file")]
+    scrub_token_file: Option<PathBuf>,
     /// Pre-registered Tier-0 DRAM Ring capacity in MiB (multiple of 2 MiB; default 1024 MiB = 1 GiB).
     #[arg(long, default_value_t = 1024)]
     dram_ring_mb: usize,
@@ -222,26 +224,25 @@ async fn main() -> ExitCode {
             } else {
                 None
             };
-            let admin_secret = match load_optional_secret_token_from_file_or_env(
-                args.admin_token_file.as_deref(),
-                "ZULUFS_ADMIN_AUTH_TOKEN",
+            if std::env::var("ZULUFS_ADMIN_AUTH_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                eprintln!(
+                    "zulufs-storage serve scrub token error: storage daemons refuse raw shared ZULUFS_ADMIN_AUTH_TOKEN secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token' and pass --scrub-token-file or ZULUFS_SCRUB_AUTH_TOKEN"
+                );
+                return ExitCode::FAILURE;
+            }
+            let explicit_scrub_key = match load_optional_target_scrub_key_from_file_or_env(
+                args.scrub_token_file.as_deref(),
+                "ZULUFS_SCRUB_AUTH_TOKEN",
             ) {
-                Ok(Some(s)) => s,
-                Ok(None) => default_admin_auth_secret(),
+                Ok(opt) => opt,
                 Err(e) => {
-                    eprintln!("zulufs-storage serve admin token error: {e}");
+                    eprintln!("zulufs-storage serve scrub token error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let break_glass_secret =
-                match load_optional_secret_token_from_file_or_env(None, "ZULUFS_BREAK_GLASS_TOKEN")
-                {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        eprintln!("zulufs-storage serve break-glass token error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
             let (mut cfg, rack_id) = match build_storage_serve_config(
                 &args.data_dir,
                 TargetId(args.target_id),
@@ -255,9 +256,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let eff_rack = rack_id.unwrap_or(RackId(args.host_id as u16));
             let node_cred = explicit_node_cred.unwrap_or_else(|| {
                 let mut ephemeral_secret = default_node_auth_secret();
-                let eff_rack = rack_id.unwrap_or(RackId(args.host_id as u16));
                 let derived = derive_target_node_key(
                     &ephemeral_secret,
                     TargetId(args.target_id),
@@ -267,6 +268,18 @@ async fn main() -> ExitCode {
                 );
                 ephemeral_secret.fill(0);
                 NodeAuthCredential::TargetScoped(derived)
+            });
+            let scrub_key = explicit_scrub_key.unwrap_or_else(|| {
+                let mut ephemeral_admin = default_admin_auth_secret();
+                let derived = derive_target_scrub_key(
+                    &ephemeral_admin,
+                    TargetId(args.target_id),
+                    HostId(args.host_id),
+                    eff_rack,
+                    &args.listen,
+                );
+                ephemeral_admin.fill(0);
+                derived
             });
             cfg.io_driver_mode = if args.portable_io {
                 tracing::warn!(
@@ -308,14 +321,14 @@ async fn main() -> ExitCode {
                 rack_id,
                 ..StorageAutonomyConfig::default()
             };
-            match StorageRpcServer::start_with_autonomy_and_auth(
+            match StorageRpcServer::start_with_autonomy_and_scoped_keys(
                 srv_cfg,
                 Arc::clone(&target),
                 dram_cfg,
                 autonomy_cfg,
                 node_cred,
-                admin_secret,
-                break_glass_secret,
+                scrub_key,
+                None,
             )
             .await
             {

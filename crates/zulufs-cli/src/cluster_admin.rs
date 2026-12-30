@@ -16,8 +16,8 @@ use zulufs_common::{
     StartTargetDrainReq, StorageTriggerScrubReq, StorageTriggerScrubResp, TargetDrainPhase,
     TargetDrainStatusResp, TargetId, TryPivotRebuildReq, TryPivotRebuildResp,
     WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError, current_wall_ms,
-    default_admin_auth_secret, default_break_glass_auth_secret, seal_authenticated_payload,
-    secret_from_token_str,
+    default_admin_auth_secret, default_break_glass_auth_secret, derive_target_scrub_key,
+    parse_target_scrub_token, random_auth_nonce, seal_authenticated_payload, secret_from_token_str,
 };
 use zulufs_storage::{DEFAULT_DRIVE_BYTES, StorageTargetConfig};
 use zulufs_transport::{DualModeConfig, DualModeTransport, EndpointAddr, TcpTransport};
@@ -126,6 +126,29 @@ pub fn load_optional_secret_token_from_file_or_env(
         && !raw.trim().is_empty()
     {
         return Ok(Some(secret_from_token_str(&raw)?));
+    }
+    Ok(None)
+}
+
+/// Loads an optional target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`) from `file` or
+/// `env_var`. Strictly rejects raw shared operator-admin secrets.
+pub fn load_optional_target_scrub_key_from_file_or_env(
+    file: Option<&Path>,
+    env_var: &str,
+) -> Result<Option<[u8; 32]>> {
+    if let Some(path) = file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            ZulufsError::InvalidArgument(format!(
+                "failed to read scrub token file {}: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(Some(parse_target_scrub_token(&raw)?));
+    }
+    if let Ok(raw) = std::env::var(env_var)
+        && !raw.trim().is_empty()
+    {
+        return Ok(Some(parse_target_scrub_token(&raw)?));
     }
     Ok(None)
 }
@@ -608,12 +631,23 @@ pub async fn run_target_scrub_with_auth(
             ..DualModeConfig::default()
         },
     );
+    let scrub_key = derive_target_scrub_key(
+        &auth.secret,
+        tinfo.target_id,
+        tinfo.host_id,
+        tinfo.rack_id,
+        &tinfo.endpoint,
+    );
     let inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
+        target_id: tinfo.target_id,
+        boot_instance_id: tinfo.boot_instance_id,
+        endpoint: tinfo.endpoint.clone(),
+        nonce: random_auth_nonce(),
         throttle_per_chunk_ms,
     })?;
     let sealed = Bytes::from(seal_authenticated_payload(
         auth.role,
-        &auth.secret,
+        &scrub_key,
         RpcOpCode::StorageTriggerScrub as u16,
         current_wall_ms(),
         &inner,

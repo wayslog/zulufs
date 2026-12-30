@@ -2102,9 +2102,15 @@ pub struct GetClusterStatusResp {
     pub registered_shards: Vec<HomeShardId>,
 }
 
-/// Triggers an on-demand `BackgroundScrubber` pass on a `Storage Target` (`0x0530`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Triggers an on-demand `BackgroundScrubber` pass on a `Storage Target` (`0x0530`), bound to the
+/// destination `(target_id, boot_instance_id, endpoint)` and a single-use 128-bit `nonce` covered
+/// by the `HMAC-SHA256` envelope MAC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageTriggerScrubReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub endpoint: String,
+    pub nonce: [u8; 16],
     pub throttle_per_chunk_ms: u64,
 }
 

@@ -38,7 +38,7 @@ use zulufs_common::{
     VerifyRetirementFenceResp, WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError,
     current_wall_ms, default_admin_auth_secret, default_break_glass_auth_secret,
     default_node_auth_secret, derive_target_fence_key_from_admission_key, derive_target_node_key,
-    open_authenticated_payload, seal_authenticated_payload,
+    derive_target_scrub_key, open_authenticated_payload, seal_authenticated_payload,
 };
 use zulufs_io::{BufClass, HopChannel};
 use zulufs_kv::KvEngine;
@@ -65,6 +65,19 @@ use crate::worker::slice_state::touched_subblock_mask;
 use crate::worker::{
     PinnedReadResp, PinnedReadSegment, ReadRangeReq, StorageTarget, WriteChecksums,
 };
+
+const MAX_SEEN_SCRUB_NONCES: usize = 16_384;
+
+enum ScrubKeySource {
+    Scoped {
+        admin: [u8; 32],
+        break_glass: Option<[u8; 32]>,
+    },
+    DeriveFromShared {
+        admin: [u8; 32],
+        break_glass: Option<[u8; 32]>,
+    },
+}
 
 const STREAM_STAGING_TTL: Duration = Duration::from_secs(30);
 const MAX_STAGED_STREAMS: usize = 32;
@@ -328,11 +341,15 @@ pub struct StorageRpcServer<K: KvEngine> {
     /// and derive the coordinator fence key for `StorageFenceChainRead` (never holds a cluster-wide
     /// node secret).
     target_admission_key: Arc<RwLock<[u8; 32]>>,
-    /// Operator-admin secret required for on-demand `StorageTriggerScrub` RPCs.
-    admin_auth_secret: RwLock<[u8; 32]>,
-    /// Optional break-glass secret also accepted for operator scrub RPCs (rejected by
-    /// `StorageFenceChainRead`).
-    break_glass_auth_secret: RwLock<Option<[u8; 32]>>,
+    /// Target-bound derived `OperatorAdmin` scrub key authorizing `StorageTriggerScrub` strictly
+    /// for this `(target_id, host_id, rack_id, endpoint)` (never retains shared admin secret).
+    target_scrub_admin_key: RwLock<[u8; 32]>,
+    /// Optional target-bound derived `BreakGlassAdmin` scrub key (rejected by `StorageFenceChainRead`).
+    target_scrub_break_glass_key: RwLock<Option<[u8; 32]>>,
+    /// Single-use replay cache of accepted `StorageTriggerScrub` nonces (`nonce -> (ts_ms, mono_exp)`).
+    seen_scrub_nonces: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
+    /// Serializes overlapping on-demand scrub passes on this target.
+    scrub_lock: tokio::sync::Mutex<()>,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
@@ -396,14 +413,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
             dram_ring_config,
             autonomy_config,
             explicit_target_key,
-            default_admin_auth_secret(),
-            default_break_glass_auth_secret(),
+            ScrubKeySource::DeriveFromShared {
+                admin: default_admin_auth_secret(),
+                break_glass: default_break_glass_auth_secret(),
+            },
         )
         .await
     }
 
     /// Starts [`StorageRpcServer`] with explicit target-scoped node and operator-admin credentials.
-    /// Cluster-wide node secrets are strictly rejected.
+    /// Cluster-wide node secrets are strictly rejected; shared operator secrets are derived to
+    /// per-target scrub keys immediately upon bind and zeroed from local stack memory.
     pub async fn start_with_autonomy_and_auth(
         config: StorageRpcServerConfig,
         target: Arc<StorageTarget<K>>,
@@ -428,8 +448,44 @@ impl<K: KvEngine> StorageRpcServer<K> {
             dram_ring_config,
             autonomy_config,
             Some(target_key),
-            admin_auth_secret,
-            break_glass_auth_secret,
+            ScrubKeySource::DeriveFromShared {
+                admin: admin_auth_secret,
+                break_glass: break_glass_auth_secret,
+            },
+        )
+        .await
+    }
+
+    /// Starts [`StorageRpcServer`] with strictly pre-derived target-scoped admission and scrub
+    /// keys so shared cluster or operator-admin secrets never enter this process.
+    pub async fn start_with_autonomy_and_scoped_keys(
+        config: StorageRpcServerConfig,
+        target: Arc<StorageTarget<K>>,
+        dram_ring_config: Tier0DramRingConfig,
+        autonomy_config: StorageAutonomyConfig,
+        node_auth_cred: NodeAuthCredential,
+        target_scrub_admin_key: [u8; 32],
+        target_scrub_break_glass_key: Option<[u8; 32]>,
+    ) -> Result<Arc<Self>> {
+        let target_key = match node_auth_cred {
+            NodeAuthCredential::TargetScoped(key) => key,
+            NodeAuthCredential::ClusterSecret(_) => {
+                return Err(ZulufsError::PermissionDenied(
+                    "StorageRpcServer requires target-scoped credentials (zulufs-target-v1:<64-hex>); cluster-wide node secrets are rejected"
+                        .into(),
+                ));
+            }
+        };
+        Self::start_with_autonomy_and_auth_inner(
+            config,
+            target,
+            dram_ring_config,
+            autonomy_config,
+            Some(target_key),
+            ScrubKeySource::Scoped {
+                admin: target_scrub_admin_key,
+                break_glass: target_scrub_break_glass_key,
+            },
         )
         .await
     }
@@ -440,8 +496,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         dram_ring_config: Tier0DramRingConfig,
         autonomy_config: StorageAutonomyConfig,
         explicit_target_key: Option<[u8; 32]>,
-        admin_auth_secret: [u8; 32],
-        break_glass_auth_secret: Option<[u8; 32]>,
+        scrub_key_source: ScrubKeySource,
     ) -> Result<Arc<Self>> {
         let tcp = TcpTransport::new();
         let meta_cfg = DualModeConfig {
@@ -560,8 +615,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             dram_spill_handle: Mutex::new(Some(dram_spill_handle)),
             rdma_cluster_token: RwLock::new(default_cluster_token),
             target_admission_key: Arc::new(RwLock::new([0u8; 32])),
-            admin_auth_secret: RwLock::new(admin_auth_secret),
-            break_glass_auth_secret: RwLock::new(break_glass_auth_secret),
+            target_scrub_admin_key: RwLock::new([0u8; 32]),
+            target_scrub_break_glass_key: RwLock::new(None),
+            seen_scrub_nonces: Mutex::new(HashMap::new()),
+            scrub_lock: tokio::sync::Mutex::new(()),
         });
 
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
@@ -583,6 +640,39 @@ impl<K: KvEngine> StorageRpcServer<K> {
             );
             secret.fill(0);
             *server.target_admission_key.write() = derived;
+        }
+        match scrub_key_source {
+            ScrubKeySource::Scoped { admin, break_glass } => {
+                *server.target_scrub_admin_key.write() = admin;
+                *server.target_scrub_break_glass_key.write() = break_glass;
+            }
+            ScrubKeySource::DeriveFromShared {
+                mut admin,
+                mut break_glass,
+            } => {
+                let rack = server.rack_id();
+                let derived_admin = derive_target_scrub_key(
+                    &admin,
+                    config.target_id,
+                    config.host_id,
+                    rack,
+                    bound_ep.as_str(),
+                );
+                admin.fill(0);
+                let derived_bg = break_glass.as_mut().map(|bg| {
+                    let k = derive_target_scrub_key(
+                        bg,
+                        config.target_id,
+                        config.host_id,
+                        rack,
+                        bound_ep.as_str(),
+                    );
+                    bg.fill(0);
+                    k
+                });
+                *server.target_scrub_admin_key.write() = derived_admin;
+                *server.target_scrub_break_glass_key.write() = derived_bg;
+            }
         }
         let _ = server.endpoint.set(bound_ep);
 
@@ -1510,10 +1600,27 @@ impl<K: KvEngine> StorageRpcServer<K> {
         *self.target_admission_key.write() = key;
     }
 
-    /// Updates the operator-admin secret enforced on inbound `StorageTriggerScrub` RPCs.
-    pub fn set_admin_auth_secret(&self, secret: [u8; 32], break_glass: Option<[u8; 32]>) {
-        *self.admin_auth_secret.write() = secret;
-        *self.break_glass_auth_secret.write() = break_glass;
+    /// Updates the target-scoped scrub keys derived from operator-admin / optional break-glass
+    /// secrets, immediately zeroing the caller-provided shared secrets from local stack memory.
+    pub fn set_admin_auth_secret(&self, mut secret: [u8; 32], mut break_glass: Option<[u8; 32]>) {
+        let ep = self.endpoint().as_str();
+        let rack = self.rack_id();
+        let derived_admin = derive_target_scrub_key(
+            &secret,
+            self.config.target_id,
+            self.config.host_id,
+            rack,
+            ep,
+        );
+        secret.fill(0);
+        let derived_bg = break_glass.as_mut().map(|bg| {
+            let k =
+                derive_target_scrub_key(bg, self.config.target_id, self.config.host_id, rack, ep);
+            bg.fill(0);
+            k
+        });
+        *self.target_scrub_admin_key.write() = derived_admin;
+        *self.target_scrub_break_glass_key.write() = derived_bg;
     }
 
     async fn handle_rpc_inner(&self, ctx: RpcContext, payload: Bytes) -> Result<Bytes> {
@@ -1688,8 +1795,49 @@ impl<K: KvEngine> StorageRpcServer<K> {
             RpcOpCode::ChunkKvBatchGet => self.handle_chunk_kv_batch_get(&ctx, payload).await,
             RpcOpCode::StorageListChunks => self.handle_storage_list_chunks().await,
             RpcOpCode::StorageTriggerScrub => {
-                let inner = self.verify_operator_storage_rpc(&ctx, &payload)?;
+                let Some(bound_ep) = self.endpoint.get() else {
+                    return Err(ZulufsError::PermissionDenied(
+                        "StorageTriggerScrub target endpoint not initialized".into(),
+                    ));
+                };
+                let (envelope_ts_ms, inner) = self.verify_operator_storage_rpc(&ctx, &payload)?;
                 let req: StorageTriggerScrubReq = zulufs_common::decode_compact(inner)?;
+                if req.target_id != self.config.target_id
+                    || req.boot_instance_id != self.config.boot_instance_id
+                    || req.endpoint != bound_ep.as_str()
+                    || req.nonce == [0u8; 16]
+                {
+                    return Err(ZulufsError::PermissionDenied(
+                        "StorageTriggerScrub destination binding or nonce validation failed".into(),
+                    ));
+                }
+                {
+                    let mut seen = self.seen_scrub_nonces.lock();
+                    let now_wall = current_wall_ms();
+                    let now_mono = Instant::now();
+                    seen.retain(|_, (ts, mono_exp)| {
+                        !(now_wall > ts.saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
+                            && now_mono >= *mono_exp)
+                    });
+                    if seen.contains_key(&req.nonce) {
+                        return Err(ZulufsError::PermissionDenied(
+                            "replayed StorageTriggerScrub nonce".into(),
+                        ));
+                    }
+                    if seen.len() >= MAX_SEEN_SCRUB_NONCES {
+                        return Err(ZulufsError::PermissionDenied(
+                            "StorageTriggerScrub replay cache full".into(),
+                        ));
+                    }
+                    let mono_exp = now_mono
+                        + Duration::from_millis(DEFAULT_AUTH_MAX_SKEW_MS.saturating_mul(2));
+                    seen.insert(req.nonce, (envelope_ts_ms, mono_exp));
+                }
+                let Ok(_scrub_guard) = self.scrub_lock.try_lock() else {
+                    return Err(ZulufsError::InvalidArgument(
+                        "a scrub pass is already in progress on this target".into(),
+                    ));
+                };
                 let report = self
                     .run_scrubber_pass(Duration::from_millis(req.throttle_per_chunk_ms))
                     .await?;
@@ -1721,14 +1869,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         ctx: &RpcContext,
         payload: &'a [u8],
-    ) -> Result<&'a [u8]> {
+    ) -> Result<(u64, &'a [u8])> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) == 0 {
             return Err(ZulufsError::PermissionDenied(
                 "StorageTriggerScrub requires authenticated operator authorization".into(),
             ));
         }
-        let admin_key = *self.admin_auth_secret.read();
-        let break_glass_key = *self.break_glass_auth_secret.read();
+        let admin_key = *self.target_scrub_admin_key.read();
+        let break_glass_key = *self.target_scrub_break_glass_key.read();
         let (_role, inner) = open_authenticated_payload(
             payload,
             ctx.header.op_code,
@@ -1744,7 +1892,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 )),
             },
         )?;
-        Ok(inner)
+        let envelope_ts_ms = u64::from_le_bytes(payload[1..9].try_into().expect("8 bytes"));
+        Ok((envelope_ts_ms, inner))
     }
 
     async fn handle_storage_fence_chain_read(

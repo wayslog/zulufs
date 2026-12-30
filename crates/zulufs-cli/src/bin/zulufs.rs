@@ -23,7 +23,7 @@ use zulufs_cli::{
 };
 use zulufs_common::{
     ChainId, EnrollTargetReq, HomeShardId, HostId, InodeId, RackId, TargetId, TryPivotRebuildReq,
-    format_target_node_token,
+    format_target_node_token, format_target_scrub_token,
 };
 use zulufs_transport::EndpointAddr;
 
@@ -109,6 +109,20 @@ enum TargetCommand {
         /// Path to cluster node secret file (or set `ZULUFS_NODE_AUTH_TOKEN`).
         #[arg(long)]
         node_token_file: Option<PathBuf>,
+        #[arg(long)]
+        target_id: u32,
+        #[arg(long)]
+        host_id: u32,
+        #[arg(long)]
+        rack_id: u16,
+        #[arg(long)]
+        endpoint: String,
+    },
+    /// Issue a target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`) bound to `(TargetId, HostId, RackId, endpoint)`.
+    IssueScrubToken {
+        /// Path to operator admin secret file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
         #[arg(long)]
         target_id: u32,
         #[arg(long)]
@@ -506,6 +520,35 @@ async fn main() -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("error: target issue-token failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            TargetCommand::IssueScrubToken {
+                admin_token_file,
+                target_id,
+                host_id,
+                rack_id,
+                endpoint,
+            } => {
+                match load_secret_token_from_file_or_env(
+                    admin_token_file.as_deref(),
+                    "ZULUFS_ADMIN_AUTH_TOKEN",
+                    "operator admin (--admin-token-file)",
+                ) {
+                    Ok(admin_secret) => {
+                        let tok = format_target_scrub_token(
+                            &admin_secret,
+                            TargetId(target_id),
+                            HostId(host_id),
+                            RackId(rack_id),
+                            &endpoint,
+                        );
+                        println!("{tok}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: target issue-scrub-token failed: {e}");
                         ExitCode::FAILURE
                     }
                 }

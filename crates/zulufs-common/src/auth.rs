@@ -9,6 +9,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Result, ZulufsError};
@@ -25,6 +26,9 @@ pub const MIN_AUTH_TOKEN_CHARS: usize = 16;
 
 /// Prefix identifying a per-target derived admission credential (`zulufs-target-v1:<64-hex>`).
 pub const TARGET_SCOPED_TOKEN_PREFIX: &str = "zulufs-target-v1:";
+
+/// Prefix identifying a per-target derived scrub credential (`zulufs-scrub-v1:<64-hex>`).
+pub const TARGET_SCOPED_SCRUB_TOKEN_PREFIX: &str = "zulufs-scrub-v1:";
 
 const SHA256_H0: [u32; 8] = [
     0x6a09_e667,
@@ -459,6 +463,72 @@ pub fn format_target_node_token(
 ) -> String {
     let key = derive_target_node_key(node_secret, target_id, host_id, rack_id, endpoint);
     format!("{TARGET_SCOPED_TOKEN_PREFIX}{}", hex_encode_32(&key))
+}
+
+/// Derives a target-bound `HMAC-SHA256` key authorizing `StorageTriggerScrub` strictly for
+/// `(target_id, host_id, rack_id, endpoint)` so storage hosts never hold the shared operator-admin
+/// secret and one target's scrub envelope cannot be replayed against any other target.
+pub fn derive_target_scrub_key(
+    operator_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new(operator_secret);
+    mac.update(b"zulufs-target-scrub-key-v1");
+    mac.update(&target_id.0.to_le_bytes());
+    mac.update(&host_id.0.to_le_bytes());
+    mac.update(&rack_id.0.to_le_bytes());
+    mac.update(&(endpoint.len() as u32).to_le_bytes());
+    mac.update(endpoint.as_bytes());
+    mac.finalize()
+}
+
+/// Formats an operator-issued per-target scrub token (`zulufs-scrub-v1:<64-hex>`).
+pub fn format_target_scrub_token(
+    operator_secret: &[u8; 32],
+    target_id: TargetId,
+    host_id: HostId,
+    rack_id: RackId,
+    endpoint: &str,
+) -> String {
+    let key = derive_target_scrub_key(operator_secret, target_id, host_id, rack_id, endpoint);
+    format!("{TARGET_SCOPED_SCRUB_TOKEN_PREFIX}{}", hex_encode_32(&key))
+}
+
+/// Parses a strictly target-scoped scrub token (`zulufs-scrub-v1:<64-hex>`), rejecting raw shared
+/// operator-admin secrets with [`ZulufsError::PermissionDenied`].
+pub fn parse_target_scrub_token(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix(TARGET_SCOPED_SCRUB_TOKEN_PREFIX) else {
+        return Err(ZulufsError::PermissionDenied(
+            "storage daemons refuse raw shared admin secrets; mint a target-scoped scrub token (zulufs-scrub-v1:<64-hex>) via 'zulufs target issue-scrub-token'"
+                .into(),
+        ));
+    };
+    hex_decode_32(rest).ok_or_else(|| {
+        ZulufsError::InvalidArgument("invalid zulufs-scrub-v1 token: expected 64 hex chars".into())
+    })
+}
+
+/// Generates a non-zero 128-bit cryptographic nonce combining an atomic monotonic counter with
+/// OS CSPRNG entropy via `SHA-256`.
+pub fn random_auth_nonce() -> [u8; 16] {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let entropy = generate_csprng_secret(b"auth-nonce");
+    let mut h = Sha256::new();
+    h.update(b"zulufs-auth-nonce-v1");
+    h.update(&seq.to_le_bytes());
+    h.update(&entropy);
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    if out == [0u8; 16] {
+        out[0] = 1;
+    }
+    out
 }
 
 /// Extracts the canonical host/IP portion of a `host:port` or `[ipv6]:port` endpoint string.

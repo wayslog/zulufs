@@ -1023,4 +1023,15 @@ fn enroll_target_and_storage_fence_chain_read_compact_codec_roundtrips() {
     let poll_req_dec: zulufs_common::PollHealingTasksReq =
         decode_compact(&encode_compact(&poll_req).unwrap()).unwrap();
     assert_eq!(poll_req_dec, poll_req);
+
+    let scrub_req = zulufs_common::StorageTriggerScrubReq {
+        target_id: TargetId(4),
+        boot_instance_id: 901,
+        endpoint: "10.0.4.4:9101".into(),
+        nonce: [7u8; 16],
+        throttle_per_chunk_ms: 5,
+    };
+    let scrub_req_dec: zulufs_common::StorageTriggerScrubReq =
+        decode_compact(&encode_compact(&scrub_req).unwrap()).unwrap();
+    assert_eq!(scrub_req_dec, scrub_req);
 }

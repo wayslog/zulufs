@@ -1290,6 +1290,10 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
 
     // 3) `ClusterNode` attempting `StorageTriggerScrub` on `StorageRpcServer` -> `PermissionDenied`!
     let scrub_inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
+        target_id: storages[0].target_id(),
+        boot_instance_id: storages[0].boot_instance_id(),
+        endpoint: storages[0].endpoint().as_str().to_owned(),
+        nonce: zulufs_common::random_auth_nonce(),
         throttle_per_chunk_ms: 0,
     })
     .unwrap();
@@ -1783,6 +1787,279 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         "force drain must immediately revoke the live target's local TargetLeaseAnchor via StorageFenceChainRead"
     );
 
+    // 6f) `StorageTriggerScrub` destination binding, per-target key derivation, single-use nonce
+    //     replay rejection, and CLI refusal of raw shared admin secrets (`PRRT_kwDOWc4Yj87KTPhH`).
+    let td_b = tempfile::tempdir().unwrap();
+    let mut tcfg_b = StorageTargetConfig::miniaturized_for_test(td_b.path());
+    tcfg_b.target_id = TargetId(2);
+    tcfg_b.virtual_slices = 4;
+    tcfg_b.workers = 2;
+    tcfg_b.direct_io = false;
+    tcfg_b.sync_wal = false;
+    tcfg_b.sync_data_on_write = false;
+    tcfg_b.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+    tcfg_b.buffer_pool_config.super_region_count = 2;
+    let target_b = Arc::new(
+        StorageTarget::open_with_kv(
+            tcfg_b,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut acfg_b = fast_autonomy(2);
+    acfg_b.enabled = false;
+    let srv_b = StorageRpcServer::start_with_autonomy_and_auth(
+        StorageRpcServerConfig {
+            target_id: TargetId(2),
+            host_id: HostId(2),
+            bind_addr: "127.0.0.1:0".into(),
+            meta_endpoints: Vec::new(),
+            boot_instance_id: 702,
+            heartbeat_interval: Duration::from_secs(3600),
+        },
+        target_b,
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+        acfg_b,
+        NodeAuthCredential::parse_token_str(&zulufs_common::format_target_node_token(
+            &node_secret,
+            TargetId(2),
+            HostId(2),
+            RackId(2),
+            "127.0.0.1:0",
+        ))
+        .unwrap(),
+        admin_secret,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let scrub_key_1 = zulufs_common::derive_target_scrub_key(
+        &admin_secret,
+        TargetId(1),
+        HostId(1),
+        RackId(1),
+        srv_bg.endpoint().as_str(),
+    );
+    let valid_scrub_inner = zulufs_common::encode_compact(&StorageTriggerScrubReq {
+        target_id: TargetId(1),
+        boot_instance_id: 701,
+        endpoint: srv_bg.endpoint().as_str().to_owned(),
+        nonce: zulufs_common::random_auth_nonce(),
+        throttle_per_chunk_ms: 0,
+    })
+    .unwrap();
+    let valid_scrub_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &scrub_key_1,
+        RpcOpCode::StorageTriggerScrub as u16,
+        current_wall_ms(),
+        &valid_scrub_inner,
+    ));
+    let mk_scrub_hdr = |req_id: u64, len: usize| {
+        WireFrameHeader::new(
+            RpcOpCode::StorageTriggerScrub as u16,
+            WIRE_FLAG_HAS_AUTH_ENVELOPE,
+            req_id,
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            len as u32,
+            0,
+        )
+    };
+    // First valid request to TargetId(1) succeeds.
+    let ok_scrub_raw = raw_client
+        .call_rpc(
+            srv_bg.endpoint(),
+            mk_scrub_hdr(960, valid_scrub_sealed.len()),
+            valid_scrub_sealed.clone(),
+        )
+        .await
+        .expect("valid destination-bound scrub with fresh nonce must succeed");
+    let ok_scrub: zulufs_common::StorageTriggerScrubResp =
+        zulufs_common::decode_compact(&ok_scrub_raw).unwrap();
+    assert_eq!(ok_scrub.target_id, TargetId(1));
+
+    // Replaying exact envelope to TargetId(1) fails (single-use nonce).
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(
+                    srv_bg.endpoint(),
+                    mk_scrub_hdr(961, valid_scrub_sealed.len()),
+                    valid_scrub_sealed.clone(),
+                )
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "replaying exact scrub envelope to same target must be rejected"
+    );
+
+    // Replaying exact envelope to TargetId(2) fails (destination + per-target key binding).
+    assert!(
+        matches!(
+            raw_client
+                .call_rpc(
+                    srv_b.endpoint(),
+                    mk_scrub_hdr(962, valid_scrub_sealed.len()),
+                    valid_scrub_sealed,
+                )
+                .await,
+            Err(ZulufsError::PermissionDenied(_))
+        ),
+        "replaying scrub envelope to another target must be rejected"
+    );
+
+    // Mismatched boot_instance_id, mismatched endpoint, all-zero nonce, and raw shared admin_secret
+    // must all fail with PermissionDenied.
+    for (idx, bad_req, bad_key) in [
+        (
+            963u64,
+            StorageTriggerScrubReq {
+                target_id: TargetId(1),
+                boot_instance_id: 999,
+                endpoint: srv_bg.endpoint().as_str().to_owned(),
+                nonce: zulufs_common::random_auth_nonce(),
+                throttle_per_chunk_ms: 0,
+            },
+            scrub_key_1,
+        ),
+        (
+            964,
+            StorageTriggerScrubReq {
+                target_id: TargetId(1),
+                boot_instance_id: 701,
+                endpoint: "127.0.0.1:1".into(),
+                nonce: zulufs_common::random_auth_nonce(),
+                throttle_per_chunk_ms: 0,
+            },
+            scrub_key_1,
+        ),
+        (
+            965,
+            StorageTriggerScrubReq {
+                target_id: TargetId(1),
+                boot_instance_id: 701,
+                endpoint: srv_bg.endpoint().as_str().to_owned(),
+                nonce: [0u8; 16],
+                throttle_per_chunk_ms: 0,
+            },
+            scrub_key_1,
+        ),
+        (
+            966,
+            StorageTriggerScrubReq {
+                target_id: TargetId(1),
+                boot_instance_id: 701,
+                endpoint: srv_bg.endpoint().as_str().to_owned(),
+                nonce: zulufs_common::random_auth_nonce(),
+                throttle_per_chunk_ms: 0,
+            },
+            admin_secret,
+        ),
+    ] {
+        let bad_inner = zulufs_common::encode_compact(&bad_req).unwrap();
+        let bad_sealed = Bytes::from(seal_authenticated_payload(
+            ControlAuthRole::OperatorAdmin,
+            &bad_key,
+            RpcOpCode::StorageTriggerScrub as u16,
+            current_wall_ms(),
+            &bad_inner,
+        ));
+        assert!(
+            matches!(
+                raw_client
+                    .call_rpc(
+                        srv_bg.endpoint(),
+                        mk_scrub_hdr(idx, bad_sealed.len()),
+                        bad_sealed,
+                    )
+                    .await,
+                Err(ZulufsError::PermissionDenied(_))
+            ),
+            "invalid scrub request {idx} must be rejected with PermissionDenied"
+        );
+    }
+
+    // `zulufs-storage serve` refuses raw shared admin secrets via `--scrub-token-file`,
+    // `--admin-token-file`, `ZULUFS_SCRUB_AUTH_TOKEN`, or `ZULUFS_ADMIN_AUTH_TOKEN` before RocksDB.
+    let raw_admin_file = td_bg.path().join("raw_admin.token");
+    std::fs::write(&raw_admin_file, hex_encode_32(&admin_secret)).unwrap();
+    for mode in ["scrub-file", "admin-file", "scrub-env", "admin-env"] {
+        let empty_scrub_dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(storage_bin);
+        cmd.args(["serve", "--data-dir"])
+            .arg(empty_scrub_dir.path())
+            .args(["--dram-ring-mb", "16", "--portable-io"])
+            .env_remove("ZULUFS_SCRUB_AUTH_TOKEN")
+            .env_remove("ZULUFS_ADMIN_AUTH_TOKEN");
+        match mode {
+            "scrub-file" => {
+                cmd.args(["--scrub-token-file", raw_admin_file.to_str().unwrap()]);
+            }
+            "admin-file" => {
+                cmd.args(["--admin-token-file", raw_admin_file.to_str().unwrap()]);
+            }
+            "scrub-env" => {
+                cmd.env("ZULUFS_SCRUB_AUTH_TOKEN", hex_encode_32(&admin_secret));
+            }
+            "admin-env" => {
+                cmd.env("ZULUFS_ADMIN_AUTH_TOKEN", hex_encode_32(&admin_secret));
+            }
+            _ => unreachable!(),
+        }
+        let bad_scrub_out = cmd.output().unwrap();
+        assert!(
+            !bad_scrub_out.status.success(),
+            "zulufs-storage serve must reject raw shared admin secret ({mode})"
+        );
+        let bad_scrub_stderr = String::from_utf8_lossy(&bad_scrub_out.stderr);
+        assert!(
+            bad_scrub_stderr.contains("zulufs-scrub-v1")
+                || bad_scrub_stderr.contains("issue-scrub-token"),
+            "expected target-scoped scrub token guidance ({mode}), got: {bad_scrub_stderr}"
+        );
+        assert!(
+            std::fs::read_dir(empty_scrub_dir.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "zulufs-storage serve must refuse raw shared admin token before opening RocksDB ({mode})"
+        );
+    }
+
+    // `zulufs target issue-scrub-token` outputs the exact derived `zulufs-scrub-v1:<64-hex>` token.
+    let issued_scrub_out = Command::new(zulufs_bin)
+        .args([
+            "target",
+            "issue-scrub-token",
+            "--admin-token-file",
+            raw_admin_file.to_str().unwrap(),
+            "--target-id",
+            "1",
+            "--host-id",
+            "1",
+            "--rack-id",
+            "1",
+            "--endpoint",
+            srv_bg.endpoint().as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        issued_scrub_out.status.success(),
+        "zulufs target issue-scrub-token failed: {}",
+        String::from_utf8_lossy(&issued_scrub_out.stderr)
+    );
+    let issued_tok = String::from_utf8(issued_scrub_out.stdout).unwrap();
+    assert_eq!(
+        zulufs_common::parse_target_scrub_token(&issued_tok).unwrap(),
+        scrub_key_1
+    );
+
+    srv_b.shutdown();
     srv_bg.shutdown();
     meta_bg.shutdown().await;
 }
