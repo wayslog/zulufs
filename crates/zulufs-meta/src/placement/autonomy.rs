@@ -1754,11 +1754,10 @@ pub fn reconcile_healing_and_drains_in_state(
             .get(&ChainId(raw_cid))
             .is_some_and(|c| {
                 c.members.contains(&f.target_id)
-                    && c.chain_epoch == f.fenced_up_to_epoch
-                    && (c.tail_learner.is_some()
-                        || (f.revoke_target_lease
-                            && proposed_ts_ms.saturating_sub(f.initiated_ts_ms)
-                                <= cfg.target_grace_ms.saturating_mul(4).max(10_000)))
+                    && ((f.revoke_target_lease
+                        && proposed_ts_ms.saturating_sub(f.initiated_ts_ms)
+                            <= cfg.target_grace_ms.saturating_mul(4).max(10_000))
+                        || (c.chain_epoch == f.fenced_up_to_epoch && c.tail_learner.is_some()))
             })
     });
     if st.ext.fenced_retiring_members.len() != before_fences {

@@ -1763,6 +1763,53 @@ fn fsm_retirement_fence_lease_expiry_barrier_and_target_enrollment_pinning() {
             .fenced_retiring_members
             .contains_key(&test_cid.0)
     );
+
+    // 5. Conversely, a destructive `revoke_target_lease: true` fence MUST survive both
+    //    `DetachTailLearner` (which clears `tail_learner` and bumps `chain_epoch`) and
+    //    `ReconcileHealingAndDrains` within the bounded grace window, expiring only after it.
+    fsm.apply_cmd_for_test(
+        PlacementCmd::BeginTailLearnerSync(zulufs_common::BeginTailLearnerSyncReq {
+            chain_id: test_cid,
+            learner_target: test_retiring,
+        }),
+        8_300,
+    )
+    .unwrap();
+    let rev_ep = fsm.snapshot_state().chain_table.chains[&test_cid].chain_epoch;
+    fsm.apply_cmd_for_test(
+        PlacementCmd::InitiateChainMemberRetirement {
+            chain_id: test_cid,
+            target_id: detach_victim,
+            expected_chain_epoch: rev_ep,
+            revoke_target_lease: true,
+            withhold_lease: true,
+        },
+        8_400,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(
+        PlacementCmd::DetachTailLearner(zulufs_common::DetachTailLearnerReq {
+            chain_id: test_cid,
+            learner_target: test_retiring,
+            reason: "test destructive fence survival".into(),
+        }),
+        8_500,
+    )
+    .unwrap();
+    fsm.apply_cmd_for_test(PlacementCmd::ReconcileHealingAndDrains, 9_000)
+        .unwrap();
+    assert!(
+        fsm.snapshot_state()
+            .ext
+            .has_lease_withholding_retirement(detach_victim),
+        "revoke_target_lease fence must survive DetachTailLearner + reconcile within grace window"
+    );
+    assert!(
+        fsm.snapshot_state()
+            .ext
+            .fenced_retiring_members
+            .contains_key(&test_cid.0)
+    );
 }
 
 #[test]
