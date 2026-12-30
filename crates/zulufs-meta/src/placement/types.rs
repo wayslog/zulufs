@@ -113,6 +113,7 @@ pub enum PlacementCmd {
 pub enum AuthNonceScope {
     Admin,
     Target(TargetId),
+    ClusterNode,
 }
 
 /// Persisted `PlacementGroup` state stored under `b"placement/state"` in `g0_state`.

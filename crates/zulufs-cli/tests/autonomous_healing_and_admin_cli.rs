@@ -2692,6 +2692,91 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         .expect("RouterCache must ignore unconfigured NotLeader hint and fail over to meta_bg_ep");
     client_pin.shutdown();
 
+    // Self-hint (`ep_a -> ep_a`) and 2-node configured ping-pong (`ep_a <-> ep_b`) MUST NOT
+    // starve failover to the real 3rd configured leader `meta_bg_ep`!
+    struct RedirectCycleHandler {
+        hint_target: Arc<parking_lot::RwLock<String>>,
+    }
+    impl zulufs_transport::RpcHandler for RedirectCycleHandler {
+        fn handle_rpc(
+            &self,
+            _ctx: zulufs_transport::RpcContext,
+            _payload: Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<Bytes>> + Send + '_>,
+        > {
+            let hint = self.hint_target.read().clone();
+            Box::pin(async move {
+                Err(ZulufsError::NotLeader {
+                    group_id: 0,
+                    leader_id: Some(1),
+                    leader_addr: Some(hint),
+                })
+            })
+        }
+    }
+    let hint_a = Arc::new(parking_lot::RwLock::new(String::new()));
+    let hint_b = Arc::new(parking_lot::RwLock::new(String::new()));
+    let cycle_tcp_a = TcpTransport::new();
+    let cycle_tcp_b = TcpTransport::new();
+    let cycle_ep_a = cycle_tcp_a
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(RedirectCycleHandler {
+                hint_target: Arc::clone(&hint_a),
+            }) as Arc<dyn zulufs_transport::RpcHandler>,
+            None,
+        )
+        .await
+        .unwrap();
+    let cycle_ep_b = cycle_tcp_b
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(RedirectCycleHandler {
+                hint_target: Arc::clone(&hint_b),
+            }) as Arc<dyn zulufs_transport::RpcHandler>,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1) Self-hint (`cycle_ep_a -> cycle_ep_a`):
+    *hint_a.write() = cycle_ep_a.as_str().to_owned();
+    let self_hint_status = zulufs_cli::run_target_drain_status_with_auth(
+        vec![cycle_ep_a.clone(), meta_bg_ep.clone()],
+        TargetId(78),
+        op_auth,
+    )
+    .await
+    .expect("self-hinting configured follower must not starve failover to meta_bg_ep");
+    assert_eq!(self_hint_status.target_id, TargetId(78));
+
+    // 2) 2-node configured ping-pong (`cycle_ep_a -> cycle_ep_b` and `cycle_ep_b -> cycle_ep_a`):
+    *hint_a.write() = cycle_ep_b.as_str().to_owned();
+    *hint_b.write() = cycle_ep_a.as_str().to_owned();
+    let cycle_eps = vec![cycle_ep_a.clone(), cycle_ep_b.clone(), meta_bg_ep.clone()];
+    let cycle_status =
+        zulufs_cli::run_target_drain_status_with_auth(cycle_eps.clone(), TargetId(78), op_auth)
+            .await
+            .expect("2-node configured NotLeader ping-pong must break out and reach meta_bg_ep");
+    assert_eq!(cycle_status.target_id, TargetId(78));
+
+    let client_cycle = ZulufsClient::connect(ZulufsClientConfig::new(cycle_eps))
+        .await
+        .expect("RouterCache must survive 2-node NotLeader ping-pong and reach meta_bg_ep");
+    client_cycle
+        .register_shard_with_auth(
+            zulufs_common::HomeShardId(4),
+            vec!["127.0.0.1:29204".to_owned()],
+            ControlAuthRole::OperatorAdmin,
+            &admin_secret,
+        )
+        .await
+        .expect("RouterCache authenticated call must survive 2-node NotLeader ping-pong");
+    client_cycle.shutdown();
+    cycle_tcp_a.shutdown();
+    cycle_tcp_b.shutdown();
+
     mitm_storage_tcp.shutdown();
     mitm_meta_tcp.shutdown();
 

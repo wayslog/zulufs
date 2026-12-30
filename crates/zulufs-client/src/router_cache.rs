@@ -474,6 +474,7 @@ impl RouterCache {
         let is_placement = target_shard.is_none();
 
         let mut last_err: Option<ZulufsError> = None;
+        let mut followed_redirects: Vec<EndpointAddr> = Vec::new();
         for attempt in 0..35u64 {
             let candidates = {
                 let st = self.state.read();
@@ -562,8 +563,9 @@ impl RouterCache {
                         ..
                     }) => {
                         let lep = EndpointAddr::from(addr.as_str());
+                        let moved = lep != ep;
                         let already_tried = tried_in_round.contains(&lep);
-                        let is_known_endpoint = {
+                        let is_known_endpoint = if moved {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
                                 let allowed = st.meta_endpoints.contains(&lep)
@@ -572,16 +574,18 @@ impl RouterCache {
                                         .get(&sh)
                                         .is_some_and(|eps| eps.contains(&lep));
                                 if allowed {
-                                    st.namespace_leaders.insert(sh, lep);
+                                    st.namespace_leaders.insert(sh, lep.clone());
                                 }
                                 allowed
                             } else {
                                 let allowed = st.meta_endpoints.contains(&lep);
                                 if allowed {
-                                    st.placement_leader = Some(lep);
+                                    st.placement_leader = Some(lep.clone());
                                 }
                                 allowed
                             }
+                        } else {
+                            false
                         };
                         let nl = ZulufsError::NotLeader {
                             group_id: if is_placement {
@@ -592,10 +596,10 @@ impl RouterCache {
                             leader_id: None,
                             leader_addr: Some(addr),
                         };
-                        if is_known_endpoint && !already_tried {
-                            if attempt < 2 {
-                                retry_immediately = true;
-                            }
+                        if is_known_endpoint && !already_tried && !followed_redirects.contains(&lep)
+                        {
+                            followed_redirects.push(lep);
+                            retry_immediately = true;
                             last_err = Some(nl);
                             break;
                         } else {
@@ -626,11 +630,11 @@ impl RouterCache {
             .unwrap_or_else(|| ZulufsError::TransportClosed("no meta endpoints configured".into())))
     }
 
-    /// Refreshes the Multi-Raft `HomeShardId -> Vec<EndpointAddr>` route map from `PlacementGroup`.
-    pub async fn refresh_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
-        let resp: PlacementGetShardMapResp = self
-            .call_meta_inner(None, RpcOpCode::PlacementGetShardMap, false, None, &())
-            .await?;
+    /// Applies an authoritative `PlacementGetShardMapResp` to the cached shard route map.
+    pub fn apply_shard_map(
+        &self,
+        resp: PlacementGetShardMapResp,
+    ) -> BTreeMap<HomeShardId, Vec<EndpointAddr>> {
         let mut routes: BTreeMap<HomeShardId, Vec<EndpointAddr>> = BTreeMap::new();
         for (sh, eps) in resp.shard_routes {
             routes.insert(
@@ -641,7 +645,15 @@ impl RouterCache {
             );
         }
         self.state.write().shard_routes = routes.clone();
-        Ok(routes)
+        routes
+    }
+
+    /// Refreshes the Multi-Raft `HomeShardId -> Vec<EndpointAddr>` route map from `PlacementGroup`.
+    pub async fn refresh_shard_map(&self) -> Result<BTreeMap<HomeShardId, Vec<EndpointAddr>>> {
+        let resp: PlacementGetShardMapResp = self
+            .call_meta_inner(None, RpcOpCode::PlacementGetShardMap, false, None, &())
+            .await?;
+        Ok(self.apply_shard_map(resp))
     }
 
     /// Returns cached or freshly fetched [`DirMeta`] for `dir_ino` from `dir_ino.home_shard()`.

@@ -3247,7 +3247,7 @@ impl ZulufsClient {
         role: zulufs_common::ControlAuthRole,
         secret: &[u8; 32],
     ) -> Result<()> {
-        let _: PlacementGetShardMapResp = self
+        let resp: PlacementGetShardMapResp = self
             .router
             .call_meta_authenticated(
                 true,
@@ -3261,7 +3261,7 @@ impl ZulufsClient {
                 },
             )
             .await?;
-        let _ = self.router.refresh_shard_map().await;
+        let _ = self.router.apply_shard_map(resp);
         Ok(())
     }
 

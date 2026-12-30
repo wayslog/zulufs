@@ -42,7 +42,7 @@ pub(crate) async fn fetch_chain_table(
     if local_ok && (!force_leader || placement.is_leader()) {
         return Ok(local_ct);
     }
-    if let Some(ep) = placement.leader_endpoint() {
+    if let Some((expected_lid, ep)) = placement.leader_endpoint_with_id() {
         let inner = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None })?;
         let req_nonce = random_auth_nonce();
         let sealed = seal_authenticated_payload_with_nonce(
@@ -63,13 +63,14 @@ pub(crate) async fn fetch_chain_table(
             0,
         );
         if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await
-            && let Ok((_responder_id, verified)) = open_authenticated_admin_response(
+            && let Ok((responder_id, verified)) = open_authenticated_admin_response(
                 &bytes,
                 placement.node_secret(),
                 ControlAuthRole::ClusterNode,
                 RpcOpCode::PlacementGetChainTable as u16,
                 &req_nonce,
             )
+            && responder_id == expected_lid
             && let Ok(resp) = zulufs_common::decode_compact::<GetChainTableResp>(verified)
         {
             return Ok(resp.chain_table);
@@ -90,7 +91,7 @@ pub(crate) async fn fetch_alloc_view(
     if let Some(view) = placement.fsm().get_alloc_view(view_id) {
         return Ok(view);
     }
-    if let Some(ep) = placement.leader_endpoint() {
+    if let Some((expected_lid, ep)) = placement.leader_endpoint_with_id() {
         let inner = zulufs_common::encode_compact(&GetAllocViewReq {
             alloc_view_id: view_id,
         })?;
@@ -113,13 +114,14 @@ pub(crate) async fn fetch_alloc_view(
             0,
         );
         if let Ok(bytes) = transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await
-            && let Ok((_responder_id, verified)) = open_authenticated_admin_response(
+            && let Ok((responder_id, verified)) = open_authenticated_admin_response(
                 &bytes,
                 placement.node_secret(),
                 ControlAuthRole::ClusterNode,
                 RpcOpCode::PlacementGetAllocView as u16,
                 &req_nonce,
             )
+            && responder_id == expected_lid
             && let Ok(resp) = zulufs_common::decode_compact::<GetAllocViewResp>(verified)
         {
             return Ok(resp.alloc_view);

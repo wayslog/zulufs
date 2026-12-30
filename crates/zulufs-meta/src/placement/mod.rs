@@ -146,7 +146,9 @@ pub(crate) type AuthNonce = (AuthNonceScope, [u8; 16], u64);
 #[inline]
 fn cap_for_local_scope(scope: AuthNonceScope) -> usize {
     match scope {
-        AuthNonceScope::Admin => autonomy::MAX_ADMIN_CONSUMED_AUTH_NONCES,
+        AuthNonceScope::Admin | AuthNonceScope::ClusterNode => {
+            autonomy::MAX_ADMIN_CONSUMED_AUTH_NONCES
+        }
         AuthNonceScope::Target(_) => autonomy::MAX_LOCAL_NONCES_PER_TARGET,
     }
 }
@@ -219,18 +221,22 @@ impl PlacementService {
         m.current_leader == Some(m.id)
     }
 
-    pub fn leader_endpoint(&self) -> Option<zulufs_transport::EndpointAddr> {
+    pub fn leader_endpoint_with_id(&self) -> Option<(u64, zulufs_transport::EndpointAddr)> {
         let m = self.raft.metrics().borrow().clone();
         let lid = m.current_leader?;
         m.membership_config
             .membership()
             .get_node(&lid)
-            .map(|n: &BasicNode| zulufs_transport::EndpointAddr::from(n.addr.as_str()))
+            .map(|n: &BasicNode| (lid, zulufs_transport::EndpointAddr::from(n.addr.as_str())))
+    }
+
+    pub fn leader_endpoint(&self) -> Option<zulufs_transport::EndpointAddr> {
+        self.leader_endpoint_with_id().map(|(_, ep)| ep)
     }
 
     pub(crate) fn not_leader_err(&self) -> ZulufsError {
         let m = self.raft.metrics().borrow().clone();
-        let leader_id = m.current_leader;
+        let leader_id = m.current_leader.filter(|&lid| lid != m.id);
         let leader_addr = leader_id.and_then(|lid| {
             m.membership_config
                 .membership()

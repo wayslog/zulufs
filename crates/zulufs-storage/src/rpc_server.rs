@@ -3695,9 +3695,12 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
         }
     }
     let mut last_err = ZulufsError::TransportClosed("no meta endpoints configured".into());
-    for round in 0..15 {
+    let mut followed_redirects: Vec<EndpointAddr> = Vec::with_capacity(meta_endpoints.len());
+    for _round in 0..15 {
         let mut retry_immediately = false;
+        let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
         for ep in candidates.clone() {
+            tried_in_round.push(ep.clone());
             let payload = match auth {
                 Some((role, _tid, ref key)) => {
                     Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
@@ -3733,23 +3736,25 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
                 }) => {
                     let lep = EndpointAddr::from(addr.as_str());
                     let is_configured = meta_endpoints.iter().any(|configured| configured == &lep);
-                    let moved_to_other = lep != ep;
-                    if is_configured {
+                    let moved_to_other = is_configured && lep != ep;
+                    let should_jump = moved_to_other
+                        && !tried_in_round.contains(&lep)
+                        && !followed_redirects.contains(&lep);
+                    if moved_to_other {
                         state.write().cached_meta_leader = Some(lep.clone());
                         if let Some(pos) = candidates.iter().position(|c| c == &lep) {
                             candidates.remove(pos);
                         }
-                        candidates.insert(0, lep);
-                        if moved_to_other && round < 2 {
-                            retry_immediately = true;
-                        }
+                        candidates.insert(0, lep.clone());
                     }
                     last_err = ZulufsError::NotLeader {
                         group_id: 0,
                         leader_id: None,
                         leader_addr: Some(addr),
                     };
-                    if is_configured {
+                    if should_jump {
+                        followed_redirects.push(lep);
+                        retry_immediately = true;
                         break;
                     }
                 }

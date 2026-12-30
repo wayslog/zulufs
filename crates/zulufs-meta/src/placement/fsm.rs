@@ -50,6 +50,10 @@ fn encode_auth_nonce_key(scope: AuthNonceScope, nonce: &[u8; 16]) -> [u8; AUTH_N
             out[p] = 1;
             out[p + 1..p + 5].copy_from_slice(&tid.0.to_be_bytes());
         }
+        AuthNonceScope::ClusterNode => {
+            out[p] = 2;
+            out[p + 1..p + 5].copy_from_slice(&0u32.to_be_bytes());
+        }
     }
     out[p + 5..p + 21].copy_from_slice(nonce);
     out
@@ -67,6 +71,7 @@ fn decode_auth_nonce_key(key: &[u8]) -> Result<(AuthNonceScope, [u8; 16])> {
     let scope = match key[p] {
         0 => AuthNonceScope::Admin,
         1 => AuthNonceScope::Target(TargetId(id)),
+        2 => AuthNonceScope::ClusterNode,
         tag => {
             return Err(ZulufsError::Codec(format!(
                 "invalid auth nonce scope tag {tag}"
@@ -80,7 +85,7 @@ fn decode_auth_nonce_key(key: &[u8]) -> Result<(AuthNonceScope, [u8; 16])> {
 #[inline]
 fn cap_for_raft_scope(scope: AuthNonceScope) -> usize {
     match scope {
-        AuthNonceScope::Admin => MAX_ADMIN_CONSUMED_AUTH_NONCES,
+        AuthNonceScope::Admin | AuthNonceScope::ClusterNode => MAX_ADMIN_CONSUMED_AUTH_NONCES,
         AuthNonceScope::Target(_) => MAX_RAFT_NONCES_PER_TARGET,
     }
 }

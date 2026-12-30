@@ -364,10 +364,13 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
     let flags = (if mutating { WIRE_FLAG_MUTATING } else { 0 }) | WIRE_FLAG_HAS_AUTH_ENVELOPE;
     let nonce = random_auth_nonce();
     let mut last_err = ZulufsError::TransportClosed("no reachable PlacementGroup leader".into());
+    let mut followed_redirects: Vec<EndpointAddr> = Vec::with_capacity(meta_endpoints.len());
 
-    for round in 0..20 {
+    for _round in 0..20 {
         let mut retry_immediately = false;
+        let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
         for ep in candidates.clone() {
+            tried_in_round.push(ep.clone());
             let payload = Bytes::from(seal_authenticated_payload_with_nonce(
                 auth.role,
                 &auth.secret,
@@ -402,22 +405,24 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
                 }) => {
                     let lep = EndpointAddr::from(addr.as_str());
                     let is_configured = meta_endpoints.contains(&lep);
-                    if is_configured {
-                        let moved = lep != ep;
+                    let moved = is_configured && lep != ep;
+                    let should_jump = moved
+                        && !tried_in_round.contains(&lep)
+                        && !followed_redirects.contains(&lep);
+                    if moved {
                         if let Some(pos) = candidates.iter().position(|c| c == &lep) {
                             candidates.remove(pos);
                         }
-                        candidates.insert(0, lep);
-                        if moved && round < 3 {
-                            retry_immediately = true;
-                        }
+                        candidates.insert(0, lep.clone());
                     }
                     last_err = ZulufsError::NotLeader {
                         group_id: 0,
                         leader_id: None,
                         leader_addr: Some(addr),
                     };
-                    if is_configured {
+                    if should_jump {
+                        followed_redirects.push(lep);
+                        retry_immediately = true;
                         break;
                     }
                 }

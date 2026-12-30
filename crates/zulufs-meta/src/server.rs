@@ -988,6 +988,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
 
         let scope = match resolved_target_seal {
             Some((_, tid)) => crate::placement::AuthNonceScope::Target(tid),
+            None if role == ControlAuthRole::ClusterNode => {
+                crate::placement::AuthNonceScope::ClusterNode
+            }
             None => crate::placement::AuthNonceScope::Admin,
         };
         let exp_wall = ts_ms
