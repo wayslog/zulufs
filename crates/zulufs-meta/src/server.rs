@@ -270,7 +270,9 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
             default_shard,
             auth: config.auth.clone(),
             dedup: Arc::new(RpcDedupCache::new(4096)),
-            ns_cluster_nonces: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            ns_cluster_nonces: parking_lot::Mutex::new(NsClusterNonceCache::new(
+                MAX_NS_CLUSTER_AUTH_NONCES,
+            )),
         });
         let endpoint = tcp.bind_and_serve(&config.bind_addr, handler, None).await?;
 
@@ -477,7 +479,108 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
             | RpcOpCode::NsGetQuotaGrantStatus
             | RpcOpCode::NsListQuotaTrash
             | RpcOpCode::NsDirRenameLock
+            | RpcOpCode::NsVerifyWriterHandle
+            | RpcOpCode::NsGetDirOwnerMode
+            | RpcOpCode::NsGetShardLoad
+            | RpcOpCode::NsProbeRenameSrcState
     )
+}
+
+/// Hard capacity bound for authenticated `ClusterNode` shard-to-shard Namespace RPC replay
+/// protection (~10 MiB max), preventing unbounded memory growth and O(N) mutex scans.
+const MAX_NS_CLUSTER_AUTH_NONCES: usize = 131_072;
+const MAX_NS_CLUSTER_NONCE_EXPIRY_PER_CALL: usize = 64;
+
+struct NsClusterNonceCache {
+    cap: usize,
+    nonces: std::collections::HashMap<[u8; 16], (u64, std::time::Instant)>,
+    by_mono_expiry: std::collections::BTreeSet<(std::time::Instant, [u8; 16])>,
+}
+
+impl NsClusterNonceCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            nonces: std::collections::HashMap::new(),
+            by_mono_expiry: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn drain_expired_step(
+        &mut self,
+        now_wall: u64,
+        now_mono: std::time::Instant,
+        max_steps: usize,
+    ) {
+        let mut steps = 0usize;
+        while steps < max_steps {
+            let Some(&(exp_mono, old_nonce)) = self.by_mono_expiry.first() else {
+                break;
+            };
+            if exp_mono > now_mono {
+                break;
+            }
+            self.by_mono_expiry.pop_first();
+            steps += 1;
+            if let Some(&(exp_wall, cur_mono)) = self.nonces.get(&old_nonce)
+                && cur_mono == exp_mono
+            {
+                if now_wall > exp_wall {
+                    self.nonces.remove(&old_nonce);
+                } else {
+                    // Wall clock stepped backward relative to monotonic timer: defer re-check by 5 s.
+                    let deferred = now_mono + std::time::Duration::from_secs(5);
+                    self.nonces.insert(old_nonce, (exp_wall, deferred));
+                    self.by_mono_expiry.insert((deferred, old_nonce));
+                }
+            }
+        }
+    }
+
+    fn check_and_insert(
+        &mut self,
+        op: RpcOpCode,
+        nonce: [u8; 16],
+        exp_wall: u64,
+        now_wall: u64,
+        now_mono: std::time::Instant,
+    ) -> Result<()> {
+        if nonce == [0u8; 16] {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op:?} rejected zero ClusterNode auth nonce"
+            )));
+        }
+        if self.nonces.contains_key(&nonce) {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op:?} rejected replayed ClusterNode auth nonce"
+            )));
+        }
+        self.drain_expired_step(now_wall, now_mono, MAX_NS_CLUSTER_NONCE_EXPIRY_PER_CALL);
+        if self.nonces.len() >= self.cap {
+            while let Some(&(exp_mono, _)) = self.by_mono_expiry.first() {
+                if exp_mono > now_mono || self.nonces.len() < self.cap {
+                    break;
+                }
+                self.drain_expired_step(now_wall, now_mono, MAX_NS_CLUSTER_NONCE_EXPIRY_PER_CALL);
+            }
+        }
+        if self.nonces.len() >= self.cap {
+            return Err(ZulufsError::Busy(format!(
+                "{op:?} ClusterNode auth nonce cache full ({} active entries)",
+                self.nonces.len()
+            )));
+        }
+        let rem_ms = exp_wall.saturating_sub(now_wall).clamp(
+            crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS,
+            DEFAULT_AUTH_MAX_SKEW_MS
+                .saturating_mul(2)
+                .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS),
+        );
+        let exp_mono = now_mono + std::time::Duration::from_millis(rem_ms);
+        self.nonces.insert(nonce, (exp_wall, exp_mono));
+        self.by_mono_expiry.insert((exp_mono, nonce));
+        Ok(())
+    }
 }
 
 struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
@@ -488,7 +591,7 @@ struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     default_shard: HomeShardId,
     auth: MetaAuthConfig,
     dedup: Arc<RpcDedupCache>,
-    ns_cluster_nonces: parking_lot::Mutex<std::collections::HashMap<[u8; 16], u64>>,
+    ns_cluster_nonces: parking_lot::Mutex<NsClusterNonceCache>,
 }
 
 struct VerifiedAuth {
@@ -647,10 +750,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             op,
             RpcOpCode::RaftAppendEntries | RpcOpCode::RaftVote | RpcOpCode::RaftInstallSnapshot
         );
-        if !is_raft
-            && op != RpcOpCode::NsInstallPartitionEntries
-            && payload.len() > MAX_CONTROL_AUTH_FRAME_BYTES
-        {
+        if !is_raft && payload.len() > MAX_CONTROL_AUTH_FRAME_BYTES {
             return Err(ZulufsError::InvalidArgument(format!(
                 "authenticated control-plane RPC {op:?} payload ({} bytes) exceeds {} byte limit",
                 payload.len(),
@@ -1016,15 +1116,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
         if is_cluster_ns {
             let mut nonces = self.ns_cluster_nonces.lock();
-            if nonces.len() >= 4096 {
-                nonces.retain(|_, exp| *exp > now_ms);
-            }
-            if nonces.get(&nonce).is_some_and(|&exp| exp > now_ms) {
-                return Err(ZulufsError::PermissionDenied(format!(
-                    "{op:?} rejected replayed ClusterNode auth nonce"
-                )));
-            }
-            nonces.insert(nonce, exp_wall);
+            nonces.check_and_insert(op, nonce, exp_wall, now_ms, std::time::Instant::now())?;
         }
         let auth_nonce = (!is_raft && !is_cluster_ns).then_some((scope, nonce, exp_wall));
         let peer_resp_seal = is_raft.then_some((self.auth.node_secret, self.node_id, nonce));
@@ -1745,4 +1837,98 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
 /// Convenience helper returning the default M2 single-shard `HomeShardId(0)`.
 pub const fn default_home_shard() -> HomeShardId {
     HomeShardId(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ns_cluster_nonce_cache_bounds_memory_evicts_expired_and_handles_clock_rollback() {
+        let t0 = std::time::Instant::now();
+        let now_wall = 1_000_000u64;
+        let exp_wall = now_wall
+            + DEFAULT_AUTH_MAX_SKEW_MS
+            + crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS;
+        let mut cache = NsClusterNonceCache::new(4);
+
+        // 1. Zero nonce rejected.
+        let err_zero =
+            cache.check_and_insert(RpcOpCode::NsGetShardLoad, [0u8; 16], exp_wall, now_wall, t0);
+        assert!(matches!(err_zero, Err(ZulufsError::PermissionDenied(_))));
+
+        // 2. Duplicate nonce rejected.
+        let n1 = [1u8; 16];
+        cache
+            .check_and_insert(RpcOpCode::NsGetShardLoad, n1, exp_wall, now_wall, t0)
+            .unwrap();
+        let err_dup = cache.check_and_insert(RpcOpCode::NsGetShardLoad, n1, exp_wall, now_wall, t0);
+        assert!(matches!(err_dup, Err(ZulufsError::PermissionDenied(_))));
+
+        // 3. Fill cache to cap=4; 5th distinct nonce returns Busy while replays remain denied.
+        let n2 = [2u8; 16];
+        let n3 = [3u8; 16];
+        let n4 = [4u8; 16];
+        let n5 = [5u8; 16];
+        cache
+            .check_and_insert(RpcOpCode::NsGetShardLoad, n2, exp_wall, now_wall, t0)
+            .unwrap();
+        cache
+            .check_and_insert(RpcOpCode::NsGetShardLoad, n3, exp_wall, now_wall, t0)
+            .unwrap();
+        cache
+            .check_and_insert(RpcOpCode::NsGetShardLoad, n4, exp_wall, now_wall, t0)
+            .unwrap();
+        assert_eq!(cache.nonces.len(), 4);
+        let err_full =
+            cache.check_and_insert(RpcOpCode::NsGetShardLoad, n5, exp_wall, now_wall, t0);
+        assert!(matches!(err_full, Err(ZulufsError::Busy(_))));
+        let err_replay_full =
+            cache.check_and_insert(RpcOpCode::NsGetShardLoad, n2, exp_wall, now_wall, t0);
+        assert!(matches!(
+            err_replay_full,
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+
+        // 4. Backward wall-clock jump defers entries without dropping them or looping infinitely.
+        let t_mono_past_exp = t0 + std::time::Duration::from_secs(360);
+        let wall_before_exp = exp_wall - 1;
+        let err_rollback = cache.check_and_insert(
+            RpcOpCode::NsGetShardLoad,
+            n5,
+            exp_wall + 60_000,
+            wall_before_exp,
+            t_mono_past_exp,
+        );
+        assert!(matches!(err_rollback, Err(ZulufsError::Busy(_))));
+        assert_eq!(cache.nonces.len(), 4);
+        assert_eq!(cache.by_mono_expiry.len(), 4);
+        let err_replay_deferred = cache.check_and_insert(
+            RpcOpCode::NsGetShardLoad,
+            n1,
+            exp_wall + 60_000,
+            wall_before_exp,
+            t_mono_past_exp,
+        );
+        assert!(matches!(
+            err_replay_deferred,
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+
+        // 5. True wall + monotonic expiry reclaims expired entries and admits a fresh nonce.
+        let t_mono_expired = t0 + std::time::Duration::from_secs(370);
+        let wall_expired = exp_wall + 1;
+        cache
+            .check_and_insert(
+                RpcOpCode::NsGetShardLoad,
+                n5,
+                wall_expired + DEFAULT_AUTH_MAX_SKEW_MS,
+                wall_expired,
+                t_mono_expired,
+            )
+            .unwrap();
+        assert_eq!(cache.nonces.len(), 1);
+        assert!(cache.nonces.len() <= cache.cap);
+        assert_eq!(cache.by_mono_expiry.len(), 1);
+    }
 }

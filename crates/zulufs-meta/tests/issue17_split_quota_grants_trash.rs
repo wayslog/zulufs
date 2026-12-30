@@ -29712,3 +29712,354 @@ async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regressi
     raw_tcp.shutdown();
     srv.shutdown().await;
 }
+
+/// Cycle 15 regression test:
+/// 1. Remaining 4 internal-only shard-to-shard Namespace RPCs (`NsVerifyWriterHandle`,
+///    `NsGetDirOwnerMode`, `NsGetShardLoad`, `NsProbeRenameSrcState`) reject unauthenticated
+///    requests with `PermissionDenied`.
+/// 2. `NsInstallPartitionEntries` enforces the `1 MiB` `MAX_CONTROL_AUTH_FRAME_BYTES` pre-auth
+///    frame cap (`InvalidArgument`).
+/// 3. During overflow hardlink trash scan checkpointing, a transient `NsListQuotaTrash` RPC
+///    failure on Shard 1 does NOT advance Shard 1's `wave_start_cursors` past unscanned earlier
+///    evictable Trash Entries when Shard 0 overflows `checkpoint_hardlink_cap`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle15_internal_ns_auth_frame_cap_and_overflow_wave_transient_rpc_failure() {
+    use bytes::Bytes;
+    use std::sync::atomic::AtomicUsize;
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, CloseFileReq, CreateReq, GetDirQuotaReq, LinkReq, MkdirReq,
+        PlacementRegisterShardReq, PreShardDirReq, RpcOpCode, SetDirQuotaReq, TruncateReq,
+        UnlinkReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
+    };
+    use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
+
+    // -------------------------------------------------------------------------
+    // Part A: Remaining 4 internal-only NS RPCs & 1 MiB NsInstallPartitionEntries cap.
+    // -------------------------------------------------------------------------
+    let srv_auth = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let ep_auth = srv_auth.endpoint().clone();
+    let raw_tcp = TcpTransport::new();
+
+    for op in [
+        RpcOpCode::NsVerifyWriterHandle,
+        RpcOpCode::NsGetDirOwnerMode,
+        RpcOpCode::NsGetShardLoad,
+        RpcOpCode::NsProbeRenameSrcState,
+    ] {
+        let hdr = WireFrameHeader::new(
+            op as u16,
+            0,
+            raw_tcp.next_request_id(),
+            ChainEpoch(0),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_target_shard(HomeShardId(0));
+        let err = raw_tcp
+            .call_rpc_frame(&ep_auth, hdr, Bytes::new(), Duration::from_secs(5))
+            .await
+            .expect_err("unauthenticated internal NS RPC must be rejected");
+        assert!(
+            matches!(err, ZulufsError::PermissionDenied(_)),
+            "expected PermissionDenied for {op:?}, got {err:?}"
+        );
+    }
+
+    let oversized = Bytes::from(vec![0u8; 1024 * 1024 + 128]);
+    let hdr_big = WireFrameHeader::new(
+        RpcOpCode::NsInstallPartitionEntries as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE | WIRE_FLAG_MUTATING,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        oversized.len() as u32,
+        0,
+    )
+    .with_target_shard(HomeShardId(0));
+    let err_big = raw_tcp
+        .call_rpc_frame(&ep_auth, hdr_big, oversized, Duration::from_secs(5))
+        .await
+        .expect_err("oversized NsInstallPartitionEntries frame must be rejected pre-auth");
+    assert!(
+        matches!(err_big, ZulufsError::InvalidArgument(_)),
+        "expected InvalidArgument for >1 MiB NsInstallPartitionEntries, got {err_big:?}"
+    );
+
+    raw_tcp.shutdown();
+    srv_auth.shutdown().await;
+
+    // -------------------------------------------------------------------------
+    // Part B: Overflow hardlink wave scan recovery after transient NsListQuotaTrash failure.
+    // -------------------------------------------------------------------------
+    struct FailFirstListQuotaTrashProxy {
+        fwd_tcp: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        fail_remaining: AtomicUsize,
+        failed_calls: AtomicUsize,
+        forwarded_calls: AtomicUsize,
+    }
+    impl RpcHandler for FailFirstListQuotaTrashProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsListQuotaTrash as u16 {
+                    let should_fail = loop {
+                        let cur = self.fail_remaining.load(Ordering::SeqCst);
+                        if cur == 0 {
+                            break false;
+                        }
+                        if self
+                            .fail_remaining
+                            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            break true;
+                        }
+                    };
+                    if should_fail {
+                        self.failed_calls.fetch_add(1, Ordering::SeqCst);
+                        return Err(ZulufsError::Busy(
+                            "injected transient NsListQuotaTrash failure".into(),
+                        ));
+                    }
+                    self.forwarded_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 60_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let proxy_tcp = Arc::new(TcpTransport::new());
+    let proxy = Arc::new(FailFirstListQuotaTrashProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv.endpoint().clone(),
+        fail_remaining: AtomicUsize::new(0),
+        failed_calls: AtomicUsize::new(0),
+        forwarded_calls: AtomicUsize::new(0),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let qfail = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c15_qfail".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qfail,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qfail,
+        max_bytes: 60_000,
+        max_inodes: 1_000,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // 1. Create and unlink single-link file e1 (40 KiB) on Shard 1 FIRST so its trash key
+    //    is strictly earlier than Shard 0's non-evictable hardlinks.
+    let e1_name = find_name_for_half("c15_s1_evict", true, 0);
+    let e1 = s1
+        .create(CreateReq {
+            parent: qfail,
+            name: e1_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1501,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: e1.inode_id,
+        session_id: 1501,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: e1.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.truncate(TruncateReq {
+        inode_id: e1.inode_id,
+        new_size: 40_000,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: qfail,
+        name: e1_name,
+    })
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 2. Create 2 non-evictable hard-linked files on Shard 0 inside qfail so Shard 0 overflows
+    //    checkpoint_hardlink_cap = 1 with ov_key strictly greater than e1's trash key.
+    let live_hold_name = find_name_for_half("c15_live_hold", false, 0);
+    let live_hold = s0
+        .mkdir(MkdirReq {
+            parent: qfail,
+            name: live_hold_name,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    for idx in 0..2usize {
+        let name = find_name_for_half("c15_hl", false, idx as u32);
+        let f = s0
+            .create(CreateReq {
+                parent: qfail,
+                name: name.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 1502,
+                handle_id: idx as u64 + 1,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        s0.close_file(CloseFileReq {
+            inode_id: f.inode_id,
+            session_id: 1502,
+            handle_id: idx as u64 + 1,
+            write: true,
+            final_size: None,
+            observed_truncate_seq: f.truncate_seq,
+        })
+        .await
+        .unwrap();
+        s0.truncate(TruncateReq {
+            inode_id: f.inode_id,
+            new_size: 1_000,
+        })
+        .await
+        .unwrap();
+        s0.link(LinkReq {
+            inode_id: f.inode_id,
+            new_parent: live_hold,
+            new_name: format!("keep_{idx}"),
+        })
+        .await
+        .unwrap();
+        s0.unlink(UnlinkReq {
+            parent: qfail,
+            name,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // 3. Arm proxy to fail the first 2 NsListQuotaTrash calls (both try_idx=0 and try_idx=1),
+    //    so Shard 1 stream marks `failed = true` in wave 1 while Shard 0 overflows cap=1.
+    let trig_name = find_name_for_half("c15_trigger", false, 0);
+    let trig = s0
+        .create(CreateReq {
+            parent: qfail,
+            name: trig_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1503,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: trig.inode_id,
+        session_id: 1503,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: trig.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    s0.set_quota_trash_scan_item_budget(4);
+    s0.set_quota_trash_checkpoint_hardlink_cap_for_test(1);
+    proxy.fail_remaining.store(2, Ordering::SeqCst);
+
+    s0.truncate(TruncateReq {
+        inode_id: trig.inode_id,
+        new_size: 40_000,
+    })
+    .await
+    .expect("overflow wave scan must preserve failed Shard 1 cursor and evict e1 upon recovery");
+
+    assert_eq!(
+        proxy.failed_calls.load(Ordering::SeqCst),
+        2,
+        "expected both retry attempts on Shard 1 NsListQuotaTrash to fail in wave 1"
+    );
+    assert!(
+        proxy.forwarded_calls.load(Ordering::SeqCst) >= 1,
+        "expected Shard 1 NsListQuotaTrash to recover in a subsequent wave"
+    );
+    let s1_trash = s1.list_trash().await.unwrap().items;
+    assert!(
+        !s1_trash.iter().any(|t| t.inode_id == e1.inode_id),
+        "Shard 1 single-link trash entry e1 must have been evicted instead of skipped"
+    );
+    let q_after = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qfail })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_after.used_bytes, 42_000);
+
+    proxy_tcp.shutdown();
+    srv.shutdown().await;
+}

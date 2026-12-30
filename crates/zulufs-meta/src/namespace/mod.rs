@@ -7518,6 +7518,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             cursor: Option<(u64, u64)>,
             consumed_cursor: Option<(u64, u64)>,
             exhausted: bool,
+            failed: bool,
         }
         let mut streams: Vec<ShardTrashStream> = all_shards
             .into_iter()
@@ -7529,6 +7530,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     cursor: saved_cursor,
                     consumed_cursor: saved_cursor,
                     exhausted: false,
+                    failed: false,
                 }
             })
             .collect();
@@ -7711,6 +7713,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             }
                             None => {
                                 st.exhausted = true;
+                                st.failed = true;
                             }
                         }
                     }
@@ -7853,9 +7856,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             HashMap::new();
                         for st in &streams {
                             let rewound = Self::wave_cursor_before_global_key(st.shard, ov_key);
-                            let eff = match (rewound, wave_start_cursors.get(&st.shard).copied()) {
-                                (Some(r), Some(w)) => Some(r.max(w)),
-                                (Some(r), None) => Some(r),
+                            let bound = if st.failed {
+                                // Transient RPC failure before true EOF: never advance past `consumed_cursor`
+                                // (so unscanned entries `< ov_key` are not skipped) and still cap at `rewound`
+                                // (so overflow hardlinks `>= ov_key` remain covered if this shard scanned past `ov_key`).
+                                match (rewound, st.consumed_cursor) {
+                                    (Some(r), Some(c)) => Some(r.min(c)),
+                                    _ => None,
+                                }
+                            } else {
+                                rewound
+                            };
+                            let eff = match (bound, wave_start_cursors.get(&st.shard).copied()) {
+                                (Some(b), Some(w)) => Some(b.max(w)),
+                                (Some(b), None) => Some(b),
                                 (None, w) => w,
                             };
                             if let Some(c) = eff {
