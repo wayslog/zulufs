@@ -180,6 +180,14 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// Per-quota-root resumable scan checkpoints so non-evictable hardlink prefixes never starve
     /// younger evictable Trash Entries across bounded scan passes (`PRRT_kwDOWc4Yj87KaBO3`).
     quota_trash_scan_checkpoints: Mutex<HashMap<InodeId, QuotaTrashScanCheckpoint>>,
+    /// Resumable `(leader_term, Option<(expires_at_ms, op_id)>)` cursor for bounded
+    /// `reconcile_unresolved_trash_quota_roots` passes, guarded by an async mutex so concurrent
+    /// `list_quota_trash` and background sweep calls advance monotonically without racing or
+    /// regressing the cursor (`PRRT_kwDOWc4Yj87KjD_b`).
+    unresolved_trash_reconcile_cursor: tokio::sync::Mutex<(u64, Option<TrashCursorKey>)>,
+    /// Per-pass inspection budget for `reconcile_unresolved_trash_quota_roots`
+    /// (`DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET`).
+    unresolved_trash_inspect_budget: AtomicUsize,
     /// Cluster-internal HMAC secret used to authenticate shard-to-shard Namespace RPCs (`ADR-0015`).
     node_secret: [u8; 32],
 }
@@ -225,6 +233,9 @@ struct QuotaTrashScanCheckpoint {
 const DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS: usize = 8_192;
 const MAX_CHECKPOINT_HARDLINK_INODES: usize = 65_536;
 const QUOTA_TRASH_SCAN_CHECKPOINT_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET: usize = 4_096;
+const UNRESOLVED_TRASH_RECONCILE_DEADLINE: Duration = Duration::from_millis(500);
+const UNRESOLVED_TRASH_RPC_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrashReclaimOutcome {
@@ -294,6 +305,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
             quota_trash_checkpoint_hardlink_cap: AtomicUsize::new(MAX_CHECKPOINT_HARDLINK_INODES),
             quota_trash_scan_checkpoints: Mutex::new(HashMap::new()),
+            unresolved_trash_reconcile_cursor: tokio::sync::Mutex::new((0, None)),
+            unresolved_trash_inspect_budget: AtomicUsize::new(
+                DEFAULT_UNRESOLVED_TRASH_INSPECT_BUDGET,
+            ),
             node_secret,
         })
     }
@@ -308,6 +323,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     pub fn set_quota_trash_checkpoint_hardlink_cap_for_test(&self, cap: usize) {
         self.quota_trash_checkpoint_hardlink_cap
             .store(cap.max(1), Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn set_unresolved_trash_inspect_budget_for_test(&self, max_inspect: usize) {
+        self.unresolved_trash_inspect_budget
+            .store(max_inspect.max(1), Ordering::Relaxed);
     }
 
     fn prev_trash_cursor_key(k: TrashCursorKey) -> Option<TrashCursorKey> {
@@ -7404,107 +7425,155 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if !self.is_leader() || max_items == 0 {
             return;
         }
+        if self.fsm.unresolved_trash_entries_after(None, 1).is_empty() {
+            if let Ok(mut guard) = self.unresolved_trash_reconcile_cursor.try_lock() {
+                *guard = (0, None);
+            }
+            return;
+        }
+        let deadline = Instant::now() + UNRESOLVED_TRASH_RECONCILE_DEADLINE;
+        let Ok(mut cursor_guard) = tokio::time::timeout(
+            UNRESOLVED_TRASH_RECONCILE_DEADLINE,
+            self.unresolved_trash_reconcile_cursor.lock(),
+        )
+        .await
+        else {
+            return;
+        };
+        if !self.is_leader() {
+            *cursor_guard = (0, None);
+            return;
+        }
         let self_shard = self.fsm.config().home_shard;
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let cur_term = self.raft.metrics().borrow().current_term;
+        let start_cursor = if cursor_guard.0 == cur_term {
+            cursor_guard.1
+        } else {
+            None
+        };
+        let max_inspect = self
+            .unresolved_trash_inspect_budget
+            .load(Ordering::Relaxed)
+            .max(1);
         let mut unreachable_shards = HashSet::new();
-        let mut cursor: Option<(u64, u64)> = None;
+        let mut cursor = start_cursor;
+        let mut wrapped = false;
         let mut reconciled = 0usize;
         let mut inspected = 0usize;
         let mut lost_leadership = false;
-        while reconciled < max_items && inspected < 4096 && !lost_leadership {
+        let mut stopped_early = false;
+        let mut done_ring = false;
+        while reconciled < max_items
+            && inspected < max_inspect
+            && !lost_leadership
+            && !stopped_early
+            && !done_ring
+        {
             if deadline.checked_duration_since(Instant::now()).is_none() {
                 break;
             }
             let page = self.fsm.unresolved_trash_entries_after(cursor, 128);
             if page.is_empty() {
+                if !wrapped && start_cursor.is_some() {
+                    wrapped = true;
+                    cursor = None;
+                    *cursor_guard = (cur_term, None);
+                    continue;
+                }
+                *cursor_guard = (cur_term, None);
                 break;
             }
             let fetched_len = page.len();
             for (exp_ms, op_id) in page {
-                cursor = Some((exp_ms, op_id));
-                if reconciled >= max_items || inspected >= 4096 {
+                // Check wraparound, budget, and deadline strictly before advancing `cursor`
+                // so uninspected entries are never skipped across passes.
+                if wrapped && start_cursor.is_some_and(|sc| (exp_ms, op_id) > sc) {
+                    done_ring = true;
+                    *cursor_guard = (cur_term, None);
+                    break;
+                }
+                if reconciled >= max_items || inspected >= max_inspect {
+                    stopped_early = true;
                     break;
                 }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    stopped_early = true;
                     break;
                 };
-                inspected += 1;
-                let raw = match self
+                let resolved = match self
                     .kv
                     .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
                     .await
                 {
-                    Ok(Some(raw)) => raw,
                     Ok(None) => {
                         // Record was already purged or restored; clear the stale unresolved marker.
-                        match self
-                            .propose_internal(NamespaceCmd::ReconcileTrashQuotaRoot {
-                                op_id,
-                                quota_root_ino: None,
-                                quota_bytes: 0,
-                            })
-                            .await
-                        {
-                            Ok(_) => reconciled += 1,
-                            Err(e) if self.is_local_not_leader(&e) => {
-                                lost_leadership = true;
-                                break;
+                        Some((None, 0))
+                    }
+                    Ok(Some(raw)) => match schema::decode_persisted_trash_record(&raw) {
+                        Ok(rec) => {
+                            let home_shard = rec.inode_id.home_shard();
+                            if home_shard == self_shard {
+                                match self
+                                    .fsm
+                                    .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+                                    .await
+                                {
+                                    Ok(Some(attr)) => {
+                                        match m5_enterprise::effective_inode_quota_bytes(
+                                            self.kv.as_ref(),
+                                            self.cfs,
+                                            &attr,
+                                        )
+                                        .await
+                                        {
+                                            Ok(qbytes) => Some((attr.quota_root_ino, qbytes)),
+                                            Err(_) => None,
+                                        }
+                                    }
+                                    Ok(None) => Some((None, 0)),
+                                    Err(_) => None,
+                                }
+                            } else if unreachable_shards.contains(&home_shard) {
+                                None
+                            } else {
+                                let rpc_budget = remaining.min(UNRESOLVED_TRASH_RPC_TIMEOUT);
+                                match tokio::time::timeout(
+                                    rpc_budget,
+                                    self.fetch_remote_inode_quota_usage(rec.inode_id),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(usage)) => Some((
+                                        usage.quota_root_ino,
+                                        usage
+                                            .total_quota_bytes()
+                                            .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
+                                    )),
+                                    Ok(Err(ZulufsError::EntryNotFound(ref msg)))
+                                        if !Self::is_shard_routing_not_found(msg) =>
+                                    {
+                                        Some((None, 0))
+                                    }
+                                    Ok(Err(_)) => {
+                                        unreachable_shards.insert(home_shard);
+                                        None
+                                    }
+                                    Err(_) => {
+                                        // Do not mark shard unreachable or advance cursor when the
+                                        // pass deadline truncated this RPC below the full timeout.
+                                        if rpc_budget < UNRESOLVED_TRASH_RPC_TIMEOUT {
+                                            stopped_early = true;
+                                            break;
+                                        }
+                                        unreachable_shards.insert(home_shard);
+                                        None
+                                    }
+                                }
                             }
-                            Err(_) => {}
                         }
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                let Ok(rec) = schema::decode_persisted_trash_record(&raw) else {
-                    continue;
-                };
-                let home_shard = rec.inode_id.home_shard();
-                let resolved = if home_shard == self_shard {
-                    match self
-                        .fsm
-                        .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
-                        .await
-                    {
-                        Ok(Some(attr)) => match m5_enterprise::effective_inode_quota_bytes(
-                            self.kv.as_ref(),
-                            self.cfs,
-                            &attr,
-                        )
-                        .await
-                        {
-                            Ok(qbytes) => Some((attr.quota_root_ino, qbytes)),
-                            Err(_) => None,
-                        },
-                        Ok(None) => Some((None, 0)),
                         Err(_) => None,
-                    }
-                } else if unreachable_shards.contains(&home_shard) {
-                    None
-                } else {
-                    let rpc_budget = remaining.min(Duration::from_millis(250));
-                    match tokio::time::timeout(
-                        rpc_budget,
-                        self.fetch_remote_inode_quota_usage(rec.inode_id),
-                    )
-                    .await
-                    {
-                        Ok(Ok(usage)) => Some((
-                            usage.quota_root_ino,
-                            usage
-                                .total_quota_bytes()
-                                .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
-                        )),
-                        Ok(Err(ZulufsError::EntryNotFound(ref msg)))
-                            if !Self::is_shard_routing_not_found(msg) =>
-                        {
-                            Some((None, 0))
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            unreachable_shards.insert(home_shard);
-                            None
-                        }
-                    }
+                    },
+                    Err(_) => None,
                 };
                 if let Some((quota_root_ino, quota_bytes)) = resolved {
                     match self
@@ -7523,10 +7592,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         Err(_) => {}
                     }
                 }
+                inspected += 1;
+                cursor = Some((exp_ms, op_id));
+                *cursor_guard = (cur_term, cursor);
             }
-            if fetched_len < 128 {
+            if lost_leadership || stopped_early || done_ring {
                 break;
             }
+            if fetched_len < 128 {
+                if !wrapped && start_cursor.is_some() {
+                    wrapped = true;
+                    cursor = None;
+                    *cursor_guard = (cur_term, None);
+                    continue;
+                }
+                *cursor_guard = (cur_term, None);
+                break;
+            }
+        }
+        if lost_leadership {
+            *cursor_guard = (0, None);
         }
     }
 

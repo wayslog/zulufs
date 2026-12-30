@@ -32283,3 +32283,364 @@ async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_
 
     srv.shutdown().await;
 }
+
+/// Cycle 20 (`PRRT_kwDOWc4Yj87KjD_b`): When the oldest unresolved `b"HU/"` Trash Entries exceed
+/// `unresolved_trash_inspect_budget` and belong to an unavailable inode-home shard (Shard 2),
+/// subsequent bounded passes must resume monotonically past that prefix so younger entries homed
+/// on a healthy shard (Shard 0) are reconciled and evictable even while Shard 2 remains offline,
+/// then wrap around and reconcile the older Shard 2 entries once Shard 2 recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle20_unresolved_trash_reconcile_resumes_cursor_and_wraps_without_starving_healthy_shards()
+ {
+    use zulufs_common::{
+        CreateReq, HomeShardId, InodeId, ListQuotaTrashReq, MkdirReq, PlacementRegisterShardReq,
+        PreShardDirReq, RenameReq, SetDirQuotaReq, UnlinkReq,
+    };
+    use zulufs_meta::namespace::types::encode_u64_key3;
+
+    let srv = start_manual_sweep_meta(&[0, 1, 2], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let s2 = srv.namespace_shard(HomeShardId(2)).unwrap();
+    s1.set_unresolved_trash_inspect_budget_for_test(4);
+
+    let q_a = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c20_qa".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_a,
+        max_bytes: 8_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let q_c = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c20_qc".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_c,
+        max_bytes: 200_000,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let sub_s2 = s0
+        .mkdir(MkdirReq {
+            parent: q_c,
+            name: "sub_s2".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sub_s2,
+        shard_ids: vec![HomeShardId(2)],
+    })
+    .await
+    .unwrap();
+
+    let sub_s1_c = s0
+        .mkdir(MkdirReq {
+            parent: q_c,
+            name: "sub_s1_c".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sub_s1_c,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    let sub_s1_a = s0
+        .mkdir(MkdirReq {
+            parent: q_a,
+            name: "sub_s1_a".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: sub_s1_a,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    let mut s2_files = Vec::with_capacity(9);
+    for i in 0..9u64 {
+        let name = format!("c20_s2_{i}");
+        let attr = routed_create_and_write_bytes(&srv, sub_s2, &name, 1_000, 2000, i + 1)
+            .await
+            .unwrap();
+        assert_eq!(attr.inode_id.home_shard(), HomeShardId(2));
+        assert_eq!(attr.quota_root_ino, Some(q_c));
+        s1.rename(RenameReq {
+            src_parent: sub_s2,
+            src_name: name.clone(),
+            dst_parent: sub_s1_c,
+            dst_name: name.clone(),
+        })
+        .await
+        .unwrap();
+        s2_files.push((name, attr.inode_id));
+    }
+
+    let s0_name = "c20_s0_healthy";
+    let f_s0 = routed_create_and_write_bytes(&srv, q_a, s0_name, 6_000, 2001, 1)
+        .await
+        .unwrap();
+    assert_eq!(f_s0.inode_id.home_shard(), HomeShardId(0));
+    assert_eq!(f_s0.quota_root_ino, Some(q_a));
+    s1.rename(RenameReq {
+        src_parent: q_a,
+        src_name: s0_name.into(),
+        dst_parent: sub_s1_a,
+        dst_name: s0_name.into(),
+    })
+    .await
+    .unwrap();
+
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s2.run_outbox_delivery_pass().await.unwrap();
+
+    let orig_ep = srv.endpoint().as_str().to_owned();
+    // Break Shard 2 route and unlink all 9 Shard 2-homed files on Shard 1.
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(2),
+            endpoints: vec!["127.0.0.1:1".to_owned()],
+        })
+        .await
+        .unwrap();
+    for (name, _) in &s2_files {
+        s1.unlink(UnlinkReq {
+            parent: sub_s1_c,
+            name: name.clone(),
+        })
+        .await
+        .expect("unlink with unreachable Shard 2 must record unresolved b\"HU/\"");
+    }
+
+    // Ensure `f_s0` gets a strictly larger `expires_at_ms` than all 9 Shard 2 entries.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec!["127.0.0.1:1".to_owned()],
+        })
+        .await
+        .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: sub_s1_a,
+        name: s0_name.into(),
+    })
+    .await
+    .expect("unlink with temporarily unreachable Shard 0 must record unresolved b\"HU/\"");
+    // Restore healthy Shard 0 while keeping Shard 2 offline.
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![orig_ep.clone()],
+        })
+        .await
+        .unwrap();
+
+    let trash_s1 = s1.list_trash().await.unwrap().items;
+    let s2_op_ids: Vec<u64> = s2_files
+        .iter()
+        .map(|(_, ino)| {
+            trash_s1
+                .iter()
+                .find(|r| r.inode_id == *ino)
+                .expect("Shard 2 file must be in Shard 1 trash")
+                .op_id
+        })
+        .collect();
+    let s0_op_id = trash_s1
+        .iter()
+        .find(|r| r.inode_id == f_s0.inode_id)
+        .expect("Shard 0 file must be in Shard 1 trash")
+        .op_id;
+    for &op_id in s2_op_ids.iter().chain(std::iter::once(&s0_op_id)) {
+        assert!(
+            s1.kv()
+                .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", op_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "unresolved marker b\"HU/{op_id}\" must exist before reconciliation"
+        );
+    }
+
+    // Pass 1 inspects entries #1..#4 (all offline Shard 2).
+    let p1 = s1
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_a,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    assert!(p1.is_empty(), "pass 1 should stop after inspecting #1..#4");
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", s0_op_id))
+            .await
+            .unwrap()
+            .is_some(),
+        "f_s0 must remain unresolved after pass 1"
+    );
+
+    // Pass 2 inspects entries #5..#8 (all offline Shard 2).
+    let p2 = s1
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_a,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    assert!(p2.is_empty(), "pass 2 should stop after inspecting #5..#8");
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", s0_op_id))
+            .await
+            .unwrap()
+            .is_some(),
+        "f_s0 must remain unresolved after pass 2"
+    );
+
+    // Pass 3 resumes at #9 and reconciles healthy Shard 0 entry #10 while Shard 2 is still offline.
+    let p3 = s1
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_a,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(
+        p3.len(),
+        1,
+        "pass 3 must advance past offline Shard 2 prefix and reconcile f_s0"
+    );
+    assert_eq!(p3[0].inode_id, f_s0.inode_id);
+    assert_eq!(p3[0].quota_bytes, 6_000);
+    assert!(
+        s1.kv()
+            .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", s0_op_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "b\"HU/{s0_op_id}\" must be cleared once reconciled"
+    );
+    for &op_id in &s2_op_ids {
+        assert!(
+            s1.kv()
+                .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", op_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "offline Shard 2 entry b\"HU/{op_id}\" must stay unresolved while Shard 2 is down"
+        );
+    }
+
+    // End-to-end EDQUOT reclaim on q_a while Shard 2 is still broken.
+    let _rep = s0
+        .create(CreateReq {
+            parent: q_a,
+            name: "c20_reclaim_s0".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2002,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(6_000),
+            alloc_view_id: 1,
+        })
+        .await
+        .expect(
+            "q_a create must evict newly reconciled f_s0 from Shard 1 even while Shard 2 is down",
+        );
+
+    // Restore Shard 2 and verify wraparound reconciliation clears all 9 older entries.
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(2),
+            endpoints: vec![orig_ep],
+        })
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let _ = s1.sweep_expired_freezes_and_trash().await.unwrap();
+    }
+    for &op_id in &s2_op_ids {
+        assert!(
+            s1.kv()
+                .get(s1.cfs().state_cf, &encode_u64_key3(b"HU/", op_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "b\"HU/{op_id}\" must be cleared after Shard 2 recovers and cursor wraps around"
+        );
+    }
+    let qc_items = s1
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_c,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(qc_items.len(), 9);
+    for (_, ino) in &s2_files {
+        let item = qc_items
+            .iter()
+            .find(|it| it.inode_id == *ino)
+            .expect("reconciled Shard 2 entry must be indexed under q_c");
+        assert_eq!(item.quota_bytes, 1_000);
+    }
+
+    srv.shutdown().await;
+}
