@@ -192,6 +192,9 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     hardlink_verify_max_pages: AtomicUsize,
     /// Per-page item limit for `resolve_and_verify_hardlink_group` (`MAX_QUOTA_TRASH_PAGE_LIMIT`).
     hardlink_verify_page_limit: AtomicUsize,
+    /// Per-quota-root memory cap on accumulated verified links before spilling to per-shard counts
+    /// and cursors (`MAX_CHECKPOINT_VERIFY_LINKS`).
+    hardlink_verify_link_cap: AtomicUsize,
     /// Cluster-internal HMAC secret used to authenticate shard-to-shard Namespace RPCs (`ADR-0015`).
     node_secret: [u8; 32],
 }
@@ -204,7 +207,70 @@ struct HardlinkVerifyProgress {
     completed_shards: HashSet<zulufs_common::HomeShardId>,
     shard_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey>,
     verified_ranges: TrashShardRangeMap,
+    shard_verified_counts: HashMap<zulufs_common::HomeShardId, usize>,
+    oldest_verified_key: Option<(u64, u16, u64)>,
+    links_spilled: bool,
     accumulated_links: HashMap<u64, zulufs_common::QuotaTrashSummary>,
+}
+
+impl HardlinkVerifyProgress {
+    fn spill_accumulated_links(&mut self) {
+        if !self.links_spilled {
+            self.links_spilled = true;
+            for item in self.accumulated_links.drain().map(|(_, v)| v) {
+                *self
+                    .shard_verified_counts
+                    .entry(item.trash_shard)
+                    .or_insert(0) += 1;
+                let k = (item.expires_at_ms, item.trash_shard.0, item.op_id);
+                self.oldest_verified_key =
+                    Some(self.oldest_verified_key.map_or(k, |cur| cur.min(k)));
+            }
+        } else {
+            self.accumulated_links.clear();
+        }
+    }
+
+    fn record_verified_link(&mut self, item: zulufs_common::QuotaTrashSummary, link_cap: usize) {
+        if self.links_spilled {
+            *self
+                .shard_verified_counts
+                .entry(item.trash_shard)
+                .or_insert(0) += 1;
+            let k = (item.expires_at_ms, item.trash_shard.0, item.op_id);
+            self.oldest_verified_key = Some(self.oldest_verified_key.map_or(k, |cur| cur.min(k)));
+        } else {
+            self.accumulated_links.insert(item.op_id, item);
+            if self.accumulated_links.len() > link_cap {
+                self.spill_accumulated_links();
+            }
+        }
+    }
+
+    fn verified_count(&self) -> usize {
+        if self.links_spilled {
+            self.shard_verified_counts.values().copied().sum()
+        } else {
+            self.accumulated_links.len()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct HardlinkPurgeProgress {
+    completed_shards: HashSet<zulufs_common::HomeShardId>,
+    shard_cursors: HashMap<zulufs_common::HomeShardId, TrashCursorKey>,
+    shard_ranges: TrashShardRangeMap,
+}
+
+enum SpilledPurgeStep {
+    Finished {
+        purged_any: bool,
+    },
+    Partial {
+        purged_any: bool,
+        made_progress: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -215,6 +281,7 @@ struct PendingHardlinkGroup {
     inline_links: Option<Vec<zulufs_common::QuotaTrashSummary>>,
     loaded_from_checkpoint: bool,
     verify_progress: Option<HardlinkVerifyProgress>,
+    purge_progress: Option<HardlinkPurgeProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,10 +291,14 @@ enum InodeQuotaMeta {
     TransientErr,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum VerifiedHardlinkGroup {
     Ready {
         links: Vec<zulufs_common::QuotaTrashSummary>,
         size: u64,
+    },
+    ReadyRange {
+        shard_ranges: TrashShardRangeMap,
     },
     NotReady(Option<PendingHardlinkGroup>),
     DropInode,
@@ -329,6 +400,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             ),
             hardlink_verify_max_pages: AtomicUsize::new(DEFAULT_HARDLINK_VERIFY_MAX_PAGES),
             hardlink_verify_page_limit: AtomicUsize::new(zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT),
+            hardlink_verify_link_cap: AtomicUsize::new(MAX_CHECKPOINT_VERIFY_LINKS),
             node_secret,
         })
     }
@@ -359,6 +431,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             page_limit.clamp(1, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT),
             Ordering::Relaxed,
         );
+    }
+
+    #[doc(hidden)]
+    pub fn set_hardlink_verify_link_cap_for_test(&self, cap: usize) {
+        self.hardlink_verify_link_cap
+            .store(cap.max(1), Ordering::Relaxed);
     }
 
     fn prev_trash_cursor_key(k: TrashCursorKey) -> Option<TrashCursorKey> {
@@ -6895,16 +6973,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         if need_trash_b == 0 && need_trash_i == 0 {
                             break;
                         }
-                        match self
-                            .reclaim_quota_pressure_trash_locked(
-                                req.quota_root_ino,
-                                need_trash_b,
-                                need_trash_i,
-                                req.min_bytes,
-                                req.min_inodes,
-                                Some((req.requester_shard, requester_floor.0, requester_floor.1)),
-                            )
-                            .await?
+                        match Box::pin(self.reclaim_quota_pressure_trash_locked(
+                            req.quota_root_ino,
+                            need_trash_b,
+                            need_trash_i,
+                            req.min_bytes,
+                            req.min_inodes,
+                            Some((req.requester_shard, requester_floor.0, requester_floor.1)),
+                        ))
+                        .await?
                         {
                             TrashReclaimOutcome::Satisfied | TrashReclaimOutcome::Exhausted => {
                                 break;
@@ -7046,16 +7123,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if still_def_b == 0 && still_def_i == 0 {
                 return Ok(true);
             }
-            let outcome = self
-                .reclaim_quota_pressure_trash_locked(
-                    qroot,
-                    still_def_b,
-                    still_def_i,
-                    op_need_bytes,
-                    op_need_inodes,
-                    None,
-                )
-                .await?;
+            let outcome = Box::pin(self.reclaim_quota_pressure_trash_locked(
+                qroot,
+                still_def_b,
+                still_def_i,
+                op_need_bytes,
+                op_need_inodes,
+                None,
+            ))
+            .await?;
             match outcome {
                 TrashReclaimOutcome::Satisfied => return Ok(true),
                 TrashReclaimOutcome::Exhausted => break,
@@ -8015,6 +8091,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
         if let Some(ref cached) = group.inline_links
             && !group.loaded_from_checkpoint
+            && group.verify_progress.is_none()
         {
             for item in cached {
                 if purged_op_ids.contains(&item.op_id) {
@@ -8038,6 +8115,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
         } else {
+            let verify_link_cap = self.hardlink_verify_link_cap.load(Ordering::Relaxed).max(1);
             let mut progress = group.verify_progress.clone().unwrap_or_default();
             progress
                 .accumulated_links
@@ -8048,11 +8126,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             progress
                 .shard_cursors
                 .retain(|sh, _| group.shard_ranges.contains_key(sh));
+            progress
+                .shard_verified_counts
+                .retain(|sh, _| group.shard_ranges.contains_key(sh));
             for (&shard, &(cur_min, cur_max)) in &group.shard_ranges {
                 if let Some(&(prev_min, prev_max)) = progress.verified_ranges.get(&shard) {
                     if cur_min < prev_min {
                         progress.completed_shards.remove(&shard);
                         progress.shard_cursors.remove(&shard);
+                        progress.shard_verified_counts.remove(&shard);
+                        progress
+                            .accumulated_links
+                            .retain(|_, it| it.trash_shard != shard);
                     } else if cur_max > prev_max && progress.completed_shards.remove(&shard) {
                         progress.shard_cursors.insert(shard, prev_max);
                     }
@@ -8085,14 +8170,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
                 if shard == self_shard
                     && let Some(ref cached) = group.inline_links
+                    && !progress.shard_cursors.contains_key(&self_shard)
                 {
-                    for item in cached {
+                    let mut verified_indices = Vec::with_capacity(cached.len());
+                    for (idx, item) in cached.iter().enumerate() {
                         if item.trash_shard != self_shard || purged_op_ids.contains(&item.op_id) {
                             continue;
                         }
                         match verify_local_item(item.op_id).await {
                             Ok(true) => {
-                                progress.accumulated_links.insert(item.op_id, item.clone());
+                                verified_indices.push(idx);
                             }
                             Ok(false) => {}
                             Err(_) => {
@@ -8102,6 +8189,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 };
                             }
                         }
+                    }
+                    for idx in verified_indices {
+                        progress.record_verified_link(cached[idx].clone(), verify_link_cap);
                     }
                     progress.completed_shards.insert(shard);
                     progress.shard_cursors.remove(&shard);
@@ -8146,26 +8236,47 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         break;
                     }
                     let fetched = items.len();
-                    let mut last_key = (0u64, 0u64);
+                    let mut last_ok_key = after;
                     let mut exceeded = false;
                     for item in items {
                         let k = (item.expires_at_ms, item.op_id);
-                        last_key = k;
                         if k > max_key {
                             exceeded = true;
                             break;
                         }
                         if item.inode_id == ino && !purged_op_ids.contains(&item.op_id) {
-                            progress.accumulated_links.insert(item.op_id, item);
+                            if progress.links_spilled && shard == self_shard {
+                                match verify_local_item(item.op_id).await {
+                                    Ok(true) => {
+                                        progress.record_verified_link(item, verify_link_cap);
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => {
+                                        if let Some(ok_k) = last_ok_key {
+                                            progress.shard_cursors.insert(shard, ok_k);
+                                        }
+                                        return VerifiedHardlinkGroup::Defer {
+                                            progress: Some(progress),
+                                            made_progress,
+                                        };
+                                    }
+                                }
+                            } else {
+                                progress.record_verified_link(item, verify_link_cap);
+                            }
                         }
+                        last_ok_key = Some(k);
                     }
-                    if exceeded || fetched < page_limit || last_key >= max_key {
+                    if exceeded || fetched < page_limit || last_ok_key.is_some_and(|k| k >= max_key)
+                    {
                         progress.completed_shards.insert(shard);
                         progress.shard_cursors.remove(&shard);
                         break;
                     }
-                    after = Some(last_key);
-                    progress.shard_cursors.insert(shard, last_key);
+                    after = last_ok_key;
+                    if let Some(ok_k) = last_ok_key {
+                        progress.shard_cursors.insert(shard, ok_k);
+                    }
                 }
                 if !progress.completed_shards.contains(&shard) {
                     return VerifiedHardlinkGroup::Defer {
@@ -8173,6 +8284,48 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         made_progress,
                     };
                 }
+            }
+            if progress.links_spilled {
+                let verified_count = progress.verified_count();
+                return match self.fetch_quota_inode_meta(qroot, ino).await {
+                    InodeQuotaMeta::GoneOrOtherQuota => VerifiedHardlinkGroup::DropInode,
+                    InodeQuotaMeta::TransientErr => VerifiedHardlinkGroup::Defer {
+                        progress: Some(progress),
+                        made_progress,
+                    },
+                    InodeQuotaMeta::Active { nlink, .. } => {
+                        let mut active_ranges: TrashShardRangeMap = group
+                            .shard_ranges
+                            .iter()
+                            .filter(|(sh, _)| {
+                                progress.shard_verified_counts.get(sh).copied().unwrap_or(0) > 0
+                            })
+                            .map(|(&sh, &r)| (sh, r))
+                            .collect();
+                        if active_ranges.is_empty() && verified_count > 0 {
+                            active_ranges = group.shard_ranges.clone();
+                        }
+                        if verified_count > 0 && verified_count as u32 >= nlink {
+                            VerifiedHardlinkGroup::ReadyRange {
+                                shard_ranges: active_ranges,
+                            }
+                        } else if verified_count == 0 {
+                            VerifiedHardlinkGroup::NotReady(None)
+                        } else {
+                            VerifiedHardlinkGroup::NotReady(Some(PendingHardlinkGroup {
+                                oldest_key: progress
+                                    .oldest_verified_key
+                                    .unwrap_or(group.oldest_key),
+                                count: verified_count,
+                                shard_ranges: active_ranges,
+                                inline_links: None,
+                                loaded_from_checkpoint: false,
+                                verify_progress: None,
+                                purge_progress: None,
+                            }))
+                        }
+                    }
+                };
             }
             let local_ops: Vec<u64> = progress
                 .accumulated_links
@@ -8268,8 +8421,161 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         inline_links,
                         loaded_from_checkpoint: false,
                         verify_progress: None,
+                        purge_progress: None,
                     }))
                 }
+            }
+        }
+    }
+
+    async fn purge_spilled_hardlink_group_step(
+        &self,
+        qroot: InodeId,
+        ino: InodeId,
+        purge_prog: &mut HardlinkPurgeProgress,
+        purged_op_ids: &mut HashSet<u64>,
+        scan_start: Instant,
+        max_verify_duration: Duration,
+    ) -> SpilledPurgeStep {
+        let self_shard = self.fsm.config().home_shard;
+        let max_pages = self
+            .hardlink_verify_max_pages
+            .load(Ordering::Relaxed)
+            .max(1);
+        let page_limit = self
+            .hardlink_verify_page_limit
+            .load(Ordering::Relaxed)
+            .clamp(1, zulufs_common::MAX_QUOTA_TRASH_PAGE_LIMIT);
+        let mut pages_used = 0usize;
+        let mut purged_any = false;
+        let mut made_progress = false;
+
+        let mut shards: Vec<(zulufs_common::HomeShardId, (TrashCursorKey, TrashCursorKey))> =
+            purge_prog
+                .shard_ranges
+                .iter()
+                .map(|(&s, &r)| (s, r))
+                .collect();
+        shards.sort_by_key(|(s, _)| s.0);
+        for (shard, (min_key, max_key)) in shards {
+            if purge_prog.completed_shards.contains(&shard) {
+                continue;
+            }
+            if scan_start.elapsed() >= max_verify_duration || pages_used >= max_pages {
+                return SpilledPurgeStep::Partial {
+                    purged_any,
+                    made_progress,
+                };
+            }
+            let mut after = purge_prog
+                .shard_cursors
+                .get(&shard)
+                .copied()
+                .or_else(|| Self::prev_trash_cursor_key(min_key));
+            while pages_used < max_pages {
+                if scan_start.elapsed() >= max_verify_duration {
+                    return SpilledPurgeStep::Partial {
+                        purged_any,
+                        made_progress,
+                    };
+                }
+                let lreq = zulufs_common::ListQuotaTrashReq {
+                    quota_root_ino: qroot,
+                    limit: page_limit,
+                    after,
+                };
+                let res = if shard == self_shard {
+                    self.list_quota_trash(lreq).await
+                } else {
+                    self.call_remote_shard(shard, RpcOpCode::NsListQuotaTrash, false, &lreq)
+                        .await
+                };
+                let Ok(resp) = res else {
+                    return SpilledPurgeStep::Partial {
+                        purged_any,
+                        made_progress,
+                    };
+                };
+                pages_used += 1;
+                made_progress = true;
+                let items = resp.items;
+                if items.is_empty() {
+                    purge_prog.completed_shards.insert(shard);
+                    purge_prog.shard_cursors.remove(&shard);
+                    break;
+                }
+                let fetched = items.len();
+                let mut last_ok_key = after;
+                let mut exceeded = false;
+                for item in items {
+                    let k = (item.expires_at_ms, item.op_id);
+                    if k > max_key {
+                        exceeded = true;
+                        break;
+                    }
+                    if item.inode_id == ino && !purged_op_ids.contains(&item.op_id) {
+                        let preq = zulufs_common::PurgeTrashReq {
+                            op_id: Some(item.op_id),
+                        };
+                        let pres = if shard == self_shard {
+                            self.purge_trash(preq).await
+                        } else {
+                            self.call_remote_shard::<_, zulufs_common::PurgeTrashResp>(
+                                shard,
+                                RpcOpCode::NsPurgeTrash,
+                                true,
+                                &preq,
+                            )
+                            .await
+                        };
+                        match pres {
+                            Ok(r) => {
+                                if r.purged > 0 {
+                                    purged_any = true;
+                                }
+                                purged_op_ids.insert(item.op_id);
+                            }
+                            Err(_) => {
+                                if let Some(ok_k) = last_ok_key {
+                                    purge_prog.shard_cursors.insert(shard, ok_k);
+                                }
+                                return SpilledPurgeStep::Partial {
+                                    purged_any,
+                                    made_progress,
+                                };
+                            }
+                        }
+                    }
+                    last_ok_key = Some(k);
+                }
+                if exceeded || fetched < page_limit || last_ok_key.is_some_and(|k| k >= max_key) {
+                    purge_prog.completed_shards.insert(shard);
+                    purge_prog.shard_cursors.remove(&shard);
+                    break;
+                }
+                after = last_ok_key;
+                if let Some(ok_k) = last_ok_key {
+                    purge_prog.shard_cursors.insert(shard, ok_k);
+                }
+            }
+            if !purge_prog.completed_shards.contains(&shard) {
+                return SpilledPurgeStep::Partial {
+                    purged_any,
+                    made_progress,
+                };
+            }
+        }
+
+        if purge_prog
+            .shard_ranges
+            .keys()
+            .all(|sh| purge_prog.completed_shards.contains(sh))
+        {
+            SpilledPurgeStep::Finished { purged_any }
+        } else {
+            SpilledPurgeStep::Partial {
+                purged_any,
+                made_progress,
             }
         }
     }
@@ -8385,18 +8691,33 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .iter()
                     .filter_map(|s| s.consumed_cursor.map(|c| (s.shard, c)))
                     .collect();
-                if cursors.is_empty() && !pending.values().any(|g| g.verify_progress.is_some()) {
+                if cursors.is_empty()
+                    && !pending
+                        .values()
+                        .any(|g| g.verify_progress.is_some() || g.purge_progress.is_some())
+                {
                     return;
                 }
                 let mut sorted_groups: Vec<(InodeId, &PendingHardlinkGroup)> =
                     pending.iter().map(|(&ino, g)| (ino, g)).collect();
-                sorted_groups.sort_by_key(|(ino, g)| (g.oldest_key, ino.as_raw()));
+                sorted_groups.sort_by_key(|(ino, g)| {
+                    (
+                        g.purge_progress.is_none(),
+                        g.verify_progress.is_none(),
+                        g.oldest_key,
+                        ino.as_raw(),
+                    )
+                });
                 let mut capped_pending: HashMap<InodeId, PendingHardlinkGroup> = HashMap::new();
                 let mut remaining_inline = inline_budget;
-                let mut remaining_verify_links = MAX_CHECKPOINT_VERIFY_LINKS;
+                let mut remaining_verify_links =
+                    self.hardlink_verify_link_cap.load(Ordering::Relaxed).max(1);
                 let mut next_overflow_oldest = overflow_oldest_key;
                 for (idx, (ino, grp)) in sorted_groups.into_iter().enumerate() {
-                    if idx >= checkpoint_hardlink_cap {
+                    if idx >= checkpoint_hardlink_cap
+                        && grp.purge_progress.is_none()
+                        && grp.verify_progress.is_none()
+                    {
                         next_overflow_oldest = Some(
                             next_overflow_oldest
                                 .map_or(grp.oldest_key, |cur| cur.min(grp.oldest_key)),
@@ -8410,13 +8731,18 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         _ => None,
                     };
-                    let verify_progress = match grp.verify_progress {
-                        Some(ref vp) if vp.accumulated_links.len() <= remaining_verify_links => {
+                    let verify_progress = grp.verify_progress.as_ref().map(|vp| {
+                        if !vp.links_spilled && vp.accumulated_links.len() <= remaining_verify_links
+                        {
                             remaining_verify_links -= vp.accumulated_links.len();
-                            Some(vp.clone())
+                            vp.clone()
+                        } else {
+                            let mut spilled = vp.clone();
+                            spilled.spill_accumulated_links();
+                            spilled
                         }
-                        _ => None,
-                    };
+                    });
+                    let purge_progress = grp.purge_progress.clone();
                     capped_pending.insert(
                         ino,
                         PendingHardlinkGroup {
@@ -8426,6 +8752,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             inline_links,
                             loaded_from_checkpoint: true,
                             verify_progress,
+                            purge_progress,
                         },
                     );
                 }
@@ -8450,6 +8777,247 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut any_verify_progress = false;
         let mut did_fallback_recall = false;
         let mut initial_fill_done = false;
+
+        let mut in_flight: Vec<(bool, (u64, u16, u64), InodeId)> = pending_hardlinks
+            .iter()
+            .filter(|(_, g)| g.purge_progress.is_some() || g.verify_progress.is_some())
+            .map(|(&ino, g)| (g.purge_progress.is_none(), g.oldest_key, ino))
+            .collect();
+        if !in_flight.is_empty() {
+            in_flight.sort_unstable();
+            let mut deferred_in_flight = false;
+            for (_, _, ino) in in_flight {
+                if scan_start.elapsed() >= max_verify_duration || deferred_in_flight {
+                    break;
+                }
+                let Some(grp) = pending_hardlinks.get(&ino).cloned() else {
+                    continue;
+                };
+                if let Some(mut pp) = grp.purge_progress {
+                    match Box::pin(self.purge_spilled_hardlink_group_step(
+                        qroot,
+                        ino,
+                        &mut pp,
+                        &mut purged_op_ids,
+                        scan_start,
+                        max_verify_duration,
+                    ))
+                    .await
+                    {
+                        SpilledPurgeStep::Finished { purged_any } => {
+                            if let Some(old) = pending_hardlinks.remove(&ino)
+                                && let Some(ref old_links) = old.inline_links
+                            {
+                                total_inline_hardlinks =
+                                    total_inline_hardlinks.saturating_sub(old_links.len());
+                            }
+                            inode_meta.remove(&ino);
+                            if purged_any {
+                                freed_any = true;
+                            }
+                            if Box::pin(self.recall_and_refresh_quota_deficit_locked(
+                                qroot,
+                                Some(&[ino.home_shard()]),
+                                track_b,
+                                track_i,
+                                need_headroom_b,
+                                need_headroom_i,
+                                preserve_requester,
+                                &mut def_bytes,
+                                &mut def_inodes,
+                            ))
+                            .await
+                            {
+                                freed_any = true;
+                            }
+                            if def_bytes == 0 && def_inodes == 0 {
+                                return Ok(TrashReclaimOutcome::Satisfied);
+                            }
+                        }
+                        SpilledPurgeStep::Partial {
+                            purged_any,
+                            made_progress,
+                        } => {
+                            if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                entry.purge_progress = Some(pp);
+                            }
+                            if purged_any {
+                                freed_any = true;
+                            }
+                            if made_progress {
+                                any_verify_progress = true;
+                            }
+                            deferred_in_flight = true;
+                        }
+                    }
+                    continue;
+                }
+                match Box::pin(self.resolve_and_verify_hardlink_group(
+                    qroot,
+                    ino,
+                    &grp,
+                    &purged_op_ids,
+                    inline_budget,
+                    scan_start,
+                    max_verify_duration,
+                    true,
+                ))
+                .await
+                {
+                    VerifiedHardlinkGroup::Ready { links, .. } => {
+                        if let Some(old) = pending_hardlinks.remove(&ino)
+                            && let Some(ref old_links) = old.inline_links
+                        {
+                            total_inline_hardlinks =
+                                total_inline_hardlinks.saturating_sub(old_links.len());
+                        }
+                        inode_meta.remove(&ino);
+                        for link_it in links {
+                            let preq = zulufs_common::PurgeTrashReq {
+                                op_id: Some(link_it.op_id),
+                            };
+                            let purged_ok = if link_it.trash_shard == self_shard {
+                                self.purge_trash(preq).await.is_ok_and(|r| r.purged > 0)
+                            } else {
+                                self.call_remote_shard::<_, zulufs_common::PurgeTrashResp>(
+                                    link_it.trash_shard,
+                                    RpcOpCode::NsPurgeTrash,
+                                    true,
+                                    &preq,
+                                )
+                                .await
+                                .is_ok_and(|r| r.purged > 0)
+                            };
+                            purged_op_ids.insert(link_it.op_id);
+                            if purged_ok {
+                                freed_any = true;
+                            }
+                        }
+                        if Box::pin(self.recall_and_refresh_quota_deficit_locked(
+                            qroot,
+                            Some(&[ino.home_shard()]),
+                            track_b,
+                            track_i,
+                            need_headroom_b,
+                            need_headroom_i,
+                            preserve_requester,
+                            &mut def_bytes,
+                            &mut def_inodes,
+                        ))
+                        .await
+                        {
+                            freed_any = true;
+                        }
+                        if def_bytes == 0 && def_inodes == 0 {
+                            return Ok(TrashReclaimOutcome::Satisfied);
+                        }
+                    }
+                    VerifiedHardlinkGroup::ReadyRange { shard_ranges } => {
+                        let mut pp = HardlinkPurgeProgress {
+                            completed_shards: HashSet::new(),
+                            shard_cursors: HashMap::new(),
+                            shard_ranges,
+                        };
+                        if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                            entry.verify_progress = None;
+                            if let Some(old_links) = entry.inline_links.take() {
+                                total_inline_hardlinks =
+                                    total_inline_hardlinks.saturating_sub(old_links.len());
+                            }
+                        }
+                        match Box::pin(self.purge_spilled_hardlink_group_step(
+                            qroot,
+                            ino,
+                            &mut pp,
+                            &mut purged_op_ids,
+                            scan_start,
+                            max_verify_duration,
+                        ))
+                        .await
+                        {
+                            SpilledPurgeStep::Finished { purged_any } => {
+                                pending_hardlinks.remove(&ino);
+                                inode_meta.remove(&ino);
+                                if purged_any {
+                                    freed_any = true;
+                                }
+                                if Box::pin(self.recall_and_refresh_quota_deficit_locked(
+                                    qroot,
+                                    Some(&[ino.home_shard()]),
+                                    track_b,
+                                    track_i,
+                                    need_headroom_b,
+                                    need_headroom_i,
+                                    preserve_requester,
+                                    &mut def_bytes,
+                                    &mut def_inodes,
+                                ))
+                                .await
+                                {
+                                    freed_any = true;
+                                }
+                                if def_bytes == 0 && def_inodes == 0 {
+                                    return Ok(TrashReclaimOutcome::Satisfied);
+                                }
+                            }
+                            SpilledPurgeStep::Partial { purged_any, .. } => {
+                                if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                    entry.purge_progress = Some(pp);
+                                }
+                                if purged_any {
+                                    freed_any = true;
+                                }
+                                any_verify_progress = true;
+                                deferred_in_flight = true;
+                            }
+                        }
+                    }
+                    VerifiedHardlinkGroup::DropInode | VerifiedHardlinkGroup::NotReady(None) => {
+                        if let Some(old) = pending_hardlinks.remove(&ino)
+                            && let Some(ref old_links) = old.inline_links
+                        {
+                            total_inline_hardlinks =
+                                total_inline_hardlinks.saturating_sub(old_links.len());
+                        }
+                    }
+                    VerifiedHardlinkGroup::NotReady(Some(updated)) => {
+                        let new_len = updated.inline_links.as_ref().map_or(0, Vec::len);
+                        if let Some(old) = pending_hardlinks.insert(ino, updated)
+                            && let Some(ref old_links) = old.inline_links
+                        {
+                            total_inline_hardlinks =
+                                total_inline_hardlinks.saturating_sub(old_links.len());
+                        }
+                        total_inline_hardlinks = total_inline_hardlinks.saturating_add(new_len);
+                    }
+                    VerifiedHardlinkGroup::Defer {
+                        progress,
+                        made_progress,
+                    } => {
+                        if let Some(vp) = progress
+                            && let Some(entry) = pending_hardlinks.get_mut(&ino)
+                        {
+                            entry.verify_progress = Some(vp);
+                        }
+                        if made_progress {
+                            any_verify_progress = true;
+                        }
+                        deferred_in_flight = true;
+                    }
+                }
+            }
+            if def_bytes == 0 && def_inodes == 0 {
+                return Ok(TrashReclaimOutcome::Satisfied);
+            }
+            if deferred_in_flight {
+                save_checkpoint(&streams, &pending_hardlinks);
+                return Ok(if freed_any {
+                    TrashReclaimOutcome::MadePartialProgress
+                } else {
+                    TrashReclaimOutcome::ScannedPrefix
+                });
+            }
+        }
         loop {
             if def_bytes == 0 && def_inodes == 0 {
                 break;
@@ -8617,30 +9185,90 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     // or a group spilled/came from checkpoint, re-verify buffered `pending_hardlinks`
                     // against live trash state and fresh `attr.nlink` before giving up.
                     if !pending_hardlinks.is_empty() {
-                        let mut cand_inos: Vec<((u64, u16, u64), InodeId)> = pending_hardlinks
-                            .iter()
-                            .map(|(&ino, grp)| (grp.oldest_key, ino))
-                            .collect();
+                        let mut cand_inos: Vec<(bool, (u64, u16, u64), InodeId)> =
+                            pending_hardlinks
+                                .iter()
+                                .map(|(&ino, grp)| {
+                                    (grp.purge_progress.is_none(), grp.oldest_key, ino)
+                                })
+                                .collect();
                         cand_inos.sort_unstable();
-                        for (_, ino) in cand_inos {
+                        for (_, _, ino) in cand_inos {
                             if scan_start.elapsed() >= max_verify_duration {
                                 break;
                             }
                             let Some(grp) = pending_hardlinks.get(&ino).cloned() else {
                                 continue;
                             };
-                            match self
-                                .resolve_and_verify_hardlink_group(
+                            if let Some(mut pp) = grp.purge_progress {
+                                match Box::pin(self.purge_spilled_hardlink_group_step(
                                     qroot,
                                     ino,
-                                    &grp,
-                                    &purged_op_ids,
-                                    inline_budget,
+                                    &mut pp,
+                                    &mut purged_op_ids,
                                     scan_start,
                                     max_verify_duration,
-                                    true,
-                                )
+                                ))
                                 .await
+                                {
+                                    SpilledPurgeStep::Finished { purged_any } => {
+                                        if let Some(old) = pending_hardlinks.remove(&ino)
+                                            && let Some(ref old_links) = old.inline_links
+                                        {
+                                            total_inline_hardlinks = total_inline_hardlinks
+                                                .saturating_sub(old_links.len());
+                                        }
+                                        inode_meta.remove(&ino);
+                                        if purged_any {
+                                            freed_any = true;
+                                        }
+                                        if Box::pin(self.recall_and_refresh_quota_deficit_locked(
+                                            qroot,
+                                            Some(&[ino.home_shard()]),
+                                            track_b,
+                                            track_i,
+                                            need_headroom_b,
+                                            need_headroom_i,
+                                            preserve_requester,
+                                            &mut def_bytes,
+                                            &mut def_inodes,
+                                        ))
+                                        .await
+                                        {
+                                            freed_any = true;
+                                        }
+                                        if def_bytes == 0 && def_inodes == 0 {
+                                            return Ok(TrashReclaimOutcome::Satisfied);
+                                        }
+                                    }
+                                    SpilledPurgeStep::Partial {
+                                        purged_any,
+                                        made_progress,
+                                    } => {
+                                        if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                            entry.purge_progress = Some(pp);
+                                        }
+                                        if purged_any {
+                                            freed_any = true;
+                                        }
+                                        if made_progress {
+                                            any_verify_progress = true;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            match Box::pin(self.resolve_and_verify_hardlink_group(
+                                qroot,
+                                ino,
+                                &grp,
+                                &purged_op_ids,
+                                inline_budget,
+                                scan_start,
+                                max_verify_duration,
+                                true,
+                            ))
+                            .await
                             {
                                 VerifiedHardlinkGroup::Ready { links, size } => {
                                     if let Some(old) = pending_hardlinks.remove(&ino)
@@ -8663,6 +9291,67 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     plan_free_i = plan_free_i.saturating_add(1);
                                     if plan_free_b >= def_bytes && plan_free_i >= def_inodes {
                                         break;
+                                    }
+                                }
+                                VerifiedHardlinkGroup::ReadyRange { shard_ranges } => {
+                                    let mut pp = HardlinkPurgeProgress {
+                                        completed_shards: HashSet::new(),
+                                        shard_cursors: HashMap::new(),
+                                        shard_ranges,
+                                    };
+                                    if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                        entry.verify_progress = None;
+                                        if let Some(old_links) = entry.inline_links.take() {
+                                            total_inline_hardlinks = total_inline_hardlinks
+                                                .saturating_sub(old_links.len());
+                                        }
+                                    }
+                                    match Box::pin(self.purge_spilled_hardlink_group_step(
+                                        qroot,
+                                        ino,
+                                        &mut pp,
+                                        &mut purged_op_ids,
+                                        scan_start,
+                                        max_verify_duration,
+                                    ))
+                                    .await
+                                    {
+                                        SpilledPurgeStep::Finished { purged_any } => {
+                                            pending_hardlinks.remove(&ino);
+                                            inode_meta.remove(&ino);
+                                            if purged_any {
+                                                freed_any = true;
+                                            }
+                                            if Box::pin(
+                                                self.recall_and_refresh_quota_deficit_locked(
+                                                    qroot,
+                                                    Some(&[ino.home_shard()]),
+                                                    track_b,
+                                                    track_i,
+                                                    need_headroom_b,
+                                                    need_headroom_i,
+                                                    preserve_requester,
+                                                    &mut def_bytes,
+                                                    &mut def_inodes,
+                                                ),
+                                            )
+                                            .await
+                                            {
+                                                freed_any = true;
+                                            }
+                                            if def_bytes == 0 && def_inodes == 0 {
+                                                return Ok(TrashReclaimOutcome::Satisfied);
+                                            }
+                                        }
+                                        SpilledPurgeStep::Partial { purged_any, .. } => {
+                                            if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                                entry.purge_progress = Some(pp);
+                                            }
+                                            if purged_any {
+                                                freed_any = true;
+                                            }
+                                            any_verify_progress = true;
+                                        }
                                     }
                                 }
                                 VerifiedHardlinkGroup::DropInode
@@ -8702,6 +9391,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         if !plan.is_empty() {
                             break plan;
+                        }
+                        if def_bytes == 0 && def_inodes == 0 {
+                            return Ok(TrashReclaimOutcome::Satisfied);
                         }
                         if any_verify_progress {
                             save_checkpoint(&streams, &pending_hardlinks);
@@ -8834,6 +9526,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 },
                                 loaded_from_checkpoint: false,
                                 verify_progress: None,
+                                purge_progress: None,
                             }
                         });
                         if item_oldest < group.oldest_key {
@@ -8864,22 +9557,25 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                         group.count
                     };
-                    if group_count as u32 >= nlink {
+                    if group_count as u32 >= nlink
+                        && pending_hardlinks
+                            .get(&ino)
+                            .is_some_and(|g| g.purge_progress.is_none())
+                    {
                         let Some(grp) = pending_hardlinks.get(&ino).cloned() else {
                             continue;
                         };
-                        match self
-                            .resolve_and_verify_hardlink_group(
-                                qroot,
-                                ino,
-                                &grp,
-                                &purged_op_ids,
-                                inline_budget,
-                                scan_start,
-                                max_verify_duration,
-                                false,
-                            )
-                            .await
+                        match Box::pin(self.resolve_and_verify_hardlink_group(
+                            qroot,
+                            ino,
+                            &grp,
+                            &purged_op_ids,
+                            inline_budget,
+                            scan_start,
+                            max_verify_duration,
+                            false,
+                        ))
+                        .await
                         {
                             VerifiedHardlinkGroup::Ready { links, size } => {
                                 if let Some(old) = pending_hardlinks.remove(&ino)
@@ -8899,6 +9595,67 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 }
                                 plan_free_b = plan_free_b.saturating_add(size);
                                 plan_free_i = plan_free_i.saturating_add(1);
+                            }
+                            VerifiedHardlinkGroup::ReadyRange { shard_ranges } => {
+                                let mut pp = HardlinkPurgeProgress {
+                                    completed_shards: HashSet::new(),
+                                    shard_cursors: HashMap::new(),
+                                    shard_ranges,
+                                };
+                                if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                    entry.verify_progress = None;
+                                    if let Some(old_links) = entry.inline_links.take() {
+                                        total_inline_hardlinks =
+                                            total_inline_hardlinks.saturating_sub(old_links.len());
+                                    }
+                                }
+                                match Box::pin(self.purge_spilled_hardlink_group_step(
+                                    qroot,
+                                    ino,
+                                    &mut pp,
+                                    &mut purged_op_ids,
+                                    scan_start,
+                                    max_verify_duration,
+                                ))
+                                .await
+                                {
+                                    SpilledPurgeStep::Finished { purged_any } => {
+                                        pending_hardlinks.remove(&ino);
+                                        inode_meta.remove(&ino);
+                                        if purged_any {
+                                            freed_any = true;
+                                        }
+                                        if Box::pin(self.recall_and_refresh_quota_deficit_locked(
+                                            qroot,
+                                            Some(&[ino.home_shard()]),
+                                            track_b,
+                                            track_i,
+                                            need_headroom_b,
+                                            need_headroom_i,
+                                            preserve_requester,
+                                            &mut def_bytes,
+                                            &mut def_inodes,
+                                        ))
+                                        .await
+                                        {
+                                            freed_any = true;
+                                        }
+                                        if def_bytes == 0 && def_inodes == 0 {
+                                            return Ok(TrashReclaimOutcome::Satisfied);
+                                        }
+                                    }
+                                    SpilledPurgeStep::Partial { purged_any, .. } => {
+                                        if let Some(entry) = pending_hardlinks.get_mut(&ino) {
+                                            entry.purge_progress = Some(pp);
+                                        }
+                                        if purged_any {
+                                            freed_any = true;
+                                        }
+                                        any_verify_progress = true;
+                                        budget_hit = true;
+                                        break plan;
+                                    }
+                                }
                             }
                             VerifiedHardlinkGroup::DropInode
                             | VerifiedHardlinkGroup::NotReady(None) => {
