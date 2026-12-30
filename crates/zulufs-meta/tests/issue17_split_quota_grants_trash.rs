@@ -36452,15 +36452,31 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     assert!(!cap.is_unlimited());
     let now = current_wall_ms();
     assert!(
-        cap.verify(&cap_key, f_q.inode_id, v2.truncate_seq, 96 * kib, now)
-            .is_ok()
+        cap.verify(
+            &cap_key,
+            f_q.inode_id,
+            Some(v2.truncate_seq),
+            cap.cap_gen,
+            cap.shard_cap_epoch,
+            96 * kib,
+            now
+        )
+        .is_ok()
     );
     assert!(matches!(
-        cap.verify(&cap_key, f_q.inode_id, v2.truncate_seq, 96 * kib + 1, now),
+        cap.verify(
+            &cap_key,
+            f_q.inode_id,
+            Some(v2.truncate_seq),
+            cap.cap_gen,
+            cap.shard_cap_epoch,
+            96 * kib + 1,
+            now
+        ),
         Err(ZulufsError::QuotaExceeded(_))
     ));
 
-    // 3. Unquoted file mints UNLIMITED WriteCapToken.
+    // 3. Unquoted file mints UNLIMITED WriteCapToken bounded by reserved_upper_bound * CHUNK_SIZE_BYTES.
     let f_u = s0
         .create(CreateReq {
             parent: InodeId::ROOT,
@@ -36491,9 +36507,29 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     assert!(cap_u.is_unlimited());
     assert!(
         cap_u
-            .verify(&cap_key, f_u.inode_id, v2_u.truncate_seq, chunk_b, now)
+            .verify(
+                &cap_key,
+                f_u.inode_id,
+                Some(v2_u.truncate_seq),
+                cap_u.cap_gen,
+                cap_u.shard_cap_epoch,
+                chunk_b,
+                now
+            )
             .is_ok()
     );
+    assert!(matches!(
+        cap_u.verify(
+            &cap_key,
+            f_u.inode_id,
+            Some(v2_u.truncate_seq),
+            cap_u.cap_gen,
+            cap_u.shard_cap_epoch,
+            chunk_b + 1,
+            now
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
 
     // 4a. CloseFile refunding unused cur_qr on size == 0 bumps truncate_seq and stages tail reclaim.
     s0.close_file(CloseFileReq {
@@ -36667,6 +36703,459 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
         "ClusterNode PlacementGetWriteCapKey must be rejected, got {err_cluster:?}"
     );
 
+    raw_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Cycle 31 regression:
+/// 1. `PlacementGetPeerAuthKey` requires `TargetNode` credentials (rejects `ClusterNode` and
+///    `StoragePeer`) and returns the masked `derive_storage_peer_key(&node_secret)` + shard epochs.
+/// 2. `MetaServer` rejects `ControlAuthRole::StoragePeer` globally on control/admin RPCs.
+/// 3. Cross-quota `Rename` and `SealAndAtomicRename` bump `cap_gen`, `SetDirQuota` bumps
+///    `shard_cap_epoch`, and `CloseFile` quota refund bumps `cap_gen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_and_peer_auth_isolation()
+ {
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, CloseFileReq, ControlAuthRole, CreateReq, GetChainTableReq,
+        GetPeerAuthKeyReq, GetPeerAuthKeyResp, HostId, MkdirReq, RackId, RegisterTargetReq,
+        RenameReq, ReserveChunksV2Req, RpcOpCode, SealAndAtomicRenameReq, SetDirQuotaReq, TargetId,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, ZulufsError, current_wall_ms,
+        default_node_auth_secret, derive_storage_peer_key, derive_target_node_key,
+        derive_write_cap_key, mask_storage_peer_key_for_target, open_authenticated_response,
+        seal_authenticated_payload, seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_transport::TcpTransport;
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let node_secret = default_node_auth_secret();
+    let cap_key = derive_write_cap_key(&node_secret);
+    let peer_key = derive_storage_peer_key(&node_secret);
+    let kib = 1024u64;
+
+    // Register target 1 backed by a minimal StoragePeer-authenticated mock listener so fail-closed
+    // StorageRevokeWriteCap pushes from SetDirQuota/Rename/SealAndAtomicRename succeed and are verified.
+    let tid = TargetId(1);
+    let host_id = HostId(1);
+    let rack_id = RackId(1);
+    let target_tcp = TcpTransport::new();
+    let revokes_received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let revokes_clone = std::sync::Arc::clone(&revokes_received);
+    struct MockRevokeHandler {
+        peer_key: [u8; 32],
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl zulufs_transport::RpcHandler for MockRevokeHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            let peer_key = self.peer_key;
+            let count = std::sync::Arc::clone(&self.count);
+            Box::pin(async move {
+                assert_eq!(
+                    RpcOpCode::from_u16(ctx.header.op_code),
+                    Some(RpcOpCode::StorageRevokeWriteCap)
+                );
+                assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
+                let (_role, _ts, _nonce, _inner) =
+                    zulufs_common::open_authenticated_payload_with_meta(
+                        &payload,
+                        ctx.header.op_code,
+                        current_wall_ms(),
+                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                        |role, _| match role {
+                            ControlAuthRole::StoragePeer => Ok(peer_key),
+                            _ => Err(ZulufsError::PermissionDenied("wrong role".into())),
+                        },
+                    )?;
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zulufs_common::encode_compact_bytes(&zulufs_common::StorageRevokeWriteCapResp {
+                    applied: true,
+                })
+            })
+        }
+    }
+    let target_ep_addr = target_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            std::sync::Arc::new(MockRevokeHandler {
+                peer_key,
+                count: revokes_clone,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let target_ep = target_ep_addr.as_str().to_owned();
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: tid,
+            host_id,
+            rack_id,
+            endpoint: target_ep.clone(),
+            boot_instance_id: 7,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    let raw_tcp = TcpTransport::new();
+    let mask_nonce = [0xA5u8; 16];
+    let peer_key_req = GetPeerAuthKeyReq {
+        target_id: tid,
+        boot_instance_id: 7,
+        mask_nonce,
+    };
+    let peer_key_inner = zulufs_common::encode_compact(&peer_key_req).unwrap();
+
+    // ClusterNode rejected on PlacementGetPeerAuthKey.
+    let cluster_payload = seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        current_wall_ms(),
+        &peer_key_inner,
+    );
+    let hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    assert!(matches!(
+        raw_tcp
+            .call_rpc_frame(
+                srv.endpoint(),
+                hdr,
+                bytes::Bytes::from(cluster_payload),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // StoragePeer rejected on PlacementGetPeerAuthKey, PlacementGetChainTable, and NsSetDirQuota.
+    let sp_payload = seal_authenticated_payload(
+        ControlAuthRole::StoragePeer,
+        &peer_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        current_wall_ms(),
+        &peer_key_inner,
+    );
+    assert!(matches!(
+        raw_tcp
+            .call_rpc_frame(
+                srv.endpoint(),
+                hdr,
+                bytes::Bytes::from(sp_payload),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let ct_inner = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None }).unwrap();
+    let sp_ct = seal_authenticated_payload(
+        ControlAuthRole::StoragePeer,
+        &peer_key,
+        RpcOpCode::PlacementGetChainTable as u16,
+        current_wall_ms(),
+        &ct_inner,
+    );
+    let ct_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetChainTable as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    assert!(matches!(
+        raw_tcp
+            .call_rpc_frame(
+                srv.endpoint(),
+                ct_hdr,
+                bytes::Bytes::from(sp_ct),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    let sq_inner = zulufs_common::encode_compact(&SetDirQuotaReq {
+        dir_ino: InodeId::ROOT,
+        max_bytes: 128 * kib,
+        max_inodes: 0,
+    })
+    .unwrap();
+    let sp_sq = seal_authenticated_payload(
+        ControlAuthRole::StoragePeer,
+        &peer_key,
+        RpcOpCode::NsSetDirQuota as u16,
+        current_wall_ms(),
+        &sq_inner,
+    );
+    let sq_hdr = WireFrameHeader::new(
+        RpcOpCode::NsSetDirQuota as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    assert!(matches!(
+        raw_tcp
+            .call_rpc_frame(
+                srv.endpoint(),
+                sq_hdr,
+                bytes::Bytes::from(sp_sq),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // TargetNode succeeds on PlacementGetPeerAuthKey and unmasks exact storage_peer_key.
+    let target_key = derive_target_node_key(&node_secret, tid, host_id, rack_id, &target_ep);
+    let req_nonce = [0x19u8; 16];
+    let tn_payload = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        current_wall_ms(),
+        req_nonce,
+        &peer_key_inner,
+    );
+    let tn_hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        raw_tcp.next_request_id(),
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let raw_resp = raw_tcp
+        .call_rpc_frame(
+            srv.endpoint(),
+            tn_hdr,
+            bytes::Bytes::from(tn_payload),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let verified = open_authenticated_response(
+        &raw_resp,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        &req_nonce,
+        tid,
+    )
+    .unwrap();
+    let peer_resp: GetPeerAuthKeyResp = zulufs_common::decode_compact(verified).unwrap();
+    let unmasked = mask_storage_peer_key_for_target(
+        &target_key,
+        &mask_nonce,
+        &peer_resp.masked_storage_peer_key,
+    );
+    assert_eq!(unmasked, peer_key);
+
+    // Prepare unquoted src dir and quoted dst dir.
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c31_qdst".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let epoch_before_q = s0.current_shard_write_cap_epoch().await.unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 128 * 1024 * 1024,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let epoch_after_q = s0.current_shard_write_cap_epoch().await.unwrap();
+    assert!(
+        epoch_after_q > epoch_before_q,
+        "SetDirQuota must bump shard_write_cap_epoch"
+    );
+
+    // Cross-quota Rename bumps cap_gen.
+    let f1 = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "c31_mv.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 3101,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let cap_before_mv = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f1.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: "c31_mv.bin".into(),
+        dst_parent: q_dir,
+        dst_name: "c31_mv.bin".into(),
+    })
+    .await
+    .unwrap();
+    let cap_after_mv = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f1.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    assert!(
+        cap_after_mv.cap_gen > cap_before_mv.cap_gen,
+        "cross-quota Rename must bump cap_gen"
+    );
+    let now = current_wall_ms();
+    assert!(matches!(
+        cap_before_mv.verify(
+            &cap_key,
+            f1.inode_id,
+            Some(cap_before_mv.truncate_seq),
+            cap_after_mv.cap_gen,
+            cap_after_mv.shard_cap_epoch,
+            4 * kib,
+            now
+        ),
+        Err(ZulufsError::PermissionDenied(_))
+    ));
+
+    // CloseFile quota refund bumps cap_gen.
+    let gen_before_close = cap_after_mv.cap_gen;
+    s0.close_file(CloseFileReq {
+        inode_id: f1.inode_id,
+        session_id: 3101,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: cap_after_mv.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let cap_after_close = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f1.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    assert!(
+        cap_after_close.cap_gen > gen_before_close,
+        "CloseFile quota refund must bump cap_gen"
+    );
+
+    // Cross-quota SealAndAtomicRename bumps cap_gen.
+    let f2 = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "c31_tmp.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 3102,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let cap_before_seal = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f2.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    s0.seal_and_atomic_rename(SealAndAtomicRenameReq {
+        tmp_parent: InodeId::ROOT,
+        tmp_name: "c31_tmp.bin".into(),
+        dst_parent: q_dir,
+        dst_name: "c31_sealed.bin".into(),
+        session_id: 3102,
+        handle_id: 1,
+        final_size: 4 * kib,
+        observed_truncate_seq: cap_before_seal.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let cap_after_seal = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f2.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib),
+        })
+        .await
+        .unwrap()
+        .write_cap
+        .unwrap();
+    assert!(
+        cap_after_seal.cap_gen > cap_before_seal.cap_gen,
+        "cross-quota SealAndAtomicRename must bump cap_gen"
+    );
+
+    assert!(
+        revokes_received.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+        "expected SetDirQuota, Rename, CloseFile, and SealAndAtomicRename to push StorageRevokeWriteCap"
+    );
+    target_tcp.shutdown();
     raw_tcp.shutdown();
     srv.shutdown().await;
 }

@@ -84,13 +84,11 @@ pub async fn ensure_chain_spliced<K: KvEngine>(
         0,
     )
     .with_chain_scope(chain_id, chain_epoch, false);
+    let inner = Bytes::from(zulufs_common::encode_compact(&req)?);
+    let (hdr, payload) = server.seal_storage_peer_frame(hdr, inner);
     let raw = server
         .peer_client()
-        .call_rpc(
-            &tail_ep,
-            hdr,
-            Bytes::from(zulufs_common::encode_compact(&req)?),
-        )
+        .call_rpc(&tail_ep, hdr, payload)
         .await?;
     let resp: CraqSplicePendingDirtyResp = zulufs_common::decode_compact(&raw)?;
 
@@ -311,7 +309,12 @@ pub async fn splice_local_tail_pdirty<K: KvEngine>(
 
 impl<K: KvEngine> StorageRpcServer<K> {
     /// Handles `CraqSplicePendingDirty` (`0x050B`) on `Tail`.
-    pub(crate) async fn handle_craq_splice_pending_dirty(&self, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn handle_craq_splice_pending_dirty(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let payload = self.peel_storage_peer_auth(ctx, payload)?;
         let req: CraqSplicePendingDirtyReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;

@@ -44,6 +44,7 @@ pub enum RpcOpCode {
     PlacementEnrollTarget = 0x0225,
     PlacementVerifyRetirementFence = 0x0226,
     PlacementGetWriteCapKey = 0x0227,
+    PlacementGetPeerAuthKey = 0x0228,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -138,6 +139,7 @@ pub enum RpcOpCode {
     StorageListChunks = 0x0524,
     StorageTriggerScrub = 0x0530,
     StorageFenceChainRead = 0x0531,
+    StorageRevokeWriteCap = 0x0532,
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
@@ -173,6 +175,7 @@ impl RpcOpCode {
             0x0225 => Some(Self::PlacementEnrollTarget),
             0x0226 => Some(Self::PlacementVerifyRetirementFence),
             0x0227 => Some(Self::PlacementGetWriteCapKey),
+            0x0228 => Some(Self::PlacementGetPeerAuthKey),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -261,6 +264,7 @@ impl RpcOpCode {
             0x0524 => Some(Self::StorageListChunks),
             0x0530 => Some(Self::StorageTriggerScrub),
             0x0531 => Some(Self::StorageFenceChainRead),
+            0x0532 => Some(Self::StorageRevokeWriteCap),
             0x0601 => Some(Self::RdmaExchangeQp),
             0x0602 => Some(Self::RdmaVerifyPeer),
             _ => None,
@@ -2750,4 +2754,36 @@ pub struct GetWriteCapKeyReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetWriteCapKeyResp {
     pub masked_write_cap_key: [u8; 32],
+}
+
+/// Target-authenticated request to retrieve the masked storage-peer authentication key and
+/// current per-shard write-capability revocation epochs (`0x0228`).
+/// `target_id` MUST remain the first field so `decode_compact_prefix::<TargetId>` works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPeerAuthKeyReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub mask_nonce: [u8; 16],
+}
+
+/// XOR-masked storage-peer authentication key and shard revocation epoch snapshot (`0x0228`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPeerAuthKeyResp {
+    pub masked_storage_peer_key: [u8; 32],
+    pub shard_cap_epochs: Vec<(HomeShardId, u64)>,
+}
+
+/// Meta-to-storage `StoragePeer`-authenticated write-capability revocation push (`0x0532`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRevokeWriteCapReq {
+    pub shard_id: HomeShardId,
+    pub inode_min_cap_gen: Option<(InodeId, u64)>,
+    pub min_shard_cap_epoch: Option<u64>,
+    pub retention_until_ms: u64,
+}
+
+/// Acknowledgement returned by `StorageRevokeWriteCap` (`0x0532`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRevokeWriteCapResp {
+    pub applied: bool,
 }

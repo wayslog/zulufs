@@ -25,6 +25,7 @@ use crate::namespace::dir_partition::{
     apply_unfreeze_partition, validate_partition_writable,
 };
 use crate::namespace::fsm_leases;
+use crate::namespace::m5_enterprise;
 use crate::namespace::m5_enterprise::{
     apply_allocate_quota_grant, apply_complete_cross_shard_trash_restore,
     apply_confirm_partition_split, apply_install_quota_grant, apply_outbox_op,
@@ -1288,6 +1289,19 @@ impl NamespaceFsm {
                     now_ns,
                 )
                 .await
+            }
+            NamespaceCmd::FreezeInodeWriteCap {
+                inode_id,
+                freeze_until_ms,
+            } => {
+                let new_gen =
+                    m5_enterprise::bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                m5_enterprise::stage_inode_write_cap_freeze(cfs, batch, inode_id, freeze_until_ms);
+                zulufs_common::encode_compact(&new_gen)
+            }
+            NamespaceCmd::UnfreezeInodeWriteCap { inode_id } => {
+                m5_enterprise::clear_inode_write_cap_freeze(cfs, batch, inode_id);
+                Ok(Vec::new())
             }
             NamespaceCmd::PruneOutboxDedup(req) => {
                 apply_prune_outbox_dedup(kv, cfs, batch, req).await

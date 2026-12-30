@@ -223,6 +223,8 @@ async fn m5_client_multiraft_merged_readdir_and_online_fsck_repair() {
         &cap_key,
         orphan_ino,
         0,
+        0,
+        0,
         None,
         zulufs_common::current_wall_ms().saturating_add(60_000),
     );

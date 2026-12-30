@@ -295,12 +295,30 @@ async fn resolve_all_chunk_chains<K: KvEngine>(
     Ok(chains)
 }
 
+fn seal_storage_peer_frame_payload(
+    node_secret: &[u8; 32],
+    op_code: RpcOpCode,
+    inner: &[u8],
+) -> Result<Bytes> {
+    let mut peer_key = zulufs_common::derive_storage_peer_key(node_secret);
+    let sealed = zulufs_common::seal_authenticated_payload(
+        zulufs_common::ControlAuthRole::StoragePeer,
+        &peer_key,
+        op_code as u16,
+        zulufs_common::current_wall_ms(),
+        inner,
+    );
+    peer_key.fill(0);
+    Ok(Bytes::from(sealed))
+}
+
 pub(crate) async fn send_storage_delete(
     transport: &Arc<DualModeTransport>,
     chain_table: &ChainTable,
     chain_id: ChainId,
     chunk_id: ChunkId,
     cutoff_truncate_seq: Option<u32>,
+    node_secret: &[u8; 32],
 ) -> Result<()> {
     let entry = chain_table.chains.get(&chain_id).ok_or_else(|| {
         ZulufsError::EntryNotFound(format!("chain {chain_id:?} missing from ChainTable"))
@@ -330,10 +348,12 @@ pub(crate) async fn send_storage_delete(
         chunk_id,
         cutoff_truncate_seq,
     };
-    let payload = zulufs_common::encode_compact(&req)?;
+    let inner = zulufs_common::encode_compact(&req)?;
+    let payload =
+        seal_storage_peer_frame_payload(node_secret, RpcOpCode::StorageDeleteChunk, &inner)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageDeleteChunk as u16,
-        0,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
         0,
         entry.chain_epoch,
         ChunkVersion::ZERO,
@@ -342,7 +362,7 @@ pub(crate) async fn send_storage_delete(
     )
     .with_chain_scope(chain_id, entry.chain_epoch, false);
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-    match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+    match transport.call_rpc(&ep, hdr, payload).await {
         Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => Ok(()),
         Err(e) => Err(e),
     }
@@ -355,6 +375,7 @@ pub(crate) async fn send_storage_truncate(
     chunk_id: ChunkId,
     new_len: u32,
     truncate_seq: u32,
+    node_secret: &[u8; 32],
 ) -> Result<()> {
     let entry = chain_table.chains.get(&chain_id).ok_or_else(|| {
         ZulufsError::EntryNotFound(format!("chain {chain_id:?} missing from ChainTable"))
@@ -383,10 +404,12 @@ pub(crate) async fn send_storage_truncate(
         new_len,
         truncate_seq,
     };
-    let payload = zulufs_common::encode_compact(&req)?;
+    let inner = zulufs_common::encode_compact(&req)?;
+    let payload =
+        seal_storage_peer_frame_payload(node_secret, RpcOpCode::StorageTruncateChunk, &inner)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageTruncateChunk as u16,
-        0,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
         0,
         entry.chain_epoch,
         ChunkVersion::ZERO,
@@ -395,7 +418,7 @@ pub(crate) async fn send_storage_truncate(
     )
     .with_chain_scope(chain_id, entry.chain_epoch, false);
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-    match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+    match transport.call_rpc(&ep, hdr, payload).await {
         Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => Ok(()),
         Err(e) => Err(e),
     }
@@ -407,6 +430,7 @@ async fn send_storage_tombstone(
     old_chain: ChainId,
     chunk_id: ChunkId,
     new_chain: ChainId,
+    node_secret: &[u8; 32],
 ) -> Result<()> {
     let entry = chain_table.chains.get(&old_chain).ok_or_else(|| {
         ZulufsError::EntryNotFound(format!("old chain {old_chain:?} missing from ChainTable"))
@@ -436,10 +460,15 @@ async fn send_storage_tombstone(
             new_chain_id: new_chain,
             freeze_only: false,
         };
-        let payload = zulufs_common::encode_compact(&req)?;
+        let inner = zulufs_common::encode_compact(&req)?;
+        let payload = seal_storage_peer_frame_payload(
+            node_secret,
+            RpcOpCode::StorageTombstoneRedirected,
+            &inner,
+        )?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageTombstoneRedirected as u16,
-            0,
+            WIRE_FLAG_HAS_AUTH_ENVELOPE,
             0,
             entry.chain_epoch,
             ChunkVersion::ZERO,
@@ -448,7 +477,7 @@ async fn send_storage_tombstone(
         )
         .with_chain_scope(old_chain, entry.chain_epoch, false);
         let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-        match transport.call_rpc(&ep, hdr, Bytes::from(payload)).await {
+        match transport.call_rpc(&ep, hdr, payload).await {
             Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => {}
             Err(e) => return Err(e),
         }
@@ -463,6 +492,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
     placement: &PlacementService,
     transport: &Arc<DualModeTransport>,
 ) -> Result<usize> {
+    let node_secret = ns.node_secret();
     if !ns.is_leader() {
         return Ok(0);
     }
@@ -519,9 +549,16 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         all_ok = false;
                         break;
                     }
-                    if send_storage_delete(transport, chain_table, cid, chunk_id, None)
-                        .await
-                        .is_err()
+                    if send_storage_delete(
+                        transport,
+                        chain_table,
+                        cid,
+                        chunk_id,
+                        None,
+                        &node_secret,
+                    )
+                    .await
+                    .is_err()
                     {
                         all_ok = false;
                         break;
@@ -585,6 +622,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     old_chain,
                     chunk_id,
                     new_chain,
+                    &node_secret,
                 )
                 .await
                 {
@@ -599,6 +637,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 old_chain,
                                 chunk_id,
                                 new_chain,
+                                &node_secret,
                             )
                             .await
                         } else {
@@ -647,6 +686,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     current_chain,
                     chunk_id,
                     Some(cutoff_truncate_seq),
+                    &node_secret,
                 )
                 .await
                 {
@@ -661,6 +701,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 current_chain,
                                 chunk_id,
                                 Some(cutoff_truncate_seq),
+                                &node_secret,
                             )
                             .await
                         } else {
@@ -721,6 +762,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         current_chain,
                         chunk_id,
                         Some(cutoff_truncate_seq),
+                        &node_secret,
                     )
                     .await
                     {
@@ -736,6 +778,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                     current_chain,
                                     chunk_id,
                                     Some(cutoff_truncate_seq),
+                                    &node_secret,
                                 )
                                 .await
                             } else {
@@ -799,6 +842,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     chunk_id,
                     new_len,
                     truncate_seq,
+                    &node_secret,
                 )
                 .await
                 {
@@ -814,6 +858,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 chunk_id,
                                 new_len,
                                 truncate_seq,
+                                &node_secret,
                             )
                             .await
                         } else {

@@ -2273,6 +2273,7 @@ async fn cycle12_over_quota_heartbeat_fences_pwrite_and_server_reserve_chunks() 
         .pwrite(&fh_over, 0, &vec![0xAB; 65 * 1024])
         .await
         .unwrap();
+    client_a.fsync(&fh_over).await.unwrap();
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: tight_q,
         max_bytes: 96 * 1024,
@@ -2280,10 +2281,18 @@ async fn cycle12_over_quota_heartbeat_fences_pwrite_and_server_reserve_chunks() 
     })
     .await
     .unwrap();
-    client_a
+    let rev_err = client_a
         .pwrite(&fh_over, 0, &vec![0xAB; 128 * 1024])
         .await
-        .unwrap();
+        .expect_err("SetDirQuota tightening must revoke pre-existing UNLIMITED write cap");
+    assert_eq!(rev_err.posix_error_kind(), PosixErrorKind::Edquot);
+    // Simulate an in-flight pre-revocation write pending dirty-size report on the next heartbeat.
+    client_a
+        .session()
+        .with_inode_state_mut(over_attr.inode_id, |st| {
+            st.persisted_size = 128 * 1024;
+            st.dirty_size_reported = false;
+        });
     client_a
         .pwrite(&fh_good, 0, &vec![0xCD; 64 * 1024])
         .await
@@ -2980,6 +2989,7 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
         .pwrite(&fh_q, 0, &vec![0xAB; 72 * 1024])
         .await
         .unwrap();
+    client_a.fsync(&fh_q).await.unwrap();
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: remote_q,
         max_bytes: 96 * 1024,
@@ -2987,6 +2997,13 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
     })
     .await
     .unwrap();
+    let rev_err = client_a
+        .pwrite(&fh_q, 72 * 1024, &vec![0xCD; 56 * 1024])
+        .await
+        .expect_err(
+            "RecallQuotaGrant shard_cap_epoch revocation must block over-quota write on Shard 1",
+        );
+    assert_eq!(rev_err.posix_error_kind(), PosixErrorKind::Edquot);
 
     // Blackhole Shard 0: accept TCP connections and hold them open silently without replying.
     let blackhole_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3011,12 +3028,14 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
         .await
         .unwrap();
 
-    // Extend `fh_q` to 128 KiB (> 96 KiB grant) AFTER blackholing Shard 0 so the next Shard 1
-    // heartbeat attempts a remote quota-grant RPC directly against the blackhole.
+    // Simulate an in-flight pre-revocation write pending dirty-size report AFTER blackholing Shard 0
+    // so the next Shard 1 heartbeat attempts a remote quota-grant RPC directly against the blackhole.
     client_a
-        .pwrite(&fh_q, 72 * 1024, &vec![0xCD; 56 * 1024])
-        .await
-        .unwrap();
+        .session()
+        .with_inode_state_mut(q_attr.inode_id, |st| {
+            st.persisted_size = 128 * 1024;
+            st.dirty_size_reported = false;
+        });
 
     // Actively sweep Shard 1 sessions across 3.0 s (4x the 750 ms session_grace_ms): Shard 1
     // heartbeats MUST stay bounded under 800 ms and keep client_a's lease + flock alive!
@@ -4685,12 +4704,109 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        hyd_amp_err.posix_error_kind(),
-        PosixErrorKind::Edquot,
-        "fake old_head_endpoint amplification beyond paid_byte_limit must be blocked"
+    assert!(
+        matches!(hyd_amp_err, ZulufsError::PermissionDenied(_)),
+        "unregistered fake old_head_endpoint must be blocked with PermissionDenied (SSRF defense), got {hyd_amp_err:?}"
     );
     fake_tcp.shutdown();
+
+    // 3e. Real-chain CraqHydrateRedirect amplification: write 128 KiB on real old_head via an
+    //     unquoted file, then hydrate onto alt_chain with a signed 96 KiB finite cap -> QuotaExceeded!
+    let (fh_hyd, hyd_attr) = client
+        .create(InodeId::ROOT, "c30_hyd_real.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_hyd, 0, &vec![0x42u8; 128 * kib])
+        .await
+        .unwrap();
+    let hyd_chunk0 = ChunkId::new(hyd_attr.inode_id, 0);
+    let hyd_old_chain_id = hyd_attr.stripe_seed.resolve_chain(0, &av);
+    let hyd_old_chain = ct.chains.get(&hyd_old_chain_id).unwrap().clone();
+    let hyd_old_ep = EndpointAddr::from(
+        ct.targets
+            .get(&hyd_old_chain.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+    let hyd_alt_chain_id = ct
+        .chains
+        .keys()
+        .copied()
+        .find(|&cid| cid != hyd_old_chain_id)
+        .unwrap();
+    let hyd_alt_chain = ct.chains.get(&hyd_alt_chain_id).unwrap().clone();
+    let hyd_alt_ep = EndpointAddr::from(
+        ct.targets
+            .get(&hyd_alt_chain.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+    let hyd_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: hyd_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cur_cap = hyd_v2.write_cap.unwrap();
+    let cap_key = zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
+    let cap_96k_real = zulufs_common::WriteCapToken::sign(
+        &cap_key,
+        hyd_attr.inode_id,
+        hyd_v2.truncate_seq,
+        cur_cap.cap_gen,
+        cur_cap.shard_cap_epoch,
+        Some((96 * kib) as u64),
+        zulufs_common::current_wall_ms().saturating_add(60_000),
+    );
+    let small_patch_real = vec![0x34u8; 4 * kib];
+    let hyd_real_req = CraqHydrateRedirectReq {
+        old_chain_id: hyd_old_chain_id,
+        old_head_endpoint: hyd_old_ep.as_str().to_owned(),
+        old_chain_epoch: hyd_old_chain.chain_epoch,
+        new_chain_id: hyd_alt_chain_id,
+        new_chain_epoch: hyd_alt_chain.chain_epoch,
+        chunk_id: hyd_chunk0,
+        patch_offset: 0,
+        patch_len: small_patch_real.len() as u32,
+        truncate_seq: hyd_v2.truncate_seq,
+        min_valid_truncate_seq: 0,
+        checksums: make_checksums(0, &small_patch_real),
+        inline_data: Some(small_patch_real),
+        rma_window: None,
+    };
+    let hyd_real_hdr = WireFrameHeader::new(
+        RpcOpCode::CraqHydrateRedirect as u16,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_WRITE_CAP,
+        0,
+        hyd_alt_chain.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(hyd_alt_chain_id, hyd_alt_chain.chain_epoch, false);
+    let hyd_real_err = atk
+        .call_rpc(
+            &hyd_alt_ep,
+            hyd_real_hdr,
+            bytes::Bytes::from(prepend_write_cap(
+                &cap_96k_real,
+                &zulufs_common::encode_compact(&hyd_real_req).unwrap(),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        hyd_real_err.posix_error_kind(),
+        PosixErrorKind::Edquot,
+        "real-chain hydrate exceeding finite 96 KiB cap must return Edquot, got {hyd_real_err:?}"
+    );
+    client.close(&fh_hyd).await.unwrap();
 
     // 4. Cross-inode UNLIMITED WriteCapToken replayed on quoted file -> PermissionDenied.
     let err4 = send_raw_write(
@@ -4828,6 +4944,499 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
     );
     client.close(&fh_ck_rd).await.unwrap();
 
+    client.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Cycle 31 E2E regression:
+/// 1. Unquoted `UNLIMITED` cap is bounded by `reserved_upper_bound * CHUNK_SIZE_BYTES` (rejects
+///    chunk 99) and revoked immediately on cross-quota `rename` and `seal_and_atomic_rename`.
+/// 2. Setting `SetDirQuota` on an unquoted dir revokes pre-existing `UNLIMITED` caps via shard epoch.
+/// 3. `CloseFile` quota reservation refund revokes a previously saved cap on storage.
+/// 4. Direct unauthenticated client RPCs to storage peer/admin mutation ops all fail `PermissionDenied`.
+/// 5. Rolling-upgrade recovery: `mark_legacy_no_write_cap_shard(0)` recovers cleanly on `pwrite`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle31_cross_quota_rename_revokes_unlimited_cap_peer_rpcs_blocked_and_rolling_upgrade_recovers()
+ {
+    use zulufs_common::{
+        ChunkVersion, CraqCommitCleanReq, CraqForwardDeleteReq, CraqForwardTruncateReq,
+        CraqForwardWriteReq, CraqSplicePendingDirtyReq, ReserveChunksV2Req, RpcOpCode,
+        StorageDeleteChunkReq, StorageRevokeWriteCapReq, StorageTombstoneRedirectedReq,
+        StorageTruncateChunkReq, StorageWriteChunkReq, WIRE_FLAG_HAS_WRITE_CAP, WIRE_FLAG_MUTATING,
+        WireFrameHeader, WireWriteChecksums, crc32c_block_4k, prepend_write_cap,
+    };
+    use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
+
+    fn cs4k(data: &[u8]) -> WireWriteChecksums {
+        let mut interior = Vec::new();
+        let mut off = 0usize;
+        while off + 4096 <= data.len() {
+            interior.push(crc32c_block_4k(&data[off..off + 4096]));
+            off += 4096;
+        }
+        WireWriteChecksums {
+            head_edge_crc32c: None,
+            interior_block_crc32c: interior,
+            tail_edge_crc32c: None,
+        }
+    }
+
+    let cluster = EdquotE2eCluster::start().await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let kib = 1024usize;
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+
+    let q_dir = client
+        .mkdir(InodeId::ROOT, "c31_qdir", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: (128 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let q_open_dir = client
+        .mkdir(InodeId::ROOT, "c31_qopen", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_open_dir,
+        max_bytes: 128 * 1024 * 1024,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+
+    let src_dir = client
+        .mkdir(InodeId::ROOT, "c31_src", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    let (fh_mv, mv_attr) = client.create(src_dir, "mv.bin", 0o644, None).await.unwrap();
+    let v2_mv = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: mv_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let old_unlim_cap = v2_mv.write_cap.unwrap();
+    assert!(old_unlim_cap.is_unlimited());
+
+    let ct = cluster
+        .meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    let av = cluster
+        .meta
+        .placement()
+        .get_alloc_view(zulufs_common::GetAllocViewReq {
+            alloc_view_id: mv_attr.stripe_seed.alloc_view_id,
+        })
+        .await
+        .unwrap()
+        .alloc_view;
+    let cid = mv_attr.stripe_seed.resolve_chain(0, &av);
+    let chain = ct.chains.get(&cid).unwrap().clone();
+    let head_ep = EndpointAddr::from(
+        ct.targets
+            .get(&chain.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+    let atk = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+
+    let raw_write = |ino: InodeId,
+                     chunk_idx: u32,
+                     tseq: u32,
+                     cap: zulufs_common::WriteCapToken,
+                     data: Vec<u8>| {
+        let atk = Arc::clone(&atk);
+        let head_ep = head_ep.clone();
+        let chain_ep = chain.chain_epoch;
+        async move {
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::StorageWriteChunk as u16,
+                WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_WRITE_CAP,
+                0,
+                chain_ep,
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_chain_scope(cid, chain_ep, false);
+            let req = StorageWriteChunkReq {
+                chain_id: cid,
+                chain_epoch: chain_ep,
+                chunk_id: ChunkId::new(ino, chunk_idx),
+                offset: 0,
+                len: data.len() as u32,
+                truncate_seq: tseq,
+                min_valid_truncate_seq: 0,
+                commit_immediately: true,
+                stream_id: 1,
+                stream_base_offset: None,
+                checksums: cs4k(&data),
+                inline_data: Some(data),
+                rma_window: None,
+            };
+            let inner = zulufs_common::encode_compact(&req).unwrap();
+            atk.call_rpc(
+                &head_ep,
+                hdr,
+                bytes::Bytes::from(prepend_write_cap(&cap, &inner)),
+            )
+            .await
+        }
+    };
+
+    // 1a. UNLIMITED cap bounded by reserved_upper_bound * CHUNK_SIZE_BYTES rejects chunk 99.
+    assert!(matches!(
+        raw_write(
+            mv_attr.inode_id,
+            99,
+            v2_mv.truncate_seq,
+            old_unlim_cap,
+            vec![0x11; 4 * kib],
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // 1b. Open-writer cross-quota rename into q_open_dir revokes pre-move UNLIMITED cap on storage;
+    //     honest client refreshes, then moving closed file into tight 128 KiB q_dir enforces Edquot.
+    client
+        .rename(src_dir, "mv.bin", q_open_dir, "mv.bin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        raw_write(
+            mv_attr.inode_id,
+            0,
+            v2_mv.truncate_seq,
+            old_unlim_cap,
+            vec![0x22; 4 * kib],
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+    client
+        .pwrite(&fh_mv, 0, &vec![0x33; 64 * kib])
+        .await
+        .unwrap();
+    client.close(&fh_mv).await.unwrap();
+    client
+        .rename(q_open_dir, "mv.bin", q_dir, "mv.bin")
+        .await
+        .unwrap();
+    let (fh_mv, _) = client
+        .open(mv_attr.inode_id, true, false, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .pwrite(&fh_mv, (128 * kib) as u64, &[0x44; 1])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    client.close(&fh_mv).await.unwrap();
+
+    // 1b-ii. Closed-file cross-quota rename straight from unquoted src_dir into tight 128 KiB q_dir
+    //        (unquoted CloseFile does not bump cap_gen) still revokes pre-move UNLIMITED cap!
+    let (fh_cmv, cmv_attr) = client
+        .create(src_dir, "closed_mv.bin", 0o644, None)
+        .await
+        .unwrap();
+    let cmv_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: cmv_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cmv_old_cap = cmv_v2.write_cap.unwrap();
+    assert!(cmv_old_cap.is_unlimited());
+    client.close(&fh_cmv).await.unwrap();
+    client
+        .rename(src_dir, "closed_mv.bin", q_dir, "closed_mv.bin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        raw_write(
+            cmv_attr.inode_id,
+            0,
+            cmv_v2.truncate_seq,
+            cmv_old_cap,
+            vec![0x29; 4 * kib],
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // 1c. Cross-quota seal_and_atomic_rename revokes pre-move UNLIMITED cap.
+    let mut ck = client
+        .create_checkpoint_writer(src_dir, "ck_tmp.bin", 0o644, None, 1)
+        .await
+        .unwrap();
+    ck.write(&vec![0x55; 4 * kib]).await.unwrap();
+    let sealed_ino = ck
+        .seal_and_atomic_rename(q_dir, "ck_in_q.bin")
+        .await
+        .unwrap()
+        .inode_id;
+    let sealed_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: sealed_ino,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cap_in_q = sealed_v2.write_cap.unwrap();
+    assert!(!cap_in_q.is_unlimited());
+
+    // 2. Setting SetDirQuota on src_dir revokes pre-existing UNLIMITED cap via shard epoch.
+    let (fh_s, s_attr) = client.create(src_dir, "s.bin", 0o644, None).await.unwrap();
+    let s_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: s_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let s_unlim_cap = s_v2.write_cap.unwrap();
+    assert!(s_unlim_cap.is_unlimited());
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: src_dir,
+        max_bytes: (128 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        raw_write(
+            s_attr.inode_id,
+            0,
+            s_v2.truncate_seq,
+            s_unlim_cap,
+            vec![0x66; 4 * kib],
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+    client.pwrite(&fh_s, 0, &vec![0x77; 4 * kib]).await.unwrap();
+
+    // 3. CloseFile quota refund revokes previously saved cap on storage.
+    let (fh_cl, cl_attr) = client
+        .create(q_open_dir, "cl.bin", 0o644, None)
+        .await
+        .unwrap();
+    let cl_v2 = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: cl_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4 * kib as u64),
+        })
+        .await
+        .unwrap();
+    let cl_cap = cl_v2.write_cap.unwrap();
+    client.close(&fh_cl).await.unwrap();
+    assert!(matches!(
+        raw_write(
+            cl_attr.inode_id,
+            0,
+            cl_v2.truncate_seq,
+            cl_cap,
+            vec![0x88; 4 * kib],
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // 4. Direct unauthenticated client RPCs to storage peer/admin ops ALL fail PermissionDenied.
+    let unauth_ops: Vec<(RpcOpCode, bytes::Bytes)> = vec![
+        (
+            RpcOpCode::CraqForwardWrite,
+            zulufs_common::encode_compact_bytes(&CraqForwardWriteReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                assigned_version: ChunkVersion::new(chain.chain_epoch, zulufs_common::SliceSeq(1)),
+                prev_chunk_version: ChunkVersion::ZERO,
+                offset: 0,
+                len: 0,
+                subblock_mask: 0,
+                truncate_seq: 0,
+                min_valid_truncate_seq: 0,
+                commit_immediately: false,
+                is_tiny_v1: false,
+                checksums: cs4k(&[]),
+                inline_data: Some(Vec::new()),
+                rma_window: None,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::CraqCommitClean,
+            zulufs_common::encode_compact_bytes(&CraqCommitCleanReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                committed_version: ChunkVersion::ZERO,
+                clean_subblock_mask: 0,
+                rollback_uncommitted_above: false,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::CraqForwardTruncate,
+            zulufs_common::encode_compact_bytes(&CraqForwardTruncateReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                assigned_version: ChunkVersion::new(chain.chain_epoch, zulufs_common::SliceSeq(1)),
+                prev_chunk_version: ChunkVersion::ZERO,
+                new_len: 0,
+                truncate_seq: 1,
+                min_valid_truncate_seq: 0,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::CraqForwardDelete,
+            zulufs_common::encode_compact_bytes(&CraqForwardDeleteReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                assigned_version: ChunkVersion::new(chain.chain_epoch, zulufs_common::SliceSeq(1)),
+                prev_chunk_version: ChunkVersion::ZERO,
+                cutoff_truncate_seq: None,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::CraqSplicePendingDirty,
+            zulufs_common::encode_compact_bytes(&CraqSplicePendingDirtyReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                sender_pdirty_chunks: Vec::new(),
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::StorageDeleteChunk,
+            zulufs_common::encode_compact_bytes(&StorageDeleteChunkReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                cutoff_truncate_seq: None,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::StorageTruncateChunk,
+            zulufs_common::encode_compact_bytes(&StorageTruncateChunkReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                new_len: 0,
+                truncate_seq: 1,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::StorageTombstoneRedirected,
+            zulufs_common::encode_compact_bytes(&StorageTombstoneRedirectedReq {
+                chain_id: cid,
+                chain_epoch: chain.chain_epoch,
+                chunk_id: ChunkId::new(mv_attr.inode_id, 0),
+                new_chain_id: cid,
+                freeze_only: true,
+            })
+            .unwrap(),
+        ),
+        (
+            RpcOpCode::StorageRevokeWriteCap,
+            zulufs_common::encode_compact_bytes(&StorageRevokeWriteCapReq {
+                shard_id: HomeShardId(0),
+                inode_min_cap_gen: Some((mv_attr.inode_id, 999)),
+                min_shard_cap_epoch: None,
+                retention_until_ms: 0,
+            })
+            .unwrap(),
+        ),
+    ];
+    for (op, body) in unauth_ops {
+        let hdr = WireFrameHeader::new(
+            op as u16,
+            WIRE_FLAG_MUTATING,
+            0,
+            chain.chain_epoch,
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(cid, chain.chain_epoch, false);
+        let err = atk.call_rpc(&head_ep, hdr, body).await.unwrap_err();
+        assert!(
+            matches!(err, ZulufsError::PermissionDenied(_)),
+            "unauthenticated {op:?} must return PermissionDenied, got {err:?}"
+        );
+    }
+
+    // 5. Rolling-upgrade recovery: mark_legacy_no_write_cap_shard(0) recovers on next pwrite.
+    let (fh_mv, _) = client
+        .open(mv_attr.inode_id, true, false, None)
+        .await
+        .unwrap();
+    client.session().invalidate_write_cap(mv_attr.inode_id);
+    client
+        .session()
+        .mark_legacy_no_write_cap_shard(HomeShardId(0));
+    assert!(
+        client
+            .session()
+            .is_legacy_no_write_cap_shard(HomeShardId(0))
+    );
+    client
+        .pwrite(&fh_mv, 0, &vec![0x99; 4 * kib])
+        .await
+        .unwrap();
+    assert!(
+        !client
+            .session()
+            .is_legacy_no_write_cap_shard(HomeShardId(0)),
+        "legacy_no_write_cap_shards must clear once storage rejects unsigned write and client refreshes V2 cap"
+    );
+
+    client.close(&fh_s).await.unwrap();
+    client.close(&fh_mv).await.unwrap();
+    atk.tcp().shutdown();
     client.shutdown();
     cluster.shutdown().await;
 }

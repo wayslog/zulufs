@@ -975,6 +975,13 @@ impl SessionAgent {
             .insert(shard);
     }
 
+    pub fn clear_legacy_no_write_cap_shard(&self, shard: HomeShardId) {
+        self.quota_fences
+            .lock()
+            .legacy_no_write_cap_shards
+            .remove(&shard);
+    }
+
     pub fn is_legacy_no_write_cap_shard(&self, shard: HomeShardId) -> bool {
         self.quota_fences
             .lock()

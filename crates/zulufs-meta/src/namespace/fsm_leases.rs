@@ -19,10 +19,12 @@ use crate::namespace::fsm::{
 };
 use crate::namespace::m5_enterprise::{
     MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, MAX_QUOTA_FILE_SIZE_BYTES,
-    QuotaBatchCache, charge_inode_size_growth_cached, check_and_charge_quota,
-    check_and_charge_quota_cached, commit_chunk_reservation_charge_cached,
-    effective_inode_quota_bytes, has_finite_byte_quota_cached, inode_max_writable_tail_bytes,
-    load_dir_parent_gen, load_inode_quota_reserved_bytes, plan_chunk_reservation_quota_headroom,
+    QuotaBatchCache, bump_inode_write_cap_gen, charge_inode_size_growth_cached,
+    check_and_charge_quota, check_and_charge_quota_cached, clear_inode_write_cap_freeze,
+    commit_chunk_reservation_charge_cached, effective_inode_quota_bytes,
+    has_finite_byte_quota_cached, inode_max_writable_tail_bytes, load_dir_parent_gen,
+    load_inode_quota_reserved_bytes, load_inode_write_cap_freeze, load_inode_write_cap_gen,
+    load_shard_write_cap_epoch, plan_chunk_reservation_quota_headroom,
     release_inode_quota_reservation_cached, retire_deleted_directory, retire_inode_quota_bytes,
     stage_dir_parent_gen, stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
     try_reserve_chunk_tail_headroom_cached, validate_expected_size_chunks,
@@ -299,6 +301,9 @@ async fn apply_truncate_inner<K: KvEngine>(
     }
     if new_qr != cur_qr {
         stage_inode_quota_reserved_bytes(cfs, batch, attr.inode_id, new_qr);
+    }
+    if attr.quota_root_ino.is_some() && (new_size < old_size || new_qr < cur_qr) {
+        let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
     }
     // Clear fence once quota succeeds on shrink OR expand (all reserved chunks are either trimmed
     // or fully covered and charged).
@@ -635,6 +640,19 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
             "cannot rename directory or multi-link inode across distinct directory quota domains"
                 .into(),
         ));
+    }
+    if crosses_quota_domain && src_attr.file_type == FileType::Regular {
+        match load_inode_write_cap_freeze(kv, cfs, src_attr.inode_id).await? {
+            Some(exp_ms) if ts_ms < exp_ms => {
+                clear_inode_write_cap_freeze(cfs, batch, src_attr.inode_id);
+            }
+            _ => {
+                return Err(ZulufsError::StaleHandle(format!(
+                    "WRITE_CAP_REVOKE_REQUIRED:{}",
+                    src_attr.inode_id.as_raw()
+                )));
+            }
+        }
     }
 
     // Guard active cross-shard directory renames (`b"DL/"`) for BOTH same-parent and cross-parent
@@ -1647,6 +1665,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 0,
                             )
                             .await?;
+                            if attr.quota_root_ino.is_some() {
+                                let _ =
+                                    bump_inode_write_cap_gen(kv, cfs, batch, req.inode_id).await?;
+                            }
                         }
                         attr.data_generation = attr.data_generation.saturating_add(1);
                         changed = true;
@@ -1884,6 +1906,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     )));
                 }
             }
+            if is_v2
+                && let Some(freeze_exp) = load_inode_write_cap_freeze(kv, cfs, inode_id).await?
+                && ts_ms < freeze_exp
+            {
+                return Err(ZulufsError::Busy(
+                    "inode write capability revocation in progress; retry".into(),
+                ));
+            }
             let mut attr = fsm
                 .load_inode(kv, cfs, inode_id)
                 .await?
@@ -1992,6 +2022,8 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     )
                     .await?;
                 let paid_byte_limit = has_finite_quota.then(|| attr.size.saturating_add(next_qr));
+                let cap_gen = load_inode_write_cap_gen(kv, cfs, inode_id).await?;
+                let shard_cap_epoch = load_shard_write_cap_epoch(kv, cfs).await?;
                 let resp = ReserveChunksV2Resp {
                     alloc_map: attr.alloc_map,
                     truncate_seq: attr.truncate_seq,
@@ -2000,7 +2032,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     paid_byte_limit,
                     write_cap: None,
                 };
-                zulufs_common::encode_compact(&resp)
+                zulufs_common::encode_compact(&(resp, cap_gen, shard_cap_epoch))
             } else {
                 let resp = ReserveChunksResp {
                     alloc_map: attr.alloc_map,
@@ -2854,6 +2886,9 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                 0,
             )
             .await?;
+            if attr.quota_root_ino.is_some() {
+                let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
+            }
         }
         attr.data_generation = attr.data_generation.saturating_add(1);
     }

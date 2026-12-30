@@ -42,6 +42,10 @@ pub const PENDING_DIRTY_PREFIX: &[u8] = b"pdirty/";
 pub const CLOG_PREFIX: &[u8] = b"clog/";
 /// Prefix for per-chain `ChainMutationLog` monotonic head watermark (`b"clog_head/" + chain_be4`).
 pub const CLOG_HEAD_PREFIX: &[u8] = b"clog_head/";
+/// Prefix for persisted per-inode `WriteCapToken` revocation floors (`b"wci/" + ino_be8 -> (min_cap_gen, retention_until_ms)` LE).
+pub const WRITE_CAP_INODE_REVOKE_PREFIX: &[u8] = b"wci/";
+/// Prefix for persisted per-shard `WriteCapToken` revocation epochs (`b"wcs/" + shard_be2 -> min_shard_cap_epoch` LE).
+pub const WRITE_CAP_SHARD_EPOCH_PREFIX: &[u8] = b"wcs/";
 
 /// Fixed ring capacity of each chain's point-key `ChainMutationLog` (`ADR-0012`).
 pub const CHAIN_MUTATION_LOG_CAPACITY: u64 = 16_384;
@@ -1217,5 +1221,100 @@ impl ChunkMetaStore {
         kv.delete(self.cfs.ephemeral_meta, &key.encode())
             .await
             .inspect_err(|e| self.inspect_local_error(e))
+    }
+
+    /// Persists a monotonic per-inode `WriteCapToken` revocation floor (`b"wci/" + ino_be8`).
+    pub async fn put_write_cap_inode_revoke<K: KvEngine>(
+        &self,
+        kv: &K,
+        inode_id: zulufs_common::InodeId,
+        min_cap_gen: u64,
+        retention_until_ms: u64,
+        sync_wal: bool,
+    ) -> Result<()> {
+        let mut key = [0u8; 12];
+        key[0..4].copy_from_slice(WRITE_CAP_INODE_REVOKE_PREFIX);
+        key[4..12].copy_from_slice(&inode_id.as_raw().to_be_bytes());
+        let mut val = [0u8; 16];
+        val[0..8].copy_from_slice(&min_cap_gen.to_le_bytes());
+        val[8..16].copy_from_slice(&retention_until_ms.to_le_bytes());
+        let mut batch = kv.write_batch();
+        batch.put(self.cfs.chunk_meta, &key, &val);
+        kv.commit_batch(batch, sync_wal)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
+    }
+
+    /// Persists a monotonic per-shard `WriteCapToken` revocation epoch (`b"wcs/" + shard_be2`).
+    pub async fn put_write_cap_shard_epoch<K: KvEngine>(
+        &self,
+        kv: &K,
+        shard_id: zulufs_common::HomeShardId,
+        min_shard_cap_epoch: u64,
+        sync_wal: bool,
+    ) -> Result<()> {
+        let mut key = [0u8; 6];
+        key[0..4].copy_from_slice(WRITE_CAP_SHARD_EPOCH_PREFIX);
+        key[4..6].copy_from_slice(&shard_id.0.to_be_bytes());
+        let val = min_shard_cap_epoch.to_le_bytes();
+        let mut batch = kv.write_batch();
+        batch.put(self.cfs.chunk_meta, &key, &val);
+        kv.commit_batch(batch, sync_wal)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))
+    }
+
+    /// Loads persisted `(inode_revocations, shard_epochs)` from `chunk_meta` CF, pruning expired
+    /// per-inode entries lazily.
+    #[allow(clippy::type_complexity)]
+    pub async fn load_write_cap_revocations<K: KvEngine>(
+        &self,
+        kv: &K,
+        now_ms: u64,
+    ) -> Result<(
+        HashMap<zulufs_common::InodeId, (u64, u64)>,
+        HashMap<zulufs_common::HomeShardId, u64>,
+    )> {
+        let mut inodes = HashMap::new();
+        let mut expired_keys = Vec::new();
+        for (k, v) in kv
+            .scan_prefix(self.cfs.chunk_meta, WRITE_CAP_INODE_REVOKE_PREFIX)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        {
+            if k.len() == 12 && v.len() == 16 {
+                let ino = zulufs_common::InodeId::from_raw(u64::from_be_bytes(
+                    k[4..12].try_into().unwrap(),
+                ));
+                let min_gen = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                let retention_ms = u64::from_le_bytes(v[8..16].try_into().unwrap());
+                if retention_ms >= now_ms {
+                    inodes.insert(ino, (min_gen, retention_ms));
+                } else {
+                    expired_keys.push(k);
+                }
+            }
+        }
+        if !expired_keys.is_empty() {
+            let mut batch = kv.write_batch();
+            for k in expired_keys {
+                batch.delete(self.cfs.chunk_meta, &k);
+            }
+            let _ = kv.commit_batch(batch, false).await;
+        }
+        let mut shards = HashMap::new();
+        for (k, v) in kv
+            .scan_prefix(self.cfs.chunk_meta, WRITE_CAP_SHARD_EPOCH_PREFIX)
+            .await
+            .inspect_err(|e| self.inspect_local_error(e))?
+        {
+            if k.len() == 6 && v.len() == 8 {
+                let sh =
+                    zulufs_common::HomeShardId(u16::from_be_bytes(k[4..6].try_into().unwrap()));
+                let epoch = u64::from_le_bytes(v[0..8].try_into().unwrap());
+                shards.insert(sh, epoch);
+            }
+        }
+        Ok((inodes, shards))
     }
 }

@@ -551,6 +551,145 @@ pub(crate) fn stage_inode_quota_reserved_bytes<B: KvWriteBatch>(
     }
 }
 
+/// Loads the per-inode monotonic `WriteCapToken` generation (`b"CG/{ino}"`, `u64 LE`).
+pub(crate) async fn load_inode_write_cap_gen<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    ino: InodeId,
+) -> Result<u64> {
+    match kv
+        .get(
+            cfs.state_cf,
+            &encode_ino_key3(PREFIX_INODE_WRITE_CAP_GEN, ino),
+        )
+        .await?
+    {
+        Some(raw) if raw.len() == 8 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&raw);
+            Ok(u64::from_le_bytes(buf))
+        }
+        Some(raw) => Err(ZulufsError::Codec(format!(
+            "corrupt b\"CG/\" write-cap generation length {} for {ino:?}",
+            raw.len()
+        ))),
+        None => Ok(0),
+    }
+}
+
+/// Persists a per-inode `WriteCapToken` generation (`b"CG/{ino}"`, `u64 LE`).
+#[inline]
+pub(crate) fn stage_inode_write_cap_gen<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    ino: InodeId,
+    cap_gen: u64,
+) {
+    batch.put(
+        cfs.state_cf,
+        &encode_ino_key3(PREFIX_INODE_WRITE_CAP_GEN, ino),
+        &cap_gen.to_le_bytes(),
+    );
+}
+
+/// Increments and stages `b"CG/{ino}"`, returning the new monotonic generation.
+pub(crate) async fn bump_inode_write_cap_gen<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    ino: InodeId,
+) -> Result<u64> {
+    let next = load_inode_write_cap_gen(kv, cfs, ino)
+        .await?
+        .saturating_add(1);
+    stage_inode_write_cap_gen(cfs, batch, ino, next);
+    Ok(next)
+}
+
+/// Loads an active per-inode write-cap freeze expiry (`b"CF/{ino}"`, `u64 LE`).
+pub(crate) async fn load_inode_write_cap_freeze<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    ino: InodeId,
+) -> Result<Option<u64>> {
+    match kv
+        .get(
+            cfs.state_cf,
+            &encode_ino_key3(PREFIX_INODE_WRITE_CAP_FREEZE, ino),
+        )
+        .await?
+    {
+        Some(raw) if raw.len() == 8 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&raw);
+            Ok(Some(u64::from_le_bytes(buf)))
+        }
+        Some(raw) => Err(ZulufsError::Codec(format!(
+            "corrupt b\"CF/\" write-cap freeze length {} for {ino:?}",
+            raw.len()
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Stages a temporary per-inode write-cap freeze fence (`b"CF/{ino}"`, `u64 LE`).
+#[inline]
+pub(crate) fn stage_inode_write_cap_freeze<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    ino: InodeId,
+    freeze_until_ms: u64,
+) {
+    batch.put(
+        cfs.state_cf,
+        &encode_ino_key3(PREFIX_INODE_WRITE_CAP_FREEZE, ino),
+        &freeze_until_ms.to_le_bytes(),
+    );
+}
+
+/// Clears a temporary per-inode write-cap freeze fence (`b"CF/{ino}"`).
+#[inline]
+pub(crate) fn clear_inode_write_cap_freeze<B: KvWriteBatch>(
+    cfs: GroupCfHandles,
+    batch: &mut B,
+    ino: InodeId,
+) {
+    batch.delete(
+        cfs.state_cf,
+        &encode_ino_key3(PREFIX_INODE_WRITE_CAP_FREEZE, ino),
+    );
+}
+
+/// Loads this shard's monotonic `WriteCapToken` revocation epoch (`b"CE/epoch"`, `u64 LE`).
+pub(crate) async fn load_shard_write_cap_epoch<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+) -> Result<u64> {
+    match kv.get(cfs.state_cf, KEY_SHARD_WRITE_CAP_EPOCH).await? {
+        Some(raw) if raw.len() == 8 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&raw);
+            Ok(u64::from_le_bytes(buf))
+        }
+        Some(raw) => Err(ZulufsError::Codec(format!(
+            "corrupt b\"CE/epoch\" write-cap epoch length {}",
+            raw.len()
+        ))),
+        None => Ok(0),
+    }
+}
+
+/// Increments and stages this shard's `WriteCapToken` revocation epoch (`b"CE/epoch"`).
+pub(crate) async fn bump_shard_write_cap_epoch<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+) -> Result<u64> {
+    let next = load_shard_write_cap_epoch(kv, cfs).await?.saturating_add(1);
+    batch.put(cfs.state_cf, KEY_SHARD_WRITE_CAP_EPOCH, &next.to_le_bytes());
+    Ok(next)
+}
+
 /// Returns the maximum writable byte span covered by `alloc_map` strictly beyond `attr_size`.
 pub(crate) fn inode_max_writable_tail_bytes(
     alloc_map: &zulufs_common::ChunkAllocMap,
@@ -1485,6 +1624,7 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
         ledger.grants_by_shard.entry(sh).or_insert((0, 0));
     }
     stage_quota_ledger(cfs, batch, req.dir_ino, &ledger)?;
+    let _ = bump_shard_write_cap_epoch(kv, cfs, batch).await?;
 
     if !remote_shards.is_empty() {
         let mut counters = fsm.load_counters(kv, cfs).await?;
@@ -2134,6 +2274,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
         flushed_ui = std::mem::take(&mut grant.net_used_inodes);
     }
     if req.expected_quota_epoch >= grant.quota_epoch {
+        let policy_changed = req.expected_quota_epoch > grant.quota_epoch
+            || grant.max_bytes_unlimited != req.max_bytes_unlimited
+            || grant.unquoted == req.has_quota;
         // Only explicitly confirmed IDs (in `apply_install_quota_grant`) or explicitly reconciled
         // IDs (in `req.unconfirmed_grants` above) may be removed from `pending_confirm_grant_ids`
         // so concurrently installed grants omitted from this recall's snapshot retain eviction pins.
@@ -2155,6 +2298,9 @@ pub(crate) async fn apply_recall_quota_grant<K: KvEngine>(
             grant.unquoted = false;
             grant.avail_bytes = 0;
             grant.avail_inodes = 0;
+        }
+        if policy_changed {
+            let _ = bump_shard_write_cap_epoch(kv, cfs, batch).await?;
         }
     }
     grant.recall_seq = grant.recall_seq.saturating_add(1);
@@ -3144,6 +3290,7 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         } => {
             let pending_key = encode_ino_key3(b"DQ/", dir_ino);
             if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await? {
+                let prev_qroot = dm.quota_root_ino;
                 if quota_root_ino.is_none() && dm.quota_root_ino != Some(dir_ino) {
                     dm.quota_root_ino = None;
                 } else {
@@ -3152,6 +3299,9 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 }
                 fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
                 batch.delete(cfs.state_cf, &pending_key);
+                if dm.quota_root_ino != prev_qroot {
+                    let _ = bump_shard_write_cap_epoch(kv, cfs, batch).await?;
+                }
             } else {
                 let existing_pending = kv
                     .get(cfs.state_cf, &pending_key)

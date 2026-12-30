@@ -1356,6 +1356,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     pub async fn close_file(&self, req: CloseFileReq) -> zulufs_common::Result<()> {
         let sess_id = req.session_id;
+        let ino = req.inode_id;
+        let prev_gen = if req.write {
+            m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino)
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let close_res = match self
             .propose_quota_aware(NamespaceCmd::CloseFile {
                 req: req.clone(),
@@ -1388,6 +1396,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
             Err(e) => return Err(e),
         };
+        if req.write
+            && let Ok(new_gen) =
+                m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino).await
+            && new_gen > prev_gen
+        {
+            let _ = self
+                .push_storage_write_cap_revoke(Some((ino, new_gen)), None, false)
+                .await;
+        }
         {
             let _op_guard = self.lease_op_lock.lock().await;
             let now_ms = self.ensure_term_seeded().await?;
@@ -1401,6 +1418,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     /// `cutoff_seq`-fenced tail deletion before `alloc_map` is trimmed (`0x033D`).
     pub async fn close_file_pending_trim(&self, req: CloseFileReq) -> zulufs_common::Result<()> {
         let sess_id = req.session_id;
+        let ino = req.inode_id;
+        let prev_gen = m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino)
+            .await
+            .unwrap_or(0);
         let _ = self
             .propose_internal(NamespaceCmd::CloseFile {
                 req: CloseFileReq {
@@ -1410,6 +1431,14 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 mark_pending_trim: true,
             })
             .await?;
+        if let Ok(new_gen) =
+            m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino).await
+            && new_gen > prev_gen
+        {
+            let _ = self
+                .push_storage_write_cap_revoke(Some((ino, new_gen)), None, false)
+                .await;
+        }
         {
             let _op_guard = self.lease_op_lock.lock().await;
             let now_ms = self.ensure_term_seeded().await?;
@@ -1562,6 +1591,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if let Some(sz) = req.size {
             m5_enterprise::validate_file_size_limit(sz)?;
         }
+        let prev_cap_gen = if req.size.is_some() {
+            m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, req.inode_id)
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let (mut revoked_flushed, mut revoked_holder) = if req.size.is_some() {
             self.revoke_active_buffer_holder(req.inode_id).await?
         } else {
@@ -1578,6 +1614,23 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             {
                 Ok(raw) => {
                     let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
+                    if req.size.is_some()
+                        && let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            req.inode_id,
+                        )
+                        .await
+                        && new_gen > prev_cap_gen
+                    {
+                        let _ = self
+                            .push_storage_write_cap_revoke(
+                                Some((req.inode_id, new_gen)),
+                                None,
+                                false,
+                            )
+                            .await;
+                    }
                     if (req.mode.is_some() || req.uid.is_some())
                         && attr.file_type == FileType::Directory
                         && let Some(d) = self
@@ -2258,6 +2311,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
 
     pub async fn truncate(&self, req: TruncateReq) -> zulufs_common::Result<InodeAttr> {
         m5_enterprise::validate_file_size_limit(req.new_size)?;
+        let prev_cap_gen =
+            m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, req.inode_id)
+                .await
+                .unwrap_or(0);
         let (mut revoked_flushed, mut revoked_holder) =
             self.revoke_active_buffer_holder(req.inode_id).await?;
         for _attempt in 0..6 {
@@ -2270,6 +2327,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await
             {
                 Ok(raw) => {
+                    if let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        req.inode_id,
+                    )
+                    .await
+                        && new_gen > prev_cap_gen
+                    {
+                        let _ = self
+                            .push_storage_write_cap_revoke(
+                                Some((req.inode_id, new_gen)),
+                                None,
+                                false,
+                            )
+                            .await;
+                    }
                     return zulufs_common::decode_compact(&raw);
                 }
                 Err(ZulufsError::LockConflict(msg)) => {
@@ -2380,6 +2453,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             chunk_id,
             new_len,
             attr.truncate_seq,
+            &self.node_secret,
         )
         .await;
         if let Err(first_err) = first_res {
@@ -2394,6 +2468,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 chunk_id,
                 new_len,
                 attr.truncate_seq,
+                &self.node_secret,
             )
             .await;
             if let Err(err) = retry_res {
@@ -2570,7 +2645,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     },
                     None => NamespaceCmd::Rename(req.clone()),
                 };
-                match self.propose_quota_aware(cmd).await {
+                match self
+                    .propose_local_rename_with_cap_revocation(
+                        req.src_parent,
+                        &req.src_name,
+                        &src_dm,
+                        &dst_dm,
+                        cmd,
+                    )
+                    .await
+                {
                     Ok(_) => return Ok(()),
                     Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
                         // Fall through: refresh `src_dm`/`dst_dm` and either re-validate partition
@@ -4219,6 +4303,272 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         zulufs_common::decode_compact(&raw)
     }
 
+    pub(crate) fn node_secret(&self) -> [u8; 32] {
+        self.node_secret
+    }
+
+    pub async fn current_shard_write_cap_epoch(&self) -> zulufs_common::Result<u64> {
+        m5_enterprise::load_shard_write_cap_epoch(self.kv.as_ref(), self.cfs).await
+    }
+
+    async fn push_storage_write_cap_revoke(
+        &self,
+        inode_min: Option<(InodeId, u64)>,
+        shard_epoch: Option<u64>,
+        fail_closed: bool,
+    ) -> zulufs_common::Result<()> {
+        Box::pin(async move {
+        let mut chain_table = if self.placement.is_leader() {
+            self.placement.fsm().snapshot_chain_table().0
+        } else {
+            match fetch_chain_table(&self.placement, &self.transport, None, false).await {
+                Ok(ct) => ct,
+                Err(e) => {
+                    if self.placement.placement_rpc_candidates().is_empty() {
+                        self.placement.fsm().snapshot_chain_table().0
+                    } else if fail_closed {
+                        return Err(e);
+                    } else {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if chain_table.targets.is_empty() {
+            return Ok(());
+        }
+        let req = zulufs_common::StorageRevokeWriteCapReq {
+            shard_id: self.fsm.config().home_shard,
+            inode_min_cap_gen: inode_min,
+            min_shard_cap_epoch: shard_epoch,
+            retention_until_ms: now_wall_ms().saturating_add(180_000),
+        };
+        let inner = zulufs_common::encode_compact(&req)?;
+        let mut peer_key = zulufs_common::derive_storage_peer_key(&self.node_secret);
+        let mut refreshed_once = false;
+        let mut targets: Vec<_> = chain_table
+            .targets
+            .values()
+            .filter(|t| t.state != zulufs_common::TargetState::EvictedRebuilding)
+            .cloned()
+            .collect();
+        let mut idx = 0usize;
+        while idx < targets.len() {
+            let tinfo = targets[idx].clone();
+            let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+            let sealed = zulufs_common::seal_authenticated_payload(
+                zulufs_common::ControlAuthRole::StoragePeer,
+                &peer_key,
+                RpcOpCode::StorageRevokeWriteCap as u16,
+                now_wall_ms(),
+                &inner,
+            );
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::StorageRevokeWriteCap as u16,
+                zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                0,
+                zulufs_common::ChainEpoch(chain_table.table_epoch),
+                zulufs_common::ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.transport.call_rpc(&ep, hdr, Bytes::from(sealed)),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => {
+                    idx += 1;
+                }
+                Ok(Err(ZulufsError::InvalidArgument(ref msg)))
+                    if msg.contains("unsupported StorageRpcServer op_code") =>
+                {
+                    tracing::warn!(
+                        target_id = tinfo.target_id.0,
+                        "StorageTarget does not support StorageRevokeWriteCap; skipping for rolling upgrade"
+                    );
+                    idx += 1;
+                }
+                Ok(Err(err)) => {
+                    if !refreshed_once {
+                        let fresh_opt = if self.placement.is_leader() {
+                            Some(self.placement.fsm().snapshot_chain_table().0)
+                        } else {
+                            fetch_chain_table(&self.placement, &self.transport, None, true)
+                                .await
+                                .ok()
+                        };
+                        if let Some(fresh) = fresh_opt {
+                            refreshed_once = true;
+                            chain_table = fresh;
+                            targets = chain_table
+                                .targets
+                                .values()
+                                .filter(|t| {
+                                    t.state != zulufs_common::TargetState::EvictedRebuilding
+                                })
+                                .cloned()
+                                .collect();
+                            idx = 0;
+                            continue;
+                        }
+                    }
+                    if fail_closed {
+                        peer_key.fill(0);
+                        return Err(err);
+                    }
+                    idx += 1;
+                }
+                Err(_) => {
+                    if !refreshed_once {
+                        let fresh_opt = if self.placement.is_leader() {
+                            Some(self.placement.fsm().snapshot_chain_table().0)
+                        } else {
+                            fetch_chain_table(&self.placement, &self.transport, None, true)
+                                .await
+                                .ok()
+                        };
+                        if let Some(fresh) = fresh_opt {
+                            refreshed_once = true;
+                            chain_table = fresh;
+                            targets = chain_table
+                                .targets
+                                .values()
+                                .filter(|t| {
+                                    t.state != zulufs_common::TargetState::EvictedRebuilding
+                                })
+                                .cloned()
+                                .collect();
+                            idx = 0;
+                            continue;
+                        }
+                    }
+                    if fail_closed {
+                        peer_key.fill(0);
+                        return Err(ZulufsError::TransportClosed(format!(
+                            "StorageRevokeWriteCap timed out on {:?} ({})",
+                            tinfo.target_id, tinfo.endpoint
+                        )));
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        peer_key.fill(0);
+        Ok(())
+        })
+        .await
+    }
+
+    async fn propose_local_rename_with_cap_revocation(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        src_dm: &zulufs_common::DirMeta,
+        dst_dm: &zulufs_common::DirMeta,
+        cmd: NamespaceCmd,
+    ) -> zulufs_common::Result<Vec<u8>> {
+        Box::pin(async move {
+            let src_h16 = dir_name_hash16(src_name.as_bytes());
+            let mut forced_ino: Option<InodeId> = None;
+            for _attempt in 0..4u8 {
+                let mut frozen_ino: Option<InodeId> = None;
+                let cand_ino = if let Some(ino) = forced_ino.take() {
+                    Some(ino)
+                } else if let Ok(Some(de)) = self
+                    .kv
+                    .get_dentry(self.cfs.dir_cf, src_parent, src_h16, src_name.as_bytes())
+                    .await
+                    && let Ok(Some(attr)) = self
+                        .fsm
+                        .load_inode(self.kv.as_ref(), self.cfs, de.inode_id)
+                        .await
+                    && attr.file_type == FileType::Regular
+                    && (src_dm.quota_root_ino != dst_dm.quota_root_ino
+                        || attr.quota_root_ino != dst_dm.quota_root_ino)
+                {
+                    Some(de.inode_id)
+                } else {
+                    None
+                };
+                if let Some(ino) = cand_ino {
+                    let freeze_until_ms = now_wall_ms().saturating_add(10_000);
+                    let raw_gen = self
+                        .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                            inode_id: ino,
+                            freeze_until_ms,
+                        })
+                        .await?;
+                    let new_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
+                    frozen_ino = Some(ino);
+                    if let Err(err) = self
+                        .push_storage_write_cap_revoke(Some((ino, new_gen)), None, true)
+                        .await
+                    {
+                        let _ = self
+                            .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap { inode_id: ino })
+                            .await;
+                        return Err(err);
+                    }
+                }
+                match self.propose_quota_aware(cmd.clone()).await {
+                    Ok(raw) => {
+                        if let Some(ino) = frozen_ino
+                            && m5_enterprise::load_inode_write_cap_freeze(
+                                self.kv.as_ref(),
+                                self.cfs,
+                                ino,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            let _ = self
+                                .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap {
+                                    inode_id: ino,
+                                })
+                                .await;
+                        }
+                        return Ok(raw);
+                    }
+                    Err(ZulufsError::StaleHandle(ref msg))
+                        if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                    {
+                        if let Some(ino) = frozen_ino {
+                            let _ = self
+                                .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap {
+                                    inode_id: ino,
+                                })
+                                .await;
+                        }
+                        if let Some(raw_id) = msg
+                            .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            forced_ino = Some(InodeId::from_raw(raw_id));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ino) = frozen_ino {
+                            let _ = self
+                                .propose_internal(NamespaceCmd::UnfreezeInodeWriteCap {
+                                    inode_id: ino,
+                                })
+                                .await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Err(ZulufsError::Busy(
+                "cross-quota rename write-capability revocation contended; retry".into(),
+            ))
+        })
+        .await
+    }
+
     pub async fn reserve_chunks_v2(
         &self,
         req: zulufs_common::ReserveChunksV2Req,
@@ -4227,21 +4577,37 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let raw = self
             .propose_quota_aware(NamespaceCmd::ReserveChunksV2(req))
             .await?;
-        let mut resp: ReserveChunksV2Resp = zulufs_common::decode_compact(&raw)?;
+        let (mut resp, cap_gen, shard_cap_epoch): (ReserveChunksV2Resp, u64, u64) =
+            zulufs_common::decode_compact(&raw)?;
         let mut cap_key = zulufs_common::derive_write_cap_key(&self.node_secret);
-        let ttl_ms = if resp.paid_byte_limit.is_some() {
-            zulufs_common::DEFAULT_FINITE_WRITE_CAP_TTL_MS
-        } else {
-            zulufs_common::DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS
-        };
-        let expires_at_ms = zulufs_common::current_wall_ms().saturating_add(ttl_ms);
-        resp.write_cap = Some(zulufs_common::WriteCapToken::sign(
-            &cap_key,
-            inode_id,
-            resp.truncate_seq,
-            resp.paid_byte_limit,
-            expires_at_ms,
-        ));
+        let now_ms = zulufs_common::current_wall_ms();
+        resp.write_cap = Some(match resp.paid_byte_limit {
+            Some(lim) => zulufs_common::WriteCapToken::sign_with_flags(
+                &cap_key,
+                inode_id,
+                resp.truncate_seq,
+                cap_gen,
+                shard_cap_epoch,
+                0,
+                lim,
+                now_ms.saturating_add(zulufs_common::DEFAULT_FINITE_WRITE_CAP_TTL_MS),
+            ),
+            None => {
+                let alloc_limit = u64::from(resp.alloc_map.reserved_upper_bound())
+                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                    .max(resp.size);
+                zulufs_common::WriteCapToken::sign_with_flags(
+                    &cap_key,
+                    inode_id,
+                    resp.truncate_seq,
+                    cap_gen,
+                    shard_cap_epoch,
+                    zulufs_common::WRITE_CAP_FLAG_UNLIMITED,
+                    alloc_limit,
+                    now_ms.saturating_add(zulufs_common::DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS),
+                )
+            }
+        });
         cap_key.fill(0);
         Ok(resp)
     }
@@ -4388,14 +4754,58 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     },
                     None => NamespaceCmd::SealAndAtomicRename(req.clone()),
                 };
-                match self.propose_quota_aware(cmd).await {
+                let tmp_ino_opt = self
+                    .kv
+                    .get_dentry(
+                        self.cfs.dir_cf,
+                        req.tmp_parent,
+                        src_h16,
+                        req.tmp_name.as_bytes(),
+                    )
+                    .await?
+                    .map(|de| de.inode_id);
+                let prev_cap_gen = match tmp_ino_opt {
+                    Some(ino) => {
+                        m5_enterprise::load_inode_write_cap_gen(self.kv.as_ref(), self.cfs, ino)
+                            .await
+                            .unwrap_or(0)
+                    }
+                    None => 0,
+                };
+                match self
+                    .propose_local_rename_with_cap_revocation(
+                        req.tmp_parent,
+                        &req.tmp_name,
+                        &src_dm,
+                        &dst_dm,
+                        cmd,
+                    )
+                    .await
+                {
                     Ok(raw) => {
+                        let attr: InodeAttr = zulufs_common::decode_compact(&raw)?;
+                        if let Ok(new_gen) = m5_enterprise::load_inode_write_cap_gen(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            attr.inode_id,
+                        )
+                        .await
+                            && new_gen > prev_cap_gen
+                        {
+                            let _ = self
+                                .push_storage_write_cap_revoke(
+                                    Some((attr.inode_id, new_gen)),
+                                    None,
+                                    false,
+                                )
+                                .await;
+                        }
                         {
                             let _op_guard = self.lease_op_lock.lock().await;
                             let now_ms = self.ensure_term_seeded().await?;
                             self.refresh_existing_session_lease(sess_id, now_ms);
                         }
-                        return zulufs_common::decode_compact(&raw);
+                        return Ok(attr);
                     }
                     Err(ZulufsError::StaleDirPartitionEpoch { .. }) => {
                         src_dm = self.fetch_dir_meta_any_shard(req.tmp_parent).await?;
@@ -6184,9 +6594,26 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::ApplyOutboxOpReq,
     ) -> zulufs_common::Result<()> {
+        let is_qroot_op = matches!(
+            req.item.op,
+            zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot { .. }
+        );
+        let prev_epoch = if is_qroot_op {
+            self.current_shard_write_cap_epoch().await.unwrap_or(0)
+        } else {
+            0
+        };
         let _ = self
             .propose_internal(NamespaceCmd::ApplyOutboxOp(req))
             .await?;
+        if is_qroot_op
+            && let Ok(new_epoch) = self.current_shard_write_cap_epoch().await
+            && new_epoch > prev_epoch
+        {
+            let _ = self
+                .push_storage_write_cap_revoke(None, Some(new_epoch), false)
+                .await;
+        }
         Ok(())
     }
 
@@ -6273,6 +6700,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if let Some(err) = last_sync_err {
             return Err(err);
         }
+        let new_shard_epoch = self.current_shard_write_cap_epoch().await?;
+        self.push_storage_write_cap_revoke(None, Some(new_shard_epoch), true)
+            .await?;
         let refreshed = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, dir_ino)
             .await?
             .unwrap_or(quota);
@@ -6398,10 +6828,17 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::RecallQuotaGrantReq,
     ) -> zulufs_common::Result<zulufs_common::RecallQuotaGrantResp> {
+        let prev_epoch = self.current_shard_write_cap_epoch().await.unwrap_or(0);
         let raw = self
             .propose_internal(NamespaceCmd::RecallQuotaGrant(req))
             .await?;
         let mut resp: zulufs_common::RecallQuotaGrantResp = zulufs_common::decode_compact(&raw)?;
+        if let Ok(new_epoch) = self.current_shard_write_cap_epoch().await
+            && new_epoch > prev_epoch
+        {
+            self.push_storage_write_cap_revoke(None, Some(new_epoch), true)
+                .await?;
+        }
         let pre_outbox = self
             .kv
             .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)

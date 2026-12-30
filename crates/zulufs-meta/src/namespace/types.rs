@@ -78,6 +78,12 @@ pub const PREFIX_TRASH_RESTORE_DEDUP: &[u8] = b"HR/";
 pub const PREFIX_TRASH_UNRESOLVED: &[u8] = b"HU/";
 pub const KEY_PURGED_BITMAP: &[u8] = b"P/purged_bitmap";
 pub const KEY_NS_COUNTERS: &[u8] = b"X/meta";
+/// Per-inode monotonic `WriteCapToken` revocation generation (`b"CG/{inode_id_be8}" -> u64 LE`).
+pub const PREFIX_INODE_WRITE_CAP_GEN: &[u8; 3] = b"CG/";
+/// Short-lived per-inode `WriteCapToken` freeze fence during cross-quota rename (`b"CF/{inode_id_be8}" -> u64 LE expires_at_ms`).
+pub const PREFIX_INODE_WRITE_CAP_FREEZE: &[u8; 3] = b"CF/";
+/// Per-shard monotonic `WriteCapToken` revocation epoch bumped on quota policy changes (`b"CE/epoch" -> u64 LE`).
+pub const KEY_SHARD_WRITE_CAP_EPOCH: &[u8] = b"CE/epoch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirOwnerMode {
@@ -732,4 +738,14 @@ pub enum NamespaceCmd {
     },
     /// Reserves chunks with an optional sub-chunk `min_write_end` and returns `paid_byte_limit` (`0x0343`).
     ReserveChunksV2(ReserveChunksV2Req),
+    /// Bumps an inode's write-capability generation and temporarily blocks new capability issuance
+    /// while a cross-quota rename pushes revocation floors to storage targets.
+    FreezeInodeWriteCap {
+        inode_id: InodeId,
+        freeze_until_ms: u64,
+    },
+    /// Clears a temporary per-inode write-capability freeze fence after abort or no-op rename.
+    UnfreezeInodeWriteCap {
+        inode_id: InodeId,
+    },
 }

@@ -198,38 +198,60 @@ pub async fn run_online_fsck_with_auth(
                 .push(idx);
         }
 
-        let delete_on_ep =
-            |ep: EndpointAddr, chain_id: ChainId, epoch: ChainEpoch, chunk_id: ChunkId| {
-                let transport = Arc::clone(&transport);
-                async move {
-                    let del_req = StorageDeleteChunkReq {
-                        chain_id,
-                        chain_epoch: epoch,
-                        chunk_id,
-                        cutoff_truncate_seq: None,
-                    };
-                    let payload = match zulufs_common::encode_compact_bytes(&del_req) {
-                        Ok(v) => v,
-                        Err(_) => return false,
-                    };
-                    let hdr = WireFrameHeader::new(
-                        RpcOpCode::StorageDeleteChunk as u16,
-                        WIRE_FLAG_MUTATING,
-                        transport.tcp().next_request_id(),
-                        epoch,
-                        ChunkVersion::ZERO,
-                        0,
-                        0,
-                    );
-                    if let Ok(bytes) = transport.call_rpc(&ep, hdr, payload).await
-                        && let Ok(resp) =
-                            zulufs_common::decode_compact::<StorageDeleteChunkResp>(&bytes)
-                    {
-                        return resp.deleted;
+        let delete_on_ep = |tinfo: &zulufs_common::TargetInfo,
+                            chain_id: ChainId,
+                            epoch: ChainEpoch,
+                            chunk_id: ChunkId| {
+            let transport = Arc::clone(&transport);
+            let ep = EndpointAddr::from(tinfo.endpoint.as_str());
+            let mut scrub_key = zulufs_common::derive_target_scrub_key(
+                &auth.secret,
+                tinfo.target_id,
+                tinfo.host_id,
+                tinfo.rack_id,
+                &tinfo.endpoint,
+            );
+            let role = auth.role;
+            async move {
+                let del_req = StorageDeleteChunkReq {
+                    chain_id,
+                    chain_epoch: epoch,
+                    chunk_id,
+                    cutoff_truncate_seq: None,
+                };
+                let inner = match zulufs_common::encode_compact(&del_req) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        scrub_key.fill(0);
+                        return false;
                     }
-                    false
+                };
+                let sealed = bytes::Bytes::from(zulufs_common::seal_authenticated_payload(
+                    role,
+                    &scrub_key,
+                    RpcOpCode::StorageDeleteChunk as u16,
+                    zulufs_common::current_wall_ms(),
+                    &inner,
+                ));
+                scrub_key.fill(0);
+                let hdr = WireFrameHeader::new(
+                    RpcOpCode::StorageDeleteChunk as u16,
+                    WIRE_FLAG_MUTATING | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                    transport.tcp().next_request_id(),
+                    epoch,
+                    ChunkVersion::ZERO,
+                    sealed.len() as u32,
+                    0,
+                );
+                if let Ok(bytes) = transport.call_rpc(&ep, hdr, sealed).await
+                    && let Ok(resp) =
+                        zulufs_common::decode_compact::<StorageDeleteChunkResp>(&bytes)
+                {
+                    return resp.deleted;
                 }
-            };
+                false
+            }
+        };
 
         for ((chain_id, chunk_id), indices) in verified_groups {
             let mut head_deleted = false;
@@ -237,8 +259,7 @@ pub async fn run_online_fsck_with_auth(
                 && let Some(head_id) = chain.head()
                 && let Some(head_info) = chain_table.targets.get(&head_id)
             {
-                let ep = EndpointAddr::from(head_info.endpoint.as_str());
-                head_deleted = delete_on_ep(ep, chain_id, chain.chain_epoch, chunk_id).await;
+                head_deleted = delete_on_ep(head_info, chain_id, chain.chain_epoch, chunk_id).await;
             }
             if head_deleted {
                 for idx in indices {
@@ -255,12 +276,11 @@ pub async fn run_online_fsck_with_auth(
                     .chains
                     .get(&chain_id)
                     .map_or(ChainEpoch(0), |c| c.chain_epoch);
-                if let Some(tinfo) = chain_table.targets.get(&tid) {
-                    let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-                    if delete_on_ep(ep, chain_id, epoch, chunk_id).await {
-                        orphan_candidates[idx].repaired = true;
-                        orphans_reclaimed += 1;
-                    }
+                if let Some(tinfo) = chain_table.targets.get(&tid)
+                    && delete_on_ep(tinfo, chain_id, epoch, chunk_id).await
+                {
+                    orphan_candidates[idx].repaired = true;
+                    orphans_reclaimed += 1;
                 }
             }
         }
