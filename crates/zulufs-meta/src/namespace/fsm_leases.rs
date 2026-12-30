@@ -5,8 +5,8 @@
 use bytes::Bytes;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, ChunkAllocMap, ChunkStripeRecord, DirEntry, ExpectedDentry, FileType,
-    FlockMode, InodeAttr, InodeId, OpenFileResp, RenameReq, ReserveChunksResp, Result,
-    SealAndAtomicRenameReq, UnlinkReq, WriteBufferMode, ZulufsError, dir_name_hash16,
+    FlockMode, InodeAttr, InodeId, OpenFileResp, RenameReq, ReserveChunksResp, ReserveChunksV2Resp,
+    Result, SealAndAtomicRenameReq, UnlinkReq, WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{
     CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, KvWriteBatch, PurgedInodeDelta, RmwOp,
@@ -21,8 +21,8 @@ use crate::namespace::m5_enterprise::{
     MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, MAX_QUOTA_FILE_SIZE_BYTES,
     QuotaBatchCache, charge_inode_size_growth_cached, check_and_charge_quota,
     check_and_charge_quota_cached, commit_chunk_reservation_charge_cached,
-    effective_inode_quota_bytes, inode_max_writable_tail_bytes, load_dir_parent_gen,
-    load_inode_quota_reserved_bytes, plan_chunk_reservation_quota_headroom,
+    effective_inode_quota_bytes, has_finite_byte_quota_cached, inode_max_writable_tail_bytes,
+    load_dir_parent_gen, load_inode_quota_reserved_bytes, plan_chunk_reservation_quota_headroom,
     release_inode_quota_reservation_cached, retire_deleted_directory, retire_inode_quota_bytes,
     stage_dir_parent_gen, stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
     try_reserve_chunk_tail_headroom_cached, validate_expected_size_chunks,
@@ -868,6 +868,7 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                         src_attr.size,
                         0,
                         rem,
+                        false,
                     )
                     .await?
                 } else {
@@ -1281,11 +1282,19 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     false,
                 )
                 .await?;
+                let old_chunks = attr.alloc_map.reserved_upper_bound();
+                let target_chunks = match plan {
+                    Some((rem, _)) => (attr.size.saturating_add(cur_qr).saturating_add(rem)
+                        / chunk_bytes)
+                        .min(u64::from(need)) as u32,
+                    None => need,
+                };
+                let expanded = target_chunks > old_chunks;
                 if let ChunkAllocMap::Dense {
                     ref mut chunk_count,
                 } = attr.alloc_map
                 {
-                    *chunk_count = (*chunk_count).max(need);
+                    *chunk_count = (*chunk_count).max(target_chunks);
                 }
                 if let Some((rem, _)) = plan {
                     let counters = match counters_opt.as_mut() {
@@ -1305,6 +1314,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         attr.size,
                         cur_qr,
                         rem,
+                        !expanded,
                     )
                     .await?;
                 }
@@ -1347,6 +1357,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         attr.size,
                         cur_qr,
                         rem,
+                        true,
                     )
                     .await?;
                 }
@@ -1834,45 +1845,66 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             }
             Ok(Vec::new())
         }
-        NamespaceCmd::ReserveChunks(req) => {
-            let Some(required_chunks) = req.target_chunk_idx.checked_add(1) else {
+        cmd @ (NamespaceCmd::ReserveChunks(_) | NamespaceCmd::ReserveChunksV2(_)) => {
+            let (inode_id, target_chunk_idx, sparse, requested_min_write_end, is_v2) = match cmd {
+                NamespaceCmd::ReserveChunks(req) => {
+                    (req.inode_id, req.target_chunk_idx, req.sparse, None, false)
+                }
+                NamespaceCmd::ReserveChunksV2(req) => (
+                    req.inode_id,
+                    req.target_chunk_idx,
+                    req.sparse,
+                    req.min_write_end,
+                    true,
+                ),
+                _ => unreachable!(),
+            };
+            let Some(required_chunks) = target_chunk_idx.checked_add(1) else {
                 return Err(ZulufsError::InvalidArgument(
                     "target_chunk_idx u32::MAX is not addressable".into(),
                 ));
             };
+            let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+            let chunk_end = u64::from(required_chunks).saturating_mul(chunk_bytes);
+            if is_v2 && let Some(req_end) = requested_min_write_end {
+                if req_end == 0 {
+                    return Err(ZulufsError::InvalidArgument(
+                        "min_write_end must be greater than 0".into(),
+                    ));
+                }
+                if req_end > chunk_end {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "min_write_end {req_end} exceeds target chunk {target_chunk_idx} end {chunk_end}"
+                    )));
+                }
+            }
             let mut attr = fsm
-                .load_inode(kv, cfs, req.inode_id)
+                .load_inode(kv, cfs, inode_id)
                 .await?
-                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
-            let open_st = fsm.load_open_state(kv, cfs, req.inode_id).await?;
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{inode_id:?}")))?;
+            let open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
             if open_st.crashed_writer_pending_trim {
                 return Err(ZulufsError::QuotaExceeded(format!(
                     "inode {:?} is fenced after exceeding directory quota; close or truncate before reserving additional chunks",
-                    req.inode_id
+                    inode_id
                 )));
             }
-            let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, req.inode_id).await?;
-            let already_alloc = attr.alloc_map.is_allocated(req.target_chunk_idx);
+            let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, inode_id).await?;
+            let already_alloc = attr.alloc_map.is_allocated(target_chunk_idx);
             let cur_tail = inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
+            let existing_upper_end =
+                u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(chunk_bytes);
+            let paid = attr.size.saturating_add(cur_qr);
+            let effective_min_end = if is_v2 {
+                requested_min_write_end.unwrap_or(chunk_end)
+            } else {
+                // Legacy ReserveChunksResp cannot convey a sub-chunk paid_byte_limit, so every
+                // chunk exposed in alloc_map must be 100% paid before returning.
+                chunk_end.max(existing_upper_end)
+            };
             let mut quota_cache = QuotaBatchCache::default();
-            let chunk_bytes = CHUNK_SIZE_BYTES as u64;
-            let plan = if !already_alloc || cur_qr < cur_tail {
-                let chunk_min_end = u64::from(req.target_chunk_idx)
-                    .saturating_mul(chunk_bytes)
-                    .saturating_add(1);
-                let min_write_end = if already_alloc {
-                    attr.size.saturating_add(1).max(chunk_min_end)
-                } else {
-                    chunk_min_end
-                };
-                let preferred_extra = if !already_alloc {
-                    let chunk_end = u64::from(req.target_chunk_idx)
-                        .saturating_add(1)
-                        .saturating_mul(chunk_bytes);
-                    chunk_end.saturating_sub(attr.size).min(chunk_bytes)
-                } else {
-                    cur_tail - cur_qr
-                };
+            let plan = if !already_alloc || cur_qr < cur_tail || effective_min_end > paid {
+                let preferred_extra = chunk_end.max(existing_upper_end).saturating_sub(paid);
                 plan_chunk_reservation_quota_headroom(
                     fsm,
                     kv,
@@ -1881,24 +1913,24 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     attr.quota_root_ino,
                     attr.size,
                     cur_qr,
-                    min_write_end,
+                    effective_min_end,
                     required_chunks,
                     preferred_extra,
-                    !already_alloc,
+                    false,
                 )
                 .await?
             } else {
                 None
             };
             let quota_max_dense = plan.map(|(_, m)| m);
-            if req.sparse {
-                attr.alloc_map.mark_allocated(req.target_chunk_idx);
+            if sparse {
+                attr.alloc_map.mark_allocated(target_chunk_idx);
             } else {
                 let current_res = attr.alloc_map.reserved_upper_bound();
                 if required_chunks > MAX_DENSE_RESERVATION_CHUNKS
-                    || req.target_chunk_idx > current_res.saturating_add(MAX_DENSE_STEP_CHUNKS)
+                    || target_chunk_idx > current_res.saturating_add(MAX_DENSE_STEP_CHUNKS)
                 {
-                    attr.alloc_map.mark_allocated_sparse(req.target_chunk_idx);
+                    attr.alloc_map.mark_allocated_sparse(target_chunk_idx);
                 } else {
                     let target_watermark =
                         ChunkAllocMap::next_reservation_watermark(current_res, required_chunks);
@@ -1911,17 +1943,18 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                             *chunk_count = (*chunk_count).max(clamped_watermark);
                         }
                         ChunkAllocMap::Sparse(bm) => {
-                            bm.insert(req.target_chunk_idx);
+                            bm.insert(target_chunk_idx);
                         }
                     }
                 }
             }
-            debug_assert!(attr.alloc_map.is_allocated(req.target_chunk_idx));
+            debug_assert!(attr.alloc_map.is_allocated(target_chunk_idx));
+            let mut next_qr = cur_qr;
             if let Some((rem, _)) = plan
-                && rem > 0
+                && inode_max_writable_tail_bytes(&attr.alloc_map, attr.size) > cur_qr
             {
                 let mut counters = fsm.load_counters(kv, cfs).await?;
-                let _ = commit_chunk_reservation_charge_cached(
+                next_qr = commit_chunk_reservation_charge_cached(
                     fsm,
                     kv,
                     cfs,
@@ -1929,23 +1962,47 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     &mut counters,
                     &mut quota_cache,
                     attr.quota_root_ino,
-                    req.inode_id,
+                    inode_id,
                     &attr.alloc_map,
                     attr.size,
                     cur_qr,
                     rem,
+                    is_v2,
                 )
                 .await?;
-                fsm.stage_counters(cfs, batch, &counters)?;
+                if next_qr != cur_qr {
+                    fsm.stage_counters(cfs, batch, &counters)?;
+                }
             }
             fsm.stage_inode(cfs, batch, &attr)?;
-            let resp = ReserveChunksResp {
-                alloc_map: attr.alloc_map,
-                truncate_seq: attr.truncate_seq,
-                size: attr.size,
-                pending_zero_offset: attr.pending_zero_offset,
-            };
-            zulufs_common::encode_compact(&resp)
+            if is_v2 {
+                let has_finite_quota = plan.is_some()
+                    || has_finite_byte_quota_cached(
+                        fsm,
+                        kv,
+                        cfs,
+                        &mut quota_cache,
+                        attr.quota_root_ino,
+                    )
+                    .await?;
+                let paid_byte_limit = has_finite_quota.then(|| attr.size.saturating_add(next_qr));
+                let resp = ReserveChunksV2Resp {
+                    alloc_map: attr.alloc_map,
+                    truncate_seq: attr.truncate_seq,
+                    size: attr.size,
+                    pending_zero_offset: attr.pending_zero_offset,
+                    paid_byte_limit,
+                };
+                zulufs_common::encode_compact(&resp)
+            } else {
+                let resp = ReserveChunksResp {
+                    alloc_map: attr.alloc_map,
+                    truncate_seq: attr.truncate_seq,
+                    size: attr.size,
+                    pending_zero_offset: attr.pending_zero_offset,
+                };
+                zulufs_common::encode_compact(&resp)
+            }
         }
         NamespaceCmd::RecordChunkStripeOverride(req) => {
             let mut attr = fsm
@@ -2012,13 +2069,14 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 let cur_qr =
                     load_inode_quota_reserved_bytes(kv, cfs, req.chunk_id.inode_id).await?;
                 let chunk_bytes = CHUNK_SIZE_BYTES as u64;
-                let min_write_end = u64::from(req.chunk_id.chunk_index)
-                    .saturating_mul(chunk_bytes)
-                    .saturating_add(1);
                 let chunk_end = u64::from(req.chunk_id.chunk_index)
                     .saturating_add(1)
                     .saturating_mul(chunk_bytes);
-                let preferred_extra = chunk_end.saturating_sub(attr.size).min(chunk_bytes);
+                let existing_upper_end =
+                    u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(chunk_bytes);
+                let min_write_end = chunk_end.max(existing_upper_end);
+                let preferred_extra =
+                    min_write_end.saturating_sub(attr.size.saturating_add(cur_qr));
                 let required_chunks = req.chunk_id.chunk_index.saturating_add(1);
                 let plan = plan_chunk_reservation_quota_headroom(
                     fsm,
@@ -2031,15 +2089,15 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     min_write_end,
                     required_chunks,
                     preferred_extra,
-                    true,
+                    false,
                 )
                 .await?;
                 attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);
                 if let Some((rem, _)) = plan
-                    && rem > 0
+                    && inode_max_writable_tail_bytes(&attr.alloc_map, attr.size) > cur_qr
                 {
                     let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
-                    let _ = commit_chunk_reservation_charge_cached(
+                    let next_qr = commit_chunk_reservation_charge_cached(
                         fsm,
                         kv,
                         cfs,
@@ -2052,8 +2110,12 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         attr.size,
                         cur_qr,
                         rem,
+                        false,
                     )
                     .await?;
+                    if next_qr == cur_qr {
+                        counters_opt = None;
+                    }
                 }
             } else {
                 attr.alloc_map.mark_allocated(req.chunk_id.chunk_index);

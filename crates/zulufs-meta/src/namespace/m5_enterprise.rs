@@ -556,30 +556,9 @@ pub(crate) fn inode_max_writable_tail_bytes(
     alloc_map: &zulufs_common::ChunkAllocMap,
     attr_size: u64,
 ) -> u64 {
-    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
-    match alloc_map {
-        zulufs_common::ChunkAllocMap::Dense { chunk_count } => u64::from(*chunk_count)
-            .saturating_mul(chunk_bytes)
-            .saturating_sub(attr_size),
-        zulufs_common::ChunkAllocMap::Sparse(bm) => {
-            let full_chunks = (attr_size / chunk_bytes).min(u64::from(u32::MAX)) as u32;
-            let partial_rem = attr_size % chunk_bytes;
-            let below_full = if full_chunks == 0 {
-                0
-            } else {
-                bm.rank(full_chunks - 1)
-            };
-            let tail_chunks = bm.len().saturating_sub(below_full);
-            let partial_deduct = if partial_rem > 0 && bm.contains(full_chunks) {
-                partial_rem
-            } else {
-                0
-            };
-            tail_chunks
-                .saturating_mul(chunk_bytes)
-                .saturating_sub(partial_deduct)
-        }
-    }
+    u64::from(alloc_map.reserved_upper_bound())
+        .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+        .saturating_sub(attr_size)
 }
 
 /// Charges `old_size -> new_size` growth, first absorbing bytes already paid in `cur_qr`
@@ -831,7 +810,53 @@ pub(crate) async fn plan_chunk_reservation_quota_headroom<K: KvEngine>(
     Ok(Some((rem, max_dense)))
 }
 
+/// Returns `Ok(true)` when `quota_root_ino` is governed by a finite byte quota (home `DirQuota`
+/// with `max_bytes > 0`, or remote uninitialized / finite `QuotaGrant`).
+pub(crate) async fn has_finite_byte_quota_cached<K: KvEngine>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    quota_cache: &mut QuotaBatchCache,
+    quota_root_ino: Option<InodeId>,
+) -> Result<bool> {
+    let Some(qroot) = quota_root_ino else {
+        return Ok(false);
+    };
+    if qroot.home_shard() == fsm.config().home_shard {
+        if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.quotas.entry(qroot) {
+            let loaded = load_dir_quota(kv, cfs, qroot).await?;
+            if let Some(ref q) = loaded {
+                quota_cache
+                    .initial_home_used
+                    .insert(qroot, (q.used_bytes, q.used_inodes));
+            }
+            e.insert(loaded);
+        }
+        return Ok(quota_cache
+            .quotas
+            .get(&qroot)
+            .and_then(Option::as_ref)
+            .is_some_and(|q| q.max_bytes > 0));
+    }
+    if let std::collections::hash_map::Entry::Vacant(e) = quota_cache.grants.entry(qroot) {
+        let loaded = load_quota_grant(kv, cfs, qroot).await?;
+        let init_avail = if loaded.initialized {
+            (loaded.avail_bytes, loaded.avail_inodes)
+        } else {
+            (0, 0)
+        };
+        quota_cache.initial_grant_avail.insert(qroot, init_avail);
+        e.insert(loaded);
+    }
+    let grant = quota_cache.grants.get(&qroot).expect("inserted");
+    Ok(!grant.initialized || (!grant.unquoted && !grant.max_bytes_unlimited))
+}
+
 /// Charges newly reserved chunk bytes after updating `alloc_map` and persists `b"KB/{ino}"`.
+///
+/// When `allow_partial_tail == false`, callers that cannot return a sub-chunk `paid_byte_limit`
+/// strictly require enough headroom to cover the full writable tail (rejecting with `EDQUOT`
+/// rather than exposing unpaid chunk bytes).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_chunk_reservation_charge_cached<K: KvEngine>(
     fsm: &NamespaceFsm,
@@ -846,12 +871,27 @@ pub(crate) async fn commit_chunk_reservation_charge_cached<K: KvEngine>(
     attr_size: u64,
     cur_qr: u64,
     rem: u64,
+    allow_partial_tail: bool,
 ) -> Result<u64> {
     let desired_qr = inode_max_writable_tail_bytes(alloc_map, attr_size);
-    if desired_qr <= cur_qr || rem == 0 {
+    if desired_qr <= cur_qr {
         return Ok(cur_qr);
     }
-    let charge = (desired_qr - cur_qr).min(rem).min(i64::MAX as u64);
+    let needed = desired_qr - cur_qr;
+    if !allow_partial_tail && needed > rem {
+        return Err(ZulufsError::QuotaExceeded(format!(
+            "insufficient remaining quota headroom ({rem} < {needed}) to cover full chunk reservation tail for {ino:?}"
+        )));
+    }
+    if rem == 0 {
+        return Ok(cur_qr);
+    }
+    let charge = if allow_partial_tail {
+        needed.min(rem)
+    } else {
+        needed
+    }
+    .min(i64::MAX as u64);
     if charge == 0 {
         return Ok(cur_qr);
     }
@@ -939,6 +979,7 @@ pub(crate) async fn try_reserve_chunk_tail_headroom_cached<K: KvEngine>(
         attr_size,
         cur_qr,
         rem,
+        true,
     )
     .await
 }

@@ -33,10 +33,9 @@ use zulufs_common::{
     ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MAX_POSIX_PATH_COMPONENTS, MkdirReq,
     OpenFileReq, OpenFileResp, PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq,
     PurgeTrashReq, PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
-    ReserveChunksReq, ReserveChunksResp, RestoreTrashReq, Result, RmdirReq, RpcOpCode,
-    SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp,
-    SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode,
-    ZulufsError, validate_posix_path,
+    RestoreTrashReq, Result, RmdirReq, RpcOpCode, SealAndAtomicRenameReq, SetDirQuotaReq,
+    SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp, SymlinkReq, TINY_KV_MAX_BYTES,
+    TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode, ZulufsError, validate_posix_path,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{
@@ -501,13 +500,8 @@ impl ZulufsClient {
         max_in_flight_subblocks: usize,
         origin: MutationOrigin,
     ) -> Result<CheckpointWriter> {
-        let direct_hint = Some(
-            expected_size
-                .unwrap_or(CHUNK_SIZE_BYTES as u64)
-                .max(TINY_KV_MAX_BYTES as u64 + 1),
-        );
         let (fh, attr) = self
-            .create_as(tmp_parent, tmp_name, mode, 0, 0, direct_hint, origin)
+            .create_as(tmp_parent, tmp_name, mode, 0, 0, expected_size, origin)
             .await?;
         self.session.with_inode_state_mut(fh.inode_id, |st| {
             st.write_mode = WriteBufferMode::DirectUnbuffered;
@@ -706,6 +700,12 @@ impl ZulufsClient {
             open_handles: 1,
             writer_handles: 1,
         });
+        let init_limit = resp.attr.quota_root_ino.map(|_| {
+            u64::from(resp.attr.alloc_map.reserved_upper_bound())
+                .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                .max(resp.attr.size)
+        });
+        self.session.set_paid_byte_limit(ino, init_limit);
         drop(_io_guard);
         self.coherence
             .on_entry_created(origin, parent, name, ino, false)
@@ -787,9 +787,12 @@ impl ZulufsClient {
             resp.write_mode
         };
         let mut prev_writers = 0u32;
+        let mut seq_changed_for_limit = false;
+        let mut prev_had_no_qroot = false;
         let updated = self.session.with_inode_state_mut(inode_id, |st| {
             let had_handles = st.open_handles > 0;
             prev_writers = st.writer_handles;
+            prev_had_no_qroot = st.attr.quota_root_ino.is_none();
             st.open_handles = st.open_handles.saturating_add(1);
             if write {
                 st.writer_handles = st.writer_handles.saturating_add(1);
@@ -802,6 +805,7 @@ impl ZulufsClient {
                 st.write_mode = resp_mode;
             }
             let seq_changed = resp.attr.truncate_seq != st.attr.truncate_seq;
+            seq_changed_for_limit = seq_changed;
             if trunc || seq_changed {
                 st.buffered_small = None;
                 st.attr = resp.attr.clone();
@@ -827,6 +831,23 @@ impl ZulufsClient {
             });
         }
         if write {
+            if resp.attr.quota_root_ino.is_some() {
+                if trunc {
+                    let lim = u64::from(resp.attr.alloc_map.reserved_upper_bound())
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                        .max(resp.attr.size);
+                    self.session.set_paid_byte_limit(inode_id, Some(lim));
+                } else if prev_writers == 0
+                    || seq_changed_for_limit
+                    || updated.is_none()
+                    || prev_had_no_qroot
+                {
+                    self.session
+                        .set_paid_byte_limit(inode_id, Some(resp.attr.size));
+                }
+            } else {
+                self.session.set_paid_byte_limit(inode_id, None);
+            }
             if trunc {
                 self.session.clear_reopened_growth_unverified(inode_id);
             } else if prev_writers == 0
@@ -1242,6 +1263,8 @@ impl ZulufsClient {
         }
         if has_size {
             let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+            self.session
+                .set_paid_byte_limit(ino, tail_attr.quota_root_ino.map(|_| tail_attr.size));
             if u64::from(tail_attr.alloc_map.reserved_upper_bound())
                 .saturating_mul(CHUNK_SIZE_BYTES as u64)
                 > tail_attr.size
@@ -1545,6 +1568,8 @@ impl ZulufsClient {
             ga_opt = Some(ga);
         }
         let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+        self.session
+            .set_paid_byte_limit(inode_id, tail_attr.quota_root_ino.map(|_| tail_attr.size));
         if u64::from(tail_attr.alloc_map.reserved_upper_bound())
             .saturating_mul(CHUNK_SIZE_BYTES as u64)
             > tail_attr.size
@@ -2612,7 +2637,9 @@ impl ZulufsClient {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
             _ => {
                 let ga = self.getattr(ino).await?;
+                let mut prev_had_no_qroot = false;
                 if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
+                    prev_had_no_qroot = prev.attr.quota_root_ino.is_none();
                     let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
                     if seq_changed {
                         prev.buffered_small = None;
@@ -2625,8 +2652,12 @@ impl ZulufsClient {
                     prev.truncate_fence = ga.truncate_fence.clone();
                     prev.clone()
                 }) {
+                    if prev_had_no_qroot && ga.attr.quota_root_ino.is_some() {
+                        self.session.set_paid_byte_limit(ino, Some(ga.attr.size));
+                    }
                     updated
                 } else {
+                    let init_limit = ga.attr.quota_root_ino.map(|_| ga.attr.size);
                     let st = LocalInodeState {
                         persisted_size: ga.attr.size,
                         attr: ga.attr,
@@ -2638,6 +2669,7 @@ impl ZulufsClient {
                         writer_handles: 1,
                     };
                     self.session.upsert_inode_state(st.clone());
+                    self.session.set_paid_byte_limit(ino, init_limit);
                     st
                 }
             }
@@ -2712,8 +2744,45 @@ impl ZulufsClient {
             .ok_or_else(|| ZulufsError::EntryNotFound(format!("{ino:?}")))?;
 
         let mut written = 0usize;
+        let mut trunc_retries = 0u8;
+        let mut last_reserved: Option<(u32, Option<u64>)> = None;
+        let record_partial_written =
+            |written_so_far: usize,
+             cur_state: &LocalInodeState,
+             last_reserved: Option<(u32, Option<u64>)>| {
+                if written_so_far > 0 {
+                    let partial_end = offset + written_so_far as u64;
+                    self.session.with_inode_state_mut(ino, |st| {
+                        let seq_changed = cur_state.attr.truncate_seq != st.attr.truncate_seq;
+                        if seq_changed {
+                            st.buffered_small = None;
+                            st.persisted_size = cur_state.attr.size;
+                            st.attr.size = cur_state.attr.size;
+                            st.dirty_size_reported = true;
+                        }
+                        st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                        st.attr.has_stripe_overrides = cur_state.attr.has_stripe_overrides;
+                        st.attr.truncate_seq = cur_state.attr.truncate_seq;
+                        st.attr.pending_zero_offset = cur_state.attr.pending_zero_offset;
+                        st.truncate_fence = cur_state.truncate_fence.clone();
+                        if partial_end > st.persisted_size {
+                            st.persisted_size = partial_end;
+                            st.dirty_size_reported = false;
+                        }
+                        if partial_end > st.attr.size {
+                            st.attr.size = partial_end;
+                        }
+                    });
+                    if let Some((tseq, lim)) = last_reserved
+                        && cur_state.attr.truncate_seq == tseq
+                    {
+                        self.session.set_paid_byte_limit(ino, lim);
+                    }
+                }
+            };
         while written < data.len() {
             if self.session.is_quota_fenced(ino) {
+                record_partial_written(written, &cur_state, last_reserved);
                 return Err(ZulufsError::QuotaExceeded(format!(
                     "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
                     ino
@@ -2727,97 +2796,95 @@ impl ZulufsClient {
 
             let step_end = file_off.saturating_add(step as u64);
             let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
-            let needs_growth_check =
-                step_end > cur_state.attr.size && self.session.is_reopened_growth_unverified(ino);
-            if !is_alloc || needs_growth_check {
+            let needs_reserve = !is_alloc
+                || self.session.exceeds_paid_byte_limit(ino, step_end)
+                || (step_end > cur_state.attr.size
+                    && self.session.is_reopened_growth_unverified(ino));
+            if needs_reserve {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let mut res: ReserveChunksResp = self
-                    .router
-                    .call_meta_shard(
-                        ino.home_shard(),
-                        RpcOpCode::NsReserveChunks,
-                        true,
-                        &ReserveChunksReq {
-                            inode_id: ino,
-                            target_chunk_idx: chunk_idx,
-                            sparse,
-                        },
-                    )
-                    .await?;
+                let res = match file_io::reserve_chunks_v2_or_v1(
+                    &self.router,
+                    ino,
+                    chunk_idx,
+                    sparse,
+                    step_end,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_partial_written(written, &cur_state, last_reserved);
+                        return Err(e);
+                    }
+                };
                 if !res.alloc_map.is_allocated(chunk_idx) {
+                    record_partial_written(written, &cur_state, last_reserved);
                     return Err(ZulufsError::Codec(format!(
-                        "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                        "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
                         ino
                     )));
                 }
-                let chunk_start = u64::from(chunk_idx).saturating_mul(CHUNK_SIZE_BYTES as u64);
-                let has_alloc_tail = u64::from(res.alloc_map.reserved_upper_bound())
-                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
-                    > res.size;
-                if !is_alloc && chunk_start < res.size && step_end > res.size {
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    if has_alloc_tail {
-                        self.session.mark_reopened_growth_unverified(ino);
-                    }
-                    if res.truncate_seq == cur_state.attr.truncate_seq {
-                        self.session.with_inode_state_mut(ino, |st| {
-                            if st.attr.truncate_seq == res.truncate_seq {
-                                st.attr.alloc_map = cur_state.attr.alloc_map.clone();
-                            }
-                        });
-                    }
-                    res = self
-                        .router
-                        .call_meta_shard(
-                            ino.home_shard(),
-                            RpcOpCode::NsReserveChunks,
-                            true,
-                            &ReserveChunksReq {
-                                inode_id: ino,
-                                target_chunk_idx: chunk_idx,
-                                sparse: false,
-                            },
-                        )
-                        .await?;
-                    if !res.alloc_map.is_allocated(chunk_idx) {
-                        return Err(ZulufsError::Codec(format!(
-                            "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
-                            ino
-                        )));
-                    }
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    self.session.clear_reopened_growth_unverified(ino);
-                } else {
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    if step_end > res.size {
-                        self.session.clear_reopened_growth_unverified(ino);
-                    } else if has_alloc_tail {
-                        self.session.mark_reopened_growth_unverified(ino);
-                    }
+                if res.paid_byte_limit.is_some_and(|lim| step_end > lim) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "directory quota paid_byte_limit {:?} is below write end {step_end} for {ino:?}",
+                        res.paid_byte_limit
+                    )));
                 }
+                cur_state.attr.alloc_map = res.alloc_map;
+                self.session.set_paid_byte_limit(ino, res.paid_byte_limit);
+                self.session.clear_reopened_growth_unverified(ino);
+                last_reserved = Some((res.truncate_seq, res.paid_byte_limit));
                 if res.truncate_seq != cur_state.attr.truncate_seq {
-                    let ga = self.getattr(ino).await?;
+                    let ga = match self.getattr(ino).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
+                    };
                     cur_state.attr = ga.attr;
                     cur_state.truncate_fence = ga.truncate_fence;
                     if cur_state.truncate_fence.pending_zero_offset.is_some() {
-                        let _: () = self
+                        if let Err(e) = self
                             .router
-                            .call_meta_shard(
+                            .call_meta_shard::<_, ()>(
                                 ino.home_shard(),
                                 RpcOpCode::NsDrainPendingZero,
                                 true,
                                 &DrainPendingZeroReq { inode_id: ino },
                             )
-                            .await?;
+                            .await
+                        {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
                         cur_state.truncate_fence.pending_zero_offset = None;
                         cur_state.attr.pending_zero_offset = None;
+                    }
+                    if cur_state.attr.truncate_seq != res.truncate_seq {
+                        self.session.set_paid_byte_limit(
+                            ino,
+                            cur_state.attr.quota_root_ino.map(|_| cur_state.attr.size),
+                        );
+                        last_reserved = None;
+                        trunc_retries += 1;
+                        if trunc_retries >= 4 {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(ZulufsError::StaleTruncateSeq {
+                                expected_min: cur_state.attr.truncate_seq,
+                                actual: res.truncate_seq,
+                            });
+                        }
+                        continue;
                     }
                 }
             }
 
-            let _ = file_io::write_chunk_with_enospc_fallback(
+            if let Err(e) = file_io::write_chunk_with_enospc_fallback(
                 &self.router,
+                &self.session,
                 &self.pool,
                 &mut cur_state.attr,
                 &mut cur_state.truncate_fence,
@@ -2825,7 +2892,11 @@ impl ZulufsClient {
                 chunk_off,
                 slice,
             )
-            .await?;
+            .await
+            {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(e);
+            }
 
             written += step;
         }
@@ -2851,6 +2922,11 @@ impl ZulufsClient {
                 st.attr.size = end;
             }
         });
+        if let Some((tseq, lim)) = last_reserved
+            && cur_state.attr.truncate_seq == tseq
+        {
+            self.session.set_paid_byte_limit(ino, lim);
+        }
         drop(_io_guard);
         self.coherence.on_data_mutated(origin, ino).await;
 
@@ -2915,7 +2991,9 @@ impl ZulufsClient {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
             _ => {
                 let ga = self.getattr(ino).await?;
+                let mut prev_had_no_qroot = false;
                 if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
+                    prev_had_no_qroot = prev.attr.quota_root_ino.is_none();
                     let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
                     if seq_changed {
                         prev.buffered_small = None;
@@ -2928,8 +3006,12 @@ impl ZulufsClient {
                     prev.truncate_fence = ga.truncate_fence.clone();
                     prev.clone()
                 }) {
+                    if prev_had_no_qroot && ga.attr.quota_root_ino.is_some() {
+                        self.session.set_paid_byte_limit(ino, Some(ga.attr.size));
+                    }
                     updated
                 } else {
+                    let init_limit = ga.attr.quota_root_ino.map(|_| ga.attr.size);
                     let st = LocalInodeState {
                         persisted_size: ga.attr.size,
                         attr: ga.attr,
@@ -2941,6 +3023,7 @@ impl ZulufsClient {
                         writer_handles: 1,
                     };
                     self.session.upsert_inode_state(st.clone());
+                    self.session.set_paid_byte_limit(ino, init_limit);
                     st
                 }
             }
@@ -2977,8 +3060,45 @@ impl ZulufsClient {
             .ok_or_else(|| ZulufsError::EntryNotFound(format!("{ino:?}")))?;
 
         let mut written = 0usize;
+        let mut trunc_retries = 0u8;
+        let mut last_reserved: Option<(u32, Option<u64>)> = None;
+        let record_partial_written =
+            |written_so_far: usize,
+             cur_state: &LocalInodeState,
+             last_reserved: Option<(u32, Option<u64>)>| {
+                if written_so_far > 0 {
+                    let partial_end = offset + written_so_far as u64;
+                    self.session.with_inode_state_mut(ino, |st| {
+                        let seq_changed = cur_state.attr.truncate_seq != st.attr.truncate_seq;
+                        if seq_changed {
+                            st.buffered_small = None;
+                            st.persisted_size = cur_state.attr.size;
+                            st.attr.size = cur_state.attr.size;
+                            st.dirty_size_reported = true;
+                        }
+                        st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                        st.attr.has_stripe_overrides = cur_state.attr.has_stripe_overrides;
+                        st.attr.truncate_seq = cur_state.attr.truncate_seq;
+                        st.attr.pending_zero_offset = cur_state.attr.pending_zero_offset;
+                        st.truncate_fence = cur_state.truncate_fence.clone();
+                        if partial_end > st.persisted_size {
+                            st.persisted_size = partial_end;
+                            st.dirty_size_reported = false;
+                        }
+                        if partial_end > st.attr.size {
+                            st.attr.size = partial_end;
+                        }
+                    });
+                    if let Some((tseq, lim)) = last_reserved
+                        && cur_state.attr.truncate_seq == tseq
+                    {
+                        self.session.set_paid_byte_limit(ino, lim);
+                    }
+                }
+            };
         while written < total_len {
             if self.session.is_quota_fenced(ino) {
+                record_partial_written(written, &cur_state, last_reserved);
                 return Err(ZulufsError::QuotaExceeded(format!(
                     "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
                     ino
@@ -2988,101 +3108,105 @@ impl ZulufsClient {
             let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
             let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
             let step = (total_len - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
-            let sub = data.subslice(written, step)?;
+            let sub = match data.subslice(written, step) {
+                Ok(s) => s,
+                Err(e) => {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(e);
+                }
+            };
 
             let step_end = file_off.saturating_add(step as u64);
             let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
-            let needs_growth_check =
-                step_end > cur_state.attr.size && self.session.is_reopened_growth_unverified(ino);
-            if !is_alloc || needs_growth_check {
+            let needs_reserve = !is_alloc
+                || self.session.exceeds_paid_byte_limit(ino, step_end)
+                || (step_end > cur_state.attr.size
+                    && self.session.is_reopened_growth_unverified(ino));
+            if needs_reserve {
                 let sparse =
                     !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let mut res: ReserveChunksResp = self
-                    .router
-                    .call_meta_shard(
-                        ino.home_shard(),
-                        RpcOpCode::NsReserveChunks,
-                        true,
-                        &ReserveChunksReq {
-                            inode_id: ino,
-                            target_chunk_idx: chunk_idx,
-                            sparse,
-                        },
-                    )
-                    .await?;
+                let res = match file_io::reserve_chunks_v2_or_v1(
+                    &self.router,
+                    ino,
+                    chunk_idx,
+                    sparse,
+                    step_end,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_partial_written(written, &cur_state, last_reserved);
+                        return Err(e);
+                    }
+                };
                 if !res.alloc_map.is_allocated(chunk_idx) {
+                    record_partial_written(written, &cur_state, last_reserved);
                     return Err(ZulufsError::Codec(format!(
-                        "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                        "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
                         ino
                     )));
                 }
-                let chunk_start = u64::from(chunk_idx).saturating_mul(CHUNK_SIZE_BYTES as u64);
-                let has_alloc_tail = u64::from(res.alloc_map.reserved_upper_bound())
-                    .saturating_mul(CHUNK_SIZE_BYTES as u64)
-                    > res.size;
-                if !is_alloc && chunk_start < res.size && step_end > res.size {
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    if has_alloc_tail {
-                        self.session.mark_reopened_growth_unverified(ino);
-                    }
-                    if res.truncate_seq == cur_state.attr.truncate_seq {
-                        self.session.with_inode_state_mut(ino, |st| {
-                            if st.attr.truncate_seq == res.truncate_seq {
-                                st.attr.alloc_map = cur_state.attr.alloc_map.clone();
-                            }
-                        });
-                    }
-                    res = self
-                        .router
-                        .call_meta_shard(
-                            ino.home_shard(),
-                            RpcOpCode::NsReserveChunks,
-                            true,
-                            &ReserveChunksReq {
-                                inode_id: ino,
-                                target_chunk_idx: chunk_idx,
-                                sparse: false,
-                            },
-                        )
-                        .await?;
-                    if !res.alloc_map.is_allocated(chunk_idx) {
-                        return Err(ZulufsError::Codec(format!(
-                            "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
-                            ino
-                        )));
-                    }
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    self.session.clear_reopened_growth_unverified(ino);
-                } else {
-                    cur_state.attr.alloc_map = res.alloc_map;
-                    if step_end > res.size {
-                        self.session.clear_reopened_growth_unverified(ino);
-                    } else if has_alloc_tail {
-                        self.session.mark_reopened_growth_unverified(ino);
-                    }
+                if res.paid_byte_limit.is_some_and(|lim| step_end > lim) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "directory quota paid_byte_limit {:?} is below write end {step_end} for {ino:?}",
+                        res.paid_byte_limit
+                    )));
                 }
+                cur_state.attr.alloc_map = res.alloc_map;
+                self.session.set_paid_byte_limit(ino, res.paid_byte_limit);
+                self.session.clear_reopened_growth_unverified(ino);
+                last_reserved = Some((res.truncate_seq, res.paid_byte_limit));
                 if res.truncate_seq != cur_state.attr.truncate_seq {
-                    let ga = self.getattr(ino).await?;
+                    let ga = match self.getattr(ino).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
+                    };
                     cur_state.attr = ga.attr;
                     cur_state.truncate_fence = ga.truncate_fence;
                     if cur_state.truncate_fence.pending_zero_offset.is_some() {
-                        let _: () = self
+                        if let Err(e) = self
                             .router
-                            .call_meta_shard(
+                            .call_meta_shard::<_, ()>(
                                 ino.home_shard(),
                                 RpcOpCode::NsDrainPendingZero,
                                 true,
                                 &DrainPendingZeroReq { inode_id: ino },
                             )
-                            .await?;
+                            .await
+                        {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
                         cur_state.truncate_fence.pending_zero_offset = None;
                         cur_state.attr.pending_zero_offset = None;
+                    }
+                    if cur_state.attr.truncate_seq != res.truncate_seq {
+                        self.session.set_paid_byte_limit(
+                            ino,
+                            cur_state.attr.quota_root_ino.map(|_| cur_state.attr.size),
+                        );
+                        last_reserved = None;
+                        trunc_retries += 1;
+                        if trunc_retries >= 4 {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(ZulufsError::StaleTruncateSeq {
+                                expected_min: cur_state.attr.truncate_seq,
+                                actual: res.truncate_seq,
+                            });
+                        }
+                        continue;
                     }
                 }
             }
 
-            let _ = file_io::write_chunk_dma_with_enospc_fallback(
+            if let Err(e) = file_io::write_chunk_dma_with_enospc_fallback(
                 &self.router,
+                &self.session,
                 &self.pool,
                 &mut cur_state.attr,
                 &mut cur_state.truncate_fence,
@@ -3090,7 +3214,11 @@ impl ZulufsClient {
                 chunk_off,
                 sub,
             )
-            .await?;
+            .await
+            {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(e);
+            }
 
             written += step;
         }
@@ -3116,6 +3244,11 @@ impl ZulufsClient {
                 st.attr.size = end;
             }
         });
+        if let Some((tseq, lim)) = last_reserved
+            && cur_state.attr.truncate_seq == tseq
+        {
+            self.session.set_paid_byte_limit(ino, lim);
+        }
         drop(_io_guard);
         self.coherence.on_data_mutated(origin, ino).await;
 

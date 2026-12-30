@@ -703,14 +703,12 @@ impl NamespaceFsm {
                 )
                 .await?;
                 // ADR-0011: Upfront reservation when `expected_size` is provided, else 0 chunks.
-                let alloc_map = ChunkAllocMap::Dense {
+                let mut alloc_map = ChunkAllocMap::Dense {
                     chunk_count: init_chunks,
                 };
                 let init_plan = if init_chunks > 0 {
                     let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
-                    let min_write_end = u64::from(init_chunks - 1)
-                        .saturating_mul(chunk_bytes)
-                        .saturating_add(1);
+                    let min_write_end = req.expected_size.unwrap_or(0);
                     let pref_extra = u64::from(init_chunks).saturating_mul(chunk_bytes);
                     super::m5_enterprise::plan_chunk_reservation_quota_headroom(
                         self,
@@ -732,6 +730,12 @@ impl NamespaceFsm {
                 let ino = InodeId::new(self.config.home_shard, counters.next_local_seq)?;
                 counters.next_local_seq = counters.next_local_seq.saturating_add(1);
                 if let Some((rem, _)) = init_plan {
+                    let paid_full_chunks = (rem / zulufs_common::CHUNK_SIZE_BYTES as u64)
+                        .min(u64::from(init_chunks))
+                        as u32;
+                    alloc_map = ChunkAllocMap::Dense {
+                        chunk_count: paid_full_chunks,
+                    };
                     let _ = super::m5_enterprise::commit_chunk_reservation_charge_cached(
                         self,
                         kv,
@@ -745,6 +749,7 @@ impl NamespaceFsm {
                         0,
                         0,
                         rem,
+                        false,
                     )
                     .await?;
                 }

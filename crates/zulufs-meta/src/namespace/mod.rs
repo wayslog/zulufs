@@ -28,11 +28,11 @@ use zulufs_common::{
     GetChunkRoutingReq, GetChunkRoutingResp, GetattrReq, GetattrResp, InodeAttr, InodeAttrResp,
     InodeId, LinkReq, LookupDentryResp, LookupReq, MkdirReq, OpenFileReq, OpenFileResp, ReaddirReq,
     ReaddirResp, ReadlinkReq, ReadlinkResp, RecordChunkStripeOverrideReq, RenameReq,
-    ReserveChunksReq, ReserveChunksResp, RevokeWriteBufferReq, RevokeWriteBufferResp, RmdirReq,
-    RpcOpCode, SealAndAtomicRenameReq, SessionHeartbeatReq, SessionHeartbeatResp,
-    SessionHeartbeatV2Resp, SetattrReq, SymlinkReq, TruncateReq, UnlinkReq, UnsupportedOpKind,
-    VerifyWriterHandleReq, VerifyWriterHandleResp, WireFrameHeader, WriteBufferMode, ZulufsError,
-    dir_name_hash16,
+    ReserveChunksReq, ReserveChunksResp, ReserveChunksV2Resp, RevokeWriteBufferReq,
+    RevokeWriteBufferResp, RmdirReq, RpcOpCode, SealAndAtomicRenameReq, SessionHeartbeatReq,
+    SessionHeartbeatResp, SessionHeartbeatV2Resp, SetattrReq, SymlinkReq, TruncateReq, UnlinkReq,
+    UnsupportedOpKind, VerifyWriterHandleReq, VerifyWriterHandleResp, WireFrameHeader,
+    WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, encode_chunk_stripe_key};
 use zulufs_transport::{DualModeTransport, EndpointAddr};
@@ -4219,6 +4219,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         zulufs_common::decode_compact(&raw)
     }
 
+    pub async fn reserve_chunks_v2(
+        &self,
+        req: zulufs_common::ReserveChunksV2Req,
+    ) -> zulufs_common::Result<ReserveChunksV2Resp> {
+        let raw = self
+            .propose_quota_aware(NamespaceCmd::ReserveChunksV2(req))
+            .await?;
+        zulufs_common::decode_compact(&raw)
+    }
+
     pub async fn record_chunk_stripe_override(
         &self,
         req: RecordChunkStripeOverrideReq,
@@ -6394,6 +6404,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::Setattr { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::ReserveChunks(r) => inodes.push(r.inode_id),
+            NamespaceCmd::ReserveChunksV2(r) => inodes.push(r.inode_id),
             NamespaceCmd::RecordChunkStripeOverride(r) => inodes.push(r.chunk_id.inode_id),
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReportSessionState { reported_sizes, .. } => {
@@ -6563,17 +6574,45 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     )
                     .await
                     .unwrap_or(0);
-                    let already_alloc = attr.alloc_map.is_allocated(req.target_chunk_idx);
-                    let tail =
-                        m5_enterprise::inode_max_writable_tail_bytes(&attr.alloc_map, attr.size);
-                    let desired = if !already_alloc {
-                        let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
-                        let chunk_end = u64::from(req.target_chunk_idx)
-                            .saturating_add(1)
-                            .saturating_mul(chunk_bytes);
-                        chunk_end.saturating_sub(attr.size).min(chunk_bytes)
+                    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+                    let chunk_end = u64::from(req.target_chunk_idx)
+                        .saturating_add(1)
+                        .saturating_mul(chunk_bytes);
+                    let existing_upper_end = u64::from(attr.alloc_map.reserved_upper_bound())
+                        .saturating_mul(chunk_bytes);
+                    let desired = chunk_end
+                        .max(existing_upper_end)
+                        .saturating_sub(attr.size.saturating_add(cur_qr));
+                    Some((qroot, desired, false))
+                } else {
+                    None
+                }
+            }
+            NamespaceCmd::ReserveChunksV2(req) => {
+                if let Ok(Some(attr)) = self
+                    .fsm
+                    .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+                    .await
+                    && let Some(qroot) = attr.quota_root_ino
+                {
+                    let cur_qr = m5_enterprise::load_inode_quota_reserved_bytes(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        req.inode_id,
+                    )
+                    .await
+                    .unwrap_or(0);
+                    let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
+                    let chunk_end = u64::from(req.target_chunk_idx)
+                        .saturating_add(1)
+                        .saturating_mul(chunk_bytes);
+                    let existing_upper_end = u64::from(attr.alloc_map.reserved_upper_bound())
+                        .saturating_mul(chunk_bytes);
+                    let paid = attr.size.saturating_add(cur_qr);
+                    let desired = if req.min_write_end.is_some_and(|m| m <= attr.size) {
+                        0
                     } else {
-                        tail.saturating_sub(cur_qr)
+                        chunk_end.max(existing_upper_end).saturating_sub(paid)
                     };
                     Some((qroot, desired, false))
                 } else {
@@ -6588,11 +6627,22 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     && let Some(qroot) = attr.quota_root_ino
                     && !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
                 {
+                    let cur_qr = m5_enterprise::load_inode_quota_reserved_bytes(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        req.chunk_id.inode_id,
+                    )
+                    .await
+                    .unwrap_or(0);
                     let chunk_bytes = zulufs_common::CHUNK_SIZE_BYTES as u64;
                     let chunk_end = u64::from(req.chunk_id.chunk_index)
                         .saturating_add(1)
                         .saturating_mul(chunk_bytes);
-                    let desired = chunk_end.saturating_sub(attr.size).min(chunk_bytes);
+                    let existing_upper_end = u64::from(attr.alloc_map.reserved_upper_bound())
+                        .saturating_mul(chunk_bytes);
+                    let desired = chunk_end
+                        .max(existing_upper_end)
+                        .saturating_sub(attr.size.saturating_add(cur_qr));
                     Some((qroot, desired, false))
                 } else {
                     None

@@ -14,8 +14,8 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
 use tokio::task::JoinSet;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CheckedUnlinkReq, CloseFileReq, CommitWriteBarrierReq, InodeAttr, InodeId,
-    InodeTruncateFence, ReserveChunksReq, ReserveChunksResp, Result, RpcOpCode,
-    SUBBLOCK_SIZE_BYTES, SealAndAtomicRenameReq, UnlinkReq, ZulufsError,
+    InodeTruncateFence, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES, SealAndAtomicRenameReq, UnlinkReq,
+    ZulufsError,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufMut, FixedBufSlice, HopChannel};
 
@@ -228,37 +228,40 @@ impl CheckpointWriter {
         Ok(())
     }
 
-    async fn ensure_chunk_reserved(&mut self, chunk_idx: u32) -> Result<()> {
-        if chunk_idx < self.reserved_chunks {
-            return Ok(());
-        }
-        if self
-            .shared_meta
-            .lock()
-            .await
-            .0
-            .alloc_map
-            .is_allocated(chunk_idx)
+    async fn ensure_chunk_reserved(&mut self, chunk_idx: u32, write_end: u64) -> Result<()> {
+        let is_alloc = chunk_idx < self.reserved_chunks
+            || self
+                .shared_meta
+                .lock()
+                .await
+                .0
+                .alloc_map
+                .is_allocated(chunk_idx);
+        if is_alloc
+            && !self
+                .session
+                .exceeds_paid_byte_limit(self.inode_id, write_end)
         {
             return Ok(());
         }
-        let res: ReserveChunksResp = self
-            .router
-            .call_meta_shard(
-                self.inode_id.home_shard(),
-                RpcOpCode::NsReserveChunks,
-                true,
-                &ReserveChunksReq {
-                    inode_id: self.inode_id,
-                    target_chunk_idx: chunk_idx,
-                    sparse: false,
-                },
-            )
-            .await?;
+        let res = crate::file_io::reserve_chunks_v2_or_v1(
+            &self.router,
+            self.inode_id,
+            chunk_idx,
+            false,
+            write_end,
+        )
+        .await?;
         if !res.alloc_map.is_allocated(chunk_idx) {
             return Err(ZulufsError::Codec(format!(
-                "NsReserveChunks response omitted requested chunk {chunk_idx} for {:?}",
+                "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
                 self.inode_id
+            )));
+        }
+        if res.paid_byte_limit.is_some_and(|lim| write_end > lim) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "directory quota paid_byte_limit {:?} is below checkpoint write end {write_end} for {:?}",
+                res.paid_byte_limit, self.inode_id
             )));
         }
         if let zulufs_common::ChunkAllocMap::Dense { chunk_count } = res.alloc_map {
@@ -266,13 +269,20 @@ impl CheckpointWriter {
         }
         {
             let mut g = self.shared_meta.lock().await;
+            if res.truncate_seq != g.0.truncate_seq {
+                g.1.pending_zero_offset = res.pending_zero_offset;
+            }
             g.0.alloc_map = res.alloc_map.clone();
             g.0.truncate_seq = res.truncate_seq;
+            g.0.pending_zero_offset = res.pending_zero_offset;
         }
         self.session.with_inode_state_mut(self.inode_id, |st| {
             st.attr.alloc_map = res.alloc_map;
             st.attr.truncate_seq = res.truncate_seq;
         });
+        self.session
+            .set_paid_byte_limit(self.inode_id, res.paid_byte_limit);
+        self.session.clear_reopened_growth_unverified(self.inode_id);
         Ok(())
     }
 
@@ -283,7 +293,8 @@ impl CheckpointWriter {
         }
         let chunk_idx = (file_offset / CHUNK_SIZE_BYTES as u64) as u32;
         let chunk_off = (file_offset % CHUNK_SIZE_BYTES as u64) as u32;
-        self.ensure_chunk_reserved(chunk_idx).await?;
+        let end_off = file_offset + buf.len() as u64;
+        self.ensure_chunk_reserved(chunk_idx, end_off).await?;
 
         // Reap any completed tasks early to surface errors fast.
         while let Some(res) = self.tasks.try_join_next() {
@@ -298,10 +309,10 @@ impl CheckpointWriter {
             })?;
 
         let router = Arc::clone(&self.router);
+        let session = Arc::clone(&self.session);
         let pool = Arc::clone(&self.pool);
         let shared_meta = Arc::clone(&self.shared_meta);
         let chunk_locks = Arc::clone(&self.chunk_locks);
-        let end_off = file_offset + buf.len() as u64;
 
         self.tasks.spawn(async move {
             let _permit = permit;
@@ -327,6 +338,7 @@ impl CheckpointWriter {
                     CkptFlushBuf::Pinned(slice) => {
                         write_chunk_pinned_with_enospc_fallback_inner(
                             &router,
+                            &session,
                             &pool,
                             &mut attr,
                             &mut fence,
@@ -339,7 +351,8 @@ impl CheckpointWriter {
                     }
                     CkptFlushBuf::Heap(vec) => {
                         write_chunk_with_enospc_fallback_inner(
-                            &router, &pool, &mut attr, &mut fence, chunk_idx, chunk_off, vec, false,
+                            &router, &session, &pool, &mut attr, &mut fence, chunk_idx, chunk_off,
+                            vec, false,
                         )
                         .await
                     }
@@ -362,13 +375,13 @@ impl CheckpointWriter {
                 let _ = match buf {
                     CkptFlushBuf::Pinned(slice) => {
                         write_chunk_pinned_with_enospc_fallback(
-                            &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, slice,
+                            &router, &session, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, slice,
                         )
                         .await?
                     }
                     CkptFlushBuf::Heap(vec) => {
                         write_chunk_with_enospc_fallback(
-                            &router, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, &vec,
+                            &router, &session, &pool, &mut a2, &mut f2, chunk_idx, chunk_off, &vec,
                         )
                         .await?
                     }

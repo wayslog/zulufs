@@ -263,10 +263,53 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .await
         .unwrap();
 
+    // Cycle 28: pre-write paid_byte_limit blocks 128 KiB write under 96 KiB quota before storage I/O.
+    let pre_over_err = client_a
+        .pwrite(&fh_over, 0, &vec![0xAA; 128 * 1024])
+        .await
+        .expect_err("128 KiB pwrite under 96 KiB quota must fail EDQUOT pre-write");
+    assert_eq!(pre_over_err.posix_error_kind(), PosixErrorKind::Edquot);
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(over_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+    // Simulate a dynamic quota-shrink race: write 128 KiB under unlimited quota, then shrink
+    // `tight_q` to 96 KiB and reserve 96 KiB on `fh_over` so `tight_q` is at 96/96 KiB (`rem == 0`)
+    // while `fh_over`'s persisted 128 KiB triggers post-write heartbeat fencing.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 0,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
     client_a
         .pwrite(&fh_over, 0, &vec![0xAA; 128 * 1024])
         .await
-        .expect("direct storage pwrite > 64 KiB succeeds locally before Meta quota barrier");
+        .expect("direct storage pwrite > 64 KiB succeeds under unlimited quota");
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let v2_over = s0
+        .reserve_chunks_v2(zulufs_common::ReserveChunksV2Req {
+            inode_id: over_attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(96 * 1024),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v2_over.paid_byte_limit, Some(96 * 1024));
     let blocked_err = client_a
         .pwrite(&fh_blocked, 0, &vec![0xDD; 72 * 1024])
         .await
@@ -543,10 +586,32 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .create(tight_q, "orphan_over.bin", 0o644, None)
         .await
         .unwrap();
+    assert_eq!(
+        client_a
+            .pwrite(&fh_orphan, 0, &vec![0xDD; 128 * 1024])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 0,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
     client_a
         .pwrite(&fh_orphan, 0, &vec![0xDD; 128 * 1024])
         .await
         .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
     client_a.unlink(tight_q, "orphan_over.bin").await.unwrap();
     assert!(
         s0.kv()
@@ -626,7 +691,31 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .unwrap();
     assert_eq!(xseal_attr.inode_id.home_shard(), HomeShardId(1));
     let xseal_payload = vec![0x5A; 128 * 1024];
+    assert_eq!(
+        client_a
+            .pwrite(&fh_xseal, 0, &xseal_payload)
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: split_q,
+        max_bytes: 0,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
     client_a.pwrite(&fh_xseal, 0, &xseal_payload).await.unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: split_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
 
     let xseal_err = client_a
         .seal_and_atomic_rename(&fh_xseal, split_q, &tmp_s1_name, split_q, &dst_s0_name)
@@ -709,6 +798,48 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     .await
     .unwrap();
 
+    let pre_ckpt_err = match client_a
+        .create_checkpoint_writer(
+            ckpt_q,
+            "step_edquot_pre.pt.tmp",
+            0o644,
+            Some(SUBBLOCK_SIZE_BYTES as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+    {
+        Ok(_) => panic!(
+            "create_checkpoint_writer with 2 MiB expected_size under 512 KiB quota must fail EDQUOT"
+        ),
+        Err(e) => e,
+    };
+    assert_eq!(pre_ckpt_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let mut pre_cw_none = client_a
+        .create_checkpoint_writer(
+            ckpt_q,
+            "step_edquot_pre_write.pt.tmp",
+            0o644,
+            None,
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let pre_cw_err = pre_cw_none
+        .write(&vec![0x7E; SUBBLOCK_SIZE_BYTES])
+        .await
+        .expect_err(
+            "CheckpointWriter::write of 2 MiB under 512 KiB quota must fail EDQUOT pre-write",
+        );
+    assert_eq!(pre_cw_err.posix_error_kind(), PosixErrorKind::Edquot);
+    pre_cw_none.abort().await.unwrap();
+
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: ckpt_q,
+        max_bytes: 0,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
     let mut ckpt_writer = client_a
         .create_checkpoint_writer(
             ckpt_q,
@@ -724,6 +855,13 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .write(&vec![0x7E; SUBBLOCK_SIZE_BYTES])
         .await
         .expect("pipelined 2 MiB sub-block dispatch to storage");
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: ckpt_q,
+        max_bytes: 512 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
 
     let ckpt_err = ckpt_writer
         .seal_and_atomic_rename(ckpt_q, "step_edquot.pt")
@@ -2104,7 +2242,44 @@ async fn cycle12_over_quota_heartbeat_fences_pwrite_and_server_reserve_chunks() 
         .expect_err("fresh tight-quota inode must reject ReserveChunks past max_bytes");
     assert_eq!(fresh_res_err.posix_error_kind(), PosixErrorKind::Edquot);
 
-    // Over-quota write within chunk 0 triggers fencing via SessionHeartbeatResp (no explicit fsync!).
+    // Cycle 28: pre-write paid_byte_limit blocks 128 KiB write under 96 KiB quota before storage I/O.
+    let pre_err = client_a
+        .pwrite(&fh_over, 0, &vec![0xAB; 128 * 1024])
+        .await
+        .expect_err("128 KiB write under 96 KiB quota must fail EDQUOT pre-write");
+    assert_eq!(pre_err.posix_error_kind(), PosixErrorKind::Edquot);
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(over_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+
+    // Over-quota write within chunk 0 via dynamic quota-shrink (allocate chunk 0 under unlimited
+    // quota so paid_byte_limit is None and cur_qr is 0, tighten quota to 96 KiB, then write
+    // 128 KiB) triggers fencing via SessionHeartbeatResp (no explicit fsync!).
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 0,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    client_a
+        .pwrite(&fh_over, 0, &vec![0xAB; 65 * 1024])
+        .await
+        .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: tight_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
     client_a
         .pwrite(&fh_over, 0, &vec![0xAB; 128 * 1024])
         .await
@@ -2630,7 +2805,29 @@ async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_pre
     );
     client.close(&fh_f).await.unwrap();
 
-    // CheckpointWriter::flush_chain QuotaExceeded keeps persisted_size == max_end, dirty_size_reported == false, and fenced.
+    // Cycle 28: pre-write checks block 2 MiB expected_size and 2 MiB write under 512 KiB quota.
+    let pre_cw14_err = match client
+        .create_checkpoint_writer(
+            qdir,
+            "over_same_chunk_pre.pt.tmp",
+            0o644,
+            Some(SUBBLOCK_SIZE_BYTES as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+    {
+        Ok(_) => panic!("2 MiB expected_size under 512 KiB quota must fail EDQUOT"),
+        Err(e) => e,
+    };
+    assert_eq!(pre_cw14_err.posix_error_kind(), PosixErrorKind::Edquot);
+    // CheckpointWriter::flush_chain QuotaExceeded (via dynamic quota-shrink) keeps persisted_size == max_end, dirty_size_reported == false, and fenced.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 0,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
     let mut cw = client
         .create_checkpoint_writer(
             qdir,
@@ -2643,6 +2840,13 @@ async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_pre
         .unwrap();
     let cw_ino = cw.inode_id();
     cw.write(&vec![0x55; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 512 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
     let flush_err = cw
         .flush_chain()
         .await
@@ -2747,8 +2951,9 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
         .await
         .unwrap();
 
-    // Create `f_q` on Shard 1 under `remote_q` and write 72 KiB (<= 96 KiB grant) while Shard 0 is
-    // still healthy so chunk 0 allocates without risking an early 100 ms heartbeat fencing `fh_q`.
+    // Create `f_q` on Shard 1 under `remote_q` and verify pre-write enforcement first, then
+    // allocate chunk 0 under unlimited quota before shrinking `remote_q` back to 96 KiB so the
+    // post-blackhole 56 KiB extension triggers a remote quota-grant probe during heartbeat.
     let q_name = find_name_for_upper_half("c17_q_f", true, 0);
     let (fh_q, q_attr) = client_a
         .create(remote_q, &q_name, 0o644, None)
@@ -2756,10 +2961,32 @@ async fn cycle17_blackholed_remote_quota_root_preserves_multi_shard_heartbeat_le
         .unwrap();
     assert_eq!(q_attr.inode_id.home_shard(), HomeShardId(1));
     assert_eq!(q_attr.quota_root_ino, Some(remote_q));
+    assert_eq!(
+        client_a
+            .pwrite(&fh_q, 0, &vec![0xAB; 128 * 1024])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: remote_q,
+        max_bytes: 0,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
     client_a
         .pwrite(&fh_q, 0, &vec![0xAB; 72 * 1024])
         .await
         .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: remote_q,
+        max_bytes: 96 * 1024,
+        max_inodes: 32,
+    })
+    .await
+    .unwrap();
 
     // Blackhole Shard 0: accept TCP connections and hold them open silently without replying.
     let blackhole_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3198,6 +3425,438 @@ async fn cycle24_client_sparse_truncate_full_quota_hole_pwrite_succeeds_and_eof_
         96 * mib
     );
     client.close(&fh96b).await.unwrap();
+
+    client.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Regression test for Cycle 28 (`PRRT_kwDOWc4Yj87KnB3E` / `5102567099`):
+/// Enforces exact `paid_byte_limit` returned by `NsReserveChunksV2` BEFORE writing to storage
+/// across `pwrite`, `pwrite_dma`, `ExclusiveBuffered` small-buffer flush/fsync/close, and
+/// `CheckpointWriter`, plus transparent `NsReserveChunksV2 -> NsReserveChunks` fallback on
+/// legacy servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle28_client_enforces_paid_byte_limit_before_storage_write_under_partial_chunk_quota() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zulufs_common::{
+        ChunkAllocMap, GetDirMetaResp, GetattrResp, InodeAttr, InodeTruncateFence,
+        ReserveChunksResp, SessionHeartbeatV2Resp,
+    };
+    use zulufs_transport::{
+        ExternalRmaSlice, RpcContext, RpcHandler, TcpTransport, UnregisteredExternalRegion,
+    };
+
+    let cluster = EdquotE2eCluster::start().await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+
+    let mut cfg = ZulufsClientConfig::new(cluster.meta_addrs.clone());
+    cfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+    let kib = 1024usize;
+    let mib = 1024 * 1024u64;
+
+    // 1. pwrite under 96 KiB quota: rejects 128 KiB pre-write, allows 72 KiB + 24 KiB, rejects +1 B,
+    //    keeps handle/session alive, and allows +16 KiB after raising quota to 128 KiB.
+    let q_pw = client
+        .mkdir(InodeId::ROOT, "c28_pw_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_pw,
+        max_bytes: (96 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh_pw, pw_attr) = client.create(q_pw, "pw.bin", 0o644, None).await.unwrap();
+    assert_eq!(
+        client
+            .pwrite(&fh_pw, 0, &vec![0x11; 128 * kib])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(pw_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+    let part_a = vec![0x22; 72 * kib];
+    let part_b = vec![0x33; 24 * kib];
+    client.pwrite(&fh_pw, 0, &part_a).await.unwrap();
+    assert_eq!(
+        client.session().paid_byte_limit(pw_attr.inode_id),
+        Some((96 * kib) as u64)
+    );
+    client
+        .pwrite(&fh_pw, (72 * kib) as u64, &part_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .pwrite(&fh_pw, (96 * kib) as u64, &[0x44])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert!(!client.session().is_quota_fenced(pw_attr.inode_id));
+    assert!(client.session().is_locally_writable_for(HomeShardId(0)));
+    assert_eq!(
+        client.pread(pw_attr.inode_id, 0, 72 * kib).await.unwrap(),
+        part_a
+    );
+    assert_eq!(
+        client
+            .pread(pw_attr.inode_id, (72 * kib) as u64, 24 * kib)
+            .await
+            .unwrap(),
+        part_b
+    );
+    // Raise quota to 128 KiB: +16 KiB succeeds, while writing to 132 KiB fails EDQUOT.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_pw,
+        max_bytes: (128 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let part_c = vec![0x55; 16 * kib];
+    client
+        .pwrite(&fh_pw, (96 * kib) as u64, &part_c)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .pwrite(&fh_pw, (112 * kib) as u64, &vec![0x66; 20 * kib])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(client.fsync(&fh_pw).await.unwrap().size, (112 * kib) as u64);
+    client.close(&fh_pw).await.unwrap();
+
+    // 2. pwrite_dma (ExternalRmaSlice) under 96 KiB quota.
+    let q_dma = client
+        .mkdir(InodeId::ROOT, "c28_dma_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dma,
+        max_bytes: (96 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh_dma, dma_attr) = client.create(q_dma, "dma.bin", 0o644, None).await.unwrap();
+    let make_dma_slice = |fill: u8, len: usize| {
+        let backing = Arc::new(parking_lot::Mutex::new(vec![fill; len]));
+        let ptr = backing.lock().as_mut_ptr();
+        // SAFETY: `backing` stays allocated inside `UnregisteredExternalRegion` for the slice lifetime.
+        let region = unsafe {
+            UnregisteredExternalRegion::new(
+                ptr,
+                len,
+                Arc::clone(&backing) as Arc<dyn std::any::Any + Send + Sync>,
+            )
+        };
+        ExternalRmaSlice::new(region, 0, len, None).unwrap()
+    };
+    let slice_128 = make_dma_slice(0x71u8, 128 * kib);
+    assert_eq!(
+        client
+            .pwrite_dma_with_origin(&fh_dma, 0, slice_128, zulufs_client::MutationOrigin::Usrbio,)
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(dma_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+    let slice_80 = make_dma_slice(0x72u8, 80 * kib);
+    client
+        .pwrite_dma_with_origin(&fh_dma, 0, slice_80, zulufs_client::MutationOrigin::Usrbio)
+        .await
+        .unwrap();
+    let slice_32 = make_dma_slice(0x73u8, 32 * kib);
+    assert_eq!(
+        client
+            .pwrite_dma_with_origin(
+                &fh_dma,
+                (80 * kib) as u64,
+                slice_32,
+                zulufs_client::MutationOrigin::Usrbio,
+            )
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(client.fsync(&fh_dma).await.unwrap().size, (80 * kib) as u64);
+    client.close(&fh_dma).await.unwrap();
+
+    // 3. ExclusiveBuffered small-file RAM coalescing (32 KiB) under 16 KiB quota:
+    //    never persists a single unpaid byte to storage even BEFORE graveyard runs.
+    let q_buf = client
+        .mkdir(InodeId::ROOT, "c28_buf_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_buf,
+        max_bytes: (16 * kib) as u64,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let (fh_buf, buf_attr) = client.create(q_buf, "buf.bin", 0o644, None).await.unwrap();
+    client
+        .pwrite(&fh_buf, 0, &vec![0x88; 32 * kib])
+        .await
+        .unwrap();
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(buf_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(matches!(r, Err(ZulufsError::ChunkNotFound(_))));
+    }
+    assert_eq!(
+        client.fsync(&fh_buf).await.unwrap_err().posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(
+        client.close(&fh_buf).await.unwrap_err().posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(buf_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(
+            matches!(r, Err(ZulufsError::ChunkNotFound(_))),
+            "small-buffer flush rejected by paid_byte_limit must leave zero bytes on storage"
+        );
+    }
+
+    // 4. CheckpointWriter under 512 KiB quota: rejects 2 MiB expected_size, accepts 256 KiB,
+    //    rejects subsequent 2 MiB write before touching storage beyond 512 KiB.
+    let q_cw = client
+        .mkdir(InodeId::ROOT, "c28_cw_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_cw,
+        max_bytes: 512 * 1024,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let cw_pre_err = match client
+        .create_checkpoint_writer(
+            q_cw,
+            "too_big.pt.tmp",
+            0o644,
+            Some(2 * mib),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+    {
+        Ok(_) => panic!("2 MiB expected_size under 512 KiB quota must fail EDQUOT"),
+        Err(e) => e,
+    };
+    assert_eq!(cw_pre_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let mut cw = client
+        .create_checkpoint_writer(
+            q_cw,
+            "fit.pt.tmp",
+            0o644,
+            Some(256 * 1024),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw_ino = cw.inode_id();
+    cw.write(&vec![0x99; 256 * 1024]).await.unwrap();
+    assert_eq!(cw.flush_chain().await.unwrap(), 256 * 1024);
+    assert_eq!(
+        cw.write(&vec![0xAA; SUBBLOCK_SIZE_BYTES])
+            .await
+            .unwrap_err()
+            .posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    let cw_attr = client.getattr(cw_ino).await.unwrap().attr;
+    assert_eq!(cw_attr.size, 256 * 1024);
+    cw.abort().await.unwrap();
+
+    // 5. Transparent NsReserveChunksV2 -> legacy NsReserveChunks fallback.
+    struct LegacyReserveMock {
+        ep: parking_lot::RwLock<String>,
+        saw_v2: Arc<AtomicUsize>,
+        saw_v1: Arc<AtomicUsize>,
+    }
+    impl RpcHandler for LegacyReserveMock {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            _payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            let ep = self.ep.read().clone();
+            Box::pin(async move {
+                match zulufs_common::RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(zulufs_common::RpcOpCode::PlacementGetChainTable) => {
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetChainTableResp {
+                            chain_table: zulufs_common::ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::PlacementGetShardMap) => {
+                        let mut shard_routes = BTreeMap::new();
+                        shard_routes.insert(HomeShardId(0), vec![ep]);
+                        zulufs_common::encode_compact_bytes(
+                            &zulufs_common::PlacementGetShardMapResp { shard_routes },
+                        )
+                    }
+                    Some(zulufs_common::RpcOpCode::NsSessionHeartbeatV2) => {
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                            heartbeat_seq: 1,
+                            fenced_inodes: Vec::new(),
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsGetDirMeta) => {
+                        let dm = zulufs_common::DirMeta::single_partition(
+                            InodeId::ROOT,
+                            zulufs_common::DirectoryPartitionRange::new(
+                                0,
+                                u16::MAX,
+                                HomeShardId(0),
+                                1,
+                            )
+                            .unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
+                            dir_meta: dm,
+                            parent_gen: 0,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsReserveChunksV2) => {
+                        self.saw_v2.fetch_add(1, Ordering::SeqCst);
+                        Err(ZulufsError::InvalidArgument(format!(
+                            "unknown op_code {}",
+                            ctx.header.op_code
+                        )))
+                    }
+                    Some(zulufs_common::RpcOpCode::NsReserveChunks) => {
+                        self.saw_v1.fetch_add(1, Ordering::SeqCst);
+                        zulufs_common::encode_compact_bytes(&ReserveChunksResp {
+                            alloc_map: ChunkAllocMap::Dense { chunk_count: 1 },
+                            truncate_seq: 0,
+                            size: 0,
+                            pending_zero_offset: None,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsGetattr) => {
+                        let attr = InodeAttr {
+                            inode_id: InodeId::new(HomeShardId(0), 77).unwrap(),
+                            file_type: zulufs_common::FileType::Regular,
+                            mode: 0o644,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            atime_ns: 0,
+                            mtime_ns: 0,
+                            ctime_ns: 0,
+                            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+                            data_generation: 2,
+                            truncate_seq: 0,
+                            pending_zero_offset: None,
+                            stripe_seed: zulufs_common::StripeSeed::default(),
+                            has_stripe_overrides: false,
+                            symlink_target: None,
+                            quota_root_ino: None,
+                            alloc_map: ChunkAllocMap::Dense { chunk_count: 0 },
+                        };
+                        zulufs_common::encode_compact_bytes(&GetattrResp {
+                            alloc_map: attr.alloc_map.clone(),
+                            attr,
+                            truncate_fence: InodeTruncateFence::default(),
+                            writer_count: 1,
+                            dir_partition_epoch: 0,
+                        })
+                    }
+                    _ => Err(ZulufsError::UnsupportedOperation("mock".into())),
+                }
+            })
+        }
+    }
+    let mock_tcp = TcpTransport::new();
+    let saw_v2 = Arc::new(AtomicUsize::new(0));
+    let saw_v1 = Arc::new(AtomicUsize::new(0));
+    let mock = Arc::new(LegacyReserveMock {
+        ep: parking_lot::RwLock::new(String::new()),
+        saw_v2: Arc::clone(&saw_v2),
+        saw_v1: Arc::clone(&saw_v1),
+    });
+    let mock_ep = mock_tcp
+        .bind_and_serve("127.0.0.1:0", mock.clone(), None)
+        .await
+        .unwrap();
+    *mock.ep.write() = mock_ep.as_str().to_owned();
+    let mut legacy_cfg = ZulufsClientConfig::new(vec![mock_ep]);
+    legacy_cfg.heartbeat_interval = Duration::from_secs(60);
+    let legacy_client = ZulufsClient::connect(legacy_cfg).await.unwrap();
+    let ino77 = InodeId::new(HomeShardId(0), 77).unwrap();
+    // Direct call via file_io helper is crate-private; verify via pwrite stopping after reserve
+    // fallback (ChunkAllocMap updated, storage chain table empty -> EntryNotFound/Codec after V1).
+    let ga77 = legacy_client.getattr(ino77).await.unwrap();
+    let fh77 = zulufs_client::FileHandle {
+        inode_id: ino77,
+        handle_id: 1,
+        writable: true,
+        write_mode: WriteBufferMode::DirectUnbuffered,
+        open_data_generation: 2,
+        open_writer_count: 1,
+        open_coherence_epoch: 0,
+        open_attr: ga77.attr,
+        open_fence: ga77.truncate_fence,
+    };
+    let _ = legacy_client
+        .pwrite(&fh77, 0, &vec![0x5Au8; 128 * kib])
+        .await;
+    assert!(saw_v2.load(Ordering::SeqCst) >= 1);
+    assert!(saw_v1.load(Ordering::SeqCst) >= 1);
+    legacy_client.shutdown();
+    mock_tcp.shutdown();
 
     client.shutdown();
     cluster.shutdown().await;

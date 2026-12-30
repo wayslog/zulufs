@@ -42,6 +42,7 @@ struct PendingClose {
 struct QuotaFenceState {
     fenced: HashSet<InodeId>,
     reopened_growth_unverified: HashSet<InodeId>,
+    paid_byte_limits: HashMap<InodeId, u64>,
     open_gen: HashMap<InodeId, u64>,
     next_gen: u64,
 }
@@ -215,10 +216,14 @@ impl SessionAgent {
         }
         let mut inodes = HashMap::with_capacity(snapshot.inodes.len());
         let mut reopened_growth_unverified = HashSet::new();
+        let mut paid_byte_limits = HashMap::new();
         for st in snapshot.inodes {
             active_shards.insert(st.attr.inode_id.home_shard());
             if st.writer_handles > 0 && st.attr.alloc_map.reserved_upper_bound() > 0 {
                 reopened_growth_unverified.insert(st.attr.inode_id);
+            }
+            if st.writer_handles > 0 && st.attr.quota_root_ino.is_some() {
+                paid_byte_limits.insert(st.attr.inode_id, st.attr.size);
             }
             inodes.insert(st.attr.inode_id, st);
         }
@@ -240,6 +245,7 @@ impl SessionAgent {
             pending_revocations: Mutex::new(HashSet::new()),
             quota_fences: Mutex::new(QuotaFenceState {
                 reopened_growth_unverified,
+                paid_byte_limits,
                 ..Default::default()
             }),
             inode_io_locks: Mutex::new(HashMap::new()),
@@ -899,6 +905,27 @@ impl SessionAgent {
             .remove(&ino);
     }
 
+    pub fn set_paid_byte_limit(&self, ino: InodeId, limit: Option<u64>) {
+        let mut fences = self.quota_fences.lock();
+        if let Some(lim) = limit {
+            fences.paid_byte_limits.insert(ino, lim);
+        } else {
+            fences.paid_byte_limits.remove(&ino);
+        }
+    }
+
+    pub fn paid_byte_limit(&self, ino: InodeId) -> Option<u64> {
+        self.quota_fences.lock().paid_byte_limits.get(&ino).copied()
+    }
+
+    pub fn exceeds_paid_byte_limit(&self, ino: InodeId, write_end: u64) -> bool {
+        self.quota_fences
+            .lock()
+            .paid_byte_limits
+            .get(&ino)
+            .is_some_and(|&lim| write_end > lim)
+    }
+
     /// Sends one `SessionHeartbeat` round concurrently across every active shard (plus any shard
     /// with dirty sizes or pending closes), keeping each shard's anchor and dirty-size ACK state
     /// isolated so a partitioned shard never stalls lease renewal for healthy shards (`R1 P0-10`).
@@ -999,6 +1026,8 @@ impl SessionAgent {
         let ino = st.attr.inode_id;
         let new_writers = st.writer_handles;
         let new_seq = st.attr.truncate_seq;
+        let new_qroot = st.attr.quota_root_ino;
+        let new_size = st.attr.size;
         let mut map = self.inodes.lock();
         let prev = map.insert(ino, st);
         let prev_writers = prev.as_ref().map_or(0, |p| p.writer_handles);
@@ -1013,6 +1042,11 @@ impl SessionAgent {
             fences.fenced.remove(&ino);
             if prev_seq != Some(new_seq) {
                 fences.reopened_growth_unverified.remove(&ino);
+                if new_qroot.is_some() {
+                    fences.paid_byte_limits.insert(ino, new_size);
+                } else {
+                    fences.paid_byte_limits.remove(&ino);
+                }
             }
         }
     }
@@ -1033,6 +1067,8 @@ impl SessionAgent {
         let out = f(st);
         let new_writers = st.writer_handles;
         let new_seq = st.attr.truncate_seq;
+        let new_qroot = st.attr.quota_root_ino;
+        let new_size = st.attr.size;
         if (prev_writers == 0 && new_writers > 0) || new_seq != prev_seq {
             let mut fences = self.quota_fences.lock();
             if prev_writers == 0 && new_writers > 0 {
@@ -1043,6 +1079,11 @@ impl SessionAgent {
             fences.fenced.remove(&ino);
             if new_seq != prev_seq {
                 fences.reopened_growth_unverified.remove(&ino);
+                if new_qroot.is_some() {
+                    fences.paid_byte_limits.insert(ino, new_size);
+                } else {
+                    fences.paid_byte_limits.remove(&ino);
+                }
             }
         }
         Some(out)
@@ -1073,6 +1114,7 @@ impl SessionAgent {
             let mut fences = self.quota_fences.lock();
             fences.fenced.remove(&ino);
             fences.reopened_growth_unverified.remove(&ino);
+            fences.paid_byte_limits.remove(&ino);
             fences.next_gen = fences.next_gen.wrapping_add(1).max(1);
             if should_remove {
                 fences.open_gen.remove(&ino);
@@ -1096,6 +1138,7 @@ impl SessionAgent {
         map.remove(&ino);
         fences.fenced.remove(&ino);
         fences.reopened_growth_unverified.remove(&ino);
+        fences.paid_byte_limits.remove(&ino);
         fences.open_gen.remove(&ino);
         drop(fences);
         drop(map);

@@ -15,9 +15,10 @@ use zulufs_common::{
     CreateReq, CrossShardRenameCommitReq, DirRenameLockReq, FlockReq, FreezeEmptyPartitionReq,
     FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq,
     PreShardDirReq, PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq,
-    RecordChunkStripeOverrideReq, RenameReq, ReportedInodeSize, ReserveChunksReq, RestoreTrashReq,
-    RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq,
-    SyncDirOwnerModeReq, TruncateReq, UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
+    RecordChunkStripeOverrideReq, RenameReq, ReportedInodeSize, ReserveChunksReq,
+    ReserveChunksV2Req, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq,
+    SetattrReq, StripeSeed, SymlinkReq, SyncDirOwnerModeReq, TruncateReq, UnfreezePartitionReq,
+    UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
@@ -729,4 +730,6 @@ pub enum NamespaceCmd {
         quota_root_ino: Option<InodeId>,
         quota_bytes: u64,
     },
+    /// Reserves chunks with an optional sub-chunk `min_write_end` and returns `paid_byte_limit` (`0x0343`).
+    ReserveChunksV2(ReserveChunksV2Req),
 }

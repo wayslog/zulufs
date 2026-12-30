@@ -1549,6 +1549,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.reserve_chunks(req).await?)
             }
+            RpcOpCode::NsReserveChunksV2 => {
+                let req: zulufs_common::ReserveChunksV2Req =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.inode_id.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.reserve_chunks_v2(req).await?)
+            }
             RpcOpCode::NsRecordChunkStripeOverride => {
                 let req: zulufs_common::RecordChunkStripeOverrideReq =
                     zulufs_common::decode_compact(&payload)?;

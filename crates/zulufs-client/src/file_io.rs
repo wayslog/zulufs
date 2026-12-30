@@ -11,11 +11,11 @@ use bytes::Bytes;
 use zulufs_common::{
     CRC_BLOCK_SIZE_BYTES, ChainId, ChunkId, ChunkVersion, CraqHydrateRedirectReq,
     CraqHydrateRedirectResp, DrainPendingZeroReq, GetattrReq, GetattrResp, InodeAttr, InodeId,
-    InodeTruncateFence, RecordChunkStripeOverrideReq, ReserveChunksReq, ReserveChunksResp, Result,
-    RpcOpCode, SUBBLOCK_SIZE_BYTES, StorageDeleteChunkReq, StorageTombstoneRedirectedReq,
-    StorageWriteChunkReq, StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetState,
-    WIRE_FLAG_MUTATING, WireFrameHeader, WireWriteChecksums, WriteBufferMode, ZulufsError,
-    crc32c_block_4k, crc32c_exact,
+    InodeTruncateFence, RecordChunkStripeOverrideReq, ReserveChunksReq, ReserveChunksResp,
+    ReserveChunksV2Req, ReserveChunksV2Resp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
+    StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageWriteChunkReq,
+    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetState, WIRE_FLAG_MUTATING, WireFrameHeader,
+    WireWriteChecksums, WriteBufferMode, ZulufsError, crc32c_block_4k, crc32c_exact,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufSlice, HopChannel};
 use zulufs_transport::{DualModeTransport, EndpointAddr, ExternalRmaSlice, RmaBufferOwner};
@@ -271,6 +271,65 @@ pub(crate) fn compute_wire_write_checksums_external(
     })
 }
 
+/// Calls `NsReserveChunksV2` (`0x0343`) and falls back transparently to legacy V1
+/// `NsReserveChunks` (`0x0311`) only on servers that do not implement the V2 op-code.
+pub(crate) async fn reserve_chunks_v2_or_v1(
+    router: &Arc<RouterCache>,
+    inode_id: InodeId,
+    target_chunk_idx: u32,
+    sparse: bool,
+    min_write_end: u64,
+) -> Result<ReserveChunksV2Resp> {
+    Box::pin(async move {
+        let req_v2 = ReserveChunksV2Req {
+            inode_id,
+            target_chunk_idx,
+            sparse,
+            min_write_end: (min_write_end > 0).then_some(min_write_end),
+        };
+        let needs_legacy_fallback = match router
+            .call_meta_shard(
+                inode_id.home_shard(),
+                RpcOpCode::NsReserveChunksV2,
+                true,
+                &req_v2,
+            )
+            .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(ZulufsError::UnsupportedOperation(_)) => true,
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        debug_assert!(needs_legacy_fallback);
+        let legacy: ReserveChunksResp = router
+            .call_meta_shard(
+                inode_id.home_shard(),
+                RpcOpCode::NsReserveChunks,
+                true,
+                &ReserveChunksReq {
+                    inode_id,
+                    target_chunk_idx,
+                    sparse,
+                },
+            )
+            .await?;
+        Ok(ReserveChunksV2Resp {
+            alloc_map: legacy.alloc_map,
+            truncate_seq: legacy.truncate_seq,
+            size: legacy.size,
+            pending_zero_offset: legacy.pending_zero_offset,
+            paid_byte_limit: None,
+        })
+    })
+    .await
+}
+
 /// Flushes any locally buffered `<= 64 KiB` small-file write for `inode_id` to `StorageRpcServer`,
 /// serializing against concurrent `pwrite` via the per-inode `io_lock`.
 pub(crate) async fn flush_local_small_buffer(
@@ -344,28 +403,73 @@ pub(crate) async fn flush_local_small_buffer_locked(
                 st.attr.pending_zero_offset = None;
             });
         }
-        if !attr.alloc_map.is_allocated(0) {
-            let res: ReserveChunksResp = router
-                .call_meta_shard(
-                    inode_id.home_shard(),
-                    RpcOpCode::NsReserveChunks,
-                    true,
-                    &ReserveChunksReq {
-                        inode_id,
-                        target_chunk_idx: 0,
-                        sparse: false,
-                    },
-                )
-                .await?;
+        let buf_end = buf.len() as u64;
+        let mut last_reserved_limit: Option<(u32, Option<u64>)> = None;
+        for trunc_attempt in 0..4u8 {
+            let needs_reserve = !attr.alloc_map.is_allocated(0)
+                || session.exceeds_paid_byte_limit(inode_id, buf_end)
+                || (buf_end > attr.size && session.is_reopened_growth_unverified(inode_id));
+            if !needs_reserve {
+                break;
+            }
+            let res = reserve_chunks_v2_or_v1(router, inode_id, 0, false, buf_end).await?;
             if !res.alloc_map.is_allocated(0) {
                 return Err(ZulufsError::Codec(format!(
-                    "NsReserveChunks response omitted requested chunk 0 for {:?}",
+                    "NsReserveChunksV2 response omitted requested chunk 0 for {:?}",
                     inode_id
                 )));
             }
+            if res.paid_byte_limit.is_some_and(|lim| buf_end > lim) {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "directory quota paid_byte_limit {:?} is below flush end {buf_end} for {inode_id:?}",
+                    res.paid_byte_limit
+                )));
+            }
             attr.alloc_map = res.alloc_map;
+            session.set_paid_byte_limit(inode_id, res.paid_byte_limit);
+            session.clear_reopened_growth_unverified(inode_id);
+            last_reserved_limit = Some((res.truncate_seq, res.paid_byte_limit));
+            if res.truncate_seq != attr.truncate_seq {
+                let ga: GetattrResp = router
+                    .call_meta_shard(
+                        inode_id.home_shard(),
+                        RpcOpCode::NsGetattr,
+                        false,
+                        &GetattrReq { inode_id },
+                    )
+                    .await?;
+                attr = ga.attr;
+                fence = ga.truncate_fence;
+                if fence.pending_zero_offset.is_some() {
+                    let _: () = router
+                        .call_meta_shard(
+                            inode_id.home_shard(),
+                            RpcOpCode::NsDrainPendingZero,
+                            true,
+                            &DrainPendingZeroReq { inode_id },
+                        )
+                        .await?;
+                    fence.pending_zero_offset = None;
+                    attr.pending_zero_offset = None;
+                }
+                if attr.truncate_seq != res.truncate_seq {
+                    session.set_paid_byte_limit(inode_id, attr.quota_root_ino.map(|_| attr.size));
+                    last_reserved_limit = None;
+                    if trunc_attempt == 3 {
+                        return Err(ZulufsError::StaleTruncateSeq {
+                            expected_min: attr.truncate_seq,
+                            actual: res.truncate_seq,
+                        });
+                    }
+                    continue;
+                }
+            }
+            break;
         }
-        write_chunk_with_enospc_fallback(router, pool, &mut attr, &mut fence, 0, 0, &buf).await?;
+        Box::pin(write_chunk_with_enospc_fallback(
+            router, session, pool, &mut attr, &mut fence, 0, 0, &buf,
+        ))
+        .await?;
         session.with_inode_state_mut(inode_id, |st| {
             st.buffered_small = None;
             if attr.truncate_seq != st.attr.truncate_seq {
@@ -381,6 +485,11 @@ pub(crate) async fn flush_local_small_buffer_locked(
             st.attr.size = st.attr.size.max(st.persisted_size);
             st.dirty_size_reported = false;
         });
+        if let Some((tseq, lim)) = last_reserved_limit
+            && attr.truncate_seq == tseq
+        {
+            session.set_paid_byte_limit(inode_id, lim);
+        }
     }
 
     let (sz, tseq) = session
@@ -398,6 +507,7 @@ pub(crate) async fn flush_local_small_buffer_locked(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_chunk_with_enospc_fallback(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -405,8 +515,10 @@ pub(crate) async fn write_chunk_with_enospc_fallback(
     offset: u32,
     data: &[u8],
 ) -> Result<StorageWriteChunkResp> {
-    write_chunk_with_enospc_fallback_inner(router, pool, attr, fence, chunk_idx, offset, data, true)
-        .await
+    write_chunk_with_enospc_fallback_inner(
+        router, session, pool, attr, fence, chunk_idx, offset, data, true,
+    )
+    .await
 }
 
 enum RedirectRecoveryOutcome {
@@ -417,6 +529,7 @@ enum RedirectRecoveryOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn run_redirect_recovery_attempt(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -434,6 +547,7 @@ async fn run_redirect_recovery_attempt(
 ) -> Result<RedirectRecoveryOutcome> {
     match execute_server_driven_redirect(
         router,
+        session,
         pool,
         attr,
         fence,
@@ -452,7 +566,12 @@ async fn run_redirect_recovery_attempt(
         Ok(Some(resp)) => Ok(RedirectRecoveryOutcome::Committed(resp)),
         Ok(None) => Ok(RedirectRecoveryOutcome::Retry(fallback_err)),
         Err(err @ ZulufsError::StaleTruncateSeq { .. }) => {
-            refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
+            let write_end = u64::from(chunk_idx)
+                .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+                .saturating_add(u64::from(offset))
+                .saturating_add(data.len() as u64);
+            refresh_after_stale_truncate_seq(router, session, attr, fence, chunk_idx, write_end)
+                .await?;
             Ok(RedirectRecoveryOutcome::Retry(err))
         }
         Err(err @ ZulufsError::StaleChainEpoch { .. })
@@ -469,6 +588,7 @@ async fn run_redirect_recovery_attempt(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_chunk_with_enospc_fallback_inner(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -478,6 +598,10 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
     allow_redirect: bool,
 ) -> Result<StorageWriteChunkResp> {
     let chunk_id = ChunkId::new(attr.inode_id, chunk_idx);
+    let write_end = u64::from(chunk_idx)
+        .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+        .saturating_add(u64::from(offset))
+        .saturating_add(data.len() as u64);
     let mut force_refresh = false;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
@@ -529,6 +653,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 if force_refresh && new_chain_id.is_none() {
                     match run_redirect_recovery_attempt(
                         router,
+                        session,
                         pool,
                         attr,
                         fence,
@@ -562,7 +687,10 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 // Another client truncated this file: refresh `getattr`, drain `pending_zero_offset`
                 // if active, re-reserve `chunk_idx` if `alloc_map` was trimmed, and retry cleanly!
                 last_err = e;
-                refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
                 continue;
             }
             Err(e @ ZulufsError::NoSpaceSoftWatermark { .. }) => {
@@ -575,6 +703,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                 // cannot lose acknowledged writes!
                 match run_redirect_recovery_attempt(
                     router,
+                    session,
                     pool,
                     attr,
                     fence,
@@ -609,53 +738,81 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
 
 async fn refresh_after_stale_truncate_seq(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
     chunk_idx: u32,
+    write_end: u64,
 ) -> Result<()> {
-    let ga: GetattrResp = router
-        .call_meta_shard(
-            attr.inode_id.home_shard(),
-            RpcOpCode::NsGetattr,
-            false,
-            &GetattrReq {
-                inode_id: attr.inode_id,
-            },
-        )
-        .await?;
-    *attr = ga.attr;
-    *fence = ga.truncate_fence;
-    if fence.pending_zero_offset.is_some() {
-        let _: () = router
-            .call_meta_shard(
-                attr.inode_id.home_shard(),
-                RpcOpCode::NsDrainPendingZero,
-                true,
-                &DrainPendingZeroReq {
-                    inode_id: attr.inode_id,
-                },
-            )
-            .await?;
-        fence.pending_zero_offset = None;
-        attr.pending_zero_offset = None;
-    }
-    if !attr.alloc_map.is_allocated(chunk_idx) {
-        let sparse = chunk_idx > attr.alloc_map.reserved_upper_bound();
-        let res: ReserveChunksResp = router
-            .call_meta_shard(
-                attr.inode_id.home_shard(),
-                RpcOpCode::NsReserveChunks,
-                true,
-                &ReserveChunksReq {
-                    inode_id: attr.inode_id,
-                    target_chunk_idx: chunk_idx,
-                    sparse,
-                },
-            )
-            .await?;
-        attr.alloc_map = res.alloc_map;
-    }
-    Ok(())
+    Box::pin(async move {
+        for trunc_attempt in 0..4u8 {
+            let ga: GetattrResp = router
+                .call_meta_shard(
+                    attr.inode_id.home_shard(),
+                    RpcOpCode::NsGetattr,
+                    false,
+                    &GetattrReq {
+                        inode_id: attr.inode_id,
+                    },
+                )
+                .await?;
+            *attr = ga.attr;
+            *fence = ga.truncate_fence;
+            session.set_paid_byte_limit(attr.inode_id, attr.quota_root_ino.map(|_| attr.size));
+            if fence.pending_zero_offset.is_some() {
+                let _: () = router
+                    .call_meta_shard(
+                        attr.inode_id.home_shard(),
+                        RpcOpCode::NsDrainPendingZero,
+                        true,
+                        &DrainPendingZeroReq {
+                            inode_id: attr.inode_id,
+                        },
+                    )
+                    .await?;
+                fence.pending_zero_offset = None;
+                attr.pending_zero_offset = None;
+            }
+            if !attr.alloc_map.is_allocated(chunk_idx)
+                || session.exceeds_paid_byte_limit(attr.inode_id, write_end)
+            {
+                let sparse = !attr.alloc_map.is_allocated(chunk_idx)
+                    && chunk_idx > attr.alloc_map.reserved_upper_bound();
+                let res =
+                    reserve_chunks_v2_or_v1(router, attr.inode_id, chunk_idx, sparse, write_end)
+                        .await?;
+                if !res.alloc_map.is_allocated(chunk_idx) {
+                    return Err(ZulufsError::Codec(format!(
+                        "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
+                        attr.inode_id
+                    )));
+                }
+                if res.paid_byte_limit.is_some_and(|lim| write_end > lim) {
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "directory quota paid_byte_limit {:?} is below write end {write_end} for {:?}",
+                        res.paid_byte_limit, attr.inode_id
+                    )));
+                }
+                if res.truncate_seq != attr.truncate_seq {
+                    if trunc_attempt == 3 {
+                        return Err(ZulufsError::StaleTruncateSeq {
+                            expected_min: attr.truncate_seq,
+                            actual: res.truncate_seq,
+                        });
+                    }
+                    continue;
+                }
+                attr.alloc_map = res.alloc_map;
+                attr.size = res.size;
+                attr.pending_zero_offset = res.pending_zero_offset;
+                session.set_paid_byte_limit(attr.inode_id, res.paid_byte_limit);
+                session.clear_reopened_growth_unverified(attr.inode_id);
+            }
+            break;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,6 +975,7 @@ async fn send_chunk_write(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -829,6 +987,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
     if data.len() <= TINY_KV_MAX_BYTES || data.len() > SUBBLOCK_SIZE_BYTES {
         return write_chunk_with_enospc_fallback_inner(
             router,
+            session,
             pool,
             attr,
             fence,
@@ -841,6 +1000,10 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
     }
 
     let chunk_id = ChunkId::new(attr.inode_id, chunk_idx);
+    let write_end = u64::from(chunk_idx)
+        .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+        .saturating_add(u64::from(offset))
+        .saturating_add(data.len() as u64);
     let mut force_refresh = false;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
@@ -906,7 +1069,10 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
             Ok(resp) => return Ok(resp),
             Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
                 last_err = e;
-                refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
                 force_refresh = true;
             }
             Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { new_chain_id, .. }) => {
@@ -916,6 +1082,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                 if force_refresh && new_chain_id.is_none() {
                     match run_redirect_recovery_attempt(
                         router,
+                        session,
                         pool,
                         attr,
                         fence,
@@ -956,6 +1123,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                 }
                 match run_redirect_recovery_attempt(
                     router,
+                    session,
                     pool,
                     attr,
                     fence,
@@ -990,6 +1158,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_chunk_pinned_with_enospc_fallback(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -998,7 +1167,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback(
     data: FixedBufSlice,
 ) -> Result<StorageWriteChunkResp> {
     write_chunk_pinned_with_enospc_fallback_inner(
-        router, pool, attr, fence, chunk_idx, offset, data, true,
+        router, session, pool, attr, fence, chunk_idx, offset, data, true,
     )
     .await
 }
@@ -1009,6 +1178,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_chunk_dma_with_enospc_fallback(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -1017,6 +1187,10 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
     data: ExternalRmaSlice,
 ) -> Result<StorageWriteChunkResp> {
     let chunk_id = ChunkId::new(attr.inode_id, chunk_idx);
+    let write_end = u64::from(chunk_idx)
+        .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+        .saturating_add(u64::from(offset))
+        .saturating_add(data.len() as u64);
     let mut force_refresh = false;
     let mut excluded_chains: Vec<ChainId> = Vec::new();
     let mut seen_uncommitted_targets: std::collections::HashSet<ChainId> =
@@ -1064,7 +1238,10 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
             }
             Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
                 last_err = e;
-                refresh_after_stale_truncate_seq(router, attr, fence, chunk_idx).await?;
+                refresh_after_stale_truncate_seq(
+                    router, session, attr, fence, chunk_idx, write_end,
+                )
+                .await?;
                 force_refresh = true;
             }
             Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { new_chain_id, .. }) => {
@@ -1072,6 +1249,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                     let bytes = data.to_vec_volatile();
                     match run_redirect_recovery_attempt(
                         router,
+                        session,
                         pool,
                         attr,
                         fence,
@@ -1118,6 +1296,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                 let bytes = data.to_vec_volatile();
                 match run_redirect_recovery_attempt(
                     router,
+                    session,
                     pool,
                     attr,
                     fence,
@@ -1451,6 +1630,7 @@ pub(crate) async fn read_chunk_with_refresh(
 #[allow(clippy::too_many_arguments)]
 async fn execute_server_driven_redirect(
     router: &Arc<RouterCache>,
+    session: &Arc<SessionAgent>,
     pool: &Arc<AlignedBufferPool>,
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
@@ -1672,6 +1852,7 @@ async fn execute_server_driven_redirect(
     if data.len() > first_len {
         write_resp = Box::pin(write_chunk_with_enospc_fallback(
             router,
+            session,
             pool,
             attr,
             fence,

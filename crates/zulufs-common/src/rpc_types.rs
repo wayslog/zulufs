@@ -106,6 +106,7 @@ pub enum RpcOpCode {
     NsProbeRenameSrcState = 0x0340,
     NsSessionHeartbeatV2 = 0x0341,
     NsGetInodeQuotaUsage = 0x0342,
+    NsReserveChunksV2 = 0x0343,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -231,6 +232,7 @@ impl RpcOpCode {
             0x0340 => Some(Self::NsProbeRenameSrcState),
             0x0341 => Some(Self::NsSessionHeartbeatV2),
             0x0342 => Some(Self::NsGetInodeQuotaUsage),
+            0x0343 => Some(Self::NsReserveChunksV2),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1076,6 +1078,23 @@ pub struct ReserveChunksResp {
     pub truncate_seq: u32,
     pub size: u64,
     pub pending_zero_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReserveChunksV2Req {
+    pub inode_id: InodeId,
+    pub target_chunk_idx: u32,
+    pub sparse: bool,
+    pub min_write_end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReserveChunksV2Resp {
+    pub alloc_map: ChunkAllocMap,
+    pub truncate_seq: u32,
+    pub size: u64,
+    pub pending_zero_offset: Option<u64>,
+    pub paid_byte_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
