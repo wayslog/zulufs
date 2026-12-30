@@ -959,7 +959,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             "{op:?} requires OperatorAdmin authorization (node credentials rejected)"
                         ))),
                     },
-                    _ => match role {
+                    RpcOpCode::PlacementGetChainTable
+                    | RpcOpCode::PlacementGetAllocView
+                    | RpcOpCode::PlacementGetShardMap => match role {
                         ControlAuthRole::ClusterNode => Ok(self.auth.node_secret),
                         ControlAuthRole::OperatorAdmin => Ok(self.auth.admin_secret),
                         ControlAuthRole::BreakGlassAdmin => {
@@ -971,6 +973,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             )))
                         }
                     },
+                    _ => Err(ZulufsError::PermissionDenied(format!(
+                        "{op:?} does not accept control-plane auth envelopes"
+                    ))),
                 }?;
                 resolved_key_out = k;
                 Ok(k)
@@ -1169,7 +1174,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .await?,
                 )
             }
-            RpcOpCode::PlacementGetShardMap => encode_ok(&self.placement.get_shard_map().await?),
+            RpcOpCode::PlacementGetShardMap => {
+                encode_ok(&self.placement.get_shard_map_with_nonce(auth_nonce).await?)
+            }
             RpcOpCode::PlacementRegisterShard => {
                 let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(

@@ -1232,7 +1232,15 @@ impl PlacementService {
 
     /// Returns the cluster-wide `NamespaceGroup` shard routing map.
     pub async fn get_shard_map(&self) -> Result<zulufs_common::PlacementGetShardMapResp> {
+        self.get_shard_map_with_nonce(None).await
+    }
+
+    pub(crate) async fn get_shard_map_with_nonce(
+        &self,
+        auth_nonce: Option<AuthNonce>,
+    ) -> Result<zulufs_common::PlacementGetShardMapResp> {
         let _ = self.ensure_linearizable_leader().await?;
+        self.consume_local_auth_nonce(auth_nonce)?;
         let st = self.fsm.snapshot_state();
         Ok(zulufs_common::PlacementGetShardMapResp {
             shard_routes: st.shard_routes,

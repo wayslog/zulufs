@@ -2447,8 +2447,15 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             Box<dyn std::future::Future<Output = zulufs_common::Result<Bytes>> + Send + '_>,
         > {
             Box::pin(async move {
-                let req_nonce: [u8; 16] = payload[9..25].try_into().unwrap();
                 let m = self.mode.load(std::sync::atomic::Ordering::Acquire);
+                if m == 5 {
+                    return Err(ZulufsError::NotLeader {
+                        group_id: 0,
+                        leader_id: Some(99),
+                        leader_addr: Some("127.0.0.1:9".into()),
+                    });
+                }
+                let req_nonce: [u8; 16] = payload[9..25].try_into().unwrap();
                 let op = RpcOpCode::from_u16(ctx.header.op_code).unwrap();
                 match op {
                     RpcOpCode::PlacementStartTargetDrain | RpcOpCode::PlacementGetDrainStatus => {
@@ -2655,6 +2662,36 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     .await
     .expect("genuine MAC-authenticated drain completion must succeed");
     assert_eq!(genuine_drain.phase, TargetDrainPhase::Completed);
+
+    // Mode 5: unconfigured `NotLeader { leader_addr: Some("127.0.0.1:9") }` hint on first seed
+    // MUST NOT poison leader cache or starve failover to configured `meta_bg_ep`!
+    mitm_mode.store(5, std::sync::atomic::Ordering::Release);
+    let failover_status = zulufs_cli::run_target_drain_status_with_auth(
+        vec![mitm_meta_ep.clone(), meta_bg_ep.clone()],
+        TargetId(78),
+        op_auth,
+    )
+    .await
+    .expect("CLI admin helper must ignore unconfigured NotLeader hint and fail over to meta_bg_ep");
+    assert_eq!(failover_status.target_id, TargetId(78));
+
+    let client_pin = ZulufsClient::connect(ZulufsClientConfig::new(vec![
+        mitm_meta_ep.clone(),
+        meta_bg_ep.clone(),
+    ]))
+    .await
+    .expect("ZulufsClient must ignore unconfigured NotLeader hint during connect");
+    client_pin
+        .register_shard_with_auth(
+            zulufs_common::HomeShardId(3),
+            vec!["127.0.0.1:29203".to_owned()],
+            ControlAuthRole::OperatorAdmin,
+            &admin_secret,
+        )
+        .await
+        .expect("RouterCache must ignore unconfigured NotLeader hint and fail over to meta_bg_ep");
+    client_pin.shutdown();
+
     mitm_storage_tcp.shutdown();
     mitm_meta_tcp.shutdown();
 

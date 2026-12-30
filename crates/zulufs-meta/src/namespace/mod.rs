@@ -2365,7 +2365,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         leader_addr: Some(addr),
                         ..
                     }) => {
-                        leader_hint = Some(EndpointAddr::from(addr.as_str()));
+                        let lep = EndpointAddr::from(addr.as_str());
+                        if eps.iter().any(|s| s == lep.as_str()) {
+                            leader_hint = Some(lep);
+                        }
                         last_err = ZulufsError::NotLeader {
                             group_id: u32::from(target_shard.0) + 1,
                             leader_id: None,

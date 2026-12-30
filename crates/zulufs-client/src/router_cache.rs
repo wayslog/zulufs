@@ -563,14 +563,26 @@ impl RouterCache {
                     }) => {
                         let lep = EndpointAddr::from(addr.as_str());
                         let already_tried = tried_in_round.contains(&lep);
-                        {
+                        let is_known_endpoint = {
                             let mut st = self.state.write();
                             if let Some(sh) = target_shard {
-                                st.namespace_leaders.insert(sh, lep);
+                                let allowed = st.meta_endpoints.contains(&lep)
+                                    || st
+                                        .shard_routes
+                                        .get(&sh)
+                                        .is_some_and(|eps| eps.contains(&lep));
+                                if allowed {
+                                    st.namespace_leaders.insert(sh, lep);
+                                }
+                                allowed
                             } else {
-                                st.placement_leader = Some(lep);
+                                let allowed = st.meta_endpoints.contains(&lep);
+                                if allowed {
+                                    st.placement_leader = Some(lep);
+                                }
+                                allowed
                             }
-                        }
+                        };
                         let nl = ZulufsError::NotLeader {
                             group_id: if is_placement {
                                 0
@@ -580,7 +592,7 @@ impl RouterCache {
                             leader_id: None,
                             leader_addr: Some(addr),
                         };
-                        if !already_tried {
+                        if is_known_endpoint && !already_tried {
                             if attempt < 2 {
                                 retry_immediately = true;
                             }

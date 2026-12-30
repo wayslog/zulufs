@@ -75,9 +75,6 @@ pub(crate) async fn fetch_chain_table(
             return Ok(resp.chain_table);
         }
     }
-    if !local_ct.chains.is_empty() {
-        return Ok(local_ct);
-    }
     Err(ZulufsError::EntryNotFound(
         "PlacementGroup ChainTable unavailable for reclamation".into(),
     ))

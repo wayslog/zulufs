@@ -34,7 +34,7 @@ pub const WIRE_FLAG_HAS_TARGET_SHARD: u32 = 1 << 6;
 /// Header flag: payload embeds a hardware RDMA `ibv_mr->rkey` and MUST be dispatched exclusively
 /// to `RdmaDualPdServer` (NEVER routed to software `TcpTransport::ExportedRmaRegistry`).
 pub const WIRE_FLAG_RDMA_RKEY: u32 = 1 << 7;
-/// Header flag: payload begins with a `41 B` replay-bounded `HMAC-SHA256` [`crate::auth::ControlAuthRole`] envelope.
+/// Header flag: payload begins with a `57 B` replay-bounded `HMAC-SHA256` [`crate::auth::ControlAuthRole`] envelope.
 pub const WIRE_FLAG_HAS_AUTH_ENVELOPE: u32 = 1 << 8;
 
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).

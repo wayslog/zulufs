@@ -401,7 +401,8 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
                     ..
                 }) => {
                     let lep = EndpointAddr::from(addr.as_str());
-                    if meta_endpoints.contains(&lep) {
+                    let is_configured = meta_endpoints.contains(&lep);
+                    if is_configured {
                         let moved = lep != ep;
                         if let Some(pos) = candidates.iter().position(|c| c == &lep) {
                             candidates.remove(pos);
@@ -416,7 +417,9 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
                         leader_id: None,
                         leader_addr: Some(addr),
                     };
-                    break;
+                    if is_configured {
+                        break;
+                    }
                 }
                 Err(e @ ZulufsError::NotLeader { .. })
                 | Err(e @ ZulufsError::TransportClosed(_))
@@ -431,6 +434,19 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
         }
     }
     Err(last_err)
+}
+
+fn ensure_drain_target_matches(
+    expected: TargetId,
+    resp: TargetDrainStatusResp,
+) -> Result<TargetDrainStatusResp> {
+    if resp.target_id != expected {
+        return Err(ZulufsError::PermissionDenied(format!(
+            "TargetDrainStatusResp target mismatch: requested {expected:?}, got {:?}",
+            resp.target_id
+        )));
+    }
+    Ok(resp)
 }
 
 /// Queries cluster-wide topology, target 5-state health, chain healing, and `AllocView` status.
@@ -501,14 +517,17 @@ pub async fn run_target_drain_with_auth(
     timeout: Duration,
     auth: AdminRpcAuth,
 ) -> Result<TargetDrainStatusResp> {
-    let mut status: TargetDrainStatusResp = call_placement_leader(
-        &meta_endpoints,
-        RpcOpCode::PlacementStartTargetDrain,
-        true,
-        &auth,
-        &StartTargetDrainReq { target_id, force },
-    )
-    .await?;
+    let mut status: TargetDrainStatusResp = ensure_drain_target_matches(
+        target_id,
+        call_placement_leader(
+            &meta_endpoints,
+            RpcOpCode::PlacementStartTargetDrain,
+            true,
+            &auth,
+            &StartTargetDrainReq { target_id, force },
+        )
+        .await?,
+    )?;
 
     if !wait || status.phase == TargetDrainPhase::Completed {
         return Ok(status);
@@ -517,14 +536,17 @@ pub async fn run_target_drain_with_auth(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        status = call_placement_leader(
-            &meta_endpoints,
-            RpcOpCode::PlacementGetDrainStatus,
-            false,
-            &auth,
-            &GetDrainStatusReq { target_id },
-        )
-        .await?;
+        status = ensure_drain_target_matches(
+            target_id,
+            call_placement_leader(
+                &meta_endpoints,
+                RpcOpCode::PlacementGetDrainStatus,
+                false,
+                &auth,
+                &GetDrainStatusReq { target_id },
+            )
+            .await?,
+        )?;
         if status.phase == TargetDrainPhase::Completed {
             return Ok(status);
         }
@@ -556,14 +578,17 @@ pub async fn run_target_undrain_with_auth(
     target_id: TargetId,
     auth: AdminRpcAuth,
 ) -> Result<TargetDrainStatusResp> {
-    call_placement_leader(
-        &meta_endpoints,
-        RpcOpCode::PlacementCancelTargetDrain,
-        true,
-        &auth,
-        &CancelTargetDrainReq { target_id },
+    ensure_drain_target_matches(
+        target_id,
+        call_placement_leader(
+            &meta_endpoints,
+            RpcOpCode::PlacementCancelTargetDrain,
+            true,
+            &auth,
+            &CancelTargetDrainReq { target_id },
+        )
+        .await?,
     )
-    .await
 }
 
 /// Queries live `Target Drain` status for `target_id`.
@@ -581,14 +606,17 @@ pub async fn run_target_drain_status_with_auth(
     target_id: TargetId,
     auth: AdminRpcAuth,
 ) -> Result<TargetDrainStatusResp> {
-    call_placement_leader(
-        &meta_endpoints,
-        RpcOpCode::PlacementGetDrainStatus,
-        false,
-        &auth,
-        &GetDrainStatusReq { target_id },
+    ensure_drain_target_matches(
+        target_id,
+        call_placement_leader(
+            &meta_endpoints,
+            RpcOpCode::PlacementGetDrainStatus,
+            false,
+            &auth,
+            &GetDrainStatusReq { target_id },
+        )
+        .await?,
     )
-    .await
 }
 
 /// Resolves `target_id`'s RPC endpoint from `PlacementGroup` and triggers an on-demand full
