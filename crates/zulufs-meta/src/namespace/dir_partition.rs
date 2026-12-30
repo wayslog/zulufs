@@ -1715,7 +1715,12 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             };
             fsm.stage_dentry(cfs, batch, dst_parent, &dst_name, &new_entry);
             fsm.stage_dir_meta(cfs, batch, dst_parent, &dst_dm)?;
-            if let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await? {
+            if dst_parent.home_shard() == fsm.config().home_shard
+                && let Some(mut pattr) = fsm.load_inode(kv, cfs, dst_parent).await?
+            {
+                if entry.file_type == FileType::Directory {
+                    pattr.nlink = pattr.nlink.saturating_add(1);
+                }
                 pattr.mtime_ns = now_ns;
                 pattr.ctime_ns = now_ns;
                 fsm.stage_inode(cfs, batch, &pattr)?;

@@ -96,6 +96,7 @@ pub enum RpcOpCode {
     NsCloseFilePendingTrim = 0x033D,
     NsDirRenameLock = 0x033E,
     NsConfirmPartitionSplit = 0x033F,
+    NsProbeRenameSrcState = 0x0340,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -209,6 +210,7 @@ impl RpcOpCode {
             0x033D => Some(Self::NsCloseFilePendingTrim),
             0x033E => Some(Self::NsDirRenameLock),
             0x033F => Some(Self::NsConfirmPartitionSplit),
+            0x0340 => Some(Self::NsProbeRenameSrcState),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -2193,6 +2195,25 @@ pub struct CrossShardRenameCommitReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossShardRenameCommitResp {
     pub overwritten: Option<DirEntry>,
+}
+
+/// Read-only probe for `b"NR/{intent_id}"` on a candidate source partition shard (`0x0340`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProbeRenameSrcStateReq {
+    pub intent_id: u64,
+}
+
+/// Durable state of `b"NR/{intent_id}"` on a candidate source partition shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenameSrcDedupState {
+    Absent,
+    Removed,
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProbeRenameSrcStateResp {
+    pub state: RenameSrcDedupState,
 }
 
 /// Scans durable chunks stored on a `StorageTarget` for online `zulufs fsck` (`0x0524`).

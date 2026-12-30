@@ -1004,7 +1004,9 @@ impl NamespaceFsm {
                 {
                     rec.expires_at_ms = rec.expires_at_ms.max(new_expires_at_ms);
                     if let Some(dirs) = locked_dirs {
-                        rec.locked_dirs = dirs;
+                        rec.locked_dirs.extend(dirs);
+                        rec.locked_dirs.sort_by_key(|ino| ino.as_raw());
+                        rec.locked_dirs.dedup();
                     }
                     let updated = zulufs_common::encode_compact(&rec)?;
                     batch.put(cfs.state_cf, &key, &updated);

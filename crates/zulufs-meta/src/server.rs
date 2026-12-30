@@ -501,6 +501,16 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     .await?;
                 Ok(Bytes::new())
             }
+            RpcOpCode::NsProbeRenameSrcState => {
+                let req: zulufs_common::ProbeRenameSrcStateReq =
+                    zulufs_common::decode_compact(&payload)?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(target_shard)?
+                        .probe_rename_src_state(req)
+                        .await?,
+                )
+            }
             RpcOpCode::NsLookup => {
                 let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));
