@@ -1,4 +1,5 @@
-//! `zulufs-csi` Kubernetes CSI Controller / Node Plugin & manifest generator (`ADR-0005`, `ADR-0007`).
+//! `zulufs-csi` Kubernetes CSI v1 Protobuf gRPC Controller / Node Plugin & manifest generator
+//! (`ADR-0005`, `ADR-0007`).
 
 #[cfg(all(target_os = "linux", feature = "jemalloc"))]
 #[global_allocator]
@@ -8,14 +9,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use std::time::Duration;
-
 use clap::{Parser, Subcommand};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 use zulufs_cli::csi::{
-    CreateVolumeReq, CsiControllerService, CsiNodeService, DeleteVolumeReq, NodePublishVolumeReq,
-    NodeStageVolumeReq, NodeUnpublishVolumeReq, NodeUnstageVolumeReq, render_kubernetes_manifests,
+    CsiControllerService, CsiNodeConfig, CsiNodeService, MountControlClient,
+    normalize_unix_endpoint, render_kubernetes_manifests, serve_controller_unix, serve_node_unix,
+    validate_volumes_root,
 };
 use zulufs_cli::init_cli_tracing;
 use zulufs_client::{ZulufsClient, ZulufsClientConfig};
@@ -24,7 +22,7 @@ use zulufs_transport::EndpointAddr;
 use zulufs_usrbio::{UsrbioBackend, UsrbioDaemon, UsrbioDaemonConfig};
 
 #[derive(Debug, Parser)]
-#[command(name = "zulufs-csi", about = "ZuluFS Kubernetes CSI Driver")]
+#[command(name = "zulufs-csi", about = "ZuluFS Kubernetes CSI v1 Driver")]
 struct CsiCli {
     #[command(subcommand)]
     command: CsiCommand,
@@ -32,7 +30,7 @@ struct CsiCli {
 
 #[derive(Debug, Subcommand)]
 enum CsiCommand {
-    /// Render Kubernetes CSIDriver, StorageClass, Controller StatefulSet, and Node DaemonSet YAML.
+    /// Render Kubernetes CSIDriver, StorageClass, RBAC, Controller StatefulSet, and Node DaemonSet YAML.
     RenderManifests {
         #[arg(long, default_value = "zulufs-system")]
         namespace: String,
@@ -41,26 +39,64 @@ enum CsiCommand {
         #[arg(long, default_value = "zulufs-meta-0.zulufs-meta:7001")]
         meta_endpoints: String,
     },
-    /// Run CSI Controller JSON-RPC service over a UNIX domain socket.
+    /// Run CSI v1 Identity + Controller Protobuf gRPC service over a UNIX domain socket.
     Controller {
         #[arg(long, value_delimiter = ',', required = true)]
         meta_endpoints: Vec<String>,
+        /// UNIX domain socket path (accepts `/csi/csi.sock` or `unix:///csi/csi.sock`).
         #[arg(long)]
-        endpoint: PathBuf,
+        endpoint: String,
         #[arg(long, default_value = "csi_volumes")]
         volumes_root: String,
     },
-    /// Run CSI Node JSON-RPC service over a UNIX domain socket backed by a shared USRBIO daemon.
+    /// Run CSI v1 Identity + Node Protobuf gRPC service over a UNIX domain socket backed by a
+    /// node-shared Mount Daemon FUSE mountpoint and USRBIO daemon.
     Node {
         #[arg(long)]
         node_id: String,
-        #[arg(long, value_delimiter = ',', required = true)]
+        /// Comma-separated metadata endpoints (required only when `--mount-ctl-sock` is omitted).
+        #[arg(long, value_delimiter = ',')]
         meta_endpoints: Vec<String>,
+        /// UNIX domain socket path (accepts `/csi/csi.sock` or `unix:///csi/csi.sock`).
         #[arg(long)]
-        endpoint: PathBuf,
+        endpoint: String,
+        /// Control socket exposed by co-hosted `zulufs-mount --csi-ctl-sock`. When set, per-Pod
+        /// bound USRBIO listeners are registered on `zulufs-mount`'s single `UsrbioDaemon` without
+        /// booting a second `ZulufsClient`/`UsrbioDaemon`.
+        #[arg(long)]
+        mount_ctl_sock: Option<PathBuf>,
+        /// Fallback primary USRBIO socket path (used only when `--mount-ctl-sock` is omitted).
         #[arg(long, default_value = "/var/run/zulufs/csi-usrbio.sock")]
         usrbio_sock: PathBuf,
+        /// Shared Mount Daemon FUSE mountpoint on the worker node whose subpaths are bind-mounted into Pods.
+        #[arg(long, default_value = "/var/lib/zulufs/mnt")]
+        fuse_mountpoint: PathBuf,
+        /// Host-local directory for short per-Pod bound USRBIO sockets bind-mounted onto `<target_path>/usrbio.sock`.
+        #[arg(long, default_value = "/var/run/zulufs/pods")]
+        pod_socket_dir: PathBuf,
     },
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[tokio::main]
@@ -84,6 +120,10 @@ async fn main() -> ExitCode {
             endpoint,
             volumes_root,
         } => {
+            if let Err(e) = validate_volumes_root(&volumes_root) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
             let eps = meta_endpoints
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
@@ -95,51 +135,64 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let svc = Arc::new(CsiControllerService::new(client, volumes_root));
-            if let Some(parent) = endpoint.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::remove_file(&endpoint);
-            let listener = match UnixListener::bind(&endpoint) {
-                Ok(l) => l,
+            let svc = match CsiControllerService::try_new(Arc::clone(&client), volumes_root) {
+                Ok(s) => Arc::new(s),
                 Err(e) => {
-                    eprintln!("zulufs-csi failed to bind {}: {e}", endpoint.display());
+                    eprintln!("error: {e}");
+                    client.shutdown();
                     return ExitCode::FAILURE;
                 }
             };
-            loop {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
-                    res = listener.accept() => match res {
-                        Ok((stream, _)) => {
-                            let s = Arc::clone(&svc);
-                            tokio::spawn(async move {
-                                let (r, mut w) = stream.into_split();
-                                let mut reader = BufReader::new(r);
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                                    let reply = handle_controller_json(&s, line.trim()).await;
-                                    let _ = w.write_all(reply.as_bytes()).await;
-                                    let _ = w.write_all(b"\n").await;
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "zulufs-csi controller accept failed");
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }
+            let sock_path = normalize_unix_endpoint(&endpoint);
+            let res = serve_controller_unix(&sock_path, svc, shutdown_signal()).await;
+            client.shutdown();
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("zulufs-csi controller serve failed: {e}");
+                    ExitCode::FAILURE
                 }
             }
-            let _ = std::fs::remove_file(&endpoint);
-            ExitCode::SUCCESS
         }
         CsiCommand::Node {
             node_id,
             meta_endpoints,
             endpoint,
+            mount_ctl_sock,
             usrbio_sock,
+            fuse_mountpoint,
+            pod_socket_dir,
         } => {
+            if node_id.trim().is_empty() {
+                eprintln!("error: --node-id must not be empty");
+                return ExitCode::FAILURE;
+            }
+            let node_cfg = CsiNodeConfig {
+                node_id,
+                shared_fuse_mountpoint: fuse_mountpoint.clone(),
+                pod_socket_dir,
+            };
+            let sock_path = normalize_unix_endpoint(&endpoint);
+
+            if let Some(ctl_sock) = mount_ctl_sock {
+                let registrar = Arc::new(MountControlClient::new(ctl_sock));
+                let svc = Arc::new(CsiNodeService::new_with_registrar(node_cfg, registrar));
+                let res = serve_node_unix(&sock_path, svc, shutdown_signal()).await;
+                return match res {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("zulufs-csi node serve failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            if meta_endpoints.is_empty() {
+                eprintln!(
+                    "error: --meta-endpoints is required when --mount-ctl-sock is not provided"
+                );
+                return ExitCode::FAILURE;
+            }
             let eps = meta_endpoints
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
@@ -151,8 +204,16 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let bridge =
-                UsrbioClientBridge::new(Arc::clone(&client), UsrbioBridgeConfig::default());
+            let canonical_fuse_mp = fuse_mountpoint
+                .canonicalize()
+                .unwrap_or_else(|_| fuse_mountpoint.clone());
+            let bridge = UsrbioClientBridge::new(
+                Arc::clone(&client),
+                UsrbioBridgeConfig {
+                    mountpoint: Some(canonical_fuse_mp),
+                    ..UsrbioBridgeConfig::default()
+                },
+            );
             let daemon = match UsrbioDaemon::start(
                 UsrbioDaemonConfig::new(usrbio_sock),
                 Arc::clone(&bridge) as Arc<dyn UsrbioBackend>,
@@ -167,125 +228,20 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let svc = Arc::new(CsiNodeService::new(node_id, Arc::clone(&daemon)));
-            if let Some(parent) = endpoint.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::remove_file(&endpoint);
-            let listener = match UnixListener::bind(&endpoint) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("zulufs-csi node failed to bind {}: {e}", endpoint.display());
-                    daemon.shutdown().await;
-                    client.shutdown();
-                    return ExitCode::FAILURE;
-                }
-            };
-            loop {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
-                    res = listener.accept() => match res {
-                        Ok((stream, _)) => {
-                            let s = Arc::clone(&svc);
-                            tokio::spawn(async move {
-                                let (r, mut w) = stream.into_split();
-                                let mut reader = BufReader::new(r);
-                                let mut line = String::new();
-                                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                                    let reply = handle_node_json(&s, line.trim());
-                                    let _ = w.write_all(reply.as_bytes()).await;
-                                    let _ = w.write_all(b"\n").await;
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "zulufs-csi node accept failed");
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&endpoint);
+            let svc = Arc::new(CsiNodeService::new_with_platform_mounter(
+                node_cfg,
+                Arc::clone(&daemon),
+            ));
+            let res = serve_node_unix(&sock_path, svc, shutdown_signal()).await;
             daemon.shutdown().await;
             client.shutdown();
-            ExitCode::SUCCESS
-        }
-    }
-}
-
-fn handle_node_json(svc: &CsiNodeService, line: &str) -> String {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-        return r#"{"ok":false,"error":"invalid json"}"#.into();
-    };
-    let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    match method {
-        "NodeStageVolume" => {
-            match serde_json::from_value::<NodeStageVolumeReq>(val["params"].clone()) {
-                Ok(req) => match svc.node_stage_volume(req) {
-                    Ok(()) => r#"{"ok":true}"#.into(),
-                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-                },
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("zulufs-csi node serve failed: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        }
-        "NodeUnstageVolume" => {
-            match serde_json::from_value::<NodeUnstageVolumeReq>(val["params"].clone()) {
-                Ok(req) => match svc.node_unstage_volume(req) {
-                    Ok(()) => r#"{"ok":true}"#.into(),
-                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-                },
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            }
-        }
-        "NodePublishVolume" => {
-            match serde_json::from_value::<NodePublishVolumeReq>(val["params"].clone()) {
-                Ok(req) => match svc.node_publish_volume(req) {
-                    Ok(rec) => serde_json::json!({"ok": true, "mount": rec}).to_string(),
-                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-                },
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            }
-        }
-        "NodeUnpublishVolume" => {
-            match serde_json::from_value::<NodeUnpublishVolumeReq>(val["params"].clone()) {
-                Ok(req) => match svc.node_unpublish_volume(req) {
-                    Ok(()) => r#"{"ok":true}"#.into(),
-                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-                },
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            }
-        }
-        other => {
-            serde_json::json!({"ok": false, "error": format!("unknown method {other}")}).to_string()
-        }
-    }
-}
-
-async fn handle_controller_json(svc: &CsiControllerService, line: &str) -> String {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-        return r#"{"ok":false,"error":"invalid json"}"#.into();
-    };
-    let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    match method {
-        "CreateVolume" => match serde_json::from_value::<CreateVolumeReq>(val["params"].clone()) {
-            Ok(req) => match svc.create_volume(req).await {
-                Ok(info) => serde_json::json!({"ok": true, "volume": info}).to_string(),
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            },
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-        },
-        "DeleteVolume" => match serde_json::from_value::<DeleteVolumeReq>(val["params"].clone()) {
-            Ok(req) => match svc.delete_volume(req).await {
-                Ok(()) => r#"{"ok":true}"#.into(),
-                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            },
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-        },
-        "ControllerGetCapabilities" => {
-            serde_json::json!({"ok": true, "capabilities": svc.capabilities()}).to_string()
-        }
-        other => {
-            serde_json::json!({"ok": false, "error": format!("unknown method {other}")}).to_string()
         }
     }
 }

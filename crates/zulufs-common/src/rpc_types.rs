@@ -80,15 +80,22 @@ pub enum RpcOpCode {
     NsPurgeTrash = 0x032D,
     NsListInodes = 0x032E,
     NsCrossShardRenameCommit = 0x032F,
-    NsGetShardLoad = 0x0330,
-    NsPruneOutboxDedup = 0x0331,
-    NsAcquireQuotaGrant = 0x0332,
-    NsRecallQuotaGrant = 0x0333,
-    NsGetQuotaGrantStatus = 0x0334,
-    NsListQuotaTrash = 0x0335,
-    NsCloseFilePendingTrim = 0x0336,
-    NsDirRenameLock = 0x0337,
-    NsConfirmPartitionSplit = 0x0338,
+    NsVerifyWriterHandle = 0x0330,
+    NsUnlinkChecked = 0x0331,
+    NsRmdirChecked = 0x0332,
+    NsRenameChecked = 0x0333,
+    NsSealAndAtomicRenameChecked = 0x0334,
+    NsSyncDirOwnerMode = 0x0335,
+    NsGetDirOwnerMode = 0x0336,
+    NsGetShardLoad = 0x0337,
+    NsPruneOutboxDedup = 0x0338,
+    NsAcquireQuotaGrant = 0x0339,
+    NsRecallQuotaGrant = 0x033A,
+    NsGetQuotaGrantStatus = 0x033B,
+    NsListQuotaTrash = 0x033C,
+    NsCloseFilePendingTrim = 0x033D,
+    NsDirRenameLock = 0x033E,
+    NsConfirmPartitionSplit = 0x033F,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -186,15 +193,22 @@ impl RpcOpCode {
             0x032D => Some(Self::NsPurgeTrash),
             0x032E => Some(Self::NsListInodes),
             0x032F => Some(Self::NsCrossShardRenameCommit),
-            0x0330 => Some(Self::NsGetShardLoad),
-            0x0331 => Some(Self::NsPruneOutboxDedup),
-            0x0332 => Some(Self::NsAcquireQuotaGrant),
-            0x0333 => Some(Self::NsRecallQuotaGrant),
-            0x0334 => Some(Self::NsGetQuotaGrantStatus),
-            0x0335 => Some(Self::NsListQuotaTrash),
-            0x0336 => Some(Self::NsCloseFilePendingTrim),
-            0x0337 => Some(Self::NsDirRenameLock),
-            0x0338 => Some(Self::NsConfirmPartitionSplit),
+            0x0330 => Some(Self::NsVerifyWriterHandle),
+            0x0331 => Some(Self::NsUnlinkChecked),
+            0x0332 => Some(Self::NsRmdirChecked),
+            0x0333 => Some(Self::NsRenameChecked),
+            0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
+            0x0335 => Some(Self::NsSyncDirOwnerMode),
+            0x0336 => Some(Self::NsGetDirOwnerMode),
+            0x0337 => Some(Self::NsGetShardLoad),
+            0x0338 => Some(Self::NsPruneOutboxDedup),
+            0x0339 => Some(Self::NsAcquireQuotaGrant),
+            0x033A => Some(Self::NsRecallQuotaGrant),
+            0x033B => Some(Self::NsGetQuotaGrantStatus),
+            0x033C => Some(Self::NsListQuotaTrash),
+            0x033D => Some(Self::NsCloseFilePendingTrim),
+            0x033E => Some(Self::NsDirRenameLock),
+            0x033F => Some(Self::NsConfirmPartitionSplit),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -896,6 +910,19 @@ pub struct CloseFileReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleReq {
+    pub inode_id: InodeId,
+    pub session_id: u64,
+    pub handle_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyWriterHandleResp {
+    pub attr: InodeAttr,
+    pub owns_writer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupReq {
     pub parent: InodeId,
     pub name: String,
@@ -1065,6 +1092,63 @@ pub struct SealAndAtomicRenameReq {
     pub dst_name: String,
     pub final_size: u64,
     pub observed_truncate_seq: u32,
+}
+
+/// Expected state of a directory entry verified atomically inside the Namespace Raft FSM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpectedDentry {
+    Absent,
+    Inode(InodeId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedUnlinkReq {
+    pub req: UnlinkReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRmdirReq {
+    pub req: RmdirReq,
+    pub caller_uid: u32,
+    pub expected_inode: InodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRenameReq {
+    pub req: RenameReq,
+    pub caller_uid: u32,
+    pub expected_src_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedSealAndAtomicRenameReq {
+    pub req: SealAndAtomicRenameReq,
+    pub caller_uid: u32,
+    pub expected_tmp_inode: InodeId,
+    pub expected_dst: ExpectedDentry,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SyncDirOwnerModeReq {
+    pub dir_ino: InodeId,
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeReq {
+    pub dir_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetDirOwnerModeResp {
+    pub uid: u32,
+    pub mode: u32,
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2006,6 +2090,30 @@ pub enum CrossShardRenameAction {
         entry: DirEntry,
         intent_id: u64,
     },
+    /// Appended at end to preserve positional compact codec compatibility for existing variants.
+    InstallDstChecked {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+        caller_uid: u32,
+        expected_dst: ExpectedDentry,
+        overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
+    },
+    RemoveSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
+    AuthorizeSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
     /// Idempotently restores a trashed dentry onto the partition shard currently owning `name`
     /// after `parent` split post-unlink (`ADR-0008`, `ADR-0016`).
     RestoreTrashDentry {
@@ -2075,7 +2183,7 @@ pub struct StorageListChunksResp {
     pub chunks: Vec<StorageChunkRecord>,
 }
 
-/// Queries shard dentry load for automatic `Directory Partition` split placement (`0x0330`).
+/// Queries shard dentry load for automatic `Directory Partition` split placement (`0x0337`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GetShardLoadReq {
     pub dir_ino: Option<InodeId>,
@@ -2089,7 +2197,7 @@ pub struct GetShardLoadResp {
     pub dir_partition_count: u32,
 }
 
-/// Prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) up to `watermark` (`0x0331`).
+/// Prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) up to `watermark` (`0x0338`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PruneOutboxDedupReq {
     pub watermark: OutboxAckWatermark,
@@ -2100,7 +2208,7 @@ pub struct PruneOutboxDedupResp {
     pub pruned_count: u64,
 }
 
-/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0332`, `ADR-0016`).
+/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0339`, `ADR-0016`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcquireQuotaGrantReq {
     pub grant_id: u64,
@@ -2144,7 +2252,7 @@ pub struct PendingRecalledDelta {
 }
 
 /// Recalls idle `Quota Grant` allowance from a remote `Namespace Group` when root headroom `< 10%`
-/// or exhausted (`0x0333`, `ADR-0016`).
+/// or exhausted (`0x033A`, `ADR-0016`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallQuotaGrantReq {
     pub recall_id: u64,
@@ -2169,7 +2277,7 @@ pub struct RecallQuotaGrantResp {
     pub flushed_outbox_items: u64,
 }
 
-/// Queries a remote shard's local `Quota Grant` status for exact multi-shard `get_dir_quota` (`0x0334`).
+/// Queries a remote shard's local `Quota Grant` status for exact multi-shard `get_dir_quota` (`0x033B`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GetQuotaGrantStatusReq {
     pub quota_root_ino: InodeId,
@@ -2190,7 +2298,7 @@ pub struct GetQuotaGrantStatusResp {
 /// `< 100 KiB` compact wire payload — well below `4 MiB` `MAX_CONTROL_FRAME_BYTES`).
 pub const MAX_QUOTA_TRASH_PAGE_LIMIT: usize = 2048;
 
-/// Summary of a `Trash Entry` belonging to a specific `quota_root_ino` for FIFO quota-pressure eviction (`0x0335`).
+/// Summary of a `Trash Entry` belonging to a specific `quota_root_ino` for FIFO quota-pressure eviction (`0x033C`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaTrashSummary {
     pub trash_shard: HomeShardId,
@@ -2219,7 +2327,7 @@ pub struct ListQuotaTrashResp {
     pub items: Vec<QuotaTrashSummary>,
 }
 
-/// Short-lease cross-shard directory rename/cycle-check intent lock operation (`0x0337`, `ADR-0013`).
+/// Short-lease cross-shard directory rename/cycle-check intent lock operation (`0x033E`, `ADR-0013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DirRenameLockAction {
     Acquire { lease_ms: u64 },
@@ -2234,7 +2342,7 @@ pub struct DirRenameLockReq {
 }
 
 /// Natively idempotent confirmation lifting `installing_subrange` once `partition` is durably
-/// committed on its source shard (`0x0338`, `ADR-0013`).
+/// committed on its source shard (`0x033F`, `ADR-0013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmPartitionSplitReq {
     pub dir_ino: InodeId,

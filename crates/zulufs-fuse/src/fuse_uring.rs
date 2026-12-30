@@ -50,7 +50,10 @@ use tokio::sync::watch;
 use zulufs_client::FuseInvalidator;
 use zulufs_common::{Result, ZulufsError};
 
-use crate::fuse_backend::{FuseMountHandle, KernelFuseNotifier, ZulufsFuseFs};
+use crate::fuse_backend::{
+    FuseMountHandle, KernelFuseNotifier, ZulufsFuseFs, mangle_mountinfo_path,
+    verify_fuse_mount_default_permissions,
+};
 use crate::uring_proto::{
     FUSE_BUFFER_HEADER_SZ, FUSE_OPCODE_BATCH_FORGET, FUSE_OPCODE_DESTROY, FUSE_OPCODE_FORGET,
     FUSE_OPCODE_INIT, FUSE_OPCODE_INTERRUPT, FUSE_URING_IOV_SEGS, FUSE_URING_OP_IN_OUT_SZ,
@@ -1024,21 +1027,6 @@ fn submit_with_retry(
             Err(err) => return Err(err),
         }
     }
-}
-
-/// Escapes special path characters matching Linux `fs/seq_file.c:mangle_path` in `/proc/self/mountinfo`.
-fn mangle_mountinfo_path(path: &Path) -> Vec<u8> {
-    let mut out = Vec::with_capacity(path.as_os_str().as_bytes().len());
-    for &b in path.as_os_str().as_bytes() {
-        match b {
-            b' ' => out.extend_from_slice(br"\040"),
-            b'\t' => out.extend_from_slice(br"\011"),
-            b'\n' => out.extend_from_slice(br"\012"),
-            b'\\' => out.extend_from_slice(br"\134"),
-            _ => out.push(b),
-        }
-    }
-    out
 }
 
 /// Parses `/proc/self/mountinfo` to locate the minor device ID (`fc->dev`) of the topmost FUSE
@@ -2116,15 +2104,38 @@ pub fn mount_and_serve_fuse_uring(
     config: FuseUringConfig,
     rt: Handle,
 ) -> Result<FuseMountHandle> {
+    mount_and_serve_fuse_uring_with_options(vfs, mountpoint, config, false, rt)
+}
+
+/// Mounts `vfs` onto `mountpoint` via Linux `6.14+` `FUSE_OVER_IO_URING` with explicit
+/// `allow_other` FUSE option (needed for Kubernetes non-root Pods accessing bind-mounted subpaths
+/// under the root-owned `Mount Daemon` FUSE mount). `fuse-backend-rs` enables kernel
+/// `default_permissions`, and when `allow_other` is `true` this function verifies it fail-closed
+/// against `/proc/self/mountinfo` before serving requests.
+///
+/// Fails fast and unmounts cleanly if the host kernel does not echo `FUSE_OVER_IO_URING` in
+/// `FUSE_INIT`, rejects `FUSE_IO_URING_CMD_REGISTER`, or lacks `default_permissions` with
+/// `allow_other` — never falling back to `/dev/fuse`.
+pub fn mount_and_serve_fuse_uring_with_options(
+    vfs: Arc<ZulufsVfs>,
+    mountpoint: &Path,
+    config: FuseUringConfig,
+    allow_other: bool,
+    rt: Handle,
+) -> Result<FuseMountHandle> {
     config.validate()?;
     let page_size = host_page_size();
 
     let mut session = FuseSession::new(mountpoint, "zulufs", "zulufs", false)
         .map_err(|e| ZulufsError::Io(io::Error::other(format!("FuseSession::new failed: {e}"))))?;
-    session.set_allow_other(false);
+    session.set_allow_other(allow_other);
     session.mount().map_err(|e| {
         ZulufsError::Io(io::Error::other(format!("FuseSession::mount failed: {e}")))
     })?;
+    if allow_other && let Err(err) = verify_fuse_mount_default_permissions(session.mountpoint()) {
+        let _ = session.umount();
+        return Err(err);
+    }
 
     let fuse_conn_id = discover_fuse_conn_id(session.mountpoint());
 

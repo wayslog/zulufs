@@ -12899,7 +12899,7 @@ async fn seal_and_atomic_rename_remote_home_pre_close_guards_unlink_binding_pres
         "IsADirectory at dst must NOT close writer handle_id"
     );
 
-    // Non-regular `tmp_name` (symlink) -> `IsADirectory` before `CloseFile`:
+    // Non-regular `tmp_name` (symlink) -> `InvalidArgument` before `CloseFile` (per `b86bfa7`):
     s1.symlink(SymlinkReq {
         parent: s1_birth_dir,
         name: "not_regular.tmp".into(),
@@ -12921,8 +12921,8 @@ async fn seal_and_atomic_rename_remote_home_pre_close_guards_unlink_binding_pres
             observed_truncate_seq: 0,
         })
         .await
-        .expect_err("non-regular tmp_name must fail with IsADirectory");
-    assert!(matches!(non_reg_err, ZulufsError::IsADirectory(_)));
+        .expect_err("non-regular tmp_name must fail with InvalidArgument");
+    assert!(matches!(non_reg_err, ZulufsError::InvalidArgument(_)));
     assert_eq!(writer_handle_count(s1, remote_tmp.inode_id).await, 1);
 
     // (iii) Frozen `dst_part_dm` (`FreezeSubrange` on `s1_birth_dir`) -> `StaleDirPartitionEpoch`
@@ -18279,6 +18279,28 @@ async fn v1_41e22f6a_rocksdb_and_raft_log_upgrade_compat() {
             dst_name: String,
             entry: DirEntry,
         },
+        InstallDstChecked {
+            intent_id: u64,
+            dst_parent: InodeId,
+            dst_name: String,
+            entry: DirEntry,
+            caller_uid: u32,
+            expected_dst: zulufs_common::ExpectedDentry,
+        },
+        RemoveSrcChecked {
+            intent_id: u64,
+            src_parent: InodeId,
+            src_name: String,
+            expected_inode: InodeId,
+            caller_uid: u32,
+        },
+        AuthorizeSrcChecked {
+            intent_id: u64,
+            src_parent: InodeId,
+            src_name: String,
+            expected_inode: InodeId,
+            caller_uid: u32,
+        },
     }
     #[derive(Serialize)]
     struct CrossShardRenameCommitReqV1 {
@@ -18378,6 +18400,41 @@ async fn v1_41e22f6a_rocksdb_and_raft_log_upgrade_compat() {
             target_dir_ino: InodeId,
             partition_shards: Vec<HomeShardId>,
             expected_partition_epoch: u64,
+        },
+        UnlinkChecked {
+            req: zulufs_common::CheckedUnlinkReq,
+            remote_target_uid: Option<(InodeId, u32)>,
+        },
+        RmdirChecked {
+            req: zulufs_common::CheckedRmdirReq,
+            remote_target_uid: Option<(InodeId, u32)>,
+        },
+        RmdirSplitDirChecked {
+            parent: InodeId,
+            name: String,
+            target_dir_ino: InodeId,
+            partition_shards: Vec<HomeShardId>,
+            expected_partition_epoch: u64,
+            caller_uid: u32,
+            remote_target_uid: Option<(InodeId, u32)>,
+        },
+        RenameChecked {
+            req: zulufs_common::CheckedRenameReq,
+            remote_src_uid: Option<(InodeId, u32)>,
+            remote_dst_uid: Option<(InodeId, u32)>,
+        },
+        SealAndAtomicRenameChecked {
+            req: zulufs_common::CheckedSealAndAtomicRenameReq,
+            remote_tmp_uid: Option<(InodeId, u32)>,
+            remote_dst_uid: Option<(InodeId, u32)>,
+        },
+        SyncDirOwnerMode(zulufs_common::SyncDirOwnerModeReq),
+        CrossShardRenameCommitChecked {
+            req: CrossShardRenameCommitReqV1,
+            remote_target_uid: Option<(InodeId, u32)>,
+        },
+        ClearRenameSrcAuth {
+            intent_id: u64,
         },
     }
 
@@ -18979,6 +19036,108 @@ async fn v1_41e22f6a_rocksdb_and_raft_log_upgrade_compat() {
     .await
     .unwrap();
 
+    // Also replay `b86bfa7` V1 checked variants (`40`, `42`, `46` with `InstallDstChecked` index `3`)
+    // verifying positional upgrade compatibility into PR #29's merged `NamespaceCmd` layout.
+    let v1_chk_f = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "v1_chk_unlink".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 703,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: v1_chk_f.inode_id,
+        session_id: 703,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: v1_chk_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::UnlinkChecked {
+            req: zulufs_common::CheckedUnlinkReq {
+                req: UnlinkReq {
+                    parent: InodeId::ROOT,
+                    name: "v1_chk_unlink".into(),
+                },
+                caller_uid: 0,
+                expected_inode: v1_chk_f.inode_id,
+            },
+            remote_target_uid: None,
+        },
+    )
+    .await
+    .unwrap();
+    let v1_chk_rm_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_chk_rm_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    write_v1(
+        s0,
+        NamespaceCmdV1::FreezeEmptyPartition(FreezeEmptyPartitionReqV1 {
+            dir_ino: v1_chk_rm_dir,
+            lease_ms: 5_000,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::RmdirSplitDirChecked {
+            parent: InodeId::ROOT,
+            name: "v1_chk_rm_dir".into(),
+            target_dir_ino: v1_chk_rm_dir,
+            partition_shards: vec![HomeShardId(0)],
+            expected_partition_epoch: 0,
+            caller_uid: 0,
+            remote_target_uid: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CrossShardRenameCommitChecked {
+            req: CrossShardRenameCommitReqV1 {
+                action: CrossShardRenameActionV1::InstallDstChecked {
+                    intent_id: 703_001,
+                    dst_parent: InodeId::ROOT,
+                    dst_name: "v1_chk_inst_dst".into(),
+                    entry: DirEntry {
+                        inode_id: v1_ren_f.inode_id,
+                        file_type: FileType::Regular,
+                        name: bytes::Bytes::from_static(b"v1_chk_inst_dst"),
+                    },
+                    caller_uid: 0,
+                    expected_dst: zulufs_common::ExpectedDentry::Absent,
+                },
+            },
+            remote_target_uid: None,
+        },
+    )
+    .await
+    .unwrap();
+
     // Re-seed `KEY_NS_COUNTERS` with V1 layout right before restart so post-restart `load_counters`
     // also exercises the V1 fallback after the V1 Raft writes above.
     kv.put(
@@ -19009,6 +19168,33 @@ async fn v1_41e22f6a_rocksdb_and_raft_log_upgrade_compat() {
     assert!(
         trash_all.iter().any(|t| t.op_id == v1_trash_op),
         "V1 TrashRecord without HE/ index must remain visible after reload"
+    );
+    assert!(
+        trash_all.iter().any(|t| t.inode_id == v1_chk_f.inode_id),
+        "V1 UnlinkChecked must move entry into Trash using default trash retention"
+    );
+    assert!(
+        s0_2.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: "v1_chk_rm_dir".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .is_none(),
+        "V1 RmdirSplitDirChecked must remove the empty frozen directory"
+    );
+    assert_eq!(
+        s0_2.lookup_dentry(LookupReq {
+            parent: InodeId::ROOT,
+            name: "v1_chk_inst_dst".into(),
+        })
+        .await
+        .unwrap()
+        .attr
+        .map(|a| a.inode_id),
+        Some(v1_ren_f.inode_id),
+        "V1 InstallDstChecked must install the destination dentry"
     );
     // Verify `by_quota_root` was rebuilt on reload via quota-pressure trash eviction on `qdir`!
     let ev_f = s0_2

@@ -8,14 +8,15 @@
 
 use serde::Deserialize;
 use zulufs_common::{
-    ApplyOutboxOpReq, CloseFileReq, CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq,
+    ApplyOutboxOpReq, CheckedRenameReq, CheckedRmdirReq, CheckedSealAndAtomicRenameReq,
+    CheckedUnlinkReq, CloseFileReq, CommitPartitionSplitReq, CommitWriteBarrierReq, CreateReq,
     CrossShardOutboxItem, CrossShardOutboxOp, CrossShardRenameAction, CrossShardRenameCommitReq,
-    DirEntry, DirMeta, DirectoryPartitionRange, FileType, FlockReq, FreezeEmptyPartitionReq,
-    FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq,
-    PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq, ReportedInodeSize,
-    ReserveChunksReq, RestoreTrashReq, Result, RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq,
-    SetattrReq, SymlinkReq, TrashRecord, TruncateReq, UnfreezePartitionReq, UnlinkReq,
-    decode_compact,
+    DirEntry, DirMeta, DirectoryPartitionRange, ExpectedDentry, FileType, FlockReq,
+    FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
+    LinkReq, MkdirReq, PreShardDirReq, PurgeTrashReq, RecordChunkStripeOverrideReq, RenameReq,
+    ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, Result, RmdirReq, SealAndAtomicRenameReq,
+    SetDirQuotaReq, SetattrReq, SymlinkReq, SyncDirOwnerModeReq, TrashRecord, TruncateReq,
+    UnfreezePartitionReq, UnlinkReq, decode_compact,
 };
 
 use crate::namespace::types::{
@@ -364,6 +365,28 @@ enum CrossShardRenameActionV1 {
         dst_name: String,
         entry: DirEntry,
     },
+    InstallDstChecked {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+        caller_uid: u32,
+        expected_dst: ExpectedDentry,
+    },
+    RemoveSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
+    AuthorizeSrcChecked {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        caller_uid: u32,
+    },
 }
 
 impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
@@ -401,6 +424,48 @@ impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
                 dst_name,
                 entry,
                 intent_id: 0,
+            },
+            CrossShardRenameActionV1::InstallDstChecked {
+                intent_id,
+                dst_parent,
+                dst_name,
+                entry,
+                caller_uid,
+                expected_dst,
+            } => Self::InstallDstChecked {
+                intent_id,
+                dst_parent,
+                dst_name,
+                entry,
+                caller_uid,
+                expected_dst,
+                overwritten_dir_freeze: None,
+            },
+            CrossShardRenameActionV1::RemoveSrcChecked {
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                caller_uid,
+            } => Self::RemoveSrcChecked {
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                caller_uid,
+            },
+            CrossShardRenameActionV1::AuthorizeSrcChecked {
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                caller_uid,
+            } => Self::AuthorizeSrcChecked {
+                intent_id,
+                src_parent,
+                src_name,
+                expected_inode,
+                caller_uid,
             },
         }
     }
@@ -514,6 +579,42 @@ enum NamespaceCmdV1 {
         partition_shards: Vec<HomeShardId>,
         #[allow(dead_code)]
         expected_partition_epoch: u64,
+    },
+    UnlinkChecked {
+        req: CheckedUnlinkReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RmdirChecked {
+        req: CheckedRmdirReq,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RmdirSplitDirChecked {
+        parent: InodeId,
+        name: String,
+        target_dir_ino: InodeId,
+        partition_shards: Vec<HomeShardId>,
+        #[allow(dead_code)]
+        expected_partition_epoch: u64,
+        caller_uid: u32,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    RenameChecked {
+        req: CheckedRenameReq,
+        remote_src_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SealAndAtomicRenameChecked {
+        req: CheckedSealAndAtomicRenameReq,
+        remote_tmp_uid: Option<(InodeId, u32)>,
+        remote_dst_uid: Option<(InodeId, u32)>,
+    },
+    SyncDirOwnerMode(SyncDirOwnerModeReq),
+    CrossShardRenameCommitChecked {
+        req: CrossShardRenameCommitReqV1,
+        remote_target_uid: Option<(InodeId, u32)>,
+    },
+    ClearRenameSrcAuth {
+        intent_id: u64,
     },
 }
 
@@ -664,6 +765,71 @@ impl NamespaceCmdV1 {
                 expected_partitions: Vec::new(),
                 freeze_expires_at_ms: u64::MAX,
             },
+            Self::UnlinkChecked {
+                req,
+                remote_target_uid,
+            } => NamespaceCmd::UnlinkChecked {
+                req,
+                remote_target_uid,
+                trash_retention_ms: default_trash_retention_ms,
+                resolved_for_inode: None,
+                resolved_quota_root_ino: None,
+                resolved_quota_bytes: None,
+            },
+            Self::RmdirChecked {
+                req,
+                remote_target_uid,
+            } => NamespaceCmd::RmdirChecked {
+                req,
+                remote_target_uid,
+            },
+            Self::RmdirSplitDirChecked {
+                parent,
+                name,
+                target_dir_ino,
+                partition_shards,
+                expected_partition_epoch: _,
+                caller_uid,
+                remote_target_uid,
+            } => NamespaceCmd::RmdirSplitDirChecked {
+                parent,
+                name,
+                target_dir_ino,
+                partition_shards,
+                expected_partitions: Vec::new(),
+                freeze_expires_at_ms: u64::MAX,
+                caller_uid,
+                remote_target_uid,
+            },
+            Self::RenameChecked {
+                req,
+                remote_src_uid,
+                remote_dst_uid,
+            } => NamespaceCmd::RenameChecked {
+                req,
+                remote_src_uid,
+                remote_dst_uid,
+            },
+            Self::SealAndAtomicRenameChecked {
+                req,
+                remote_tmp_uid,
+                remote_dst_uid,
+            } => NamespaceCmd::SealAndAtomicRenameChecked {
+                req,
+                remote_tmp_uid,
+                remote_dst_uid,
+            },
+            Self::SyncDirOwnerMode(req) => NamespaceCmd::SyncDirOwnerMode(req),
+            Self::CrossShardRenameCommitChecked {
+                req,
+                remote_target_uid,
+            } => NamespaceCmd::CrossShardRenameCommitChecked {
+                req: req.into(),
+                remote_target_uid,
+            },
+            Self::ClearRenameSrcAuth { intent_id } => {
+                NamespaceCmd::ClearRenameSrcAuth { intent_id }
+            }
         }
     }
 }

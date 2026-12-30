@@ -52,6 +52,14 @@ pub(crate) fn rename_dedup_key(is_remove_src: bool, intent_id: u64) -> [u8; 11] 
     key
 }
 
+/// Builds a source-side cross-shard rename authorization key (`b"NA/{intent_id_be8}"`).
+pub(crate) fn rename_src_auth_key(intent_id: u64) -> [u8; 11] {
+    let mut key = [0u8; 11];
+    key[0..3].copy_from_slice(b"NA/");
+    key[3..11].copy_from_slice(&intent_id.to_be_bytes());
+    key
+}
+
 /// Marks a cross-shard rename action executed in `b"NI/"` or `b"NR/"` (`R2 P0-2`).
 pub(crate) fn mark_rename_dedup_done<B: KvWriteBatch>(
     cfs: GroupCfHandles,
@@ -714,6 +722,10 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     batch.delete(cfs.state_cf, &encode_ino_key3(b"PG/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
+    batch.delete(
+        cfs.state_cf,
+        &encode_ino_key(PREFIX_DIR_OWNER_MODE, dir_ino),
+    );
     if dir_ino.home_shard() == self_shard {
         if let Some(raw_ledger) = kv
             .get(cfs.state_cf, &encode_ino_key3(b"KL/", dir_ino))

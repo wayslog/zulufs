@@ -2,7 +2,9 @@
 //! Write slabs out of circulation until EVERY attributed storage peer delivers a post-quarantine
 //! [`QpDrainFenceToken`] (`ADR-0004`).
 
+use std::any::Any;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -14,6 +16,7 @@ struct QuarantinedSlab {
     id: u64,
     remaining_peers: HashSet<EndpointAddr>,
     lease: SlabLease,
+    hold: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Holds timed-out/cancelled `SlabLease`s (each pinning its `Arc<ShmRegion>`) until all attributed
@@ -46,11 +49,24 @@ impl UsrbioQuarantineQueue {
 
     /// Inserts a pre-reserved quarantined slab entry AFTER `SlabAllocator::mark_quarantined`.
     pub fn insert_quarantined(&self, id: u64, peers: Vec<EndpointAddr>, lease: SlabLease) {
+        self.insert_quarantined_with_hold(id, peers, lease, None);
+    }
+
+    /// Inserts a pre-reserved quarantined slab entry alongside an optional opaque hold (e.g.
+    /// SHM byte quota reservation) dropped only once all attributed peers complete drain fencing.
+    pub fn insert_quarantined_with_hold(
+        &self,
+        id: u64,
+        peers: Vec<EndpointAddr>,
+        lease: SlabLease,
+        hold: Option<Arc<dyn Any + Send + Sync>>,
+    ) {
         let remaining_peers: HashSet<EndpointAddr> = peers.into_iter().collect();
         self.entries.lock().push(QuarantinedSlab {
             id,
             remaining_peers,
             lease,
+            hold,
         });
     }
 
@@ -80,7 +96,12 @@ impl UsrbioQuarantineQueue {
             if entries[i].id <= max_quarantine_id {
                 entries[i].remaining_peers.remove(token.peer());
                 if entries[i].remaining_peers.is_empty() {
-                    released.push(entries.swap_remove(i).lease);
+                    let entry = entries.swap_remove(i);
+                    released.push(entry.lease);
+                    // Drop the quota hold before releasing `entries` lock so any observer seeing
+                    // `quarantine.is_empty()` is guaranteed SHM quota counters have already released
+                    // (quota holds only acquire the leaf `SessionQuotaTracker::counters` lock).
+                    drop(entry.hold);
                     continue;
                 }
             }
