@@ -10524,7 +10524,8 @@ async fn concurrent_purge_trash_races_across_list_getattr_and_purge_windows_neve
                 let op = ctx.header.op_code;
                 if (op == zulufs_common::RpcOpCode::NsListQuotaTrash as u16
                     && self.purge_before_list.swap(false, Ordering::SeqCst))
-                    || (op == zulufs_common::RpcOpCode::NsGetattr as u16
+                    || ((op == zulufs_common::RpcOpCode::NsGetattr as u16
+                        || op == zulufs_common::RpcOpCode::NsGetInodeQuotaUsage as u16)
                         && self.purge_before_getattr.swap(false, Ordering::SeqCst))
                     || (op == zulufs_common::RpcOpCode::NsPurgeTrash as u16
                         && self.purge_before_purge_rpc.swap(false, Ordering::SeqCst))
@@ -17224,7 +17225,9 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
         > {
             Box::pin(async move {
                 let op = ctx.header.op_code;
-                if op == zulufs_common::RpcOpCode::NsGetattr as u16 {
+                if op == zulufs_common::RpcOpCode::NsGetattr as u16
+                    || op == zulufs_common::RpcOpCode::NsGetInodeQuotaUsage as u16
+                {
                     self.ns_getattr_calls.fetch_add(1, Ordering::SeqCst);
                 } else if op == zulufs_common::RpcOpCode::NsListQuotaTrash as u16 {
                     let req: ListQuotaTrashReq =
@@ -29824,6 +29827,7 @@ async fn cycle15_internal_ns_auth_frame_cap_and_overflow_wave_transient_rpc_fail
         RpcOpCode::NsGetDirOwnerMode,
         RpcOpCode::NsGetShardLoad,
         RpcOpCode::NsProbeRenameSrcState,
+        RpcOpCode::NsGetInodeQuotaUsage,
     ] {
         let hdr = WireFrameHeader::new(
             op as u16,
@@ -31955,6 +31959,327 @@ async fn cycle18_full_quota_write_open_allows_overwrite_and_blocks_growth() {
     })
     .await
     .unwrap();
+
+    srv.shutdown().await;
+}
+
+/// Cycle 19 (`PRRT_kwDOWc4Yj87Kix5v`): with trash retention enabled, zero-length open files holding
+/// upfront `b"KB/{ino}"` chunk reservations MUST report `size + reserved_bytes` in trash summaries
+/// and fallback `fetch_quota_inode_meta` resolution (both local and cross-shard via authenticated
+/// `NsGetInodeQuotaUsage`), so FIFO trash eviction reclaims them instead of returning `EDQUOT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle19_trash_eviction_counts_reserved_quota_bytes_on_zero_length_open_files() {
+    use zulufs_common::{
+        CHUNK_SIZE_BYTES, CreateReq, GetDirQuotaReq, GetInodeQuotaUsageReq, HomeShardId, InodeId,
+        ListQuotaTrashReq, MkdirReq, PreShardDirReq, RenameReq, SetDirQuotaReq, TrashRecord,
+        UnlinkReq,
+    };
+    use zulufs_meta::namespace::types::{encode_ino_key3, encode_u64_key};
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let chunk_b = CHUNK_SIZE_BYTES as u64;
+
+    // --- 1. Home-shard local trash ---
+    let q_home = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c19_home_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_home,
+        max_bytes: chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let f0 = s0
+        .create(CreateReq {
+            parent: q_home,
+            name: "open_zero_home.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1900,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f0.size, 0);
+    assert!(
+        s0.kv()
+            .get(s0.cfs().state_cf, &encode_ino_key3(b"KB/", f0.inode_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    s0.unlink(UnlinkReq {
+        parent: q_home,
+        name: "open_zero_home.bin".into(),
+    })
+    .await
+    .unwrap();
+    let home_trash = s0
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_home,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    let t0 = home_trash
+        .iter()
+        .find(|i| i.inode_id == f0.inode_id)
+        .expect("unlinked f0 must appear in home quota trash");
+    assert_eq!(
+        t0.quota_bytes, chunk_b,
+        "local trash summary must include KB/ reserved bytes"
+    );
+    let f1 = s0
+        .create(CreateReq {
+            parent: q_home,
+            name: "replacement_home.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1900,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .expect("Create must FIFO-evict zero-length open trash file holding KB/ reservation")
+        .attr;
+    assert_eq!(f1.inode_id.home_shard(), HomeShardId(0));
+    assert_eq!(
+        s0.get_dir_quota(GetDirQuotaReq { dir_ino: q_home })
+            .await
+            .unwrap()
+            .quota
+            .unwrap()
+            .used_bytes,
+        chunk_b
+    );
+
+    // --- 2. Cross-shard remote trash (Shard 0 inode -> Shard 1 trash -> Shard 0 eviction) ---
+    let q_rem = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c19_rem_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_rem,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_rem,
+        max_bytes: chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let s0_low = find_name_for_half("c19_s0_low", false, 0);
+    let s0_high = find_name_for_half("c19_s0_high", true, 0);
+    let f_s0 = s0
+        .create(CreateReq {
+            parent: q_rem,
+            name: s0_low.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1901,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_s0.inode_id.home_shard(), HomeShardId(0));
+    assert_eq!(
+        s0.get_inode_quota_usage(GetInodeQuotaUsageReq {
+            inode_id: f_s0.inode_id,
+        })
+        .await
+        .unwrap()
+        .total_quota_bytes(),
+        chunk_b
+    );
+    s0.rename(RenameReq {
+        src_parent: q_rem,
+        src_name: s0_low,
+        dst_parent: q_rem,
+        dst_name: s0_high.clone(),
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: q_rem,
+        name: s0_high,
+    })
+    .await
+    .unwrap();
+    let rem_trash_s1 = s1
+        .list_quota_trash(ListQuotaTrashReq {
+            quota_root_ino: q_rem,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap()
+        .items;
+    let t_s0 = rem_trash_s1
+        .iter()
+        .find(|i| i.inode_id == f_s0.inode_id)
+        .expect("f_s0 must appear in Shard 1 trash");
+    assert_eq!(
+        t_s0.quota_bytes, chunk_b,
+        "remote unlink must query NsGetInodeQuotaUsage and record KB/ reserved bytes"
+    );
+    assert!(t_s0.verified_nlink.is_none());
+    let _f_s0_rep = s0
+        .create(CreateReq {
+            parent: q_rem,
+            name: find_name_for_half("c19_s0_rep", false, 1),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1901,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .expect(
+            "Shard 0 Create must evict f_s0 from Shard 1 trash via local fetch_quota_inode_meta",
+        );
+
+    // --- 3. Fallback remote NsGetInodeQuotaUsage (Shard 1 inode -> Shard 0 trash w/ 0 B record) ---
+    let q_rem2 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c19_rem2_q".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_rem2,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_rem2,
+        max_bytes: chunk_b,
+        max_inodes: 0,
+    })
+    .await
+    .unwrap();
+    let s1_high = find_name_for_half("c19_s1_high", true, 2);
+    let s1_low = find_name_for_half("c19_s1_low", false, 2);
+    let f_s1 = s1
+        .create(CreateReq {
+            parent: q_rem2,
+            name: s1_high.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1902,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!(f_s1.inode_id.home_shard(), HomeShardId(1));
+    s1.rename(RenameReq {
+        src_parent: q_rem2,
+        src_name: s1_high,
+        dst_parent: q_rem2,
+        dst_name: s1_low.clone(),
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_rem2,
+        name: s1_low,
+    })
+    .await
+    .unwrap();
+    let trash_s0 = s0.list_trash().await.unwrap().items;
+    let rec_s1 = trash_s0
+        .iter()
+        .find(|r| r.inode_id == f_s1.inode_id)
+        .expect("f_s1 must be in Shard 0 trash");
+    assert_eq!(rec_s1.quota_bytes, chunk_b);
+    // Simulate a legacy zero-byte TrashRecord so eviction MUST exercise remote fetch_quota_inode_meta!
+    let t_key = encode_u64_key(b"H/", rec_s1.op_id);
+    let mut legacy_rec: TrashRecord = zulufs_common::decode_compact(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &t_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    legacy_rec.quota_bytes = 0;
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &t_key,
+            &zulufs_common::encode_compact(&legacy_rec).unwrap(),
+        )
+        .await
+        .unwrap();
+    let _f_s1_rep = s0
+        .create(CreateReq {
+            parent: q_rem2,
+            name: find_name_for_half("c19_s1_rep", false, 3),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 1902,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: Some(chunk_b),
+            alloc_view_id: 1,
+        })
+        .await
+        .expect(
+            "Shard 0 Create must discover f_s1 KB/ bytes via remote NsGetInodeQuotaUsage and evict",
+        );
 
     srv.shutdown().await;
 }

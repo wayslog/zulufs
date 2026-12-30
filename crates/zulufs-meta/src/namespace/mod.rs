@@ -1654,26 +1654,19 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 .await?
                 && entry.file_type != FileType::Directory
                 && entry.inode_id.home_shard() != self_shard
-                && let Ok(Ok(ga)) = tokio::time::timeout(
+                && let Ok(Ok(usage)) = tokio::time::timeout(
                     Duration::from_millis(500),
-                    self.call_remote_shard::<_, GetattrResp>(
-                        entry.inode_id.home_shard(),
-                        RpcOpCode::NsGetattr,
-                        false,
-                        &GetattrReq {
-                            inode_id: entry.inode_id,
-                        },
-                    ),
+                    self.fetch_remote_inode_quota_usage(entry.inode_id),
                 )
                 .await
             {
                 resolved_for_inode = Some(entry.inode_id);
-                resolved_quota_root_ino = ga.attr.quota_root_ino;
-                resolved_quota_bytes = Some(if ga.attr.file_type == FileType::Regular {
-                    ga.attr.size
-                } else {
-                    0
-                });
+                resolved_quota_root_ino = usage.quota_root_ino;
+                resolved_quota_bytes = Some(
+                    usage
+                        .total_quota_bytes()
+                        .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
+                );
             }
         }
         let _ = self
@@ -1717,12 +1710,27 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 fsm::check_fsm_sticky_delete(req.caller_uid, &parent_attr, &target_attr)?;
                 if trash_retention_ms > 0 && entry.inode_id.home_shard() != self_shard {
                     resolved_for_inode = Some(entry.inode_id);
-                    resolved_quota_root_ino = target_attr.quota_root_ino;
-                    resolved_quota_bytes = Some(if target_attr.file_type == FileType::Regular {
-                        target_attr.size
+                    if let Ok(Ok(usage)) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        self.fetch_remote_inode_quota_usage(entry.inode_id),
+                    )
+                    .await
+                    {
+                        resolved_quota_root_ino = usage.quota_root_ino;
+                        resolved_quota_bytes = Some(
+                            usage
+                                .total_quota_bytes()
+                                .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
+                        );
                     } else {
-                        0
-                    });
+                        resolved_quota_root_ino = target_attr.quota_root_ino;
+                        resolved_quota_bytes =
+                            Some(if target_attr.file_type == FileType::Regular {
+                                target_attr.size
+                            } else {
+                                0
+                            });
+                    }
                 }
             }
             remote_target_uid = self.resolve_remote_target_uid(entry.inode_id).await?;
@@ -7310,6 +7318,88 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok((total_b, total_i, total_flushed_outbox))
     }
 
+    /// Internal `ClusterNode` RPC (`0x0342`) returning an inode's authoritative quota root,
+    /// link count, committed size, and `b"KB/{ino}"` chunk reservation bytes (`ADR-0015`, `ADR-0016`).
+    pub async fn get_inode_quota_usage(
+        &self,
+        req: zulufs_common::GetInodeQuotaUsageReq,
+    ) -> zulufs_common::Result<zulufs_common::GetInodeQuotaUsageResp> {
+        let _ = self.ensure_linearizable_leader().await?;
+        let attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, req.inode_id)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.inode_id)))?;
+        let quota_reserved_bytes = if attr.file_type == FileType::Regular {
+            m5_enterprise::load_inode_quota_reserved_bytes(self.kv.as_ref(), self.cfs, req.inode_id)
+                .await?
+        } else {
+            0
+        };
+        Ok(zulufs_common::GetInodeQuotaUsageResp {
+            file_type: attr.file_type,
+            quota_root_ino: attr.quota_root_ino,
+            nlink: attr.nlink,
+            size: attr.size,
+            quota_reserved_bytes,
+        })
+    }
+
+    async fn fetch_remote_inode_quota_usage(
+        &self,
+        inode_id: InodeId,
+    ) -> zulufs_common::Result<zulufs_common::GetInodeQuotaUsageResp> {
+        match self
+            .call_remote_shard::<_, zulufs_common::GetInodeQuotaUsageResp>(
+                inode_id.home_shard(),
+                RpcOpCode::NsGetInodeQuotaUsage,
+                false,
+                &zulufs_common::GetInodeQuotaUsageReq { inode_id },
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let ga: GetattrResp = self
+                    .call_remote_shard(
+                        inode_id.home_shard(),
+                        RpcOpCode::NsGetattr,
+                        false,
+                        &GetattrReq { inode_id },
+                    )
+                    .await?;
+                Ok(zulufs_common::GetInodeQuotaUsageResp {
+                    file_type: ga.attr.file_type,
+                    quota_root_ino: ga.attr.quota_root_ino,
+                    nlink: ga.attr.nlink,
+                    size: ga.attr.size,
+                    quota_reserved_bytes: 0,
+                })
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let ga: GetattrResp = self
+                    .call_remote_shard(
+                        inode_id.home_shard(),
+                        RpcOpCode::NsGetattr,
+                        false,
+                        &GetattrReq { inode_id },
+                    )
+                    .await?;
+                Ok(zulufs_common::GetInodeQuotaUsageResp {
+                    file_type: ga.attr.file_type,
+                    quota_root_ino: ga.attr.quota_root_ino,
+                    nlink: ga.attr.nlink,
+                    size: ga.attr.size,
+                    quota_reserved_bytes: 0,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn reconcile_unresolved_trash_quota_roots(&self, max_items: usize) {
         if !self.is_leader() || max_items == 0 {
             return;
@@ -7376,14 +7466,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
                         .await
                     {
-                        Ok(Some(attr)) => Some((
-                            attr.quota_root_ino,
-                            if attr.file_type == FileType::Regular {
-                                attr.size
-                            } else {
-                                0
-                            },
-                        )),
+                        Ok(Some(attr)) => match m5_enterprise::effective_inode_quota_bytes(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            &attr,
+                        )
+                        .await
+                        {
+                            Ok(qbytes) => Some((attr.quota_root_ino, qbytes)),
+                            Err(_) => None,
+                        },
                         Ok(None) => Some((None, 0)),
                         Err(_) => None,
                     }
@@ -7393,24 +7485,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let rpc_budget = remaining.min(Duration::from_millis(250));
                     match tokio::time::timeout(
                         rpc_budget,
-                        self.call_remote_shard::<_, GetattrResp>(
-                            home_shard,
-                            RpcOpCode::NsGetattr,
-                            false,
-                            &GetattrReq {
-                                inode_id: rec.inode_id,
-                            },
-                        ),
+                        self.fetch_remote_inode_quota_usage(rec.inode_id),
                     )
                     .await
                     {
-                        Ok(Ok(ga)) => Some((
-                            ga.attr.quota_root_ino,
-                            if ga.attr.file_type == FileType::Regular {
-                                ga.attr.size
-                            } else {
-                                0
-                            },
+                        Ok(Ok(usage)) => Some((
+                            usage.quota_root_ino,
+                            usage
+                                .total_quota_bytes()
+                                .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
                         )),
                         Ok(Err(ZulufsError::EntryNotFound(ref msg)))
                             if !Self::is_shard_routing_not_found(msg) =>
@@ -7502,11 +7585,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         if attr.quota_root_ino != Some(req.quota_root_ino) {
                             continue;
                         }
-                        qbytes = if attr.file_type == FileType::Regular {
-                            attr.size
-                        } else {
-                            0
-                        };
+                        qbytes = m5_enterprise::effective_inode_quota_bytes(
+                            self.kv.as_ref(),
+                            self.cfs,
+                            &attr,
+                        )
+                        .await?;
                         verified_nlink = Some(attr.nlink.max(1));
                     }
                     items.push(zulufs_common::QuotaTrashSummary {
@@ -7664,41 +7748,34 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if ino.home_shard() == self_shard {
             match self.fsm.load_inode(self.kv.as_ref(), self.cfs, ino).await {
                 Ok(Some(attr)) if attr.quota_root_ino == Some(qroot) => {
-                    let size = if attr.file_type == FileType::Regular {
-                        attr.size
-                    } else {
-                        0
-                    };
-                    InodeQuotaMeta::Active {
-                        size,
-                        nlink: attr.nlink.max(1),
+                    match m5_enterprise::effective_inode_quota_bytes(
+                        self.kv.as_ref(),
+                        self.cfs,
+                        &attr,
+                    )
+                    .await
+                    {
+                        Ok(size) => InodeQuotaMeta::Active {
+                            size,
+                            nlink: attr.nlink.max(1),
+                        },
+                        Err(_) => InodeQuotaMeta::TransientErr,
                     }
                 }
                 Ok(Some(_)) | Ok(None) => InodeQuotaMeta::GoneOrOtherQuota,
                 Err(_) => InodeQuotaMeta::TransientErr,
             }
         } else {
-            match self
-                .call_remote_shard::<_, GetattrResp>(
-                    ino.home_shard(),
-                    RpcOpCode::NsGetattr,
-                    false,
-                    &GetattrReq { inode_id: ino },
-                )
-                .await
-            {
-                Ok(ga) => {
-                    if ga.attr.quota_root_ino != Some(qroot) {
+            match self.fetch_remote_inode_quota_usage(ino).await {
+                Ok(usage) => {
+                    if usage.quota_root_ino != Some(qroot) {
                         InodeQuotaMeta::GoneOrOtherQuota
                     } else {
-                        let size = if ga.attr.file_type == FileType::Regular {
-                            ga.attr.size
-                        } else {
-                            0
-                        };
                         InodeQuotaMeta::Active {
-                            size,
-                            nlink: ga.attr.nlink.max(1),
+                            size: usage
+                                .total_quota_bytes()
+                                .min(m5_enterprise::MAX_QUOTA_FILE_SIZE_BYTES),
+                            nlink: usage.nlink.max(1),
                         }
                     }
                 }

@@ -21,10 +21,10 @@ use crate::namespace::m5_enterprise::{
     MAX_DENSE_RESERVATION_CHUNKS, MAX_DENSE_STEP_CHUNKS, MAX_QUOTA_FILE_SIZE_BYTES,
     QuotaBatchCache, charge_inode_size_growth_cached, check_and_charge_quota,
     check_and_charge_quota_cached, commit_chunk_reservation_charge_cached,
-    inode_max_writable_tail_bytes, load_dir_parent_gen, load_inode_quota_reserved_bytes,
-    plan_chunk_reservation_quota_headroom, release_inode_quota_reservation_cached,
-    retire_deleted_directory, retire_inode_quota_bytes, stage_dir_parent_gen,
-    stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
+    effective_inode_quota_bytes, inode_max_writable_tail_bytes, load_dir_parent_gen,
+    load_inode_quota_reserved_bytes, plan_chunk_reservation_quota_headroom,
+    release_inode_quota_reservation_cached, retire_deleted_directory, retire_inode_quota_bytes,
+    stage_dir_parent_gen, stage_inode_quota_reserved_bytes, stage_outbox_item, stage_trash_move,
     try_reserve_chunk_tail_headroom_cached, validate_expected_size_chunks,
     validate_file_size_limit,
 };
@@ -390,11 +390,7 @@ pub(crate) async fn apply_unlink<K: KvEngine + DirIndexStore>(
         let (qroot, qbytes, unresolved_quota_root) = if let Some(ref a) = local_attr {
             (
                 a.quota_root_ino,
-                if a.file_type == FileType::Regular {
-                    a.size
-                } else {
-                    0
-                },
+                effective_inode_quota_bytes(kv, cfs, a).await?,
                 false,
             )
         } else if entry.inode_id.home_shard() == fsm.config().home_shard {

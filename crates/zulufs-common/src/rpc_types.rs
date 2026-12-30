@@ -105,6 +105,7 @@ pub enum RpcOpCode {
     NsConfirmPartitionSplit = 0x033F,
     NsProbeRenameSrcState = 0x0340,
     NsSessionHeartbeatV2 = 0x0341,
+    NsGetInodeQuotaUsage = 0x0342,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -229,6 +230,7 @@ impl RpcOpCode {
             0x033F => Some(Self::NsConfirmPartitionSplit),
             0x0340 => Some(Self::NsProbeRenameSrcState),
             0x0341 => Some(Self::NsSessionHeartbeatV2),
+            0x0342 => Some(Self::NsGetInodeQuotaUsage),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -2429,6 +2431,35 @@ pub struct ListQuotaTrashReq {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListQuotaTrashResp {
     pub items: Vec<QuotaTrashSummary>,
+}
+
+/// Internal `ClusterNode` RPC request (`0x0342`) querying an inode's authoritative quota
+/// root, link count, committed size, and `b"KB/{ino}"` chunk reservation bytes for Trash
+/// eviction planning (`ADR-0015`, `ADR-0016`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetInodeQuotaUsageReq {
+    pub inode_id: InodeId,
+}
+
+/// Response to [`GetInodeQuotaUsageReq`] (`0x0342`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetInodeQuotaUsageResp {
+    pub file_type: FileType,
+    pub quota_root_ino: Option<InodeId>,
+    pub nlink: u32,
+    pub size: u64,
+    pub quota_reserved_bytes: u64,
+}
+
+impl GetInodeQuotaUsageResp {
+    #[inline]
+    pub fn total_quota_bytes(&self) -> u64 {
+        if self.file_type == FileType::Regular {
+            self.size.saturating_add(self.quota_reserved_bytes)
+        } else {
+            0
+        }
+    }
 }
 
 /// Short-lease cross-shard directory rename/cycle-check intent lock operation (`0x033E`, `ADR-0013`).

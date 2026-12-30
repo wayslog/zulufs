@@ -483,6 +483,7 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
             | RpcOpCode::NsGetDirOwnerMode
             | RpcOpCode::NsGetShardLoad
             | RpcOpCode::NsProbeRenameSrcState
+            | RpcOpCode::NsGetInodeQuotaUsage
     )
 }
 
@@ -1434,6 +1435,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         .probe_rename_src_state(req)
                         .await?,
                 )
+            }
+            RpcOpCode::NsGetInodeQuotaUsage => {
+                let req: zulufs_common::GetInodeQuotaUsageReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.inode_id.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.get_inode_quota_usage(req).await?)
             }
             RpcOpCode::NsLookup => {
                 let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;

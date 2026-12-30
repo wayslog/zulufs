@@ -681,6 +681,23 @@ pub(crate) async fn retire_inode_quota_bytes<K: KvEngine>(
     }
 }
 
+/// Returns the total quota bytes currently charged to `attr` (`attr.size + b"KB/{ino}"`
+/// for regular files, `0` otherwise), matching what [`retire_inode_quota_bytes`] refunds.
+pub(crate) async fn effective_inode_quota_bytes<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    attr: &InodeAttr,
+) -> Result<u64> {
+    if attr.file_type != FileType::Regular {
+        return Ok(0);
+    }
+    let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, attr.inode_id).await?;
+    Ok(attr
+        .size
+        .saturating_add(cur_qr)
+        .min(MAX_QUOTA_FILE_SIZE_BYTES))
+}
+
 /// Plans atomic chunk-reservation quota charging against remaining `DirQuota` (home shard) or
 /// `QuotaGrant` (remote shard) headroom.
 ///
