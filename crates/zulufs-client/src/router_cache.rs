@@ -790,10 +790,17 @@ impl RouterCache {
                 neg.evict_unowned_shards(dir_ino, &active_shards);
             }
         }
-        self.state
-            .write()
+        let mut state = self.state.write();
+        let should_replace = state
             .dir_partition_cache
-            .insert(dir_ino, resp.dir_meta.clone());
+            .get(&dir_ino)
+            .is_none_or(|cur| cur.max_partition_epoch() <= resp.dir_meta.max_partition_epoch());
+        if should_replace {
+            state
+                .dir_partition_cache
+                .insert(dir_ino, resp.dir_meta.clone());
+        }
+        drop(state);
         Ok(resp.dir_meta)
     }
 

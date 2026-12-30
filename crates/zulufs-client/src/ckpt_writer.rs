@@ -413,13 +413,17 @@ impl CheckpointWriter {
             let g = self.shared_meta.lock().await;
             g.0.truncate_seq
         };
+        let prev_persisted = self
+            .session
+            .get_inode_state(self.inode_id)
+            .map(|s| (s.persisted_size, s.dirty_size_reported));
         self.session.with_inode_state_mut(self.inode_id, |st| {
             if max_end > st.persisted_size {
                 st.persisted_size = max_end;
                 st.dirty_size_reported = false;
             }
         });
-        let committed_attr: InodeAttr = self
+        let committed_attr: InodeAttr = match self
             .router
             .call_meta_shard(
                 self.inode_id.home_shard(),
@@ -432,7 +436,22 @@ impl CheckpointWriter {
                     observed_truncate_seq: obs_tseq,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(attr) => attr,
+            Err(e) => {
+                self.poisoned = true;
+                if let Some((prev_sz, prev_rep)) = prev_persisted {
+                    self.session.with_inode_state_mut(self.inode_id, |st| {
+                        if st.persisted_size == max_end {
+                            st.persisted_size = prev_sz;
+                            st.dirty_size_reported = prev_rep;
+                        }
+                    });
+                }
+                return Err(e);
+            }
+        };
         self.session.with_inode_state_mut(self.inode_id, |st| {
             st.attr.size = st.attr.size.max(committed_attr.size);
             st.dirty_size_reported = true;
@@ -546,6 +565,7 @@ impl CheckpointWriter {
         self.session.with_inode_state_mut(self.inode_id, |st| {
             st.buffered_small = None;
             st.persisted_size = 0;
+            st.attr.size = 0;
             st.dirty_size_reported = true;
         });
         let obs_tseq = {
@@ -599,6 +619,7 @@ impl CheckpointWriter {
             }
         }
         if !self.session.is_paused() {
+            let mut truncated_ok = false;
             if actually_unlinked && (self.reserved_chunks > 0 || self.total_written > 0) {
                 if !self
                     .session
@@ -609,7 +630,7 @@ impl CheckpointWriter {
                         .ensure_shard_lease(self.inode_id.home_shard())
                         .await;
                 }
-                let _ = self
+                truncated_ok = self
                     .router
                     .call_meta_shard::<_, InodeAttr>(
                         self.inode_id.home_shard(),
@@ -620,24 +641,51 @@ impl CheckpointWriter {
                             new_size: 0,
                         },
                     )
+                    .await
+                    .is_ok();
+            }
+            let close_req = CloseFileReq {
+                inode_id: self.inode_id,
+                session_id: self.session.session_id(),
+                handle_id: self.handle_id,
+                write: true,
+                final_size: None,
+                observed_truncate_seq: obs_tseq,
+            };
+            let need_pending_trim =
+                (self.reserved_chunks > 0 || self.total_written > 0) && !truncated_ok;
+            if need_pending_trim {
+                let res = self
+                    .router
+                    .call_meta_shard::<_, ()>(
+                        self.inode_id.home_shard(),
+                        RpcOpCode::NsCloseFilePendingTrim,
+                        true,
+                        &close_req,
+                    )
+                    .await;
+                if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
+                    let _ = self
+                        .router
+                        .call_meta_shard::<_, ()>(
+                            self.inode_id.home_shard(),
+                            RpcOpCode::NsCloseFile,
+                            true,
+                            &close_req,
+                        )
+                        .await;
+                }
+            } else {
+                let _ = self
+                    .router
+                    .call_meta_shard::<_, ()>(
+                        self.inode_id.home_shard(),
+                        RpcOpCode::NsCloseFile,
+                        true,
+                        &close_req,
+                    )
                     .await;
             }
-            let _ = self
-                .router
-                .call_meta_shard::<_, ()>(
-                    self.inode_id.home_shard(),
-                    RpcOpCode::NsCloseFile,
-                    true,
-                    &CloseFileReq {
-                        inode_id: self.inode_id,
-                        session_id: self.session.session_id(),
-                        handle_id: self.handle_id,
-                        write: true,
-                        final_size: None,
-                        observed_truncate_seq: obs_tseq,
-                    },
-                )
-                .await;
         }
         self.session.release_inode_handle(self.inode_id, true);
         if unlinked {

@@ -710,6 +710,7 @@ pub(crate) async fn retire_deleted_directory<K: KvEngine>(
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DA/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DP/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"DH/", dir_ino));
+    batch.delete(cfs.state_cf, &encode_ino_key3(b"DL/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key3(b"PG/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"O/", dir_ino));
     batch.delete(cfs.state_cf, &encode_ino_key(b"L/", dir_ino));
@@ -879,7 +880,7 @@ pub(crate) async fn apply_set_dir_quota<K: KvEngine>(
     if let Some(raw_intent) = kv
         .get(cfs.state_cf, &encode_ino_key(b"W/", req.dir_ino))
         .await?
-        && let Ok(intent) = zulufs_common::decode_compact::<SplitIntentRecord>(&raw_intent)
+        && let Ok(intent) = super::schema::decode_persisted_split_intent(&raw_intent)
         && intent.dest_shard != self_shard
         && !remote_shards.contains(&intent.dest_shard)
     {
@@ -1117,7 +1118,7 @@ pub(crate) async fn apply_allocate_quota_grant<K: KvEngine>(
     zulufs_common::encode_compact(&resp)
 }
 
-const MAX_PENDING_CONFIRM_GRANT_IDS: usize = 1024;
+pub(crate) const MAX_CONFIRMED_GRANT_IDS_PER_RPC: usize = 1024;
 const MAX_TRACKED_GRANT_DEDUP_IDS: usize = 256;
 const MAX_TRACKED_RECALL_DEDUP_IDS: usize = 256;
 
@@ -1139,32 +1140,36 @@ fn track_recall_dedup_id(grant: &mut QuotaGrantRecord, rid: u64) -> bool {
     }
 }
 
-/// Bounds `pending_confirm_grant_ids` (`<= 1024`), `tracked_grant_dedup_ids` (`<= 256`), and
-/// `tracked_recall_dedup_ids` (`<= 256`) in FIFO order, deleting evicted `b"KG/{grant_id}"` and
-/// `b"KR/{recall_id}"` keys from `state_cf` while NEVER evicting any ID still referenced by
-/// `pending_confirm_grant_ids` or `pending_ack_recalls`.
+/// Bounds `tracked_grant_dedup_ids` (`<= 256`) and `tracked_recall_dedup_ids` (`<= 256`), deleting
+/// evicted `b"KG/{grant_id}"` and `b"KR/{recall_id}"` keys from `state_cf` while NEVER dropping
+/// unconfirmed IDs from `pending_confirm_grant_ids` or evicting any ID still referenced by
+/// `pending_confirm_grant_ids` or `pending_ack_recalls`. Evicting a `b"KG/"` key advances
+/// `evicted_grant_watermark` monotonically so a delayed grant at the same epoch can never resurrect.
 fn prune_tracked_grant_dedup_ids<B: KvWriteBatch>(
     cfs: GroupCfHandles,
     batch: &mut B,
     grant: &mut QuotaGrantRecord,
 ) -> bool {
     let mut dirty = false;
-    while grant.pending_confirm_grant_ids.len() > MAX_PENDING_CONFIRM_GRANT_IDS {
-        grant.pending_confirm_grant_ids.remove(0);
-        dirty = true;
-    }
     while grant.tracked_grant_dedup_ids.len() > MAX_TRACKED_GRANT_DEDUP_IDS {
-        let evict_pos = grant.tracked_grant_dedup_ids.iter().position(|&gid| {
-            !grant.pending_confirm_grant_ids.contains(&gid)
-                && !grant
-                    .pending_ack_recalls
-                    .values()
-                    .any(|d| d.refunded_grant_ids.contains(&gid))
-        });
+        let evict_pos = grant
+            .tracked_grant_dedup_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, gid)| {
+                !grant.pending_confirm_grant_ids.contains(gid)
+                    && !grant
+                        .pending_ack_recalls
+                        .values()
+                        .any(|d| d.refunded_grant_ids.contains(gid))
+            })
+            .min_by_key(|(_, gid)| **gid)
+            .map(|(idx, _)| idx);
         let Some(pos) = evict_pos else {
             break;
         };
         let evicted_gid = grant.tracked_grant_dedup_ids.remove(pos);
+        grant.evicted_grant_watermark = grant.evicted_grant_watermark.max(evicted_gid);
         batch.delete(cfs.state_cf, &encode_u64_key3(b"KG/", evicted_gid));
         dirty = true;
     }
@@ -1251,6 +1256,13 @@ pub(crate) async fn apply_install_quota_grant<K: KvEngine>(
     let dedup_key = encode_u64_key3(b"KG/", resp.grant_id);
     if kv.get(cfs.state_cf, &dedup_key).await?.is_some() {
         grant_dirty |= track_grant_dedup_id(&mut grant, resp.grant_id);
+        grant_dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
+        if grant_dirty {
+            stage_quota_grant(cfs, batch, &grant)?;
+        }
+        return Ok(Vec::new());
+    }
+    if resp.grant_id <= grant.evicted_grant_watermark {
         grant_dirty |= prune_tracked_grant_dedup_ids(cfs, batch, &mut grant);
         if grant_dirty {
             stage_quota_grant(cfs, batch, &grant)?;
@@ -1922,11 +1934,19 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                         dm.staging_partition = None;
                     }
                     if let Some((is, ie)) = dm.installing_subrange
-                        && is >= old_range_start
-                        && ie <= old_range_end
+                        && dm.staging_partition.is_none_or(|sp| {
+                            sp.end_hash < old_range_start || sp.start_hash > old_range_end
+                        })
                     {
-                        dm.installing_subrange = None;
-                        dm.installing_expires_ms = 0;
+                        let rem =
+                            subtract_u16_range(vec![(is, ie)], old_range_start, old_range_end);
+                        if rem.is_empty() {
+                            dm.installing_subrange = None;
+                            dm.installing_expires_ms = 0;
+                        } else {
+                            dm.installing_subrange =
+                                Some((rem.first().unwrap().0, rem.last().unwrap().1));
+                        }
                     }
                     let qroot = dm.quota_root_ino;
                     fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
@@ -2322,6 +2342,9 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &pending_key);
             }
         }
+        CrossShardOutboxOp::ConfirmPartitionSplit { dir_ino, partition } => {
+            apply_confirm_partition_split(fsm, kv, cfs, batch, dir_ino, partition).await?;
+        }
     }
 
     mark_dedup_done(cfs, batch, op_id);
@@ -2351,6 +2374,43 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
         }
     }
     Ok(Vec::new())
+}
+
+/// Natively idempotent confirmation lifting `installing_subrange` once `partition` is durably
+/// committed on its source shard (`ConfirmPartitionSplit` outbox op & `NsConfirmPartitionSplit` RPC).
+pub(crate) async fn apply_confirm_partition_split<K: KvEngine + DirIndexStore>(
+    fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    dir_ino: InodeId,
+    partition: zulufs_common::DirectoryPartitionRange,
+) -> Result<()> {
+    let self_shard = fsm.config().home_shard;
+    if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
+        && let Some((is, ie)) = dm.installing_subrange
+    {
+        let has_confirmed_partition = dm.partitions.iter().any(|p| {
+            p.owner_shard == self_shard
+                && p.start_hash <= partition.end_hash
+                && p.end_hash >= partition.start_hash
+                && p.partition_epoch >= partition.partition_epoch
+        });
+        let staging_overlaps = dm.staging_partition.is_some_and(|sp| {
+            sp.start_hash <= partition.end_hash && sp.end_hash >= partition.start_hash
+        });
+        if has_confirmed_partition && !staging_overlaps {
+            let rem = subtract_u16_range(vec![(is, ie)], partition.start_hash, partition.end_hash);
+            if rem.is_empty() {
+                dm.installing_subrange = None;
+                dm.installing_expires_ms = 0;
+            } else {
+                dm.installing_subrange = Some((rem.first().unwrap().0, rem.last().unwrap().1));
+            }
+            fsm.stage_dir_meta(cfs, batch, dir_ino, &dm)?;
+        }
+    }
+    Ok(())
 }
 
 /// Stages a delayed-trash move (`--trash-hours > 0`) at `b"H/{op_id}"` + expiration-timestamp index
@@ -2417,7 +2477,7 @@ pub(crate) async fn apply_restore_trash<K: KvEngine + DirIndexStore>(
         .get(cfs.state_cf, &key)
         .await?
         .ok_or_else(|| ZulufsError::EntryNotFound(format!("trash item {} not found", req.op_id)))?;
-    let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+    let rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
 
     let h16 = dir_name_hash16(rec.original_name.as_bytes());
     let mut dm = fsm
@@ -2479,7 +2539,7 @@ pub(crate) async fn apply_complete_cross_shard_trash_restore<K: KvEngine>(
     let Some(raw) = kv.get(cfs.state_cf, &key).await? else {
         return Ok(Vec::new());
     };
-    let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+    let rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
     batch.delete(cfs.state_cf, &key);
     batch.delete(
         cfs.state_cf,
@@ -2515,7 +2575,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
             fsm.trash_purge_point_gets.fetch_add(1, Ordering::Relaxed);
             let key = encode_u64_key(b"H/", op_id);
             if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
-                let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+                let rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
                 to_purge.push(rec);
             }
         }
@@ -2531,7 +2591,7 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
             fsm.trash_purge_point_gets.fetch_add(1, Ordering::Relaxed);
             let key = encode_u64_key(b"H/", op_id);
             if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
-                let rec: TrashRecord = zulufs_common::decode_compact(&raw)?;
+                let rec: TrashRecord = super::schema::decode_persisted_trash_record(&raw)?;
                 if ts_ms >= rec.expires_at_ms {
                     to_purge.push(rec);
                 } else {
@@ -2571,9 +2631,10 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
                 e.insert(loaded);
             }
             if let Some(attr) = inode_cache.get_mut(&rec.inode_id).and_then(Option::as_mut) {
+                let prev_nlink = attr.nlink;
                 attr.nlink = attr.nlink.saturating_sub(1);
                 attr.ctime_ns = now_ns;
-                if attr.nlink == 0 {
+                if prev_nlink > 0 && attr.nlink == 0 {
                     let qroot = attr.quota_root_ino.take();
                     fsm.stage_inode(cfs, batch, attr)?;
                     retire_unlinked_inode(fsm, kv, cfs, batch, attr).await?;

@@ -48,7 +48,6 @@ pub(crate) fn validate_partition_writable(
         });
     }
     if let Some((i_start, i_end)) = dm.installing_subrange
-        && ts_ms < dm.installing_expires_ms
         && hash16 >= i_start
         && hash16 <= i_end
     {
@@ -116,8 +115,8 @@ pub(crate) async fn apply_pre_shard_dir<K: KvEngine + DirIndexStore>(
     }
     if (dm.deleting && ts_ms < dm.freeze_lease_expires_ms)
         || (dm.frozen_subrange.is_some() && ts_ms < dm.freeze_lease_expires_ms)
-        || ((dm.installing_subrange.is_some() || dm.staging_partition.is_some())
-            && ts_ms < dm.installing_expires_ms)
+        || dm.installing_subrange.is_some()
+        || dm.staging_partition.is_some()
     {
         return Err(ZulufsError::Busy(
             "cannot pre-shard directory while frozen, splitting, or deleting".into(),
@@ -186,7 +185,7 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
             "directory already has an active split freeze".into(),
         ));
     }
-    if dm.installing_subrange.is_some() && ts_ms < dm.installing_expires_ms {
+    if dm.installing_subrange.is_some() {
         return Err(ZulufsError::Busy(
             "directory has an active partition installation in progress".into(),
         ));
@@ -194,7 +193,7 @@ pub(crate) async fn apply_freeze_subrange<K: KvEngine + DirIndexStore>(
     let intent_key = encode_ino_key(b"W/", req.dir_ino);
     let mut expired_prev_intent: Option<SplitIntentRecord> = None;
     if let Some(raw_existing) = kv.get(cfs.state_cf, &intent_key).await?
-        && let Ok(existing) = zulufs_common::decode_compact::<SplitIntentRecord>(&raw_existing)
+        && let Ok(existing) = super::schema::decode_persisted_split_intent(&raw_existing)
     {
         if ts_ms < existing.expires_at_ms {
             return Err(ZulufsError::Busy(
@@ -497,9 +496,14 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             return zulufs_common::encode_compact(&dm);
         }
         let mut newly_added = 0u64;
+        let mut seen_names: std::collections::HashSet<&[u8]> =
+            std::collections::HashSet::with_capacity(req.entries.len());
         for entry in &req.entries {
             let name = std::str::from_utf8(&entry.name)
                 .map_err(|e| ZulufsError::InvalidArgument(format!("bad UTF-8 dentry: {e}")))?;
+            if !seen_names.insert(name.as_bytes()) {
+                continue;
+            }
             let h16 = dir_name_hash16(name.as_bytes());
             if kv
                 .get_dentry(cfs.dir_cf, req.dir_ino, h16, name.as_bytes())
@@ -514,10 +518,7 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
             dm.quota_root_ino = effective_qroot;
         }
         dm.local_dentry_count = dm.local_dentry_count.saturating_add(newly_added);
-        let next_fence = if is_dir_home
-            && ts_ms < dm.installing_expires_ms
-            && let Some((cur_s, cur_e)) = dm.installing_subrange
-        {
+        let next_fence = if let Some((cur_s, cur_e)) = dm.installing_subrange {
             (
                 cur_s.min(req.partition.start_hash),
                 cur_e.max(req.partition.end_hash),
@@ -558,18 +559,11 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                     stage_aborted_split_epochs(cfs, batch, req.dir_ino, &aborted_ranges)?;
                 }
             }
-            if is_dir_home {
-                // Keep `[start_hash..=end_hash]` (unioned with any active `installing_subrange`
-                // fence bounds) fenced on `dir_ino.home_shard()` until `source_shard` commits
-                // `CommitPartitionSplit` and delivers `UpdateDirPartitionTable`.
-                dm.installing_subrange = Some(next_fence);
-                dm.installing_expires_ms = ts_ms.saturating_add(30_000);
-            } else if dm.installing_subrange
-                == Some((req.partition.start_hash, req.partition.end_hash))
-            {
-                dm.installing_subrange = None;
-                dm.installing_expires_ms = 0;
-            }
+            // Keep `[start_hash..=end_hash]` (unioned with any active `installing_subrange`
+            // fence bounds) fenced on BOTH home and non-home `dest_shard` until `source_shard`
+            // commits `CommitPartitionSplit` and delivers `ConfirmPartitionSplit` / `UpdateDirPartitionTable`.
+            dm.installing_subrange = Some(next_fence);
+            dm.installing_expires_ms = ts_ms.saturating_add(30_000);
         } else {
             dm.installing_subrange = Some(next_fence);
             dm.installing_expires_ms = ts_ms.saturating_add(30_000);
@@ -838,13 +832,11 @@ pub(crate) async fn apply_install_partition_entries<K: KvEngine + DirIndexStore>
                 stage_aborted_split_epochs(cfs, batch, req.dir_ino, &aborted_ranges)?;
             }
         }
-        if is_dir_home {
-            dm.installing_subrange = Some(fence_bounds);
-            dm.installing_expires_ms = ts_ms.saturating_add(30_000);
-        } else {
-            dm.installing_subrange = None;
-            dm.installing_expires_ms = 0;
-        }
+        // Keep `[start_hash..=end_hash]` fenced on BOTH home and non-home `dest_shard` until
+        // `source_shard` commits `CommitPartitionSplit` and delivers `ConfirmPartitionSplit` /
+        // `UpdateDirPartitionTable`.
+        dm.installing_subrange = Some(if is_dir_home { fence_bounds } else { (ns, ne) });
+        dm.installing_expires_ms = ts_ms.saturating_add(30_000);
     } else {
         dm.staging_partition = Some(req.partition);
         dm.installing_subrange = Some(if is_dir_home { fence_bounds } else { (ns, ne) });
@@ -894,7 +886,7 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
             req.dir_ino
         )));
     };
-    let intent: SplitIntentRecord = zulufs_common::decode_compact(&raw_intent)?;
+    let intent: SplitIntentRecord = super::schema::decode_persisted_split_intent(&raw_intent)?;
 
     let expected_freeze = (
         req.shipped_partition.start_hash,
@@ -1012,6 +1004,32 @@ pub(crate) async fn apply_commit_partition_split<K: KvEngine + DirIndexStore>(
         counters_opt = Some(counters);
     }
 
+    // Confirm the committed split to a non-home `dest_shard` so `installing_subrange` lifts ONLY
+    // after `CommitPartitionSplit` is durable on `source_shard` (preventing split-brain with delayed
+    // `AbortPartitionSplit`). When `dest_shard == dir_ino.home_shard()` and `self_shard != home`,
+    // `UpdateDirPartitionTable` staged above already confirms and clears `installing_subrange`.
+    if req.shipped_partition.owner_shard != self_shard
+        && (self_shard == req.dir_ino.home_shard()
+            || req.shipped_partition.owner_shard != req.dir_ino.home_shard())
+    {
+        let mut counters = match counters_opt.take() {
+            Some(c) => c,
+            None => fsm.load_counters(kv, cfs).await?,
+        };
+        stage_outbox_item(
+            self_shard,
+            cfs,
+            batch,
+            &mut counters,
+            req.shipped_partition.owner_shard,
+            CrossShardOutboxOp::ConfirmPartitionSplit {
+                dir_ino: req.dir_ino,
+                partition: req.shipped_partition,
+            },
+        )?;
+        counters_opt = Some(counters);
+    }
+
     // If a concurrent `SetDirQuota` attached `quota_root_ino` while `InstallPartitionEntries` was
     // in flight, durably propagate `SetPartitionQuotaRoot` to `dest_shard` in the SAME batch!
     if dm.quota_root_ino.is_some() && req.shipped_partition.owner_shard != self_shard {
@@ -1069,7 +1087,7 @@ pub(crate) async fn apply_expire_split_freeze<K: KvEngine + DirIndexStore>(
     let raw_intent_opt = kv.get(cfs.state_cf, &intent_key).await?;
     let decoded_intent = raw_intent_opt
         .as_deref()
-        .and_then(|raw| zulufs_common::decode_compact::<SplitIntentRecord>(raw).ok());
+        .and_then(|raw| super::schema::decode_persisted_split_intent(raw).ok());
     let intent_expired = decoded_intent
         .as_ref()
         .is_some_and(|intent| ts_ms >= intent.expires_at_ms);
@@ -1188,9 +1206,7 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
             "directory has an unretired split intent".into(),
         ));
     }
-    if (dm.installing_subrange.is_some() || dm.staging_partition.is_some())
-        && ts_ms < dm.installing_expires_ms
-    {
+    if dm.installing_subrange.is_some() || dm.staging_partition.is_some() {
         return Err(ZulufsError::Busy(
             "directory has an active partition installation in progress".into(),
         ));
@@ -1235,7 +1251,9 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
         )));
     }
     let lease_ms = req.lease_ms.clamp(1_000, 10_000);
-    let frozen_until_ms = ts_ms.saturating_add(lease_ms);
+    let frozen_until_ms = ts_ms
+        .saturating_add(lease_ms)
+        .max(dm.freeze_lease_expires_ms.saturating_add(1));
     dm.frozen_subrange = None;
     dm.deleting = true;
     dm.freeze_lease_expires_ms = frozen_until_ms;
@@ -1244,7 +1262,8 @@ pub(crate) async fn apply_freeze_empty_partition<K: KvEngine + DirIndexStore>(
     zulufs_common::encode_compact(&resp)
 }
 
-/// Releases an empty-partition freeze on split-directory `rmdir` rollback.
+/// Releases an empty-partition freeze on split-directory `rmdir` rollback (CAS-fenced when
+/// `expected_frozen_until_ms` is `Some`).
 pub(crate) async fn apply_unfreeze_partition<K: KvEngine + DirIndexStore>(
     fsm: &NamespaceFsm,
     kv: &K,
@@ -1254,6 +1273,9 @@ pub(crate) async fn apply_unfreeze_partition<K: KvEngine + DirIndexStore>(
 ) -> Result<Vec<u8>> {
     if let Some(mut dm) = fsm.load_dir_meta(kv, cfs, req.dir_ino).await?
         && dm.deleting
+        && req
+            .expected_frozen_until_ms
+            .is_none_or(|exp| dm.freeze_lease_expires_ms == exp)
     {
         dm.deleting = false;
         if dm.frozen_subrange.is_none() {
@@ -1313,14 +1335,14 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
         }
         if let Some(tdm) = fsm.load_dir_meta(kv, cfs, target_dir_ino).await? {
             if (tdm.frozen_subrange.is_some() && ts_ms < tdm.freeze_lease_expires_ms)
-                || ((tdm.installing_subrange.is_some() || tdm.staging_partition.is_some())
-                    && ts_ms < tdm.installing_expires_ms)
+                || tdm.installing_subrange.is_some()
+                || tdm.staging_partition.is_some()
             {
                 return Err(ZulufsError::Busy(
                     "split rmdir target has an active partition split or installation".into(),
                 ));
             }
-            if tdm.partitions != expected_partitions {
+            if !expected_partitions.is_empty() && tdm.partitions != expected_partitions {
                 let exp_max = expected_partitions
                     .iter()
                     .map(|p| p.partition_epoch)
@@ -1330,6 +1352,11 @@ pub(crate) async fn apply_rmdir_split_dir<K: KvEngine + DirIndexStore>(
                     expected: tdm.max_partition_epoch().max(exp_max).saturating_add(1),
                     actual: exp_max,
                 });
+            }
+            if !tdm.deleting || ts_ms >= tdm.freeze_lease_expires_ms {
+                return Err(ZulufsError::Busy(
+                    "split rmdir target directory is not actively frozen for deletion".into(),
+                ));
             }
             if tdm.local_dentry_count > 0 {
                 return Err(ZulufsError::DirectoryNotEmpty(name.to_owned()));
@@ -1494,9 +1521,8 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                                 })?;
                         if (ov_dm.frozen_subrange.is_some()
                             && ts_ms < ov_dm.freeze_lease_expires_ms)
-                            || ((ov_dm.installing_subrange.is_some()
-                                || ov_dm.staging_partition.is_some())
-                                && ts_ms < ov_dm.installing_expires_ms)
+                            || ov_dm.installing_subrange.is_some()
+                            || ov_dm.staging_partition.is_some()
                         {
                             return Err(ZulufsError::Busy(
                                 "overwritten directory has an active partition split or installation"
@@ -1547,9 +1573,8 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                             })?;
                         if (local_ov_dm.frozen_subrange.is_some()
                             && ts_ms < local_ov_dm.freeze_lease_expires_ms)
-                            || ((local_ov_dm.installing_subrange.is_some()
-                                || local_ov_dm.staging_partition.is_some())
-                                && ts_ms < local_ov_dm.installing_expires_ms)
+                            || local_ov_dm.installing_subrange.is_some()
+                            || local_ov_dm.staging_partition.is_some()
                         {
                             return Err(ZulufsError::Busy(
                                 "overwritten directory partition has an active split or installation"
@@ -1916,4 +1941,47 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             zulufs_common::encode_compact(&resp)
         }
     }
+}
+
+/// Acquires or releases a short-lease cross-shard directory rename/cycle-check intent lock
+/// (`b"DL/{dir_ino}"`, `ADR-0013`).
+pub(crate) async fn apply_dir_rename_lock<K: KvEngine>(
+    _fsm: &NamespaceFsm,
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    req: zulufs_common::DirRenameLockReq,
+    ts_ms: u64,
+) -> Result<Vec<u8>> {
+    let key = encode_ino_key3(b"DL/", req.dir_ino);
+    let existing = match kv.get(cfs.state_cf, &key).await? {
+        Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw).ok(),
+        None => None,
+    };
+    match req.action {
+        zulufs_common::DirRenameLockAction::Acquire { lease_ms } => {
+            if let Some(lk) = existing
+                && ts_ms < lk.expires_at_ms
+                && lk.intent_id != req.intent_id
+            {
+                return Err(ZulufsError::Busy(format!(
+                    "dir {:?} is locked by rename intent {}",
+                    req.dir_ino, lk.intent_id
+                )));
+            }
+            let clamped = lease_ms.clamp(1_000, 15_000);
+            let rec = DirRenameLockRecord {
+                intent_id: req.intent_id,
+                expires_at_ms: ts_ms.saturating_add(clamped),
+            };
+            let raw = zulufs_common::encode_compact(&rec)?;
+            batch.put(cfs.state_cf, &key, &raw);
+        }
+        zulufs_common::DirRenameLockAction::Release => {
+            if existing.is_some_and(|lk| lk.intent_id == req.intent_id) {
+                batch.delete(cfs.state_cf, &key);
+            }
+        }
+    }
+    Ok(Vec::new())
 }

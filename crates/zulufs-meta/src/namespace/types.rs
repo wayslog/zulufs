@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use zulufs_common::{
     AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId,
     ChunkAllocMap, ChunkId, CloseFileReq, CommitPartitionSplitReq, CommitWriteBarrierReq,
-    CreateReq, CrossShardRenameCommitReq, FlockReq, FreezeEmptyPartitionReq, FreezeSubrangeReq,
-    HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq, PreShardDirReq,
-    PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq, RecordChunkStripeOverrideReq,
-    RenameReq, ReportedInodeSize, ReserveChunksReq, RestoreTrashReq, RmdirReq,
-    SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq, TruncateReq,
-    UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
+    CreateReq, CrossShardRenameCommitReq, DirRenameLockReq, FlockReq, FreezeEmptyPartitionReq,
+    FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq,
+    PreShardDirReq, PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq,
+    RecordChunkStripeOverrideReq, RenameReq, ReportedInodeSize, ReserveChunksReq, RestoreTrashReq,
+    RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, StripeSeed, SymlinkReq,
+    TruncateReq, UnfreezePartitionReq, UnlinkReq, WriteBufferMode,
 };
 
 pub const PREFIX_INODE: &[u8] = b"I/";
@@ -51,6 +51,8 @@ pub const PREFIX_ABORTED_SPLIT_EPOCHS: &[u8] = b"DA/";
 pub const PREFIX_HOME_DISPLACED_PARTITIONS: &[u8] = b"DP/";
 /// Pending out-of-order cascading split abort epoch watermarks on `dir_ino.home_shard()` (`b"DH/{dir_ino_be8}"`).
 pub const PREFIX_HOME_PENDING_SPLIT_ABORTS: &[u8] = b"DH/";
+/// Short-lease cross-shard directory rename/cycle-check intent locks (`b"DL/{dir_ino_be8}"`, `ADR-0013`).
+pub const PREFIX_DIR_RENAME_LOCK: &[u8] = b"DL/";
 /// Monotonic directory `parent_ino` generation counter on `dir_ino.home_shard()` (`b"PG/{dir_ino_be8}"`).
 pub const PREFIX_DIR_PARENT_GEN: &[u8] = b"PG/";
 /// Persisted home-shard `Quota Grant` ledger (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
@@ -267,6 +269,13 @@ pub struct TrashRestoreIntentRecord {
     pub expires_at_ms: u64,
 }
 
+/// Persisted short-lease cross-shard directory rename/cycle-check intent lock (`b"DL/{dir_ino_be8}"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirRenameLockRecord {
+    pub intent_id: u64,
+    pub expires_at_ms: u64,
+}
+
 /// Home-shard ledger tracking pre-allocated remote `Quota Grant`s (`b"KL/{quota_root_ino_be8}"`, `ADR-0016`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaRootLedger {
@@ -309,6 +318,9 @@ pub struct QuotaGrantRecord {
     /// zero-delta recalls never accumulate unbounded `b"KR/"` state and directory retirement
     /// (`DropEmptyPartition` / `DetachDeletedQuotaRoot`) purges 100% of `b"KR/"` keys.
     pub tracked_recall_dedup_ids: Vec<u64>,
+    /// Monotonic high-water mark of evicted `b"KG/{grant_id}"` dedup keys so a delayed grant
+    /// refunded at the same `quota_epoch` can never be resurrected after `b"KG/"` eviction.
+    pub evicted_grant_watermark: u64,
 }
 
 /// Persisted per-inode open reader/writer handle sets & write-buffer mode (`b"O/{ino}"`).
@@ -438,12 +450,6 @@ pub enum NamespaceCmd {
     BeginBufferRevoke {
         inode_id: InodeId,
         holder_session: u64,
-    },
-    FinishBufferRevoke {
-        inode_id: InodeId,
-        holder_session: u64,
-        revoked_flushed: Option<(u64, u32)>,
-        skip_over_quota: bool,
     },
     OpenWrite {
         inode_id: InodeId,
@@ -601,4 +607,15 @@ pub enum NamespaceCmd {
         detach_inodes: Vec<InodeId>,
         detach_dirs: Vec<InodeId>,
     },
+    /// Appended after index 39 so legacy `NamespaceCmd` indices `0..=39` match `41e22f6a` 1-to-1.
+    FinishBufferRevoke {
+        inode_id: InodeId,
+        holder_session: u64,
+        revoked_flushed: Option<(u64, u32)>,
+        skip_over_quota: bool,
+    },
+    /// Acquires or releases a short-lease directory rename/cycle-check intent lock (`b"DL/"`).
+    DirRenameLock(DirRenameLockReq),
+    /// Natively idempotent confirmation lifting `installing_subrange` for a committed partition (`0x0338`).
+    ConfirmPartitionSplit(zulufs_common::ConfirmPartitionSplitReq),
 }

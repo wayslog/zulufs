@@ -481,6 +481,26 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 self.ns_for_shard(sh)?.close_file(req).await?;
                 Ok(Bytes::new())
             }
+            RpcOpCode::NsCloseFilePendingTrim => {
+                let req: zulufs_common::CloseFileReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.inode_id.home_shard()));
+                self.ns_for_shard(sh)?.close_file_pending_trim(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsDirRenameLock => {
+                let req: zulufs_common::DirRenameLockReq = zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
+                self.ns_for_shard(sh)?.dir_rename_lock(req).await?;
+                Ok(Bytes::new())
+            }
+            RpcOpCode::NsConfirmPartitionSplit => {
+                let req: zulufs_common::ConfirmPartitionSplitReq =
+                    zulufs_common::decode_compact(&payload)?;
+                self.ns_for_shard(target_shard)?
+                    .confirm_partition_split(req)
+                    .await?;
+                Ok(Bytes::new())
+            }
             RpcOpCode::NsLookup => {
                 let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.parent.home_shard()));

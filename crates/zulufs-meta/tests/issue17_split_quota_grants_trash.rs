@@ -4839,6 +4839,31 @@ async fn adversarial_outbox_dq_ordering_stale_recall_fence_link_idempotency_and_
             .is_none(),
         "b\"DQ/\" marker must be consumed upon InstallPartitionEntries"
     );
+    let pre_confirm_err = s1
+        .create(CreateReq {
+            parent: dq_dir,
+            name: "pre_confirm_blocked.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 5101,
+            handle_id: 99,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .expect_err("Shard 1 must remain fenced until ConfirmPartitionSplit commits");
+    assert!(matches!(
+        pre_confirm_err,
+        ZulufsError::StaleDirPartitionEpoch { .. }
+    ));
+    s1.confirm_partition_split(zulufs_common::ConfirmPartitionSplitReq {
+        dir_ino: dq_dir,
+        partition: dq_part,
+    })
+    .await
+    .unwrap();
     let _ = s1
         .create(CreateReq {
             parent: dq_dir,
@@ -6291,6 +6316,18 @@ async fn freeze_subrange_mutual_exclusion_aba_commit_rejection_and_unswept_expir
     let unlinked_live_name = std::str::from_utf8(&upper_entries[5].name)
         .unwrap()
         .to_owned();
+    let pre_confirm_err = s2
+        .unlink(UnlinkReq {
+            parent: dir,
+            name: unlinked_live_name.clone(),
+        })
+        .await
+        .expect_err("Shard 2 must remain fenced until Shard 0 delivers ConfirmPartitionSplit");
+    assert!(matches!(
+        pre_confirm_err,
+        ZulufsError::StaleDirPartitionEpoch { .. }
+    ));
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
     s2.unlink(UnlinkReq {
         parent: dir,
         name: unlinked_live_name.clone(),
@@ -6953,6 +6990,17 @@ async fn post_commit_dropped_response_preserves_restore_and_rename_intents_and_s
         entries: Vec::new(),
         append_batch: true,
         final_batch: true,
+    })
+    .await
+    .unwrap();
+    let swept_unconfirmed = s0.sweep_expired_freezes_and_trash().await.unwrap();
+    assert_eq!(
+        swept_unconfirmed, 0,
+        "unconfirmed final_batch on Shard 1 must stay fenced until ConfirmPartitionSplit commits"
+    );
+    s1.confirm_partition_split(zulufs_common::ConfirmPartitionSplitReq {
+        dir_ino: rdst_real_s1,
+        partition: part_s1,
     })
     .await
     .unwrap();
@@ -7888,7 +7936,32 @@ async fn install_partition_entries_retry_before_abort_partial_overlap_stale_page
 
     // Also install a separate `[0x8000..=0xBFFF, ep=3]` partition on Shard 1 so `AbortPartitionSplit([0x8000..=0xFFFF], ep=3)`
     // tests partial-overlap subtraction (`[0x8000..=0xFFFF] \ [0xC000..=0xFFFF] = [0x8000..=0xBFFF]`):
+    // While `narrow_ep5` is still unconfirmed (`installing_subrange == Some((0xC000, 0xFFFF))`),
+    // a disjoint install MUST be rejected with `Busy`; after confirming `narrow_ep5`, proceed!
     let left_sub_ep3 = DirectoryPartitionRange::new(0x8000, 0xBFFF, HomeShardId(1), 3).unwrap();
+    let disjoint_unconfirmed_err = s1
+        .install_partition_entries(InstallPartitionEntriesReq {
+            dir_ino: dir2,
+            parent_ino: InodeId::ROOT,
+            partition: left_sub_ep3,
+            quota_root_ino: None,
+            entries: vec![DirEntry {
+                inode_id: dummy_ino,
+                file_type: FileType::Regular,
+                name: bytes::Bytes::from(mid_ghost.clone()),
+            }],
+            append_batch: false,
+            final_batch: true,
+        })
+        .await
+        .expect_err("disjoint install while narrow_ep5 is unconfirmed must return Busy");
+    assert!(matches!(disjoint_unconfirmed_err, ZulufsError::Busy(_)));
+    s1.confirm_partition_split(zulufs_common::ConfirmPartitionSplitReq {
+        dir_ino: dir2,
+        partition: narrow_ep5,
+    })
+    .await
+    .unwrap();
     s1.install_partition_entries(InstallPartitionEntriesReq {
         dir_ino: dir2,
         parent_ino: InodeId::ROOT,
@@ -8211,10 +8284,28 @@ async fn cascading_auto_split_waits_for_upstream_commit_and_update_partition_tab
     tokio::time::sleep(Duration::from_millis(230)).await;
     assert_eq!(
         s1.run_auto_split_pass().await.unwrap(),
-        1,
-        "Shard 1 must execute cascading split to Shard 2 once Shard 0 confirms ownership"
+        0,
+        "Shard 1 must remain fenced until Shard 0 delivers ConfirmPartitionSplit"
     );
-    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = s1.run_auto_split_pass().await.unwrap();
+        let _ = s1.run_outbox_delivery_pass().await.unwrap();
+        let dm0_now = s0
+            .get_dir_meta(GetDirMetaReq { dir_ino: cdir })
+            .await
+            .unwrap()
+            .dir_meta;
+        if dm0_now.partitions.len() == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Shard 1 must execute cascading split to Shard 2 once Shard 0 confirms ownership"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let dm0_after = s0
         .get_dir_meta(GetDirMetaReq { dir_ino: cdir })
         .await
@@ -13152,6 +13243,7 @@ async fn seal_and_atomic_rename_remote_home_pre_close_guards_unlink_binding_pres
     assert!(matches!(frozen_preshard_err, ZulufsError::Busy(_)));
     s0.unfreeze_partition(UnfreezePartitionReq {
         dir_ino: existing_subdir,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -13689,6 +13781,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
     assert!(matches!(concurrent_create_err, ZulufsError::Busy(_)));
     s1.unfreeze_partition(UnfreezePartitionReq {
         dir_ino: freeze_blk_dir,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -13949,6 +14042,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
     let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
     s1.unfreeze_partition(UnfreezePartitionReq {
         dir_ino: ov_target_ambig,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -14008,6 +14102,7 @@ async fn dir_overwrite_rename_freeze_fence_cycle_check_and_durable_parent_gen_ca
     let _ = s0.sweep_expired_freezes_and_trash().await.unwrap();
     s1.unfreeze_partition(UnfreezePartitionReq {
         dir_ino: ov_abort_test,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -14894,6 +14989,7 @@ async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_re
     );
     s0.unfreeze_partition(zulufs_common::UnfreezePartitionReq {
         dir_ino: mirror_dir,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -15184,6 +15280,7 @@ async fn shared_freeze_lease_resurrection_rmdir_fallback_lookup_race_and_seal_re
     ));
     s1.unfreeze_partition(zulufs_common::UnfreezePartitionReq {
         dir_ino: ov_s0_born,
+        expected_frozen_until_ms: None,
     })
     .await
     .unwrap();
@@ -18029,4 +18126,2245 @@ async fn paginated_quota_trash_over_tcp_lazy_getattr_cross_page_hardlinks_and_pa
     srv_s2.shutdown().await;
     srv_s1.shutdown().await;
     srv_s0.shutdown().await;
+}
+
+/// Regression test verifying exact `41e22f6a` V1 compact-binary compatibility for persisted
+/// RocksDB records (including `TrashRecordV1` without `HE/` rebuilding `by_quota_root` on reload)
+/// and V1 `NamespaceCmd` Raft log replay across all upgraded variants and indices `0..=39`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_41e22f6a_rocksdb_and_raft_log_upgrade_compat() {
+    use serde::Serialize;
+    use zulufs_common::{
+        CommitWriteBarrierReq, DirectoryPartitionRange, FileType, FlockReq,
+        RecordChunkStripeOverrideReq, ReserveChunksReq, SealAndAtomicRenameReq, SetattrReq,
+        SymlinkReq, TruncateReq, encode_compact,
+    };
+    use zulufs_meta::namespace::types::{
+        KEY_NS_COUNTERS, PREFIX_DIR_META, PREFIX_RENAME_INTENT, PREFIX_SPLIT_INTENT, PREFIX_TRASH,
+        encode_ino_key, encode_u64_key,
+    };
+
+    #[derive(Serialize)]
+    struct DirMetaV1 {
+        parent_ino: InodeId,
+        local_dentry_count: u64,
+        partitions: Vec<DirectoryPartitionRange>,
+        quota_root_ino: Option<InodeId>,
+        frozen_subrange: Option<(u16, u16)>,
+        deleting: bool,
+        freeze_lease_expires_ms: u64,
+    }
+    #[derive(Serialize)]
+    struct NamespaceCountersV1 {
+        next_local_seq: u64,
+        next_reclaim_task_id: u64,
+        next_outbox_op_id: u64,
+    }
+    #[derive(Serialize)]
+    struct TrashRecordV1 {
+        op_id: u64,
+        inode_id: InodeId,
+        file_type: FileType,
+        original_parent: InodeId,
+        original_name: String,
+        trash_name: String,
+        expires_at_ms: u64,
+    }
+    #[derive(Serialize)]
+    struct SplitIntentRecordV1 {
+        dir_ino: InodeId,
+        freeze_start: u16,
+        freeze_end: u16,
+        dest_shard: HomeShardId,
+        expires_at_ms: u64,
+    }
+    #[derive(Serialize)]
+    struct RenameIntentRecordV1 {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        src_partition_shard: HomeShardId,
+        dst_parent: InodeId,
+        dst_name: String,
+        dst_partition_shard: HomeShardId,
+        moved_inode: InodeId,
+        moved_file_type: FileType,
+        expires_at_ms: u64,
+    }
+    #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum CrossShardOutboxOpV1 {
+        DecrementNlink {
+            inode_id: InodeId,
+            quota_root_ino: Option<InodeId>,
+        },
+        IncrementNlink {
+            inode_id: InodeId,
+        },
+        UpdateDirParent {
+            dir_ino: InodeId,
+            new_parent: InodeId,
+        },
+        UpdateDirPartitionTable {
+            dir_ino: InodeId,
+            old_range_start: u16,
+            old_range_end: u16,
+            new_left: DirectoryPartitionRange,
+            new_right: DirectoryPartitionRange,
+        },
+        DropEmptyPartition {
+            dir_ino: InodeId,
+        },
+        AdjustQuota {
+            quota_root_ino: InodeId,
+            delta_bytes: i64,
+            delta_inodes: i64,
+        },
+        SetPartitionQuotaRoot {
+            dir_ino: InodeId,
+            quota_root_ino: Option<InodeId>,
+        },
+    }
+    #[derive(Serialize)]
+    struct CrossShardOutboxItemV1 {
+        op_id: u64,
+        target_shard: HomeShardId,
+        op: CrossShardOutboxOpV1,
+    }
+    #[derive(Serialize)]
+    struct InstallPartitionEntriesReqV1 {
+        dir_ino: InodeId,
+        parent_ino: InodeId,
+        partition: DirectoryPartitionRange,
+        quota_root_ino: Option<InodeId>,
+        entries: Vec<DirEntry>,
+    }
+    #[derive(Serialize)]
+    struct CommitPartitionSplitReqV1 {
+        dir_ino: InodeId,
+        new_local_partition: DirectoryPartitionRange,
+        shipped_partition: DirectoryPartitionRange,
+        migrated_names: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct ApplyOutboxOpReqV1 {
+        item: CrossShardOutboxItemV1,
+    }
+    #[derive(Serialize)]
+    struct FreezeEmptyPartitionReqV1 {
+        dir_ino: InodeId,
+        lease_ms: u64,
+    }
+    #[derive(Serialize)]
+    struct UnfreezePartitionReqV1 {
+        dir_ino: InodeId,
+    }
+    #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum CrossShardRenameActionV1 {
+        InstallDst {
+            intent_id: u64,
+            dst_parent: InodeId,
+            dst_name: String,
+            entry: DirEntry,
+        },
+        RemoveSrc {
+            intent_id: u64,
+            src_parent: InodeId,
+            src_name: String,
+            expected_inode: InodeId,
+        },
+        InsertLink {
+            dst_parent: InodeId,
+            dst_name: String,
+            entry: DirEntry,
+        },
+    }
+    #[derive(Serialize)]
+    struct CrossShardRenameCommitReqV1 {
+        action: CrossShardRenameActionV1,
+    }
+    #[derive(Serialize)]
+    #[allow(dead_code)]
+    enum NamespaceCmdV1 {
+        BootstrapRoot,
+        Mkdir(MkdirReq),
+        Create(CreateReq),
+        OpenRead {
+            inode_id: InodeId,
+            session_id: u64,
+            handle_id: u64,
+            callback_endpoint: Option<String>,
+            flushed_barrier: Option<(u64, u32)>,
+        },
+        BeginBufferRevoke {
+            inode_id: InodeId,
+            holder_session: u64,
+        },
+        OpenWrite {
+            inode_id: InodeId,
+            session_id: u64,
+            handle_id: u64,
+            trunc: bool,
+            callback_endpoint: Option<String>,
+            expected_size: Option<u64>,
+            revoked_flushed: Option<(u64, u32)>,
+            revoked_holder: Option<u64>,
+        },
+        CloseFile(CloseFileReq),
+        Setattr {
+            req: SetattrReq,
+            revoked_flushed: Option<(u64, u32)>,
+            revoked_holder: Option<u64>,
+        },
+        Unlink(UnlinkReq),
+        Rmdir(zulufs_common::RmdirReq),
+        Truncate {
+            req: TruncateReq,
+            revoked_flushed: Option<(u64, u32)>,
+            revoked_holder: Option<u64>,
+        },
+        ClearPendingZero {
+            inode_id: InodeId,
+            expected_truncate_seq: u32,
+        },
+        Rename(RenameReq),
+        Symlink(SymlinkReq),
+        Link(LinkReq),
+        ReserveChunks(ReserveChunksReq),
+        RecordChunkStripeOverride(RecordChunkStripeOverrideReq),
+        CommitWriteBarrier(CommitWriteBarrierReq),
+        SealAndAtomicRename(SealAndAtomicRenameReq),
+        ReportSessionState {
+            session_id: u64,
+            callback_endpoint: Option<String>,
+            reported_sizes: Vec<ReportedInodeSize>,
+        },
+        Flock(FlockReq),
+        ExpireClientSession {
+            session_id: u64,
+        },
+        CompleteGraveyardReclaim {
+            inode_id: InodeId,
+        },
+        CompleteDeferredTask {
+            task_id: u64,
+            prune_cutoff: Option<(InodeId, u32, u32)>,
+        },
+        PreShardDir(PreShardDirReq),
+        FreezeSubrange(zulufs_common::FreezeSubrangeReq),
+        InstallPartitionEntries(InstallPartitionEntriesReqV1),
+        CommitPartitionSplit(CommitPartitionSplitReqV1),
+        ExpireSplitFreeze {
+            dir_ino: InodeId,
+        },
+        ApplyOutboxOp(ApplyOutboxOpReqV1),
+        CompleteOutboxItem {
+            op_id: u64,
+        },
+        FreezeEmptyPartition(FreezeEmptyPartitionReqV1),
+        UnfreezePartition(UnfreezePartitionReqV1),
+        SetDirQuota(SetDirQuotaReq),
+        RestoreTrash(RestoreTrashReq),
+        PurgeTrash(PurgeTrashReq),
+        CrossShardRenameCommit(CrossShardRenameCommitReqV1),
+        RecordRenameIntent(RenameIntentRecordV1),
+        ClearRenameIntent {
+            intent_id: u64,
+        },
+        RmdirSplitDir {
+            parent: InodeId,
+            name: String,
+            target_dir_ino: InodeId,
+            partition_shards: Vec<HomeShardId>,
+            expected_partition_epoch: u64,
+        },
+    }
+
+    let kv = Arc::new(MemoryEngine::new());
+    let start_on = |kv_eng: Arc<MemoryEngine>, init: bool| async move {
+        let shards = vec![HomeShardId(0), HomeShardId(1)];
+        let cfg = MetaServerConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: shards.clone(),
+            namespace: NamespaceConfig {
+                home_shard: HomeShardId(0),
+                session_grace_ms: 60_000,
+                split_threshold: 0,
+                trash_retention_ms: 3_600_000,
+            },
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        };
+        let srv = MetaServer::start(cfg, kv_eng).await.unwrap();
+        if init {
+            let mut members = BTreeMap::new();
+            members.insert(1u64, srv.endpoint().clone());
+            srv.initialize_cluster(members).await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if srv.placement().is_leader()
+                && shards
+                    .iter()
+                    .all(|&sh| srv.namespace_shard(sh).unwrap().is_leader())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if init {
+            srv.namespace_shard(HomeShardId(0))
+                .unwrap()
+                .bootstrap_root()
+                .await
+                .unwrap();
+            let ep = srv.endpoint().as_str().to_owned();
+            for &sh in &shards {
+                srv.placement()
+                    .register_shard(zulufs_common::PlacementRegisterShardReq {
+                        shard_id: sh,
+                        endpoints: vec![ep.clone()],
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        srv
+    };
+
+    let srv = start_on(Arc::clone(&kv), true).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_qdir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 65_536,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let target_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_parent_dst".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let moved_dir = s0
+        .mkdir(MkdirReq {
+            parent: qdir,
+            name: "v1_moved_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let trashed_f = s0
+        .create(CreateReq {
+            parent: qdir,
+            name: "v1_trashed.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 700,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: trashed_f.inode_id,
+        session_id: 700,
+        handle_id: 1,
+        write: true,
+        final_size: Some(1_024),
+        observed_truncate_seq: trashed_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    let v1_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_dir_meta".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+
+    // Seed raw V1 RocksDB records (no HE/ index for TrashRecordV1).
+    let mut wb = kv.write_batch();
+    let dm_v1 = DirMetaV1 {
+        parent_ino: InodeId::ROOT,
+        local_dentry_count: 0,
+        partitions: vec![DirectoryPartitionRange {
+            start_hash: 0,
+            end_hash: u16::MAX,
+            owner_shard: HomeShardId(0),
+            partition_epoch: 0,
+        }],
+        quota_root_ino: None,
+        frozen_subrange: None,
+        deleting: false,
+        freeze_lease_expires_ms: 0,
+    };
+    {
+        use zulufs_kv::KvWriteBatch;
+        wb.put(
+            s0.cfs().state_cf,
+            &encode_ino_key(PREFIX_DIR_META.try_into().unwrap(), v1_dir),
+            &encode_compact(&dm_v1).unwrap(),
+        );
+        wb.put(
+            s0.cfs().state_cf,
+            KEY_NS_COUNTERS,
+            &encode_compact(&NamespaceCountersV1 {
+                next_local_seq: 500,
+                next_reclaim_task_id: 10,
+                next_outbox_op_id: 20,
+            })
+            .unwrap(),
+        );
+        let v1_trash_op = 777_001u64;
+        wb.put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_TRASH.try_into().unwrap(), v1_trash_op),
+            &encode_compact(&TrashRecordV1 {
+                op_id: v1_trash_op,
+                inode_id: trashed_f.inode_id,
+                file_type: FileType::Regular,
+                original_parent: qdir,
+                original_name: "v1_trashed.bin".into(),
+                trash_name: "v1_trashed.bin.777001".into(),
+                expires_at_ms: 1,
+            })
+            .unwrap(),
+        );
+        wb.put(
+            s0.cfs().state_cf,
+            &encode_ino_key(PREFIX_SPLIT_INTENT.try_into().unwrap(), v1_dir),
+            &encode_compact(&SplitIntentRecordV1 {
+                dir_ino: v1_dir,
+                freeze_start: 0x8000,
+                freeze_end: u16::MAX,
+                dest_shard: HomeShardId(1),
+                expires_at_ms: 1,
+            })
+            .unwrap(),
+        );
+        let v1_ri_id = 888_001u64;
+        wb.put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_RENAME_INTENT.try_into().unwrap(), v1_ri_id),
+            &encode_compact(&RenameIntentRecordV1 {
+                intent_id: v1_ri_id,
+                src_parent: qdir,
+                src_name: "v1_moved_dir".into(),
+                src_partition_shard: HomeShardId(0),
+                dst_parent: target_dir,
+                dst_name: "v1_moved_dir".into(),
+                dst_partition_shard: HomeShardId(0),
+                moved_inode: moved_dir,
+                moved_file_type: FileType::Directory,
+                expires_at_ms: 1,
+            })
+            .unwrap(),
+        );
+        let v1_ob_id = 999_001u64;
+        wb.put(
+            s0.cfs().state_cf,
+            &encode_u64_key(PREFIX_OUTBOX.try_into().unwrap(), v1_ob_id),
+            &encode_compact(&CrossShardOutboxItemV1 {
+                op_id: v1_ob_id,
+                target_shard: HomeShardId(0),
+                op: CrossShardOutboxOpV1::UpdateDirParent {
+                    dir_ino: moved_dir,
+                    new_parent: target_dir,
+                },
+            })
+            .unwrap(),
+        );
+    }
+    let v1_trash_op = 777_001u64;
+    kv.commit_batch(wb, false).await.unwrap();
+
+    // Also replay V1 Raft log commands covering indices 0..=39 directly on s0 & s1.
+    let write_v1 = |ns: &Arc<zulufs_meta::namespace::NamespaceService<MemoryEngine>>,
+                    cmd: NamespaceCmdV1| {
+        let ns = Arc::clone(ns);
+        async move {
+            let wr = ns
+                .raft()
+                .client_write(MetaRaftRequest {
+                    proposed_ts_ms: 10_000,
+                    payload: encode_compact(&cmd).unwrap(),
+                })
+                .await?;
+            assert!(
+                matches!(wr.data, zulufs_meta::MetaRaftResponse::Ok(_)),
+                "V1 NamespaceCmd must decode and apply cleanly, got {:?}",
+                wr.data
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(wr)
+        }
+    };
+
+    let f_replay = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "v1_replay.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 701,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    write_v1(
+        s0,
+        NamespaceCmdV1::CloseFile(CloseFileReq {
+            inode_id: f_replay.inode_id,
+            session_id: 701,
+            handle_id: 1,
+            write: true,
+            final_size: Some(64),
+            observed_truncate_seq: f_replay.truncate_seq,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::OpenRead {
+            inode_id: f_replay.inode_id,
+            session_id: 701,
+            handle_id: 2,
+            callback_endpoint: None,
+            flushed_barrier: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::OpenWrite {
+            inode_id: f_replay.inode_id,
+            session_id: 701,
+            handle_id: 3,
+            trunc: false,
+            callback_endpoint: None,
+            expected_size: None,
+            revoked_flushed: None,
+            revoked_holder: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::ReportSessionState {
+            session_id: 701,
+            callback_endpoint: None,
+            reported_sizes: vec![ReportedInodeSize {
+                inode_id: f_replay.inode_id,
+                size: 128,
+                observed_truncate_seq: f_replay.truncate_seq,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CloseFile(CloseFileReq {
+            inode_id: f_replay.inode_id,
+            session_id: 701,
+            handle_id: 2,
+            write: false,
+            final_size: None,
+            observed_truncate_seq: f_replay.truncate_seq,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CloseFile(CloseFileReq {
+            inode_id: f_replay.inode_id,
+            session_id: 701,
+            handle_id: 3,
+            write: true,
+            final_size: Some(128),
+            observed_truncate_seq: f_replay.truncate_seq,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::Unlink(UnlinkReq {
+            parent: InodeId::ROOT,
+            name: "v1_replay.bin".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    // Index 21 = ExpireClientSession vs index 22 = CompleteGraveyardReclaim.
+    write_v1(s0, NamespaceCmdV1::ExpireClientSession { session_id: 701 })
+        .await
+        .unwrap();
+    assert!(
+        kv.get(s0.cfs().state_cf, &encode_u64_key(b"Z/", 701))
+            .await
+            .unwrap()
+            .is_some(),
+        "V1 index 21 must dispatch ExpireClientSession"
+    );
+    write_v1(
+        s0,
+        NamespaceCmdV1::CompleteGraveyardReclaim {
+            inode_id: InodeId::from_raw(9_999_999),
+        },
+    )
+    .await
+    .unwrap();
+
+    // V1 InstallPartitionEntries, CommitPartitionSplit, ApplyOutboxOp, Freeze/Unfreeze,
+    // CrossShardRenameCommit (InstallDst + InsertLink), Record/ClearRenameIntent, RmdirSplitDir.
+    let v1_part_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_part_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    write_v1(
+        s0,
+        NamespaceCmdV1::FreezeSubrange(zulufs_common::FreezeSubrangeReq {
+            dir_ino: v1_part_dir,
+            freeze_start: 0x8000,
+            freeze_end: u16::MAX,
+            dest_shard: HomeShardId(1),
+            lease_ms: 5_000,
+        }),
+    )
+    .await
+    .unwrap();
+    let v1_si: zulufs_meta::namespace::types::SplitIntentRecord = zulufs_common::decode_compact(
+        &kv.get(
+            s0.cfs().state_cf,
+            &encode_ino_key(PREFIX_SPLIT_INTENT.try_into().unwrap(), v1_part_dir),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let p_right = DirectoryPartitionRange {
+        start_hash: 0x8000,
+        end_hash: u16::MAX,
+        owner_shard: HomeShardId(1),
+        partition_epoch: v1_si.shipped_epoch,
+    };
+    let p_left = DirectoryPartitionRange {
+        start_hash: 0,
+        end_hash: 0x7FFF,
+        owner_shard: HomeShardId(0),
+        partition_epoch: v1_si.shipped_epoch,
+    };
+    write_v1(
+        s1,
+        NamespaceCmdV1::InstallPartitionEntries(InstallPartitionEntriesReqV1 {
+            dir_ino: v1_part_dir,
+            parent_ino: InodeId::ROOT,
+            partition: p_right,
+            quota_root_ino: None,
+            entries: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CommitPartitionSplit(CommitPartitionSplitReqV1 {
+            dir_ino: v1_part_dir,
+            new_local_partition: p_left,
+            shipped_partition: p_right,
+            migrated_names: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s1,
+        NamespaceCmdV1::ApplyOutboxOp(ApplyOutboxOpReqV1 {
+            item: CrossShardOutboxItemV1 {
+                op_id: (42u64 << 47) | 1,
+                target_shard: HomeShardId(1),
+                op: CrossShardOutboxOpV1::SetPartitionQuotaRoot {
+                    dir_ino: v1_part_dir,
+                    quota_root_ino: None,
+                },
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::FreezeEmptyPartition(FreezeEmptyPartitionReqV1 {
+            dir_ino: v1_part_dir,
+            lease_ms: 5_000,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::UnfreezePartition(UnfreezePartitionReqV1 {
+            dir_ino: v1_part_dir,
+        }),
+    )
+    .await
+    .unwrap();
+    let v1_rm_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "v1_rm_split_target".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    write_v1(
+        s0,
+        NamespaceCmdV1::FreezeEmptyPartition(FreezeEmptyPartitionReqV1 {
+            dir_ino: v1_rm_dir,
+            lease_ms: 5_000,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::RmdirSplitDir {
+            parent: InodeId::ROOT,
+            name: "v1_rm_split_target".into(),
+            target_dir_ino: v1_rm_dir,
+            partition_shards: vec![HomeShardId(0)],
+            expected_partition_epoch: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let v1_ren_f = s0
+        .create(CreateReq {
+            parent: InodeId::ROOT,
+            name: "v1_ren_src".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 702,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    write_v1(
+        s0,
+        NamespaceCmdV1::RecordRenameIntent(RenameIntentRecordV1 {
+            intent_id: 702_001,
+            src_parent: InodeId::ROOT,
+            src_name: "v1_ren_src".into(),
+            src_partition_shard: HomeShardId(0),
+            dst_parent: InodeId::ROOT,
+            dst_name: "v1_ren_dst".into(),
+            dst_partition_shard: HomeShardId(0),
+            moved_inode: v1_ren_f.inode_id,
+            moved_file_type: FileType::Regular,
+            expires_at_ms: 60_000,
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CrossShardRenameCommit(CrossShardRenameCommitReqV1 {
+            action: CrossShardRenameActionV1::InstallDst {
+                intent_id: 702_001,
+                dst_parent: InodeId::ROOT,
+                dst_name: "v1_ren_dst".into(),
+                entry: DirEntry {
+                    inode_id: v1_ren_f.inode_id,
+                    file_type: FileType::Regular,
+                    name: bytes::Bytes::from_static(b"v1_ren_dst"),
+                },
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(
+        s0,
+        NamespaceCmdV1::CrossShardRenameCommit(CrossShardRenameCommitReqV1 {
+            action: CrossShardRenameActionV1::InsertLink {
+                dst_parent: InodeId::ROOT,
+                dst_name: "v1_ren_link".into(),
+                entry: DirEntry {
+                    inode_id: v1_ren_f.inode_id,
+                    file_type: FileType::Regular,
+                    name: bytes::Bytes::from_static(b"v1_ren_link"),
+                },
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    write_v1(s0, NamespaceCmdV1::ClearRenameIntent { intent_id: 702_001 })
+        .await
+        .unwrap();
+    s0.close_file(CloseFileReq {
+        inode_id: v1_ren_f.inode_id,
+        session_id: 702,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: v1_ren_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Re-seed `KEY_NS_COUNTERS` with V1 layout right before restart so post-restart `load_counters`
+    // also exercises the V1 fallback after the V1 Raft writes above.
+    kv.put(
+        s0.cfs().state_cf,
+        KEY_NS_COUNTERS,
+        &encode_compact(&NamespaceCountersV1 {
+            next_local_seq: 600,
+            next_reclaim_task_id: 12,
+            next_outbox_op_id: 25,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Restart MetaServer on the same `kv` to run `reload_from_kv` over the raw V1 records!
+    srv.shutdown().await;
+    let srv2 = start_on(Arc::clone(&kv), false).await;
+    let s0_2 = srv2.namespace_shard(HomeShardId(0)).unwrap();
+
+    assert!(
+        s0_2.get_dir_meta(GetDirMetaReq { dir_ino: v1_dir })
+            .await
+            .is_ok(),
+        "V1 DirMeta must decode cleanly after restart"
+    );
+    let trash_all = s0_2.list_trash().await.unwrap().items;
+    assert!(
+        trash_all.iter().any(|t| t.op_id == v1_trash_op),
+        "V1 TrashRecord without HE/ index must remain visible after reload"
+    );
+    // Verify `by_quota_root` was rebuilt on reload via quota-pressure trash eviction on `qdir`!
+    let ev_f = s0_2
+        .create(CreateReq {
+            parent: qdir,
+            name: "trigger_evict.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 703,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0_2.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: ev_f.inode_id,
+        session_id: 703,
+        min_size: 65_000,
+        observed_truncate_seq: ev_f.truncate_seq,
+    })
+    .await
+    .expect("rebuilt by_quota_root index from V1 TrashRecord must allow quota-pressure eviction");
+    assert!(
+        !s0_2
+            .list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .any(|t| t.op_id == v1_trash_op),
+        "v1_trash_op must have been evicted under quota pressure using rebuilt by_quota_root"
+    );
+    s0_2.close_file(CloseFileReq {
+        inode_id: ev_f.inode_id,
+        session_id: 703,
+        handle_id: 1,
+        write: true,
+        final_size: Some(65_000),
+        observed_truncate_seq: ev_f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let _ = s0_2.sweep_expired_freezes_and_trash().await.unwrap();
+    let _ = s0_2.run_outbox_delivery_pass().await.unwrap();
+    let moved_dm = s0_2
+        .get_dir_meta(GetDirMetaReq { dir_ino: moved_dir })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert_eq!(moved_dm.parent_ino, target_dir);
+    srv2.shutdown().await;
+}
+
+/// Regression test verifying monotonic `frozen_until_ms` in `FreezeEmptyPartition`,
+/// CAS-fenced `UnfreezePartition` (`expected_frozen_until_ms`), and `RmdirSplitDir` rejecting
+/// `!deleting` with `Busy` while preserving `StaleDirPartitionEpoch` on partition mismatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_unfreeze_partition_and_rmdir_split_dir_deleting_guard() {
+    use zulufs_common::{DirectoryPartitionRange, FreezeEmptyPartitionReq, UnfreezePartitionReq};
+
+    let srv = start_sharded_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let d = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "fenced_unfreeze_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let dm0 = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: d })
+        .await
+        .unwrap()
+        .dir_meta;
+
+    let freeze_at = |ts_ms: u64, lease_ms: u64| {
+        let s0 = Arc::clone(s0);
+        let parts = dm0.partitions.clone();
+        async move {
+            s0.raft()
+                .client_write(MetaRaftRequest {
+                    proposed_ts_ms: ts_ms,
+                    payload: zulufs_common::encode_compact(&NamespaceCmd::FreezeEmptyPartition(
+                        FreezeEmptyPartitionReq {
+                            dir_ino: d,
+                            lease_ms,
+                            expected_partitions: parts,
+                        },
+                    ))
+                    .unwrap(),
+                })
+                .await
+                .unwrap()
+                .data
+        }
+    };
+
+    let f1: zulufs_common::FreezeEmptyPartitionResp = match freeze_at(10_000, 8_000).await {
+        zulufs_meta::MetaRaftResponse::Ok(raw) => zulufs_common::decode_compact(&raw).unwrap(),
+        other => panic!("expected Ok(FreezeEmptyPartitionResp), got {other:?}"),
+    };
+    assert_eq!(f1.frozen_until_ms, 18_000);
+
+    // A concurrent freeze while the lease is still active (`ts = 12_000 < 18_000`) returns `Busy`.
+    assert!(
+        matches!(
+            freeze_at(12_000, 1_000).await,
+            zulufs_meta::MetaRaftResponse::Err(zulufs_common::WireRpcError::Busy(_))
+        ),
+        "concurrent FreezeEmptyPartition during active lease must return Busy"
+    );
+
+    // After lease expiry (`ts = 18_000`), a shorter lease MUST still advance `frozen_until_ms` monotonically.
+    let f2: zulufs_common::FreezeEmptyPartitionResp = match freeze_at(18_000, 1_000).await {
+        zulufs_meta::MetaRaftResponse::Ok(raw) => zulufs_common::decode_compact(&raw).unwrap(),
+        other => panic!("expected Ok(FreezeEmptyPartitionResp) after expiry, got {other:?}"),
+    };
+    assert!(
+        f2.frozen_until_ms > f1.frozen_until_ms,
+        "FreezeEmptyPartition must advance frozen_until_ms monotonically"
+    );
+    assert_eq!(f2.frozen_until_ms, 19_000);
+
+    // Stale `expected_frozen_until_ms` must NOT unfreeze `d`.
+    s0.unfreeze_partition(UnfreezePartitionReq {
+        dir_ino: d,
+        expected_frozen_until_ms: Some(f1.frozen_until_ms),
+    })
+    .await
+    .unwrap();
+    let dm_still = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: d })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert!(dm_still.deleting);
+    assert_eq!(dm_still.freeze_lease_expires_ms, f2.frozen_until_ms);
+
+    // Matching `expected_frozen_until_ms` releases `deleting`.
+    s0.unfreeze_partition(UnfreezePartitionReq {
+        dir_ino: d,
+        expected_frozen_until_ms: Some(f2.frozen_until_ms),
+    })
+    .await
+    .unwrap();
+    let dm_unfrozen = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: d })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert!(!dm_unfrozen.deleting);
+
+    // `RmdirSplitDir` with mismatched `expected_partitions` must return `StaleDirPartitionEpoch`.
+    let bad_parts = vec![DirectoryPartitionRange {
+        start_hash: 0,
+        end_hash: u16::MAX,
+        owner_shard: HomeShardId(0),
+        partition_epoch: 99,
+    }];
+    let stale_wr = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RmdirSplitDir {
+                parent: InodeId::ROOT,
+                name: "fenced_unfreeze_dir".into(),
+                target_dir_ino: d,
+                partition_shards: vec![HomeShardId(0)],
+                expected_partitions: bad_parts,
+                freeze_expires_at_ms: 60_000,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            stale_wr.data,
+            zulufs_meta::MetaRaftResponse::Err(
+                zulufs_common::WireRpcError::StaleDirPartitionEpoch { .. }
+            )
+        ),
+        "mismatched expected_partitions must return StaleDirPartitionEpoch, got {:?}",
+        stale_wr.data
+    );
+
+    // `RmdirSplitDir` on unfrozen (`!deleting`) directory with matching partitions must return `Busy`.
+    let busy_wr = s0
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 1_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::RmdirSplitDir {
+                parent: InodeId::ROOT,
+                name: "fenced_unfreeze_dir".into(),
+                target_dir_ino: d,
+                partition_shards: vec![HomeShardId(0)],
+                expected_partitions: dm_unfrozen.partitions.clone(),
+                freeze_expires_at_ms: 60_000,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            busy_wr.data,
+            zulufs_meta::MetaRaftResponse::Err(zulufs_common::WireRpcError::Busy(_))
+        ),
+        "RmdirSplitDir on !deleting dir must return Busy, got {:?}",
+        busy_wr.data
+    );
+
+    srv.shutdown().await;
+}
+
+/// Regression test verifying:
+/// 1. Non-home `InstallPartitionEntries(final_batch: true)` stays fenced even after
+///    `installing_expires_ms` is backdated to `1`.
+/// 2. Explicit `split_dir_subrange` rejects unconfirmed non-home shards with `Busy`.
+/// 3. Delayed `AbortPartitionSplit` cleans ghost uncommitted staging without data loss.
+/// 4. `ConfirmPartitionSplit` lifts the fence cleanly.
+/// 5. `pre_shard_dir` with repeated `[S0, S1, S0, S1]` makes all partitions immediately readable/writable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uncommitted_install_partition_entries_fencing_confirm_delayed_abort_and_multirange_preshard()
+ {
+    use zulufs_common::{
+        ConfirmPartitionSplitReq, DirectoryPartitionRange, InstallPartitionEntriesReq,
+    };
+    use zulufs_meta::namespace::types::{PREFIX_DIR_META, encode_ino_key};
+
+    let srv = start_sharded_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let d = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "unconfirmed_install_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let right = DirectoryPartitionRange {
+        start_hash: 0x8000,
+        end_hash: u16::MAX,
+        owner_shard: HomeShardId(1),
+        partition_epoch: 1,
+    };
+    let nm_hi = find_name_for_half("ghost_entry", true, 0);
+    s1.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: d,
+        parent_ino: InodeId::ROOT,
+        partition: right,
+        quota_root_ino: None,
+        entries: vec![DirEntry {
+            inode_id: InodeId::from_raw(9_001),
+            file_type: zulufs_common::FileType::Regular,
+            name: bytes::Bytes::from(nm_hi.clone()),
+        }],
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+
+    // Backdate `installing_expires_ms = 1` on `s1`: fence MUST stay active until commit/confirm!
+    let d_key = encode_ino_key(PREFIX_DIR_META.try_into().unwrap(), d);
+    let raw_dm = s1
+        .kv()
+        .get(s1.cfs().state_cf, &d_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut dm1: zulufs_common::DirMeta = zulufs_common::decode_compact(&raw_dm).unwrap();
+    assert!(dm1.installing_subrange.is_some());
+    dm1.installing_expires_ms = 1;
+    s1.kv()
+        .put(
+            s1.cfs().state_cf,
+            &d_key,
+            &zulufs_common::encode_compact(&dm1).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            s1.lookup(LookupReq {
+                parent: d,
+                name: nm_hi.clone(),
+            })
+            .await,
+            Err(ZulufsError::StaleDirPartitionEpoch { .. } | ZulufsError::Busy(_))
+        ),
+        "backdated installing_expires_ms must NOT un-fence reads before ConfirmPartitionSplit"
+    );
+    assert!(
+        matches!(
+            s1.create(CreateReq {
+                parent: d,
+                name: find_name_for_half("blocked_wr", true, 0),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 801,
+                handle_id: 1,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await,
+            Err(ZulufsError::StaleDirPartitionEpoch { .. } | ZulufsError::Busy(_))
+        ),
+        "backdated installing_expires_ms must NOT un-fence writes before ConfirmPartitionSplit"
+    );
+    assert!(
+        matches!(
+            s1.split_dir_subrange(SplitDirSubrangeReq {
+                dir_ino: d,
+                dest_shard: HomeShardId(0),
+            })
+            .await,
+            Err(ZulufsError::Busy(_))
+        ),
+        "split_dir_subrange must reject unconfirmed non-home shard with Busy"
+    );
+
+    // Delayed `AbortPartitionSplit` cleans uncommitted ghost state on `s1`.
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 5_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::ApplyOutboxOp(
+                ApplyOutboxOpReq {
+                    item: CrossShardOutboxItem {
+                        op_id: (55u64 << 47) | 1,
+                        target_shard: HomeShardId(1),
+                        op: CrossShardOutboxOp::AbortPartitionSplit {
+                            dir_ino: d,
+                            start_hash: right.start_hash,
+                            end_hash: right.end_hash,
+                            shipped_epoch: right.partition_epoch,
+                            restore_owner_shard: HomeShardId(0),
+                        },
+                    },
+                    sender_acked_watermark: None,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: d }).await.is_err(),
+        "AbortPartitionSplit must remove ghost uncommitted partition state on s1"
+    );
+
+    // Re-install at a strictly higher epoch (`partition_epoch: 2` after abort watermark `1`)
+    // and confirm via `ConfirmPartitionSplit`: fence lifts cleanly!
+    let right_v2 = DirectoryPartitionRange {
+        partition_epoch: 2,
+        ..right
+    };
+    s1.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: d,
+        parent_ino: InodeId::ROOT,
+        partition: right_v2,
+        quota_root_ino: None,
+        entries: vec![],
+        append_batch: false,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    s1.confirm_partition_split(ConfirmPartitionSplitReq {
+        dir_ino: d,
+        partition: right_v2,
+    })
+    .await
+    .unwrap();
+    let dm_confirmed = s1
+        .get_dir_meta(GetDirMetaReq { dir_ino: d })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert!(dm_confirmed.installing_subrange.is_none());
+    let f_ok = s1
+        .create(CreateReq {
+            parent: d,
+            name: find_name_for_half("after_confirm", true, 0),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 802,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: f_ok.inode_id,
+        session_id: 802,
+        handle_id: 1,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: f_ok.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // Multi-range `pre_shard_dir` with repeated `[S0, S1, S0, S1]`: all 4 ranges readable/writable!
+    let mp = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "multirange_preshard".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: mp,
+        shard_ids: vec![
+            HomeShardId(0),
+            HomeShardId(1),
+            HomeShardId(0),
+            HomeShardId(1),
+        ],
+    })
+    .await
+    .unwrap();
+    let mp_dm = s0
+        .get_dir_meta(GetDirMetaReq { dir_ino: mp })
+        .await
+        .unwrap()
+        .dir_meta;
+    assert_eq!(mp_dm.partitions.len(), 4);
+    for (idx, p) in mp_dm.partitions.iter().enumerate() {
+        let nm = find_name_in_range("mp_f", p.start_hash, p.end_hash, idx);
+        let owner_ns = srv.namespace_shard(p.owner_shard).unwrap();
+        let attr = owner_ns
+            .create(CreateReq {
+                parent: mp,
+                name: nm.clone(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                session_id: 803,
+                handle_id: idx as u64 + 1,
+                callback_endpoint: None,
+                expected_size: None,
+                alloc_view_id: 1,
+            })
+            .await
+            .unwrap()
+            .attr;
+        assert_eq!(
+            owner_ns
+                .lookup(LookupReq {
+                    parent: mp,
+                    name: nm,
+                })
+                .await
+                .unwrap()
+                .attr
+                .inode_id,
+            attr.inode_id
+        );
+        owner_ns
+            .close_file(CloseFileReq {
+                inode_id: attr.inode_id,
+                session_id: 803,
+                handle_id: idx as u64 + 1,
+                write: true,
+                final_size: Some(0),
+                observed_truncate_seq: attr.truncate_seq,
+            })
+            .await
+            .unwrap();
+    }
+
+    srv.shutdown().await;
+}
+
+/// Regression test verifying:
+/// 1. Evicting `> 256` `b"KG/"` entries advances `evicted_grant_watermark` monotonically and
+///    rejects delayed refunded `InstallQuotaGrant` at the same `quota_epoch`.
+/// 2. `> 1024` unconfirmed grant IDs are retained in `pending_confirm_grant_ids` without silent
+///    drop and confirmed in `<= 1024`-sized RPC batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_grant_evicted_watermark_anti_resurrection_and_chunked_confirm_ids() {
+    use std::sync::atomic::AtomicUsize;
+    use zulufs_common::{AcquireQuotaGrantReq, RpcOpCode};
+    use zulufs_meta::namespace::types::{QuotaGrantRecord, encode_ino_key3};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct ConfirmCapProxy {
+        fwd: Arc<TcpTransport>,
+        real_ep: zulufs_transport::EndpointAddr,
+        max_confirmed_seen: AtomicUsize,
+        saw_confirm_rpc: AtomicUsize,
+    }
+    impl RpcHandler for ConfirmCapProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsAcquireQuotaGrant as u16 {
+                    let req: AcquireQuotaGrantReq = zulufs_common::decode_compact(&payload)?;
+                    self.saw_confirm_rpc.fetch_add(1, Ordering::SeqCst);
+                    self.max_confirmed_seen
+                        .fetch_max(req.confirmed_grant_ids.len(), Ordering::SeqCst);
+                }
+                self.fwd
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(10))
+                    .await
+            })
+        }
+    }
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let proxy_tcp = TcpTransport::new();
+    let proxy = Arc::new(ConfirmCapProxy {
+        fwd: Arc::clone(&proxy_tcp),
+        real_ep: srv.endpoint().clone(),
+        max_confirmed_seen: AtomicUsize::new(0),
+        saw_confirm_rpc: AtomicUsize::new(0),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", proxy.clone(), None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_shard(zulufs_common::PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let qdir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q_watermark_test".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 1_000_000,
+        max_inodes: 10_000,
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: qdir,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+
+    // Install and confirm 270 grant IDs so >256 `b"KG/"` entries are evicted and watermark advances.
+    let base_gid = (1u64 << 47) | 100;
+    for i in 0..270u64 {
+        let gid = base_gid + i;
+        let prev = if i == 0 { vec![] } else { vec![gid - 1] };
+        s1.raft()
+            .client_write(MetaRaftRequest {
+                proposed_ts_ms: 1_000 + i,
+                payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrantConfirmed {
+                    resp: AcquireQuotaGrantResp {
+                        grant_id: gid,
+                        quota_root_ino: qdir,
+                        quota_epoch: 1,
+                        has_quota: true,
+                        max_bytes_unlimited: false,
+                        max_inodes_unlimited: false,
+                        granted_bytes: 10,
+                        granted_inodes: 1,
+                    },
+                    confirmed_grant_ids: prev,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    let kq_key = encode_ino_key3(b"KQ/", qdir);
+    let rec_after_evict: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        rec_after_evict.evicted_grant_watermark >= base_gid,
+        "evicting >256 b\"KG/\" entries must advance evicted_grant_watermark"
+    );
+    let avail_before_replay = rec_after_evict.avail_bytes;
+    // Replay evicted grant `base_gid` at the SAME `quota_epoch == 1`: MUST be rejected!
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: 5_000,
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrant(
+                AcquireQuotaGrantResp {
+                    grant_id: base_gid,
+                    quota_root_ino: qdir,
+                    quota_epoch: 1,
+                    has_quota: true,
+                    max_bytes_unlimited: false,
+                    max_inodes_unlimited: false,
+                    granted_bytes: 99_999,
+                    granted_inodes: 500,
+                },
+            ))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    let rec_after_replay: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rec_after_replay.avail_bytes, avail_before_replay,
+        "delayed grant_id <= evicted_grant_watermark must not resurrect at same epoch"
+    );
+
+    // Seed 1,100 unconfirmed grant IDs (zero silent drops) and trigger a remote grant RPC on s1.
+    let mut big_rec = rec_after_replay;
+    let seed_base = (1u64 << 47) | 50_000;
+    big_rec.pending_confirm_grant_ids = (0..1_100u64).map(|i| seed_base + i).collect();
+    big_rec.avail_bytes = 0;
+    s1.kv()
+        .put(
+            s1.cfs().state_cf,
+            &kq_key,
+            &zulufs_common::encode_compact(&big_rec).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Force `s1` to send `NsAcquireQuotaGrant` through `proxy`.
+    let f = s1
+        .create(CreateReq {
+            parent: qdir,
+            name: "chunked_confirm.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 901,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.commit_write_barrier(CommitWriteBarrierReq {
+        inode_id: f.inode_id,
+        session_id: 901,
+        min_size: 4_096,
+        observed_truncate_seq: f.truncate_seq,
+    })
+    .await
+    .unwrap();
+    assert!(proxy.saw_confirm_rpc.load(Ordering::SeqCst) >= 1);
+    assert!(
+        proxy.max_confirmed_seen.load(Ordering::SeqCst) <= 1024,
+        "confirmed_grant_ids per RPC must be capped at <= 1024"
+    );
+    let after_batch: QuotaGrantRecord = zulufs_common::decode_compact(
+        &s1.kv()
+            .get(s1.cfs().state_cf, &kq_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_batch
+            .pending_confirm_grant_ids
+            .contains(&(seed_base + 1_099)),
+        "excess unconfirmed grant IDs beyond 1024 must remain retained until confirmed"
+    );
+    s1.close_file(CloseFileReq {
+        inode_id: f.inode_id,
+        session_id: 901,
+        handle_id: 1,
+        write: true,
+        final_size: Some(4_096),
+        observed_truncate_seq: f.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    proxy_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+/// Regression test verifying cross-shard directory rename intent locks (`b"DL/"`):
+/// 1. Concurrent `mv /a /b/a` vs `mv /b /a/b` across shards cannot form a cycle.
+/// 2. Same-shard rename rejects a locked ancestor with `Busy`.
+/// 3. Back-to-back cross-shard directory moves preserve the final `parent_ino`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_shard_dir_rename_locks_prevent_cycles_and_preserve_parent_updates() {
+    use zulufs_common::{DirRenameLockAction, DirRenameLockReq};
+
+    let srv = start_sharded_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: InodeId::ROOT,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let a_name = find_name_for_half("dir_a", false, 0);
+    let b_name = find_name_for_half("dir_b", true, 0);
+    let a = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: a_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let b = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: b_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+
+    // 1) Same-shard rename rejects locked ancestor with `Busy`.
+    let sub_a = s0
+        .mkdir(MkdirReq {
+            parent: a,
+            name: "sub_a".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let sub_dst = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("sub_dst", false, 1),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    // 1a) Same-shard rename rejects locked moved directory (`sub_a`) with `Busy`.
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: sub_a,
+        intent_id: 42_001,
+        action: DirRenameLockAction::Acquire { lease_ms: 5_000 },
+    })
+    .await
+    .unwrap();
+    let locked_src_err = s0
+        .rename(RenameReq {
+            src_parent: a,
+            src_name: "sub_a".into(),
+            dst_parent: sub_dst,
+            dst_name: "sub_a_moved".into(),
+        })
+        .await
+        .expect_err("same-shard rename must reject locked moved directory with Busy");
+    assert!(matches!(locked_src_err, ZulufsError::Busy(_)));
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: sub_a,
+        intent_id: 42_001,
+        action: DirRenameLockAction::Release,
+    })
+    .await
+    .unwrap();
+
+    // 1b) Same-shard rename rejects locked destination ancestor (`sub_dst`) with `Busy`.
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: sub_dst,
+        intent_id: 42_002,
+        action: DirRenameLockAction::Acquire { lease_ms: 5_000 },
+    })
+    .await
+    .unwrap();
+    let locked_dst_err = s0
+        .rename(RenameReq {
+            src_parent: a,
+            src_name: "sub_a".into(),
+            dst_parent: sub_dst,
+            dst_name: "sub_a_moved".into(),
+        })
+        .await
+        .expect_err("same-shard rename must reject locked dst ancestor with Busy");
+    assert!(matches!(locked_dst_err, ZulufsError::Busy(_)));
+    s0.dir_rename_lock(DirRenameLockReq {
+        dir_ino: sub_dst,
+        intent_id: 42_002,
+        action: DirRenameLockAction::Release,
+    })
+    .await
+    .unwrap();
+
+    // 2) Concurrent opposing cross-shard moves `mv /a /b/a` and `mv /b /a/b` must NOT form a cycle!
+    s0.rmdir(zulufs_common::RmdirReq {
+        parent: a,
+        name: "sub_a".into(),
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: a,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s1.pre_shard_dir(PreShardDirReq {
+        dir_ino: b,
+        shard_ids: vec![HomeShardId(0)],
+    })
+    .await
+    .unwrap();
+    let s0_c = Arc::clone(s0);
+    let s1_c = Arc::clone(s1);
+    let a_n = a_name.clone();
+    let b_n = b_name.clone();
+    let (r1, r2) = tokio::join!(
+        s0_c.rename(RenameReq {
+            src_parent: InodeId::ROOT,
+            src_name: a_n.clone(),
+            dst_parent: b,
+            dst_name: "moved_a".into(),
+        }),
+        s1_c.rename(RenameReq {
+            src_parent: InodeId::ROOT,
+            src_name: b_n.clone(),
+            dst_parent: a,
+            dst_name: "moved_b".into(),
+        }),
+    );
+    assert!(
+        !(r1.is_ok() && r2.is_ok()),
+        "concurrent opposing cross-shard directory moves must not both succeed"
+    );
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+
+    // Verify parent chains for both `a` and `b` terminate at `ROOT` without cycles.
+    for start in [a, b] {
+        let mut cur = start;
+        let mut steps = 0;
+        while cur != InodeId::ROOT {
+            let ns = srv.namespace_shard(cur.home_shard()).unwrap();
+            let dm = ns
+                .get_dir_meta(GetDirMetaReq { dir_ino: cur })
+                .await
+                .unwrap()
+                .dir_meta;
+            cur = dm.parent_ino;
+            steps += 1;
+            assert!(
+                steps < 8,
+                "directory parent cycle detected starting at {start:?}"
+            );
+        }
+    }
+
+    // 3) Back-to-back cross-shard moves preserve final `parent_ino`.
+    let hop1 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("hop1", false, 2),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let hop2 = s1
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: find_name_for_half("hop2", true, 2),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let mover_name = find_name_for_half("mover", false, 3);
+    let mover = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: mover_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.rename(RenameReq {
+        src_parent: InodeId::ROOT,
+        src_name: mover_name,
+        dst_parent: hop2,
+        dst_name: "m1".into(),
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    s1.rename(RenameReq {
+        src_parent: hop2,
+        src_name: "m1".into(),
+        dst_parent: hop1,
+        dst_name: "m2".into(),
+    })
+    .await
+    .unwrap();
+    let _ = s1.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s0.get_dir_meta(GetDirMetaReq { dir_ino: mover })
+            .await
+            .unwrap()
+            .dir_meta
+            .parent_ino,
+        hop1
+    );
+
+    srv.shutdown().await;
+}
+
+/// Regression test verifying:
+/// 1. Cross-shard `seal_and_atomic_rename` onto an existing directory fails with `IsADirectory`
+///    while keeping the writer handle open in `O/{tmp_ino}`.
+/// 2. Duplicate filenames in `InstallPartitionEntries(append_batch: true)` do not double-count
+///    `local_dentry_count`.
+/// 3. `get_dir_quota` accumulates signed multi-shard adjustments in `i128` before clamping once.
+/// 4. `apply_purge_trash` on an `nlink == 0` inode does not double-credit quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_shard_seal_and_atomic_rename_failure_preserves_writer_handle_and_p3_invariants() {
+    use zulufs_common::{
+        DirectoryPartitionRange, InstallPartitionEntriesReq, SealAndAtomicRenameReq,
+    };
+    use zulufs_meta::namespace::types::{
+        QuotaGrantRecord, QuotaRootLedger, encode_ino_key, encode_ino_key3,
+    };
+
+    let srv = start_sharded_meta(&[0, 1, 2], 0, 3_600_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let s2 = srv.namespace_shard(HomeShardId(2)).unwrap();
+
+    // 1) Cross-shard `seal_and_atomic_rename` onto existing directory fails with `IsADirectory`,
+    //    keeping `tmp_ino` writer handle open!
+    let p_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "seal_isadir_parent".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: p_dir,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let tmp_name = find_name_for_half("tmp_isadir", true, 0);
+    let dst_dir_name = find_name_for_half("dst_is_dir", false, 0);
+    let _existing_dir = s0
+        .mkdir(MkdirReq {
+            parent: p_dir,
+            name: dst_dir_name.clone(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap();
+    let tmp_attr = s1
+        .create(CreateReq {
+            parent: p_dir,
+            name: tmp_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 950,
+            handle_id: 7,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    let seal_err = s0
+        .seal_and_atomic_rename(SealAndAtomicRenameReq {
+            session_id: 950,
+            handle_id: 7,
+            tmp_parent: p_dir,
+            tmp_name,
+            dst_parent: p_dir,
+            dst_name: dst_dir_name,
+            final_size: 128,
+            observed_truncate_seq: tmp_attr.truncate_seq,
+        })
+        .await
+        .expect_err("cross-shard seal onto existing directory must fail with IsADirectory");
+    assert!(matches!(seal_err, ZulufsError::IsADirectory(_)));
+    assert_eq!(
+        s1.getattr(GetattrReq {
+            inode_id: tmp_attr.inode_id,
+        })
+        .await
+        .unwrap()
+        .writer_count,
+        1,
+        "failed cross-shard seal_and_atomic_rename must keep writer handle open"
+    );
+    s1.close_file(CloseFileReq {
+        inode_id: tmp_attr.inode_id,
+        session_id: 950,
+        handle_id: 7,
+        write: true,
+        final_size: Some(0),
+        observed_truncate_seq: tmp_attr.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // 2) Duplicate filenames in `InstallPartitionEntries(append_batch: true)` must not double-count.
+    let dup_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "dup_append_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    let dup_part = DirectoryPartitionRange {
+        start_hash: 0x8000,
+        end_hash: u16::MAX,
+        owner_shard: HomeShardId(1),
+        partition_epoch: 1,
+    };
+    let dup_nm = find_name_for_half("dup_item", true, 0);
+    let e_dup = DirEntry {
+        inode_id: InodeId::from_raw(555_001),
+        file_type: zulufs_common::FileType::Regular,
+        name: bytes::Bytes::from(dup_nm),
+    };
+    s1.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: dup_dir,
+        parent_ino: InodeId::ROOT,
+        partition: dup_part,
+        quota_root_ino: None,
+        entries: vec![e_dup.clone(), e_dup.clone()],
+        append_batch: false,
+        final_batch: false,
+    })
+    .await
+    .unwrap();
+    s1.install_partition_entries(InstallPartitionEntriesReq {
+        dir_ino: dup_dir,
+        parent_ino: InodeId::ROOT,
+        partition: dup_part,
+        quota_root_ino: None,
+        entries: vec![e_dup],
+        append_batch: true,
+        final_batch: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s1.get_dir_meta(GetDirMetaReq { dir_ino: dup_dir })
+            .await
+            .unwrap()
+            .dir_meta
+            .local_dentry_count,
+        1,
+        "duplicate filenames across append_batch must not double-count local_dentry_count"
+    );
+
+    // 3) `get_dir_quota` accumulates signed multi-shard adjustments in `i128` before clamping once.
+    let q_i128 = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q_signed_i128".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_i128,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let f_root = s0
+        .create(CreateReq {
+            parent: q_i128,
+            name: "root_f.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 951,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f_root.inode_id,
+        session_id: 951,
+        handle_id: 1,
+        write: true,
+        final_size: Some(1_000),
+        observed_truncate_seq: f_root.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let mut ledger = QuotaRootLedger {
+        quota_epoch: 1,
+        ..QuotaRootLedger::default()
+    };
+    ledger.grants_by_shard.insert(HomeShardId(1), (0, 0));
+    ledger.grants_by_shard.insert(HomeShardId(2), (0, 0));
+    s0.kv()
+        .put(
+            s0.cfs().state_cf,
+            &encode_ino_key3(b"KL/", q_i128),
+            &zulufs_common::encode_compact(&ledger).unwrap(),
+        )
+        .await
+        .unwrap();
+    let kq_key = encode_ino_key3(b"KQ/", q_i128);
+    for (ns, delta_b) in [(&s1, -5_000i64), (&s2, 8_000i64)] {
+        let g = QuotaGrantRecord {
+            quota_root_ino: q_i128,
+            initialized: true,
+            quota_epoch: 1,
+            net_used_bytes: delta_b,
+            ..QuotaGrantRecord::default()
+        };
+        ns.kv()
+            .put(
+                ns.cfs().state_cf,
+                &kq_key,
+                &zulufs_common::encode_compact(&g).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let q_res = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: q_i128 })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(
+        q_res.used_bytes, 4_000,
+        "signed multi-shard net adjustments (1000 - 5000 + 8000) must sum in i128 to 4000"
+    );
+
+    // 4) `apply_purge_trash` on `nlink == 0` inode must not double-credit quota.
+    let q_purge = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q_purge_nlink0".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_purge,
+        max_bytes: 100_000,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let fp = s0
+        .create(CreateReq {
+            parent: q_purge,
+            name: "fp.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 952,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: fp.inode_id,
+        session_id: 952,
+        handle_id: 1,
+        write: true,
+        final_size: Some(2_000),
+        observed_truncate_seq: fp.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let fb = s0
+        .create(CreateReq {
+            parent: q_purge,
+            name: "fb.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 952,
+            handle_id: 2,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: fb.inode_id,
+        session_id: 952,
+        handle_id: 2,
+        write: true,
+        final_size: Some(5_000),
+        observed_truncate_seq: fb.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_purge,
+        name: "fp.bin".into(),
+    })
+    .await
+    .unwrap();
+    // Simulate corrupted/already-zero `nlink == 0` inode before purging trash item.
+    let ino_key = encode_ino_key(b"I/", fp.inode_id);
+    let mut fp_attr = InodeAttr::decode(
+        &s0.kv()
+            .get(s0.cfs().state_cf, &ino_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    fp_attr.nlink = 0;
+    s0.kv()
+        .put(s0.cfs().state_cf, &ino_key, &fp_attr.encode().unwrap())
+        .await
+        .unwrap();
+    let op_fp = s0
+        .list_trash()
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|t| t.inode_id == fp.inode_id)
+        .unwrap()
+        .op_id;
+    s0.purge_trash(PurgeTrashReq { op_id: Some(op_fp) })
+        .await
+        .unwrap();
+    let q_after = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: q_purge })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(
+        q_after.used_bytes, 7_000,
+        "purging an nlink == 0 trash inode must not double-credit quota (5000 baseline + 2000 un-credited)"
+    );
+
+    srv.shutdown().await;
 }

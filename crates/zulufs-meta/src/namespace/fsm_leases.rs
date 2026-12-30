@@ -482,9 +482,20 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
     }
 
     // O(depth) ancestor cycle check for directory rename via authoritative home-shard `DirMeta.parent_ino`.
-    if src_attr.file_type == FileType::Directory {
+    // Same-parent renames (`mv dir/a dir/b`) never change `parent_ino` and cannot form a cycle.
+    if src_attr.file_type == FileType::Directory && req.src_parent != req.dst_parent {
         let mut cursor = req.dst_parent;
         let mut reached_root = false;
+        if let Some(raw_lk) = kv
+            .get(cfs.state_cf, &encode_ino_key3(b"DL/", src_entry.inode_id))
+            .await?
+            && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+            && ts_ms < lk.expires_at_ms
+        {
+            return Err(ZulufsError::Busy(
+                "directory is locked by an active cross-shard rename".into(),
+            ));
+        }
         for _ in 0..4096 {
             if cursor == src_entry.inode_id {
                 return Err(ZulufsError::InvalidArgument(
@@ -500,6 +511,16 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                     expected: dp_dm.max_partition_epoch().saturating_add(1),
                     actual: dp_dm.max_partition_epoch(),
                 });
+            }
+            if let Some(raw_lk) = kv
+                .get(cfs.state_cf, &encode_ino_key3(b"DL/", cursor))
+                .await?
+                && let Ok(lk) = zulufs_common::decode_compact::<DirRenameLockRecord>(&raw_lk)
+                && ts_ms < lk.expires_at_ms
+            {
+                return Err(ZulufsError::Busy(
+                    "ancestor directory is locked by an active cross-shard rename".into(),
+                ));
             }
             let dm = fsm.load_dir_meta(kv, cfs, cursor).await?.ok_or_else(|| {
                 ZulufsError::EntryNotFound(format!(
@@ -551,8 +572,8 @@ async fn apply_rename_with_state<K: KvEngine + DirIndexStore>(
                 if let Some(ref d) = dst_dm {
                     if (d.deleting && ts_ms < d.freeze_lease_expires_ms)
                         || (d.frozen_subrange.is_some() && ts_ms < d.freeze_lease_expires_ms)
-                        || ((d.installing_subrange.is_some() || d.staging_partition.is_some())
-                            && ts_ms < d.installing_expires_ms)
+                        || d.installing_subrange.is_some()
+                        || d.staging_partition.is_some()
                     {
                         return Err(ZulufsError::Busy(
                             "target directory is frozen, splitting, or deleting".into(),

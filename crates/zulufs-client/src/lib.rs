@@ -836,10 +836,12 @@ impl ZulufsClient {
         origin: MutationOrigin,
     ) -> Result<()> {
         let clamp_remaining_reader_state = || async {
-            if handle.writable
-                && self.session.get_inode_state(handle.inode_id).is_some()
-                && self.session.local_writer_count(handle.inode_id) == 0
-            {
+            if handle.writable && self.session.get_inode_state(handle.inode_id).is_some() {
+                let io_lock = self.session.inode_io_lock(handle.inode_id);
+                let _io_guard = io_lock.lock().await;
+                if self.session.local_writer_count(handle.inode_id) != 0 {
+                    return;
+                }
                 if !self.session.is_paused()
                     && let Ok(ga) = self
                         .router
@@ -854,6 +856,9 @@ impl ZulufsClient {
                         .await
                 {
                     self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        if st.writer_handles != 0 {
+                            return;
+                        }
                         st.attr = ga.attr.clone();
                         st.truncate_fence = ga.truncate_fence;
                         st.persisted_size = ga.attr.size;
@@ -862,6 +867,11 @@ impl ZulufsClient {
                     });
                 } else {
                     self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        if st.writer_handles != 0 {
+                            return;
+                        }
+                        st.persisted_size = 0;
+                        st.attr.size = 0;
                         st.dirty_size_reported = true;
                         st.buffered_small = None;
                     });
@@ -886,22 +896,34 @@ impl ZulufsClient {
                         .get_inode_state(handle.inode_id)
                         .map_or(0, |s| s.attr.truncate_seq);
                     if !self.session.is_paused() {
-                        let _ = self
+                        let close_req = CloseFileReq {
+                            inode_id: handle.inode_id,
+                            session_id: self.session.session_id(),
+                            handle_id: handle.handle_id,
+                            write: true,
+                            final_size: None,
+                            observed_truncate_seq: seq,
+                        };
+                        let res = self
                             .router
                             .call_meta_shard::<_, ()>(
                                 handle.inode_id.home_shard(),
-                                RpcOpCode::NsCloseFile,
+                                RpcOpCode::NsCloseFilePendingTrim,
                                 true,
-                                &CloseFileReq {
-                                    inode_id: handle.inode_id,
-                                    session_id: self.session.session_id(),
-                                    handle_id: handle.handle_id,
-                                    write: true,
-                                    final_size: None,
-                                    observed_truncate_seq: seq,
-                                },
+                                &close_req,
                             )
                             .await;
+                        if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
+                            let _ = self
+                                .router
+                                .call_meta_shard::<_, ()>(
+                                    handle.inode_id.home_shard(),
+                                    RpcOpCode::NsCloseFile,
+                                    true,
+                                    &close_req,
+                                )
+                                .await;
+                        }
                     }
                     self.coherence
                         .on_data_mutated(origin, handle.inode_id)
@@ -3379,7 +3401,9 @@ mod split_retry_tests {
                             dir_partition_epoch: 1,
                         })
                     }
-                    Some(RpcOpCode::NsCloseFile) => Ok(Bytes::new()),
+                    Some(RpcOpCode::NsCloseFile) | Some(RpcOpCode::NsCloseFilePendingTrim) => {
+                        Ok(Bytes::new())
+                    }
                     Some(RpcOpCode::NsUnlink) => {
                         let req: UnlinkReq = zulufs_common::decode_compact(&_payload)?;
                         if req.name == "fail_perm.tmp" {

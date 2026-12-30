@@ -12,24 +12,25 @@ use roaring::RoaringTreemap;
 use zulufs_common::{
     CHUNK_SIZE_BYTES, ChunkAllocMap, DirEntry, DirMeta, DirectoryPartitionRange, DurabilityPolicy,
     FileType, InodeAttr, InodeAttrResp, InodeId, InodeTruncateFence, OpenFileResp, Result,
-    StripeSeed, TrashRecord, WireRpcError, WriteBufferMode, ZulufsError, dir_name_hash16,
+    StripeSeed, WireRpcError, WriteBufferMode, ZulufsError, dir_name_hash16,
 };
 use zulufs_kv::{
     DirIndexStore, KvEngine, KvWriteBatch, decode_purged_inode_bitmap, encode_dentry_key,
 };
 
 use crate::namespace::dir_partition::{
-    apply_commit_partition_split, apply_cross_shard_rename_commit, apply_expire_split_freeze,
-    apply_freeze_empty_partition, apply_freeze_subrange, apply_install_partition_entries,
-    apply_pre_shard_dir, apply_rmdir_split_dir, apply_unfreeze_partition,
-    validate_partition_writable,
+    apply_commit_partition_split, apply_cross_shard_rename_commit, apply_dir_rename_lock,
+    apply_expire_split_freeze, apply_freeze_empty_partition, apply_freeze_subrange,
+    apply_install_partition_entries, apply_pre_shard_dir, apply_rmdir_split_dir,
+    apply_unfreeze_partition, validate_partition_writable,
 };
 use crate::namespace::fsm_leases;
 use crate::namespace::m5_enterprise::{
     apply_allocate_quota_grant, apply_complete_cross_shard_trash_restore,
-    apply_install_quota_grant, apply_outbox_op, apply_prune_outbox_dedup, apply_purge_trash,
-    apply_recall_quota_grant, apply_release_recalled_quota, apply_restore_trash,
-    apply_set_dir_quota, check_and_charge_quota, stage_outbox_item,
+    apply_confirm_partition_split, apply_install_quota_grant, apply_outbox_op,
+    apply_prune_outbox_dedup, apply_purge_trash, apply_recall_quota_grant,
+    apply_release_recalled_quota, apply_restore_trash, apply_set_dir_quota, check_and_charge_quota,
+    stage_outbox_item,
 };
 use crate::namespace::types::*;
 use crate::raft_adaptor::{GroupCfHandles, GroupFsm, MetaRaftRequest, MetaRaftResponse};
@@ -189,7 +190,7 @@ impl NamespaceFsm {
         cfs: GroupCfHandles,
     ) -> Result<NamespaceCounters> {
         match kv.get(cfs.state_cf, KEY_NS_COUNTERS).await? {
-            Some(raw) => zulufs_common::decode_compact(&raw),
+            Some(raw) => super::schema::decode_persisted_counters(&raw),
             None => Ok(NamespaceCounters::default()),
         }
     }
@@ -239,7 +240,7 @@ impl NamespaceFsm {
     ) -> Result<Option<DirMeta>> {
         let key = encode_ino_key(b"D/", ino);
         match kv.get(cfs.state_cf, &key).await? {
-            Some(raw) => Ok(Some(zulufs_common::decode_compact(&raw)?)),
+            Some(raw) => Ok(Some(super::schema::decode_persisted_dir_meta(&raw)?)),
             None => Ok(None),
         }
     }
@@ -914,9 +915,7 @@ impl NamespaceFsm {
                             "directory is undergoing dynamic split".into(),
                         ));
                     }
-                    if (d.installing_subrange.is_some() || d.staging_partition.is_some())
-                        && ts_ms < d.installing_expires_ms
-                    {
+                    if d.installing_subrange.is_some() || d.staging_partition.is_some() {
                         return Err(ZulufsError::Busy(
                             "directory has an active partition installation in progress".into(),
                         ));
@@ -1037,7 +1036,7 @@ impl NamespaceFsm {
                 let key = encode_u64_key(b"M/", intent_id);
                 if stage_parent_update_outbox
                     && let Some(raw) = kv.get(cfs.state_cf, &key).await?
-                    && let Ok(rec) = zulufs_common::decode_compact::<RenameIntentRecord>(&raw)
+                    && let Ok(rec) = super::schema::decode_persisted_rename_intent(&raw)
                     && rec.moved_file_type == FileType::Directory
                 {
                     let mut counters = self.load_counters(kv, cfs).await?;
@@ -1249,6 +1248,14 @@ impl NamespaceFsm {
                 batch.delete(cfs.state_cf, &key);
                 Ok(Vec::new())
             }
+            NamespaceCmd::DirRenameLock(req) => {
+                apply_dir_rename_lock(self, kv, cfs, batch, req, ts_ms).await
+            }
+            NamespaceCmd::ConfirmPartitionSplit(req) => {
+                apply_confirm_partition_split(self, kv, cfs, batch, req.dir_ino, req.partition)
+                    .await?;
+                Ok(Vec::new())
+            }
             other => {
                 fsm_leases::apply_lease_or_data_cmd(self, kv, cfs, batch, other, ts_ms, now_ns)
                     .await
@@ -1277,7 +1284,10 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
         self.pending_purged.lock().clear();
         self.pending_trash_ops.lock().clear();
         self.pending_dir_counts.lock().clear();
-        let cmd: NamespaceCmd = match zulufs_common::decode_compact(&req.payload) {
+        let cmd: NamespaceCmd = match super::schema::decode_persisted_namespace_cmd(
+            &req.payload,
+            self.config.trash_retention_ms,
+        ) {
             Ok(c) => c,
             Err(e) => return MetaRaftResponse::Err(WireRpcError::Codec(e.to_string())),
         };
@@ -1397,14 +1407,18 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
 
         // 2. Rebuild per-directory dentry counts + hot auto-split candidate set from `D/`.
         let mut dir_counts = HashMap::new();
+        let mut dir_qroots = HashMap::new();
         let mut total = 0u64;
         let mut split_cands = BTreeSet::new();
         for (k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_DIR_META).await? {
             if k.len() == 10
-                && let Ok(dm) = zulufs_common::decode_compact::<DirMeta>(&v)
+                && let Ok(dm) = super::schema::decode_persisted_dir_meta(&v)
             {
                 let ino = InodeId::from_raw(u64::from_be_bytes(k[2..10].try_into().expect("8")));
                 dir_counts.insert(ino, dm.local_dentry_count);
+                if let Some(qr) = dm.quota_root_ino {
+                    dir_qroots.insert(ino, qr);
+                }
                 total = total.saturating_add(dm.local_dentry_count);
                 if self.config.split_threshold > 0
                     && dm.local_dentry_count >= self.config.split_threshold
@@ -1434,7 +1448,8 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
         self.pending_dir_counts.lock().clear();
 
         // 3. Rebuild timestamp-ordered `TrashIndexState` from `b"HE/"` and merge any pre-upgrade
-        //    legacy `b"H/"` records so mixed rolling-upgrade snapshots never drop old trash entries.
+        //    legacy `b"H/"` records (decoded via V1-compatible schema fallback) so rolling upgrades
+        //    never drop old trash entries.
         let mut trash_idx = TrashIndexState::default();
         for (k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH_EXPIRY).await? {
             if let Some((exp_ms, op_id)) = decode_trash_expiry_key(&k) {
@@ -1448,12 +1463,23 @@ impl<K: KvEngine + DirIndexStore> GroupFsm<K> for NamespaceFsm {
             }
         }
         for (_k, v) in kv.scan_prefix(cfs.state_cf, PREFIX_TRASH).await? {
-            if let Ok(rec) = zulufs_common::decode_compact::<TrashRecord>(&v)
+            if let Ok(rec) = super::schema::decode_persisted_trash_record(&v)
                 && let std::collections::btree_map::Entry::Vacant(e) =
                     trash_idx.by_expiry.entry((rec.expires_at_ms, rec.op_id))
             {
-                e.insert(rec.quota_root_ino);
-                if let Some(qr) = rec.quota_root_ino {
+                let mut qroot = rec.quota_root_ino;
+                if qroot.is_none() {
+                    if rec.inode_id.home_shard() == self.config.home_shard
+                        && let Ok(Some(attr)) = self.load_inode(kv, cfs, rec.inode_id).await
+                    {
+                        qroot = attr.quota_root_ino;
+                    }
+                    if qroot.is_none() {
+                        qroot = dir_qroots.get(&rec.original_parent).copied();
+                    }
+                }
+                e.insert(qroot);
+                if let Some(qr) = qroot {
                     trash_idx
                         .by_quota_root
                         .insert((qr, rec.expires_at_ms, rec.op_id));

@@ -86,6 +86,9 @@ pub enum RpcOpCode {
     NsRecallQuotaGrant = 0x0333,
     NsGetQuotaGrantStatus = 0x0334,
     NsListQuotaTrash = 0x0335,
+    NsCloseFilePendingTrim = 0x0336,
+    NsDirRenameLock = 0x0337,
+    NsConfirmPartitionSplit = 0x0338,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -189,6 +192,9 @@ impl RpcOpCode {
             0x0333 => Some(Self::NsRecallQuotaGrant),
             0x0334 => Some(Self::NsGetQuotaGrantStatus),
             0x0335 => Some(Self::NsListQuotaTrash),
+            0x0336 => Some(Self::NsCloseFilePendingTrim),
+            0x0337 => Some(Self::NsDirRenameLock),
+            0x0338 => Some(Self::NsConfirmPartitionSplit),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -543,9 +549,11 @@ pub struct DirMeta {
     /// Deterministic Raft timestamp (`ms`) after which a crashed split/rmdir freeze auto-expires.
     pub freeze_lease_expires_ms: u64,
     /// In-flight multi-page `InstallPartitionEntries` subrange `(start_hash, end_hash)` on `dest_shard`
-    /// held non-readable/non-splittable until `final_batch == true` commits (or `installing_expires_ms`).
+    /// held non-readable/non-writable/non-splittable until `ConfirmPartitionSplit`,
+    /// `UpdateDirPartitionTable`, or `AbortPartitionSplit` commits.
     pub installing_subrange: Option<(u16, u16)>,
-    /// Deterministic Raft timestamp (`ms`) after which an abandoned `installing_subrange` expires.
+    /// Deterministic Raft timestamp (`ms`) bounding disjoint staging supersession for an abandoned
+    /// `staging_partition` / `installing_subrange` (never un-fences reads/writes on timeout).
     pub installing_expires_ms: u64,
     /// Uncommitted multi-page destination partition header staged before `final_batch == true` so
     /// aborted multi-page transfers never mutate active `partitions` routing prematurely.
@@ -1833,6 +1841,12 @@ pub enum CrossShardOutboxOp {
         inc_op_id: u64,
         quota_root_ino: Option<InodeId>,
     },
+    /// Confirms that `CommitPartitionSplit` committed on the source shard so `dest_shard` may
+    /// safely lift `installing_subrange` and serve reads/writes on `partition` (`ADR-0013`).
+    ConfirmPartitionSplit {
+        dir_ino: InodeId,
+        partition: DirectoryPartitionRange,
+    },
 }
 
 /// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
@@ -1875,6 +1889,9 @@ pub struct FreezeEmptyPartitionResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnfreezePartitionReq {
     pub dir_ino: InodeId,
+    /// Optional fencing token (`FreezeEmptyPartitionResp::frozen_until_ms`): when `Some(exp)`,
+    /// clears `deleting` only if `dm.freeze_lease_expires_ms == exp`.
+    pub expected_frozen_until_ms: Option<u64>,
 }
 
 /// Directory quota record stored under `b"K/{quota_root_ino}"` on `quota_root_ino.home_shard()`.
@@ -1984,10 +2001,10 @@ pub enum CrossShardRenameAction {
         expected_inode: InodeId,
     },
     InsertLink {
-        intent_id: u64,
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+        intent_id: u64,
     },
     /// Idempotently restores a trashed dentry onto the partition shard currently owning `name`
     /// after `parent` split post-unlink (`ADR-0008`, `ADR-0016`).
@@ -2200,4 +2217,26 @@ pub struct ListQuotaTrashReq {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListQuotaTrashResp {
     pub items: Vec<QuotaTrashSummary>,
+}
+
+/// Short-lease cross-shard directory rename/cycle-check intent lock operation (`0x0337`, `ADR-0013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirRenameLockAction {
+    Acquire { lease_ms: u64 },
+    Release,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirRenameLockReq {
+    pub dir_ino: InodeId,
+    pub intent_id: u64,
+    pub action: DirRenameLockAction,
+}
+
+/// Natively idempotent confirmation lifting `installing_subrange` once `partition` is durably
+/// committed on its source shard (`0x0338`, `ADR-0013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmPartitionSplitReq {
+    pub dir_ino: InodeId,
+    pub partition: DirectoryPartitionRange,
 }

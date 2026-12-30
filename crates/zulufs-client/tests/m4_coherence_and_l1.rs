@@ -1222,6 +1222,25 @@ async fn adjacent_same_owner_partitions_and_multihop_out_of_order_split_aborts_c
     })
     .await
     .unwrap();
+    // Before `ConfirmPartitionSplit` arrives on `Shard 2`, `s2_right` stays fenced against
+    // cascading splits while `Shard 1`'s `UpdateDirPartitionTable` remains buffered for `Shard 0`.
+    assert!(matches!(
+        s2.freeze_subrange(FreezeSubrangeReq {
+            dir_ino: mh_dir,
+            freeze_start: 0xE000,
+            freeze_end: 0xFFFF,
+            dest_shard: HomeShardId(0),
+            lease_ms: 500,
+        })
+        .await,
+        Err(ZulufsError::Busy(_))
+    ));
+    s2.confirm_partition_split(zulufs_common::ConfirmPartitionSplitReq {
+        dir_ino: mh_dir,
+        partition: s2_right,
+    })
+    .await
+    .unwrap();
 
     // Now `Shard 2` freezes `[0xE000..=0xFFFF]` -> `Shard 0` (and pre-installs `final_batch = true`
     // onto `Shard 0`), then expires & delivers `Shard 2 -> Shard 0` `AbortPartitionSplit` BEFORE

@@ -34,6 +34,19 @@ impl EdquotE2eCluster {
     }
 
     async fn start_with_options(session_grace_ms: u64, trash_retention_ms: u64) -> Self {
+        Self::start_with_options_and_sweep(
+            session_grace_ms,
+            trash_retention_ms,
+            Duration::from_millis(40),
+        )
+        .await
+    }
+
+    async fn start_with_options_and_sweep(
+        session_grace_ms: u64,
+        trash_retention_ms: u64,
+        background_sweep_interval: Duration,
+    ) -> Self {
         let kv = Arc::new(MemoryEngine::new());
         let shards = vec![HomeShardId(0), HomeShardId(1)];
         let cfg = MetaServerConfig {
@@ -55,7 +68,7 @@ impl EdquotE2eCluster {
             election_timeout_max_ms: 300,
             heartbeat_interval_ms: 40,
             snapshot_logs_since_last: 500,
-            background_sweep_interval: Duration::from_millis(40),
+            background_sweep_interval,
             ..MetaServerConfig::default()
         };
         let meta = MetaServer::start(cfg, kv).await.expect("start meta");
@@ -761,7 +774,9 @@ async fn edquot_revoking_within_quota_commit_remote_root_outage_flush_fail_close
     use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
 
     // Enable delayed Trash (`1 hour`) + `6 s` coordinator grace (`> 2.6 s` client hiccup window).
-    let cluster = EdquotE2eCluster::start_with_options(6_000, 3_600_000).await;
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(6_000, 3_600_000, Duration::from_secs(3600))
+            .await;
     let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
     let s1 = cluster.meta.namespace_shard(HomeShardId(1)).unwrap();
 
@@ -1223,6 +1238,336 @@ async fn edquot_revoking_within_quota_commit_remote_root_outage_flush_fail_close
 
     client_a.shutdown();
     client_b.shutdown();
+    proxy_tcp.shutdown();
+    cluster.shutdown().await;
+}
+
+/// Regression test verifying Codex P2 & Cycle 1 client invariants:
+/// 1. Small buffered write (`<= 64 KiB`) reserving/writing chunk 0 then failing
+///    `CommitWriteBarrier` (`EDQUOT`) sends `NsCloseFilePendingTrim` on `close()`, sets
+///    `crashed_writer_pending_trim`, trims `alloc_map` and deletes chunk 0 during `run_graveyard_pass`.
+/// 2. Sibling reader + failed close with `NsGetattr` failure clears both `persisted_size == 0`
+///    and `attr.size == 0` without clobbering a concurrent `open_write`.
+/// 3. Remote quota-root shard outage during `close_file` closes server writer handle (`writer_count == 0`).
+/// 4. `CheckpointWriter::flush_chain` barrier error poisons writer and reverts `persisted_size`,
+///    and `abort()` sends `NsCloseFilePendingTrim` when `NsTruncate(0)` fails.
+#[tokio::test]
+async fn failed_small_buffer_flush_close_schedules_pending_trim_reader_clamp_and_remote_quota_outage()
+ {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use zulufs_common::{CloseFileReq, RpcOpCode};
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct SelectiveFaultProxy {
+        fwd: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        fail_getattr: AtomicBool,
+        fail_truncate: AtomicBool,
+        fail_barrier: AtomicBool,
+        fail_acquire_quota_grant: AtomicBool,
+        saw_close_pending_trim: AtomicUsize,
+    }
+    impl RpcHandler for SelectiveFaultProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsCloseFilePendingTrim as u16 {
+                    self.saw_close_pending_trim.fetch_add(1, Ordering::SeqCst);
+                }
+                if ctx.header.op_code == RpcOpCode::NsAcquireQuotaGrant as u16
+                    && self.fail_acquire_quota_grant.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected shard 0 outage".into(),
+                    ));
+                }
+                if ctx.header.op_code == RpcOpCode::NsGetattr as u16
+                    && self.fail_getattr.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected getattr failure".into(),
+                    ));
+                }
+                if ctx.header.op_code == RpcOpCode::NsTruncate as u16
+                    && self.fail_truncate.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected truncate failure".into(),
+                    ));
+                }
+                if ctx.header.op_code == RpcOpCode::NsCommitWriteBarrier as u16
+                    && self.fail_barrier.load(Ordering::SeqCst)
+                {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected barrier failure".into(),
+                    ));
+                }
+                self.fwd
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    // Enable delayed Trash (`1 hour`) so Part 4 proves chunk 0 is reclaimed via
+    // `NsCloseFilePendingTrim` even while `.tmp` remains in Trash (`nlink == 1`).
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 3_600_000, Duration::from_secs(3600))
+            .await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = cluster.meta.namespace_shard(HomeShardId(1)).unwrap();
+
+    let proxy_tcp = TcpTransport::new();
+    let proxy = Arc::new(SelectiveFaultProxy {
+        fwd: Arc::clone(&proxy_tcp),
+        real_ep: cluster.meta_addrs[0].clone(),
+        fail_getattr: AtomicBool::new(false),
+        fail_truncate: AtomicBool::new(false),
+        fail_barrier: AtomicBool::new(false),
+        fail_acquire_quota_grant: AtomicBool::new(false),
+        saw_close_pending_trim: AtomicUsize::new(0),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", proxy.clone(), None)
+        .await
+        .unwrap();
+    for &sh in &[HomeShardId(0), HomeShardId(1)] {
+        cluster
+            .meta
+            .placement()
+            .register_shard(PlacementRegisterShardReq {
+                shard_id: sh,
+                endpoints: vec![proxy_ep.as_str().to_owned()],
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut cfg = ZulufsClientConfig::new(vec![proxy_ep.clone()]);
+    cfg.heartbeat_interval = Duration::from_millis(120);
+    let client = ZulufsClient::connect(cfg).await.expect("connect client");
+
+    // 1) Small buffered write (`<= 64 KiB`) + `EDQUOT` on `close()` (`NsCloseFile`)
+    //    trims `alloc_map` and reclaims chunk 0 during `run_graveyard_pass`.
+    let q_small = client
+        .mkdir(InodeId::ROOT, "q_small_pending_trim", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_small,
+        max_bytes: 16 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let (fh_small, small_attr) = client
+        .create(q_small, "small_trim.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_small, 0, &vec![0xAB; 32 * 1024])
+        .await
+        .unwrap();
+    let close_err = client
+        .close(&fh_small)
+        .await
+        .expect_err("small buffered write > quota must fail close with EDQUOT");
+    assert_eq!(close_err.posix_error_kind(), PosixErrorKind::Edquot);
+    let _ = s0.run_graveyard_pass().await.unwrap();
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(small_attr.inode_id, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(
+            matches!(r, Err(ZulufsError::ChunkNotFound(_))),
+            "chunk 0 of failed small-buffer close must be trimmed and deleted: got {r:?}"
+        );
+    }
+
+    // 2) Sibling reader + failed close with `NsGetattr` failure clears `persisted_size == 0`
+    //    and `attr.size == 0`, without clobbering a concurrent `open_write`.
+    let (fh_w, rw_attr) = client
+        .create(q_small, "reader_clamp.bin", 0o644, None)
+        .await
+        .unwrap();
+    client
+        .pwrite(&fh_w, 0, &vec![0xCD; 32 * 1024])
+        .await
+        .unwrap();
+    let (fh_r, _) = client
+        .open(rw_attr.inode_id, false, false, None)
+        .await
+        .unwrap();
+    proxy.fail_getattr.store(true, Ordering::SeqCst);
+    let _ = client.close(&fh_w).await.unwrap_err();
+    proxy.fail_getattr.store(false, Ordering::SeqCst);
+    let st_after_clamp = client
+        .session()
+        .get_inode_state(rw_attr.inode_id)
+        .expect("sibling reader must keep inode state alive");
+    assert_eq!(st_after_clamp.persisted_size, 0);
+    assert_eq!(st_after_clamp.attr.size, 0);
+    client.close(&fh_r).await.unwrap();
+
+    // 3) Remote quota-root shard outage during `close_file` still closes server writer handle (`writer_count == 0`).
+    let q_remote = s0
+        .mkdir(zulufs_common::MkdirReq {
+            parent: InodeId::ROOT,
+            name: "q_remote_outage".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_remote,
+        max_bytes: 128 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    s0.pre_shard_dir(zulufs_common::PreShardDirReq {
+        dir_ino: q_remote,
+        shard_ids: vec![HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    let rf = s1
+        .create(zulufs_common::CreateReq {
+            parent: q_remote,
+            name: "remote_close.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 4242,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    proxy.fail_acquire_quota_grant.store(true, Ordering::SeqCst);
+    let outage_err = s1
+        .close_file(CloseFileReq {
+            inode_id: rf.inode_id,
+            session_id: 4242,
+            handle_id: 1,
+            write: true,
+            final_size: Some(96 * 1024),
+            observed_truncate_seq: rf.truncate_seq,
+        })
+        .await
+        .expect_err("close_file requiring remote quota grant during shard 0 outage must fail");
+    proxy
+        .fail_acquire_quota_grant
+        .store(false, Ordering::SeqCst);
+    assert!(
+        matches!(outage_err, ZulufsError::TransportClosed(_)),
+        "expected TransportClosed during shard 0 outage, got {outage_err:?}"
+    );
+    assert_eq!(
+        s1.getattr(zulufs_common::GetattrReq {
+            inode_id: rf.inode_id,
+        })
+        .await
+        .unwrap()
+        .writer_count,
+        0,
+        "remote quota-root outage during close_file must still close server writer handle"
+    );
+
+    // 4) `CheckpointWriter::flush_chain` barrier error poisons writer & reverts `persisted_size`,
+    //    and `abort()` sends `NsCloseFilePendingTrim` when `NsTruncate(0)` fails under Trash.
+    let ckpt_dir = client
+        .mkdir(InodeId::ROOT, "ckpt_pending_trim", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    let mut cw = client
+        .create_checkpoint_writer(
+            ckpt_dir,
+            "fail_barrier.pt.tmp",
+            0o644,
+            Some(SUBBLOCK_SIZE_BYTES as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw_ino = cw.inode_id();
+    cw.write(&vec![0xEF; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+    proxy.fail_barrier.store(true, Ordering::SeqCst);
+    let flush_err = cw
+        .flush_chain()
+        .await
+        .expect_err("injected barrier failure must fail flush_chain");
+    proxy.fail_barrier.store(false, Ordering::SeqCst);
+    assert!(matches!(flush_err, ZulufsError::TransportClosed(_)));
+    assert_eq!(
+        client
+            .session()
+            .get_inode_state(cw_ino)
+            .expect("inode state remains tracked until abort")
+            .persisted_size,
+        0,
+        "failed flush_chain barrier must revert persisted_size"
+    );
+    assert!(
+        cw.write(&[1u8; 16]).await.is_err(),
+        "failed flush_chain barrier must poison CheckpointWriter"
+    );
+
+    let prev_pending = proxy.saw_close_pending_trim.load(Ordering::SeqCst);
+    proxy.fail_truncate.store(true, Ordering::SeqCst);
+    let _ = cw.abort().await;
+    proxy.fail_truncate.store(false, Ordering::SeqCst);
+    assert!(
+        proxy.saw_close_pending_trim.load(Ordering::SeqCst) > prev_pending,
+        "CheckpointWriter::abort() with failed NsTruncate(0) must send NsCloseFilePendingTrim"
+    );
+    assert!(
+        client.session().get_inode_state(cw_ino).is_none(),
+        "aborted CheckpointWriter must release SessionAgent state"
+    );
+    assert!(
+        s0.list_trash()
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .any(|t| t.inode_id == cw_ino),
+        "aborted .tmp must still sit in delayed Trash so chunk reclamation proves pending trim worked"
+    );
+    let _ = s0.run_graveyard_pass().await.unwrap();
+    for t in &cluster.targets {
+        let r = t
+            .read_range(ReadRangeReq {
+                chunk_id: ChunkId::new(cw_ino, 0),
+                offset: 0,
+                len: 4096,
+            })
+            .await;
+        assert!(
+            matches!(r, Err(ZulufsError::ChunkNotFound(_))),
+            "chunk 0 of CheckpointWriter with failed NsTruncate(0) must be trimmed/deleted: got {r:?}"
+        );
+    }
+
+    client.shutdown();
     proxy_tcp.shutdown();
     cluster.shutdown().await;
 }

@@ -243,6 +243,7 @@ async fn main() -> ExitCode {
         if let Some(root_ns) = server.namespace_shard(HomeShardId(0)) {
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut rooted = false;
+            let bootstrap_tcp = zulufs_transport::TcpTransport::new();
             while Instant::now() < deadline {
                 if root_ns.is_leader() {
                     if let Err(e) = root_ns.bootstrap_root().await {
@@ -263,7 +264,6 @@ async fn main() -> ExitCode {
                     })
                 };
                 if let Some(ep) = leader_addr {
-                    let tcp = zulufs_transport::TcpTransport::new();
                     let hdr = zulufs_common::WireFrameHeader::new(
                         zulufs_common::RpcOpCode::NsBootstrapRoot as u16,
                         zulufs_common::WIRE_FLAG_MUTATING,
@@ -274,7 +274,7 @@ async fn main() -> ExitCode {
                         0,
                     )
                     .with_target_shard(HomeShardId(0));
-                    if tcp
+                    if bootstrap_tcp
                         .call_rpc_frame(&ep, hdr, bytes::Bytes::new(), Duration::from_secs(2))
                         .await
                         .is_ok()
@@ -336,7 +336,19 @@ async fn main() -> ExitCode {
         if let Some(parent) = ready_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Err(e) = std::fs::write(ready_path, format!("{}\n", server.endpoint().as_str())) {
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            ready_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ready"),
+            std::process::id()
+        );
+        let tmp_path = ready_path.with_file_name(tmp_name);
+        let write_res = std::fs::write(&tmp_path, format!("{}\n", server.endpoint().as_str()))
+            .and_then(|()| std::fs::rename(&tmp_path, ready_path));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
             eprintln!(
                 "zulufs-meta failed to write --ready-file {:?}: {e}",
                 ready_path
