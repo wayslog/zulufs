@@ -3861,3 +3861,364 @@ async fn cycle28_client_enforces_paid_byte_limit_before_storage_write_under_part
     client.shutdown();
     cluster.shutdown().await;
 }
+
+/// Regression test for Cycle 29 (`PRRT_kwDOWc4Yj87KoOWJ`):
+/// Legacy parent-revision MetaServers reject `NsCloseFilePendingTrim` (`0x0341`) with
+/// `InvalidArgument("unknown op_code ...")` / `"unsupported MetaServer RPC op_code ..."` rather
+/// than `UnsupportedOperation`. Every pending-trim close fallback site (`ZulufsClient::close`
+/// flush-error path, `ZulufsClient::close` `QuotaExceeded` fallback,
+/// `SessionAgent::reconcile_pending_closes` both `pending_trim = true` and `false` arms, and
+/// `CheckpointWriter::abort`) must fall back to `NsCloseFile(final_size: None)` so handles are
+/// never left open server-side.
+#[tokio::test]
+async fn cycle29_pending_trim_close_falls_back_on_legacy_unknown_op_invalid_argument() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use zulufs_common::{
+        CloseFileReq, GetDirMetaResp, PlacementGetShardMapResp, SessionHeartbeatV2Resp,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct LegacyCloseMock {
+        ep: parking_lot::RwLock<String>,
+        use_unsupported_msg: AtomicBool,
+        fail_close_with_edquot: AtomicBool,
+        fail_next_fallback_transient: AtomicBool,
+        pending_trim_calls: AtomicUsize,
+        legacy_close_none_calls: AtomicUsize,
+        last_close_ino: parking_lot::Mutex<Option<InodeId>>,
+    }
+
+    impl RpcHandler for LegacyCloseMock {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: bytes::Bytes,
+        ) -> Pin<Box<dyn Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>>
+        {
+            Box::pin(async move {
+                match zulufs_common::RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(zulufs_common::RpcOpCode::PlacementGetShardMap) => {
+                        let ep = self.ep.read().clone();
+                        let mut shard_routes = BTreeMap::new();
+                        shard_routes.insert(HomeShardId(0), vec![ep]);
+                        zulufs_common::encode_compact_bytes(&PlacementGetShardMapResp {
+                            shard_routes,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::PlacementGetChainTable) => {
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetChainTableResp {
+                            chain_table: zulufs_common::ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsCreate) => {
+                        let ino5 = InodeId::new(HomeShardId(0), 2905).unwrap();
+                        let attr = zulufs_common::InodeAttr {
+                            inode_id: ino5,
+                            file_type: zulufs_common::FileType::Regular,
+                            mode: 0o644,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            atime_ns: 0,
+                            mtime_ns: 0,
+                            ctime_ns: 0,
+                            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+                            data_generation: 1,
+                            truncate_seq: 0,
+                            pending_zero_offset: None,
+                            stripe_seed: zulufs_common::StripeSeed::default(),
+                            has_stripe_overrides: false,
+                            symlink_target: None,
+                            quota_root_ino: None,
+                            alloc_map: zulufs_common::ChunkAllocMap::Dense { chunk_count: 1 },
+                        };
+                        zulufs_common::encode_compact_bytes(&zulufs_common::OpenFileResp {
+                            alloc_map: attr.alloc_map.clone(),
+                            attr,
+                            truncate_fence: zulufs_common::InodeTruncateFence::default(),
+                            write_mode: WriteBufferMode::DirectUnbuffered,
+                            writer_count: 1,
+                            dir_partition_epoch: 0,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsSessionHeartbeatV2) => {
+                        let req: zulufs_common::SessionHeartbeatReq =
+                            zulufs_common::decode_compact(&payload)?;
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                            heartbeat_seq: req.heartbeat_seq,
+                            fenced_inodes: Vec::new(),
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsGetDirMeta) => {
+                        let dm = zulufs_common::DirMeta::single_partition(
+                            InodeId::ROOT,
+                            zulufs_common::DirectoryPartitionRange::new(
+                                0,
+                                u16::MAX,
+                                HomeShardId(0),
+                                1,
+                            )
+                            .unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
+                            dir_meta: dm,
+                            parent_gen: 0,
+                        })
+                    }
+                    Some(zulufs_common::RpcOpCode::NsReserveChunksV2) => {
+                        Err(ZulufsError::QuotaExceeded("simulated flush edquot".into()))
+                    }
+                    Some(zulufs_common::RpcOpCode::NsCloseFilePendingTrim) => {
+                        self.pending_trim_calls.fetch_add(1, Ordering::SeqCst);
+                        let msg = if self.use_unsupported_msg.load(Ordering::SeqCst) {
+                            format!("unsupported MetaServer RPC op_code {}", ctx.header.op_code)
+                        } else {
+                            format!("unknown op_code {}", ctx.header.op_code)
+                        };
+                        Err(ZulufsError::InvalidArgument(msg))
+                    }
+                    Some(zulufs_common::RpcOpCode::NsCloseFile) => {
+                        let req: CloseFileReq = zulufs_common::decode_compact(&payload)?;
+                        if req.final_size.is_some()
+                            && self.fail_close_with_edquot.load(Ordering::SeqCst)
+                        {
+                            return Err(ZulufsError::QuotaExceeded(
+                                "simulated close final_size edquot".into(),
+                            ));
+                        }
+                        if req.final_size.is_none()
+                            && self
+                                .fail_next_fallback_transient
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            return Err(ZulufsError::TransportClosed(
+                                "injected transient fallback close error".into(),
+                            ));
+                        }
+                        if req.final_size.is_none() {
+                            self.legacy_close_none_calls.fetch_add(1, Ordering::SeqCst);
+                            *self.last_close_ino.lock() = Some(req.inode_id);
+                        }
+                        Ok(bytes::Bytes::new())
+                    }
+                    Some(zulufs_common::RpcOpCode::NsUnlink)
+                    | Some(zulufs_common::RpcOpCode::NsUnlinkChecked) => Ok(bytes::Bytes::new()),
+                    _ => Err(ZulufsError::UnsupportedOperation("mock".into())),
+                }
+            })
+        }
+    }
+
+    let mock_tcp = TcpTransport::new();
+    let mock = Arc::new(LegacyCloseMock {
+        ep: parking_lot::RwLock::new(String::new()),
+        use_unsupported_msg: AtomicBool::new(false),
+        fail_close_with_edquot: AtomicBool::new(false),
+        fail_next_fallback_transient: AtomicBool::new(false),
+        pending_trim_calls: AtomicUsize::new(0),
+        legacy_close_none_calls: AtomicUsize::new(0),
+        last_close_ino: parking_lot::Mutex::new(None),
+    });
+    let mock_ep = mock_tcp
+        .bind_and_serve("127.0.0.1:0", mock.clone(), None)
+        .await
+        .unwrap();
+    *mock.ep.write() = mock_ep.as_str().to_owned();
+
+    let mut cfg = ZulufsClientConfig::new(vec![mock_ep]);
+    cfg.heartbeat_interval = Duration::from_secs(60);
+    let client = ZulufsClient::connect(cfg).await.unwrap();
+    client.session().send_heartbeat_once().await.unwrap();
+
+    let make_attr = |ino: InodeId, size: u64, alloc_map: zulufs_common::ChunkAllocMap| {
+        zulufs_common::InodeAttr {
+            inode_id: ino,
+            file_type: zulufs_common::FileType::Regular,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            size,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+            data_generation: 1,
+            truncate_seq: 0,
+            pending_zero_offset: None,
+            stripe_seed: zulufs_common::StripeSeed::default(),
+            has_stripe_overrides: false,
+            symlink_target: None,
+            quota_root_ino: None,
+            alloc_map,
+        }
+    };
+
+    // 1. ZulufsClient::close flush-error pending-trim fallback (lib.rs).
+    let ino1 = InodeId::new(HomeShardId(0), 2901).unwrap();
+    let attr1 = make_attr(
+        ino1,
+        4096,
+        zulufs_common::ChunkAllocMap::Dense { chunk_count: 0 },
+    );
+    client
+        .session()
+        .upsert_inode_state(zulufs_client::LocalInodeState {
+            attr: attr1.clone(),
+            truncate_fence: zulufs_common::InodeTruncateFence::default(),
+            write_mode: WriteBufferMode::ExclusiveBuffered {
+                holder_session: client.session().session_id(),
+            },
+            buffered_small: Some(vec![0xAB; 4096]),
+            persisted_size: 0,
+            dirty_size_reported: false,
+            open_handles: 1,
+            writer_handles: 1,
+        });
+    let fh1 = zulufs_client::FileHandle {
+        inode_id: ino1,
+        handle_id: 1,
+        writable: true,
+        write_mode: WriteBufferMode::ExclusiveBuffered {
+            holder_session: client.session().session_id(),
+        },
+        open_data_generation: 1,
+        open_writer_count: 1,
+        open_coherence_epoch: 0,
+        open_attr: attr1,
+        open_fence: zulufs_common::InodeTruncateFence::default(),
+    };
+    assert_eq!(
+        client.close(&fh1).await.unwrap_err().posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(mock.pending_trim_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.legacy_close_none_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(*mock.last_close_ino.lock(), Some(ino1));
+
+    // 2. ZulufsClient::close QuotaExceeded(final_size) pending-trim fallback (lib.rs).
+    let ino2 = InodeId::new(HomeShardId(0), 2902).unwrap();
+    let attr2 = make_attr(
+        ino2,
+        8192,
+        zulufs_common::ChunkAllocMap::Dense { chunk_count: 1 },
+    );
+    client
+        .session()
+        .upsert_inode_state(zulufs_client::LocalInodeState {
+            attr: attr2.clone(),
+            truncate_fence: zulufs_common::InodeTruncateFence::default(),
+            write_mode: WriteBufferMode::DirectUnbuffered,
+            buffered_small: None,
+            persisted_size: 8192,
+            dirty_size_reported: false,
+            open_handles: 1,
+            writer_handles: 1,
+        });
+    let fh2 = zulufs_client::FileHandle {
+        inode_id: ino2,
+        handle_id: 2,
+        writable: true,
+        write_mode: WriteBufferMode::DirectUnbuffered,
+        open_data_generation: 1,
+        open_writer_count: 1,
+        open_coherence_epoch: 0,
+        open_attr: attr2,
+        open_fence: zulufs_common::InodeTruncateFence::default(),
+    };
+    mock.fail_close_with_edquot.store(true, Ordering::SeqCst);
+    assert_eq!(
+        client.close(&fh2).await.unwrap_err().posix_error_kind(),
+        PosixErrorKind::Edquot
+    );
+    assert_eq!(mock.pending_trim_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.legacy_close_none_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(*mock.last_close_ino.lock(), Some(ino2));
+
+    // 3a. SessionAgent::reconcile_pending_closes with pending_trim = true:
+    //     transient error on fallback NsCloseFile keeps entry queued with pending_trim = false,
+    //     and next reconcile pass drains it directly via NsCloseFile without retrying V2 op-code.
+    let ino3 = InodeId::new(HomeShardId(0), 2903).unwrap();
+    client
+        .session()
+        .enqueue_pending_close_async(
+            CloseFileReq {
+                inode_id: ino3,
+                session_id: client.session().session_id(),
+                handle_id: 3,
+                write: true,
+                final_size: None,
+                observed_truncate_seq: 0,
+            },
+            true,
+        )
+        .await;
+    mock.fail_next_fallback_transient
+        .store(true, Ordering::SeqCst);
+    client
+        .session()
+        .drain_pending_closes(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        !mock.fail_next_fallback_transient.load(Ordering::SeqCst),
+        "expected injected transient fallback error to fire once"
+    );
+    assert_eq!(
+        mock.pending_trim_calls.load(Ordering::SeqCst),
+        3,
+        "after fallback transient error, retry should go straight to NsCloseFile"
+    );
+    assert_eq!(mock.legacy_close_none_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(*mock.last_close_ino.lock(), Some(ino3));
+
+    // 3b. SessionAgent::reconcile_pending_closes with pending_trim = false hitting QuotaExceeded
+    //     and legacy "unsupported MetaServer RPC op_code ..." error.
+    let ino4 = InodeId::new(HomeShardId(0), 2904).unwrap();
+    mock.use_unsupported_msg.store(true, Ordering::SeqCst);
+    client
+        .session()
+        .enqueue_pending_close_async(
+            CloseFileReq {
+                inode_id: ino4,
+                session_id: client.session().session_id(),
+                handle_id: 4,
+                write: true,
+                final_size: Some(4096),
+                observed_truncate_seq: 0,
+            },
+            false,
+        )
+        .await;
+    client
+        .session()
+        .drain_pending_closes(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(mock.pending_trim_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(mock.legacy_close_none_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(*mock.last_close_ino.lock(), Some(ino4));
+
+    // 4. CheckpointWriter::abort pending-trim fallback (ckpt_writer.rs).
+    let ino5 = InodeId::new(HomeShardId(0), 2905).unwrap();
+    let ckpt = client
+        .create_checkpoint_writer(InodeId::ROOT, ".ckpt.tmp", 0o644, Some(64 * 1024 * 1024), 1)
+        .await
+        .unwrap();
+    ckpt.abort().await.unwrap();
+    assert_eq!(mock.pending_trim_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(mock.legacy_close_none_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(client.session().pending_close_count(), 0);
+    assert_eq!(*mock.last_close_ino.lock(), Some(ino5));
+
+    client.shutdown();
+    mock_tcp.shutdown();
+}

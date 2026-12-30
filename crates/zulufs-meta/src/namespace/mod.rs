@@ -5021,23 +5021,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     // M5 Multi-Raft Sharding, Freeze-Ship-Switch, Outbox, Quota, Trash & Fsck
     // =========================================================================
 
-    pub(crate) async fn call_remote_shard<
-        Req: serde::Serialize,
-        Resp: serde::de::DeserializeOwned,
-    >(
-        &self,
+    async fn call_remote_shard_with<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        placement: &PlacementService,
+        transport: &Arc<DualModeTransport>,
+        node_secret: [u8; 32],
         target_shard: zulufs_common::HomeShardId,
         op: RpcOpCode,
         mutating: bool,
         req: &Req,
     ) -> zulufs_common::Result<Resp> {
-        let mut routes = self
-            .placement
+        let mut routes = placement
             .resolve_shard_routes(Some(target_shard), false)
             .await;
         if !routes.contains_key(&target_shard) {
-            routes = self
-                .placement
+            routes = placement
                 .resolve_shard_routes(Some(target_shard), true)
                 .await;
         }
@@ -5062,8 +5059,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         let mut leader_hint: Option<EndpointAddr> = None;
         for attempt in 0..4u8 {
             if attempt == 1 && matches!(last_err, ZulufsError::TransportClosed(_)) {
-                let refreshed = self
-                    .placement
+                let refreshed = placement
                     .resolve_shard_routes(Some(target_shard), true)
                     .await;
                 if let Some(fresh_eps) = refreshed.get(&target_shard)
@@ -5088,7 +5084,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let req_ts_ms = zulufs_common::current_wall_ms();
                     let sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
                         zulufs_common::ControlAuthRole::ClusterNode,
-                        &self.node_secret,
+                        &node_secret,
                         op as u16,
                         req_ts_ms,
                         req_nonce,
@@ -5105,20 +5101,20 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let hdr = WireFrameHeader::new(
                     op as u16,
                     frame_flags,
-                    self.transport.tcp().next_request_id(),
+                    transport.tcp().next_request_id(),
                     ChainEpoch(0),
                     ChunkVersion::ZERO,
                     frame_payload.len() as u32,
                     0,
                 )
                 .with_target_shard(target_shard);
-                match self.transport.call_rpc(&ep, hdr, frame_payload).await {
+                match transport.call_rpc(&ep, hdr, frame_payload).await {
                     Ok(bytes) => {
                         return if let Some(req_nonce) = req_nonce_opt {
                             let (_responder_id, inner) =
                                 zulufs_common::open_authenticated_admin_response(
                                     &bytes,
-                                    &self.node_secret,
+                                    &node_secret,
                                     zulufs_common::ControlAuthRole::ClusterNode,
                                     op as u16,
                                     &req_nonce,
@@ -5161,6 +5157,28 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
         }
         Err(last_err)
+    }
+
+    pub(crate) async fn call_remote_shard<
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    >(
+        &self,
+        target_shard: zulufs_common::HomeShardId,
+        op: RpcOpCode,
+        mutating: bool,
+        req: &Req,
+    ) -> zulufs_common::Result<Resp> {
+        Self::call_remote_shard_with(
+            &self.placement,
+            &self.transport,
+            self.node_secret,
+            target_shard,
+            op,
+            mutating,
+            req,
+        )
+        .await
     }
 
     async fn fetch_dir_meta_any_shard(&self, dir_ino: InodeId) -> zulufs_common::Result<DirMeta> {
@@ -8138,6 +8156,31 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         (per_shard_page_limit, max_scan_pages)
     }
 
+    const MAX_QUOTA_TRASH_SCAN_DURATION: Duration = Duration::from_secs(2);
+    const INITIAL_QUOTA_TRASH_FANOUT_BUDGET: Duration = Duration::from_millis(1_250);
+    const REMOTE_QUOTA_TRASH_RPC_TIMEOUT: Duration = Duration::from_millis(750);
+    const MAX_CONCURRENT_QUOTA_TRASH_FETCHES: usize = 32;
+
+    async fn list_remote_quota_trash_bounded(
+        &self,
+        shard: zulufs_common::HomeShardId,
+        lreq: &zulufs_common::ListQuotaTrashReq,
+        timeout: Duration,
+    ) -> zulufs_common::Result<zulufs_common::ListQuotaTrashResp> {
+        match tokio::time::timeout(
+            timeout,
+            self.call_remote_shard(shard, RpcOpCode::NsListQuotaTrash, false, lreq),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(ZulufsError::TransportClosed(format!(
+                "NsListQuotaTrash to shard {shard:?} timed out after {} ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+
     fn is_shard_unreachable_err(err: &ZulufsError) -> bool {
         matches!(
             err,
@@ -8180,8 +8223,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             if unreachable_shards.contains(&remote_shard) {
                 return InodeQuotaMeta::TransientErr;
             }
-            match self.fetch_remote_inode_quota_usage(ino).await {
-                Ok(usage) => {
+            match tokio::time::timeout(
+                Self::REMOTE_QUOTA_TRASH_RPC_TIMEOUT,
+                self.fetch_remote_inode_quota_usage(ino),
+            )
+            .await
+            {
+                Ok(Ok(usage)) => {
                     if usage.quota_root_ino != Some(qroot) {
                         InodeQuotaMeta::GoneOrOtherQuota
                     } else {
@@ -8193,15 +8241,19 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                     }
                 }
-                Err(ZulufsError::EntryNotFound(ref msg))
+                Ok(Err(ZulufsError::EntryNotFound(ref msg)))
                     if !Self::is_shard_routing_not_found(msg) =>
                 {
                     InodeQuotaMeta::GoneOrOtherQuota
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     if Self::is_shard_unreachable_err(&err) {
                         unreachable_shards.insert(remote_shard);
                     }
+                    InodeQuotaMeta::TransientErr
+                }
+                Err(_) => {
+                    unreachable_shards.insert(remote_shard);
                     InodeQuotaMeta::TransientErr
                 }
             }
@@ -8404,7 +8456,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let res = if shard == self_shard {
                         self.list_quota_trash(lreq).await
                     } else {
-                        self.call_remote_shard(shard, RpcOpCode::NsListQuotaTrash, false, &lreq)
+                        let timeout = max_verify_duration
+                            .saturating_sub(scan_start.elapsed())
+                            .max(Duration::from_millis(1))
+                            .min(Self::REMOTE_QUOTA_TRASH_RPC_TIMEOUT);
+                        self.list_remote_quota_trash_bounded(shard, &lreq, timeout)
                             .await
                     };
                     let resp = match res {
@@ -8747,7 +8803,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 let res = if shard == self_shard {
                     self.list_quota_trash(lreq).await
                 } else {
-                    self.call_remote_shard(shard, RpcOpCode::NsListQuotaTrash, false, &lreq)
+                    let timeout = max_verify_duration
+                        .saturating_sub(scan_start.elapsed())
+                        .max(Duration::from_millis(1))
+                        .min(Self::REMOTE_QUOTA_TRASH_RPC_TIMEOUT);
+                    self.list_remote_quota_trash_bounded(shard, &lreq, timeout)
                         .await
                 };
                 let resp = match res {
@@ -8920,8 +8980,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         all_shards.sort_by_key(|s| s.0);
         all_shards.dedup();
 
-        const MAX_QUOTA_TRASH_SCAN_DURATION: Duration = Duration::from_secs(2);
-        let max_verify_duration = MAX_QUOTA_TRASH_SCAN_DURATION.saturating_mul(2);
+        let max_verify_duration = Self::MAX_QUOTA_TRASH_SCAN_DURATION.saturating_mul(2);
         let max_scan_items = self
             .quota_trash_scan_item_budget
             .load(Ordering::Relaxed)
@@ -9128,7 +9187,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .collect();
         if !in_flight.is_empty() {
             let pre_scan_start = Instant::now();
-            let pre_scan_deadline = MAX_QUOTA_TRASH_SCAN_DURATION;
+            let pre_scan_deadline = Self::MAX_QUOTA_TRASH_SCAN_DURATION;
             in_flight.sort_unstable();
             let mut budget_deferred_in_flight = false;
             for (_, _, ino) in in_flight {
@@ -9383,7 +9442,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 break;
             }
             if scanned_items >= max_scan_items
-                || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                || scan_start.elapsed() >= Self::MAX_QUOTA_TRASH_SCAN_DURATION
             {
                 if scanned_items > 0 || any_unblocked_verify_progress {
                     save_checkpoint(&streams, &pending_hardlinks, true);
@@ -9415,75 +9474,64 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     break plan;
                 }
                 if scanned_items >= max_scan_items
-                    || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
+                    || scan_start.elapsed() >= Self::MAX_QUOTA_TRASH_SCAN_DURATION
                 {
                     budget_hit = true;
                     break plan;
                 }
                 // Refill any non-exhausted shard stream whose local page buffer is empty,
                 // scaling page limits with shard count so >128-shard clusters never starve and
-                // total prefetched RAM stays bounded.
-                for st in &mut streams {
+                // total prefetched RAM stays bounded. Fetch local KV first and fan out remote
+                // shards concurrently with per-call timeouts so one slow group never stalls the
+                // entire initial scan past the 2s budget (`PRRT_kwDOWc4Yj87KoOWC`).
+                let mut local_refill_idx: Option<usize> = None;
+                let mut remote_refill_indices: Vec<usize> = Vec::new();
+                for (idx, st) in streams.iter_mut().enumerate() {
                     if st.buf.is_empty() && !st.exhausted {
                         if st.shard != self_shard && unreachable_shards.contains(&st.shard) {
                             st.exhausted = true;
                             st.failed = true;
                             continue;
                         }
-                        if fetched_pages >= max_scan_pages
-                            || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
-                        {
-                            budget_hit = true;
-                            break;
-                        }
-                        let req_limit = if initial_fill_done {
-                            per_shard_page_limit
-                                .min(max_scan_items.saturating_sub(scanned_items).max(1))
+                        if st.shard == self_shard {
+                            local_refill_idx = Some(idx);
                         } else {
-                            per_shard_page_limit
-                        };
+                            remote_refill_indices.push(idx);
+                        }
+                    }
+                }
+                let req_limit = if initial_fill_done {
+                    per_shard_page_limit.min(max_scan_items.saturating_sub(scanned_items).max(1))
+                } else {
+                    per_shard_page_limit
+                };
+                if let Some(idx) = local_refill_idx {
+                    let st = &mut streams[idx];
+                    if fetched_pages >= max_scan_pages
+                        || scan_start.elapsed() >= Self::MAX_QUOTA_TRASH_SCAN_DURATION
+                    {
+                        budget_hit = true;
+                    } else {
                         let lreq = zulufs_common::ListQuotaTrashReq {
                             quota_root_ino: qroot,
                             limit: req_limit,
                             after: st.cursor,
                         };
                         let mut page_opt = None;
-                        let mut last_unreachable = false;
                         for try_idx in 0..2u8 {
-                            if fetched_pages >= max_scan_pages
-                                || scan_start.elapsed() >= MAX_QUOTA_TRASH_SCAN_DURATION
-                            {
-                                budget_hit = true;
-                                break;
-                            }
                             if try_idx > 0 {
+                                if fetched_pages >= max_scan_pages
+                                    || scan_start.elapsed() >= Self::MAX_QUOTA_TRASH_SCAN_DURATION
+                                {
+                                    break;
+                                }
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
                             fetched_pages += 1;
-                            let res = if st.shard == self_shard {
-                                self.list_quota_trash(lreq).await
-                            } else {
-                                self.call_remote_shard(
-                                    st.shard,
-                                    RpcOpCode::NsListQuotaTrash,
-                                    false,
-                                    &lreq,
-                                )
-                                .await
-                            };
-                            match res {
-                                Ok(resp) => {
-                                    page_opt = Some(resp.items);
-                                    break;
-                                }
-                                Err(ref err) => {
-                                    last_unreachable = st.shard != self_shard
-                                        && Self::is_shard_unreachable_err(err);
-                                }
+                            if let Ok(resp) = self.list_quota_trash(lreq).await {
+                                page_opt = Some(resp.items);
+                                break;
                             }
-                        }
-                        if budget_hit {
-                            break;
                         }
                         match page_opt {
                             Some(items) => {
@@ -9499,12 +9547,205 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 }
                             }
                             None => {
-                                if last_unreachable {
-                                    unreachable_shards.insert(st.shard);
-                                }
                                 st.exhausted = true;
                                 st.failed = true;
                             }
+                        }
+                    }
+                }
+                if !budget_hit && !remote_refill_indices.is_empty() {
+                    let refill_deadline = scan_start
+                        + if initial_fill_done {
+                            Self::MAX_QUOTA_TRASH_SCAN_DURATION
+                        } else {
+                            Self::INITIAL_QUOTA_TRASH_FANOUT_BUDGET
+                        };
+                    let mut join_set: tokio::task::JoinSet<(
+                        usize,
+                        bool,
+                        Option<Vec<zulufs_common::QuotaTrashSummary>>,
+                        bool,
+                    )> = tokio::task::JoinSet::new();
+                    let mut spawned_indices: HashSet<usize> = HashSet::new();
+                    let mut next_remote = 0usize;
+                    let mut stopped_by_deadline = false;
+                    let mut stopped_by_pages = false;
+
+                    loop {
+                        while join_set.len() < Self::MAX_CONCURRENT_QUOTA_TRASH_FETCHES
+                            && next_remote < remote_refill_indices.len()
+                        {
+                            if Instant::now() >= refill_deadline {
+                                stopped_by_deadline = true;
+                                break;
+                            }
+                            if fetched_pages >= max_scan_pages {
+                                stopped_by_pages = true;
+                                break;
+                            }
+                            let idx = remote_refill_indices[next_remote];
+                            next_remote += 1;
+                            let remaining_unstarted =
+                                remote_refill_indices.len().saturating_sub(next_remote);
+                            fetched_pages += 1;
+                            let allow_retry = fetched_pages + remaining_unstarted < max_scan_pages;
+                            if allow_retry {
+                                fetched_pages += 1;
+                            }
+                            let shard = streams[idx].shard;
+                            let lreq = zulufs_common::ListQuotaTrashReq {
+                                quota_root_ino: qroot,
+                                limit: req_limit,
+                                after: streams[idx].cursor,
+                            };
+                            let placement = Arc::clone(&self.placement);
+                            let transport = Arc::clone(&self.transport);
+                            let node_secret = self.node_secret;
+                            spawned_indices.insert(idx);
+                            join_set.spawn(async move {
+                                let max_tries = if allow_retry { 2u8 } else { 1u8 };
+                                let mut used_retry = false;
+                                let mut page_opt = None;
+                                let mut last_unreachable = false;
+                                for try_idx in 0..max_tries {
+                                    let rem =
+                                        refill_deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        if try_idx == 0 {
+                                            last_unreachable = true;
+                                        }
+                                        break;
+                                    }
+                                    if try_idx > 0 {
+                                        if rem <= Duration::from_millis(5) {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        used_retry = true;
+                                    }
+                                    let attempt_timeout = refill_deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Self::REMOTE_QUOTA_TRASH_RPC_TIMEOUT);
+                                    if attempt_timeout.is_zero() {
+                                        if try_idx == 0 {
+                                            last_unreachable = true;
+                                        }
+                                        break;
+                                    }
+                                    match tokio::time::timeout(
+                                        attempt_timeout,
+                                        Self::call_remote_shard_with::<
+                                            _,
+                                            zulufs_common::ListQuotaTrashResp,
+                                        >(
+                                            &placement,
+                                            &transport,
+                                            node_secret,
+                                            shard,
+                                            RpcOpCode::NsListQuotaTrash,
+                                            false,
+                                            &lreq,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(resp)) => {
+                                            page_opt = Some(resp.items);
+                                            break;
+                                        }
+                                        Ok(Err(ref err)) => {
+                                            last_unreachable = Self::is_shard_unreachable_err(err);
+                                        }
+                                        Err(_) => {
+                                            last_unreachable = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                (idx, allow_retry && !used_retry, page_opt, last_unreachable)
+                            });
+                        }
+
+                        if join_set.is_empty() {
+                            break;
+                        }
+                        if let Some(joined) = join_set.join_next().await
+                            && let Ok((idx, refund_retry, page_opt, last_unreachable)) = joined
+                        {
+                            spawned_indices.remove(&idx);
+                            if refund_retry {
+                                fetched_pages = fetched_pages.saturating_sub(1);
+                            }
+                            let st = &mut streams[idx];
+                            match page_opt {
+                                Some(items) => {
+                                    if let Some(last) = items.last() {
+                                        st.cursor = Some((last.expires_at_ms, last.op_id));
+                                    }
+                                    if items.len() < req_limit {
+                                        st.exhausted = true;
+                                    }
+                                    st.buf.extend(items);
+                                    if st.buf.is_empty() {
+                                        st.exhausted = true;
+                                    }
+                                }
+                                None => {
+                                    if last_unreachable {
+                                        unreachable_shards.insert(st.shard);
+                                    }
+                                    st.exhausted = true;
+                                    st.failed = true;
+                                }
+                            }
+                        }
+                        if stopped_by_deadline || stopped_by_pages {
+                            while let Some(joined) = join_set.join_next().await {
+                                if let Ok((idx, refund_retry, page_opt, last_unreachable)) = joined
+                                {
+                                    spawned_indices.remove(&idx);
+                                    if refund_retry {
+                                        fetched_pages = fetched_pages.saturating_sub(1);
+                                    }
+                                    let st = &mut streams[idx];
+                                    match page_opt {
+                                        Some(items) => {
+                                            if let Some(last) = items.last() {
+                                                st.cursor = Some((last.expires_at_ms, last.op_id));
+                                            }
+                                            if items.len() < req_limit {
+                                                st.exhausted = true;
+                                            }
+                                            st.buf.extend(items);
+                                            if st.buf.is_empty() {
+                                                st.exhausted = true;
+                                            }
+                                        }
+                                        None => {
+                                            if last_unreachable {
+                                                unreachable_shards.insert(st.shard);
+                                            }
+                                            st.exhausted = true;
+                                            st.failed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    for idx in spawned_indices {
+                        streams[idx].exhausted = true;
+                        streams[idx].failed = true;
+                    }
+                    if next_remote < remote_refill_indices.len() {
+                        if !initial_fill_done && stopped_by_deadline && !stopped_by_pages {
+                            for &idx in &remote_refill_indices[next_remote..] {
+                                streams[idx].exhausted = true;
+                                streams[idx].failed = true;
+                            }
+                        } else {
+                            budget_hit = true;
                         }
                     }
                 }

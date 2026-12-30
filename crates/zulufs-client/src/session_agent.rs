@@ -470,6 +470,20 @@ impl SessionAgent {
         )
     }
 
+    /// Returns `true` when `err` indicates a legacy MetaServer does not implement a newer RPC
+    /// op-code (`UnsupportedOperation` or `MetaRpcHandler::handle_rpc`'s legacy `InvalidArgument`
+    /// unknown/unsupported op-code errors).
+    pub(crate) fn is_unsupported_meta_opcode_error(err: &ZulufsError) -> bool {
+        match err {
+            ZulufsError::UnsupportedOperation(_) => true,
+            ZulufsError::InvalidArgument(msg) => {
+                msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code")
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` when a `CloseFile` error is terminal (retrying cannot make further progress).
     pub fn is_terminal_close_error(err: &ZulufsError) -> bool {
         match err {
@@ -533,22 +547,28 @@ impl SessionAgent {
                             &pc.req,
                         )
                         .await;
-                    if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
-                        self.router
+                    if r.as_ref()
+                        .is_err_and(Self::is_unsupported_meta_opcode_error)
+                    {
+                        let fb = self
+                            .router
                             .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
-                            .await
+                            .await;
+                        (fb, false)
                     } else {
-                        r
+                        (r, true)
                     }
                 } else {
-                    self.router
+                    let r = self
+                        .router
                         .call_meta_shard::<_, ()>(shard, RpcOpCode::NsCloseFile, true, &pc.req)
-                        .await
+                        .await;
+                    (r, false)
                 }
             };
-            let res: Result<()> =
+            let (res, used_pending_trim): (Result<()>, bool) =
                 match tokio::time::timeout(PENDING_CLOSE_RPC_TIMEOUT, rpc_fut).await {
-                    Ok(r) => r,
+                    Ok(pair) => pair,
                     Err(_) => break,
                 };
             let matches_entry = |item: &PendingClose| {
@@ -577,7 +597,9 @@ impl SessionAgent {
                                 &pending_trim_req,
                             )
                             .await;
-                        if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                        if r.as_ref()
+                            .is_err_and(Self::is_unsupported_meta_opcode_error)
+                        {
                             let r2 = self
                                 .router
                                 .call_meta_shard::<_, ()>(
@@ -595,12 +617,12 @@ impl SessionAgent {
                     match tokio::time::timeout(PENDING_CLOSE_RPC_TIMEOUT, fb_fut).await {
                         Ok((Ok(()), _)) => true,
                         Ok((Err(ref fb_err), _)) if Self::is_terminal_close_error(fb_err) => true,
-                        Ok((Err(_), used_pending_trim)) => {
+                        Ok((Err(_), fb_used_pending_trim)) => {
                             let mut q = self.pending_closes.lock();
                             if let Some(item) = q.get_mut(&key)
                                 && matches_entry(item)
                             {
-                                item.pending_trim = used_pending_trim;
+                                item.pending_trim = fb_used_pending_trim;
                                 item.req.final_size = None;
                             }
                             break;
@@ -618,7 +640,17 @@ impl SessionAgent {
                     }
                 }
                 Err(ref err) if Self::is_terminal_close_error(err) => true,
-                Err(_) => break,
+                Err(_) => {
+                    if pc.pending_trim && !used_pending_trim {
+                        let mut q = self.pending_closes.lock();
+                        if let Some(item) = q.get_mut(&key)
+                            && matches_entry(item)
+                        {
+                            item.pending_trim = false;
+                        }
+                    }
+                    break;
+                }
             };
             if should_remove {
                 let mut q = self.pending_closes.lock();
@@ -759,23 +791,7 @@ impl SessionAgent {
             .await
         {
             Ok(v2) => (v2, true),
-            Err(ZulufsError::UnsupportedOperation(_)) => {
-                let legacy: SessionHeartbeatResp = self
-                    .router
-                    .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)
-                    .await?;
-                (
-                    SessionHeartbeatV2Resp {
-                        heartbeat_seq: legacy.heartbeat_seq,
-                        fenced_inodes: Vec::new(),
-                    },
-                    false,
-                )
-            }
-            Err(ZulufsError::InvalidArgument(ref msg))
-                if msg.contains("unknown op_code")
-                    || msg.contains("unsupported MetaServer RPC op_code") =>
-            {
+            Err(ref e) if Self::is_unsupported_meta_opcode_error(e) => {
                 let legacy: SessionHeartbeatResp = self
                     .router
                     .call_meta_shard(shard, RpcOpCode::NsSessionHeartbeat, false, &req)

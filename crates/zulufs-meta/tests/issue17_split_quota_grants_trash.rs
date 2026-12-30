@@ -36044,3 +36044,295 @@ async fn cycle28_reserve_chunks_v1_requires_full_chunk_and_v2_exposes_paid_byte_
 
     srv.shutdown().await;
 }
+
+/// Regression test for Cycle 29 (`PRRT_kwDOWc4Yj87KoOWC`):
+/// A slow remote shard answering `NsListQuotaTrash` beyond the 2s scan duration must NOT stall
+/// initial stream fill or cause `Exhausted` / infinite `EDQUOT` when healthy local Trash Entries
+/// can satisfy the deficit, and after the slow shard recovers its un-evicted Trash Entry must
+/// still be evictable without skipping its cursor.
+#[tokio::test]
+async fn cycle29_slow_remote_shard_trash_list_does_not_block_healthy_local_eviction() {
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use zulufs_common::{PlacementRegisterShardReq, RpcOpCode, TruncateReq};
+    use zulufs_transport::{EndpointAddr, RpcContext, RpcHandler, TcpTransport};
+
+    struct SlowListQuotaTrashProxy {
+        fwd_tcp: Arc<TcpTransport>,
+        real_ep: EndpointAddr,
+        delay_ms: AtomicU64,
+        delayed_calls: AtomicUsize,
+        fast_calls: AtomicUsize,
+    }
+    impl RpcHandler for SlowListQuotaTrashProxy {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            payload: Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if ctx.header.op_code == RpcOpCode::NsListQuotaTrash as u16 {
+                    let d = self.delay_ms.load(Ordering::SeqCst);
+                    if d > 0 {
+                        self.delayed_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(d)).await;
+                    } else {
+                        self.fast_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                self.fwd_tcp
+                    .call_rpc_frame(&self.real_ep, ctx.header, payload, Duration::from_secs(5))
+                    .await
+            })
+        }
+    }
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 60_000).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+
+    let proxy_tcp = Arc::new(TcpTransport::new());
+    let proxy = Arc::new(SlowListQuotaTrashProxy {
+        fwd_tcp: Arc::clone(&proxy_tcp),
+        real_ep: srv.endpoint().clone(),
+        delay_ms: AtomicU64::new(0),
+        delayed_calls: AtomicUsize::new(0),
+        fast_calls: AtomicUsize::new(0),
+    });
+    let proxy_ep = proxy_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::clone(&proxy) as _, None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![proxy_ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let q_slow = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c29_qslow".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.pre_shard_dir(PreShardDirReq {
+        dir_ino: q_slow,
+        shard_ids: vec![HomeShardId(0), HomeShardId(1)],
+    })
+    .await
+    .unwrap();
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_slow,
+        max_bytes: 100_000,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let _ = s0.run_outbox_delivery_pass().await.unwrap();
+
+    // 1. Put a 60,000 B Trash Entry on healthy local Shard 0.
+    let f0_name = find_name_for_half("c29_s0_trash", false, 0);
+    let f0 = s0
+        .create(CreateReq {
+            parent: q_slow,
+            name: f0_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2901,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: f0.inode_id,
+        session_id: 2901,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f0.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s0.truncate(TruncateReq {
+        inode_id: f0.inode_id,
+        new_size: 60_000,
+    })
+    .await
+    .unwrap();
+    s0.unlink(UnlinkReq {
+        parent: q_slow,
+        name: f0_name,
+    })
+    .await
+    .unwrap();
+
+    // 2. Put a 40,000 B Trash Entry on remote Shard 1.
+    let f1_name = find_name_for_half("c29_s1_trash", true, 0);
+    let f1 = s1
+        .create(CreateReq {
+            parent: q_slow,
+            name: f1_name.clone(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2902,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s1.close_file(CloseFileReq {
+        inode_id: f1.inode_id,
+        session_id: 2902,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: f1.truncate_seq,
+    })
+    .await
+    .unwrap();
+    s1.truncate(TruncateReq {
+        inode_id: f1.inode_id,
+        new_size: 40_000,
+    })
+    .await
+    .unwrap();
+    s1.unlink(UnlinkReq {
+        parent: q_slow,
+        name: f1_name,
+    })
+    .await
+    .unwrap();
+
+    // 3. Create two small trigger files on Shard 0 before slowing Shard 1.
+    let t1_name = find_name_for_half("c29_trig1", false, 0);
+    let t1 = s0
+        .create(CreateReq {
+            parent: q_slow,
+            name: t1_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2903,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: t1.inode_id,
+        session_id: 2903,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: t1.truncate_seq,
+    })
+    .await
+    .unwrap();
+    let t2_name = find_name_for_half("c29_trig2", false, 1);
+    let t2 = s0
+        .create(CreateReq {
+            parent: q_slow,
+            name: t2_name,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            session_id: 2904,
+            handle_id: 1,
+            callback_endpoint: None,
+            expected_size: None,
+            alloc_view_id: 1,
+        })
+        .await
+        .unwrap()
+        .attr;
+    s0.close_file(CloseFileReq {
+        inode_id: t2.inode_id,
+        session_id: 2904,
+        handle_id: 1,
+        write: true,
+        final_size: None,
+        observed_truncate_seq: t2.truncate_seq,
+    })
+    .await
+    .unwrap();
+
+    // 4. Slow Shard 1 NsListQuotaTrash beyond the 2s scan budget (3,000 ms).
+    //    Local Shard 0 eviction must still succeed quickly without EDQUOT.
+    proxy.delay_ms.store(3_000, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    s0.truncate(TruncateReq {
+        inode_id: t1.inode_id,
+        new_size: 50_000,
+    })
+    .await
+    .expect("slow remote Shard 1 NsListQuotaTrash must not block healthy local eviction");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(2_500),
+        "expected bounded initial fan-out < 2,500 ms, took {elapsed:?}"
+    );
+    assert!(
+        proxy.delayed_calls.load(Ordering::SeqCst) >= 1,
+        "expected at least one delayed NsListQuotaTrash call to Shard 1"
+    );
+    let s0_trash = s0.list_trash().await.unwrap().items;
+    assert!(
+        !s0_trash.iter().any(|t| t.inode_id == f0.inode_id),
+        "healthy local Shard 0 trash entry f0 must be evicted"
+    );
+    let s1_trash_before = s1.list_trash().await.unwrap().items;
+    assert!(
+        s1_trash_before.iter().any(|t| t.inode_id == f1.inode_id),
+        "Shard 1 trash entry f1 should still be retained until Shard 1 recovers"
+    );
+
+    // 5. Once Shard 1 recovers, a further 45,000 B allocation must evict f1 cleanly.
+    proxy.delay_ms.store(0, Ordering::SeqCst);
+    s0.truncate(TruncateReq {
+        inode_id: t2.inode_id,
+        new_size: 45_000,
+    })
+    .await
+    .expect("after Shard 1 recovers, f1 trash entry must be evicted");
+    assert!(
+        proxy.fast_calls.load(Ordering::SeqCst) >= 1,
+        "expected recovery NsListQuotaTrash call to Shard 1"
+    );
+    let s1_trash_after = s1.list_trash().await.unwrap().items;
+    assert!(
+        !s1_trash_after.iter().any(|t| t.inode_id == f1.inode_id),
+        "Shard 1 trash entry f1 must be evicted once Shard 1 recovers"
+    );
+    let q_final = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: q_slow })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(q_final.used_bytes, 95_000);
+
+    proxy_tcp.shutdown();
+    srv.shutdown().await;
+}

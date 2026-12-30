@@ -297,13 +297,7 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
             .await
         {
             Ok(resp) => return Ok(resp),
-            Err(ZulufsError::UnsupportedOperation(_)) => true,
-            Err(ZulufsError::InvalidArgument(ref msg))
-                if msg.contains("unknown op_code")
-                    || msg.contains("unsupported MetaServer RPC op_code") =>
-            {
-                true
-            }
+            Err(ref e) if SessionAgent::is_unsupported_meta_opcode_error(e) => true,
             Err(e) => return Err(e),
         };
         debug_assert!(needs_legacy_fallback);

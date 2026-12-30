@@ -700,7 +700,10 @@ impl CheckpointWriter {
                         &close_req,
                     )
                     .await;
-                if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
+                if res
+                    .as_ref()
+                    .is_err_and(SessionAgent::is_unsupported_meta_opcode_error)
+                {
                     let fb = self
                         .router
                         .call_meta_shard::<_, ()>(

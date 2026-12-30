@@ -965,7 +965,10 @@ impl ZulufsClient {
                                     &close_req,
                                 )
                                 .await;
-                            if matches!(res, Err(ZulufsError::UnsupportedOperation(_))) {
+                            if res
+                                .as_ref()
+                                .is_err_and(SessionAgent::is_unsupported_meta_opcode_error)
+                            {
                                 let fb = self
                                     .router
                                     .call_meta_shard::<_, ()>(
@@ -1040,7 +1043,9 @@ impl ZulufsClient {
                                 &pending_trim_req,
                             )
                             .await;
-                        if matches!(r, Err(ZulufsError::UnsupportedOperation(_))) {
+                        if r.as_ref()
+                            .is_err_and(SessionAgent::is_unsupported_meta_opcode_error)
+                        {
                             let r2 = self
                                 .router
                                 .call_meta_shard::<_, ()>(
