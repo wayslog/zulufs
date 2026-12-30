@@ -207,6 +207,7 @@ impl From<CrossShardOutboxOpV1> for CrossShardOutboxOp {
                 src_parent: None,
                 observed_parent_gen: None,
                 lock_intent_id: None,
+                dir_lock_expires_at_ms: None,
             },
             CrossShardOutboxOpV1::UpdateDirPartitionTable {
                 dir_ino,
@@ -417,6 +418,7 @@ impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
                 src_parent,
                 src_name,
                 expected_inode,
+                dir_lock_expires_at_ms: None,
             },
             CrossShardRenameActionV1::InsertLink {
                 dst_parent,
@@ -457,6 +459,7 @@ impl From<CrossShardRenameActionV1> for CrossShardRenameAction {
                 src_name,
                 expected_inode,
                 caller_uid,
+                dir_lock_expires_at_ms: None,
             },
             CrossShardRenameActionV1::AuthorizeSrcChecked {
                 intent_id,

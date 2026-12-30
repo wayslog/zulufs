@@ -693,4 +693,11 @@ pub enum NamespaceCmd {
         intent_id: u64,
         dst_partition_shard: HomeShardId,
     },
+    /// Atomically extends an existing `RenameIntentRecord` (`b"M/{intent_id}"`) without ever
+    /// resurrecting a cleared intent.
+    RenewRenameIntent {
+        intent_id: u64,
+        new_expires_at_ms: u64,
+        locked_dirs: Option<Vec<InodeId>>,
+    },
 }

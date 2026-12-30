@@ -1612,6 +1612,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             src_parent,
             src_name,
             expected_inode,
+            dir_lock_expires_at_ms,
         } => {
             apply_remove_src(
                 fsm,
@@ -1622,6 +1623,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 src_parent,
                 src_name,
                 expected_inode,
+                dir_lock_expires_at_ms,
                 None,
                 ts_ms,
                 now_ns,
@@ -1634,6 +1636,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             src_name,
             expected_inode,
             caller_uid,
+            dir_lock_expires_at_ms,
         } => {
             apply_remove_src(
                 fsm,
@@ -1644,6 +1647,7 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
                 src_parent,
                 src_name,
                 expected_inode,
+                dir_lock_expires_at_ms,
                 Some((caller_uid, remote_target_uid)),
                 ts_ms,
                 now_ns,
@@ -1856,6 +1860,40 @@ pub(crate) async fn apply_cross_shard_rename_commit<K: KvEngine + DirIndexStore>
             let resp = CrossShardRenameCommitResp { overwritten: None };
             zulufs_common::encode_compact(&resp)
         }
+        CrossShardRenameAction::AbortRenameSrc {
+            intent_id,
+            src_parent,
+            src_name,
+            expected_inode,
+        } => {
+            validate_name(&src_name)?;
+            let dkey = rename_dedup_key(true, intent_id);
+            let auth_key = rename_src_auth_key(intent_id);
+            if let Some(existing_state) = kv.get(cfs.state_cf, &dkey).await? {
+                if existing_state.as_ref() == [1u8] {
+                    let resp = CrossShardRenameCommitResp {
+                        overwritten: Some(zulufs_common::DirEntry {
+                            inode_id: expected_inode,
+                            file_type: FileType::Directory,
+                            name: bytes::Bytes::from(src_name),
+                        }),
+                    };
+                    return zulufs_common::encode_compact(&resp);
+                }
+                batch.delete(cfs.state_cf, &auth_key);
+                let resp = CrossShardRenameCommitResp { overwritten: None };
+                return zulufs_common::encode_compact(&resp);
+            }
+            let sdm = fsm
+                .load_existing_parent_dir_meta(kv, cfs, src_parent)
+                .await?;
+            let h16 = dir_name_hash16(src_name.as_bytes());
+            validate_partition_writable(fsm.config().home_shard, &sdm, h16, ts_ms)?;
+            batch.put(cfs.state_cf, &dkey, &[2u8]);
+            batch.delete(cfs.state_cf, &auth_key);
+            let resp = CrossShardRenameCommitResp { overwritten: None };
+            zulufs_common::encode_compact(&resp)
+        }
     }
 }
 
@@ -2007,16 +2045,21 @@ async fn apply_remove_src<K: KvEngine + DirIndexStore>(
     src_parent: InodeId,
     src_name: String,
     expected_inode: InodeId,
+    dir_lock_expires_at_ms: Option<u64>,
     guard: Option<(u32, Option<(InodeId, u32)>)>,
     ts_ms: u64,
     now_ns: i64,
 ) -> Result<Vec<u8>> {
     validate_name(&src_name)?;
-    if kv
+    if let Some(existing_state) = kv
         .get(cfs.state_cf, &rename_dedup_key(true, intent_id))
         .await?
-        .is_some()
     {
+        if existing_state.as_ref() == [2u8] {
+            return Err(ZulufsError::StaleHandle(
+                "cross-shard rename RemoveSrc fenced by prior abort".into(),
+            ));
+        }
         let resp = CrossShardRenameCommitResp { overwritten: None };
         return zulufs_common::encode_compact(&resp);
     }
@@ -2025,6 +2068,27 @@ async fn apply_remove_src<K: KvEngine + DirIndexStore>(
         .await?;
     let h16 = dir_name_hash16(src_name.as_bytes());
     validate_partition_writable(fsm.config().home_shard, &sdm, h16, ts_ms)?;
+    if let Some(lock_exp_ms) = dir_lock_expires_at_ms {
+        if ts_ms >= lock_exp_ms {
+            return Err(ZulufsError::Busy(
+                "cross-shard directory rename lock lease expired before RemoveSrc commit".into(),
+            ));
+        }
+        if expected_inode != InodeId::ROOT && expected_inode.home_shard() == fsm.config().home_shard
+        {
+            let key = encode_ino_key3(b"DL/", expected_inode);
+            let valid = match kv.get(cfs.state_cf, &key).await? {
+                Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                    .is_ok_and(|lk| lk.intent_id == intent_id && ts_ms < lk.expires_at_ms),
+                None => false,
+            };
+            if !valid {
+                return Err(ZulufsError::Busy(format!(
+                    "cross-shard directory rename lock for {expected_inode:?} intent {intent_id} is missing, expired, or held by another intent"
+                )));
+            }
+        }
+    }
     let auth_key = rename_src_auth_key(intent_id);
     // Note: `rec.expires_at_ms` is solely the sweep GC TTL (`mod.rs`); it is intentionally NOT
     // enforced here so post-commit `InstallDstChecked` roll-forward can always remove the source.

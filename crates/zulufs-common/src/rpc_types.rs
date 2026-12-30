@@ -1889,6 +1889,7 @@ pub enum CrossShardOutboxOp {
         src_parent: Option<InodeId>,
         observed_parent_gen: Option<u64>,
         lock_intent_id: Option<u64>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     UpdateDirPartitionTable {
         dir_ino: InodeId,
@@ -2097,6 +2098,7 @@ pub enum CrossShardRenameAction {
         src_parent: InodeId,
         src_name: String,
         expected_inode: InodeId,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     InsertLink {
         dst_parent: InodeId,
@@ -2121,6 +2123,7 @@ pub enum CrossShardRenameAction {
         src_name: String,
         expected_inode: InodeId,
         caller_uid: u32,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     AuthorizeSrcChecked {
         intent_id: u64,
@@ -2171,6 +2174,15 @@ pub enum CrossShardRenameAction {
     /// Best-effort cleanup of a `RenameSrcAuthRecord` (`b"NA/{intent_id}"`) on the source
     /// partition shard when a checked cross-shard rename aborts or no-ops before `RemoveSrc`.
     ClearSrcAuth { intent_id: u64 },
+    /// Fences an aborted cross-shard `RemoveSrc(intent_id)`: returns `overwritten: Some(_)` if
+    /// `b"NR/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NR/{intent_id}" = [2u8]`
+    /// and clears `b"NA/{intent_id}"` so a stalled coordinator can never delete the source later.
+    AbortRenameSrc {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

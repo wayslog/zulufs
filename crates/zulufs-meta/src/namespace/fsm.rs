@@ -993,6 +993,24 @@ impl NamespaceFsm {
                 batch.put(cfs.state_cf, &encode_u64_key(b"M/", rec.intent_id), &raw);
                 Ok(Vec::new())
             }
+            NamespaceCmd::RenewRenameIntent {
+                intent_id,
+                new_expires_at_ms,
+                locked_dirs,
+            } => {
+                let key = encode_u64_key(b"M/", intent_id);
+                if let Some(raw) = kv.get(cfs.state_cf, &key).await?
+                    && let Ok(mut rec) = super::schema::decode_persisted_rename_intent(&raw)
+                {
+                    rec.expires_at_ms = rec.expires_at_ms.max(new_expires_at_ms);
+                    if let Some(dirs) = locked_dirs {
+                        rec.locked_dirs = dirs;
+                    }
+                    let updated = zulufs_common::encode_compact(&rec)?;
+                    batch.put(cfs.state_cf, &key, &updated);
+                }
+                Ok(Vec::new())
+            }
             NamespaceCmd::ClearRenameIntent {
                 intent_id,
                 stage_parent_update_outbox,
@@ -1018,6 +1036,7 @@ impl NamespaceFsm {
                             observed_parent_gen: rec.observed_parent_gen,
                             lock_intent_id: (rec.src_parent != rec.dst_parent)
                                 .then_some(rec.intent_id),
+                            dir_lock_expires_at_ms: None,
                         },
                     )?;
                     self.stage_counters(cfs, batch, &counters)?;

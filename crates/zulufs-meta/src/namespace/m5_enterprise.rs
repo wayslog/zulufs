@@ -1891,8 +1891,41 @@ pub(crate) async fn apply_outbox_op<K: KvEngine + DirIndexStore>(
             expected_old_parent,
             src_parent,
             observed_parent_gen,
-            lock_intent_id: _,
+            lock_intent_id,
+            dir_lock_expires_at_ms,
         } => {
+            if let Some(lock_exp_ms) = dir_lock_expires_at_ms {
+                if ts_ms >= lock_exp_ms {
+                    return Err(ZulufsError::Busy(
+                        "UpdateDirParent directory rename lock lease expired before Raft commit"
+                            .into(),
+                    ));
+                }
+                let Some(expected_intent) = lock_intent_id else {
+                    return Err(ZulufsError::Busy(
+                        "UpdateDirParent missing lock_intent_id for fenced parent update".into(),
+                    ));
+                };
+                let self_shard = fsm.config().home_shard;
+                for ino in [dir_ino, new_parent] {
+                    if ino == InodeId::ROOT || ino.home_shard() != self_shard {
+                        continue;
+                    }
+                    let key = encode_ino_key3(b"DL/", ino);
+                    let valid = match kv.get(cfs.state_cf, &key).await? {
+                        Some(raw) => zulufs_common::decode_compact::<DirRenameLockRecord>(&raw)
+                            .is_ok_and(|lk| {
+                                lk.intent_id == expected_intent && ts_ms < lk.expires_at_ms
+                            }),
+                        None => false,
+                    };
+                    if !valid {
+                        return Err(ZulufsError::Busy(format!(
+                            "UpdateDirParent rename lock for {ino:?} intent {expected_intent} is missing, expired, or held by another intent"
+                        )));
+                    }
+                }
+            }
             if new_parent != dir_ino
                 && let Some(mut dm) = fsm.load_dir_meta(kv, cfs, dir_ino).await?
             {
