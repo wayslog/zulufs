@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulufs_common::{
-    AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, CHUNK_SIZE_BYTES, ChainId,
-    CheckedRenameReq, CheckedRmdirReq, CheckedSealAndAtomicRenameReq, CheckedUnlinkReq,
-    ChunkAllocMap, ChunkId, CloseFileReq, CommitPartitionSplitReq, CommitWriteBarrierReq,
-    CreateReq, CrossShardRenameCommitReq, DirRenameLockReq, FlockReq, FreezeEmptyPartitionReq,
-    FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq, LinkReq, MkdirReq,
-    PreShardDirReq, PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq,
+    AcquireQuotaGrantReq, AcquireQuotaGrantResp, ApplyOutboxOpReq, AuthorizeChunkRedirectReq,
+    CHUNK_SIZE_BYTES, ChainId, CheckedRenameReq, CheckedRmdirReq, CheckedSealAndAtomicRenameReq,
+    CheckedUnlinkReq, ChunkAllocMap, ChunkId, CloseFileReq, CommitPartitionSplitReq,
+    CommitWriteBarrierReq, CreateReq, CrossShardRenameCommitReq, DirRenameLockReq, FlockReq,
+    FreezeEmptyPartitionReq, FreezeSubrangeReq, HomeShardId, InodeId, InstallPartitionEntriesReq,
+    LinkReq, MkdirReq, PreShardDirReq, PruneOutboxDedupReq, PurgeTrashReq, RecallQuotaGrantReq,
     RecordChunkStripeOverrideReq, RenameReq, ReportedInodeSize, ReserveChunksReq,
     ReserveChunksV2Req, RestoreTrashReq, RmdirReq, SealAndAtomicRenameReq, SetDirQuotaReq,
     SetattrReq, StripeSeed, SymlinkReq, SyncDirOwnerModeReq, TruncateReq, UnfreezePartitionReq,
@@ -84,6 +84,33 @@ pub const PREFIX_INODE_WRITE_CAP_GEN: &[u8; 3] = b"CG/";
 pub const PREFIX_INODE_WRITE_CAP_FREEZE: &[u8; 3] = b"CF/";
 /// Per-shard monotonic `WriteCapToken` revocation epoch bumped on quota policy changes (`b"CE/epoch" -> u64 LE`).
 pub const KEY_SHARD_WRITE_CAP_EPOCH: &[u8] = b"CE/epoch";
+/// Active pre-authorized cross-chain redirect candidate per chunk (`b"CR/{inode_id_be8}{chunk_idx_be4}"`).
+pub const PREFIX_PENDING_CHUNK_REDIRECT: &[u8; 3] = b"CR/";
+
+/// Durable record of the single authorized in-flight redirect candidate chain for a chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChunkRedirect {
+    pub old_chain: ChainId,
+    pub candidate_chain: ChainId,
+    pub truncate_seq: u32,
+}
+
+#[inline]
+pub fn encode_pending_chunk_redirect_key(chunk_id: ChunkId) -> [u8; 15] {
+    let mut out = [0u8; 15];
+    out[0..3].copy_from_slice(PREFIX_PENDING_CHUNK_REDIRECT);
+    out[3..11].copy_from_slice(&chunk_id.inode_id.as_raw().to_be_bytes());
+    out[11..15].copy_from_slice(&chunk_id.chunk_index.to_be_bytes());
+    out
+}
+
+#[inline]
+pub fn encode_pending_chunk_redirect_inode_prefix(ino: InodeId) -> [u8; 11] {
+    let mut out = [0u8; 11];
+    out[0..3].copy_from_slice(PREFIX_PENDING_CHUNK_REDIRECT);
+    out[3..11].copy_from_slice(&ino.as_raw().to_be_bytes());
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirOwnerMode {
@@ -768,4 +795,10 @@ pub enum NamespaceCmd {
     },
     /// Stages a durable `DeferredReclaimTask` (e.g. losing-redirect orphan chunk cleanup).
     StageDeferredReclaimTask(DeferredReclaimTask),
+    /// Pre-authorizes a single cross-chain redirect candidate (`b"CR/"`) and mints a
+    /// `WRITE_CAP_FLAG_REDIRECT_HYDRATE` token bound to `req.new_chain_id`.
+    AuthorizeChunkRedirect {
+        req: AuthorizeChunkRedirectReq,
+        default_chain: ChainId,
+    },
 }

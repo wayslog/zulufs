@@ -268,7 +268,12 @@ impl CheckpointWriter {
             .is_legacy_no_write_cap_shard(self.inode_id.home_shard())
             && self
                 .session
-                .valid_write_cap_for(self.inode_id, cur_tseq, write_end)
+                .valid_write_cap_for(
+                    zulufs_common::ChunkId::new(self.inode_id, chunk_idx),
+                    None,
+                    cur_tseq,
+                    write_end,
+                )
                 .is_none();
         if is_alloc
             && !self

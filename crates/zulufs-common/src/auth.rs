@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZulufsError};
-use crate::ids::{HostId, InodeId, RackId, TargetId};
+use crate::ids::{ChainId, ChunkId, HostId, InodeId, RackId, TargetId};
 
 /// Encoded byte length of [`seal_authenticated_payload`] (`1 B role + 8 B timestamp_ms + 16 B nonce + 32 B HMAC-SHA256`).
 pub const CONTROL_AUTH_ENVELOPE_LEN: usize = 1 + 8 + 16 + 32;
@@ -975,14 +975,20 @@ pub fn default_break_glass_auth_secret() -> Option<[u8; 32]> {
         .and_then(|val| secret_from_token_str(&val).ok())
 }
 
-/// Exact fixed byte length of an encoded [`WriteCapToken`] prefix (`8 B inode_id + 4 B truncate_seq
-/// + 4 B flags + 8 B cap_gen + 8 B shard_cap_epoch + 8 B paid_byte_limit + 8 B expires_at_ms
-/// + 32 B HMAC-SHA256`).
-pub const WRITE_CAP_TOKEN_LEN: usize = 80;
+/// Exact fixed byte length of an encoded [`WriteCapToken`] prefix (`8 B inode_id + 4 B chunk_index
+/// + 4 B chain_id + 4 B truncate_seq + 4 B flags + 8 B cap_gen + 8 B shard_cap_epoch
+/// + 8 B paid_byte_limit + 8 B expires_at_ms + 32 B HMAC-SHA256`).
+pub const WRITE_CAP_TOKEN_LEN: usize = 88;
 
 /// Capability flag authorizing writes up to the reserved chunk boundary without a finite quota cap
 /// (still bounded by `paid_byte_limit` carrying the reserved watermark at signing time).
 pub const WRITE_CAP_FLAG_UNLIMITED: u32 = 1 << 0;
+
+/// Capability flag separating redirect-hydration authorization (`CraqHydrateRedirect`) from normal
+/// chunk write capabilities (`StorageWriteChunk`, `StorageStreamSubblock`, `StorageTombstoneRedirected`).
+pub const WRITE_CAP_FLAG_REDIRECT_HYDRATE: u32 = 1 << 1;
+
+const WRITE_CAP_VALID_FLAGS: u32 = WRITE_CAP_FLAG_UNLIMITED | WRITE_CAP_FLAG_REDIRECT_HYDRATE;
 
 /// Default TTL (`15 s`) for finite-quota paid-range write capabilities.
 pub const DEFAULT_FINITE_WRITE_CAP_TTL_MS: u64 = 15_000;
@@ -1044,6 +1050,8 @@ pub fn mask_storage_peer_key_for_target(
 fn compute_write_cap_mac(
     write_cap_key: &[u8; 32],
     inode_id: InodeId,
+    chunk_index: u32,
+    chain_id: ChainId,
     truncate_seq: u32,
     flags: u32,
     cap_gen: u64,
@@ -1052,8 +1060,10 @@ fn compute_write_cap_mac(
     expires_at_ms: u64,
 ) -> [u8; 32] {
     let mut mac = HmacSha256::new(write_cap_key);
-    mac.update(b"zulufs-write-cap-v2\0");
+    mac.update(b"zulufs-write-cap-v3\0");
     mac.update(&inode_id.as_raw().to_le_bytes());
+    mac.update(&chunk_index.to_le_bytes());
+    mac.update(&chain_id.0.to_le_bytes());
     mac.update(&truncate_seq.to_le_bytes());
     mac.update(&flags.to_le_bytes());
     mac.update(&cap_gen.to_le_bytes());
@@ -1067,6 +1077,8 @@ fn compute_write_cap_mac(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCapToken {
     pub inode_id: InodeId,
+    pub chunk_index: u32,
+    pub chain_id: ChainId,
     pub truncate_seq: u32,
     pub flags: u32,
     pub cap_gen: u64,
@@ -1082,6 +1094,8 @@ impl WriteCapToken {
     pub fn sign_with_flags(
         write_cap_key: &[u8; 32],
         inode_id: InodeId,
+        chunk_index: u32,
+        chain_id: ChainId,
         truncate_seq: u32,
         cap_gen: u64,
         shard_cap_epoch: u64,
@@ -1092,6 +1106,8 @@ impl WriteCapToken {
         let mac = compute_write_cap_mac(
             write_cap_key,
             inode_id,
+            chunk_index,
+            chain_id,
             truncate_seq,
             flags,
             cap_gen,
@@ -1101,6 +1117,8 @@ impl WriteCapToken {
         );
         Self {
             inode_id,
+            chunk_index,
+            chain_id,
             truncate_seq,
             flags,
             cap_gen,
@@ -1111,11 +1129,15 @@ impl WriteCapToken {
         }
     }
 
-    /// Signs a write capability for `(inode_id, truncate_seq, cap_gen, shard_cap_epoch)` bounded
-    /// by `paid_byte_limit` (`None` sets [`WRITE_CAP_FLAG_UNLIMITED`] and `paid_byte_limit = u64::MAX`).
+    /// Signs a normal write capability for `(inode_id, chunk_index, chain_id, truncate_seq,
+    /// cap_gen, shard_cap_epoch)` bounded by `paid_byte_limit` (`None` sets
+    /// [`WRITE_CAP_FLAG_UNLIMITED`] and `paid_byte_limit = u64::MAX`).
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         write_cap_key: &[u8; 32],
         inode_id: InodeId,
+        chunk_index: u32,
+        chain_id: ChainId,
         truncate_seq: u32,
         cap_gen: u64,
         shard_cap_epoch: u64,
@@ -1129,6 +1151,8 @@ impl WriteCapToken {
         Self::sign_with_flags(
             write_cap_key,
             inode_id,
+            chunk_index,
+            chain_id,
             truncate_seq,
             cap_gen,
             shard_cap_epoch,
@@ -1144,21 +1168,29 @@ impl WriteCapToken {
         (self.flags & WRITE_CAP_FLAG_UNLIMITED) != 0
     }
 
-    /// Encodes this capability into its fixed `80 B` little-endian wire prefix.
+    /// Returns `true` if this capability is scoped exclusively to `CraqHydrateRedirect`.
+    #[inline]
+    pub const fn is_redirect_hydrate(&self) -> bool {
+        (self.flags & WRITE_CAP_FLAG_REDIRECT_HYDRATE) != 0
+    }
+
+    /// Encodes this capability into its fixed `88 B` little-endian wire prefix.
     pub fn encode_fixed(&self) -> [u8; WRITE_CAP_TOKEN_LEN] {
         let mut out = [0u8; WRITE_CAP_TOKEN_LEN];
         out[0..8].copy_from_slice(&self.inode_id.as_raw().to_le_bytes());
-        out[8..12].copy_from_slice(&self.truncate_seq.to_le_bytes());
-        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        out[16..24].copy_from_slice(&self.cap_gen.to_le_bytes());
-        out[24..32].copy_from_slice(&self.shard_cap_epoch.to_le_bytes());
-        out[32..40].copy_from_slice(&self.paid_byte_limit.to_le_bytes());
-        out[40..48].copy_from_slice(&self.expires_at_ms.to_le_bytes());
-        out[48..80].copy_from_slice(&self.mac);
+        out[8..12].copy_from_slice(&self.chunk_index.to_le_bytes());
+        out[12..16].copy_from_slice(&self.chain_id.0.to_le_bytes());
+        out[16..20].copy_from_slice(&self.truncate_seq.to_le_bytes());
+        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        out[24..32].copy_from_slice(&self.cap_gen.to_le_bytes());
+        out[32..40].copy_from_slice(&self.shard_cap_epoch.to_le_bytes());
+        out[40..48].copy_from_slice(&self.paid_byte_limit.to_le_bytes());
+        out[48..56].copy_from_slice(&self.expires_at_ms.to_le_bytes());
+        out[56..88].copy_from_slice(&self.mac);
         out
     }
 
-    /// Decodes an `80 B` fixed little-endian [`WriteCapToken`] prefix.
+    /// Decodes an `88 B` fixed little-endian [`WriteCapToken`] prefix.
     pub fn decode_fixed(raw: &[u8]) -> Result<Self> {
         if raw.len() < WRITE_CAP_TOKEN_LEN {
             return Err(ZulufsError::PermissionDenied(
@@ -1166,15 +1198,19 @@ impl WriteCapToken {
             ));
         }
         let inode_raw = u64::from_le_bytes(raw[0..8].try_into().expect("8 bytes"));
-        let truncate_seq = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
-        let flags = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
-        let cap_gen = u64::from_le_bytes(raw[16..24].try_into().expect("8 bytes"));
-        let shard_cap_epoch = u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes"));
-        let paid_byte_limit = u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes"));
-        let expires_at_ms = u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes"));
-        let mac: [u8; 32] = raw[48..80].try_into().expect("32 bytes");
+        let chunk_index = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+        let chain_raw = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+        let truncate_seq = u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
+        let flags = u32::from_le_bytes(raw[20..24].try_into().expect("4 bytes"));
+        let cap_gen = u64::from_le_bytes(raw[24..32].try_into().expect("8 bytes"));
+        let shard_cap_epoch = u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes"));
+        let paid_byte_limit = u64::from_le_bytes(raw[40..48].try_into().expect("8 bytes"));
+        let expires_at_ms = u64::from_le_bytes(raw[48..56].try_into().expect("8 bytes"));
+        let mac: [u8; 32] = raw[56..88].try_into().expect("32 bytes");
         Ok(Self {
             inode_id: InodeId::from_raw(inode_raw),
+            chunk_index,
+            chain_id: ChainId(chain_raw),
             truncate_seq,
             flags,
             cap_gen,
@@ -1185,20 +1221,23 @@ impl WriteCapToken {
         })
     }
 
-    /// Verifies flags, HMAC-SHA256 tag, inode binding, optional `truncate_seq`, revocation
-    /// floors (`min_cap_gen`, `min_shard_cap_epoch`), expiry, and `write_end <= paid_byte_limit`.
+    /// Verifies flags, HMAC-SHA256 tag, `(inode_id, chunk_index, chain_id)` binding,
+    /// `WRITE_CAP_FLAG_REDIRECT_HYDRATE` separation, optional `truncate_seq`, revocation floors
+    /// (`min_cap_gen`, `min_shard_cap_epoch`), expiry, and `write_end <= paid_byte_limit`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         write_cap_key: &[u8; 32],
-        expected_inode: InodeId,
+        expected_chunk: ChunkId,
+        expected_chain: ChainId,
+        expect_redirect_hydrate: bool,
         expected_truncate_seq: Option<u32>,
         min_cap_gen: u64,
         min_shard_cap_epoch: u64,
         write_end: u64,
         now_wall_ms: u64,
     ) -> Result<()> {
-        if (self.flags & !WRITE_CAP_FLAG_UNLIMITED) != 0 {
+        if (self.flags & !WRITE_CAP_VALID_FLAGS) != 0 {
             return Err(ZulufsError::PermissionDenied(
                 "invalid write capability flags".into(),
             ));
@@ -1206,6 +1245,8 @@ impl WriteCapToken {
         let expected_mac = compute_write_cap_mac(
             write_cap_key,
             self.inode_id,
+            self.chunk_index,
+            self.chain_id,
             self.truncate_seq,
             self.flags,
             self.cap_gen,
@@ -1218,9 +1259,24 @@ impl WriteCapToken {
                 "invalid write capability MAC".into(),
             ));
         }
-        if self.inode_id != expected_inode {
+        if self.inode_id != expected_chunk.inode_id {
             return Err(ZulufsError::PermissionDenied(
                 "write capability inode mismatch".into(),
+            ));
+        }
+        if self.chunk_index != expected_chunk.chunk_index {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability chunk_index mismatch".into(),
+            ));
+        }
+        if self.chain_id != expected_chain {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability chain mismatch".into(),
+            ));
+        }
+        if self.is_redirect_hydrate() != expect_redirect_hydrate {
+            return Err(ZulufsError::PermissionDenied(
+                "write capability redirect flag mismatch".into(),
             ));
         }
         if let Some(tseq) = expected_truncate_seq
@@ -1252,31 +1308,36 @@ impl WriteCapToken {
                 ));
             }
             return Err(ZulufsError::QuotaExceeded(format!(
-                "write end {write_end} exceeds signed write capability paid_byte_limit {} for {expected_inode:?}",
-                self.paid_byte_limit
+                "write end {write_end} exceeds signed write capability paid_byte_limit {} for {:?}",
+                self.paid_byte_limit, expected_chunk.inode_id
             )));
         }
         Ok(())
     }
 
-    /// Client-side cache check with proactive expiry refresh margin.
+    /// Client-side cache check with proactive expiry refresh margin (rejects redirect-hydrate
+    /// tokens from being cached/reused on normal writes).
     pub fn covers(
         &self,
-        expected_inode: InodeId,
+        expected_chunk: ChunkId,
+        expected_chain: Option<ChainId>,
         expected_truncate_seq: u32,
         write_end: u64,
         now_wall_ms: u64,
         refresh_margin_ms: u64,
     ) -> bool {
         (self.flags & !WRITE_CAP_FLAG_UNLIMITED) == 0
-            && self.inode_id == expected_inode
+            && self.inode_id == expected_chunk.inode_id
+            && self.chunk_index == expected_chunk.chunk_index
+            && self.chain_id != ChainId(0)
+            && expected_chain.is_none_or(|c| self.chain_id == c)
             && self.truncate_seq == expected_truncate_seq
             && now_wall_ms.saturating_add(refresh_margin_ms) < self.expires_at_ms
             && write_end <= self.paid_byte_limit
     }
 }
 
-/// Prepends a fixed `80 B` [`WriteCapToken`] prefix ahead of `inner_payload`.
+/// Prepends a fixed `88 B` [`WriteCapToken`] prefix ahead of `inner_payload`.
 pub fn prepend_write_cap(cap: &WriteCapToken, inner_payload: &[u8]) -> Vec<u8> {
     let encoded = cap.encode_fixed();
     let mut out = Vec::with_capacity(WRITE_CAP_TOKEN_LEN + inner_payload.len());
@@ -1285,7 +1346,7 @@ pub fn prepend_write_cap(cap: &WriteCapToken, inner_payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes and strips the leading `80 B` [`WriteCapToken`] prefix from `raw`.
+/// Decodes and strips the leading `88 B` [`WriteCapToken`] prefix from `raw`.
 pub fn split_write_cap(raw: &[u8]) -> Result<(WriteCapToken, &[u8])> {
     let cap = WriteCapToken::decode_fixed(raw)?;
     Ok((cap, &raw[WRITE_CAP_TOKEN_LEN..]))
@@ -1304,16 +1365,27 @@ mod tests {
         assert_ne!(cap_key, peer_key);
         let ino = InodeId::new(HomeShardId(0), 1234).expect("valid inode");
         let other_ino = InodeId::new(HomeShardId(0), 5678).expect("valid inode");
+        let chunk0 = ChunkId::new(ino, 0);
+        let chunk1 = ChunkId::new(ino, 1);
+        let other_chunk = ChunkId::new(other_ino, 0);
+        let chain1 = ChainId(1);
+        let chain2 = ChainId(2);
         let now = 1_000_000u64;
         let exp = now + DEFAULT_FINITE_WRITE_CAP_TTL_MS;
 
-        let cap = WriteCapToken::sign(&cap_key, ino, 7, 3, 5, Some(96 * 1024), exp);
+        let cap = WriteCapToken::sign(&cap_key, ino, 0, chain1, 7, 3, 5, Some(96 * 1024), exp);
         assert!(!cap.is_unlimited());
+        assert!(!cap.is_redirect_hydrate());
+        assert_eq!(cap.chunk_index, 0);
+        assert_eq!(cap.chain_id, chain1);
         assert_eq!(cap.cap_gen, 3);
         assert_eq!(cap.shard_cap_epoch, 5);
-        assert!(cap.covers(ino, 7, 96 * 1024, now, 3_000));
-        assert!(!cap.covers(ino, 7, 96 * 1024 + 1, now, 3_000));
-        assert!(!cap.covers(ino, 7, 4_096, exp - 2_000, 3_000));
+        assert!(cap.covers(chunk0, Some(chain1), 7, 96 * 1024, now, 3_000));
+        assert!(cap.covers(chunk0, None, 7, 96 * 1024, now, 3_000));
+        assert!(!cap.covers(chunk0, Some(chain2), 7, 96 * 1024, now, 3_000));
+        assert!(!cap.covers(chunk1, Some(chain1), 7, 96 * 1024, now, 3_000));
+        assert!(!cap.covers(chunk0, Some(chain1), 7, 96 * 1024 + 1, now, 3_000));
+        assert!(!cap.covers(chunk0, Some(chain1), 7, 4_096, exp - 2_000, 3_000));
 
         let framed = prepend_write_cap(&cap, b"payload");
         assert_eq!(framed.len(), WRITE_CAP_TOKEN_LEN + 7);
@@ -1324,74 +1396,189 @@ mod tests {
         // Valid boundary and smaller write succeed (including optional truncate_seq = None).
         assert!(
             decoded
-                .verify(&cap_key, ino, Some(7), 3, 5, 96 * 1024, now)
+                .verify(
+                    &cap_key,
+                    chunk0,
+                    chain1,
+                    false,
+                    Some(7),
+                    3,
+                    5,
+                    96 * 1024,
+                    now
+                )
                 .is_ok()
         );
         assert!(
             decoded
-                .verify(&cap_key, ino, Some(7), 0, 0, 4_096, exp)
+                .verify(&cap_key, chunk0, chain1, false, Some(7), 0, 0, 4_096, exp)
                 .is_ok()
         );
-        assert!(decoded.verify(&cap_key, ino, None, 3, 5, 0, now).is_ok());
+        assert!(
+            decoded
+                .verify(&cap_key, chunk0, chain1, false, None, 3, 5, 0, now)
+                .is_ok()
+        );
+
+        // chunk_index, chain_id, and redirect-hydrate flag mismatches return PermissionDenied.
+        assert!(matches!(
+            decoded.verify(&cap_key, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chunk_index mismatch")
+        ));
+        assert!(matches!(
+            decoded.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
+        ));
+        assert!(matches!(
+            decoded.verify(&cap_key, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
+        ));
 
         // Range exceed returns QuotaExceeded.
         assert!(matches!(
-            decoded.verify(&cap_key, ino, Some(7), 3, 5, 96 * 1024 + 1, now),
+            decoded.verify(
+                &cap_key,
+                chunk0,
+                chain1,
+                false,
+                Some(7),
+                3,
+                5,
+                96 * 1024 + 1,
+                now
+            ),
             Err(ZulufsError::QuotaExceeded(_))
         ));
 
         // Revoked cap_gen or shard_cap_epoch -> PermissionDenied.
         assert!(matches!(
-            decoded.verify(&cap_key, ino, Some(7), 4, 5, 4_096, now),
+            decoded.verify(&cap_key, chunk0, chain1, false, Some(7), 4, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("revoked for inode")
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, ino, Some(7), 3, 6, 4_096, now),
+            decoded.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 6, 4_096, now),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("shard quota epoch")
         ));
 
-        // Tampered limit, cap_gen, shard_cap_epoch, wrong inode, wrong truncate_seq, expiry, flags.
+        // Tampered limit, chain_id, chunk_index, cap_gen, shard_cap_epoch, wrong inode, wrong truncate_seq, expiry, flags.
         let mut bad_limit = decoded;
         bad_limit.paid_byte_limit = 64 * 1024 * 1024;
         assert!(matches!(
-            bad_limit.verify(&cap_key, ino, Some(7), 3, 5, 4_096, now),
+            bad_limit.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        let mut bad_chain = decoded;
+        bad_chain.chain_id = chain2;
+        assert!(matches!(
+            bad_chain.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        let mut bad_chunk = decoded;
+        bad_chunk.chunk_index = 1;
+        assert!(matches!(
+            bad_chunk.verify(&cap_key, chunk1, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_gen = decoded;
         bad_gen.cap_gen = 99;
         assert!(matches!(
-            bad_gen.verify(&cap_key, ino, Some(7), 3, 5, 4_096, now),
+            bad_gen.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_epoch = decoded;
         bad_epoch.shard_cap_epoch = 99;
         assert!(matches!(
-            bad_epoch.verify(&cap_key, ino, Some(7), 3, 5, 4_096, now),
+            bad_epoch.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, other_ino, Some(7), 3, 5, 4_096, now),
+            decoded.verify(
+                &cap_key,
+                other_chunk,
+                chain1,
+                false,
+                Some(7),
+                3,
+                5,
+                4_096,
+                now
+            ),
             Err(ZulufsError::PermissionDenied(_))
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, ino, Some(8), 3, 5, 4_096, now),
+            decoded.verify(&cap_key, chunk0, chain1, false, Some(8), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
         assert!(matches!(
-            decoded.verify(&cap_key, ino, Some(7), 3, 5, 4_096, exp + 1),
+            decoded.verify(
+                &cap_key,
+                chunk0,
+                chain1,
+                false,
+                Some(7),
+                3,
+                5,
+                4_096,
+                exp + 1
+            ),
             Err(ZulufsError::PermissionDenied(_))
         ));
         let mut bad_flags = decoded;
         bad_flags.flags = 1 << 3;
         assert!(matches!(
-            bad_flags.verify(&cap_key, ino, Some(7), 3, 5, 4_096, now),
+            bad_flags.verify(&cap_key, chunk0, chain1, false, Some(7), 3, 5, 4_096, now),
             Err(ZulufsError::PermissionDenied(_))
         ));
+
+        // Redirect-hydrate token is excluded from normal write cache and rejected on normal writes.
+        let rcap = WriteCapToken::sign_with_flags(
+            &cap_key,
+            ino,
+            0,
+            chain2,
+            7,
+            3,
+            5,
+            WRITE_CAP_FLAG_REDIRECT_HYDRATE,
+            96 * 1024,
+            exp,
+        );
+        assert!(rcap.is_redirect_hydrate());
+        assert!(!rcap.covers(chunk0, Some(chain2), 7, 4_096, now, 3_000));
+        assert!(
+            rcap.verify(
+                &cap_key,
+                chunk0,
+                chain2,
+                true,
+                Some(7),
+                3,
+                5,
+                96 * 1024,
+                now
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            rcap.verify(&cap_key, chunk0, chain2, false, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
+        ));
+        assert!(matches!(
+            rcap.verify(&cap_key, chunk0, chain1, true, Some(7), 3, 5, 4_096, now),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
+        ));
+
+        // ChainId(0) placeholder token is never accepted by covers().
+        let zero_chain_cap =
+            WriteCapToken::sign(&cap_key, ino, 0, ChainId(0), 7, 3, 5, Some(96 * 1024), exp);
+        assert!(!zero_chain_cap.covers(chunk0, None, 7, 4_096, now, 3_000));
 
         // Unlimited capability with finite reserved watermark rejects writes above watermark.
         let unlim_bounded = WriteCapToken::sign_with_flags(
             &cap_key,
             ino,
+            0,
+            chain1,
             7,
             2,
             4,
@@ -1400,24 +1587,54 @@ mod tests {
             exp,
         );
         assert!(unlim_bounded.is_unlimited());
-        assert!(unlim_bounded.covers(ino, 7, 64 * 1024 * 1024, now, 3_000));
-        assert!(!unlim_bounded.covers(ino, 7, 64 * 1024 * 1024 + 1, now, 3_000));
+        assert!(unlim_bounded.covers(chunk0, Some(chain1), 7, 64 * 1024 * 1024, now, 3_000));
+        assert!(!unlim_bounded.covers(chunk0, Some(chain1), 7, 64 * 1024 * 1024 + 1, now, 3_000));
         assert!(
             unlim_bounded
-                .verify(&cap_key, ino, Some(7), 2, 4, 64 * 1024 * 1024, now)
+                .verify(
+                    &cap_key,
+                    chunk0,
+                    chain1,
+                    false,
+                    Some(7),
+                    2,
+                    4,
+                    64 * 1024 * 1024,
+                    now
+                )
                 .is_ok()
         );
         assert!(matches!(
-            unlim_bounded.verify(&cap_key, ino, Some(7), 2, 4, 64 * 1024 * 1024 + 1, now),
+            unlim_bounded.verify(
+                &cap_key,
+                chunk0,
+                chain1,
+                false,
+                Some(7),
+                2,
+                4,
+                64 * 1024 * 1024 + 1,
+                now
+            ),
             Err(ZulufsError::PermissionDenied(msg)) if msg.contains("write capability")
         ));
 
         // Plain unlimited capability (`None`) allows arbitrary write_end.
-        let unlim = WriteCapToken::sign(&cap_key, ino, 7, 2, 4, None, exp);
+        let unlim = WriteCapToken::sign(&cap_key, ino, 0, chain1, 7, 2, 4, None, exp);
         assert!(unlim.is_unlimited());
         assert!(
             unlim
-                .verify(&cap_key, ino, Some(7), 2, 4, 1024 * 1024 * 1024, now)
+                .verify(
+                    &cap_key,
+                    chunk0,
+                    chain1,
+                    false,
+                    Some(7),
+                    2,
+                    4,
+                    1024 * 1024 * 1024,
+                    now
+                )
                 .is_ok()
         );
         assert!(split_write_cap(&[0u8; WRITE_CAP_TOKEN_LEN - 1]).is_err());

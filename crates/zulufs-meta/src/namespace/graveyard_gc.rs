@@ -25,6 +25,7 @@ use zulufs_transport::{DualModeTransport, EndpointAddr};
 use crate::namespace::NamespaceService;
 use crate::namespace::types::{
     DeferredReclaimTask, GraveyardInodeRecord, NamespaceCmd, PREFIX_GRAVEYARD, PREFIX_RECLAIM_TASK,
+    PendingChunkRedirect, encode_pending_chunk_redirect_key,
 };
 use crate::placement::PlacementService;
 
@@ -285,6 +286,13 @@ async fn resolve_all_chunk_chains<K: KvEngine>(
                     chains.push(h);
                 }
             }
+        }
+    }
+    let cr_key = encode_pending_chunk_redirect_key(chunk_id);
+    if let Some(raw) = kv.get(state_cf, &cr_key).await? {
+        let pending: PendingChunkRedirect = zulufs_common::decode_compact(&raw)?;
+        if !chains.contains(&pending.candidate_chain) {
+            chains.push(pending.candidate_chain);
         }
     }
     let view = fetch_alloc_view(placement, transport, stripe_seed.alloc_view_id).await?;
@@ -591,6 +599,39 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
             }
         }
         if all_ok {
+            let cr_prefix =
+                crate::namespace::types::encode_pending_chunk_redirect_inode_prefix(rec.inode_id);
+            let cr_rows = kv.scan_prefix(cfs.state_cf, &cr_prefix).await?;
+            if !cr_rows.is_empty() {
+                let Some(ref chain_table) = chain_table_opt else {
+                    continue;
+                };
+                for (cr_k, cr_v) in cr_rows {
+                    if cr_k.len() != 15 {
+                        continue;
+                    }
+                    let pending: PendingChunkRedirect = zulufs_common::decode_compact(&cr_v)?;
+                    let chunk_idx = u32::from_be_bytes(cr_k[11..15].try_into().expect("4 bytes"));
+                    let chunk_id = ChunkId::new(rec.inode_id, chunk_idx);
+                    if !chain_table.chains.contains_key(&pending.candidate_chain)
+                        || send_storage_delete(
+                            transport,
+                            chain_table,
+                            pending.candidate_chain,
+                            chunk_id,
+                            None,
+                            &node_secret.0,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_ok {
             let _ = ns
                 .propose_internal(NamespaceCmd::CompleteGraveyardReclaim {
                     inode_id: rec.inode_id,
@@ -701,7 +742,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                 else {
                     continue;
                 };
-                let del_res = match send_storage_delete(
+                let mut del_res = match send_storage_delete(
                     transport,
                     &chain_table,
                     current_chain,
@@ -734,6 +775,55 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     }
                     other => other,
                 };
+                if del_res.is_ok()
+                    && let Some(raw) = kv
+                        .get(cfs.state_cf, &encode_pending_chunk_redirect_key(chunk_id))
+                        .await?
+                {
+                    let pending: PendingChunkRedirect = zulufs_common::decode_compact(&raw)?;
+                    if pending.truncate_seq < cutoff_truncate_seq
+                        && pending.candidate_chain != current_chain
+                    {
+                        del_res = match send_storage_delete(
+                            transport,
+                            &chain_table,
+                            pending.candidate_chain,
+                            chunk_id,
+                            Some(cutoff_truncate_seq),
+                            &node_secret.0,
+                        )
+                        .await
+                        {
+                            Err(ZulufsError::StaleChainEpoch { .. }) => {
+                                if let Ok(fresh) = fetch_chain_table(
+                                    placement,
+                                    transport,
+                                    Some(pending.candidate_chain),
+                                    true,
+                                )
+                                .await
+                                {
+                                    chain_table = fresh;
+                                    send_storage_delete(
+                                        transport,
+                                        &chain_table,
+                                        pending.candidate_chain,
+                                        chunk_id,
+                                        Some(cutoff_truncate_seq),
+                                        &node_secret.0,
+                                    )
+                                    .await
+                                } else {
+                                    Err(ZulufsError::StaleChainEpoch {
+                                        expected: ChainEpoch(0),
+                                        actual: ChainEpoch(0),
+                                    })
+                                }
+                            }
+                            other => other,
+                        };
+                    }
+                }
                 if del_res.is_ok() {
                     let rem = remaining_by_cutoff
                         .get_mut(&(inode_id, cutoff_truncate_seq))
@@ -777,7 +867,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         all_ok = false;
                         break;
                     };
-                    let del_res = match send_storage_delete(
+                    let mut del_res = match send_storage_delete(
                         transport,
                         &chain_table,
                         current_chain,
@@ -811,6 +901,55 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         }
                         other => other,
                     };
+                    if del_res.is_ok()
+                        && let Some(raw) = kv
+                            .get(cfs.state_cf, &encode_pending_chunk_redirect_key(chunk_id))
+                            .await?
+                    {
+                        let pending: PendingChunkRedirect = zulufs_common::decode_compact(&raw)?;
+                        if pending.truncate_seq < cutoff_truncate_seq
+                            && pending.candidate_chain != current_chain
+                        {
+                            del_res = match send_storage_delete(
+                                transport,
+                                &chain_table,
+                                pending.candidate_chain,
+                                chunk_id,
+                                Some(cutoff_truncate_seq),
+                                &node_secret.0,
+                            )
+                            .await
+                            {
+                                Err(ZulufsError::StaleChainEpoch { .. }) => {
+                                    if let Ok(fresh) = fetch_chain_table(
+                                        placement,
+                                        transport,
+                                        Some(pending.candidate_chain),
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        chain_table = fresh;
+                                        send_storage_delete(
+                                            transport,
+                                            &chain_table,
+                                            pending.candidate_chain,
+                                            chunk_id,
+                                            Some(cutoff_truncate_seq),
+                                            &node_secret.0,
+                                        )
+                                        .await
+                                    } else {
+                                        Err(ZulufsError::StaleChainEpoch {
+                                            expected: ChainEpoch(0),
+                                            actual: ChainEpoch(0),
+                                        })
+                                    }
+                                }
+                                other => other,
+                            };
+                        }
+                    }
                     if del_res.is_err() {
                         all_ok = false;
                         break;
@@ -936,6 +1075,25 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                             continue;
                         }
                     }
+                    if let Some(raw) = kv
+                        .get(cfs.state_cf, &encode_pending_chunk_redirect_key(chunk_id))
+                        .await?
+                    {
+                        let pending: PendingChunkRedirect = zulufs_common::decode_compact(&raw)?;
+                        if pending.candidate_chain == chain_id
+                            && pending.truncate_seq == attr.truncate_seq
+                            && pending.truncate_seq < cutoff_truncate_seq
+                        {
+                            let _ = ns
+                                .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                                    task_id,
+                                    prune_cutoff: None,
+                                })
+                                .await?;
+                            completed += 1;
+                            continue;
+                        }
+                    }
                     match resolve_default_hrw_chain(
                         placement,
                         transport,
@@ -957,6 +1115,22 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         Ok(_) => {}
                         Err(_) => continue,
                     }
+                }
+                let cur_cap_gen = crate::namespace::m5_enterprise::load_inode_write_cap_gen(
+                    kv.as_ref(),
+                    cfs,
+                    chunk_id.inode_id,
+                )
+                .await
+                .unwrap_or(0);
+                if cur_cap_gen > 0 {
+                    let _ = ns
+                        .push_storage_write_cap_revoke(
+                            Some((chunk_id.inode_id, cur_cap_gen)),
+                            None,
+                            false,
+                        )
+                        .await;
                 }
                 let del_res = match send_storage_delete(
                     transport,

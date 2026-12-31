@@ -1719,6 +1719,12 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     shard_cap_epoch: epoch,
                 })
             }
+            RpcOpCode::NsAuthorizeChunkRedirect => {
+                let req: zulufs_common::AuthorizeChunkRedirectReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.chunk_id.inode_id.home_shard()));
+                encode_ok(&self.ns_for_shard(sh)?.authorize_chunk_redirect(req).await?)
+            }
             RpcOpCode::NsRecordChunkStripeOverride => {
                 let req: zulufs_common::RecordChunkStripeOverrideReq =
                     zulufs_common::decode_compact(&payload)?;

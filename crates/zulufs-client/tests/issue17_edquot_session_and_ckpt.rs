@@ -4737,7 +4737,18 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
     .unwrap_err();
     assert_eq!(err3c.posix_error_kind(), PosixErrorKind::Edquot);
 
-    // 3c. CraqHydrateRedirect with patch_len = 128 KiB -> QuotaExceeded.
+    // 3c. CraqHydrateRedirect with patch_len = 128 KiB (using valid redirect-hydrate cap) -> QuotaExceeded.
+    let rcap_96k_alt = s0
+        .authorize_chunk_redirect(zulufs_common::AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: chain_id,
+            new_chain_id: alt_chain_id,
+            observed_truncate_seq: v2_q.truncate_seq,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap;
     let hyd_big_patch = CraqHydrateRedirectReq {
         old_chain_id: chain_id,
         old_head_endpoint: head_ep.as_str().to_owned(),
@@ -4768,7 +4779,7 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
             &alt_head_ep,
             hyd_hdr,
             bytes::Bytes::from(prepend_write_cap(
-                &cap_96k,
+                &rcap_96k_alt,
                 &zulufs_common::encode_compact(&hyd_big_patch).unwrap(),
             )),
         )
@@ -4776,7 +4787,7 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
         .unwrap_err();
     assert_eq!(hyd_big_err.posix_error_kind(), PosixErrorKind::Edquot);
 
-    // 3d. CraqHydrateRedirect amplification: 4 KiB patch + fake old_head returning 256 KiB -> QuotaExceeded.
+    // 3d. CraqHydrateRedirect amplification: 4 KiB patch + fake old_head returning 256 KiB -> SSRF PermissionDenied.
     let fake_tcp = TcpTransport::new();
     let fake_ep = fake_tcp
         .bind_and_serve(
@@ -4809,14 +4820,14 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
             &alt_head_ep,
             hyd_hdr,
             bytes::Bytes::from(prepend_write_cap(
-                &cap_96k,
+                &rcap_96k_alt,
                 &zulufs_common::encode_compact(&hyd_amp).unwrap(),
             )),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(hyd_amp_err, ZulufsError::PermissionDenied(_)),
+        matches!(hyd_amp_err, ZulufsError::PermissionDenied(ref m) if m.contains("old_head_endpoint")),
         "unregistered fake old_head_endpoint must be blocked with PermissionDenied (SSRF defense), got {hyd_amp_err:?}"
     );
     fake_tcp.shutdown();
@@ -4866,13 +4877,16 @@ async fn cycle30_storage_boundary_enforces_signed_write_cap_blocks_quota_bypass(
         .unwrap();
     let cur_cap = hyd_v2.write_cap.unwrap();
     let cap_key = zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
-    let cap_96k_real = zulufs_common::WriteCapToken::sign(
+    let cap_96k_real = zulufs_common::WriteCapToken::sign_with_flags(
         &cap_key,
         hyd_attr.inode_id,
+        0,
+        hyd_alt_chain_id,
         hyd_v2.truncate_seq,
         cur_cap.cap_gen,
         cur_cap.shard_cap_epoch,
-        Some((96 * kib) as u64),
+        zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
+        (96 * kib) as u64,
         zulufs_common::current_wall_ms().saturating_add(60_000),
     );
     let small_patch_real = vec![0x34u8; 4 * kib];
@@ -5712,7 +5726,19 @@ async fn cycle32_losing_redirect_and_stale_tseq_override_cleans_up_orphan_via_me
         })
         .await
         .unwrap();
-    let cap = res.write_cap.unwrap();
+    let def_cap = res.write_cap.unwrap();
+    let cap_key = zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
+    let cap = zulufs_common::WriteCapToken::sign(
+        &cap_key,
+        f.inode_id,
+        0,
+        orphan_chain,
+        res.truncate_seq,
+        def_cap.cap_gen,
+        def_cap.shard_cap_epoch,
+        res.paid_byte_limit,
+        zulufs_common::current_wall_ms().saturating_add(60_000),
+    );
 
     // Seed an orphan chunk directly on orphan_chain at truncate_seq = 0.
     let tcp = TcpTransport::new();
@@ -5865,6 +5891,523 @@ async fn cycle32_losing_redirect_and_stale_tseq_override_cleans_up_orphan_via_me
     );
 
     client.close(&fh).await.unwrap();
+    tcp.shutdown();
+    client.shutdown();
+    for s in storages {
+        s.shutdown();
+    }
+    meta.shutdown().await;
+    drop(dirs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle33_write_cap_blocks_cross_chain_replay_and_reclaims_abandoned_redirect_candidates() {
+    use zulufs_common::{
+        AuthorizeChunkRedirectReq, ChainId, ChunkVersion, CraqHydrateRedirectReq,
+        ReserveChunksV2Req, RpcOpCode, StorageWriteChunkReq, WIRE_FLAG_HAS_WRITE_CAP,
+        WIRE_FLAG_MUTATING, WireFrameHeader, WireWriteChecksums, crc32c_block_4k,
+        prepend_write_cap,
+    };
+    use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
+
+    fn cs4k(data: &[u8]) -> WireWriteChecksums {
+        let mut interior = Vec::new();
+        let mut off = 0usize;
+        while off + 4096 <= data.len() {
+            interior.push(crc32c_block_4k(&data[off..off + 4096]));
+            off += 4096;
+        }
+        WireWriteChecksums {
+            head_edge_crc32c: None,
+            interior_block_crc32c: interior,
+            tail_edge_crc32c: None,
+        }
+    }
+
+    let kv = Arc::new(MemoryEngine::new());
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        shards: vec![HomeShardId(0)],
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 2_500,
+            ..PlacementConfig::default()
+        },
+        namespace: NamespaceConfig {
+            home_shard: HomeShardId(0),
+            session_grace_ms: 750,
+            split_threshold: 65_536,
+            trash_retention_ms: 0,
+        },
+        election_timeout_min_ms: 150,
+        election_timeout_max_ms: 300,
+        heartbeat_interval_ms: 40,
+        snapshot_logs_since_last: 500,
+        background_sweep_interval: Duration::from_millis(40),
+        ..MetaServerConfig::default()
+    };
+    let meta = MetaServer::start(cfg, kv).await.unwrap();
+    let ep = meta.endpoint().clone();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, ep.clone());
+    meta.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if meta.placement().is_leader() && meta.namespace_shard(HomeShardId(0)).unwrap().is_leader()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = meta.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+    meta.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let meta_addrs = vec![ep];
+    let mut storages = Vec::new();
+    let mut targets = Vec::new();
+    let mut dirs = Vec::new();
+    for tid in 1..=3u32 {
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(tid);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        tcfg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+        let skv = Arc::new(MemoryEngine::new());
+        let target = Arc::new(
+            StorageTarget::open_with_kv(tcfg, skv, IoDriver::with_default_portable().unwrap())
+                .await
+                .unwrap(),
+        );
+        let srv = StorageRpcServer::start_with_dram_ring(
+            StorageRpcServerConfig {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: meta_addrs.clone(),
+                boot_instance_id: 6000 + u64::from(tid),
+                heartbeat_interval: Duration::from_millis(200),
+            },
+            Arc::clone(&target),
+            zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        storages.push(srv);
+        targets.push(target);
+        dirs.push(td);
+    }
+    for s in &storages {
+        s.refresh_chain_table().await.unwrap();
+    }
+    let ct = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    assert!(ct.chains.len() >= 3);
+
+    let mut ccfg = ZulufsClientConfig::new(meta_addrs);
+    ccfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(ccfg).await.unwrap();
+    let qdir = client
+        .mkdir(InodeId::ROOT, "c33_q", 0o755)
+        .await
+        .unwrap()
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 96 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let (fh, f) = client
+        .create(qdir, "c33_sec.bin", 0o644, None)
+        .await
+        .unwrap();
+    let chunk0 = ChunkId::new(f.inode_id, 0);
+    let chunk1 = ChunkId::new(f.inode_id, 1);
+    let view = meta
+        .placement()
+        .fsm()
+        .get_alloc_view(f.stripe_seed.alloc_view_id)
+        .unwrap();
+    let def_chain = f.stripe_seed.resolve_chain(0, &view);
+    let mut alt_chains: Vec<ChainId> = ct
+        .chains
+        .keys()
+        .copied()
+        .filter(|&c| c != def_chain)
+        .collect();
+    alt_chains.sort_by_key(|c| c.0);
+    let alt1 = alt_chains[0];
+    let alt2 = alt_chains[1];
+    let def_entry = ct.chains.get(&def_chain).unwrap();
+    let alt1_entry = ct.chains.get(&alt1).unwrap();
+    let alt2_entry = ct.chains.get(&alt2).unwrap();
+    let def_target = &targets[(def_entry.head().unwrap().0 - 1) as usize];
+    let alt1_target = &targets[(alt1_entry.head().unwrap().0 - 1) as usize];
+    let alt2_target = &targets[(alt2_entry.head().unwrap().0 - 1) as usize];
+    let def_ep = EndpointAddr::from(
+        ct.targets
+            .get(&def_entry.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+    let alt1_ep = EndpointAddr::from(
+        ct.targets
+            .get(&alt1_entry.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+    let alt2_ep = EndpointAddr::from(
+        ct.targets
+            .get(&alt2_entry.head().unwrap())
+            .unwrap()
+            .endpoint
+            .as_str(),
+    );
+
+    let res = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    let def_cap = res.write_cap.unwrap();
+    assert_eq!(def_cap.chain_id, def_chain);
+    assert_eq!(def_cap.chunk_index, 0);
+    assert!(!def_cap.is_redirect_hydrate());
+
+    let tcp = TcpTransport::new();
+    let tr = DualModeTransport::tcp_only(Arc::clone(&tcp), DualModeConfig::default());
+    let data = vec![0x33u8; 4096];
+    let mk_write = |chain_id: ChainId, epoch: zulufs_common::ChainEpoch, cid: ChunkId| {
+        zulufs_common::encode_compact(&StorageWriteChunkReq {
+            chain_id,
+            chain_epoch: epoch,
+            chunk_id: cid,
+            offset: 0,
+            len: 4096,
+            truncate_seq: 0,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: cs4k(&data),
+            inline_data: Some(data.clone()),
+            rma_window: None,
+        })
+        .unwrap()
+    };
+    let mk_hydrate = |new_chain: ChainId, new_epoch: zulufs_common::ChainEpoch| {
+        zulufs_common::encode_compact(&CraqHydrateRedirectReq {
+            old_chain_id: def_chain,
+            old_head_endpoint: def_ep.as_str().to_owned(),
+            old_chain_epoch: def_entry.chain_epoch,
+            new_chain_id: new_chain,
+            new_chain_epoch: new_epoch,
+            chunk_id: chunk0,
+            patch_offset: 0,
+            patch_len: 4096,
+            truncate_seq: 0,
+            min_valid_truncate_seq: 0,
+            checksums: cs4k(&data),
+            inline_data: Some(data.clone()),
+            rma_window: None,
+        })
+        .unwrap()
+    };
+    let mk_hdr = |op: RpcOpCode, req_id: u64, cid: ChainId, epoch: zulufs_common::ChainEpoch| {
+        WireFrameHeader::new(
+            op as u16,
+            WIRE_FLAG_HAS_WRITE_CAP | WIRE_FLAG_MUTATING,
+            req_id,
+            epoch,
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(cid, epoch, false)
+    };
+
+    // 1. Cross-chain replay of def_cap to alt1 is rejected with zero data on alt1.
+    let err_chain = tr
+        .call_rpc(
+            &alt1_ep,
+            mk_hdr(
+                RpcOpCode::StorageWriteChunk,
+                1,
+                alt1,
+                alt1_entry.chain_epoch,
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &def_cap,
+                &mk_write(alt1, alt1_entry.chain_epoch, chunk0),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_chain, ZulufsError::PermissionDenied(ref m) if m.contains("write capability chain mismatch")),
+        "expected chain mismatch, got {err_chain:?}"
+    );
+    assert!(
+        alt1_target
+            .meta_store()
+            .get_chunk_meta(&**alt1_target.kv(), alt1, chunk0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Wrong chunk_index replay on def_chain is rejected.
+    let err_chunk = tr
+        .call_rpc(
+            &def_ep,
+            mk_hdr(
+                RpcOpCode::StorageWriteChunk,
+                2,
+                def_chain,
+                def_entry.chain_epoch,
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &def_cap,
+                &mk_write(def_chain, def_entry.chain_epoch, chunk1),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_chunk, ZulufsError::PermissionDenied(_)));
+
+    // 3. Normal def_cap rejected on CraqHydrateRedirect to alt1.
+    let err_flag = tr
+        .call_rpc(
+            &alt1_ep,
+            mk_hdr(
+                RpcOpCode::CraqHydrateRedirect,
+                3,
+                alt1,
+                alt1_entry.chain_epoch,
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &def_cap,
+                &mk_hydrate(alt1, alt1_entry.chain_epoch),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_flag, ZulufsError::PermissionDenied(_)));
+
+    // 4. Legitimate write on def_chain succeeds.
+    tr.call_rpc(
+        &def_ep,
+        mk_hdr(
+            RpcOpCode::StorageWriteChunk,
+            4,
+            def_chain,
+            def_entry.chain_epoch,
+        ),
+        bytes::Bytes::from(prepend_write_cap(
+            &def_cap,
+            &mk_write(def_chain, def_entry.chain_epoch, chunk0),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(
+        def_target
+            .meta_store()
+            .get_chunk_meta(&**def_target.kv(), def_chain, chunk0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 5. Authorize redirect def_chain -> alt1: rcap1 is hydrate-only and bound to alt1.
+    let rcap1 = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt1,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap;
+    assert!(rcap1.is_redirect_hydrate());
+    assert_eq!(rcap1.chain_id, alt1);
+    assert!(matches!(
+        tr.call_rpc(
+            &alt1_ep,
+            mk_hdr(
+                RpcOpCode::StorageWriteChunk,
+                5,
+                alt1,
+                alt1_entry.chain_epoch
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &rcap1,
+                &mk_write(alt1, alt1_entry.chain_epoch, chunk0),
+            )),
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+    assert!(matches!(
+        tr.call_rpc(
+            &alt2_ep,
+            mk_hdr(
+                RpcOpCode::CraqHydrateRedirect,
+                6,
+                alt2,
+                alt2_entry.chain_epoch,
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &rcap1,
+                &mk_hydrate(alt2, alt2_entry.chain_epoch),
+            )),
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+    tr.call_rpc(
+        &alt1_ep,
+        mk_hdr(
+            RpcOpCode::CraqHydrateRedirect,
+            7,
+            alt1,
+            alt1_entry.chain_epoch,
+        ),
+        bytes::Bytes::from(prepend_write_cap(
+            &rcap1,
+            &mk_hydrate(alt1, alt1_entry.chain_epoch),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(
+        alt1_target
+            .meta_store()
+            .get_chunk_meta(&**alt1_target.kv(), alt1, chunk0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. Switching redirect candidate to alt2 bumps cap_gen, revokes rcap1, immediately deletes alt1,
+    //    and allows hydrating alt2 with rcap2.
+    let rcap2 = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt2,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap()
+        .write_cap;
+    assert!(rcap2.cap_gen > rcap1.cap_gen);
+    assert!(matches!(
+        tr.call_rpc(
+            &alt1_ep,
+            mk_hdr(
+                RpcOpCode::CraqHydrateRedirect,
+                8,
+                alt1,
+                alt1_entry.chain_epoch,
+            ),
+            bytes::Bytes::from(prepend_write_cap(
+                &rcap1,
+                &mk_hydrate(alt1, alt1_entry.chain_epoch),
+            )),
+        )
+        .await
+        .unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+    assert!(
+        alt1_target
+            .meta_store()
+            .get_chunk_meta(&**alt1_target.kv(), alt1, chunk0)
+            .await
+            .unwrap()
+            .is_none(),
+        "switching redirect candidate must delete superseded alt1"
+    );
+    tr.call_rpc(
+        &alt2_ep,
+        mk_hdr(
+            RpcOpCode::CraqHydrateRedirect,
+            9,
+            alt2,
+            alt2_entry.chain_epoch,
+        ),
+        bytes::Bytes::from(prepend_write_cap(
+            &rcap2,
+            &mk_hydrate(alt2, alt2_entry.chain_epoch),
+        )),
+    )
+    .await
+    .unwrap();
+    assert!(
+        alt2_target
+            .meta_store()
+            .get_chunk_meta(&**alt2_target.kv(), alt2, chunk0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 7. Unlink without committing override + graveyard GC reclaims BOTH def_chain and alt2 and refunds quota.
+    client.close(&fh).await.unwrap();
+    client.unlink(qdir, "c33_sec.bin").await.unwrap();
+    let _ = s0.run_graveyard_pass().await.unwrap();
+    for (label, target, cid) in [
+        ("def_chain", def_target, def_chain),
+        ("alt1", alt1_target, alt1),
+        ("alt2", alt2_target, alt2),
+    ] {
+        assert!(
+            target
+                .meta_store()
+                .get_chunk_meta(&**target.kv(), cid, chunk0)
+                .await
+                .unwrap()
+                .is_none(),
+            "graveyard GC must reclaim {label}"
+        );
+    }
+    let usage = s0
+        .get_dir_quota(GetDirQuotaReq { dir_ino: qdir })
+        .await
+        .unwrap()
+        .quota
+        .unwrap();
+    assert_eq!(usage.used_bytes, 0);
+
     tcp.shutdown();
     client.shutdown();
     for s in storages {

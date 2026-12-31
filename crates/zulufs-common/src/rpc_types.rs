@@ -110,6 +110,7 @@ pub enum RpcOpCode {
     NsGetInodeQuotaUsage = 0x0342,
     NsReserveChunksV2 = 0x0343,
     NsGetWriteCapEpoch = 0x0344,
+    NsAuthorizeChunkRedirect = 0x0345,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -240,6 +241,7 @@ impl RpcOpCode {
             0x0342 => Some(Self::NsGetInodeQuotaUsage),
             0x0343 => Some(Self::NsReserveChunksV2),
             0x0344 => Some(Self::NsGetWriteCapEpoch),
+            0x0345 => Some(Self::NsAuthorizeChunkRedirect),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1114,6 +1116,22 @@ pub struct GetWriteCapEpochReq {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GetWriteCapEpochResp {
     pub shard_cap_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizeChunkRedirectReq {
+    pub chunk_id: ChunkId,
+    pub old_chain_id: ChainId,
+    pub new_chain_id: ChainId,
+    pub observed_truncate_seq: u32,
+    pub min_write_end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizeChunkRedirectResp {
+    pub write_cap: crate::auth::WriteCapToken,
+    pub paid_byte_limit: Option<u64>,
+    pub truncate_seq: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

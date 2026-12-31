@@ -4630,11 +4630,36 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: zulufs_common::ReserveChunksV2Req,
     ) -> zulufs_common::Result<ReserveChunksV2Resp> {
         let inode_id = req.inode_id;
+        let target_chunk_idx = req.target_chunk_idx;
         let raw = self
             .propose_quota_aware(NamespaceCmd::ReserveChunksV2(req))
             .await?;
-        let (mut resp, cap_gen, shard_cap_epoch): (ReserveChunksV2Resp, u64, u64) =
-            zulufs_common::decode_compact(&raw)?;
+        let (mut resp, cap_gen, shard_cap_epoch, stripe_seed, override_current_chain): (
+            ReserveChunksV2Resp,
+            u64,
+            u64,
+            zulufs_common::StripeSeed,
+            Option<zulufs_common::ChainId>,
+        ) = zulufs_common::decode_compact(&raw)?;
+        let authorized_chain = match override_current_chain {
+            Some(c) => c,
+            None => match graveyard_gc::resolve_default_hrw_chain(
+                &self.placement,
+                &self.transport,
+                stripe_seed,
+                ChunkId::new(inode_id, target_chunk_idx),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(ZulufsError::EntryNotFound(_))
+                    if self.placement.fsm().snapshot_chain_table().1 == 0 =>
+                {
+                    zulufs_common::ChainId(0)
+                }
+                Err(e) => return Err(e),
+            },
+        };
         let cap_key =
             graveyard_gc::ZeroizingSecret(zulufs_common::derive_write_cap_key(&self.node_secret));
         let now_ms = zulufs_common::current_wall_ms();
@@ -4642,6 +4667,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             Some(lim) => zulufs_common::WriteCapToken::sign_with_flags(
                 &cap_key.0,
                 inode_id,
+                target_chunk_idx,
+                authorized_chain,
                 resp.truncate_seq,
                 cap_gen,
                 shard_cap_epoch,
@@ -4656,6 +4683,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 zulufs_common::WriteCapToken::sign_with_flags(
                     &cap_key.0,
                     inode_id,
+                    target_chunk_idx,
+                    authorized_chain,
                     resp.truncate_seq,
                     cap_gen,
                     shard_cap_epoch,
@@ -4666,6 +4695,180 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             }
         });
         Ok(resp)
+    }
+
+    pub async fn authorize_chunk_redirect(
+        &self,
+        req: zulufs_common::AuthorizeChunkRedirectReq,
+    ) -> zulufs_common::Result<zulufs_common::AuthorizeChunkRedirectResp> {
+        if req.new_chain_id == zulufs_common::ChainId(0) || req.old_chain_id == req.new_chain_id {
+            return Err(ZulufsError::InvalidArgument(
+                "authorize_chunk_redirect requires non-zero new_chain_id != old_chain_id".into(),
+            ));
+        }
+        let mut ct = if self.placement.is_leader() {
+            self.placement.fsm().snapshot_chain_table().0
+        } else {
+            fetch_chain_table(
+                &self.placement,
+                &self.transport,
+                Some(req.new_chain_id),
+                false,
+            )
+            .await?
+        };
+        let needs_refresh = !ct.chains.contains_key(&req.old_chain_id)
+            || ct
+                .chains
+                .get(&req.new_chain_id)
+                .is_none_or(|e| e.read_only_degraded || e.members.is_empty());
+        if needs_refresh
+            && let Ok(fresh) = fetch_chain_table(
+                &self.placement,
+                &self.transport,
+                Some(req.new_chain_id),
+                true,
+            )
+            .await
+        {
+            ct = fresh;
+        }
+        if !ct.chains.contains_key(&req.old_chain_id) {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "authorize_chunk_redirect unknown old_chain_id {:?}",
+                req.old_chain_id
+            )));
+        }
+        let Some(new_entry) = ct.chains.get(&req.new_chain_id) else {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "authorize_chunk_redirect unknown new_chain_id {:?}",
+                req.new_chain_id
+            )));
+        };
+        if new_entry.read_only_degraded || new_entry.members.is_empty() {
+            return Err(ZulufsError::NoSpaceSoftWatermark {
+                slice_id: zulufs_common::SliceId(0),
+                available_bytes: 0,
+                required_bytes: 0,
+            });
+        }
+        let attr = self
+            .fsm
+            .load_inode(self.kv.as_ref(), self.cfs, req.chunk_id.inode_id)
+            .await?
+            .ok_or_else(|| ZulufsError::EntryNotFound(format!("{:?}", req.chunk_id.inode_id)))?;
+        let default_chain = graveyard_gc::resolve_default_hrw_chain(
+            &self.placement,
+            &self.transport,
+            attr.stripe_seed,
+            req.chunk_id,
+        )
+        .await?;
+        let raw = self
+            .propose_quota_aware(NamespaceCmd::AuthorizeChunkRedirect {
+                req: req.clone(),
+                default_chain,
+            })
+            .await?;
+        type AuthorizeRedirectOutcome = (
+            Option<u64>,
+            u64,
+            u32,
+            u64,
+            u64,
+            Option<u64>,
+            Option<(zulufs_common::ChainId, u32, u64)>,
+        );
+        let (
+            paid_byte_limit,
+            alloc_limit,
+            truncate_seq,
+            cap_gen,
+            shard_cap_epoch,
+            bumped_cap_gen,
+            superseded,
+        ): AuthorizeRedirectOutcome = zulufs_common::decode_compact(&raw)?;
+        if let Some(new_gen) = bumped_cap_gen {
+            self.push_storage_write_cap_revoke(Some((req.chunk_id.inode_id, new_gen)), None, true)
+                .await?;
+        }
+        if let Some((old_cand, cutoff, task_id)) = superseded {
+            let del_ok = match graveyard_gc::send_storage_delete(
+                &self.transport,
+                &ct,
+                old_cand,
+                req.chunk_id,
+                Some(cutoff),
+                &self.node_secret,
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(ZulufsError::StaleChainEpoch { .. }) => {
+                    if let Ok(fresh) =
+                        fetch_chain_table(&self.placement, &self.transport, Some(old_cand), true)
+                            .await
+                    {
+                        graveyard_gc::send_storage_delete(
+                            &self.transport,
+                            &fresh,
+                            old_cand,
+                            req.chunk_id,
+                            Some(cutoff),
+                            &self.node_secret,
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if del_ok {
+                let _ = self
+                    .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                        task_id,
+                        prune_cutoff: None,
+                    })
+                    .await;
+            }
+        }
+        let cap_key =
+            graveyard_gc::ZeroizingSecret(zulufs_common::derive_write_cap_key(&self.node_secret));
+        let now_ms = zulufs_common::current_wall_ms();
+        let write_cap = match paid_byte_limit {
+            Some(lim) => zulufs_common::WriteCapToken::sign_with_flags(
+                &cap_key.0,
+                req.chunk_id.inode_id,
+                req.chunk_id.chunk_index,
+                req.new_chain_id,
+                truncate_seq,
+                cap_gen,
+                shard_cap_epoch,
+                zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
+                lim,
+                now_ms.saturating_add(zulufs_common::DEFAULT_FINITE_WRITE_CAP_TTL_MS),
+            ),
+            None => zulufs_common::WriteCapToken::sign_with_flags(
+                &cap_key.0,
+                req.chunk_id.inode_id,
+                req.chunk_id.chunk_index,
+                req.new_chain_id,
+                truncate_seq,
+                cap_gen,
+                shard_cap_epoch,
+                zulufs_common::WRITE_CAP_FLAG_UNLIMITED
+                    | zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
+                alloc_limit,
+                now_ms.saturating_add(zulufs_common::DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS),
+            ),
+        };
+        Ok(zulufs_common::AuthorizeChunkRedirectResp {
+            write_cap,
+            paid_byte_limit,
+            truncate_seq,
+        })
     }
 
     async fn cleanup_orphan_redirect_chain(
@@ -7117,6 +7320,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::Truncate { req: r, .. } => inodes.push(r.inode_id),
             NamespaceCmd::ReserveChunks(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReserveChunksV2(r) => inodes.push(r.inode_id),
+            NamespaceCmd::AuthorizeChunkRedirect { req: r, .. } => inodes.push(r.chunk_id.inode_id),
             NamespaceCmd::RecordChunkStripeOverride(r) => inodes.push(r.chunk_id.inode_id),
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReportSessionState { reported_sizes, .. } => {

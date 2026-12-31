@@ -1948,11 +1948,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
     }
 
     /// Verifies that `cap` cryptographically authorizes writing `[chunk_start..chunk_start + end_in_chunk)`
-    /// for `(chunk_id.inode_id, truncate_seq)` at the current wall-clock time.
+    /// for `(chain_id, chunk_id, truncate_seq)` with matching redirect-hydrate scope at the current wall-clock time.
     pub(crate) fn enforce_write_cap(
         &self,
         cap: Option<&WriteCapToken>,
+        chain_id: ChainId,
         chunk_id: ChunkId,
+        expect_redirect_hydrate: bool,
         truncate_seq: u32,
         end_in_chunk: u32,
     ) -> Result<()> {
@@ -1970,15 +1972,24 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let (min_cap_gen, min_shard_cap_epoch) =
             self.write_cap_revocation_floors(chunk_id.inode_id, now_ms);
         match (cap, key_opt.as_ref(), required) {
-            (Some(c), Some(key), _) => c.verify(
-                key.as_bytes(),
-                chunk_id.inode_id,
-                Some(truncate_seq),
-                min_cap_gen,
-                min_shard_cap_epoch,
-                write_end,
-                now_ms,
-            ),
+            (Some(c), Some(key), _) => {
+                if c.chain_id == ChainId(0) {
+                    return Err(ZulufsError::PermissionDenied(
+                        "write capability missing authorized chain".into(),
+                    ));
+                }
+                c.verify(
+                    key.as_bytes(),
+                    chunk_id,
+                    chain_id,
+                    expect_redirect_hydrate,
+                    Some(truncate_seq),
+                    min_cap_gen,
+                    min_shard_cap_epoch,
+                    write_end,
+                    now_ms,
+                )
+            }
             (Some(_), None, true) => Err(ZulufsError::PermissionDenied(
                 "storage write capability key not initialized".into(),
             )),
@@ -1993,6 +2004,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     fn enforce_write_cap_for_tombstone(
         &self,
         cap: Option<&WriteCapToken>,
+        chain_id: ChainId,
         chunk_id: ChunkId,
         local_truncate_seq: Option<u32>,
     ) -> Result<()> {
@@ -2011,9 +2023,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
             self.write_cap_revocation_floors(chunk_id.inode_id, now_ms);
         match (cap, key_opt.as_ref(), required) {
             (Some(c), Some(key), _) => {
+                if c.chain_id == ChainId(0) {
+                    return Err(ZulufsError::PermissionDenied(
+                        "write capability missing authorized chain".into(),
+                    ));
+                }
                 c.verify(
                     key.as_bytes(),
-                    chunk_id.inode_id,
+                    chunk_id,
+                    chain_id,
+                    false,
                     None,
                     min_cap_gen,
                     min_shard_cap_epoch,
@@ -2538,7 +2557,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
                                 .into(),
                         ));
                     }
-                    self.enforce_write_cap_for_tombstone(cap.as_ref(), req.chunk_id, None)?;
+                    self.enforce_write_cap_for_tombstone(
+                        cap.as_ref(),
+                        req.chain_id,
+                        req.chunk_id,
+                        None,
+                    )?;
                 }
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
                 let _guard = self
@@ -2554,6 +2578,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         .await?;
                     self.enforce_write_cap_for_tombstone(
                         cap.as_ref(),
+                        req.chain_id,
                         req.chunk_id,
                         local_meta.as_ref().map(|m| m.truncate_seq),
                     )?;
@@ -3484,7 +3509,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 "StorageStreamSubblock exceeds 64 MiB chunk boundary".into(),
             ));
         }
-        self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, end_in_chunk)?;
+        self.enforce_write_cap(
+            cap.as_ref(),
+            req.chain_id,
+            req.chunk_id,
+            false,
+            req.truncate_seq,
+            end_in_chunk,
+        )?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_pinned(ctx, &req).await?;
         let checksums = wire_to_local_checksums(&req.checksums, req.offset, data.as_slice())?;
@@ -3624,9 +3656,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         "StorageStreamSubblock staged length overflow".into(),
                     )
                 })?;
-            if let Err(err) =
-                self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, staged_end)
-            {
+            if let Err(err) = self.enforce_write_cap(
+                cap.as_ref(),
+                req.chain_id,
+                req.chunk_id,
+                false,
+                req.truncate_seq,
+                staged_end,
+            ) {
                 let _ = staged.detach_pinned_to_bytes();
                 self.stream_staging.lock().entry(key).or_insert(staged);
                 return Err(err);
@@ -3740,7 +3777,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 req.offset, end_in_chunk
             )));
         }
-        self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, end_in_chunk)?;
+        self.enforce_write_cap(
+            cap.as_ref(),
+            req.chain_id,
+            req.chunk_id,
+            false,
+            req.truncate_seq,
+            end_in_chunk,
+        )?;
         self.validate_head_write(req.chain_id, req.chain_epoch)?;
         let data = self.fetch_write_pinned(ctx, &req).await?;
         // Re-validate TargetLeaseAnchor + Head ChainEpoch after async RMA pull and before write!
@@ -8175,20 +8219,43 @@ mod tests {
         .unwrap();
         srv2.set_write_cap_key_for_test(Some(cap_key), true);
         let exp = current_wall_ms().saturating_add(60_000);
-        let old_inode_cap = WriteCapToken::sign(&cap_key, ino, 0, 4, 3, Some(4096), exp);
+        let old_inode_cap =
+            WriteCapToken::sign(&cap_key, ino, 0, ChainId(1), 0, 4, 3, Some(4096), exp);
         assert!(matches!(
-            srv2.enforce_write_cap(Some(&old_inode_cap), ChunkId::new(ino, 0), 0, 4096),
+            srv2.enforce_write_cap(
+                Some(&old_inode_cap),
+                ChainId(1),
+                ChunkId::new(ino, 0),
+                false,
+                0,
+                4096
+            ),
             Err(ZulufsError::PermissionDenied(_))
         ));
-        let old_epoch_cap = WriteCapToken::sign(&cap_key, other_ino, 0, 0, 2, Some(4096), exp);
+        let old_epoch_cap =
+            WriteCapToken::sign(&cap_key, other_ino, 0, ChainId(1), 0, 0, 2, Some(4096), exp);
         assert!(matches!(
-            srv2.enforce_write_cap(Some(&old_epoch_cap), ChunkId::new(other_ino, 0), 0, 4096),
+            srv2.enforce_write_cap(
+                Some(&old_epoch_cap),
+                ChainId(1),
+                ChunkId::new(other_ino, 0),
+                false,
+                0,
+                4096
+            ),
             Err(ZulufsError::PermissionDenied(_))
         ));
-        let fresh_cap = WriteCapToken::sign(&cap_key, ino, 0, 5, 3, Some(4096), exp);
+        let fresh_cap = WriteCapToken::sign(&cap_key, ino, 0, ChainId(1), 0, 5, 3, Some(4096), exp);
         assert!(
-            srv2.enforce_write_cap(Some(&fresh_cap), ChunkId::new(ino, 0), 0, 4096)
-                .is_ok()
+            srv2.enforce_write_cap(
+                Some(&fresh_cap),
+                ChainId(1),
+                ChunkId::new(ino, 0),
+                false,
+                0,
+                4096
+            )
+            .is_ok()
         );
 
         srv2.shutdown();
@@ -8539,8 +8606,10 @@ mod tests {
         let chunk1 = ChunkId::new(ino, 1);
         let tcp = TcpTransport::new();
         let exp = current_wall_ms().saturating_add(60_000);
-        let cap_c0_tseq1 = WriteCapToken::sign(&cap_key, ino, 1, 1, 0, Some(96 * 1024), exp);
-        let cap_c0_tseq2 = WriteCapToken::sign(&cap_key, ino, 2, 1, 0, Some(96 * 1024), exp);
+        let cap_c0_tseq1 =
+            WriteCapToken::sign(&cap_key, ino, 0, cid, 1, 1, 0, Some(96 * 1024), exp);
+        let cap_c0_tseq2 =
+            WriteCapToken::sign(&cap_key, ino, 0, cid, 2, 1, 0, Some(96 * 1024), exp);
 
         // Seed chunk0 with truncate_seq = 2 so stale tseq=1 can be tested.
         let data = vec![0xABu8; 4096];
@@ -8687,5 +8756,107 @@ mod tests {
 
         srv.shutdown();
         tcp.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cycle33_write_cap_enforces_chain_chunk_and_redirect_flag_isolation() {
+        let kv = Arc::new(MemoryEngine::new());
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 1;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let driver = IoDriver::with_default_portable().unwrap();
+        let target = Arc::new(StorageTarget::open_with_kv(tcfg, kv, driver).await.unwrap());
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 33,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            target,
+        )
+        .await
+        .unwrap();
+        let cap_key =
+            zulufs_common::derive_write_cap_key(&zulufs_common::default_node_auth_secret());
+        srv.set_write_cap_key_for_test(Some(cap_key), true);
+
+        let ino = InodeId::new(HomeShardId(0), 3301).unwrap();
+        let chunk0 = ChunkId::new(ino, 0);
+        let chunk1 = ChunkId::new(ino, 1);
+        let exp = current_wall_ms().saturating_add(60_000);
+        let normal_c1 =
+            WriteCapToken::sign(&cap_key, ino, 0, ChainId(1), 0, 0, 0, Some(96 * 1024), exp);
+        let zero_chain =
+            WriteCapToken::sign(&cap_key, ino, 0, ChainId(0), 0, 0, 0, Some(96 * 1024), exp);
+        let redirect_c2 = WriteCapToken::sign_with_flags(
+            &cap_key,
+            ino,
+            0,
+            ChainId(2),
+            0,
+            0,
+            0,
+            zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
+            96 * 1024,
+            exp,
+        );
+
+        assert!(
+            srv.enforce_write_cap(Some(&normal_c1), ChainId(1), chunk0, false, 0, 4096)
+                .is_ok()
+        );
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&normal_c1), ChainId(2), chunk0, false, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&normal_c1), ChainId(1), chunk1, false, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chunk_index mismatch")
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&normal_c1), ChainId(1), chunk0, true, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&zero_chain), ChainId(0), chunk0, false, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("missing authorized chain")
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&redirect_c2), ChainId(2), chunk0, false, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("redirect flag mismatch")
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap(Some(&redirect_c2), ChainId(3), chunk0, true, 0, 4096),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("chain mismatch")
+        ));
+        assert!(
+            srv.enforce_write_cap(Some(&redirect_c2), ChainId(2), chunk0, true, 0, 4096)
+                .is_ok()
+        );
+        assert!(
+            srv.enforce_write_cap_for_tombstone(Some(&normal_c1), ChainId(1), chunk0, None)
+                .is_ok()
+        );
+        assert!(matches!(
+            srv.enforce_write_cap_for_tombstone(Some(&normal_c1), ChainId(2), chunk0, None),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap_for_tombstone(Some(&redirect_c2), ChainId(2), chunk0, None),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            srv.enforce_write_cap_for_tombstone(Some(&zero_chain), ChainId(0), chunk0, None),
+            Err(ZulufsError::PermissionDenied(msg)) if msg.contains("missing authorized chain")
+        ));
+        srv.shutdown();
     }
 }

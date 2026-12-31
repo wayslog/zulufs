@@ -3782,7 +3782,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     "hydrate patch exceeds 64 MiB chunk boundary".into(),
                 ));
             }
-            self.enforce_write_cap(cap.as_ref(), req.chunk_id, req.truncate_seq, patch_end_u32)?;
+            self.enforce_write_cap(
+                cap.as_ref(),
+                req.new_chain_id,
+                req.chunk_id,
+                true,
+                req.truncate_seq,
+                patch_end_u32,
+            )?;
             self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
             if req.old_chain_id == req.new_chain_id {
                 return Err(ZulufsError::InvalidArgument(
@@ -3930,7 +3937,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             let final_len = old_bytes.len().max(patch_end);
             self.enforce_write_cap(
                 cap.as_ref(),
+                req.new_chain_id,
                 req.chunk_id,
+                true,
                 req.truncate_seq,
                 final_len as u32,
             )?;

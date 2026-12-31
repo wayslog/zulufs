@@ -4,9 +4,10 @@
 
 use bytes::Bytes;
 use zulufs_common::{
-    CHUNK_SIZE_BYTES, ChunkAllocMap, ChunkStripeRecord, DirEntry, ExpectedDentry, FileType,
-    FlockMode, InodeAttr, InodeId, OpenFileResp, RenameReq, ReserveChunksResp, ReserveChunksV2Resp,
-    Result, SealAndAtomicRenameReq, UnlinkReq, WriteBufferMode, ZulufsError, dir_name_hash16,
+    CHUNK_SIZE_BYTES, ChainId, ChunkAllocMap, ChunkId, ChunkStripeRecord, DirEntry, ExpectedDentry,
+    FileType, FlockMode, InodeAttr, InodeId, OpenFileResp, RenameReq, ReserveChunksResp,
+    ReserveChunksV2Resp, Result, SealAndAtomicRenameReq, UnlinkReq, WriteBufferMode, ZulufsError,
+    dir_name_hash16,
 };
 use zulufs_kv::{
     CHUNK_STRIPE_KEY_TAG, DirIndexStore, KvEngine, KvWriteBatch, PurgedInodeDelta, RmwOp,
@@ -153,6 +154,46 @@ pub(crate) fn stage_deferred_task<B: KvWriteBatch>(
     Ok(())
 }
 
+async fn stage_pending_redirect_reclaims_from<K: KvEngine>(
+    kv: &K,
+    cfs: GroupCfHandles,
+    batch: &mut K::Batch,
+    counters: &mut NamespaceCounters,
+    inode_id: InodeId,
+    min_chunk_idx: u32,
+    cutoff_truncate_seq: Option<u32>,
+) -> Result<bool> {
+    let cr_prefix = encode_pending_chunk_redirect_inode_prefix(inode_id);
+    let mut staged = false;
+    for (cr_k, cr_v) in kv.scan_prefix(cfs.state_cf, &cr_prefix).await? {
+        if cr_k.len() != 15 {
+            batch.delete(cfs.state_cf, &cr_k);
+            continue;
+        }
+        let chunk_idx = u32::from_be_bytes(cr_k[11..15].try_into().expect("4 bytes"));
+        if chunk_idx < min_chunk_idx {
+            continue;
+        }
+        batch.delete(cfs.state_cf, &cr_k);
+        let pending: PendingChunkRedirect = zulufs_common::decode_compact(&cr_v)?;
+        let tid = counters.next_reclaim_task_id;
+        counters.next_reclaim_task_id = tid.saturating_add(1);
+        stage_deferred_task(
+            cfs,
+            batch,
+            &DeferredReclaimTask::DeleteChunkOnChain {
+                task_id: tid,
+                chain_id: pending.candidate_chain,
+                chunk_id: ChunkId::new(inode_id, chunk_idx),
+                cutoff_truncate_seq: cutoff_truncate_seq
+                    .unwrap_or_else(|| pending.truncate_seq.saturating_add(1)),
+            },
+        )?;
+        staged = true;
+    }
+    Ok(staged)
+}
+
 #[inline]
 fn reserved_bytes_fully_charged(attr: &InodeAttr) -> bool {
     u64::from(attr.alloc_map.reserved_upper_bound()).saturating_mul(CHUNK_SIZE_BYTES as u64)
@@ -265,6 +306,19 @@ async fn apply_truncate_inner<K: KvEngine>(
                     },
                 )?;
             }
+        }
+        if stage_pending_redirect_reclaims_from(
+            kv,
+            cfs,
+            batch,
+            counters,
+            attr.inode_id,
+            0,
+            Some(new_seq),
+        )
+        .await?
+        {
+            *counters_dirty = true;
         }
     }
     // On expand (`new_size > old_size`): preserve `fence.pending_zero_offset` unchanged and leave
@@ -1605,6 +1659,16 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                         kept,
                                         cutoff_seq,
                                     )?;
+                                    let _ = stage_pending_redirect_reclaims_from(
+                                        kv,
+                                        cfs,
+                                        batch,
+                                        counters,
+                                        req.inode_id,
+                                        0,
+                                        Some(cutoff_seq),
+                                    )
+                                    .await?;
                                 }
                                 if has_partial_tail {
                                     let pz = fence
@@ -1634,6 +1698,29 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 }
                                 fsm.stage_truncate_fence(cfs, batch, req.inode_id, &fence)?;
                             }
+                        } else if has_tail_over_reserved(&attr.alloc_map, kept)
+                            && !kv
+                                .scan_prefix(
+                                    cfs.state_cf,
+                                    &encode_pending_chunk_redirect_inode_prefix(req.inode_id),
+                                )
+                                .await?
+                                .is_empty()
+                        {
+                            let counters = match counters_opt.as_mut() {
+                                Some(c) => c,
+                                None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                            };
+                            let _ = stage_pending_redirect_reclaims_from(
+                                kv,
+                                cfs,
+                                batch,
+                                counters,
+                                req.inode_id,
+                                kept,
+                                None,
+                            )
+                            .await?;
                         }
                         match &mut attr.alloc_map {
                             ChunkAllocMap::Dense { chunk_count } => {
@@ -2024,6 +2111,16 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 let paid_byte_limit = has_finite_quota.then(|| attr.size.saturating_add(next_qr));
                 let cap_gen = load_inode_write_cap_gen(kv, cfs, inode_id).await?;
                 let shard_cap_epoch = load_shard_write_cap_epoch(kv, cfs).await?;
+                let stripe_key = encode_chunk_stripe_key(
+                    CHUNK_STRIPE_KEY_TAG,
+                    ChunkId::new(inode_id, target_chunk_idx),
+                );
+                let override_current_chain = match kv.get(cfs.state_cf, &stripe_key).await? {
+                    Some(raw) => Some(
+                        zulufs_common::decode_compact::<ChunkStripeRecord>(&raw)?.current_chain,
+                    ),
+                    None => None,
+                };
                 let resp = ReserveChunksV2Resp {
                     alloc_map: attr.alloc_map,
                     truncate_seq: attr.truncate_seq,
@@ -2032,7 +2129,13 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     paid_byte_limit,
                     write_cap: None,
                 };
-                zulufs_common::encode_compact(&(resp, cap_gen, shard_cap_epoch))
+                zulufs_common::encode_compact(&(
+                    resp,
+                    cap_gen,
+                    shard_cap_epoch,
+                    attr.stripe_seed,
+                    override_current_chain,
+                ))
             } else {
                 let resp = ReserveChunksResp {
                     alloc_map: attr.alloc_map,
@@ -2094,12 +2197,38 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
             {
                 rec.historical_chains.push(rec.current_chain);
             }
+            rec.historical_chains.retain(|&c| c != req.new_chain_id);
             rec.current_chain = req.new_chain_id;
 
             let enc_rec = zulufs_common::encode_compact(&rec)?;
             batch.put(cfs.state_cf, &key, &enc_rec);
 
             let mut counters_opt: Option<NamespaceCounters> = None;
+            let mut staged_cr_task = false;
+            let cr_key = encode_pending_chunk_redirect_key(req.chunk_id);
+            if let Some(cr_raw) = kv.get(cfs.state_cf, &cr_key).await? {
+                let prev: PendingChunkRedirect = zulufs_common::decode_compact(&cr_raw)?;
+                batch.delete(cfs.state_cf, &cr_key);
+                if prev.candidate_chain != req.new_chain_id
+                    && prev.candidate_chain != req.old_chain_id.unwrap_or(ChainId(0))
+                    && !rec.historical_chains.contains(&prev.candidate_chain)
+                {
+                    let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
+                    let tid = counters.next_reclaim_task_id;
+                    counters.next_reclaim_task_id = tid.saturating_add(1);
+                    stage_deferred_task(
+                        cfs,
+                        batch,
+                        &DeferredReclaimTask::DeleteChunkOnChain {
+                            task_id: tid,
+                            chain_id: prev.candidate_chain,
+                            chunk_id: req.chunk_id,
+                            cutoff_truncate_seq: prev.truncate_seq.saturating_add(1),
+                        },
+                    )?;
+                    staged_cr_task = true;
+                }
+            }
             attr.has_stripe_overrides = true;
             if !attr.alloc_map.is_allocated(req.chunk_id.chunk_index)
                 && attr.quota_root_ino.is_some()
@@ -2135,7 +2264,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 if let Some((rem, _)) = plan
                     && inode_max_writable_tail_bytes(&attr.alloc_map, attr.size) > cur_qr
                 {
-                    let counters = counters_opt.insert(fsm.load_counters(kv, cfs).await?);
+                    let counters = match counters_opt.as_mut() {
+                        Some(c) => c,
+                        None => counters_opt.insert(fsm.load_counters(kv, cfs).await?),
+                    };
                     let next_qr = commit_chunk_reservation_charge_cached(
                         fsm,
                         kv,
@@ -2152,7 +2284,7 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         false,
                     )
                     .await?;
-                    if next_qr == cur_qr {
+                    if next_qr == cur_qr && !staged_cr_task {
                         counters_opt = None;
                     }
                 }
@@ -2595,6 +2727,19 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                                 )? {
                                     counters_dirty = true;
                                 }
+                                if stage_pending_redirect_reclaims_from(
+                                    kv,
+                                    cfs,
+                                    batch,
+                                    &mut counters,
+                                    *ino,
+                                    0,
+                                    Some(cutoff_seq),
+                                )
+                                .await?
+                                {
+                                    counters_dirty = true;
+                                }
                             }
                             if has_partial_tail {
                                 let pz = fence
@@ -2648,6 +2793,10 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 batch.delete(cfs.state_cf, &encode_ino_key(b"L/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key(b"R/", inode_id));
                 batch.delete(cfs.state_cf, &encode_ino_key3(b"KB/", inode_id));
+                let cr_prefix = encode_pending_chunk_redirect_inode_prefix(inode_id);
+                for (cr_k, _) in kv.scan_prefix(cfs.state_cf, &cr_prefix).await? {
+                    batch.delete(cfs.state_cf, &cr_k);
+                }
 
                 // ADR-0009: Insert into `PurgedInodeBitmap` ONLY when `has_stripe_overrides == true`!
                 if rec.has_stripe_overrides {
@@ -2677,6 +2826,139 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 }
             }
             Ok(Vec::new())
+        }
+        NamespaceCmd::AuthorizeChunkRedirect { req, default_chain } => {
+            let inode_id = req.chunk_id.inode_id;
+            let chunk_idx = req.chunk_id.chunk_index;
+            let chunk_bytes = CHUNK_SIZE_BYTES as u64;
+            let chunk_start = u64::from(chunk_idx).saturating_mul(chunk_bytes);
+            let chunk_end = u64::from(chunk_idx.saturating_add(1)).saturating_mul(chunk_bytes);
+            if let Some(m) = req.min_write_end {
+                if m == 0 || m <= chunk_start {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "min_write_end {m} must be greater than target chunk {chunk_idx} start {chunk_start}"
+                    )));
+                }
+                if m > chunk_end {
+                    return Err(ZulufsError::InvalidArgument(format!(
+                        "min_write_end {m} exceeds target chunk {chunk_idx} end {chunk_end}"
+                    )));
+                }
+            }
+            if let Some(freeze_exp) = load_inode_write_cap_freeze(kv, cfs, inode_id).await?
+                && ts_ms < freeze_exp
+            {
+                return Err(ZulufsError::Busy(
+                    "inode write capability revocation in progress; retry".into(),
+                ));
+            }
+            let attr = fsm
+                .load_inode(kv, cfs, inode_id)
+                .await?
+                .ok_or_else(|| ZulufsError::EntryNotFound(format!("{inode_id:?}")))?;
+            if attr.truncate_seq != req.observed_truncate_seq {
+                return Err(ZulufsError::StaleTruncateSeq {
+                    expected_min: attr.truncate_seq,
+                    actual: req.observed_truncate_seq,
+                });
+            }
+            let open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            if open_st.crashed_writer_pending_trim {
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before redirect",
+                    inode_id
+                )));
+            }
+            if !attr.alloc_map.is_allocated(chunk_idx) {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "chunk {chunk_idx} is not allocated for {inode_id:?}"
+                )));
+            }
+            let mut quota_cache = QuotaBatchCache::default();
+            let cur_qr = load_inode_quota_reserved_bytes(kv, cfs, inode_id).await?;
+            let has_finite =
+                has_finite_byte_quota_cached(fsm, kv, cfs, &mut quota_cache, attr.quota_root_ino)
+                    .await?;
+            let paid_byte_limit = has_finite.then(|| attr.size.saturating_add(cur_qr));
+            if let Some(lim) = paid_byte_limit {
+                let need = req.min_write_end.unwrap_or(chunk_start.saturating_add(1));
+                if need > lim {
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "redirect min_write_end {need} exceeds paid_byte_limit {lim} for {inode_id:?}"
+                    )));
+                }
+            }
+            let alloc_limit = u64::from(attr.alloc_map.reserved_upper_bound())
+                .saturating_mul(chunk_bytes)
+                .max(attr.size);
+
+            let stripe_key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
+            let stripe_rec = match kv.get(cfs.state_cf, &stripe_key).await? {
+                Some(raw) => Some(zulufs_common::decode_compact::<ChunkStripeRecord>(&raw)?),
+                None => None,
+            };
+            let actual_current_chain = stripe_rec
+                .as_ref()
+                .map_or(default_chain, |r| r.current_chain);
+            if req.old_chain_id != actual_current_chain {
+                return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                    chunk_id: req.chunk_id,
+                    new_chain_id: Some(actual_current_chain),
+                });
+            }
+
+            let cr_key = encode_pending_chunk_redirect_key(req.chunk_id);
+            let prev_cr = match kv.get(cfs.state_cf, &cr_key).await? {
+                Some(raw) => Some(zulufs_common::decode_compact::<PendingChunkRedirect>(&raw)?),
+                None => None,
+            };
+            let mut cap_gen = load_inode_write_cap_gen(kv, cfs, inode_id).await?;
+            let mut bumped_cap_gen: Option<u64> = None;
+            let mut superseded: Option<(ChainId, u32, u64)> = None;
+            if let Some(prev) = prev_cr
+                && prev.candidate_chain != req.new_chain_id
+                && prev.candidate_chain != actual_current_chain
+                && prev.candidate_chain != default_chain
+                && stripe_rec
+                    .as_ref()
+                    .is_none_or(|r| !r.historical_chains.contains(&prev.candidate_chain))
+            {
+                cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
+                bumped_cap_gen = Some(cap_gen);
+                let mut counters = fsm.load_counters(kv, cfs).await?;
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = tid.saturating_add(1);
+                let cutoff = prev.truncate_seq.saturating_add(1);
+                stage_deferred_task(
+                    cfs,
+                    batch,
+                    &DeferredReclaimTask::DeleteChunkOnChain {
+                        task_id: tid,
+                        chain_id: prev.candidate_chain,
+                        chunk_id: req.chunk_id,
+                        cutoff_truncate_seq: cutoff,
+                    },
+                )?;
+                fsm.stage_counters(cfs, batch, &counters)?;
+                superseded = Some((prev.candidate_chain, cutoff, tid));
+            }
+            let next_cr = PendingChunkRedirect {
+                old_chain: actual_current_chain,
+                candidate_chain: req.new_chain_id,
+                truncate_seq: attr.truncate_seq,
+            };
+            let enc_cr = zulufs_common::encode_compact(&next_cr)?;
+            batch.put(cfs.state_cf, &cr_key, &enc_cr);
+            let shard_cap_epoch = load_shard_write_cap_epoch(kv, cfs).await?;
+            zulufs_common::encode_compact(&(
+                paid_byte_limit,
+                alloc_limit,
+                attr.truncate_seq,
+                cap_gen,
+                shard_cap_epoch,
+                bumped_cap_gen,
+                superseded,
+            ))
         }
         _ => unreachable!("handled in NamespaceFsm::apply_namespace_cmd"),
     }
@@ -2830,6 +3112,16 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                         kept,
                         cutoff_seq,
                     )?;
+                    let _ = stage_pending_redirect_reclaims_from(
+                        kv,
+                        cfs,
+                        batch,
+                        &mut counters,
+                        attr.inode_id,
+                        0,
+                        Some(cutoff_seq),
+                    )
+                    .await?;
                 }
                 if has_partial_tail {
                     let pz = fence
@@ -2859,6 +3151,17 @@ async fn apply_seal_and_atomic_rename<K: KvEngine + DirIndexStore>(
                 }
                 fsm.stage_truncate_fence(cfs, batch, attr.inode_id, &fence)?;
             }
+        } else if has_tail_over_reserved(&attr.alloc_map, kept) {
+            let _ = stage_pending_redirect_reclaims_from(
+                kv,
+                cfs,
+                batch,
+                &mut counters,
+                attr.inode_id,
+                kept,
+                None,
+            )
+            .await?;
         }
         match &mut attr.alloc_map {
             ChunkAllocMap::Dense { chunk_count } => {

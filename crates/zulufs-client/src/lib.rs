@@ -2804,7 +2804,12 @@ impl ZulufsClient {
             let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
                 && self
                     .session
-                    .valid_write_cap_for(ino, cur_state.attr.truncate_seq, step_end)
+                    .valid_write_cap_for(
+                        zulufs_common::ChunkId::new(ino, chunk_idx),
+                        None,
+                        cur_state.attr.truncate_seq,
+                        step_end,
+                    )
                     .is_none();
             let needs_reserve = !is_alloc
                 || self.session.exceeds_paid_byte_limit(ino, step_end)
@@ -3133,7 +3138,12 @@ impl ZulufsClient {
             let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
                 && self
                     .session
-                    .valid_write_cap_for(ino, cur_state.attr.truncate_seq, step_end)
+                    .valid_write_cap_for(
+                        zulufs_common::ChunkId::new(ino, chunk_idx),
+                        None,
+                        cur_state.attr.truncate_seq,
+                        step_end,
+                    )
                     .is_none();
             let needs_reserve = !is_alloc
                 || self.session.exceeds_paid_byte_limit(ino, step_end)

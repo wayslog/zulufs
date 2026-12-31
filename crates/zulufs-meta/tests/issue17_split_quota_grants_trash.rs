@@ -36454,7 +36454,9 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     assert!(
         cap.verify(
             &cap_key,
-            f_q.inode_id,
+            zulufs_common::ChunkId::new(f_q.inode_id, 0),
+            zulufs_common::ChainId(0),
+            false,
             Some(v2.truncate_seq),
             cap.cap_gen,
             cap.shard_cap_epoch,
@@ -36466,7 +36468,9 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     assert!(matches!(
         cap.verify(
             &cap_key,
-            f_q.inode_id,
+            zulufs_common::ChunkId::new(f_q.inode_id, 0),
+            zulufs_common::ChainId(0),
+            false,
             Some(v2.truncate_seq),
             cap.cap_gen,
             cap.shard_cap_epoch,
@@ -36509,7 +36513,9 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
         cap_u
             .verify(
                 &cap_key,
-                f_u.inode_id,
+                zulufs_common::ChunkId::new(f_u.inode_id, 0),
+                zulufs_common::ChainId(0),
+                false,
                 Some(v2_u.truncate_seq),
                 cap_u.cap_gen,
                 cap_u.shard_cap_epoch,
@@ -36521,7 +36527,9 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
     assert!(matches!(
         cap_u.verify(
             &cap_key,
-            f_u.inode_id,
+            zulufs_common::ChunkId::new(f_u.inode_id, 0),
+            zulufs_common::ChainId(0),
+            false,
             Some(v2_u.truncate_seq),
             cap_u.cap_gen,
             cap_u.shard_cap_epoch,
@@ -37057,7 +37065,9 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     assert!(matches!(
         cap_before_mv.verify(
             &cap_key,
-            f1.inode_id,
+            zulufs_common::ChunkId::new(f1.inode_id, 0),
+            zulufs_common::ChainId(0),
+            false,
             Some(cap_before_mv.truncate_seq),
             cap_after_mv.cap_gen,
             cap_after_mv.shard_cap_epoch,

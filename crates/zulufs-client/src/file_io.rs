@@ -342,7 +342,7 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
                 Ok(resp) => {
                     if let Some(cap) = resp.write_cap {
                         session.clear_legacy_no_write_cap_shard(inode_id.home_shard());
-                        session.set_write_cap(inode_id, cap);
+                        session.set_write_cap(cap);
                     }
                     return Ok(resp);
                 }
@@ -391,11 +391,17 @@ async fn ensure_active_write_cap(
     attr: &mut InodeAttr,
     fence: &mut InodeTruncateFence,
     chunk_idx: u32,
+    expected_chain: ChainId,
     write_end: u64,
 ) -> Result<Option<WriteCapToken>> {
     Box::pin(async move {
-        if let Some(cap) = session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
-        {
+        let chunk_id = ChunkId::new(attr.inode_id, chunk_idx);
+        if let Some(cap) = session.valid_write_cap_for(
+            chunk_id,
+            Some(expected_chain),
+            attr.truncate_seq,
+            write_end,
+        ) {
             return Ok(Some(cap));
         }
         if session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard()) {
@@ -436,9 +442,12 @@ async fn ensure_active_write_cap(
                     router, session, attr, fence, chunk_idx, write_end,
                 )
                 .await?;
-                if let Some(cap) =
-                    session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
-                {
+                if let Some(cap) = session.valid_write_cap_for(
+                    chunk_id,
+                    Some(expected_chain),
+                    attr.truncate_seq,
+                    write_end,
+                ) {
                     return Ok(Some(cap));
                 }
                 if session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard()) {
@@ -453,7 +462,12 @@ async fn ensure_active_write_cap(
             session.clear_reopened_growth_unverified(attr.inode_id);
             return Ok(res.write_cap);
         }
-        Ok(session.valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end))
+        Ok(session.valid_write_cap_for(
+            chunk_id,
+            Some(expected_chain),
+            attr.truncate_seq,
+            write_end,
+        ))
     })
     .await
 }
@@ -536,7 +550,12 @@ pub(crate) async fn flush_local_small_buffer_locked(
         for trunc_attempt in 0..4u8 {
             let needs_cap = !session.is_legacy_no_write_cap_shard(inode_id.home_shard())
                 && session
-                    .valid_write_cap_for(inode_id, attr.truncate_seq, buf_end)
+                    .valid_write_cap_for(
+                        ChunkId::new(inode_id, 0),
+                        None,
+                        attr.truncate_seq,
+                        buf_end,
+                    )
                     .is_none();
             let needs_reserve = !attr.alloc_map.is_allocated(0)
                 || session.exceeds_paid_byte_limit(inode_id, buf_end)
@@ -718,7 +737,7 @@ async fn run_redirect_recovery_attempt(
                     .saturating_add(u64::from(offset))
                     .saturating_add(data.len() as u64);
                 session.clear_legacy_no_write_cap_shard(attr.inode_id.home_shard());
-                session.invalidate_write_cap(attr.inode_id);
+                session.invalidate_chunk_write_cap(chunk_id);
                 refresh_after_stale_truncate_seq(
                     router, session, attr, fence, chunk_idx, write_end,
                 )
@@ -773,8 +792,25 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
             if let Some(rf) = refreshed_fence {
                 *fence = rf;
             }
-            let active_cap =
-                ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
+            let active_cap = ensure_active_write_cap(
+                router,
+                session,
+                attr,
+                fence,
+                chunk_idx,
+                chain_entry.chain_id,
+                write_end,
+            )
+            .await?;
+            if let Some(ref cap) = active_cap
+                && cap.chain_id != ChainId(0)
+                && cap.chain_id != chain_entry.chain_id
+            {
+                router.record_override_local(chunk_id, cap.chain_id);
+                attr.has_stripe_overrides = true;
+                force_refresh = true;
+                continue;
+            }
             let min_valid_truncate_seq = fence.min_valid_truncate_seq(chunk_idx);
             let res = send_chunk_write(
                 router,
@@ -856,7 +892,7 @@ pub(crate) async fn write_chunk_with_enospc_fallback_inner(
                     cap_retries += 1;
                     last_err = e;
                     session.clear_legacy_no_write_cap_shard(attr.inode_id.home_shard());
-                    session.invalidate_write_cap(attr.inode_id);
+                    session.invalidate_chunk_write_cap(chunk_id);
                     refresh_after_stale_truncate_seq(
                         router, session, attr, fence, chunk_idx, write_end,
                     )
@@ -949,7 +985,12 @@ async fn refresh_after_stale_truncate_seq(
             }
             let needs_cap = !session.is_legacy_no_write_cap_shard(attr.inode_id.home_shard())
                 && session
-                    .valid_write_cap_for(attr.inode_id, attr.truncate_seq, write_end)
+                    .valid_write_cap_for(
+                        ChunkId::new(attr.inode_id, chunk_idx),
+                        None,
+                        attr.truncate_seq,
+                        write_end,
+                    )
                     .is_none();
             if !attr.alloc_map.is_allocated(chunk_idx)
                 || session.exceeds_paid_byte_limit(attr.inode_id, write_end)
@@ -1197,8 +1238,25 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
             if let Some(rf) = refreshed_fence {
                 *fence = rf;
             }
-            let active_cap =
-                ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
+            let active_cap = ensure_active_write_cap(
+                router,
+                session,
+                attr,
+                fence,
+                chunk_idx,
+                chain_entry.chain_id,
+                write_end,
+            )
+            .await?;
+            if let Some(ref cap) = active_cap
+                && cap.chain_id != ChainId(0)
+                && cap.chain_id != chain_entry.chain_id
+            {
+                router.record_override_local(chunk_id, cap.chain_id);
+                attr.has_stripe_overrides = true;
+                force_refresh = true;
+                continue;
+            }
             let min_seq = fence.min_valid_truncate_seq(chunk_idx);
             record_active_peer(&head_ep);
 
@@ -1253,7 +1311,7 @@ pub(crate) async fn write_chunk_pinned_with_enospc_fallback_inner(
                     cap_retries += 1;
                     last_err = e;
                     session.clear_legacy_no_write_cap_shard(attr.inode_id.home_shard());
-                    session.invalidate_write_cap(attr.inode_id);
+                    session.invalidate_chunk_write_cap(chunk_id);
                     refresh_after_stale_truncate_seq(
                         router, session, attr, fence, chunk_idx, write_end,
                     )
@@ -1410,8 +1468,25 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
             if let Some(rf) = refreshed_fence {
                 *fence = rf;
             }
-            let active_cap =
-                ensure_active_write_cap(router, session, attr, fence, chunk_idx, write_end).await?;
+            let active_cap = ensure_active_write_cap(
+                router,
+                session,
+                attr,
+                fence,
+                chunk_idx,
+                chain_entry.chain_id,
+                write_end,
+            )
+            .await?;
+            if let Some(ref cap) = active_cap
+                && cap.chain_id != ChainId(0)
+                && cap.chain_id != chain_entry.chain_id
+            {
+                router.record_override_local(chunk_id, cap.chain_id);
+                attr.has_stripe_overrides = true;
+                force_refresh = true;
+                continue;
+            }
             let min_seq = fence.min_valid_truncate_seq(chunk_idx);
 
             match send_chunk_write_dma(
@@ -1444,7 +1519,7 @@ pub(crate) async fn write_chunk_dma_with_enospc_fallback(
                     cap_retries += 1;
                     last_err = e;
                     session.clear_legacy_no_write_cap_shard(attr.inode_id.home_shard());
-                    session.invalidate_write_cap(attr.inode_id);
+                    session.invalidate_chunk_write_cap(chunk_id);
                     refresh_after_stale_truncate_seq(
                         router, session, attr, fence, chunk_idx, write_end,
                     )
@@ -1824,10 +1899,56 @@ pub(crate) async fn read_chunk_with_refresh(
     Err(last_err)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn authorize_chunk_redirect_or_legacy(
+    router: &Arc<RouterCache>,
+    chunk_id: ChunkId,
+    old_chain_id: ChainId,
+    new_chain_id: ChainId,
+    observed_truncate_seq: u32,
+    min_write_end: Option<u64>,
+    fallback_write_cap: Option<WriteCapToken>,
+) -> Result<Option<WriteCapToken>> {
+    let req = zulufs_common::AuthorizeChunkRedirectReq {
+        chunk_id,
+        old_chain_id,
+        new_chain_id,
+        observed_truncate_seq,
+        min_write_end,
+    };
+    for busy_try in 0..40u8 {
+        match router
+            .call_meta_shard::<_, zulufs_common::AuthorizeChunkRedirectResp>(
+                chunk_id.inode_id.home_shard(),
+                RpcOpCode::NsAuthorizeChunkRedirect,
+                true,
+                &req,
+            )
+            .await
+        {
+            Ok(resp) => return Ok(Some(resp.write_cap)),
+            Err(ZulufsError::Busy(ref msg))
+                if msg.contains("write capability revocation") && busy_try < 39 =>
+            {
+                let delay_ms = (15 + u64::from(busy_try) * 5).min(100);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            Err(ref e) if SessionAgent::is_unsupported_meta_opcode_error(e) => {
+                return Ok(fallback_write_cap);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(ZulufsError::Busy(
+        "authorize_chunk_redirect exceeded write capability revocation retries".into(),
+    ))
+}
+
 /// Executes unified server-driven destination-`Head` cross-chain redirect (`CraqHydrateRedirect`
-/// `0x050F`): `freeze_only` -> destination-`Head` hydrate+splice -> CAS `NsRecordChunkStripeOverride`
-/// (with `observed_truncate_seq` fence & orphan cleanup on conflict) -> synchronous tombstone of ALL
-/// surviving `old_chain.members` -> resilient continuation write for `> 2 MiB` remainder!
+/// `0x050F`): `freeze_only` -> `NsAuthorizeChunkRedirect` -> destination-`Head` hydrate+splice ->
+/// CAS `NsRecordChunkStripeOverride` (with `observed_truncate_seq` fence & orphan cleanup on conflict)
+/// -> synchronous tombstone of ALL surviving `old_chain.members` -> resilient continuation write
+/// for `> 2 MiB` remainder!
 #[allow(clippy::too_many_arguments)]
 async fn execute_server_driven_redirect(
     router: &Arc<RouterCache>,
@@ -1869,6 +1990,10 @@ async fn execute_server_driven_redirect(
     // First hop hydrates existing bytes from `old_head_ep` + splices up to `2 MiB` patch atomically!
     let first_len = data.len().min(SUBBLOCK_SIZE_BYTES);
     let first_patch = &data[..first_len];
+    let first_write_end = u64::from(chunk_id.chunk_index)
+        .saturating_mul(zulufs_common::CHUNK_SIZE_BYTES as u64)
+        .saturating_add(u64::from(offset))
+        .saturating_add(first_len as u64);
 
     let mut hydrated: Option<(
         ChainId,
@@ -1880,6 +2005,32 @@ async fn execute_server_driven_redirect(
         let new_chain = router
             .pick_alternate_chain(attr.stripe_seed.alloc_view_id, chunk_id, excluded_chains)
             .await?;
+        let redirect_cap = match authorize_chunk_redirect_or_legacy(
+            router,
+            chunk_id,
+            old_chain,
+            new_chain,
+            attr.truncate_seq,
+            Some(first_write_end),
+            write_cap,
+        )
+        .await
+        {
+            Ok(cap) => cap,
+            Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                new_chain_id: Some(actual_chain),
+                ..
+            }) => {
+                router.record_override_local(chunk_id, actual_chain);
+                session.invalidate_chunk_write_cap(chunk_id);
+                return Ok(None);
+            }
+            Err(ZulufsError::NoSpaceSoftWatermark { .. }) => {
+                excluded_chains.push(new_chain);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let (new_entry, new_ep) = router.lookup_chain_head(new_chain)?;
         match send_hydrate_redirect(
             router,
@@ -1895,7 +2046,7 @@ async fn execute_server_driven_redirect(
             first_patch,
             attr.truncate_seq,
             min_valid_truncate_seq,
-            write_cap,
+            redirect_cap,
         )
         .await
         {
@@ -1979,6 +2130,7 @@ async fn execute_server_driven_redirect(
 
     attr.has_stripe_overrides = true;
     router.record_override_local(chunk_id, new_chain);
+    session.invalidate_chunk_write_cap(chunk_id);
 
     // If the original write exceeded `2 MiB`, write the remaining bytes onto `new_chain` via the
     // resilient fallback path so epoch changes / ENOSPC on `new_chain` are handled cleanly (`P1-7`)!
