@@ -331,6 +331,8 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     // Simulate a dynamic quota-shrink race: write 128 KiB under unlimited quota, then shrink
     // `tight_q` to 96 KiB and reserve 96 KiB on `fh_over` so `tight_q` is at 96/96 KiB (`rem == 0`)
     // while `fh_over`'s persisted 128 KiB triggers post-write heartbeat fencing.
+    client_a.session().send_heartbeat_once().await.unwrap();
+    let hb_guard = client_a.session().suspend_background_heartbeats().await;
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: tight_q,
         max_bytes: 0,
@@ -373,6 +375,7 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .pwrite(&fh_good, 0, &vec![0xCC; 80 * 1024])
         .await
         .expect("direct storage pwrite for good.bin");
+    drop(hb_guard);
 
     // Wait `1.1 s` (`> 750 ms` `session_grace_ms`, ~10 background `SessionHeartbeat` rounds).
     tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -643,6 +646,8 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
             .posix_error_kind(),
         PosixErrorKind::Edquot
     );
+    client_a.session().send_heartbeat_once().await.unwrap();
+    let hb_guard = client_a.session().suspend_background_heartbeats().await;
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: tight_q,
         max_bytes: 0,
@@ -661,6 +666,17 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     })
     .await
     .unwrap();
+    assert_eq!(
+        s0.getattr(zulufs_common::GetattrReq {
+            inode_id: orphan_attr.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        0
+    );
+    drop(hb_guard);
     client_a.unlink(tight_q, "orphan_over.bin").await.unwrap();
     assert!(
         s0.kv()
@@ -748,6 +764,8 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
             .posix_error_kind(),
         PosixErrorKind::Edquot
     );
+    client_a.session().send_heartbeat_once().await.unwrap();
+    let hb_guard = client_a.session().suspend_background_heartbeats().await;
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: split_q,
         max_bytes: 0,
@@ -765,6 +783,17 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
     .await
     .unwrap();
     let _ = s0.run_outbox_delivery_pass().await.unwrap();
+    assert_eq!(
+        s1.getattr(zulufs_common::GetattrReq {
+            inode_id: xseal_attr.inode_id
+        })
+        .await
+        .unwrap()
+        .attr
+        .size,
+        0
+    );
+    drop(hb_guard);
 
     let xseal_err = client_a
         .seal_and_atomic_rename(&fh_xseal, split_q, &tmp_s1_name, split_q, &dst_s0_name)

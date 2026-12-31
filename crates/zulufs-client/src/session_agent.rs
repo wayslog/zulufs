@@ -125,6 +125,7 @@ pub struct SessionAgent {
     callback_registered_shards: Mutex<HashSet<HomeShardId>>,
     active_shards: Mutex<HashSet<HomeShardId>>,
     paused: AtomicBool,
+    bg_heartbeat_lock: tokio::sync::Mutex<()>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -182,6 +183,7 @@ impl SessionAgent {
             callback_registered_shards: Mutex::new(HashSet::new()),
             active_shards: Mutex::new(active_shards),
             paused: AtomicBool::new(false),
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
         });
 
@@ -261,6 +263,7 @@ impl SessionAgent {
             callback_registered_shards: Mutex::new(HashSet::new()),
             active_shards: Mutex::new(active_shards),
             paused: AtomicBool::new(false),
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
         });
 
@@ -292,6 +295,18 @@ impl SessionAgent {
                         }
                     }
                     _ = tokio::time::sleep(heartbeat_interval) => {
+                        let _bg_guard = tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            guard = bg.bg_heartbeat_lock.lock() => guard,
+                        };
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         if !bg.paused.load(Ordering::Acquire) {
                             let _ = bg.send_heartbeat_once().await;
                         }
@@ -360,6 +375,13 @@ impl SessionAgent {
     #[inline]
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    /// Suspends background heartbeat ticks while the returned guard is held (waiting for any
+    /// in-flight background tick to complete before returning). Foreground lease operations
+    /// (`send_heartbeat_once`, `ensure_shard_lease`) remain unaffected.
+    pub async fn suspend_background_heartbeats(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.bg_heartbeat_lock.lock().await
     }
 
     pub fn is_locally_writable(&self) -> bool {
@@ -1360,6 +1382,7 @@ mod tests {
             callback_registered_shards: Mutex::new(HashSet::new()),
             active_shards: Mutex::new(HashSet::new()),
             paused: AtomicBool::new(false),
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx,
         });
 
@@ -1473,6 +1496,7 @@ mod tests {
             callback_registered_shards: Mutex::new(HashSet::new()),
             active_shards: Mutex::new(HashSet::new()),
             paused: AtomicBool::new(false),
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx: sd2,
         });
 
@@ -1628,6 +1652,7 @@ mod tests {
             callback_registered_shards: Mutex::new(HashSet::new()),
             active_shards: Mutex::new(HashSet::new()),
             paused: AtomicBool::new(false),
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
             shutdown_tx: sd,
         });
         let ino = InodeId::new(HomeShardId(0), 77).unwrap();
