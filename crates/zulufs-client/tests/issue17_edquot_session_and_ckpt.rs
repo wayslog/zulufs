@@ -158,6 +158,55 @@ impl EdquotE2eCluster {
         }
     }
 
+    async fn wait_chunk_committed(&self, ino: InodeId, chunk_idx: u32, min_logical_len: u32) {
+        let ct = self
+            .meta
+            .placement()
+            .get_chain_table()
+            .await
+            .expect("get_chain_table")
+            .chain_table;
+        let cid_obj = ChunkId::new(ino, chunk_idx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut committed_on_chain = false;
+            for &cid in ct.chains.keys() {
+                let mut all_ok = true;
+                for t in &self.targets {
+                    let meta = t
+                        .meta_store()
+                        .get_chunk_meta(&**t.kv(), cid, cid_obj)
+                        .await
+                        .expect("get_chunk_meta");
+                    let ok = matches!(
+                        meta,
+                        Some(m)
+                            if m.logical_byte_len >= min_logical_len
+                                && m.dirty_subblock_mask == 0
+                                && m.dirty_version == zulufs_common::ChunkVersion::ZERO
+                                && m.committed_version != zulufs_common::ChunkVersion::ZERO
+                    );
+                    if !ok {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    committed_on_chain = true;
+                    break;
+                }
+            }
+            if committed_on_chain {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for chunk {cid_obj:?} logical_len>={min_logical_len} committed across all targets"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn shutdown(self) {
         for s in self.storages {
             s.shutdown();
@@ -855,6 +904,9 @@ async fn edquot_preserves_session_heartbeat_flock_open_revocations_cross_shard_s
         .write(&vec![0x7E; SUBBLOCK_SIZE_BYTES])
         .await
         .expect("pipelined 2 MiB sub-block dispatch to storage");
+    cluster
+        .wait_chunk_committed(ckpt_tmp_ino, 0, SUBBLOCK_SIZE_BYTES as u32)
+        .await;
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: ckpt_q,
         max_bytes: 512 * 1024,
@@ -2849,6 +2901,9 @@ async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_pre
         .unwrap();
     let cw_ino = cw.inode_id();
     cw.write(&vec![0x55; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+    cluster
+        .wait_chunk_committed(cw_ino, 0, SUBBLOCK_SIZE_BYTES as u32)
+        .await;
     s0.set_dir_quota(SetDirQuotaReq {
         dir_ino: qdir,
         max_bytes: 512 * 1024,
@@ -2876,6 +2931,62 @@ async fn cycle14_legacy_heartbeat_preserves_fence_and_same_chunk_ckpt_edquot_pre
     );
     cw.abort().await.unwrap();
     assert!(client.session().get_inode_state(cw_ino).is_none());
+
+    // Verify a CheckpointWriter whose background sub-block write fails QuotaExceeded directly on
+    // storage (after an earlier sub-block committed) also fences the inode and preserves
+    // persisted_size == completed_end with dirty_size_reported == false.
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 0,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let mut cw2 = client
+        .create_checkpoint_writer(
+            qdir,
+            "over_revoked_subblock.pt.tmp",
+            0o644,
+            Some((2 * SUBBLOCK_SIZE_BYTES) as u64),
+            DEFAULT_CKPT_MAX_IN_FLIGHT_SUBBLOCKS,
+        )
+        .await
+        .unwrap();
+    let cw2_ino = cw2.inode_id();
+    cw2.write(&vec![0x66; SUBBLOCK_SIZE_BYTES]).await.unwrap();
+    cluster
+        .wait_chunk_committed(cw2_ino, 0, SUBBLOCK_SIZE_BYTES as u32)
+        .await;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: qdir,
+        max_bytes: 512 * 1024,
+        max_inodes: 16,
+    })
+    .await
+    .unwrap();
+    let err2 = match cw2.write(&vec![0x77; SUBBLOCK_SIZE_BYTES]).await {
+        Ok(()) => cw2
+            .flush_chain()
+            .await
+            .expect_err("2nd sub-block after quota shrink must fail with EDQUOT"),
+        Err(e) => e,
+    };
+    assert_eq!(err2.posix_error_kind(), PosixErrorKind::Edquot);
+    assert!(
+        client.session().is_quota_fenced(cw2_ino),
+        "storage-revoked sub-block QuotaExceeded must fence CheckpointWriter inode"
+    );
+    let cw2_st = client.session().get_inode_state(cw2_ino).unwrap();
+    assert_eq!(
+        cw2_st.persisted_size, SUBBLOCK_SIZE_BYTES as u64,
+        "storage-revoked sub-block QuotaExceeded must preserve completed_end in persisted_size"
+    );
+    assert!(
+        !cw2_st.dirty_size_reported,
+        "storage-revoked sub-block QuotaExceeded must keep dirty_size_reported=false"
+    );
+    cw2.abort().await.unwrap();
+    assert!(client.session().get_inode_state(cw2_ino).is_none());
 
     client.shutdown();
     cluster.shutdown().await;
@@ -5439,4 +5550,326 @@ async fn cycle31_cross_quota_rename_revokes_unlimited_cap_peer_rpcs_blocked_and_
     atk.tcp().shutdown();
     client.shutdown();
     cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle32_losing_redirect_and_stale_tseq_override_cleans_up_orphan_via_meta() {
+    use zulufs_common::{
+        ChainId, ChunkVersion, RecordChunkStripeOverrideReq, ReserveChunksV2Req, RpcOpCode,
+        StorageDeleteChunkReq, StorageWriteChunkReq, WIRE_FLAG_HAS_WRITE_CAP, WIRE_FLAG_MUTATING,
+        WireFrameHeader, WireWriteChecksums, crc32c_block_4k, prepend_write_cap,
+    };
+    use zulufs_transport::{DualModeConfig, DualModeTransport, TcpTransport};
+
+    fn cs4k(data: &[u8]) -> WireWriteChecksums {
+        let mut interior = Vec::new();
+        let mut off = 0usize;
+        while off + 4096 <= data.len() {
+            interior.push(crc32c_block_4k(&data[off..off + 4096]));
+            off += 4096;
+        }
+        WireWriteChecksums {
+            head_edge_crc32c: None,
+            interior_block_crc32c: interior,
+            tail_edge_crc32c: None,
+        }
+    }
+
+    // Start a 3-target cluster with replication_factor = 1 so we get 3 independent chains.
+    let kv = Arc::new(MemoryEngine::new());
+    let cfg = MetaServerConfig {
+        node_id: 1,
+        bind_addr: "127.0.0.1:0".into(),
+        shards: vec![HomeShardId(0)],
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 2_500,
+            ..PlacementConfig::default()
+        },
+        namespace: NamespaceConfig {
+            home_shard: HomeShardId(0),
+            session_grace_ms: 750,
+            split_threshold: 65_536,
+            trash_retention_ms: 0,
+        },
+        election_timeout_min_ms: 150,
+        election_timeout_max_ms: 300,
+        heartbeat_interval_ms: 40,
+        snapshot_logs_since_last: 500,
+        background_sweep_interval: Duration::from_millis(40),
+        ..MetaServerConfig::default()
+    };
+    let meta = MetaServer::start(cfg, kv).await.unwrap();
+    let ep = meta.endpoint().clone();
+    let mut members = BTreeMap::new();
+    members.insert(1u64, ep.clone());
+    meta.initialize_cluster(members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if meta.placement().is_leader() && meta.namespace_shard(HomeShardId(0)).unwrap().is_leader()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s0 = meta.namespace_shard(HomeShardId(0)).unwrap();
+    s0.bootstrap_root().await.unwrap();
+    meta.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(0),
+            endpoints: vec![ep.as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let meta_addrs = vec![ep];
+    let mut storages = Vec::new();
+    let mut targets = Vec::new();
+    let mut dirs = Vec::new();
+    for tid in 1..=3u32 {
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(tid);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        tcfg.buffer_pool_config.super_region_bytes = 64 * 1024 * 1024;
+        let skv = Arc::new(MemoryEngine::new());
+        let target = Arc::new(
+            StorageTarget::open_with_kv(tcfg, skv, IoDriver::with_default_portable().unwrap())
+                .await
+                .unwrap(),
+        );
+        let srv = StorageRpcServer::start_with_dram_ring(
+            StorageRpcServerConfig {
+                target_id: TargetId(tid),
+                host_id: HostId(tid),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: meta_addrs.clone(),
+                boot_instance_id: 5000 + u64::from(tid),
+                heartbeat_interval: Duration::from_millis(200),
+            },
+            Arc::clone(&target),
+            zulufs_storage::Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+        )
+        .await
+        .unwrap();
+        storages.push(srv);
+        targets.push(target);
+        dirs.push(td);
+    }
+    for s in &storages {
+        s.refresh_chain_table().await.unwrap();
+    }
+    let ct = meta
+        .placement()
+        .get_chain_table()
+        .await
+        .unwrap()
+        .chain_table;
+    assert!(
+        ct.chains.len() >= 3,
+        "expected >=3 RF=1 chains, got {}",
+        ct.chains.len()
+    );
+
+    let mut ccfg = ZulufsClientConfig::new(meta_addrs);
+    ccfg.heartbeat_interval = Duration::from_millis(100);
+    let client = ZulufsClient::connect(ccfg).await.unwrap();
+    let (fh, f) = client
+        .create(InodeId::ROOT, "c32_orphan.bin", 0o644, None)
+        .await
+        .unwrap();
+    let chunk_id = ChunkId::new(f.inode_id, 0);
+    let view = meta
+        .placement()
+        .fsm()
+        .get_alloc_view(f.stripe_seed.alloc_view_id)
+        .unwrap();
+    let def_chain = f.stripe_seed.resolve_chain(0, &view);
+    let mut alt_chains: Vec<ChainId> = ct
+        .chains
+        .keys()
+        .copied()
+        .filter(|&c| c != def_chain)
+        .collect();
+    alt_chains.sort_by_key(|c| c.0);
+    let winner_chain = alt_chains[0];
+    let orphan_chain = alt_chains[1];
+    let orphan_entry = ct.chains.get(&orphan_chain).unwrap();
+    let orphan_tid = orphan_entry.head().unwrap();
+    let orphan_target = &targets[(orphan_tid.0 - 1) as usize];
+    let orphan_ep = EndpointAddr::from(ct.targets.get(&orphan_tid).unwrap().endpoint.as_str());
+
+    let res = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: f.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    let cap = res.write_cap.unwrap();
+
+    // Seed an orphan chunk directly on orphan_chain at truncate_seq = 0.
+    let tcp = TcpTransport::new();
+    let tr = DualModeTransport::tcp_only(Arc::clone(&tcp), DualModeConfig::default());
+    let data = vec![0x77u8; 4096];
+    let write_inner = zulufs_common::encode_compact(&StorageWriteChunkReq {
+        chain_id: orphan_chain,
+        chain_epoch: orphan_entry.chain_epoch,
+        chunk_id,
+        offset: 0,
+        len: 4096,
+        truncate_seq: 0,
+        min_valid_truncate_seq: 0,
+        commit_immediately: true,
+        stream_id: 0,
+        stream_base_offset: None,
+        checksums: cs4k(&data),
+        inline_data: Some(data.clone()),
+        rma_window: None,
+    })
+    .unwrap();
+    let whdr = WireFrameHeader::new(
+        RpcOpCode::StorageWriteChunk as u16,
+        WIRE_FLAG_HAS_WRITE_CAP | WIRE_FLAG_MUTATING,
+        1,
+        orphan_entry.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(orphan_chain, orphan_entry.chain_epoch, false);
+    tr.call_rpc(
+        &orphan_ep,
+        whdr,
+        bytes::Bytes::from(prepend_write_cap(&cap, &write_inner)),
+    )
+    .await
+    .unwrap();
+
+    // Unauthenticated client delete must remain denied.
+    let del_inner = zulufs_common::encode_compact_bytes(&StorageDeleteChunkReq {
+        chain_id: orphan_chain,
+        chain_epoch: orphan_entry.chain_epoch,
+        chunk_id,
+        cutoff_truncate_seq: None,
+    })
+    .unwrap();
+    let dhdr = WireFrameHeader::new(
+        RpcOpCode::StorageDeleteChunk as u16,
+        WIRE_FLAG_MUTATING,
+        2,
+        orphan_entry.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(orphan_chain, orphan_entry.chain_epoch, false);
+    assert!(matches!(
+        tr.call_rpc(&orphan_ep, dhdr, del_inner).await.unwrap_err(),
+        ZulufsError::PermissionDenied(_)
+    ));
+
+    // Winner commits def_chain -> winner_chain.
+    s0.record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+        chunk_id,
+        old_chain_id: Some(def_chain),
+        new_chain_id: winner_chain,
+        observed_truncate_seq: Some(0),
+    })
+    .await
+    .unwrap();
+
+    // 1. Losing redirect (ChunkRedirectedRefreshMeta) cleans up orphan_chain via Meta.
+    let err1 = s0
+        .record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+            chunk_id,
+            old_chain_id: Some(def_chain),
+            new_chain_id: orphan_chain,
+            observed_truncate_seq: Some(0),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err1,
+        ZulufsError::ChunkRedirectedRefreshMeta {
+            new_chain_id: Some(c),
+            ..
+        } if c == winner_chain
+    ));
+    let meta_after_loss = orphan_target
+        .meta_store()
+        .get_chunk_meta(&**orphan_target.kv(), orphan_chain, chunk_id)
+        .await
+        .unwrap();
+    assert!(
+        meta_after_loss.is_none(),
+        "Meta must delete orphaned chunk on losing ChunkRedirectedRefreshMeta"
+    );
+
+    // 2. Re-seed orphan_chain with a distinct request_id at truncate_seq=0, grow then shrink
+    //    the inode so truncate_seq is strictly >= 1, and lose via StaleTruncateSeq.
+    let whdr2 = WireFrameHeader::new(
+        RpcOpCode::StorageWriteChunk as u16,
+        WIRE_FLAG_HAS_WRITE_CAP | WIRE_FLAG_MUTATING,
+        3,
+        orphan_entry.chain_epoch,
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_chain_scope(orphan_chain, orphan_entry.chain_epoch, false);
+    tr.call_rpc(
+        &orphan_ep,
+        whdr2,
+        bytes::Bytes::from(prepend_write_cap(&cap, &write_inner)),
+    )
+    .await
+    .unwrap();
+    client.truncate(f.inode_id, 4096).await.unwrap();
+    client.truncate(f.inode_id, 0).await.unwrap();
+    let new_tseq = client.getattr(f.inode_id).await.unwrap().attr.truncate_seq;
+    assert!(
+        new_tseq >= 1,
+        "expected truncate_seq >= 1 after grow+shrink"
+    );
+    let err2 = s0
+        .record_chunk_stripe_override(RecordChunkStripeOverrideReq {
+            chunk_id,
+            old_chain_id: Some(winner_chain),
+            new_chain_id: orphan_chain,
+            observed_truncate_seq: Some(0),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err2,
+        ZulufsError::StaleTruncateSeq {
+            expected_min,
+            actual: 0,
+        } if expected_min == new_tseq
+    ));
+    let meta_after_stale = orphan_target
+        .meta_store()
+        .get_chunk_meta(&**orphan_target.kv(), orphan_chain, chunk_id)
+        .await
+        .unwrap();
+    assert!(
+        meta_after_stale.is_none(),
+        "Meta must delete orphaned chunk on losing StaleTruncateSeq"
+    );
+
+    client.close(&fh).await.unwrap();
+    tcp.shutdown();
+    client.shutdown();
+    for s in storages {
+        s.shutdown();
+    }
+    meta.shutdown().await;
+    drop(dirs);
 }

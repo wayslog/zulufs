@@ -477,6 +477,13 @@ pub enum DeferredReclaimTask {
         end_chunk_idx_exclusive: u32,
         cutoff_truncate_seq: u32,
     },
+    /// Deletes an orphaned chunk on a specific `chain_id` iff `local.truncate_seq < cutoff_truncate_seq`.
+    DeleteChunkOnChain {
+        task_id: u64,
+        chain_id: ChainId,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: u32,
+    },
 }
 
 impl DeferredReclaimTask {
@@ -485,7 +492,18 @@ impl DeferredReclaimTask {
             Self::TombstoneRedirected { task_id, .. }
             | Self::DeleteChunkIfSeqLt { task_id, .. }
             | Self::TruncateBoundaryChunk { task_id, .. }
-            | Self::DeleteChunkRangeIfSeqLt { task_id, .. } => *task_id,
+            | Self::DeleteChunkRangeIfSeqLt { task_id, .. }
+            | Self::DeleteChunkOnChain { task_id, .. } => *task_id,
+        }
+    }
+
+    pub fn set_task_id(&mut self, id: u64) {
+        match self {
+            Self::TombstoneRedirected { task_id, .. }
+            | Self::DeleteChunkIfSeqLt { task_id, .. }
+            | Self::TruncateBoundaryChunk { task_id, .. }
+            | Self::DeleteChunkRangeIfSeqLt { task_id, .. }
+            | Self::DeleteChunkOnChain { task_id, .. } => *task_id = id,
         }
     }
 }
@@ -748,4 +766,6 @@ pub enum NamespaceCmd {
     UnfreezeInodeWriteCap {
         inode_id: InodeId,
     },
+    /// Stages a durable `DeferredReclaimTask` (e.g. losing-redirect orphan chunk cleanup).
+    StageDeferredReclaimTask(DeferredReclaimTask),
 }

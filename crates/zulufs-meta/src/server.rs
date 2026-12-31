@@ -265,6 +265,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
         let handler = Arc::new(MetaRpcHandler {
             node_id: config.node_id,
             placement: Arc::clone(&placement),
+            transport: Arc::clone(&transport),
             shards: shards.clone(),
             gid_to_shard,
             default_shard,
@@ -328,6 +329,7 @@ impl<K: KvEngine + DirIndexStore> MetaServer<K> {
                             let _ = ns.run_graveyard_pass().await;
                             let _ = ns.run_outbox_delivery_pass().await;
                             let _ = ns.run_quota_epoch_sync_pass().await;
+                            let _ = ns.flush_pending_shard_write_cap_epoch().await;
                             let _ = ns.sweep_expired_freezes_and_trash().await;
                         }
                     }
@@ -484,6 +486,7 @@ pub(crate) const fn is_cluster_node_ns_rpc(op: RpcOpCode) -> bool {
             | RpcOpCode::NsGetShardLoad
             | RpcOpCode::NsProbeRenameSrcState
             | RpcOpCode::NsGetInodeQuotaUsage
+            | RpcOpCode::NsGetWriteCapEpoch
     )
 }
 
@@ -611,6 +614,7 @@ impl NsClusterNonceCache {
 struct MetaRpcHandler<K: KvEngine + DirIndexStore> {
     node_id: u64,
     placement: Arc<PlacementService>,
+    transport: Arc<DualModeTransport>,
     shards: BTreeMap<HomeShardId, Arc<NamespaceService<K>>>,
     gid_to_shard: BTreeMap<u32, HomeShardId>,
     default_shard: HomeShardId,
@@ -1298,14 +1302,16 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         auth_nonce,
                     )
                     .await?;
-                let target_key = self.resolve_registered_target_key(req.target_id)?;
+                let mut target_key = self.resolve_registered_target_key(req.target_id)?;
                 let mut write_cap_key = zulufs_common::derive_write_cap_key(&self.auth.node_secret);
                 let masked_write_cap_key = zulufs_common::mask_write_cap_key_for_target(
                     &target_key,
                     &req.mask_nonce,
                     &write_cap_key,
                 );
+                target_key.fill(0);
                 write_cap_key.fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 encode_ok(&zulufs_common::GetWriteCapKeyResp {
                     masked_write_cap_key,
                 })
@@ -1335,9 +1341,66 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 );
                 target_key.fill(0);
                 storage_peer_key.fill(0);
-                let mut shard_cap_epochs = Vec::with_capacity(self.shards.len());
-                for (&shard_id, ns) in &self.shards {
-                    let epoch = ns.current_shard_write_cap_epoch().await.unwrap_or(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                let shard_map = self.placement.get_shard_map().await?;
+                let mut all_shards: std::collections::BTreeSet<HomeShardId> =
+                    shard_map.shard_routes.keys().copied().collect();
+                all_shards.extend(self.shards.keys().copied());
+                let mut shard_cap_epochs = Vec::with_capacity(all_shards.len());
+                for shard_id in all_shards {
+                    let epoch = if let Some(ns) = self.shards.get(&shard_id)
+                        && ns.is_leader()
+                    {
+                        ns.linearizable_shard_write_cap_epoch().await?
+                    } else if shard_map
+                        .shard_routes
+                        .get(&shard_id)
+                        .is_some_and(|eps| !eps.is_empty())
+                    {
+                        match NamespaceService::<K>::call_remote_shard_with::<
+                            _,
+                            zulufs_common::GetWriteCapEpochResp,
+                        >(
+                            &self.placement,
+                            &self.transport,
+                            &self.auth.node_secret,
+                            shard_id,
+                            RpcOpCode::NsGetWriteCapEpoch,
+                            false,
+                            &zulufs_common::GetWriteCapEpochReq { shard_id },
+                        )
+                        .await
+                        {
+                            Ok(resp) => resp.shard_cap_epoch,
+                            Err(ZulufsError::UnsupportedOperation(_)) => {
+                                tracing::warn!(
+                                    shard_id = shard_id.0,
+                                    "Remote NamespaceGroup shard does not support NsGetWriteCapEpoch; assuming 0 for rolling upgrade"
+                                );
+                                0
+                            }
+                            Err(ZulufsError::InvalidArgument(ref msg))
+                                if msg.contains("unknown op_code")
+                                    || msg.contains("unsupported MetaServer RPC op_code") =>
+                            {
+                                tracing::warn!(
+                                    shard_id = shard_id.0,
+                                    "Remote NamespaceGroup shard does not support NsGetWriteCapEpoch; assuming 0 for rolling upgrade"
+                                );
+                                0
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if let Some(ns) = self.shards.get(&shard_id) {
+                        if ns.has_raft_membership() {
+                            return Err(ns.not_leader_err());
+                        }
+                        ns.current_shard_write_cap_epoch().await?
+                    } else {
+                        return Err(ZulufsError::TransportClosed(format!(
+                            "shard {shard_id:?} has no registered endpoints for write-cap epoch query"
+                        )));
+                    };
                     if epoch > 0 {
                         shard_cap_epochs.push((shard_id, epoch));
                     }
@@ -1643,6 +1706,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                     zulufs_common::decode_compact(&payload)?;
                 let sh = target_shard.or(Some(req.inode_id.home_shard()));
                 encode_ok(&self.ns_for_shard(sh)?.reserve_chunks_v2(req).await?)
+            }
+            RpcOpCode::NsGetWriteCapEpoch => {
+                let req: zulufs_common::GetWriteCapEpochReq =
+                    zulufs_common::decode_compact(&payload)?;
+                let sh = target_shard.or(Some(req.shard_id));
+                let epoch = self
+                    .ns_for_shard(sh)?
+                    .linearizable_shard_write_cap_epoch()
+                    .await?;
+                encode_ok(&zulufs_common::GetWriteCapEpochResp {
+                    shard_cap_epoch: epoch,
+                })
             }
             RpcOpCode::NsRecordChunkStripeOverride => {
                 let req: zulufs_common::RecordChunkStripeOverrideReq =

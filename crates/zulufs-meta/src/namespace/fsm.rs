@@ -1303,6 +1303,15 @@ impl NamespaceFsm {
                 m5_enterprise::clear_inode_write_cap_freeze(cfs, batch, inode_id);
                 Ok(Vec::new())
             }
+            NamespaceCmd::StageDeferredReclaimTask(mut task) => {
+                let mut counters = self.load_counters(kv, cfs).await?;
+                let tid = counters.next_reclaim_task_id;
+                counters.next_reclaim_task_id = tid.saturating_add(1);
+                task.set_task_id(tid);
+                fsm_leases::stage_deferred_task(cfs, batch, &task)?;
+                self.stage_counters(cfs, batch, &counters)?;
+                Ok(Vec::new())
+            }
             NamespaceCmd::PruneOutboxDedup(req) => {
                 apply_prune_outbox_dedup(kv, cfs, batch, req).await
             }

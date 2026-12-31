@@ -13,10 +13,9 @@ use zulufs_common::{
     CraqHydrateRedirectResp, DrainPendingZeroReq, GetattrReq, GetattrResp, InodeAttr, InodeId,
     InodeTruncateFence, RecordChunkStripeOverrideReq, ReserveChunksReq, ReserveChunksResp,
     ReserveChunksV2Req, ReserveChunksV2Resp, Result, RpcOpCode, SUBBLOCK_SIZE_BYTES,
-    StorageDeleteChunkReq, StorageTombstoneRedirectedReq, StorageWriteChunkReq,
-    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetState, WIRE_FLAG_HAS_WRITE_CAP,
-    WIRE_FLAG_MUTATING, WireFrameHeader, WireWriteChecksums, WriteBufferMode, WriteCapToken,
-    ZulufsError, crc32c_block_4k, crc32c_exact,
+    StorageTombstoneRedirectedReq, StorageWriteChunkReq, StorageWriteChunkResp, TINY_KV_MAX_BYTES,
+    WIRE_FLAG_HAS_WRITE_CAP, WIRE_FLAG_MUTATING, WireFrameHeader, WireWriteChecksums,
+    WriteBufferMode, WriteCapToken, ZulufsError, crc32c_block_4k, crc32c_exact,
 };
 use zulufs_io::{AlignedBufferPool, BufClass, FixedBufSlice, HopChannel};
 use zulufs_transport::{DualModeTransport, EndpointAddr, ExternalRmaSlice, RmaBufferOwner};
@@ -330,7 +329,7 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
             min_write_end: (min_write_end > 0).then_some(min_write_end),
         };
         let mut needs_legacy_fallback = false;
-        for busy_try in 0..10u8 {
+        for busy_try in 0..40u8 {
             match router
                 .call_meta_shard::<_, ReserveChunksV2Resp>(
                     inode_id.home_shard(),
@@ -348,9 +347,10 @@ pub(crate) async fn reserve_chunks_v2_or_v1(
                     return Ok(resp);
                 }
                 Err(ZulufsError::Busy(ref msg))
-                    if msg.contains("write capability revocation") && busy_try < 9 =>
+                    if msg.contains("write capability revocation") && busy_try < 39 =>
                 {
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    let delay_ms = (15 + u64::from(busy_try) * 5).min(100);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
                 Err(ref e) if SessionAgent::is_unsupported_meta_opcode_error(e) => {
                     needs_legacy_fallback = true;
@@ -1941,38 +1941,14 @@ async fn execute_server_driven_redirect(
         }
     }
 
-    let Some((new_chain, new_entry, new_ep, mut write_resp)) = hydrated else {
+    let Some((new_chain, _new_entry, _new_ep, mut write_resp)) = hydrated else {
         return Ok(None);
     };
 
-    let cleanup_orphan = |new_chain: ChainId,
-                          new_epoch: zulufs_common::ChainEpoch,
-                          new_ep: EndpointAddr| async move {
-        let del_req = StorageDeleteChunkReq {
-            chain_id: new_chain,
-            chain_epoch: new_epoch,
-            chunk_id,
-            cutoff_truncate_seq: None,
-        };
-        if let Ok(payload) = zulufs_common::encode_compact(&del_req) {
-            let hdr = WireFrameHeader::new(
-                RpcOpCode::StorageDeleteChunk as u16,
-                WIRE_FLAG_MUTATING,
-                0,
-                new_epoch,
-                ChunkVersion::ZERO,
-                0,
-                0,
-            )
-            .with_chain_scope(new_chain, new_epoch, false);
-            let _ = router
-                .transport()
-                .call_rpc(&new_ep, hdr, Bytes::from(payload))
-                .await;
-        }
-    };
-
     // CAS commit `NsRecordChunkStripeOverride` fenced by `observed_truncate_seq` (`P0-4`, `P1-1`).
+    // Meta synchronously executes `StoragePeer`-authenticated `RedirectedTombstone` on `old_chain`
+    // upon commit (with durable `DeferredReclaimTask::TombstoneRedirected` fallback), and cleans
+    // up any orphaned chunk on `new_chain` if we lose a concurrent redirect or truncate race.
     match router
         .call_meta_shard::<_, ()>(
             chunk_id.inode_id.home_shard(),
@@ -1992,16 +1968,10 @@ async fn execute_server_driven_redirect(
             new_chain_id: Some(actual_chain),
             ..
         }) if actual_chain != new_chain => {
-            // Concurrent writer won onto `actual_chain`: best-effort delete our orphaned chunk on
-            // `new_chain` before refreshing routing and retrying on `actual_chain` (`R3 P0-3`).
-            cleanup_orphan(new_chain, new_entry.chain_epoch, new_ep).await;
             router.record_override_local(chunk_id, actual_chain);
             return Ok(None);
         }
         Err(e @ ZulufsError::StaleTruncateSeq { .. }) => {
-            // Concurrent `truncate` advanced `truncate_seq`: clean up our orphan on `new_chain`
-            // and propagate `StaleTruncateSeq` so caller refreshes `getattr` (`P0-4`).
-            cleanup_orphan(new_chain, new_entry.chain_epoch, new_ep).await;
             return Err(e);
         }
         Err(e) => return Err(e),
@@ -2009,48 +1979,6 @@ async fn execute_server_driven_redirect(
 
     attr.has_stripe_overrides = true;
     router.record_override_local(chunk_id, new_chain);
-
-    // P1-7: Run synchronous `RedirectedTombstone` to ALL surviving members of `old_chain`
-    // IMMEDIATELY after `NsRecordChunkStripeOverride` commits (BEFORE writing any `> 2 MiB`
-    // remainder), retrying on `StaleChainEpoch` with a fresh `ChainTable` so stale members
-    // cannot keep serving pre-redirect bytes!
-    for _tomb_round in 0..3 {
-        let ct = router.chain_table();
-        let (old_ep_epoch, old_members) = ct
-            .chains
-            .get(&old_chain)
-            .map(|c| (c.chain_epoch, c.members.clone()))
-            .unwrap_or_else(|| (old_entry.chain_epoch, old_entry.members.clone()));
-        let mut need_refresh = false;
-        for tid in old_members {
-            if let Some(tinfo) = ct.targets.get(&tid)
-                && !matches!(
-                    tinfo.state,
-                    TargetState::TransientSuspect | TargetState::EvictedRebuilding
-                )
-            {
-                let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-                if let Err(ZulufsError::StaleChainEpoch { .. }) = send_tombstone(
-                    router,
-                    old_chain,
-                    old_ep_epoch,
-                    &ep,
-                    chunk_id,
-                    new_chain,
-                    false,
-                    write_cap,
-                )
-                .await
-                {
-                    need_refresh = true;
-                }
-            }
-        }
-        if !need_refresh {
-            break;
-        }
-        let _ = router.refresh_chain_table().await;
-    }
 
     // If the original write exceeded `2 MiB`, write the remaining bytes onto `new_chain` via the
     // resilient fallback path so epoch changes / ENOSPC on `new_chain` are handled cleanly (`P1-7`)!
@@ -2418,7 +2346,7 @@ mod tests {
                 host_id: HostId(1),
                 rack_id: RackId(1),
                 endpoint: p_ep.as_str().to_owned(),
-                state: TargetState::HealthyActive,
+                state: zulufs_common::TargetState::HealthyActive,
                 capacity_bytes: 1_000_000,
                 free_bytes: 900_000,
                 boot_instance_id: 1,
@@ -2431,7 +2359,7 @@ mod tests {
                 host_id: HostId(2),
                 rack_id: RackId(2),
                 endpoint: h_ep.as_str().to_owned(),
-                state: TargetState::HealthyActive,
+                state: zulufs_common::TargetState::HealthyActive,
                 capacity_bytes: 1_000_000,
                 free_bytes: 900_000,
                 boot_instance_id: 2,

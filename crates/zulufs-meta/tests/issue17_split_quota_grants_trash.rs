@@ -37159,3 +37159,614 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     raw_tcp.shutdown();
     srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use zulufs_common::{
+        AcquireQuotaGrantReq, ControlAuthRole, MkdirReq, RecallQuotaGrantReq, RegisterTargetReq,
+        RpcOpCode, SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp, TargetId,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, ZulufsError, current_wall_ms, default_node_auth_secret,
+        derive_storage_peer_key,
+    };
+    use zulufs_transport::TcpTransport;
+
+    struct ToggleRevokeHandler {
+        peer_key: [u8; 32],
+        fail_next: Arc<AtomicBool>,
+        ok_count: Arc<AtomicUsize>,
+        last_epoch: Arc<AtomicU64>,
+    }
+    impl zulufs_transport::RpcHandler for ToggleRevokeHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            let peer_key = self.peer_key;
+            let fail_next = Arc::clone(&self.fail_next);
+            let ok_count = Arc::clone(&self.ok_count);
+            let last_epoch = Arc::clone(&self.last_epoch);
+            Box::pin(async move {
+                if fail_next.load(Ordering::Acquire) {
+                    return Err(ZulufsError::TransportClosed(
+                        "injected transient revoke target outage".into(),
+                    ));
+                }
+                assert_ne!(ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE, 0);
+                let (_role, _ts, _nonce, inner) =
+                    zulufs_common::open_authenticated_payload_with_meta(
+                        &payload,
+                        ctx.header.op_code,
+                        current_wall_ms(),
+                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                        |role, _| match role {
+                            ControlAuthRole::StoragePeer => Ok(peer_key),
+                            _ => Err(ZulufsError::PermissionDenied("wrong role".into())),
+                        },
+                    )?;
+                let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
+                if let Some(ep) = req.min_shard_cap_epoch {
+                    last_epoch.store(ep, Ordering::Release);
+                }
+                ok_count.fetch_add(1, Ordering::SeqCst);
+                zulufs_common::encode_compact_bytes(&StorageRevokeWriteCapResp { applied: true })
+            })
+        }
+    }
+
+    let srv = start_manual_sweep_meta(&[0, 1], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let s1 = srv.namespace_shard(HomeShardId(1)).unwrap();
+    let peer_key = derive_storage_peer_key(&default_node_auth_secret());
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let ok_count = Arc::new(AtomicUsize::new(0));
+    let last_epoch = Arc::new(AtomicU64::new(0));
+    let target_tcp = TcpTransport::new();
+    let target_ep = target_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(ToggleRevokeHandler {
+                peer_key,
+                fail_next: Arc::clone(&fail_next),
+                ok_count: Arc::clone(&ok_count),
+                last_epoch: Arc::clone(&last_epoch),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: zulufs_common::HostId(1),
+            rack_id: zulufs_common::RackId(1),
+            endpoint: target_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c32_recall".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    // Acquire a remote grant on shard 1 so recall bumps shard 1's CE/epoch.
+    let g_resp = s0
+        .acquire_quota_grant(AcquireQuotaGrantReq {
+            grant_id: 32_001,
+            requester_shard: HomeShardId(1),
+            quota_root_ino: q_dir,
+            min_bytes: 4 * 1024 * 1024,
+            min_inodes: 4,
+            preferred_bytes: 4 * 1024 * 1024,
+            confirmed_grant_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: current_wall_ms(),
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrant(g_resp))
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    // First recall commits CE/epoch bump on shard 1 but fails pushing to target 1.
+    let count_before = ok_count.load(Ordering::SeqCst);
+    fail_next.store(true, Ordering::Release);
+    let err = s1
+        .recall_quota_grant(RecallQuotaGrantReq {
+            recall_id: 32_101,
+            quota_root_ino: q_dir,
+            expected_quota_epoch: g_resp.quota_epoch + 1,
+            keep_max_bytes: 0,
+            keep_max_inodes: 0,
+            has_quota: true,
+            max_bytes_unlimited: false,
+            max_inodes_unlimited: false,
+            unconfirmed_grants: Vec::new(),
+            acked_recall_ids: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ZulufsError::TransportClosed(_)),
+        "expected TransportClosed while target fails StorageRevokeWriteCap, got {err:?}"
+    );
+    let committed_epoch = s1.current_shard_write_cap_epoch().await.unwrap();
+    assert!(committed_epoch >= 1);
+
+    // Retry when target recovers: prev_epoch == new_epoch, yet revocation MUST still be redelivered!
+    fail_next.store(false, Ordering::Release);
+    s1.recall_quota_grant(RecallQuotaGrantReq {
+        recall_id: 32_101,
+        quota_root_ino: q_dir,
+        expected_quota_epoch: g_resp.quota_epoch + 1,
+        keep_max_bytes: 0,
+        keep_max_inodes: 0,
+        has_quota: true,
+        max_bytes_unlimited: false,
+        max_inodes_unlimited: false,
+        unconfirmed_grants: Vec::new(),
+        acked_recall_ids: Vec::new(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        ok_count.load(Ordering::SeqCst) > count_before,
+        "retry recall_quota_grant must redeliver StorageRevokeWriteCap even when epoch did not advance"
+    );
+    assert_eq!(last_epoch.load(Ordering::Acquire), committed_epoch);
+    let _ = RpcOpCode::StorageRevokeWriteCap;
+    target_tcp.shutdown();
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle32_set_dir_quota_pushes_home_epoch_even_on_remote_sync_failure() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use zulufs_common::{
+        AcquireQuotaGrantReq, ControlAuthRole, MkdirReq, PlacementRegisterShardReq,
+        RegisterTargetReq, SetDirQuotaReq, StorageRevokeWriteCapReq, StorageRevokeWriteCapResp,
+        TargetId, current_wall_ms, default_node_auth_secret, derive_storage_peer_key,
+    };
+    use zulufs_transport::TcpTransport;
+
+    struct RecordingRevokeHandler {
+        peer_key: [u8; 32],
+        count: Arc<AtomicUsize>,
+        max_s0_epoch: Arc<AtomicU64>,
+    }
+    impl zulufs_transport::RpcHandler for RecordingRevokeHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            let peer_key = self.peer_key;
+            let count = Arc::clone(&self.count);
+            let max_s0_epoch = Arc::clone(&self.max_s0_epoch);
+            Box::pin(async move {
+                let (_role, _ts, _nonce, inner) =
+                    zulufs_common::open_authenticated_payload_with_meta(
+                        &payload,
+                        ctx.header.op_code,
+                        current_wall_ms(),
+                        zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
+                        |role, _| match role {
+                            ControlAuthRole::StoragePeer => Ok(peer_key),
+                            _ => Err(zulufs_common::ZulufsError::PermissionDenied(
+                                "wrong role".into(),
+                            )),
+                        },
+                    )?;
+                let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(inner)?;
+                if req.shard_id == HomeShardId(0)
+                    && let Some(ep) = req.min_shard_cap_epoch
+                {
+                    max_s0_epoch.fetch_max(ep, Ordering::AcqRel);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                zulufs_common::encode_compact_bytes(&StorageRevokeWriteCapResp { applied: true })
+            })
+        }
+    }
+
+    let n1 = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = n1.namespace_shard(HomeShardId(0)).unwrap();
+    let n2 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 2,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![n1.endpoint().clone()],
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 50,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut s1_members = BTreeMap::new();
+    s1_members.insert(2u64, n2.endpoint().clone());
+    n2.initialize_cluster(s1_members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if n2.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    n1.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![n2.endpoint().as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let max_s0_epoch = Arc::new(AtomicU64::new(0));
+    let target_tcp = TcpTransport::new();
+    let target_ep = target_tcp
+        .bind_and_serve(
+            "127.0.0.1:0",
+            Arc::new(RecordingRevokeHandler {
+                peer_key: derive_storage_peer_key(&default_node_auth_secret()),
+                count: Arc::clone(&count),
+                max_s0_epoch: Arc::clone(&max_s0_epoch),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    n1.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: zulufs_common::HostId(1),
+            rack_id: zulufs_common::RackId(1),
+            endpoint: target_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c32_sethome".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let g_resp = s0
+        .acquire_quota_grant(AcquireQuotaGrantReq {
+            grant_id: 32_002,
+            requester_shard: HomeShardId(1),
+            quota_root_ino: q_dir,
+            min_bytes: 4 * 1024 * 1024,
+            min_inodes: 4,
+            preferred_bytes: 4 * 1024 * 1024,
+            confirmed_grant_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    n2.namespace_shard(HomeShardId(1))
+        .unwrap()
+        .raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: current_wall_ms(),
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrant(g_resp))
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    // Shut down remote shard 1 so SetDirQuota's remote recall sync fails.
+    n2.shutdown().await;
+    let res = s0
+        .set_dir_quota(SetDirQuotaReq {
+            dir_ino: q_dir,
+            max_bytes: 32 * 1024 * 1024,
+            max_inodes: 100,
+        })
+        .await;
+    assert!(
+        res.is_err(),
+        "set_dir_quota must return Err when remote shard 1 is unreachable"
+    );
+    let home_epoch = s0.current_shard_write_cap_epoch().await.unwrap();
+    assert_eq!(
+        max_s0_epoch.load(Ordering::Acquire),
+        home_epoch,
+        "home shard CE/epoch must be pushed immediately even when remote shard sync fails"
+    );
+    target_tcp.shutdown();
+    n1.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle32_get_peer_auth_key_fetches_remote_shard_epochs_across_shard_map() {
+    use zulufs_common::{
+        ChainEpoch, ChunkVersion, ControlAuthRole, GetPeerAuthKeyReq, GetPeerAuthKeyResp, HostId,
+        PlacementRegisterShardReq, RackId, RegisterTargetReq, RpcOpCode, SetDirQuotaReq, TargetId,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE, WireFrameHeader, current_wall_ms, default_node_auth_secret,
+        derive_target_node_key, open_authenticated_response, seal_authenticated_payload_with_nonce,
+    };
+    use zulufs_transport::TcpTransport;
+
+    let n1 = start_manual_sweep_meta(&[0], 0, 0).await;
+    let n2 = MetaServer::start(
+        MetaServerConfig {
+            node_id: 2,
+            bind_addr: "127.0.0.1:0".into(),
+            shards: vec![HomeShardId(1)],
+            host_placement: false,
+            placement_endpoints: vec![n1.endpoint().clone()],
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 50,
+            background_sweep_interval: Duration::from_secs(3600),
+            ..MetaServerConfig::default()
+        },
+        Arc::new(MemoryEngine::new()),
+    )
+    .await
+    .unwrap();
+    let mut s1_members = BTreeMap::new();
+    s1_members.insert(2u64, n2.endpoint().clone());
+    n2.initialize_cluster(s1_members).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if n2.namespace_shard(HomeShardId(1)).unwrap().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s1 = n2.namespace_shard(HomeShardId(1)).unwrap();
+    n1.placement()
+        .register_shard(PlacementRegisterShardReq {
+            shard_id: HomeShardId(1),
+            endpoints: vec![n2.endpoint().as_str().to_owned()],
+        })
+        .await
+        .unwrap();
+
+    // Bump shard 1's CE/epoch legitimately via quota grant install + recall from shard 0.
+    let s0 = n1.namespace_shard(HomeShardId(0)).unwrap();
+    let q_dir = s0
+        .mkdir(zulufs_common::MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c32_remote_ep".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 64 * 1024 * 1024,
+        max_inodes: 100,
+    })
+    .await
+    .unwrap();
+    let g_resp = s0
+        .acquire_quota_grant(zulufs_common::AcquireQuotaGrantReq {
+            grant_id: 32_003,
+            requester_shard: HomeShardId(1),
+            quota_root_ino: q_dir,
+            min_bytes: 4 * 1024 * 1024,
+            min_inodes: 4,
+            preferred_bytes: 4 * 1024 * 1024,
+            confirmed_grant_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    s1.raft()
+        .client_write(MetaRaftRequest {
+            proposed_ts_ms: current_wall_ms(),
+            payload: zulufs_common::encode_compact(&NamespaceCmd::InstallQuotaGrant(g_resp))
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    s1.recall_quota_grant(zulufs_common::RecallQuotaGrantReq {
+        recall_id: 32_103,
+        quota_root_ino: q_dir,
+        expected_quota_epoch: g_resp.quota_epoch + 1,
+        keep_max_bytes: 0,
+        keep_max_inodes: 0,
+        has_quota: true,
+        max_bytes_unlimited: false,
+        max_inodes_unlimited: false,
+        unconfirmed_grants: Vec::new(),
+        acked_recall_ids: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let s1_epoch = s1.current_shard_write_cap_epoch().await.unwrap();
+    assert!(s1_epoch >= 1, "expected shard 1 CE/epoch >= 1");
+
+    let node_secret = default_node_auth_secret();
+    let tid = TargetId(9);
+    let host_id = HostId(9);
+    let rack_id = RackId(1);
+    let ep_str = "127.0.0.1:49999".to_owned();
+    n1.placement()
+        .register_target(RegisterTargetReq {
+            target_id: tid,
+            host_id,
+            rack_id,
+            endpoint: ep_str.clone(),
+            boot_instance_id: 99,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    let target_key = derive_target_node_key(&node_secret, tid, host_id, rack_id, &ep_str);
+    let req_nonce = [0xC3u8; 16];
+    let inner = zulufs_common::encode_compact(&GetPeerAuthKeyReq {
+        target_id: tid,
+        boot_instance_id: 99,
+        mask_nonce: [0xD4u8; 16],
+    })
+    .unwrap();
+    let sealed = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        current_wall_ms(),
+        req_nonce,
+        &inner,
+    );
+    let hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        1,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    );
+    let tcp = TcpTransport::new();
+    let raw_resp = tcp
+        .call_rpc_frame(
+            n1.endpoint(),
+            hdr,
+            bytes::Bytes::from(sealed),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let verified = open_authenticated_response(
+        &raw_resp,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        &req_nonce,
+        tid,
+    )
+    .unwrap();
+    let resp: GetPeerAuthKeyResp = zulufs_common::decode_compact(verified).unwrap();
+    assert!(
+        resp.shard_cap_epochs.contains(&(HomeShardId(1), s1_epoch)),
+        "PlacementGetPeerAuthKey must include remote shard 1 epoch ({s1_epoch}), got {:?}",
+        resp.shard_cap_epochs
+    );
+
+    tcp.shutdown();
+    n2.shutdown().await;
+    n1.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle32_push_write_cap_revoke_tolerates_unknown_storage_opcode() {
+    use zulufs_common::{MkdirReq, RegisterTargetReq, SetDirQuotaReq, TargetId, ZulufsError};
+    use zulufs_transport::TcpTransport;
+
+    struct LegacyStorageHandler;
+    impl zulufs_transport::RpcHandler for LegacyStorageHandler {
+        fn handle_rpc(
+            &self,
+            ctx: zulufs_transport::RpcContext,
+            _payload: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = zulufs_common::Result<bytes::Bytes>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                Err(ZulufsError::InvalidArgument(format!(
+                    "unknown storage op_code {}",
+                    ctx.header.op_code
+                )))
+            })
+        }
+    }
+
+    let srv = start_manual_sweep_meta(&[0], 0, 0).await;
+    let s0 = srv.namespace_shard(HomeShardId(0)).unwrap();
+    let target_tcp = TcpTransport::new();
+    let target_ep = target_tcp
+        .bind_and_serve("127.0.0.1:0", Arc::new(LegacyStorageHandler), None)
+        .await
+        .unwrap();
+    srv.placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(1),
+            host_id: zulufs_common::HostId(1),
+            rack_id: zulufs_common::RackId(1),
+            endpoint: target_ep.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1024 * 1024 * 1024,
+            free_bytes: 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+
+    let q_dir = s0
+        .mkdir(MkdirReq {
+            parent: InodeId::ROOT,
+            name: "c32_legacy".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        })
+        .await
+        .unwrap()
+        .attr
+        .inode_id;
+    s0.set_dir_quota(SetDirQuotaReq {
+        dir_ino: q_dir,
+        max_bytes: 1024 * 1024,
+        max_inodes: 10,
+    })
+    .await
+    .expect(
+        "set_dir_quota must tolerate pre-0x0532 unknown storage op_code during rolling upgrade",
+    );
+
+    target_tcp.shutdown();
+    srv.shutdown().await;
+}

@@ -92,6 +92,8 @@ pub struct CheckpointWriter {
     buf_file_offset: u64,
     /// Total logical bytes written through this writer so far.
     total_written: u64,
+    /// Highest sub-block end offset confirmed persisted on storage by completed tasks.
+    completed_end: u64,
     /// Highest chunk index already reserved via `NsReserveChunks`.
     reserved_chunks: u32,
     /// Set to `true` after any unrecoverable write/dispatch/flush failure (`P1-9`).
@@ -132,6 +134,7 @@ impl CheckpointWriter {
             active_buf: CkptActiveBuf::Empty,
             buf_file_offset: 0,
             total_written: 0,
+            completed_end: 0,
             reserved_chunks,
             poisoned: false,
         }
@@ -168,6 +171,31 @@ impl CheckpointWriter {
             )));
         }
         Ok(())
+    }
+
+    async fn on_write_or_flush_error(&mut self, saw_quota_exceeded: bool) {
+        self.poisoned = true;
+        if saw_quota_exceeded {
+            while let Some(res) = self.tasks.join_next().await {
+                if let Ok(Ok(end)) = res {
+                    self.completed_end = self.completed_end.max(end);
+                }
+            }
+            self.session.mark_quota_fenced(self.inode_id);
+            if self.completed_end > 0 {
+                let obs_tseq = {
+                    let g = self.shared_meta.lock().await;
+                    g.0.truncate_seq
+                };
+                let completed = self.completed_end;
+                self.session.with_inode_state_mut(self.inode_id, |st| {
+                    if st.attr.truncate_seq == obs_tseq && completed > st.persisted_size {
+                        st.persisted_size = completed;
+                        st.dirty_size_reported = false;
+                    }
+                });
+            }
+        }
     }
 
     fn ensure_active_buf(&mut self) {
@@ -216,7 +244,8 @@ impl CheckpointWriter {
                 let flush_buf = self.take_active_for_flush()?;
                 let flush_off = self.buf_file_offset;
                 if let Err(err) = self.dispatch_subblock(flush_off, flush_buf).await {
-                    self.poisoned = true;
+                    self.on_write_or_flush_error(matches!(err, ZulufsError::QuotaExceeded(_)))
+                        .await;
                     return Err(err);
                 }
                 self.buf_file_offset = next_pos;
@@ -304,7 +333,8 @@ impl CheckpointWriter {
 
         // Reap any completed tasks early to surface errors fast.
         while let Some(res) = self.tasks.try_join_next() {
-            let _ = res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+            let end = res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string())))??;
+            self.completed_end = self.completed_end.max(end);
         }
 
         let permit = Arc::clone(&self.inflight_sem)
@@ -429,26 +459,35 @@ impl CheckpointWriter {
             let off = self.buf_file_offset;
             let next_off = off + tail.len() as u64;
             if let Err(err) = self.dispatch_subblock(off, tail).await {
-                self.poisoned = true;
+                self.on_write_or_flush_error(matches!(err, ZulufsError::QuotaExceeded(_)))
+                    .await;
                 return Err(err);
             }
             self.buf_file_offset = next_off;
             self.total_written = self.total_written.max(next_off);
         }
         let mut max_end = self.total_written;
+        let mut first_err: Option<ZulufsError> = None;
+        let mut saw_quota_err = false;
         while let Some(res) = self.tasks.join_next().await {
-            let end = match res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string()))) {
-                Ok(Ok(e)) => e,
-                Ok(Err(e)) => {
-                    self.poisoned = true;
-                    return Err(e);
+            match res.map_err(|e| ZulufsError::Io(std::io::Error::other(e.to_string()))) {
+                Ok(Ok(e)) => {
+                    self.completed_end = self.completed_end.max(e);
+                    max_end = max_end.max(e);
                 }
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(e);
+                Ok(Err(e)) | Err(e) => {
+                    if matches!(e, ZulufsError::QuotaExceeded(_)) {
+                        saw_quota_err = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
-            };
-            max_end = max_end.max(end);
+            }
+        }
+        if let Some(err) = first_err {
+            self.on_write_or_flush_error(saw_quota_err).await;
+            return Err(err);
         }
         self.ensure_writable_and_healthy()?;
         let obs_tseq = {

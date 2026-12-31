@@ -11,7 +11,7 @@
 //! - Mutating-only RAII `RpcDedupCache` (never caching `StorageReadChunk` or pre-commit errors).
 //! - Offset-preserving, stream-ID-isolated `StorageStreamSubblock` assembly with TTL cleanup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,6 +69,134 @@ use crate::worker::{
 
 const MAX_SEEN_SCRUB_NONCES: usize = 16_384;
 const MAX_SEEN_FENCE_NONCES: usize = 4_096;
+const MAX_PEER_AUTH_NONCES: usize = 131_072;
+const MAX_PEER_AUTH_NONCE_EXPIRY_PER_CALL: usize = 64;
+const PEER_AUTH_NONCE_CLOCK_MARGIN_MS: u64 = 5_000;
+
+/// Drop-zeroizing wrapper for 256-bit key material copied onto the stack or captured into futures.
+pub(crate) struct ZeroizingKey([u8; 32]);
+
+impl ZeroizingKey {
+    #[inline]
+    pub(crate) fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+type PeerAuthNonceKey = (u16, u8, [u8; 16]);
+
+struct PeerAuthNonceCache {
+    cap: usize,
+    nonces: HashMap<PeerAuthNonceKey, (u64, Instant)>,
+    by_mono_expiry: BTreeSet<(Instant, PeerAuthNonceKey)>,
+    wall_rollback_defer_until: Option<Instant>,
+}
+
+impl PeerAuthNonceCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            nonces: HashMap::new(),
+            by_mono_expiry: BTreeSet::new(),
+            wall_rollback_defer_until: None,
+        }
+    }
+
+    fn drain_expired_step(&mut self, now_wall: u64, now_mono: Instant, max_steps: usize) {
+        if self.wall_rollback_defer_until.is_some_and(|u| now_mono < u) {
+            return;
+        }
+        let mut steps = 0usize;
+        while steps < max_steps {
+            let Some(&(exp_mono, old_key)) = self.by_mono_expiry.first() else {
+                break;
+            };
+            if exp_mono > now_mono {
+                break;
+            }
+            self.by_mono_expiry.pop_first();
+            steps += 1;
+            if let Some(&(exp_wall, cur_mono)) = self.nonces.get(&old_key)
+                && cur_mono == exp_mono
+            {
+                if now_wall > exp_wall {
+                    self.nonces.remove(&old_key);
+                } else {
+                    let deferred = now_mono + Duration::from_secs(5);
+                    self.nonces.insert(old_key, (exp_wall, deferred));
+                    self.by_mono_expiry.insert((deferred, old_key));
+                    self.wall_rollback_defer_until = Some(deferred);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn check_and_insert(
+        &mut self,
+        op_code: u16,
+        role: ControlAuthRole,
+        nonce: [u8; 16],
+        ts_ms: u64,
+        now_wall: u64,
+        now_mono: Instant,
+    ) -> Result<()> {
+        if nonce == [0u8; 16] {
+            return Err(ZulufsError::PermissionDenied(
+                "zero storage auth nonce".into(),
+            ));
+        }
+        let key = (op_code, role as u8, nonce);
+        if self.nonces.contains_key(&key) {
+            return Err(ZulufsError::PermissionDenied(
+                "replayed storage auth nonce".into(),
+            ));
+        }
+        self.drain_expired_step(now_wall, now_mono, MAX_PEER_AUTH_NONCE_EXPIRY_PER_CALL);
+        if self.nonces.len() >= self.cap {
+            while let Some(&(exp_mono, _)) = self.by_mono_expiry.first() {
+                if exp_mono > now_mono || self.nonces.len() < self.cap {
+                    break;
+                }
+                if self.wall_rollback_defer_until.is_some_and(|u| now_mono < u) {
+                    break;
+                }
+                self.drain_expired_step(now_wall, now_mono, MAX_PEER_AUTH_NONCE_EXPIRY_PER_CALL);
+            }
+        }
+        if self.nonces.len() >= self.cap {
+            return Err(ZulufsError::Busy(format!(
+                "storage auth nonce cache full ({} active entries)",
+                self.nonces.len()
+            )));
+        }
+        let exp_wall = ts_ms
+            .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
+            .saturating_add(PEER_AUTH_NONCE_CLOCK_MARGIN_MS);
+        let rem_ms = exp_wall.saturating_sub(now_wall).clamp(
+            PEER_AUTH_NONCE_CLOCK_MARGIN_MS,
+            DEFAULT_AUTH_MAX_SKEW_MS
+                .saturating_mul(2)
+                .saturating_add(PEER_AUTH_NONCE_CLOCK_MARGIN_MS),
+        );
+        let exp_mono = now_mono + Duration::from_millis(rem_ms);
+        self.nonces.insert(key, (exp_wall, exp_mono));
+        self.by_mono_expiry.insert((exp_mono, key));
+        Ok(())
+    }
+}
 
 enum ScrubKeySource {
     Scoped {
@@ -408,6 +536,15 @@ pub struct StorageRpcServer<K: KvEngine> {
     revoked_inode_caps: RwLock<HashMap<InodeId, (u64, u64)>>,
     /// Persisted per-shard `WriteCapToken` revocation epochs (`shard -> min_shard_cap_epoch`).
     min_shard_cap_epochs: RwLock<HashMap<HomeShardId, u64>>,
+    /// Serializes durable `wci/` and `wcs/` floor updates between `StorageRevokeWriteCap` and
+    /// `PlacementGetPeerAuthKey` so a lower value can never overwrite a higher persisted floor.
+    write_cap_revoke_lock: tokio::sync::Mutex<()>,
+    /// Tracks whether `fetch_peer_auth_key_once` durably persisted all `shard_cap_epochs`.
+    peer_auth_epochs_synced: AtomicBool,
+    /// Replay cache for low-rate admin/destructive storage peer RPCs.
+    seen_peer_admin_nonces: Mutex<PeerAuthNonceCache>,
+    /// Replay cache for high-rate data-plane storage peer RPCs (`CraqForwardWrite`, `CraqCommitClean`).
+    seen_peer_data_nonces: Mutex<PeerAuthNonceCache>,
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
@@ -646,8 +783,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let (persisted_inode_caps, persisted_shard_epochs) = target
             .meta_store()
             .load_write_cap_revocations(&**target.kv(), current_wall_ms())
-            .await
-            .unwrap_or_default();
+            .await?;
 
         let server = Arc::new(Self {
             target,
@@ -693,6 +829,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             require_peer_auth: AtomicBool::new(!config.meta_endpoints.is_empty()),
             revoked_inode_caps: RwLock::new(persisted_inode_caps),
             min_shard_cap_epochs: RwLock::new(persisted_shard_epochs),
+            write_cap_revoke_lock: tokio::sync::Mutex::new(()),
+            peer_auth_epochs_synced: AtomicBool::new(false),
+            seen_peer_admin_nonces: Mutex::new(PeerAuthNonceCache::new(MAX_PEER_AUTH_NONCES)),
+            seen_peer_data_nonces: Mutex::new(PeerAuthNonceCache::new(MAX_PEER_AUTH_NONCES)),
         });
 
         let handler: Arc<dyn RpcHandler> = Arc::new(ServerHandlerAdapter(Arc::clone(&server)));
@@ -1392,19 +1532,22 @@ impl<K: KvEngine> StorageRpcServer<K> {
         *self.storage_peer_key.read()
     }
 
-    pub(crate) fn storage_peer_auth_flag(&self) -> u32 {
-        if self.storage_peer_key.read().is_some() {
-            WIRE_FLAG_HAS_AUTH_ENVELOPE
-        } else {
-            0
+    pub(crate) fn storage_peer_auth_snapshot(&self) -> (u32, Option<ZeroizingKey>) {
+        match *self.storage_peer_key.read() {
+            Some(k) => (WIRE_FLAG_HAS_AUTH_ENVELOPE, Some(ZeroizingKey::new(k))),
+            None => (0, None),
         }
     }
 
-    pub(crate) fn seal_storage_peer_bytes(&self, op_code: u16, inner: &[u8]) -> Bytes {
-        if let Some(peer_key) = *self.storage_peer_key.read() {
+    pub(crate) fn seal_storage_peer_bytes_with_key(
+        key: Option<&ZeroizingKey>,
+        op_code: u16,
+        inner: &[u8],
+    ) -> Bytes {
+        if let Some(peer_key) = key {
             Bytes::from(zulufs_common::seal_authenticated_payload(
                 ControlAuthRole::StoragePeer,
-                &peer_key,
+                peer_key.as_bytes(),
                 op_code,
                 current_wall_ms(),
                 inner,
@@ -1419,11 +1562,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
         mut hdr: WireFrameHeader,
         inner: Bytes,
     ) -> (WireFrameHeader, Bytes) {
-        if let Some(peer_key) = *self.storage_peer_key.read() {
+        if let Some(peer_key) = self.storage_peer_key.read().map(ZeroizingKey::new) {
             hdr.flags |= WIRE_FLAG_HAS_AUTH_ENVELOPE;
             let sealed = zulufs_common::seal_authenticated_payload(
                 ControlAuthRole::StoragePeer,
-                &peer_key,
+                peer_key.as_bytes(),
                 hdr.op_code,
                 current_wall_ms(),
                 &inner,
@@ -1434,25 +1577,57 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
+    fn record_peer_auth_nonce(
+        &self,
+        op_code: u16,
+        role: ControlAuthRole,
+        nonce: [u8; 16],
+        ts_ms: u64,
+        now_wall: u64,
+    ) -> Result<()> {
+        let is_admin_op = matches!(
+            RpcOpCode::from_u16(op_code),
+            Some(
+                RpcOpCode::StorageDeleteChunk
+                    | RpcOpCode::StorageTruncateChunk
+                    | RpcOpCode::StorageTombstoneRedirected
+                    | RpcOpCode::StorageRevokeWriteCap
+                    | RpcOpCode::CraqForwardDelete
+                    | RpcOpCode::CraqForwardTruncate
+                    | RpcOpCode::CraqSplicePendingDirty
+            )
+        );
+        let cache = if is_admin_op {
+            &self.seen_peer_admin_nonces
+        } else {
+            &self.seen_peer_data_nonces
+        };
+        cache
+            .lock()
+            .check_and_insert(op_code, role, nonce, ts_ms, now_wall, Instant::now())
+    }
+
     pub(crate) fn peel_storage_peer_auth(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-            let Some(peer_key) = *self.storage_peer_key.read() else {
+            let Some(peer_key) = self.storage_peer_key.read().map(ZeroizingKey::new) else {
                 return Err(ZulufsError::PermissionDenied(
                     "storage peer auth key not initialized".into(),
                 ));
             };
-            let (_role, _ts, _nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
+            let now_wall = current_wall_ms();
+            let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
                 &payload,
                 ctx.header.op_code,
-                current_wall_ms(),
+                now_wall,
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
-                    ControlAuthRole::StoragePeer => Ok(peer_key),
+                    ControlAuthRole::StoragePeer => Ok(*peer_key.as_bytes()),
                     _ => Err(ZulufsError::PermissionDenied(format!(
                         "storage peer RPC requires StoragePeer authorization (rejected {role:?})"
                     ))),
                 },
             )?;
+            self.record_peer_auth_nonce(ctx.header.op_code, role, nonce, ts_ms, now_wall)?;
             let offset = payload.len() - inner.len();
             Ok(payload.slice(offset..))
         } else if self.require_peer_auth.load(Ordering::Acquire) {
@@ -1466,31 +1641,41 @@ impl<K: KvEngine> StorageRpcServer<K> {
 
     fn verify_storage_delete_auth(&self, ctx: &RpcContext, payload: Bytes) -> Result<Bytes> {
         if (ctx.header.flags & WIRE_FLAG_HAS_AUTH_ENVELOPE) != 0 {
-            let peer_key = *self.storage_peer_key.read();
-            let admin_key = *self.target_scrub_admin_key.read();
-            let break_glass_key = *self.target_scrub_break_glass_key.read();
-            let (_role, _ts, _nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
+            let peer_key = self.storage_peer_key.read().map(ZeroizingKey::new);
+            let admin_key = ZeroizingKey::new(*self.target_scrub_admin_key.read());
+            let break_glass_key = self
+                .target_scrub_break_glass_key
+                .read()
+                .map(ZeroizingKey::new);
+            let now_wall = current_wall_ms();
+            let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
                 &payload,
                 ctx.header.op_code,
-                current_wall_ms(),
+                now_wall,
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
-                    ControlAuthRole::StoragePeer => peer_key.ok_or_else(|| {
-                        ZulufsError::PermissionDenied(
-                            "storage peer auth key not initialized".into(),
-                        )
-                    }),
-                    ControlAuthRole::OperatorAdmin => Ok(admin_key),
-                    ControlAuthRole::BreakGlassAdmin => break_glass_key.ok_or_else(|| {
-                        ZulufsError::PermissionDenied(
-                            "break-glass credential not configured".into(),
-                        )
-                    }),
+                    ControlAuthRole::StoragePeer => {
+                        peer_key.as_ref().map(|k| *k.as_bytes()).ok_or_else(|| {
+                            ZulufsError::PermissionDenied(
+                                "storage peer auth key not initialized".into(),
+                            )
+                        })
+                    }
+                    ControlAuthRole::OperatorAdmin => Ok(*admin_key.as_bytes()),
+                    ControlAuthRole::BreakGlassAdmin => break_glass_key
+                        .as_ref()
+                        .map(|k| *k.as_bytes())
+                        .ok_or_else(|| {
+                            ZulufsError::PermissionDenied(
+                                "break-glass credential not configured".into(),
+                            )
+                        }),
                     _ => Err(ZulufsError::PermissionDenied(format!(
                         "StorageDeleteChunk rejects {role:?} credentials"
                     ))),
                 },
             )?;
+            self.record_peer_auth_nonce(ctx.header.op_code, role, nonce, ts_ms, now_wall)?;
             let offset = payload.len() - inner.len();
             Ok(payload.slice(offset..))
         } else if self.require_peer_auth.load(Ordering::Acquire) {
@@ -1553,13 +1738,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .await
         {
             Ok(resp) => {
-                let mut key = mask_write_cap_key_for_target(
-                    &self.target_node_auth_key(),
+                let target_key = ZeroizingKey::new(self.target_node_auth_key());
+                let key = ZeroizingKey::new(mask_write_cap_key_for_target(
+                    target_key.as_bytes(),
                     &mask_nonce,
                     &resp.masked_write_cap_key,
-                );
-                *self.write_cap_key.write() = Some(key);
-                key.fill(0);
+                ));
+                *self.write_cap_key.write() = Some(*key.as_bytes());
                 self.require_write_cap.store(true, Ordering::Release);
                 Ok(())
             }
@@ -1590,14 +1775,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
             .await
         {
             Ok(resp) => {
-                let mut key = mask_storage_peer_key_for_target(
-                    &self.target_node_auth_key(),
+                let target_key = ZeroizingKey::new(self.target_node_auth_key());
+                let key = ZeroizingKey::new(mask_storage_peer_key_for_target(
+                    target_key.as_bytes(),
                     &mask_nonce,
                     &resp.masked_storage_peer_key,
-                );
-                *self.storage_peer_key.write() = Some(key);
-                key.fill(0);
-                self.require_peer_auth.store(true, Ordering::Release);
+                ));
+                drop(target_key);
+                let _revoke_guard = self.write_cap_revoke_lock.lock().await;
                 for (shard_id, epoch) in resp.shard_cap_epochs {
                     let prev = self
                         .min_shard_cap_epochs
@@ -1622,10 +1807,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             .or_insert(epoch);
                     }
                 }
+                *self.storage_peer_key.write() = Some(*key.as_bytes());
+                self.peer_auth_epochs_synced.store(true, Ordering::Release);
+                self.require_peer_auth.store(true, Ordering::Release);
                 Ok(())
             }
             Err(ref e) if Self::is_unsupported_placement_opcode_error(e) => {
                 self.require_peer_auth.store(false, Ordering::Release);
+                self.peer_auth_epochs_synced.store(false, Ordering::Release);
                 tracing::warn!(
                     target_id = self.config.target_id.0,
                     error = %e,
@@ -1646,24 +1835,19 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let req: StorageRevokeWriteCapReq = zulufs_common::decode_compact(&payload)?;
         let now_ms = current_wall_ms();
         let retention_ms = req.retention_until_ms.max(now_ms.saturating_add(120_000));
+        let _revoke_guard = self.write_cap_revoke_lock.lock().await;
         if let Some((ino, min_gen)) = req.inode_min_cap_gen {
-            let needs_update = {
+            let (eff_gen, eff_ret, needs_update) = {
                 let map = self.revoked_inode_caps.read();
                 match map.get(&ino) {
-                    Some(&(cur_gen, cur_ret)) => min_gen > cur_gen || retention_ms > cur_ret,
-                    None => true,
+                    Some(&(cur_gen, cur_ret)) => {
+                        let upd = min_gen > cur_gen || retention_ms > cur_ret;
+                        (cur_gen.max(min_gen), cur_ret.max(retention_ms), upd)
+                    }
+                    None => (min_gen, retention_ms, true),
                 }
             };
             if needs_update {
-                let (eff_gen, eff_ret) = {
-                    let map = self.revoked_inode_caps.read();
-                    match map.get(&ino) {
-                        Some(&(cur_gen, cur_ret)) => {
-                            (cur_gen.max(min_gen), cur_ret.max(retention_ms))
-                        }
-                        None => (min_gen, retention_ms),
-                    }
-                };
                 self.target
                     .meta_store()
                     .put_write_cap_inode_revoke(
@@ -1780,14 +1964,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let write_end = chunk_start
             .checked_add(u64::from(end_in_chunk))
             .ok_or_else(|| ZulufsError::InvalidArgument("write_end overflow".into()))?;
-        let key_opt = *self.write_cap_key.read();
+        let key_opt = self.write_cap_key.read().map(ZeroizingKey::new);
         let required = self.require_write_cap.load(Ordering::Acquire);
         let now_ms = current_wall_ms();
         let (min_cap_gen, min_shard_cap_epoch) =
             self.write_cap_revocation_floors(chunk_id.inode_id, now_ms);
-        match (cap, key_opt, required) {
+        match (cap, key_opt.as_ref(), required) {
             (Some(c), Some(key), _) => c.verify(
-                &key,
+                key.as_bytes(),
                 chunk_id.inode_id,
                 Some(truncate_seq),
                 min_cap_gen,
@@ -1810,22 +1994,41 @@ impl<K: KvEngine> StorageRpcServer<K> {
         &self,
         cap: Option<&WriteCapToken>,
         chunk_id: ChunkId,
+        local_truncate_seq: Option<u32>,
     ) -> Result<()> {
-        let key_opt = *self.write_cap_key.read();
+        let chunk_start = u64::from(chunk_id.chunk_index)
+            .checked_mul(CHUNK_SIZE_BYTES as u64)
+            .ok_or_else(|| {
+                ZulufsError::InvalidArgument("chunk_index * CHUNK_SIZE_BYTES overflow".into())
+            })?;
+        let min_end = chunk_start
+            .checked_add(1)
+            .ok_or_else(|| ZulufsError::InvalidArgument("tombstone write_end overflow".into()))?;
+        let key_opt = self.write_cap_key.read().map(ZeroizingKey::new);
         let required = self.require_write_cap.load(Ordering::Acquire);
         let now_ms = current_wall_ms();
         let (min_cap_gen, min_shard_cap_epoch) =
             self.write_cap_revocation_floors(chunk_id.inode_id, now_ms);
-        match (cap, key_opt, required) {
-            (Some(c), Some(key), _) => c.verify(
-                &key,
-                chunk_id.inode_id,
-                None,
-                min_cap_gen,
-                min_shard_cap_epoch,
-                0,
-                now_ms,
-            ),
+        match (cap, key_opt.as_ref(), required) {
+            (Some(c), Some(key), _) => {
+                c.verify(
+                    key.as_bytes(),
+                    chunk_id.inode_id,
+                    None,
+                    min_cap_gen,
+                    min_shard_cap_epoch,
+                    min_end,
+                    now_ms,
+                )?;
+                if let Some(local_tseq) = local_truncate_seq
+                    && c.truncate_seq < local_tseq
+                {
+                    return Err(ZulufsError::PermissionDenied(
+                        "stale write capability truncate_seq for tombstone freeze".into(),
+                    ));
+                }
+                Ok(())
+            }
             (Some(_), None, true) => Err(ZulufsError::PermissionDenied(
                 "storage write capability key not initialized".into(),
             )),
@@ -1939,11 +2142,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 self.autonomy.notify_topology_changed();
             }
         }
-        if !self.config.meta_endpoints.is_empty() && seq.is_multiple_of(30) {
-            if self.write_cap_key.read().is_none() {
+        if !self.config.meta_endpoints.is_empty() {
+            if self.write_cap_key.read().is_none()
+                && (self.require_write_cap.load(Ordering::Acquire) || seq.is_multiple_of(30))
+            {
                 let _ = self.fetch_write_cap_key_once().await;
             }
-            if self.storage_peer_key.read().is_none() {
+            if (self.storage_peer_key.read().is_none()
+                || !self.peer_auth_epochs_synced.load(Ordering::Acquire))
+                && (self.require_peer_auth.load(Ordering::Acquire) || seq.is_multiple_of(30))
+            {
                 let _ = self.fetch_peer_auth_key_once().await;
             }
         }
@@ -2312,7 +2520,25 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let (cap, payload) = self.verify_tombstone_auth(&ctx, payload)?;
                 let req: StorageTombstoneRedirectedReq = zulufs_common::decode_compact(&payload)?;
                 if used_write_cap {
-                    self.enforce_write_cap_for_tombstone(cap.as_ref(), req.chunk_id)?;
+                    if !req.freeze_only
+                        && (self.require_peer_auth.load(Ordering::Acquire)
+                            || self.require_write_cap.load(Ordering::Acquire))
+                    {
+                        return Err(ZulufsError::PermissionDenied(
+                            "destructive StorageTombstoneRedirected requires StoragePeer authorization"
+                                .into(),
+                        ));
+                    }
+                    if req.freeze_only
+                        && self.require_write_cap.load(Ordering::Acquire)
+                        && req.new_chain_id != req.chain_id
+                    {
+                        return Err(ZulufsError::PermissionDenied(
+                            "freeze_only StorageTombstoneRedirected requires new_chain_id == chain_id"
+                                .into(),
+                        ));
+                    }
+                    self.enforce_write_cap_for_tombstone(cap.as_ref(), req.chunk_id, None)?;
                 }
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
                 let _guard = self
@@ -2320,6 +2546,18 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .lock_subblocks(req.chain_id, req.chunk_id, u32::MAX)
                     .await;
                 self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
+                if used_write_cap && cap.is_some() {
+                    let local_meta = self
+                        .target
+                        .meta_store()
+                        .get_chunk_meta(&**self.target.kv(), req.chain_id, req.chunk_id)
+                        .await?;
+                    self.enforce_write_cap_for_tombstone(
+                        cap.as_ref(),
+                        req.chunk_id,
+                        local_meta.as_ref().map(|m| m.truncate_seq),
+                    )?;
+                }
                 // R5 P0-2 / R7 P0-1: On `Tail`, unconditionally fence `freeze_only == false`
                 // tombstones behind `tail_4b_gate` + `validate_tail_not_4b_sealed` (even if
                 // `tail_learner` was `None` at RPC entry!) so `E_old -> E_4b -> E_promoted`
@@ -7956,5 +8194,498 @@ mod tests {
         srv2.shutdown();
         transport.tcp().shutdown();
         peer_tcp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cycle32_concurrent_write_cap_revocations_never_regress_persisted_floors() {
+        let kv = Arc::new(MemoryEngine::new());
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let t1 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg.clone(),
+                Arc::clone(&kv),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv1 = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            t1,
+        )
+        .await
+        .unwrap();
+        let cap_key = [0x31u8; 32];
+        let peer_key = [0x32u8; 32];
+        srv1.set_write_cap_key_for_test(Some(cap_key), true);
+        srv1.set_storage_peer_key_for_test(Some(peer_key), true);
+
+        let tcp = TcpTransport::new();
+        let transport = DualModeTransport::tcp_only(Arc::clone(&tcp), DualModeConfig::default());
+        let ino = InodeId::new(HomeShardId(0), 3201).unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 1u64..=32 {
+            let tr = Arc::clone(&transport);
+            let ep = srv1.endpoint().clone();
+            let cap_gen = if i % 2 == 0 { 100 + i } else { 10 + i };
+            let epoch = if i % 2 == 0 { 50 + i } else { 5 + i };
+            set.spawn(async move {
+                let req = StorageRevokeWriteCapReq {
+                    shard_id: HomeShardId(0),
+                    inode_min_cap_gen: Some((ino, cap_gen)),
+                    min_shard_cap_epoch: Some(epoch),
+                    retention_until_ms: current_wall_ms().saturating_add(120_000 + i * 1_000),
+                };
+                let inner = zulufs_common::encode_compact(&req).unwrap();
+                let sealed = zulufs_common::seal_authenticated_payload(
+                    ControlAuthRole::StoragePeer,
+                    &peer_key,
+                    RpcOpCode::StorageRevokeWriteCap as u16,
+                    current_wall_ms(),
+                    &inner,
+                );
+                let hdr = WireFrameHeader::new(
+                    RpcOpCode::StorageRevokeWriteCap as u16,
+                    WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                    i,
+                    ChainEpoch(1),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                );
+                tr.call_rpc(&ep, hdr, Bytes::from(sealed)).await.unwrap();
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        srv1.shutdown();
+
+        let (loaded_inodes, loaded_shards) = StorageTarget::open_with_kv(
+            tcfg,
+            Arc::clone(&kv),
+            IoDriver::with_default_portable().unwrap(),
+        )
+        .await
+        .unwrap()
+        .meta_store()
+        .load_write_cap_revocations(&*kv, current_wall_ms())
+        .await
+        .unwrap();
+        assert_eq!(loaded_inodes.get(&ino).map(|&(g, _)| g), Some(132));
+        assert_eq!(loaded_shards.get(&HomeShardId(0)).copied(), Some(82));
+        tcp.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cycle32_storage_peer_and_delete_auth_rejects_replayed_nonces() {
+        let kv = Arc::new(MemoryEngine::new());
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let t1 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::clone(&kv),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            t1,
+        )
+        .await
+        .unwrap();
+        let peer_key = [0x44u8; 32];
+        srv.set_storage_peer_key_for_test(Some(peer_key), true);
+        let cid = ChainId(1);
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert(
+            TargetId(1),
+            zulufs_common::TargetInfo {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                rack_id: zulufs_common::RackId(1),
+                endpoint: srv.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                capacity_bytes: 1024 * 1024 * 1024,
+                free_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 1,
+            },
+        );
+        let mut chains = std::collections::BTreeMap::new();
+        chains.insert(
+            cid,
+            zulufs_common::ChainEntry {
+                chain_id: cid,
+                chain_epoch: ChainEpoch(1),
+                members: vec![TargetId(1)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: vec![TargetId(1)],
+            },
+        );
+        let ct = ChainTable {
+            table_epoch: 1,
+            targets,
+            chains,
+            active_alloc_view_id: 1,
+        };
+        srv.apply_fresh_chain_table(ct);
+        let now_mono = srv.state.read().now_mono_ms();
+        srv.state.write().lease = Some(TargetLeaseAnchor::with_defaults(TargetId(1), 1, now_mono));
+
+        let tcp = TcpTransport::new();
+        let ino = InodeId::new(HomeShardId(0), 3202).unwrap();
+        let ops: Vec<(RpcOpCode, Vec<u8>)> = vec![
+            (
+                RpcOpCode::StorageRevokeWriteCap,
+                zulufs_common::encode_compact(&StorageRevokeWriteCapReq {
+                    shard_id: HomeShardId(0),
+                    inode_min_cap_gen: Some((ino, 2)),
+                    min_shard_cap_epoch: None,
+                    retention_until_ms: current_wall_ms().saturating_add(120_000),
+                })
+                .unwrap(),
+            ),
+            (
+                RpcOpCode::StorageTombstoneRedirected,
+                zulufs_common::encode_compact(&StorageTombstoneRedirectedReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: ChunkId::new(ino, 1),
+                    new_chain_id: cid,
+                    freeze_only: true,
+                })
+                .unwrap(),
+            ),
+            (
+                RpcOpCode::StorageTruncateChunk,
+                zulufs_common::encode_compact(&StorageTruncateChunkReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: ChunkId::new(ino, 2),
+                    new_len: 0,
+                    truncate_seq: 1,
+                })
+                .unwrap(),
+            ),
+            (
+                RpcOpCode::StorageDeleteChunk,
+                zulufs_common::encode_compact(&StorageDeleteChunkReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: ChunkId::new(ino, 3),
+                    cutoff_truncate_seq: None,
+                })
+                .unwrap(),
+            ),
+        ];
+
+        for (idx, (op, inner)) in ops.into_iter().enumerate() {
+            let sealed = Bytes::from(zulufs_common::seal_authenticated_payload(
+                ControlAuthRole::StoragePeer,
+                &peer_key,
+                op as u16,
+                current_wall_ms(),
+                &inner,
+            ));
+            let hdr = WireFrameHeader::new(
+                op as u16,
+                WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                (idx as u64) * 10 + 1,
+                ChainEpoch(1),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_chain_scope(cid, ChainEpoch(1), false);
+            let first_res = tcp
+                .call_rpc_frame(srv.endpoint(), hdr, sealed.clone(), Duration::from_secs(5))
+                .await;
+            assert!(
+                matches!(first_res, Ok(_) | Err(ZulufsError::ChunkNotFound(_))),
+                "first {op:?} must pass auth (got {first_res:?})"
+            );
+            let hdr2 = WireFrameHeader::new(
+                op as u16,
+                WIRE_FLAG_HAS_AUTH_ENVELOPE,
+                (idx as u64) * 10 + 2,
+                ChainEpoch(1),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            )
+            .with_chain_scope(cid, ChainEpoch(1), false);
+            let err = tcp
+                .call_rpc_frame(srv.endpoint(), hdr2, sealed, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ZulufsError::PermissionDenied(_)),
+                "replayed {op:?} must return PermissionDenied, got {err:?}"
+            );
+        }
+
+        srv.shutdown();
+        tcp.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cycle32_tombstone_rejects_client_destructive_cross_chunk_and_stale_tseq() {
+        let kv = Arc::new(MemoryEngine::new());
+        let td = tempfile::tempdir().unwrap();
+        let mut tcfg = StorageTargetConfig::miniaturized_for_test(td.path());
+        tcfg.target_id = TargetId(1);
+        tcfg.virtual_slices = 4;
+        tcfg.workers = 2;
+        tcfg.direct_io = false;
+        tcfg.sync_wal = false;
+        tcfg.sync_data_on_write = false;
+        let t1 = Arc::new(
+            StorageTarget::open_with_kv(
+                tcfg,
+                Arc::clone(&kv),
+                IoDriver::with_default_portable().unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let srv = StorageRpcServer::start(
+            StorageRpcServerConfig {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                bind_addr: "127.0.0.1:0".into(),
+                meta_endpoints: Vec::new(),
+                boot_instance_id: 1,
+                heartbeat_interval: Duration::from_secs(60),
+            },
+            Arc::clone(&t1),
+        )
+        .await
+        .unwrap();
+        let cap_key = [0x51u8; 32];
+        let peer_key = [0x52u8; 32];
+        srv.set_write_cap_key_for_test(Some(cap_key), true);
+        srv.set_storage_peer_key_for_test(Some(peer_key), true);
+
+        let cid = ChainId(1);
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert(
+            TargetId(1),
+            zulufs_common::TargetInfo {
+                target_id: TargetId(1),
+                host_id: zulufs_common::HostId(1),
+                rack_id: zulufs_common::RackId(1),
+                endpoint: srv.endpoint().as_str().to_owned(),
+                state: zulufs_common::TargetState::HealthyActive,
+                capacity_bytes: 1024 * 1024 * 1024,
+                free_bytes: 1024 * 1024 * 1024,
+                boot_instance_id: 1,
+            },
+        );
+        let mut chains = std::collections::BTreeMap::new();
+        chains.insert(
+            cid,
+            zulufs_common::ChainEntry {
+                chain_id: cid,
+                chain_epoch: ChainEpoch(1),
+                members: vec![TargetId(1)],
+                tail_learner: None,
+                read_only_degraded: false,
+                last_serving: vec![TargetId(1)],
+            },
+        );
+        let ct = ChainTable {
+            table_epoch: 1,
+            targets,
+            chains,
+            active_alloc_view_id: 1,
+        };
+        srv.apply_fresh_chain_table(ct);
+        let now_mono = srv.state.read().now_mono_ms();
+        srv.state.write().lease = Some(TargetLeaseAnchor::with_defaults(TargetId(1), 1, now_mono));
+
+        let ino = InodeId::new(HomeShardId(0), 3203).unwrap();
+        let chunk0 = ChunkId::new(ino, 0);
+        let chunk1 = ChunkId::new(ino, 1);
+        let tcp = TcpTransport::new();
+        let exp = current_wall_ms().saturating_add(60_000);
+        let cap_c0_tseq1 = WriteCapToken::sign(&cap_key, ino, 1, 1, 0, Some(96 * 1024), exp);
+        let cap_c0_tseq2 = WriteCapToken::sign(&cap_key, ino, 2, 1, 0, Some(96 * 1024), exp);
+
+        // Seed chunk0 with truncate_seq = 2 so stale tseq=1 can be tested.
+        let data = vec![0xABu8; 4096];
+        let cs = local_to_wire_checksums(&WriteChecksums::compute(0, &data));
+        let write_inner = zulufs_common::encode_compact(&StorageWriteChunkReq {
+            chain_id: cid,
+            chain_epoch: ChainEpoch(1),
+            chunk_id: chunk0,
+            offset: 0,
+            len: data.len() as u32,
+            truncate_seq: 2,
+            min_valid_truncate_seq: 0,
+            commit_immediately: true,
+            stream_id: 0,
+            stream_base_offset: None,
+            checksums: cs,
+            inline_data: Some(data),
+            rma_window: None,
+        })
+        .unwrap();
+        let write_payload = Bytes::from(zulufs_common::prepend_write_cap(
+            &cap_c0_tseq2,
+            &write_inner,
+        ));
+        let whdr = WireFrameHeader::new(
+            RpcOpCode::StorageWriteChunk as u16,
+            WIRE_FLAG_HAS_WRITE_CAP,
+            1,
+            ChainEpoch(1),
+            ChunkVersion::ZERO,
+            0,
+            0,
+        )
+        .with_chain_scope(cid, ChainEpoch(1), false);
+        tcp.call_rpc_frame(srv.endpoint(), whdr, write_payload, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let send_cap_tomb =
+            |req_id: u64, cap: &WriteCapToken, req: StorageTombstoneRedirectedReq| {
+                let tcp = Arc::clone(&tcp);
+                let ep = srv.endpoint().clone();
+                let cap = *cap;
+                async move {
+                    let inner = zulufs_common::encode_compact(&req).unwrap();
+                    let payload = Bytes::from(zulufs_common::prepend_write_cap(&cap, &inner));
+                    let hdr = WireFrameHeader::new(
+                        RpcOpCode::StorageTombstoneRedirected as u16,
+                        WIRE_FLAG_HAS_WRITE_CAP,
+                        req_id,
+                        ChainEpoch(1),
+                        ChunkVersion::ZERO,
+                        0,
+                        0,
+                    )
+                    .with_chain_scope(cid, ChainEpoch(1), false);
+                    tcp.call_rpc_frame(&ep, hdr, payload, Duration::from_secs(5))
+                        .await
+                }
+            };
+
+        // 1. Destructive freeze_only = false with WriteCapToken rejected.
+        assert!(matches!(
+            send_cap_tomb(
+                2,
+                &cap_c0_tseq2,
+                StorageTombstoneRedirectedReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: chunk0,
+                    new_chain_id: ChainId(9),
+                    freeze_only: false,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ZulufsError::PermissionDenied(_)
+        ));
+        // 2. freeze_only = true with new_chain_id != chain_id rejected.
+        assert!(matches!(
+            send_cap_tomb(
+                3,
+                &cap_c0_tseq2,
+                StorageTombstoneRedirectedReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: chunk0,
+                    new_chain_id: ChainId(9),
+                    freeze_only: true,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ZulufsError::PermissionDenied(_)
+        ));
+        // 3. Cross-chunk freeze on chunk 1 with 96 KiB cap (chunk 0 only) rejected.
+        assert!(matches!(
+            send_cap_tomb(
+                4,
+                &cap_c0_tseq2,
+                StorageTombstoneRedirectedReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: chunk1,
+                    new_chain_id: cid,
+                    freeze_only: true,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ZulufsError::QuotaExceeded(_) | ZulufsError::PermissionDenied(_)
+        ));
+        // 4. Stale truncate_seq = 1 < local chunk0 truncate_seq = 2 rejected.
+        assert!(matches!(
+            send_cap_tomb(
+                5,
+                &cap_c0_tseq1,
+                StorageTombstoneRedirectedReq {
+                    chain_id: cid,
+                    chain_epoch: ChainEpoch(1),
+                    chunk_id: chunk0,
+                    new_chain_id: cid,
+                    freeze_only: true,
+                },
+            )
+            .await
+            .unwrap_err(),
+            ZulufsError::PermissionDenied(_)
+        ));
+        // 5. Valid chunk-0, fresh truncate_seq = 2, freeze_only = true, new_chain_id == chain_id succeeds.
+        send_cap_tomb(
+            6,
+            &cap_c0_tseq2,
+            StorageTombstoneRedirectedReq {
+                chain_id: cid,
+                chain_epoch: ChainEpoch(1),
+                chunk_id: chunk0,
+                new_chain_id: cid,
+                freeze_only: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        srv.shutdown();
+        tcp.shutdown();
     }
 }

@@ -425,8 +425,8 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer_bounded(
                 };
                 let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
                 let raw = transport.call_rpc(peer_ep, hdr, payload).await?;
-                let resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
-                let bytes = resp.inline_data.clone().unwrap_or_default();
+                let mut resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
+                let bytes = resp.inline_data.take().unwrap_or_default();
                 if bytes.len() > step as usize {
                     return Err(ZulufsError::Codec(format!(
                         "CraqFetchChunkRaw inline_data {} exceeds requested step {step}",
@@ -1033,7 +1033,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
             target: Arc::clone(self.target()),
             head_coord: Arc::clone(self.head_coord()),
             peer_client: Arc::clone(self.peer_client()),
-            storage_peer_key: self.storage_peer_key(),
+            storage_peer_key: self
+                .storage_peer_key()
+                .map(crate::rpc_server::ZeroizingKey::new),
             next_ep: cancel_next_ep.clone(),
             tail_ep: cancel_tail_ep.clone(),
             chain_id,
@@ -1085,23 +1087,23 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let (members, tail_learner) = self.chain_members_and_learner(chain_id, chain_epoch)?;
         let next_peer_opt = members.get(1).copied();
 
-        let (final_committed_ver, final_tier, final_len, committed) = if let Some(next_tid) =
-            next_peer_opt
-        {
-            self.validate_head_write(chain_id, chain_epoch)?;
-            let next_ep = self.target_endpoint(next_tid)?;
-            let wire_cs = local_to_wire_checksums(&checksums);
-            let fwd_hdr = WireFrameHeader::new(
-                RpcOpCode::CraqForwardWrite as u16,
-                self.storage_peer_auth_flag(),
-                0,
-                chain_epoch,
-                assigned_version,
-                0,
-                0,
-            )
-            .with_chain_scope(chain_id, chain_epoch, false);
-            let resp_bytes = match send_craq_pinned_rpc(
+        let (final_committed_ver, final_tier, final_len, committed) =
+            if let Some(next_tid) = next_peer_opt {
+                self.validate_head_write(chain_id, chain_epoch)?;
+                let next_ep = self.target_endpoint(next_tid)?;
+                let wire_cs = local_to_wire_checksums(&checksums);
+                let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
+                let fwd_hdr = WireFrameHeader::new(
+                    RpcOpCode::CraqForwardWrite as u16,
+                    auth_flag,
+                    0,
+                    chain_epoch,
+                    assigned_version,
+                    0,
+                    0,
+                )
+                .with_chain_scope(chain_id, chain_epoch, false);
+                let resp_bytes = match send_craq_pinned_rpc(
                 self.peer_client(),
                 self.target().pool(),
                 HopChannel::ClientHop1,
@@ -1127,7 +1129,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
                         rma_window,
                     };
                     let inner = zulufs_common::encode_compact_bytes(&fwd_req)?;
-                    Ok(self.seal_storage_peer_bytes(RpcOpCode::CraqForwardWrite as u16, &inner))
+                    Ok(crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
+                        peer_key_snap.as_ref(),
+                        RpcOpCode::CraqForwardWrite as u16,
+                        &inner,
+                    ))
                 },
             )
             .await
@@ -1154,36 +1160,105 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 }
                 Err(e) => return Err(e),
             };
-            let fwd_resp: CraqForwardWriteResp = zulufs_common::decode_compact(&resp_bytes)?;
+                let fwd_resp: CraqForwardWriteResp = zulufs_common::decode_compact(&resp_bytes)?;
 
-            if commit_immediately && !fwd_resp.committed {
-                // Downstream Tail timed out or was rolled back by a sibling failure: drive
-                // authoritative Tail-ceiling rollback across Tail -> Mid -> Head (`B-P0-1`)!
-                self.rollback_whole_chain_from_head(
-                    &next_ep,
-                    chain_id,
-                    chain_epoch,
-                    chunk_id,
-                    min_valid_truncate_seq,
-                    lock_guard.take(),
-                    assigned_version,
-                )
-                .await;
-                return Err(ZulufsError::TransportClosed(
-                    "CRAQ downstream write did not commit cleanly".into(),
-                ));
-            }
+                if commit_immediately && !fwd_resp.committed {
+                    // Downstream Tail timed out or was rolled back by a sibling failure: drive
+                    // authoritative Tail-ceiling rollback across Tail -> Mid -> Head (`B-P0-1`)!
+                    self.rollback_whole_chain_from_head(
+                        &next_ep,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        min_valid_truncate_seq,
+                        lock_guard.take(),
+                        assigned_version,
+                    )
+                    .await;
+                    return Err(ZulufsError::TransportClosed(
+                        "CRAQ downstream write did not commit cleanly".into(),
+                    ));
+                }
 
-            if commit_immediately && fwd_resp.committed {
-                let clean = self
+                if commit_immediately && fwd_resp.committed {
+                    let clean = self
+                        .target()
+                        .commit_clean_up_to_scoped(
+                            chain_id,
+                            chunk_id,
+                            fwd_resp.committed_version,
+                            HopChannel::ClientHop1,
+                        )
+                        .await?;
+                    (
+                        clean.committed_version,
+                        clean.tier,
+                        clean.logical_byte_len,
+                        true,
+                    )
+                } else {
+                    (
+                        assigned_version,
+                        local_dirty.tier,
+                        local_dirty.logical_byte_len,
+                        false,
+                    )
+                }
+            } else if commit_immediately {
+                // Single active member (`Head == Tail`, with or without `tail_learner`): ALWAYS hold
+                // `tail_4b_gate` read guard and validate `validate_tail_not_4b_sealed` across commit +
+                // optional `4b` forward so `E_old -> E_4b -> E_promoted` can never lose a write (`R7 P0-1`)!
+                let _tail_4b_rg = self.tail_4b_gate(chain_id).read_owned().await;
+                if let Err(e) = self.validate_tail_not_4b_sealed(chain_id, chain_epoch, true) {
+                    drop(_tail_4b_rg);
+                    self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                        .await;
+                    return Err(e);
+                }
+                let clean = match self
                     .target()
                     .commit_clean_up_to_scoped(
                         chain_id,
                         chunk_id,
-                        fwd_resp.committed_version,
+                        assigned_version,
                         HopChannel::ClientHop1,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(c) if c.committed_version >= assigned_version => c,
+                    Ok(_) => {
+                        drop(_tail_4b_rg);
+                        self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                            .await;
+                        return Err(ZulufsError::TransportClosed(
+                            "single-replica CRAQ write did not commit cleanly".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        drop(_tail_4b_rg);
+                        self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
+                            .await;
+                        return Err(e);
+                    }
+                };
+                if let Some(learner_tid) = tail_learner {
+                    self.forward_write_to_4b_learner_cb(
+                        learner_tid,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        assigned_version,
+                        prev_chunk_version,
+                        offset,
+                        &data,
+                        sb_mask,
+                        truncate_seq,
+                        min_valid_truncate_seq,
+                        &checksums,
+                        is_tiny_v1,
+                    )
+                    .await;
+                }
                 (
                     clean.committed_version,
                     clean.tier,
@@ -1197,76 +1272,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     local_dirty.logical_byte_len,
                     false,
                 )
-            }
-        } else if commit_immediately {
-            // Single active member (`Head == Tail`, with or without `tail_learner`): ALWAYS hold
-            // `tail_4b_gate` read guard and validate `validate_tail_not_4b_sealed` across commit +
-            // optional `4b` forward so `E_old -> E_4b -> E_promoted` can never lose a write (`R7 P0-1`)!
-            let _tail_4b_rg = self.tail_4b_gate(chain_id).read_owned().await;
-            if let Err(e) = self.validate_tail_not_4b_sealed(chain_id, chain_epoch, true) {
-                drop(_tail_4b_rg);
-                self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
-                    .await;
-                return Err(e);
-            }
-            let clean = match self
-                .target()
-                .commit_clean_up_to_scoped(
-                    chain_id,
-                    chunk_id,
-                    assigned_version,
-                    HopChannel::ClientHop1,
-                )
-                .await
-            {
-                Ok(c) if c.committed_version >= assigned_version => c,
-                Ok(_) => {
-                    drop(_tail_4b_rg);
-                    self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
-                        .await;
-                    return Err(ZulufsError::TransportClosed(
-                        "single-replica CRAQ write did not commit cleanly".into(),
-                    ));
-                }
-                Err(e) => {
-                    drop(_tail_4b_rg);
-                    self.rollback_single_replica_head(chain_id, chunk_id, lock_guard.take())
-                        .await;
-                    return Err(e);
-                }
             };
-            if let Some(learner_tid) = tail_learner {
-                self.forward_write_to_4b_learner_cb(
-                    learner_tid,
-                    chain_id,
-                    chain_epoch,
-                    chunk_id,
-                    assigned_version,
-                    prev_chunk_version,
-                    offset,
-                    &data,
-                    sb_mask,
-                    truncate_seq,
-                    min_valid_truncate_seq,
-                    &checksums,
-                    is_tiny_v1,
-                )
-                .await;
-            }
-            (
-                clean.committed_version,
-                clean.tier,
-                clean.logical_byte_len,
-                true,
-            )
-        } else {
-            (
-                assigned_version,
-                local_dirty.tier,
-                local_dirty.logical_byte_len,
-                false,
-            )
-        };
 
         Ok(StorageWriteChunkResp {
             chunk_id,
@@ -1772,9 +1778,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let next_tid = members[pos + 1];
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let next_ep = self.target_endpoint(next_tid)?;
+        let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
         let fwd_hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
-            self.storage_peer_auth_flag(),
+            auth_flag,
             0,
             req.chain_epoch,
             req.assigned_version,
@@ -1794,7 +1801,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 next_req.inline_data = inline_data;
                 next_req.rma_window = rma_window;
                 let inner = zulufs_common::encode_compact_bytes(&next_req)?;
-                Ok(self.seal_storage_peer_bytes(RpcOpCode::CraqForwardWrite as u16, &inner))
+                Ok(
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
+                        peer_key_snap.as_ref(),
+                        RpcOpCode::CraqForwardWrite as u16,
+                        &inner,
+                    ),
+                )
             },
         )
         .await
@@ -1879,9 +1892,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return;
         };
         let wire_cs = local_to_wire_checksums(checksums);
+        let (auth_flag, peer_key_snap) = self.storage_peer_auth_snapshot();
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
-            self.storage_peer_auth_flag(),
+            auth_flag,
             0,
             chain_epoch,
             assigned_version,
@@ -1915,7 +1929,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     rma_window,
                 };
                 let inner = zulufs_common::encode_compact_bytes(&fwd)?;
-                Ok(self.seal_storage_peer_bytes(RpcOpCode::CraqForwardWrite as u16, &inner))
+                Ok(
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
+                        peer_key_snap.as_ref(),
+                        RpcOpCode::CraqForwardWrite as u16,
+                        &inner,
+                    ),
+                )
             },
         );
         match tokio::time::timeout(TAIL_LEARNER_CB_TIMEOUT, fut).await {
@@ -1971,7 +1991,7 @@ struct HeadLocalWriteCancelGuard<K: KvEngine> {
     target: Arc<StorageTarget<K>>,
     head_coord: Arc<ChunkHeadCoordinator>,
     peer_client: Arc<DualModeTransport>,
-    storage_peer_key: Option<[u8; 32]>,
+    storage_peer_key: Option<crate::rpc_server::ZeroizingKey>,
     next_ep: Option<EndpointAddr>,
     tail_ep: Option<EndpointAddr>,
     chain_id: ChainId,
@@ -2009,7 +2029,7 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
         let target = Arc::clone(&self.target);
         let head_coord = Arc::clone(&self.head_coord);
         let peer_client = Arc::clone(&self.peer_client);
-        let storage_peer_key = self.storage_peer_key;
+        let storage_peer_key = self.storage_peer_key.take();
         let next_ep = self.next_ep.take();
         let tail_ep = self.tail_ep.take();
         let chain_id = self.chain_id;
@@ -2023,7 +2043,7 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
                         &target,
                         &head_coord,
                         &peer_client,
-                        storage_peer_key,
+                        storage_peer_key.as_ref(),
                         next_ep,
                         tail_ep.as_ref(),
                         chain_id,
@@ -2054,7 +2074,7 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
 #[allow(clippy::too_many_arguments)]
 async fn send_chain_rollback_uncommitted_with_client(
     peer_client: &Arc<DualModeTransport>,
-    storage_peer_key: Option<[u8; 32]>,
+    storage_peer_key: Option<&crate::rpc_server::ZeroizingKey>,
     next_ep: &EndpointAddr,
     chain_id: ChainId,
     chain_epoch: ChainEpoch,
@@ -2084,7 +2104,7 @@ async fn send_chain_rollback_uncommitted_with_client(
         hdr.flags |= zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE;
         Bytes::from(zulufs_common::seal_authenticated_payload(
             zulufs_common::ControlAuthRole::StoragePeer,
-            &peer_key,
+            peer_key.as_bytes(),
             hdr.op_code,
             zulufs_common::current_wall_ms(),
             &inner,
@@ -2133,7 +2153,7 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
     target: &StorageTarget<K>,
     head_coord: &ChunkHeadCoordinator,
     peer_client: &Arc<DualModeTransport>,
-    storage_peer_key: Option<[u8; 32]>,
+    storage_peer_key: Option<&crate::rpc_server::ZeroizingKey>,
     next_ep: &EndpointAddr,
     tail_ep: Option<&EndpointAddr>,
     chain_id: ChainId,
@@ -2306,9 +2326,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
         chunk_id: ChunkId,
         committed_ceiling: ChunkVersion,
     ) -> Result<ChunkVersion> {
+        let peer_key = self
+            .storage_peer_key()
+            .map(crate::rpc_server::ZeroizingKey::new);
         send_chain_rollback_uncommitted_with_client(
             self.peer_client(),
-            self.storage_peer_key(),
+            peer_key.as_ref(),
             next_ep,
             chain_id,
             chain_epoch,
@@ -2368,11 +2391,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .filter(|&tid| tid != self.target_id())
             })
             .and_then(|tail_tid| self.target_endpoint(tail_tid).ok());
+        let peer_key = self
+            .storage_peer_key()
+            .map(crate::rpc_server::ZeroizingKey::new);
         reconcile_head_with_downstream(
             self.target(),
             self.head_coord(),
             self.peer_client(),
-            self.storage_peer_key(),
+            peer_key.as_ref(),
             next_ep,
             tail_ep.as_ref(),
             chain_id,

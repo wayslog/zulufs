@@ -109,6 +109,7 @@ pub enum RpcOpCode {
     NsSessionHeartbeatV2 = 0x0341,
     NsGetInodeQuotaUsage = 0x0342,
     NsReserveChunksV2 = 0x0343,
+    NsGetWriteCapEpoch = 0x0344,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -238,6 +239,7 @@ impl RpcOpCode {
             0x0341 => Some(Self::NsSessionHeartbeatV2),
             0x0342 => Some(Self::NsGetInodeQuotaUsage),
             0x0343 => Some(Self::NsReserveChunksV2),
+            0x0344 => Some(Self::NsGetWriteCapEpoch),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -1102,6 +1104,16 @@ pub struct ReserveChunksV2Resp {
     pub pending_zero_offset: Option<u64>,
     pub paid_byte_limit: Option<u64>,
     pub write_cap: Option<crate::auth::WriteCapToken>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetWriteCapEpochReq {
+    pub shard_id: HomeShardId,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetWriteCapEpochResp {
+    pub shard_cap_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

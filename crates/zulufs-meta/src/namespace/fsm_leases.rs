@@ -143,7 +143,7 @@ fn enqueue_graveyard<B: KvWriteBatch>(
     Ok(())
 }
 
-fn stage_deferred_task<B: KvWriteBatch>(
+pub(crate) fn stage_deferred_task<B: KvWriteBatch>(
     cfs: GroupCfHandles,
     batch: &mut B,
     task: &DeferredReclaimTask,
@@ -302,7 +302,7 @@ async fn apply_truncate_inner<K: KvEngine>(
     if new_qr != cur_qr {
         stage_inode_quota_reserved_bytes(cfs, batch, attr.inode_id, new_qr);
     }
-    if attr.quota_root_ino.is_some() && (new_size < old_size || new_qr < cur_qr) {
+    if new_size < old_size || (attr.quota_root_ino.is_some() && new_qr < cur_qr) {
         let _ = bump_inode_write_cap_gen(kv, cfs, batch, attr.inode_id).await?;
     }
     // Clear fence once quota succeeds on shrink OR expand (all reserved chunks are either trimmed

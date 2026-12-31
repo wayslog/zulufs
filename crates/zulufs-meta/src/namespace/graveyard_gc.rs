@@ -295,6 +295,27 @@ async fn resolve_all_chunk_chains<K: KvEngine>(
     Ok(chains)
 }
 
+/// Resolves a chunk's immutable default HRW chain for `stripe_seed` (ignoring overrides).
+pub(crate) async fn resolve_default_hrw_chain(
+    placement: &PlacementService,
+    transport: &Arc<DualModeTransport>,
+    stripe_seed: StripeSeed,
+    chunk_id: ChunkId,
+) -> Result<ChainId> {
+    let view = fetch_alloc_view(placement, transport, stripe_seed.alloc_view_id).await?;
+    Ok(stripe_seed.resolve_chain(chunk_id.chunk_index, &view))
+}
+
+/// Drop-zeroizing 32-byte key/secret wrapper for storage peer RPC signing.
+pub(crate) struct ZeroizingSecret(pub(crate) [u8; 32]);
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn seal_storage_peer_frame_payload(
     node_secret: &[u8; 32],
     op_code: RpcOpCode,
@@ -424,7 +445,7 @@ pub(crate) async fn send_storage_truncate(
     }
 }
 
-async fn send_storage_tombstone(
+pub(crate) async fn send_storage_tombstone(
     transport: &Arc<DualModeTransport>,
     chain_table: &ChainTable,
     old_chain: ChainId,
@@ -492,7 +513,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
     placement: &PlacementService,
     transport: &Arc<DualModeTransport>,
 ) -> Result<usize> {
-    let node_secret = ns.node_secret();
+    let node_secret = ZeroizingSecret(ns.node_secret());
     if !ns.is_leader() {
         return Ok(0);
     }
@@ -555,7 +576,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         cid,
                         chunk_id,
                         None,
-                        &node_secret,
+                        &node_secret.0,
                     )
                     .await
                     .is_err()
@@ -622,7 +643,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     old_chain,
                     chunk_id,
                     new_chain,
-                    &node_secret,
+                    &node_secret.0,
                 )
                 .await
                 {
@@ -637,7 +658,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 old_chain,
                                 chunk_id,
                                 new_chain,
-                                &node_secret,
+                                &node_secret.0,
                             )
                             .await
                         } else {
@@ -686,7 +707,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     current_chain,
                     chunk_id,
                     Some(cutoff_truncate_seq),
-                    &node_secret,
+                    &node_secret.0,
                 )
                 .await
                 {
@@ -701,7 +722,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 current_chain,
                                 chunk_id,
                                 Some(cutoff_truncate_seq),
-                                &node_secret,
+                                &node_secret.0,
                             )
                             .await
                         } else {
@@ -762,7 +783,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         current_chain,
                         chunk_id,
                         Some(cutoff_truncate_seq),
-                        &node_secret,
+                        &node_secret.0,
                     )
                     .await
                     {
@@ -778,7 +799,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                     current_chain,
                                     chunk_id,
                                     Some(cutoff_truncate_seq),
-                                    &node_secret,
+                                    &node_secret.0,
                                 )
                                 .await
                             } else {
@@ -842,7 +863,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     chunk_id,
                     new_len,
                     truncate_seq,
-                    &node_secret,
+                    &node_secret.0,
                 )
                 .await
                 {
@@ -858,7 +879,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                                 chunk_id,
                                 new_len,
                                 truncate_seq,
-                                &node_secret,
+                                &node_secret.0,
                             )
                             .await
                         } else {
@@ -883,6 +904,100 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                             expected_truncate_seq: truncate_seq,
                         })
                         .await;
+                    completed += 1;
+                }
+            }
+            DeferredReclaimTask::DeleteChunkOnChain {
+                task_id,
+                chain_id,
+                chunk_id,
+                cutoff_truncate_seq,
+            } => {
+                let attr_opt = ns
+                    .fsm()
+                    .load_inode(kv.as_ref(), cfs, chunk_id.inode_id)
+                    .await?;
+                if let Some(attr) = attr_opt
+                    && attr.truncate_seq < cutoff_truncate_seq
+                {
+                    let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, chunk_id);
+                    if let Some(raw) = kv.get(cfs.state_cf, &key).await? {
+                        let rec: ChunkStripeRecord = zulufs_common::decode_compact(&raw)?;
+                        if rec.current_chain == chain_id
+                            || rec.historical_chains.contains(&chain_id)
+                        {
+                            let _ = ns
+                                .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                                    task_id,
+                                    prune_cutoff: None,
+                                })
+                                .await?;
+                            completed += 1;
+                            continue;
+                        }
+                    }
+                    match resolve_default_hrw_chain(
+                        placement,
+                        transport,
+                        attr.stripe_seed,
+                        chunk_id,
+                    )
+                    .await
+                    {
+                        Ok(def) if def == chain_id => {
+                            let _ = ns
+                                .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                                    task_id,
+                                    prune_cutoff: None,
+                                })
+                                .await?;
+                            completed += 1;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(_) => continue,
+                    }
+                }
+                let del_res = match send_storage_delete(
+                    transport,
+                    &chain_table,
+                    chain_id,
+                    chunk_id,
+                    Some(cutoff_truncate_seq),
+                    &node_secret.0,
+                )
+                .await
+                {
+                    Err(ZulufsError::StaleChainEpoch { .. }) => {
+                        if let Ok(fresh) =
+                            fetch_chain_table(placement, transport, Some(chain_id), true).await
+                        {
+                            chain_table = fresh;
+                            send_storage_delete(
+                                transport,
+                                &chain_table,
+                                chain_id,
+                                chunk_id,
+                                Some(cutoff_truncate_seq),
+                                &node_secret.0,
+                            )
+                            .await
+                        } else {
+                            Err(ZulufsError::StaleChainEpoch {
+                                expected: ChainEpoch(0),
+                                actual: ChainEpoch(0),
+                            })
+                        }
+                    }
+                    other => other,
+                };
+                if del_res.is_ok() {
+                    let _ = ns
+                        .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                            task_id,
+                            prune_cutoff: None,
+                        })
+                        .await?;
                     completed += 1;
                 }
             }

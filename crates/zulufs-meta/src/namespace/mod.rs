@@ -197,6 +197,9 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     hardlink_verify_link_cap: AtomicUsize,
     /// TTL (in ms) for quota-pressure trash scan checkpoints and stalled in-flight hardlink progress.
     quota_trash_checkpoint_ttl_ms: AtomicU64,
+    /// Highest shard-level `WriteCapToken` revocation epoch durably acknowledged by all active
+    /// non-evicted storage targets during this leader's lifetime (starts at `0` on boot/failover).
+    acked_shard_write_cap_epoch: AtomicU64,
     /// Cluster-internal HMAC secret used to authenticate shard-to-shard Namespace RPCs (`ADR-0015`).
     node_secret: [u8; 32],
 }
@@ -442,6 +445,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             quota_trash_checkpoint_ttl_ms: AtomicU64::new(
                 QUOTA_TRASH_SCAN_CHECKPOINT_TTL.as_millis() as u64,
             ),
+            acked_shard_write_cap_epoch: AtomicU64::new(0),
             node_secret,
         })
     }
@@ -4311,17 +4315,58 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         m5_enterprise::load_shard_write_cap_epoch(self.kv.as_ref(), self.cfs).await
     }
 
+    pub async fn linearizable_shard_write_cap_epoch(&self) -> zulufs_common::Result<u64> {
+        let _ = self.ensure_linearizable_leader().await?;
+        self.current_shard_write_cap_epoch().await
+    }
+
+    pub(crate) fn has_raft_membership(&self) -> bool {
+        self.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .next()
+            .is_some()
+    }
+
+    async fn ensure_shard_write_cap_epoch_pushed(
+        &self,
+        fail_closed: bool,
+    ) -> zulufs_common::Result<()> {
+        let cur_epoch = self.current_shard_write_cap_epoch().await?;
+        if cur_epoch == 0 || self.acked_shard_write_cap_epoch.load(Ordering::Acquire) >= cur_epoch {
+            return Ok(());
+        }
+        let all_acked = self
+            .push_storage_write_cap_revoke(None, Some(cur_epoch), fail_closed)
+            .await?;
+        if all_acked {
+            self.acked_shard_write_cap_epoch
+                .fetch_max(cur_epoch, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    pub async fn flush_pending_shard_write_cap_epoch(&self) -> zulufs_common::Result<()> {
+        if !self.is_leader() {
+            return Ok(());
+        }
+        self.ensure_shard_write_cap_epoch_pushed(false).await
+    }
+
     async fn push_storage_write_cap_revoke(
         &self,
         inode_min: Option<(InodeId, u64)>,
         shard_epoch: Option<u64>,
         fail_closed: bool,
-    ) -> zulufs_common::Result<()> {
+    ) -> zulufs_common::Result<bool> {
         Box::pin(async move {
         let mut chain_table = if self.placement.is_leader() {
             self.placement.fsm().snapshot_chain_table().0
         } else {
-            match fetch_chain_table(&self.placement, &self.transport, None, false).await {
+            match fetch_chain_table(&self.placement, &self.transport, None, fail_closed).await {
                 Ok(ct) => ct,
                 Err(e) => {
                     if self.placement.placement_rpc_candidates().is_empty() {
@@ -4329,13 +4374,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     } else if fail_closed {
                         return Err(e);
                     } else {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
         };
         if chain_table.targets.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let req = zulufs_common::StorageRevokeWriteCapReq {
             shard_id: self.fsm.config().home_shard,
@@ -4344,8 +4389,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             retention_until_ms: now_wall_ms().saturating_add(180_000),
         };
         let inner = zulufs_common::encode_compact(&req)?;
-        let mut peer_key = zulufs_common::derive_storage_peer_key(&self.node_secret);
+        let peer_key =
+            graveyard_gc::ZeroizingSecret(zulufs_common::derive_storage_peer_key(&self.node_secret));
         let mut refreshed_once = false;
+        let mut all_acked = true;
         let mut targets: Vec<_> = chain_table
             .targets
             .values()
@@ -4358,7 +4405,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             let ep = EndpointAddr::from(tinfo.endpoint.as_str());
             let sealed = zulufs_common::seal_authenticated_payload(
                 zulufs_common::ControlAuthRole::StoragePeer,
-                &peer_key,
+                &peer_key.0,
                 RpcOpCode::StorageRevokeWriteCap as u16,
                 now_wall_ms(),
                 &inner,
@@ -4381,8 +4428,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 Ok(Ok(_)) => {
                     idx += 1;
                 }
+                Ok(Err(ZulufsError::UnsupportedOperation(_))) => {
+                    tracing::warn!(
+                        target_id = tinfo.target_id.0,
+                        "StorageTarget does not support StorageRevokeWriteCap; skipping for rolling upgrade"
+                    );
+                    idx += 1;
+                }
                 Ok(Err(ZulufsError::InvalidArgument(ref msg)))
-                    if msg.contains("unsupported StorageRpcServer op_code") =>
+                    if msg.contains("unknown storage op_code")
+                        || msg.contains("unsupported StorageRpcServer op_code") =>
                 {
                     tracing::warn!(
                         target_id = tinfo.target_id.0,
@@ -4410,14 +4465,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 })
                                 .cloned()
                                 .collect();
+                            all_acked = true;
                             idx = 0;
                             continue;
                         }
                     }
                     if fail_closed {
-                        peer_key.fill(0);
                         return Err(err);
                     }
+                    all_acked = false;
                     idx += 1;
                 }
                 Err(_) => {
@@ -4440,23 +4496,23 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 })
                                 .cloned()
                                 .collect();
+                            all_acked = true;
                             idx = 0;
                             continue;
                         }
                     }
                     if fail_closed {
-                        peer_key.fill(0);
                         return Err(ZulufsError::TransportClosed(format!(
                             "StorageRevokeWriteCap timed out on {:?} ({})",
                             tinfo.target_id, tinfo.endpoint
                         )));
                     }
+                    all_acked = false;
                     idx += 1;
                 }
             }
         }
-        peer_key.fill(0);
-        Ok(())
+        Ok(all_acked)
         })
         .await
     }
@@ -4579,11 +4635,12 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?;
         let (mut resp, cap_gen, shard_cap_epoch): (ReserveChunksV2Resp, u64, u64) =
             zulufs_common::decode_compact(&raw)?;
-        let mut cap_key = zulufs_common::derive_write_cap_key(&self.node_secret);
+        let cap_key =
+            graveyard_gc::ZeroizingSecret(zulufs_common::derive_write_cap_key(&self.node_secret));
         let now_ms = zulufs_common::current_wall_ms();
         resp.write_cap = Some(match resp.paid_byte_limit {
             Some(lim) => zulufs_common::WriteCapToken::sign_with_flags(
-                &cap_key,
+                &cap_key.0,
                 inode_id,
                 resp.truncate_seq,
                 cap_gen,
@@ -4597,7 +4654,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .saturating_mul(CHUNK_SIZE_BYTES as u64)
                     .max(resp.size);
                 zulufs_common::WriteCapToken::sign_with_flags(
-                    &cap_key,
+                    &cap_key.0,
                     inode_id,
                     resp.truncate_seq,
                     cap_gen,
@@ -4608,18 +4665,212 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 )
             }
         });
-        cap_key.fill(0);
         Ok(resp)
+    }
+
+    async fn cleanup_orphan_redirect_chain(
+        &self,
+        chain_id: zulufs_common::ChainId,
+        chunk_id: ChunkId,
+        cutoff_truncate_seq: u32,
+    ) {
+        let mut ct_opt = if self.placement.is_leader() {
+            Some(self.placement.fsm().snapshot_chain_table().0)
+        } else {
+            fetch_chain_table(&self.placement, &self.transport, Some(chain_id), false)
+                .await
+                .ok()
+        };
+        if let Some(ref ct) = ct_opt
+            && !ct.chains.contains_key(&chain_id)
+            && !self.placement.is_leader()
+            && let Ok(fresh) =
+                fetch_chain_table(&self.placement, &self.transport, Some(chain_id), true).await
+        {
+            ct_opt = Some(fresh);
+        }
+        let mut del_ok = false;
+        if let Some(mut ct) = ct_opt {
+            if !ct.chains.contains_key(&chain_id) {
+                return;
+            }
+            match graveyard_gc::send_storage_delete(
+                &self.transport,
+                &ct,
+                chain_id,
+                chunk_id,
+                Some(cutoff_truncate_seq),
+                &self.node_secret,
+            )
+            .await
+            {
+                Ok(()) => del_ok = true,
+                Err(ZulufsError::StaleChainEpoch { .. }) => {
+                    if let Ok(fresh) =
+                        fetch_chain_table(&self.placement, &self.transport, Some(chain_id), true)
+                            .await
+                    {
+                        ct = fresh;
+                        del_ok = graveyard_gc::send_storage_delete(
+                            &self.transport,
+                            &ct,
+                            chain_id,
+                            chunk_id,
+                            Some(cutoff_truncate_seq),
+                            &self.node_secret,
+                        )
+                        .await
+                        .is_ok();
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if !del_ok {
+            let _ = self
+                .propose_internal(NamespaceCmd::StageDeferredReclaimTask(
+                    DeferredReclaimTask::DeleteChunkOnChain {
+                        task_id: 0,
+                        chain_id,
+                        chunk_id,
+                        cutoff_truncate_seq,
+                    },
+                ))
+                .await;
+        }
     }
 
     pub async fn record_chunk_stripe_override(
         &self,
         req: RecordChunkStripeOverrideReq,
     ) -> zulufs_common::Result<()> {
-        let _ = self
-            .propose_quota_aware(NamespaceCmd::RecordChunkStripeOverride(req))
-            .await?;
-        Ok(())
+        Box::pin(async move {
+            match self
+                .propose_quota_aware(NamespaceCmd::RecordChunkStripeOverride(req.clone()))
+                .await
+            {
+                Ok(_) => {
+                    if let Some(old_chain) = req.old_chain_id
+                        && old_chain != req.new_chain_id
+                    {
+                        let ct_opt = if self.placement.is_leader() {
+                            Some(self.placement.fsm().snapshot_chain_table().0)
+                        } else {
+                            fetch_chain_table(
+                                &self.placement,
+                                &self.transport,
+                                Some(old_chain),
+                                false,
+                            )
+                            .await
+                            .ok()
+                        };
+                        if let Some(ct) = ct_opt {
+                            match graveyard_gc::send_storage_tombstone(
+                                &self.transport,
+                                &ct,
+                                old_chain,
+                                req.chunk_id,
+                                req.new_chain_id,
+                                &self.node_secret,
+                            )
+                            .await
+                            {
+                                Ok(()) => {}
+                                Err(ZulufsError::StaleChainEpoch { .. }) => {
+                                    if let Ok(fresh) = fetch_chain_table(
+                                        &self.placement,
+                                        &self.transport,
+                                        Some(old_chain),
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        let _ = graveyard_gc::send_storage_tombstone(
+                                            &self.transport,
+                                            &fresh,
+                                            old_chain,
+                                            req.chunk_id,
+                                            req.new_chain_id,
+                                            &self.node_secret,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Err(
+                    e @ ZulufsError::ChunkRedirectedRefreshMeta {
+                        new_chain_id: Some(actual_chain),
+                        ..
+                    },
+                ) => {
+                    if actual_chain != req.new_chain_id
+                        && Some(req.new_chain_id) != req.old_chain_id
+                        && let Some(obs_seq) = req.observed_truncate_seq
+                        && let Ok(Some(attr)) = self
+                            .fsm
+                            .load_inode(self.kv.as_ref(), self.cfs, req.chunk_id.inode_id)
+                            .await
+                        && attr.truncate_seq == obs_seq
+                    {
+                        let key = encode_chunk_stripe_key(CHUNK_STRIPE_KEY_TAG, req.chunk_id);
+                        let stripe_safe = match self.kv.get(self.cfs.state_cf, &key).await {
+                            Ok(Some(raw)) => zulufs_common::decode_compact::<ChunkStripeRecord>(
+                                &raw,
+                            )
+                            .is_ok_and(|rec| {
+                                rec.current_chain != req.new_chain_id
+                                    && !rec.historical_chains.contains(&req.new_chain_id)
+                            }),
+                            _ => false,
+                        };
+                        if stripe_safe
+                            && matches!(
+                                graveyard_gc::resolve_default_hrw_chain(
+                                    &self.placement,
+                                    &self.transport,
+                                    attr.stripe_seed,
+                                    req.chunk_id,
+                                )
+                                .await,
+                                Ok(def) if def != req.new_chain_id
+                            )
+                        {
+                            self.cleanup_orphan_redirect_chain(
+                                req.new_chain_id,
+                                req.chunk_id,
+                                obs_seq.saturating_add(1),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e)
+                }
+                Err(
+                    e @ ZulufsError::StaleTruncateSeq {
+                        expected_min,
+                        actual,
+                    },
+                ) => {
+                    if actual < expected_min {
+                        self.cleanup_orphan_redirect_chain(
+                            req.new_chain_id,
+                            req.chunk_id,
+                            expected_min,
+                        )
+                        .await;
+                    }
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
     }
 
     pub async fn get_chunk_routing(
@@ -5448,10 +5699,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     // M5 Multi-Raft Sharding, Freeze-Ship-Switch, Outbox, Quota, Trash & Fsck
     // =========================================================================
 
-    async fn call_remote_shard_with<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    pub(crate) async fn call_remote_shard_with<
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    >(
         placement: &PlacementService,
         transport: &Arc<DualModeTransport>,
-        node_secret: [u8; 32],
+        node_secret: &[u8; 32],
         target_shard: zulufs_common::HomeShardId,
         op: RpcOpCode,
         mutating: bool,
@@ -5511,7 +5765,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     let req_ts_ms = zulufs_common::current_wall_ms();
                     let sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
                         zulufs_common::ControlAuthRole::ClusterNode,
-                        &node_secret,
+                        node_secret,
                         op as u16,
                         req_ts_ms,
                         req_nonce,
@@ -5541,7 +5795,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                             let (_responder_id, inner) =
                                 zulufs_common::open_authenticated_admin_response(
                                     &bytes,
-                                    &node_secret,
+                                    node_secret,
                                     zulufs_common::ControlAuthRole::ClusterNode,
                                     op as u16,
                                     &req_nonce,
@@ -5599,7 +5853,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Self::call_remote_shard_with(
             &self.placement,
             &self.transport,
-            self.node_secret,
+            &self.node_secret,
             target_shard,
             op,
             mutating,
@@ -6598,21 +6852,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             req.item.op,
             zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot { .. }
         );
-        let prev_epoch = if is_qroot_op {
-            self.current_shard_write_cap_epoch().await.unwrap_or(0)
-        } else {
-            0
-        };
         let _ = self
             .propose_internal(NamespaceCmd::ApplyOutboxOp(req))
             .await?;
-        if is_qroot_op
-            && let Ok(new_epoch) = self.current_shard_write_cap_epoch().await
-            && new_epoch > prev_epoch
-        {
-            let _ = self
-                .push_storage_write_cap_revoke(None, Some(new_epoch), false)
-                .await;
+        if is_qroot_op {
+            self.ensure_shard_write_cap_epoch_pushed(true).await?;
         }
         Ok(())
     }
@@ -6670,6 +6914,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .await?;
         let quota: zulufs_common::DirQuota = zulufs_common::decode_compact(&raw)?;
 
+        // Push the home shard's committed `CE/epoch` immediately so local writers are fenced
+        // even if a remote shard is unreachable during the sync loop below.
+        let _ = self.ensure_shard_write_cap_epoch_pushed(false).await;
+
         // `apply_set_dir_quota` atomically staged `SetPartitionQuotaRoot` items in `b"U/"` and
         // bumped `QuotaRootLedger.quota_epoch`. Converge outbox propagation AND remote grant
         // recalls with bounded retries; return `Err` if any remote shard remains unreachable
@@ -6700,9 +6948,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         if let Some(err) = last_sync_err {
             return Err(err);
         }
-        let new_shard_epoch = self.current_shard_write_cap_epoch().await?;
-        self.push_storage_write_cap_revoke(None, Some(new_shard_epoch), true)
-            .await?;
+        self.ensure_shard_write_cap_epoch_pushed(true).await?;
         let refreshed = m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, dir_ino)
             .await?
             .unwrap_or(quota);
@@ -6828,17 +7074,11 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::RecallQuotaGrantReq,
     ) -> zulufs_common::Result<zulufs_common::RecallQuotaGrantResp> {
-        let prev_epoch = self.current_shard_write_cap_epoch().await.unwrap_or(0);
         let raw = self
             .propose_internal(NamespaceCmd::RecallQuotaGrant(req))
             .await?;
         let mut resp: zulufs_common::RecallQuotaGrantResp = zulufs_common::decode_compact(&raw)?;
-        if let Ok(new_epoch) = self.current_shard_write_cap_epoch().await
-            && new_epoch > prev_epoch
-        {
-            self.push_storage_write_cap_revoke(None, Some(new_epoch), true)
-                .await?;
-        }
+        self.ensure_shard_write_cap_epoch_pushed(true).await?;
         let pre_outbox = self
             .kv
             .scan_prefix(self.cfs.state_cf, PREFIX_OUTBOX)
@@ -10094,7 +10334,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                         >(
                                             &placement,
                                             &transport,
-                                            node_secret,
+                                            &node_secret,
                                             shard,
                                             RpcOpCode::NsListQuotaTrash,
                                             false,
