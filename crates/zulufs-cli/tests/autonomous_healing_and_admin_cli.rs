@@ -636,22 +636,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     else {
         panic!("expected target-scoped token");
     };
-    let sealed_un_enrolled = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::TargetNode,
-        &t99_key,
-        RpcOpCode::PlacementRegisterTarget as u16,
-        current_wall_ms(),
-        &fake_bytes,
-    ));
-    let un_enrolled_hdr = WireFrameHeader::new(
+    let mut un_enrolled_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementRegisterTarget as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         2,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        sealed_un_enrolled.len() as u32,
+        0,
         0,
     );
+    let sealed_un_enrolled = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &t99_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        un_enrolled_hdr.auth_context(),
+        current_wall_ms(),
+        &fake_bytes,
+    ));
+    un_enrolled_hdr.payload_len = sealed_un_enrolled.len() as u32;
     let un_enrolled_res = raw_client
         .call_rpc(&meta_ep, un_enrolled_hdr, sealed_un_enrolled)
         .await;
@@ -678,22 +680,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         panic!("expected target-scoped token");
     };
     let spoof_ip_inner = zulufs_common::encode_compact(&spoof_ip_req).unwrap();
-    let spoof_ip_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::TargetNode,
-        &spoof_ip_key,
-        RpcOpCode::PlacementRegisterTarget as u16,
-        current_wall_ms(),
-        &spoof_ip_inner,
-    ));
-    let spoof_ip_hdr = WireFrameHeader::new(
+    let mut spoof_ip_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementRegisterTarget as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         3,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        spoof_ip_sealed.len() as u32,
+        0,
         0,
     );
+    let spoof_ip_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &spoof_ip_key,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        spoof_ip_hdr.auth_context(),
+        current_wall_ms(),
+        &spoof_ip_inner,
+    ));
+    spoof_ip_hdr.payload_len = spoof_ip_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -976,22 +980,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             revoke_target_lease: true,
         };
         let poison_inner = zulufs_common::encode_compact(&poison_req).unwrap();
-        let poison_sealed = seal_authenticated_payload(
-            bad_role,
-            &bad_key,
-            RpcOpCode::StorageFenceChainRead as u16,
-            current_wall_ms(),
-            &poison_inner,
-        );
-        let poison_hdr = WireFrameHeader::new(
+        let mut poison_hdr = WireFrameHeader::new(
             RpcOpCode::StorageFenceChainRead as u16,
             WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
             900,
             bad_epoch,
             ChunkVersion::ZERO,
-            poison_sealed.len() as u32,
+            0,
             0,
         );
+        let poison_sealed = seal_authenticated_payload(
+            bad_role,
+            &bad_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            poison_hdr.auth_context(),
+            current_wall_ms(),
+            &poison_inner,
+        );
+        poison_hdr.payload_len = poison_sealed.len() as u32;
         let res = raw_client
             .call_rpc(
                 retire_srv.endpoint(),
@@ -1045,22 +1051,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         expected_chain_epoch: Some(ep_4b),
     })
     .unwrap();
-    let rogue_prom_sealed = seal_authenticated_payload(
-        ControlAuthRole::TargetNode,
-        &learner_admission_key,
-        RpcOpCode::PlacementPromoteTailLearner as u16,
-        current_wall_ms(),
-        &rogue_prom_inner,
-    );
-    let rogue_prom_hdr = WireFrameHeader::new(
+    let mut rogue_prom_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementPromoteTailLearner as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         902,
         ep_4b,
         ChunkVersion::ZERO,
-        rogue_prom_sealed.len() as u32,
+        0,
         0,
     );
+    let rogue_prom_sealed = seal_authenticated_payload(
+        ControlAuthRole::TargetNode,
+        &learner_admission_key,
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        rogue_prom_hdr.auth_context(),
+        current_wall_ms(),
+        &rogue_prom_inner,
+    );
+    rogue_prom_hdr.payload_len = rogue_prom_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1292,22 +1300,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     ));
 
     // 2) `ClusterNode` (`node_secret`) attempting `PlacementStartTargetDrain` -> `PermissionDenied`!
-    let node_drain_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &node_secret,
-        RpcOpCode::PlacementStartTargetDrain as u16,
-        current_wall_ms(),
-        &drain_norm_bytes,
-    ));
-    let node_drain_hdr = WireFrameHeader::new(
+    let mut node_drain_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementStartTargetDrain as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         21,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        node_drain_sealed.len() as u32,
+        0,
         0,
     );
+    let node_drain_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        node_drain_hdr.auth_context(),
+        current_wall_ms(),
+        &drain_norm_bytes,
+    ));
+    node_drain_hdr.payload_len = node_drain_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1327,22 +1337,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         throttle_per_chunk_ms: 0,
     })
     .unwrap();
-    let node_scrub_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &node_secret,
-        RpcOpCode::StorageTriggerScrub as u16,
-        current_wall_ms(),
-        &scrub_inner,
-    ));
-    let node_scrub_hdr = WireFrameHeader::new(
+    let mut node_scrub_hdr = WireFrameHeader::new(
         RpcOpCode::StorageTriggerScrub as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
         22,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        node_scrub_sealed.len() as u32,
+        0,
         0,
     );
+    let node_scrub_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::StorageTriggerScrub as u16,
+        node_scrub_hdr.auth_context(),
+        current_wall_ms(),
+        &scrub_inner,
+    ));
+    node_scrub_hdr.payload_len = node_scrub_sealed.len() as u32;
     let live_scrub_ep = storages
         .iter()
         .find(|s| s.target().config().target_id != unreachable_tid)
@@ -1359,22 +1371,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     );
 
     // 4) `OperatorAdmin` attempting `PlacementStartTargetDrain { force: true }` -> `PermissionDenied`!
-    let admin_force_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::OperatorAdmin,
-        &admin_secret,
-        RpcOpCode::PlacementStartTargetDrain as u16,
-        current_wall_ms(),
-        &drain_force_bytes,
-    ));
-    let admin_force_hdr = WireFrameHeader::new(
+    let mut admin_force_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementStartTargetDrain as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         23,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        admin_force_sealed.len() as u32,
+        0,
         0,
     );
+    let admin_force_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        admin_force_hdr.auth_context(),
+        current_wall_ms(),
+        &drain_force_bytes,
+    ));
+    admin_force_hdr.payload_len = admin_force_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1386,22 +1400,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
     );
 
     // 5) Even `BreakGlassAdmin` fails closed (`PermissionDenied`) while `break_glass_secret` is `None`!
-    let bg_disabled_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::BreakGlassAdmin,
-        &break_glass_secret,
-        RpcOpCode::PlacementStartTargetDrain as u16,
-        current_wall_ms(),
-        &drain_force_bytes,
-    ));
-    let bg_disabled_hdr = WireFrameHeader::new(
+    let mut bg_disabled_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementStartTargetDrain as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         24,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        bg_disabled_sealed.len() as u32,
+        0,
         0,
     );
+    let bg_disabled_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::BreakGlassAdmin,
+        &break_glass_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        bg_disabled_hdr.auth_context(),
+        current_wall_ms(),
+        &drain_force_bytes,
+    ));
+    bg_disabled_hdr.payload_len = bg_disabled_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1417,22 +1433,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         target_id: TargetId(1),
     })
     .unwrap();
-    let admin_decom_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::OperatorAdmin,
-        &admin_secret,
-        RpcOpCode::PlacementDecommissionTarget as u16,
-        current_wall_ms(),
-        &decom_inner,
-    ));
-    let admin_decom_hdr = WireFrameHeader::new(
+    let mut admin_decom_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementDecommissionTarget as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         25,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        admin_decom_sealed.len() as u32,
+        0,
         0,
     );
+    let admin_decom_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementDecommissionTarget as u16,
+        admin_decom_hdr.auth_context(),
+        current_wall_ms(),
+        &decom_inner,
+    ));
+    admin_decom_hdr.payload_len = admin_decom_sealed.len() as u32;
     assert!(matches!(
         raw_client
             .call_rpc(&meta_ep, admin_decom_hdr, admin_decom_sealed)
@@ -1447,22 +1465,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         learner_target: learner_tid,
     })
     .unwrap();
-    let admin_begin_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::OperatorAdmin,
-        &admin_secret,
-        RpcOpCode::PlacementBeginTailLearnerSync as u16,
-        current_wall_ms(),
-        &admin_begin_inner,
-    ));
-    let admin_begin_hdr = WireFrameHeader::new(
+    let mut admin_begin_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementBeginTailLearnerSync as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         26,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        admin_begin_sealed.len() as u32,
+        0,
         0,
     );
+    let admin_begin_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementBeginTailLearnerSync as u16,
+        admin_begin_hdr.auth_context(),
+        current_wall_ms(),
+        &admin_begin_inner,
+    ));
+    admin_begin_hdr.payload_len = admin_begin_sealed.len() as u32;
     assert!(matches!(
         raw_client
             .call_rpc(&meta_ep, admin_begin_hdr, admin_begin_sealed)
@@ -1475,22 +1495,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         expected_chain_epoch: None,
     })
     .unwrap();
-    let admin_prom_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::OperatorAdmin,
-        &admin_secret,
-        RpcOpCode::PlacementPromoteTailLearner as u16,
-        current_wall_ms(),
-        &admin_prom_inner,
-    ));
-    let admin_prom_hdr = WireFrameHeader::new(
+    let mut admin_prom_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementPromoteTailLearner as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         27,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        admin_prom_sealed.len() as u32,
+        0,
         0,
     );
+    let admin_prom_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementPromoteTailLearner as u16,
+        admin_prom_hdr.auth_context(),
+        current_wall_ms(),
+        &admin_prom_inner,
+    ));
+    admin_prom_hdr.payload_len = admin_prom_sealed.len() as u32;
     assert!(matches!(
         raw_client
             .call_rpc(&meta_ep, admin_prom_hdr, admin_prom_sealed)
@@ -1579,22 +1601,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         free_bytes: 1_000_000,
     })
     .unwrap();
-    let cluster_reg_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &node_secret,
-        RpcOpCode::PlacementRegisterTarget as u16,
-        current_wall_ms(),
-        &cluster_reg_inner,
-    ));
-    let cluster_reg_hdr = WireFrameHeader::new(
+    let mut cluster_reg_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementRegisterTarget as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         940,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        cluster_reg_sealed.len() as u32,
+        0,
         0,
     );
+    let cluster_reg_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementRegisterTarget as u16,
+        cluster_reg_hdr.auth_context(),
+        current_wall_ms(),
+        &cluster_reg_inner,
+    ));
+    cluster_reg_hdr.payload_len = cluster_reg_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1614,22 +1638,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         worker_progress_tickets: Vec::new(),
     })
     .unwrap();
-    let cluster_hb_sealed = Bytes::from(seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &node_secret,
-        RpcOpCode::PlacementTargetHeartbeat as u16,
-        current_wall_ms(),
-        &cluster_hb_inner,
-    ));
-    let cluster_hb_hdr = WireFrameHeader::new(
+    let mut cluster_hb_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementTargetHeartbeat as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
         941,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        cluster_hb_sealed.len() as u32,
+        0,
         0,
     );
+    let cluster_hb_sealed = Bytes::from(seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementTargetHeartbeat as u16,
+        cluster_hb_hdr.auth_context(),
+        current_wall_ms(),
+        &cluster_hb_inner,
+    ));
+    cluster_hb_hdr.payload_len = cluster_hb_sealed.len() as u32;
     assert!(
         matches!(
             raw_client
@@ -1760,22 +1786,24 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             revoke_target_lease: true,
         })
         .unwrap();
-        let direct_fence_sealed = seal_authenticated_payload(
-            direct_role,
-            &direct_key,
-            RpcOpCode::StorageFenceChainRead as u16,
-            current_wall_ms(),
-            &direct_fence_inner,
-        );
-        let direct_fence_hdr = WireFrameHeader::new(
+        let mut direct_fence_hdr = WireFrameHeader::new(
             RpcOpCode::StorageFenceChainRead as u16,
             WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
             950,
             ChainEpoch(u64::MAX),
             ChunkVersion::ZERO,
-            direct_fence_sealed.len() as u32,
+            0,
             0,
         );
+        let direct_fence_sealed = seal_authenticated_payload(
+            direct_role,
+            &direct_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            direct_fence_hdr.auth_context(),
+            current_wall_ms(),
+            &direct_fence_inner,
+        );
+        direct_fence_hdr.payload_len = direct_fence_sealed.len() as u32;
         assert!(matches!(
             raw_client
                 .call_rpc(
@@ -1882,14 +1910,6 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         throttle_per_chunk_ms: 0,
     })
     .unwrap();
-    let valid_scrub_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
-        ControlAuthRole::OperatorAdmin,
-        &scrub_key_1,
-        RpcOpCode::StorageTriggerScrub as u16,
-        current_wall_ms(),
-        valid_scrub_nonce,
-        &valid_scrub_inner,
-    ));
     let mk_scrub_hdr = |req_id: u64, len: usize| {
         WireFrameHeader::new(
             RpcOpCode::StorageTriggerScrub as u16,
@@ -1901,6 +1921,16 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             0,
         )
     };
+    let scrub_auth_ctx = mk_scrub_hdr(0, 0).auth_context();
+    let valid_scrub_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &scrub_key_1,
+        RpcOpCode::StorageTriggerScrub as u16,
+        scrub_auth_ctx,
+        current_wall_ms(),
+        valid_scrub_nonce,
+        &valid_scrub_inner,
+    ));
     // First valid request to TargetId(1) succeeds and returns a target-bound authenticated MAC.
     let ok_scrub_raw = raw_client
         .call_rpc(
@@ -1914,6 +1944,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         &ok_scrub_raw,
         &scrub_key_1,
         RpcOpCode::StorageTriggerScrub as u16,
+        scrub_auth_ctx,
         &valid_scrub_nonce,
         TargetId(1),
     )
@@ -2005,6 +2036,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
             ControlAuthRole::OperatorAdmin,
             &bad_key,
             RpcOpCode::StorageTriggerScrub as u16,
+            scrub_auth_ctx,
             current_wall_ms(),
             &bad_inner,
         ));
@@ -2284,23 +2316,26 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         force: false,
     })
     .unwrap();
-    let drain_78_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
-        ControlAuthRole::OperatorAdmin,
-        &admin_secret,
-        RpcOpCode::PlacementStartTargetDrain as u16,
-        current_wall_ms(),
-        replay_nonce,
-        &drain_78_inner,
-    ));
-    let drain_78_hdr = WireFrameHeader::new(
+    let mut drain_78_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementStartTargetDrain as u16,
         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         980,
         ChainEpoch(0),
         ChunkVersion::ZERO,
-        drain_78_sealed.len() as u32,
+        0,
         0,
     );
+    let drain_78_ctx = drain_78_hdr.auth_context();
+    let drain_78_sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+        ControlAuthRole::OperatorAdmin,
+        &admin_secret,
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        drain_78_ctx,
+        current_wall_ms(),
+        replay_nonce,
+        &drain_78_inner,
+    ));
+    drain_78_hdr.payload_len = drain_78_sealed.len() as u32;
     let drain_78_resp_raw = raw_client
         .call_rpc(&meta_bg_ep, drain_78_hdr, drain_78_sealed.clone())
         .await
@@ -2310,6 +2345,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
         &admin_secret,
         ControlAuthRole::OperatorAdmin,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        drain_78_ctx,
         &replay_nonce,
     )
     .expect("PlacementStartTargetDrain response must carry valid admin MAC");
@@ -2480,6 +2516,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                             active_alloc_view_id: 1,
                             table_epoch: 10,
                         })?;
+                        let hdr_ctx = ctx.header.auth_context();
                         match m {
                             // Mode 0: unauthenticated raw `Completed` response.
                             0 => Ok(Bytes::from(raw)),
@@ -2489,6 +2526,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                                     &self.admin_secret,
                                     ControlAuthRole::OperatorAdmin,
                                     ctx.header.op_code,
+                                    hdr_ctx,
                                     &req_nonce,
                                     1,
                                     &raw,
@@ -2499,6 +2537,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                                     &self.admin_secret,
                                     ControlAuthRole::OperatorAdmin,
                                     ctx.header.op_code,
+                                    hdr_ctx,
                                     &[0xEEu8; 16],
                                     1,
                                     &raw,
@@ -2510,6 +2549,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                                     &self.node_secret,
                                     ControlAuthRole::OperatorAdmin,
                                     ctx.header.op_code,
+                                    hdr_ctx,
                                     &req_nonce,
                                     1,
                                     &raw,
@@ -2521,17 +2561,19 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                                     &self.admin_secret,
                                     ControlAuthRole::OperatorAdmin,
                                     ctx.header.op_code,
+                                    hdr_ctx,
                                     &req_nonce,
                                     0,
                                     &raw,
                                 ),
                             )),
-                            // Mode 4: genuine OperatorAdmin MAC bound to (role, op_code, req_nonce, node_id=1).
+                            // Mode 4: genuine OperatorAdmin MAC bound to (role, op_code, hdr_ctx, req_nonce, node_id=1).
                             _ => Ok(Bytes::from(
                                 zulufs_common::seal_authenticated_admin_response(
                                     &self.admin_secret,
                                     ControlAuthRole::OperatorAdmin,
                                     ctx.header.op_code,
+                                    hdr_ctx,
                                     &req_nonce,
                                     1,
                                     &raw,
@@ -2564,6 +2606,7 @@ async fn e2e_promoted_epoch_read_retirement_fence_authenticated_admission_and_br
                                 &self.admin_secret,
                                 ControlAuthRole::OperatorAdmin,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 1,
                                 &raw,

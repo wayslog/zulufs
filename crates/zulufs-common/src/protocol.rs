@@ -39,6 +39,22 @@ pub const WIRE_FLAG_HAS_AUTH_ENVELOPE: u32 = 1 << 8;
 /// Header flag: payload begins with an `88 B` signed `HMAC-SHA256` [`crate::auth::WriteCapToken`] prefix.
 pub const WIRE_FLAG_HAS_WRITE_CAP: u32 = 1 << 9;
 
+/// Bitmask of `WireFrameHeader.flags` bits excluded from `RpcAuthHeaderContext`
+/// (transport-layer retry / lane flags mutated below the RPC auth layer).
+pub const AUTH_UNBOUND_WIRE_FLAGS_MASK: u32 = WIRE_FLAG_TCP_FALLBACK | WIRE_FLAG_RDMA_RKEY;
+
+/// Security-relevant [`WireFrameHeader`] routing and fencing fields bound into
+/// `HMAC-SHA256` control-plane request and response authenticators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RpcAuthHeaderContext {
+    pub bound_flags: u32,
+    pub chain_epoch: u64,
+    pub prev_chunk_epoch: u64,
+    pub prev_chunk_seq: u64,
+    pub trailer_len: u32,
+    pub reserved: u64,
+}
+
 /// Exact fast-path encoded byte size of [`LocalChunkMeta`] (`<= 2` runs, no shadow trailer).
 pub const LOCAL_CHUNK_META_FAST_PATH_LEN: usize = 64;
 
@@ -187,6 +203,20 @@ impl WireFrameHeader {
         ChunkVersion {
             epoch: ChainEpoch(self.prev_chunk_epoch),
             seq: SliceSeq(self.prev_chunk_seq),
+        }
+    }
+
+    /// Extracts the security-relevant routing and fencing header fields bound into
+    /// control-plane `HMAC-SHA256` request and response authenticators.
+    #[inline]
+    pub const fn auth_context(&self) -> RpcAuthHeaderContext {
+        RpcAuthHeaderContext {
+            bound_flags: self.flags & !AUTH_UNBOUND_WIRE_FLAGS_MASK,
+            chain_epoch: self.chain_epoch,
+            prev_chunk_epoch: self.prev_chunk_epoch,
+            prev_chunk_seq: self.prev_chunk_seq,
+            trailer_len: self.trailer_len,
+            reserved: self.reserved,
         }
     }
 

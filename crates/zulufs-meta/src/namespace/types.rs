@@ -84,6 +84,9 @@ pub const PREFIX_INODE_WRITE_CAP_GEN: &[u8; 3] = b"CG/";
 pub const PREFIX_INODE_WRITE_CAP_FREEZE: &[u8; 3] = b"CF/";
 /// Per-shard monotonic `WriteCapToken` revocation epoch bumped on quota policy changes (`b"CE/epoch" -> u64 LE`).
 pub const KEY_SHARD_WRITE_CAP_EPOCH: &[u8] = b"CE/epoch";
+/// Default short lease (`15 s`) for an authorized cross-chain redirect candidate (`b"CR/"`).
+pub const DEFAULT_REDIRECT_CANDIDATE_LEASE_MS: u64 = 15_000;
+
 /// Active pre-authorized cross-chain redirect candidate per chunk (`b"CR/{inode_id_be8}{chunk_idx_be4}"`).
 pub const PREFIX_PENDING_CHUNK_REDIRECT: &[u8; 3] = b"CR/";
 
@@ -93,6 +96,8 @@ pub struct PendingChunkRedirect {
     pub old_chain: ChainId,
     pub candidate_chain: ChainId,
     pub truncate_seq: u32,
+    #[serde(default)]
+    pub expires_at_ms: u64,
 }
 
 #[inline]
@@ -800,5 +805,13 @@ pub enum NamespaceCmd {
     AuthorizeChunkRedirect {
         req: AuthorizeChunkRedirectReq,
         default_chain: ChainId,
+        lease_ms: u64,
     },
+    /// Expires abandoned `b"CR/"` redirect candidates whose lease has elapsed, bumps `cap_gen`,
+    /// and stages `DeferredReclaimTask::DeleteChunkOnChain` for non-active/non-historical copies.
+    ExpirePendingChunkRedirects {
+        now_ms: u64,
+    },
+    /// Storage-backed stripe override commit requiring an unexpired matching `b"CR/"` authorization.
+    RecordAuthorizedChunkStripeOverride(RecordChunkStripeOverrideReq),
 }

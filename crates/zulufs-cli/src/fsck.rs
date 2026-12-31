@@ -226,23 +226,25 @@ pub async fn run_online_fsck_with_auth(
                         return false;
                     }
                 };
-                let sealed = bytes::Bytes::from(zulufs_common::seal_authenticated_payload(
-                    role,
-                    &scrub_key,
-                    RpcOpCode::StorageDeleteChunk as u16,
-                    zulufs_common::current_wall_ms(),
-                    &inner,
-                ));
-                scrub_key.fill(0);
-                let hdr = WireFrameHeader::new(
+                let mut hdr = WireFrameHeader::new(
                     RpcOpCode::StorageDeleteChunk as u16,
                     WIRE_FLAG_MUTATING | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
                     transport.tcp().next_request_id(),
                     epoch,
                     ChunkVersion::ZERO,
-                    sealed.len() as u32,
+                    0,
                     0,
                 );
+                let sealed = bytes::Bytes::from(zulufs_common::seal_authenticated_payload(
+                    role,
+                    &scrub_key,
+                    RpcOpCode::StorageDeleteChunk as u16,
+                    hdr.auth_context(),
+                    zulufs_common::current_wall_ms(),
+                    &inner,
+                ));
+                scrub_key.fill(0);
+                hdr.payload_len = sealed.len() as u32;
                 if let Ok(bytes) = transport.call_rpc(&ep, hdr, sealed).await
                     && let Ok(resp) =
                         zulufs_common::decode_compact::<StorageDeleteChunkResp>(&bytes)

@@ -451,23 +451,26 @@ impl PlacementService {
                 }
                 tried.push(ep.clone());
                 let req_nonce = random_auth_nonce();
-                let sealed = seal_authenticated_payload_with_nonce(
-                    ControlAuthRole::ClusterNode,
-                    &self.node_secret,
-                    RpcOpCode::PlacementGetShardMap as u16,
-                    current_wall_ms(),
-                    req_nonce,
-                    &[],
-                );
-                let hdr = WireFrameHeader::new(
+                let mut hdr = WireFrameHeader::new(
                     RpcOpCode::PlacementGetShardMap as u16,
                     WIRE_FLAG_HAS_AUTH_ENVELOPE,
                     self.transport.tcp().next_request_id(),
                     ChainEpoch(0),
                     ChunkVersion::ZERO,
-                    sealed.len() as u32,
+                    0,
                     0,
                 );
+                let hdr_ctx = hdr.auth_context();
+                let sealed = seal_authenticated_payload_with_nonce(
+                    ControlAuthRole::ClusterNode,
+                    &self.node_secret,
+                    RpcOpCode::PlacementGetShardMap as u16,
+                    hdr_ctx,
+                    current_wall_ms(),
+                    req_nonce,
+                    &[],
+                );
+                hdr.payload_len = sealed.len() as u32;
                 match self.transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                     Ok(bytes) => {
                         if let Ok((_responder_id, verified)) = open_authenticated_admin_response(
@@ -475,6 +478,7 @@ impl PlacementService {
                             &self.node_secret,
                             ControlAuthRole::ClusterNode,
                             RpcOpCode::PlacementGetShardMap as u16,
+                            hdr_ctx,
                             &req_nonce,
                         ) && let Ok(resp) =
                             zulufs_common::decode_compact::<PlacementGetShardMapResp>(verified)
@@ -732,23 +736,26 @@ impl PlacementService {
             &info.endpoint,
         );
         let req_nonce = zulufs_common::random_auth_nonce();
-        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
-            ControlAuthRole::CoordinatorFence,
-            &fence_key,
-            RpcOpCode::StorageFenceChainRead as u16,
-            current_wall_ms(),
-            req_nonce,
-            &inner,
-        );
-        let hdr = WireFrameHeader::new(
+        let mut hdr = WireFrameHeader::new(
             RpcOpCode::StorageFenceChainRead as u16,
             WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
             self.transport.tcp().next_request_id(),
             fence_up_to_epoch,
             ChunkVersion::ZERO,
-            sealed.len() as u32,
+            0,
             0,
         );
+        let hdr_ctx = hdr.auth_context();
+        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+            ControlAuthRole::CoordinatorFence,
+            &fence_key,
+            RpcOpCode::StorageFenceChainRead as u16,
+            hdr_ctx,
+            current_wall_ms(),
+            req_nonce,
+            &inner,
+        );
+        hdr.payload_len = sealed.len() as u32;
         let ep = EndpointAddr::from(info.endpoint.as_str());
         let resp_bytes = tokio::time::timeout(
             Duration::from_millis(400),
@@ -765,6 +772,7 @@ impl PlacementService {
             &resp_bytes,
             &fence_key,
             RpcOpCode::StorageFenceChainRead as u16,
+            hdr_ctx,
             &req_nonce,
             info.target_id,
         )?;
@@ -1646,23 +1654,26 @@ impl PlacementService {
                     }
                     tried.push(ep.clone());
                     let req_nonce = random_auth_nonce();
-                    let sealed = seal_authenticated_payload_with_nonce(
-                        ControlAuthRole::ClusterNode,
-                        &self.node_secret,
-                        RpcOpCode::PlacementGetShardMap as u16,
-                        current_wall_ms(),
-                        req_nonce,
-                        &[],
-                    );
-                    let hdr = WireFrameHeader::new(
+                    let mut hdr = WireFrameHeader::new(
                         RpcOpCode::PlacementGetShardMap as u16,
                         WIRE_FLAG_HAS_AUTH_ENVELOPE,
                         self.transport.tcp().next_request_id(),
                         ChainEpoch(0),
                         ChunkVersion::ZERO,
-                        sealed.len() as u32,
+                        0,
                         0,
                     );
+                    let hdr_ctx = hdr.auth_context();
+                    let sealed = seal_authenticated_payload_with_nonce(
+                        ControlAuthRole::ClusterNode,
+                        &self.node_secret,
+                        RpcOpCode::PlacementGetShardMap as u16,
+                        hdr_ctx,
+                        current_wall_ms(),
+                        req_nonce,
+                        &[],
+                    );
+                    hdr.payload_len = sealed.len() as u32;
                     match self.transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                         Ok(bytes) => {
                             if let Ok((responder_id, verified)) = open_authenticated_admin_response(
@@ -1670,6 +1681,7 @@ impl PlacementService {
                                 &self.node_secret,
                                 ControlAuthRole::ClusterNode,
                                 RpcOpCode::PlacementGetShardMap as u16,
+                                hdr_ctx,
                                 &req_nonce,
                             ) {
                                 let leader_id_ok = match expected_leader.as_ref() {
@@ -1762,23 +1774,26 @@ impl PlacementService {
                     tried.push(ep.clone());
                     let req_nonce = random_auth_nonce();
                     let req_ts_ms = current_wall_ms();
-                    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
-                        ControlAuthRole::ClusterNode,
-                        &self.node_secret,
-                        RpcOpCode::PlacementRegisterShard as u16,
-                        req_ts_ms,
-                        req_nonce,
-                        &inner,
-                    ));
-                    let hdr = WireFrameHeader::new(
+                    let mut hdr = WireFrameHeader::new(
                         RpcOpCode::PlacementRegisterShard as u16,
                         WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
                         self.transport.tcp().next_request_id(),
                         ChainEpoch(0),
                         ChunkVersion::ZERO,
-                        sealed.len() as u32,
+                        0,
                         0,
                     );
+                    let hdr_ctx = hdr.auth_context();
+                    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
+                        ControlAuthRole::ClusterNode,
+                        &self.node_secret,
+                        RpcOpCode::PlacementRegisterShard as u16,
+                        hdr_ctx,
+                        req_ts_ms,
+                        req_nonce,
+                        &inner,
+                    ));
+                    hdr.payload_len = sealed.len() as u32;
                     match self.transport.call_rpc(&ep, hdr, sealed).await {
                         Ok(bytes) => {
                             let (responder_id, verified) = match open_authenticated_admin_response(
@@ -1786,6 +1801,7 @@ impl PlacementService {
                                 &self.node_secret,
                                 ControlAuthRole::ClusterNode,
                                 RpcOpCode::PlacementRegisterShard as u16,
+                                hdr_ctx,
                                 &req_nonce,
                             ) {
                                 Ok(v) => v,

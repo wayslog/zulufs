@@ -1132,6 +1132,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     Ok(crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
                         peer_key_snap.as_ref(),
                         RpcOpCode::CraqForwardWrite as u16,
+                        fwd_hdr.auth_context(),
                         &inner,
                     ))
                 },
@@ -1805,6 +1806,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
                         peer_key_snap.as_ref(),
                         RpcOpCode::CraqForwardWrite as u16,
+                        fwd_hdr.auth_context(),
                         &inner,
                     ),
                 )
@@ -1933,6 +1935,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_key(
                         peer_key_snap.as_ref(),
                         RpcOpCode::CraqForwardWrite as u16,
+                        hdr.auth_context(),
                         &inner,
                     ),
                 )
@@ -2106,6 +2109,7 @@ async fn send_chain_rollback_uncommitted_with_client(
             zulufs_common::ControlAuthRole::StoragePeer,
             peer_key.as_bytes(),
             hdr.op_code,
+            hdr.auth_context(),
             zulufs_common::current_wall_ms(),
             &inner,
         ))

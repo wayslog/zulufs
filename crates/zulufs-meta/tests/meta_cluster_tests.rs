@@ -51,10 +51,12 @@ impl RpcHandler for MockFenceHandler {
                 self.rack_id,
                 &ep,
             );
+            let hdr_ctx = ctx.header.auth_context();
             let (role, _ts_ms, req_nonce, inner) =
                 zulufs_common::open_authenticated_payload_with_meta(
                     &payload,
                     ctx.header.op_code,
+                    hdr_ctx,
                     current_wall_ms(),
                     DEFAULT_AUTH_MAX_SKEW_MS,
                     |r, _| {
@@ -74,6 +76,7 @@ impl RpcHandler for MockFenceHandler {
             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                 &key,
                 ctx.header.op_code,
+                hdr_ctx,
                 &req_nonce,
                 self.target_id,
                 &raw,
@@ -442,9 +445,14 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         .bind_and_serve("127.0.0.1:0", Arc::new(MockStorageDeleteHandler), None)
         .await
         .unwrap();
+    let mock_storage_tcp2 = zulufs_transport::TcpTransport::new();
+    let mock_storage_ep2 = mock_storage_tcp2
+        .bind_and_serve("127.0.0.1:0", Arc::new(MockStorageDeleteHandler), None)
+        .await
+        .unwrap();
 
-    // Seed sibling PlacementGroup (`g0_state`) with a target so we prove NamespaceGroup snapshot
-    // install leaves `g0_state` intact on node 3!
+    // Seed sibling PlacementGroup (`g0_state`) with two targets so we prove NamespaceGroup snapshot
+    // install leaves `g0_state` intact on node 3 AND the override uses the real authorized flow!
     two[p_lead]
         .placement()
         .register_target(RegisterTargetReq {
@@ -458,6 +466,20 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
         })
         .await
         .unwrap();
+    two[p_lead]
+        .placement()
+        .register_target(RegisterTargetReq {
+            target_id: TargetId(2),
+            host_id: HostId(2),
+            rack_id: zulufs_common::RackId(2),
+            endpoint: mock_storage_ep2.as_str().to_owned(),
+            boot_instance_id: 1,
+            total_bytes: 1_000_000,
+            free_bytes: 900_000,
+        })
+        .await
+        .unwrap();
+    let (ct_snap, av_id) = two[p_lead].placement().fsm().snapshot_chain_table();
 
     // Commit > 25 namespace ops + an ENOSPC override file -> close -> unlink -> CompleteGraveyardReclaim
     // so PurgedInodeBitmap contains an inode AND snapshot_logs_since_last triggers log purge!
@@ -486,18 +508,44 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
             handle_id: 1,
             callback_endpoint: None,
             expected_size: None,
-            alloc_view_id: 1,
+            alloc_view_id: av_id,
         })
         .await
         .unwrap();
     let ov_ino = ov_file.attr.inode_id;
     two[n_lead]
         .namespace()
+        .reserve_chunks_v2(zulufs_common::ReserveChunksV2Req {
+            inode_id: ov_ino,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    let old_chain = ov_file.attr.stripe_seed.resolve_chain(
+        0,
+        &two[p_lead].placement().fsm().get_alloc_view(av_id).unwrap(),
+    );
+    let new_chain = *ct_snap.chains.keys().find(|&&c| c != old_chain).unwrap();
+    two[n_lead]
+        .namespace()
+        .authorize_chunk_redirect(zulufs_common::AuthorizeChunkRedirectReq {
+            chunk_id: ChunkId::new(ov_ino, 0),
+            old_chain_id: old_chain,
+            new_chain_id: new_chain,
+            observed_truncate_seq: ov_file.attr.truncate_seq,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    two[n_lead]
+        .namespace()
         .record_chunk_stripe_override(RecordChunkStripeOverrideReq {
             chunk_id: ChunkId::new(ov_ino, 0),
-            old_chain_id: None,
-            new_chain_id: ChainId(1),
-            observed_truncate_seq: None,
+            old_chain_id: Some(old_chain),
+            new_chain_id: new_chain,
+            observed_truncate_seq: Some(ov_file.attr.truncate_seq),
         })
         .await
         .unwrap();
@@ -594,8 +642,8 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
     // Verify sibling PlacementGroup on node 3 is intact, `Vote` in `g1_raft` survived
     // `InstallSnapshot`, `PurgedInodeCompactionFilter` reloaded `ov_ino`, and dirs replicated!
     let (ct3, av3) = s3.placement().fsm().snapshot_chain_table();
-    assert_eq!(ct3.targets.len(), 1);
-    assert_eq!(av3, 1);
+    assert_eq!(ct3.targets.len(), 2);
+    assert_eq!(av3, av_id);
     assert!(
         s3.namespace()
             .fsm()
@@ -689,7 +737,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
     assert_eq!(placement_raw[0], zulufs_common::COMPACT_CODEC_VERSION_V1);
     let placement_state: zulufs_meta::placement::PlacementState =
         zulufs_common::decode_compact(&placement_raw).expect("decode g0_state placement/state");
-    assert_eq!(placement_state.chain_table.targets.len(), 1);
+    assert_eq!(placement_state.chain_table.targets.len(), 2);
 
     let p_sys_raw = s3
         .kv()
@@ -712,6 +760,7 @@ async fn rocksdb_install_snapshot_preserves_vote_and_sibling_group_and_reloads_p
     assert_eq!(lk.attr.file_type, zulufs_common::FileType::Directory);
 
     mock_storage_tcp.shutdown();
+    mock_storage_tcp2.shutdown();
     s1.shutdown().await;
     s2.shutdown().await;
     s3.shutdown().await;
@@ -1134,6 +1183,7 @@ async fn unauthenticated_or_forged_retirement_fence_ack_is_rejected_and_falls_ba
                     fenced_up_to_epoch: req.fence_up_to_epoch,
                 };
                 let raw = zulufs_common::encode_compact(&forged_resp)?;
+                let hdr_ctx = ctx.header.auth_context();
                 match cur_mode {
                     // Mode 0: unauthenticated raw ACK (dropped request, forged boot_id + epoch).
                     0 => Ok(Bytes::from(raw)),
@@ -1141,6 +1191,7 @@ async fn unauthenticated_or_forged_retirement_fence_ack_is_rejected_and_falls_ba
                     1 => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                         &fence_key,
                         ctx.header.op_code,
+                        hdr_ctx,
                         &[0xCCu8; 16],
                         self.target_id,
                         &raw,
@@ -1149,14 +1200,16 @@ async fn unauthenticated_or_forged_retirement_fence_ack_is_rejected_and_falls_ba
                     2 => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                         &admission_key,
                         ctx.header.op_code,
+                        hdr_ctx,
                         &req_nonce,
                         self.target_id,
                         &raw,
                     ))),
-                    // Mode 3: genuine fence_key response MAC bound to (op_code, req_nonce, target_id).
+                    // Mode 3: genuine fence_key response MAC bound to (op_code, hdr_ctx, req_nonce, target_id).
                     _ => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                         &fence_key,
                         ctx.header.op_code,
+                        hdr_ctx,
                         &req_nonce,
                         self.target_id,
                         &raw,
@@ -1532,10 +1585,15 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
     };
 
     let send_forged = |op: RpcOpCode, inner: Vec<u8>| async move {
+        let hdr_ctx = zulufs_common::RpcAuthHeaderContext {
+            bound_flags: WIRE_FLAG_HAS_AUTH_ENVELOPE & !zulufs_common::AUTH_UNBOUND_WIRE_FLAGS_MASK,
+            ..Default::default()
+        };
         let sealed = zulufs_common::seal_authenticated_payload(
             ControlAuthRole::TargetNode,
             &bad_key,
             op as u16,
+            hdr_ctx,
             now_ms,
             &inner,
         );
@@ -1736,11 +1794,16 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
         free_bytes: 900_000_000,
     })
     .unwrap();
+    let rereg_ctx = zulufs_common::RpcAuthHeaderContext {
+        bound_flags: WIRE_FLAG_HAS_AUTH_ENVELOPE & !zulufs_common::AUTH_UNBOUND_WIRE_FLAGS_MASK,
+        ..Default::default()
+    };
     let rereg_nonce = zulufs_common::random_auth_nonce();
     let rereg_sealed = zulufs_common::seal_authenticated_payload_with_nonce(
         ControlAuthRole::TargetNode,
         &new_t1_key,
         RpcOpCode::PlacementRegisterTarget as u16,
+        rereg_ctx,
         current_wall_ms(),
         rereg_nonce,
         &rereg_inner,
@@ -1756,6 +1819,7 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
         &rereg_resp,
         &new_t1_key,
         RpcOpCode::PlacementRegisterTarget as u16,
+        rereg_ctx,
         &rereg_nonce,
         TargetId(1),
     )
@@ -1775,6 +1839,7 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
         ControlAuthRole::TargetNode,
         &old_t1_key,
         RpcOpCode::PlacementTargetHeartbeat as u16,
+        rereg_ctx,
         current_wall_ms(),
         &hb_payload,
     );
@@ -1795,6 +1860,7 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
         ControlAuthRole::TargetNode,
         &new_t1_key,
         RpcOpCode::PlacementTargetHeartbeat as u16,
+        rereg_ctx,
         current_wall_ms(),
         fresh_nonce,
         &hb_payload,
@@ -1810,6 +1876,7 @@ async fn forged_control_plane_rpcs_never_clone_placement_state_and_key_cache_tra
         &fresh_resp_raw,
         &new_t1_key,
         RpcOpCode::PlacementTargetHeartbeat as u16,
+        rereg_ctx,
         &fresh_nonce,
         TargetId(1),
     )

@@ -29602,11 +29602,24 @@ async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regressi
             .is_none()
     );
 
+    let prune_auth_ctx = WireFrameHeader::new(
+        RpcOpCode::NsPruneOutboxDedup as u16,
+        WIRE_FLAG_HAS_AUTH_ENVELOPE | WIRE_FLAG_MUTATING,
+        0,
+        ChainEpoch(0),
+        ChunkVersion::ZERO,
+        0,
+        0,
+    )
+    .with_target_shard(HomeShardId(0))
+    .auth_context();
+
     // 2. OperatorAdmin role and wrong ClusterNode secret are rejected.
     let admin_env = seal_authenticated_payload_with_nonce(
         ControlAuthRole::OperatorAdmin,
         &admin_secret,
         RpcOpCode::NsPruneOutboxDedup as u16,
+        prune_auth_ctx,
         current_wall_ms(),
         random_auth_nonce(),
         &huge_prune,
@@ -29626,6 +29639,7 @@ async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regressi
         ControlAuthRole::ClusterNode,
         &wrong_secret,
         RpcOpCode::NsPruneOutboxDedup as u16,
+        prune_auth_ctx,
         current_wall_ms(),
         random_auth_nonce(),
         &huge_prune,
@@ -29654,6 +29668,7 @@ async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regressi
         ControlAuthRole::ClusterNode,
         &node_secret,
         RpcOpCode::NsPruneOutboxDedup as u16,
+        prune_auth_ctx,
         current_wall_ms(),
         replay_nonce,
         &bounded_prune,
@@ -29708,6 +29723,7 @@ async fn cycle14_cluster_node_auth_and_outbox_watermark_bounds_security_regressi
         ControlAuthRole::ClusterNode,
         &node_secret,
         RpcOpCode::NsPruneOutboxDedup as u16,
+        prune_auth_ctx,
         current_wall_ms(),
         random_auth_nonce(),
         &huge_prune,
@@ -33025,11 +33041,13 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
         .expect_err("unauthenticated NsSplitDirSubrange must be rejected");
     assert!(matches!(err2, ZulufsError::PermissionDenied(_)));
 
+    let pre_auth_ctx = hdr_auth(RpcOpCode::NsPreShardDir, 0).auth_context();
     // TargetNode-signed and wrong-secret OperatorAdmin-signed NsPreShardDir must fail.
     let target_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
         ControlAuthRole::TargetNode,
         &admin_secret,
         RpcOpCode::NsPreShardDir as u16,
+        pre_auth_ctx,
         current_wall_ms(),
         [0x11; 16],
         &pre_bytes,
@@ -33049,6 +33067,7 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
         ControlAuthRole::OperatorAdmin,
         &wrong_secret,
         RpcOpCode::NsPreShardDir as u16,
+        pre_auth_ctx,
         current_wall_ms(),
         [0x22; 16],
         &pre_bytes,
@@ -33070,6 +33089,7 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
         ControlAuthRole::OperatorAdmin,
         &admin_secret,
         RpcOpCode::NsPreShardDir as u16,
+        pre_auth_ctx,
         current_wall_ms(),
         good_nonce,
         &pre_bytes,
@@ -33088,6 +33108,7 @@ async fn cycle22_pre_shard_dir_security_auth_route_validation_dedup_and_fanout_l
         &admin_secret,
         ControlAuthRole::OperatorAdmin,
         RpcOpCode::NsPreShardDir as u16,
+        pre_auth_ctx,
         &good_nonce,
     )
     .expect("sealed admin response must verify");
@@ -34443,14 +34464,6 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
             "{op:?} unauth got {err_unauth:?}"
         );
 
-        let target_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
-            ControlAuthRole::TargetNode,
-            &admin_secret,
-            *op as u16,
-            current_wall_ms(),
-            [0x10 + idx as u8; 16],
-            body,
-        ));
         let hdr_auth = WireFrameHeader::new(
             *op as u16,
             base_flag | WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -34461,6 +34474,15 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
             0,
         )
         .with_target_shard(HomeShardId(0));
+        let target_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+            ControlAuthRole::TargetNode,
+            &admin_secret,
+            *op as u16,
+            hdr_auth.auth_context(),
+            current_wall_ms(),
+            [0x10 + idx as u8; 16],
+            body,
+        ));
         req_id += 1;
         let err_role = tcp
             .call_rpc_frame(&ep, hdr_auth, target_env, rpc_timeout)
@@ -34471,14 +34493,6 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
             "{op:?} TargetNode got {err_role:?}"
         );
 
-        let wrong_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
-            ControlAuthRole::OperatorAdmin,
-            &wrong_secret,
-            *op as u16,
-            current_wall_ms(),
-            [0x30 + idx as u8; 16],
-            body,
-        ));
         let hdr_wrong = WireFrameHeader::new(
             *op as u16,
             base_flag | WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -34489,6 +34503,15 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
             0,
         )
         .with_target_shard(HomeShardId(0));
+        let wrong_env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+            ControlAuthRole::OperatorAdmin,
+            &wrong_secret,
+            *op as u16,
+            hdr_wrong.auth_context(),
+            current_wall_ms(),
+            [0x30 + idx as u8; 16],
+            body,
+        ));
         req_id += 1;
         let err_wrong = tcp
             .call_rpc_frame(&ep, hdr_wrong, wrong_env, rpc_timeout)
@@ -34513,14 +34536,6 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
         |op: RpcOpCode, mutating: bool, body: &bytes::Bytes, nonce: [u8; 16], id: u64| {
             let tcp = tcp.clone();
             let ep = ep.clone();
-            let env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
-                ControlAuthRole::OperatorAdmin,
-                &admin_secret,
-                op as u16,
-                current_wall_ms(),
-                nonce,
-                body,
-            ));
             let flags = if mutating {
                 WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE
             } else {
@@ -34536,6 +34551,16 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
                 0,
             )
             .with_target_shard(HomeShardId(0));
+            let hdr_ctx = hdr.auth_context();
+            let env = bytes::Bytes::from(seal_authenticated_payload_with_nonce(
+                ControlAuthRole::OperatorAdmin,
+                &admin_secret,
+                op as u16,
+                hdr_ctx,
+                current_wall_ms(),
+                nonce,
+                body,
+            ));
             async move {
                 let sealed = tcp
                     .call_rpc_frame(&ep, hdr, env.clone(), rpc_timeout)
@@ -34546,6 +34571,7 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
                     &admin_secret,
                     ControlAuthRole::OperatorAdmin,
                     op as u16,
+                    hdr_ctx,
                     &nonce,
                 )
                 .unwrap();
@@ -36681,13 +36707,6 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
         "unauthenticated PlacementGetWriteCapKey must be rejected, got {err_unauth:?}"
     );
 
-    let cluster_payload = seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &default_node_auth_secret(),
-        RpcOpCode::PlacementGetWriteCapKey as u16,
-        current_wall_ms(),
-        &key_inner,
-    );
     let cluster_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementGetWriteCapKey as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -36696,6 +36715,14 @@ async fn cycle30_reserve_chunks_v2_rejects_below_chunk_start_mints_signed_cap_an
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let cluster_payload = seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &default_node_auth_secret(),
+        RpcOpCode::PlacementGetWriteCapKey as u16,
+        cluster_hdr.auth_context(),
+        current_wall_ms(),
+        &key_inner,
     );
     let err_cluster = raw_tcp
         .call_rpc_frame(
@@ -36774,6 +36801,7 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
                     zulufs_common::open_authenticated_payload_with_meta(
                         &payload,
                         ctx.header.op_code,
+                        ctx.header.auth_context(),
                         current_wall_ms(),
                         zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
                         |role, _| match role {
@@ -36823,13 +36851,6 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     let peer_key_inner = zulufs_common::encode_compact(&peer_key_req).unwrap();
 
     // ClusterNode rejected on PlacementGetPeerAuthKey.
-    let cluster_payload = seal_authenticated_payload(
-        ControlAuthRole::ClusterNode,
-        &node_secret,
-        RpcOpCode::PlacementGetPeerAuthKey as u16,
-        current_wall_ms(),
-        &peer_key_inner,
-    );
     let hdr = WireFrameHeader::new(
         RpcOpCode::PlacementGetPeerAuthKey as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -36838,6 +36859,14 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let cluster_payload = seal_authenticated_payload(
+        ControlAuthRole::ClusterNode,
+        &node_secret,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
+        current_wall_ms(),
+        &peer_key_inner,
     );
     assert!(matches!(
         raw_tcp
@@ -36857,6 +36886,7 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ControlAuthRole::StoragePeer,
         &peer_key,
         RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
         current_wall_ms(),
         &peer_key_inner,
     );
@@ -36874,13 +36904,6 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     ));
 
     let ct_inner = zulufs_common::encode_compact(&GetChainTableReq { min_epoch: None }).unwrap();
-    let sp_ct = seal_authenticated_payload(
-        ControlAuthRole::StoragePeer,
-        &peer_key,
-        RpcOpCode::PlacementGetChainTable as u16,
-        current_wall_ms(),
-        &ct_inner,
-    );
     let ct_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementGetChainTable as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -36889,6 +36912,14 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let sp_ct = seal_authenticated_payload(
+        ControlAuthRole::StoragePeer,
+        &peer_key,
+        RpcOpCode::PlacementGetChainTable as u16,
+        ct_hdr.auth_context(),
+        current_wall_ms(),
+        &ct_inner,
     );
     assert!(matches!(
         raw_tcp
@@ -36909,13 +36940,6 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         max_inodes: 0,
     })
     .unwrap();
-    let sp_sq = seal_authenticated_payload(
-        ControlAuthRole::StoragePeer,
-        &peer_key,
-        RpcOpCode::NsSetDirQuota as u16,
-        current_wall_ms(),
-        &sq_inner,
-    );
     let sq_hdr = WireFrameHeader::new(
         RpcOpCode::NsSetDirQuota as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -36924,6 +36948,14 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let sp_sq = seal_authenticated_payload(
+        ControlAuthRole::StoragePeer,
+        &peer_key,
+        RpcOpCode::NsSetDirQuota as u16,
+        sq_hdr.auth_context(),
+        current_wall_ms(),
+        &sq_inner,
     );
     assert!(matches!(
         raw_tcp
@@ -36941,14 +36973,6 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
     // TargetNode succeeds on PlacementGetPeerAuthKey and unmasks exact storage_peer_key.
     let target_key = derive_target_node_key(&node_secret, tid, host_id, rack_id, &target_ep);
     let req_nonce = [0x19u8; 16];
-    let tn_payload = seal_authenticated_payload_with_nonce(
-        ControlAuthRole::TargetNode,
-        &target_key,
-        RpcOpCode::PlacementGetPeerAuthKey as u16,
-        current_wall_ms(),
-        req_nonce,
-        &peer_key_inner,
-    );
     let tn_hdr = WireFrameHeader::new(
         RpcOpCode::PlacementGetPeerAuthKey as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -36957,6 +36981,15 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let tn_payload = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        tn_hdr.auth_context(),
+        current_wall_ms(),
+        req_nonce,
+        &peer_key_inner,
     );
     let raw_resp = raw_tcp
         .call_rpc_frame(
@@ -36971,6 +37004,7 @@ async fn cycle31_meta_write_cap_revocation_on_cross_quota_rename_set_dir_quota_a
         &raw_resp,
         &target_key,
         RpcOpCode::PlacementGetPeerAuthKey as u16,
+        tn_hdr.auth_context(),
         &req_nonce,
         tid,
     )
@@ -37210,6 +37244,7 @@ async fn cycle32_recall_quota_grant_retry_redelivers_revocation_after_target_fai
                     zulufs_common::open_authenticated_payload_with_meta(
                         &payload,
                         ctx.header.op_code,
+                        ctx.header.auth_context(),
                         current_wall_ms(),
                         zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
                         |role, _| match role {
@@ -37384,6 +37419,7 @@ async fn cycle32_set_dir_quota_pushes_home_epoch_even_on_remote_sync_failure() {
                     zulufs_common::open_authenticated_payload_with_meta(
                         &payload,
                         ctx.header.op_code,
+                        ctx.header.auth_context(),
                         current_wall_ms(),
                         zulufs_common::DEFAULT_AUTH_MAX_SKEW_MS,
                         |role, _| match role {
@@ -37665,14 +37701,6 @@ async fn cycle32_get_peer_auth_key_fetches_remote_shard_epochs_across_shard_map(
         mask_nonce: [0xD4u8; 16],
     })
     .unwrap();
-    let sealed = seal_authenticated_payload_with_nonce(
-        ControlAuthRole::TargetNode,
-        &target_key,
-        RpcOpCode::PlacementGetPeerAuthKey as u16,
-        current_wall_ms(),
-        req_nonce,
-        &inner,
-    );
     let hdr = WireFrameHeader::new(
         RpcOpCode::PlacementGetPeerAuthKey as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -37681,6 +37709,15 @@ async fn cycle32_get_peer_auth_key_fetches_remote_shard_epochs_across_shard_map(
         ChunkVersion::ZERO,
         0,
         0,
+    );
+    let sealed = seal_authenticated_payload_with_nonce(
+        ControlAuthRole::TargetNode,
+        &target_key,
+        RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
+        current_wall_ms(),
+        req_nonce,
+        &inner,
     );
     let tcp = TcpTransport::new();
     let raw_resp = tcp
@@ -37696,6 +37733,7 @@ async fn cycle32_get_peer_auth_key_fetches_remote_shard_epochs_across_shard_map(
         &raw_resp,
         &target_key,
         RpcOpCode::PlacementGetPeerAuthKey as u16,
+        hdr.auth_context(),
         &req_nonce,
         tid,
     )

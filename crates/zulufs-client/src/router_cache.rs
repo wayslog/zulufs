@@ -694,19 +694,6 @@ impl RouterCache {
             let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
             for ep in candidates {
                 tried_in_round.push(ep.clone());
-                let payload = match (auth, nonce) {
-                    (Some((role, secret)), Some(n)) => {
-                        Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
-                            role,
-                            secret,
-                            op as u16,
-                            zulufs_common::current_wall_ms(),
-                            n,
-                            &inner_payload,
-                        ))
-                    }
-                    _ => inner_payload.clone(),
-                };
                 let mut hdr = WireFrameHeader::new(
                     op as u16,
                     flags,
@@ -719,13 +706,28 @@ impl RouterCache {
                 if let Some(sh) = target_shard {
                     hdr = hdr.with_target_shard(sh);
                 }
+                let hdr_ctx = hdr.auth_context();
+                let payload = match (auth, nonce) {
+                    (Some((role, secret)), Some(n)) => {
+                        Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
+                            role,
+                            secret,
+                            op as u16,
+                            hdr_ctx,
+                            zulufs_common::current_wall_ms(),
+                            n,
+                            &inner_payload,
+                        ))
+                    }
+                    _ => inner_payload.clone(),
+                };
                 match self.transport.call_rpc(&ep, hdr, payload).await {
                     Ok(bytes) => {
                         let body = match (auth, nonce) {
                             (Some((role, secret)), Some(n)) => {
                                 let (_responder_id, verified) =
                                     zulufs_common::open_authenticated_admin_response(
-                                        &bytes, secret, role, op as u16, &n,
+                                        &bytes, secret, role, op as u16, hdr_ctx, &n,
                                     )?;
                                 verified
                             }

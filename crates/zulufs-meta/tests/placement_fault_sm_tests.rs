@@ -1019,6 +1019,10 @@ async fn worker_stall_withholds_lease_and_cas_override_rejects_conflict() {
     ));
 
     // 2. CAS `NsRecordChunkStripeOverride` rejects concurrent loser with `ChunkRedirectedRefreshMeta`.
+    srv.placement()
+        .register_target(reg_req(10, 10, 1))
+        .await
+        .unwrap();
     let f = srv
         .namespace()
         .create(CreateReq {
@@ -1036,6 +1040,25 @@ async fn worker_stall_withholds_lease_and_cas_override_rejects_conflict() {
         .await
         .unwrap();
     let cid = ChunkId::new(f.attr.inode_id, 0);
+    srv.namespace()
+        .reserve_chunks_v2(zulufs_common::ReserveChunksV2Req {
+            inode_id: f.attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    srv.namespace()
+        .authorize_chunk_redirect(zulufs_common::AuthorizeChunkRedirectReq {
+            chunk_id: cid,
+            old_chain_id: ChainId(1),
+            new_chain_id: ChainId(2),
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
     // Writer 1 wins: C1 -> C2.
     srv.namespace()
         .record_chunk_stripe_override(RecordChunkStripeOverrideReq {

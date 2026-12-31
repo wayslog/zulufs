@@ -59,23 +59,26 @@ pub(crate) async fn fetch_chain_table(
             }
             tried.push(ep.clone());
             let req_nonce = random_auth_nonce();
-            let sealed = seal_authenticated_payload_with_nonce(
-                ControlAuthRole::ClusterNode,
-                placement.node_secret(),
-                RpcOpCode::PlacementGetChainTable as u16,
-                current_wall_ms(),
-                req_nonce,
-                &inner,
-            );
-            let hdr = WireFrameHeader::new(
+            let mut hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetChainTable as u16,
                 WIRE_FLAG_HAS_AUTH_ENVELOPE,
                 transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                sealed.len() as u32,
+                0,
                 0,
             );
+            let hdr_ctx = hdr.auth_context();
+            let sealed = seal_authenticated_payload_with_nonce(
+                ControlAuthRole::ClusterNode,
+                placement.node_secret(),
+                RpcOpCode::PlacementGetChainTable as u16,
+                hdr_ctx,
+                current_wall_ms(),
+                req_nonce,
+                &inner,
+            );
+            hdr.payload_len = sealed.len() as u32;
             match transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                 Ok(bytes) => {
                     if let Ok((responder_id, verified)) = open_authenticated_admin_response(
@@ -83,6 +86,7 @@ pub(crate) async fn fetch_chain_table(
                         placement.node_secret(),
                         ControlAuthRole::ClusterNode,
                         RpcOpCode::PlacementGetChainTable as u16,
+                        hdr_ctx,
                         &req_nonce,
                     ) {
                         let leader_id_ok = match expected_leader.as_ref() {
@@ -164,23 +168,26 @@ pub(crate) async fn fetch_alloc_view(
             }
             tried.push(ep.clone());
             let req_nonce = random_auth_nonce();
-            let sealed = seal_authenticated_payload_with_nonce(
-                ControlAuthRole::ClusterNode,
-                placement.node_secret(),
-                RpcOpCode::PlacementGetAllocView as u16,
-                current_wall_ms(),
-                req_nonce,
-                &inner,
-            );
-            let hdr = WireFrameHeader::new(
+            let mut hdr = WireFrameHeader::new(
                 RpcOpCode::PlacementGetAllocView as u16,
                 WIRE_FLAG_HAS_AUTH_ENVELOPE,
                 transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                sealed.len() as u32,
+                0,
                 0,
             );
+            let hdr_ctx = hdr.auth_context();
+            let sealed = seal_authenticated_payload_with_nonce(
+                ControlAuthRole::ClusterNode,
+                placement.node_secret(),
+                RpcOpCode::PlacementGetAllocView as u16,
+                hdr_ctx,
+                current_wall_ms(),
+                req_nonce,
+                &inner,
+            );
+            hdr.payload_len = sealed.len() as u32;
             match transport.call_rpc(&ep, hdr, Bytes::from(sealed)).await {
                 Ok(bytes) => {
                     if let Ok((responder_id, verified)) = open_authenticated_admin_response(
@@ -188,6 +195,7 @@ pub(crate) async fn fetch_alloc_view(
                         placement.node_secret(),
                         ControlAuthRole::ClusterNode,
                         RpcOpCode::PlacementGetAllocView as u16,
+                        hdr_ctx,
                         &req_nonce,
                     ) {
                         let leader_id_ok = match expected_leader.as_ref() {
@@ -327,6 +335,7 @@ impl Drop for ZeroizingSecret {
 fn seal_storage_peer_frame_payload(
     node_secret: &[u8; 32],
     op_code: RpcOpCode,
+    header_ctx: zulufs_common::RpcAuthHeaderContext,
     inner: &[u8],
 ) -> Result<Bytes> {
     let mut peer_key = zulufs_common::derive_storage_peer_key(node_secret);
@@ -334,6 +343,7 @@ fn seal_storage_peer_frame_payload(
         zulufs_common::ControlAuthRole::StoragePeer,
         &peer_key,
         op_code as u16,
+        header_ctx,
         zulufs_common::current_wall_ms(),
         inner,
     );
@@ -378,8 +388,6 @@ pub(crate) async fn send_storage_delete(
         cutoff_truncate_seq,
     };
     let inner = zulufs_common::encode_compact(&req)?;
-    let payload =
-        seal_storage_peer_frame_payload(node_secret, RpcOpCode::StorageDeleteChunk, &inner)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageDeleteChunk as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -390,6 +398,12 @@ pub(crate) async fn send_storage_delete(
         0,
     )
     .with_chain_scope(chain_id, entry.chain_epoch, false);
+    let payload = seal_storage_peer_frame_payload(
+        node_secret,
+        RpcOpCode::StorageDeleteChunk,
+        hdr.auth_context(),
+        &inner,
+    )?;
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
     match transport.call_rpc(&ep, hdr, payload).await {
         Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => Ok(()),
@@ -434,8 +448,6 @@ pub(crate) async fn send_storage_truncate(
         truncate_seq,
     };
     let inner = zulufs_common::encode_compact(&req)?;
-    let payload =
-        seal_storage_peer_frame_payload(node_secret, RpcOpCode::StorageTruncateChunk, &inner)?;
     let hdr = WireFrameHeader::new(
         RpcOpCode::StorageTruncateChunk as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -446,6 +458,12 @@ pub(crate) async fn send_storage_truncate(
         0,
     )
     .with_chain_scope(chain_id, entry.chain_epoch, false);
+    let payload = seal_storage_peer_frame_payload(
+        node_secret,
+        RpcOpCode::StorageTruncateChunk,
+        hdr.auth_context(),
+        &inner,
+    )?;
     let ep = EndpointAddr::from(tinfo.endpoint.as_str());
     match transport.call_rpc(&ep, hdr, payload).await {
         Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => Ok(()),
@@ -490,11 +508,6 @@ pub(crate) async fn send_storage_tombstone(
             freeze_only: false,
         };
         let inner = zulufs_common::encode_compact(&req)?;
-        let payload = seal_storage_peer_frame_payload(
-            node_secret,
-            RpcOpCode::StorageTombstoneRedirected,
-            &inner,
-        )?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageTombstoneRedirected as u16,
             WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -505,6 +518,12 @@ pub(crate) async fn send_storage_tombstone(
             0,
         )
         .with_chain_scope(old_chain, entry.chain_epoch, false);
+        let payload = seal_storage_peer_frame_payload(
+            node_secret,
+            RpcOpCode::StorageTombstoneRedirected,
+            hdr.auth_context(),
+            &inner,
+        )?;
         let ep = EndpointAddr::from(tinfo.endpoint.as_str());
         match transport.call_rpc(&ep, hdr, payload).await {
             Ok(_) | Err(ZulufsError::ChunkNotFound(_)) => {}
@@ -525,6 +544,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
     if !ns.is_leader() {
         return Ok(0);
     }
+    let _ = ns.sweep_expired_pending_redirects().await;
     let kv = ns.kv();
     let cfs = ns.cfs();
     let mut completed = 0usize;
@@ -1083,6 +1103,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         if pending.candidate_chain == chain_id
                             && pending.truncate_seq == attr.truncate_seq
                             && pending.truncate_seq < cutoff_truncate_seq
+                            && pending.expires_at_ms > zulufs_common::current_wall_ms()
                         {
                             let _ = ns
                                 .propose_internal(NamespaceCmd::CompleteDeferredTask {

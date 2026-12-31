@@ -371,23 +371,26 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
         let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
         for ep in candidates.clone() {
             tried_in_round.push(ep.clone());
-            let payload = Bytes::from(seal_authenticated_payload_with_nonce(
-                auth.role,
-                &auth.secret,
-                op as u16,
-                current_wall_ms(),
-                nonce,
-                &inner_payload,
-            ));
-            let hdr = WireFrameHeader::new(
+            let mut hdr = WireFrameHeader::new(
                 op as u16,
                 flags,
                 transport.tcp().next_request_id(),
                 ChainEpoch(0),
                 ChunkVersion::ZERO,
-                payload.len() as u32,
+                0,
                 0,
             );
+            let hdr_ctx = hdr.auth_context();
+            let payload = Bytes::from(seal_authenticated_payload_with_nonce(
+                auth.role,
+                &auth.secret,
+                op as u16,
+                hdr_ctx,
+                current_wall_ms(),
+                nonce,
+                &inner_payload,
+            ));
+            hdr.payload_len = payload.len() as u32;
             match transport.call_rpc(&ep, hdr, payload).await {
                 Ok(raw) => {
                     let (_responder_node_id, verified) = open_authenticated_admin_response(
@@ -395,6 +398,7 @@ async fn call_placement_leader<Req: Serialize, Resp: DeserializeOwned>(
                         &auth.secret,
                         auth.role,
                         op as u16,
+                        hdr_ctx,
                         &nonce,
                     )?;
                     return zulufs_common::decode_compact(verified);
@@ -701,28 +705,32 @@ pub async fn run_target_scrub_with_auth(
         nonce: req_nonce,
         throttle_per_chunk_ms,
     })?;
-    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
-        auth.role,
-        &scrub_key,
-        RpcOpCode::StorageTriggerScrub as u16,
-        current_wall_ms(),
-        req_nonce,
-        &inner,
-    ));
-    let hdr = WireFrameHeader::new(
+    let mut hdr = WireFrameHeader::new(
         RpcOpCode::StorageTriggerScrub as u16,
         WIRE_FLAG_HAS_AUTH_ENVELOPE,
         transport.tcp().next_request_id(),
         ChainEpoch(ct_resp.chain_table.table_epoch),
         ChunkVersion::ZERO,
-        sealed.len() as u32,
+        0,
         0,
     );
+    let hdr_ctx = hdr.auth_context();
+    let sealed = Bytes::from(seal_authenticated_payload_with_nonce(
+        auth.role,
+        &scrub_key,
+        RpcOpCode::StorageTriggerScrub as u16,
+        hdr_ctx,
+        current_wall_ms(),
+        req_nonce,
+        &inner,
+    ));
+    hdr.payload_len = sealed.len() as u32;
     let raw = transport.call_rpc(&ep, hdr, sealed).await?;
     let verified = open_authenticated_response(
         &raw,
         &scrub_key,
         RpcOpCode::StorageTriggerScrub as u16,
+        hdr_ctx,
         &req_nonce,
         tinfo.target_id,
     )?;

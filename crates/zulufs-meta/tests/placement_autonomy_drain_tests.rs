@@ -2579,11 +2579,17 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
         endpoint: "127.0.0.1:28010".into(),
     })
     .unwrap();
+    let mut_auth_ctx = zulufs_common::RpcAuthHeaderContext {
+        bound_flags: (WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE)
+            & !zulufs_common::AUTH_UNBOUND_WIRE_FLAGS_MASK,
+        ..Default::default()
+    };
     let ok_nonce = random_auth_nonce();
     let ok_sealed = Bytes::from(seal_authenticated_payload_with_nonce(
         ControlAuthRole::OperatorAdmin,
         &admin_secret,
         RpcOpCode::PlacementEnrollTarget as u16,
+        mut_auth_ctx,
         current_wall_ms(),
         ok_nonce,
         &enroll_inner,
@@ -2599,6 +2605,7 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
         ControlAuthRole::OperatorAdmin,
         &admin_secret,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        mut_auth_ctx,
         current_wall_ms(),
         fail_nonce,
         &drain_inner,
@@ -2766,7 +2773,7 @@ async fn cluster_wide_auth_nonce_replay_rejected_across_persistence_and_failed_m
 
     let hdr_fail_after = WireFrameHeader::new(
         RpcOpCode::PlacementStartTargetDrain as u16,
-        WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        WIRE_FLAG_MUTATING | WIRE_FLAG_HAS_AUTH_ENVELOPE,
         202,
         ChainEpoch(0),
         ChunkVersion::ZERO,

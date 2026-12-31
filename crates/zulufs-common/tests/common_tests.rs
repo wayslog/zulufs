@@ -716,10 +716,26 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             .unwrap();
     let body = b"drain-target-3";
     let nonce = [0x42u8; 16];
+    let hdr = WireFrameHeader::new(
+        RpcOpCode::PlacementStartTargetDrain as u16,
+        zulufs_common::WIRE_FLAG_MUTATING | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
+        1,
+        ChainEpoch(7),
+        zulufs_common::ChunkVersion {
+            epoch: ChainEpoch(3),
+            seq: zulufs_common::SliceSeq(19),
+        },
+        0,
+        0,
+    )
+    .with_target_shard(zulufs_common::HomeShardId(0))
+    .with_chain_scope(zulufs_common::ChainId(11), ChainEpoch(7), false);
+    let hdr_ctx = hdr.auth_context();
     let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
         ControlAuthRole::OperatorAdmin,
         &admin_key,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        hdr_ctx,
         1_000_000,
         nonce,
         body,
@@ -727,6 +743,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
     let (role, ts, got_nonce, opened) = zulufs_common::open_authenticated_payload_with_meta(
         &sealed,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        hdr_ctx,
         1_005_000,
         30_000,
         |r, _| {
@@ -743,6 +760,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
     let (role2, opened2) = open_authenticated_payload(
         &sealed,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        hdr_ctx,
         1_005_000,
         30_000,
         |_, _| Ok(admin_key),
@@ -751,11 +769,52 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
     assert_eq!(role2, ControlAuthRole::OperatorAdmin);
     assert_eq!(opened2, body);
 
+    // Transport retry / lane flags excluded from `auth_context()` must still verify.
+    let mut retry_hdr = hdr;
+    retry_hdr.flags |= zulufs_common::WIRE_FLAG_TCP_FALLBACK | zulufs_common::WIRE_FLAG_RDMA_RKEY;
+    assert_eq!(retry_hdr.auth_context(), hdr_ctx);
+    assert!(
+        open_authenticated_payload(
+            &sealed,
+            RpcOpCode::PlacementStartTargetDrain as u16,
+            retry_hdr.auth_context(),
+            1_005_000,
+            30_000,
+            |_, _| Ok(admin_key),
+        )
+        .is_ok()
+    );
+
+    // Tampering target_shard, chain_id, chain_epoch, mutating flag, prev_chunk_seq, or reserved
+    // must fail request verification.
+    let mut bad_headers = [hdr; 6];
+    bad_headers[0] = bad_headers[0].with_target_shard(zulufs_common::HomeShardId(1));
+    bad_headers[1] =
+        bad_headers[1].with_chain_scope(zulufs_common::ChainId(12), ChainEpoch(7), false);
+    bad_headers[2].chain_epoch = 8;
+    bad_headers[3].flags &= !zulufs_common::WIRE_FLAG_MUTATING;
+    bad_headers[4].prev_chunk_seq = 20;
+    bad_headers[5].reserved ^= 1u64 << 63;
+    for bad in bad_headers {
+        assert!(matches!(
+            open_authenticated_payload(
+                &sealed,
+                RpcOpCode::PlacementStartTargetDrain as u16,
+                bad.auth_context(),
+                1_005_000,
+                30_000,
+                |_, _| Ok(admin_key),
+            ),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
+
     // Zero nonce must fail closed with PermissionDenied.
     let zero_nonce_sealed = zulufs_common::seal_authenticated_payload_with_nonce(
         ControlAuthRole::OperatorAdmin,
         &admin_key,
         RpcOpCode::PlacementStartTargetDrain as u16,
+        hdr_ctx,
         1_000_000,
         [0u8; 16],
         body,
@@ -764,6 +823,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         zulufs_common::open_authenticated_payload_with_meta(
             &zero_nonce_sealed,
             RpcOpCode::PlacementStartTargetDrain as u16,
+            hdr_ctx,
             1_005_000,
             30_000,
             |_, _| Ok(admin_key),
@@ -778,6 +838,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         open_authenticated_payload(
             &bad_nonce,
             RpcOpCode::PlacementStartTargetDrain as u16,
+            hdr_ctx,
             1_005_000,
             30_000,
             |_, _| Ok(admin_key),
@@ -790,6 +851,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         open_authenticated_payload(
             &sealed,
             RpcOpCode::PlacementStartTargetDrain as u16,
+            hdr_ctx,
             1_100_000,
             30_000,
             |_, _| Ok(admin_key),
@@ -802,6 +864,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         open_authenticated_payload(
             &sealed,
             RpcOpCode::PlacementCancelTargetDrain as u16,
+            hdr_ctx,
             1_005_000,
             30_000,
             |_, _| Ok(admin_key),
@@ -814,6 +877,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         open_authenticated_payload(
             &tampered,
             RpcOpCode::PlacementStartTargetDrain as u16,
+            hdr_ctx,
             1_005_000,
             30_000,
             |_, _| Ok(admin_key),
@@ -826,6 +890,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
     let sealed_resp = zulufs_common::seal_authenticated_response(
         &admin_key,
         RpcOpCode::PlacementPollHealingTasks as u16,
+        hdr_ctx,
         &nonce,
         TargetId(7),
         resp_body,
@@ -835,6 +900,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_resp,
             &admin_key,
             RpcOpCode::PlacementPollHealingTasks as u16,
+            hdr_ctx,
             &nonce,
             TargetId(7),
         )
@@ -846,6 +912,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_resp[..10],
             &admin_key,
             RpcOpCode::PlacementPollHealingTasks as u16,
+            hdr_ctx,
             &nonce,
             TargetId(7),
         ),
@@ -858,6 +925,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &tampered_resp,
             &admin_key,
             RpcOpCode::PlacementPollHealingTasks as u16,
+            hdr_ctx,
             &nonce,
             TargetId(7),
         ),
@@ -868,6 +936,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_resp,
             &admin_key,
             RpcOpCode::PlacementTargetHeartbeat as u16,
+            hdr_ctx,
             &nonce,
             TargetId(7),
         ),
@@ -878,6 +947,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_resp,
             &admin_key,
             RpcOpCode::PlacementPollHealingTasks as u16,
+            hdr_ctx,
             &[0x99u8; 16],
             TargetId(7),
         ),
@@ -888,16 +958,31 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_resp,
             &admin_key,
             RpcOpCode::PlacementPollHealingTasks as u16,
+            hdr_ctx,
             &nonce,
             TargetId(8),
         ),
         Err(ZulufsError::PermissionDenied(_))
     ));
+    for bad in bad_headers {
+        assert!(matches!(
+            zulufs_common::open_authenticated_response(
+                &sealed_resp,
+                &admin_key,
+                RpcOpCode::PlacementPollHealingTasks as u16,
+                bad.auth_context(),
+                &nonce,
+                TargetId(7),
+            ),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
 
     let peer_resp_body = b"raft-vote-resp";
     let sealed_peer_resp = zulufs_common::seal_authenticated_peer_response(
         &cluster_key,
         RpcOpCode::RaftVote as u16,
+        hdr_ctx,
         &nonce,
         2,
         peer_resp_body,
@@ -907,6 +992,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_peer_resp,
             &cluster_key,
             RpcOpCode::RaftVote as u16,
+            hdr_ctx,
             &nonce,
             2,
         )
@@ -918,6 +1004,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_peer_resp,
             &cluster_key,
             RpcOpCode::RaftVote as u16,
+            hdr_ctx,
             &nonce,
             3,
         ),
@@ -928,6 +1015,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_peer_resp,
             &cluster_key,
             RpcOpCode::RaftAppendEntries as u16,
+            hdr_ctx,
             &nonce,
             2,
         ),
@@ -938,17 +1026,32 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &sealed_peer_resp,
             &cluster_key,
             RpcOpCode::RaftVote as u16,
+            hdr_ctx,
             &[0x77u8; 16],
             2,
         ),
         Err(ZulufsError::PermissionDenied(_))
     ));
+    for bad in bad_headers {
+        assert!(matches!(
+            zulufs_common::open_authenticated_peer_response(
+                &sealed_peer_resp,
+                &cluster_key,
+                RpcOpCode::RaftVote as u16,
+                bad.auth_context(),
+                &nonce,
+                2,
+            ),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
 
     let admin_resp_body = b"drain-completed-resp";
     let sealed_admin_resp = zulufs_common::seal_authenticated_admin_response(
         &admin_key,
         ControlAuthRole::OperatorAdmin,
         RpcOpCode::PlacementGetDrainStatus as u16,
+        hdr_ctx,
         &nonce,
         1,
         admin_resp_body,
@@ -962,6 +1065,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
         &admin_key,
         ControlAuthRole::OperatorAdmin,
         RpcOpCode::PlacementGetDrainStatus as u16,
+        hdr_ctx,
         &nonce,
     )
     .unwrap();
@@ -974,6 +1078,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &admin_key,
             ControlAuthRole::BreakGlassAdmin,
             RpcOpCode::PlacementGetDrainStatus as u16,
+            hdr_ctx,
             &nonce,
         ),
         Err(ZulufsError::PermissionDenied(_))
@@ -984,6 +1089,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &admin_key,
             ControlAuthRole::OperatorAdmin,
             RpcOpCode::PlacementStartTargetDrain as u16,
+            hdr_ctx,
             &nonce,
         ),
         Err(ZulufsError::PermissionDenied(_))
@@ -994,14 +1100,29 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &admin_key,
             ControlAuthRole::OperatorAdmin,
             RpcOpCode::PlacementGetDrainStatus as u16,
+            hdr_ctx,
             &[0x13u8; 16],
         ),
         Err(ZulufsError::PermissionDenied(_))
     ));
+    for bad in bad_headers {
+        assert!(matches!(
+            zulufs_common::open_authenticated_admin_response(
+                &sealed_admin_resp,
+                &admin_key,
+                ControlAuthRole::OperatorAdmin,
+                RpcOpCode::PlacementGetDrainStatus as u16,
+                bad.auth_context(),
+                &nonce,
+            ),
+            Err(ZulufsError::PermissionDenied(_))
+        ));
+    }
     let zero_node_admin_resp = zulufs_common::seal_authenticated_admin_response(
         &admin_key,
         ControlAuthRole::OperatorAdmin,
         RpcOpCode::PlacementGetDrainStatus as u16,
+        hdr_ctx,
         &nonce,
         0,
         admin_resp_body,
@@ -1012,6 +1133,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &admin_key,
             ControlAuthRole::OperatorAdmin,
             RpcOpCode::PlacementGetDrainStatus as u16,
+            hdr_ctx,
             &nonce,
         ),
         Err(ZulufsError::PermissionDenied(_))
@@ -1024,6 +1146,7 @@ fn sha256_hmac_sha256_rfc4231_vectors_and_control_auth_envelopes() {
             &admin_key,
             ControlAuthRole::OperatorAdmin,
             RpcOpCode::PlacementGetDrainStatus as u16,
+            hdr_ctx,
             &nonce,
         ),
         Err(ZulufsError::PermissionDenied(_))

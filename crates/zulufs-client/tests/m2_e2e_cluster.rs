@@ -557,11 +557,62 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
     );
 
     // 7. Override-bearing inode reclamation DOES insert into PurgedInodeBitmap (`has_stripe_overrides == true`).
-    let (hov, _) = c1
+    let (hov, hov_attr) = c1
         .create(InodeId::ROOT, "override.dat", 0o644, None)
         .await
         .unwrap();
     c1.pwrite(&hov, 0, b"ov-payload").await.unwrap();
+    let _: zulufs_common::ReserveChunksV2Resp = c1
+        .router()
+        .call_meta(
+            false,
+            zulufs_common::RpcOpCode::NsReserveChunksV2,
+            true,
+            &zulufs_common::ReserveChunksV2Req {
+                inode_id: hov.inode_id,
+                target_chunk_idx: 0,
+                sparse: false,
+                min_write_end: Some(b"ov-payload".len() as u64),
+            },
+        )
+        .await
+        .unwrap();
+    let hov_cid = ChunkId::new(hov.inode_id, 0);
+    let view = cluster
+        .ns_leader()
+        .placement()
+        .fsm()
+        .get_alloc_view(hov_attr.stripe_seed.alloc_view_id)
+        .unwrap();
+    let old_chain = hov_attr.stripe_seed.resolve_chain(0, &view);
+    let ct = cluster
+        .ns_leader()
+        .placement()
+        .fsm()
+        .snapshot_chain_table()
+        .0;
+    let new_chain = ct
+        .chains
+        .iter()
+        .find(|(cid, e)| **cid != old_chain && !e.read_only_degraded && !e.members.is_empty())
+        .map(|(cid, _)| *cid)
+        .expect("alternate healthy chain");
+    let _: zulufs_common::AuthorizeChunkRedirectResp = c1
+        .router()
+        .call_meta(
+            false,
+            zulufs_common::RpcOpCode::NsAuthorizeChunkRedirect,
+            true,
+            &zulufs_common::AuthorizeChunkRedirectReq {
+                chunk_id: hov_cid,
+                old_chain_id: old_chain,
+                new_chain_id: new_chain,
+                observed_truncate_seq: hov_attr.truncate_seq,
+                min_write_end: Some(b"ov-payload".len() as u64),
+            },
+        )
+        .await
+        .unwrap();
     let _: () = c1
         .router()
         .call_meta(
@@ -569,10 +620,10 @@ async fn e2e_cross_node_flush_revoke_truncate_fsync_orphan_graveyard_and_failove
             zulufs_common::RpcOpCode::NsRecordChunkStripeOverride,
             true,
             &zulufs_common::RecordChunkStripeOverrideReq {
-                chunk_id: ChunkId::new(hov.inode_id, 0),
-                old_chain_id: Some(ChainId(1)),
-                new_chain_id: ChainId(2),
-                observed_truncate_seq: None,
+                chunk_id: hov_cid,
+                old_chain_id: Some(old_chain),
+                new_chain_id: new_chain,
+                observed_truncate_seq: Some(hov_attr.truncate_seq),
             },
         )
         .await

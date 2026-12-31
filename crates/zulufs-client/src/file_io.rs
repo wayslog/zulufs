@@ -1928,7 +1928,9 @@ async fn authorize_chunk_redirect_or_legacy(
         {
             Ok(resp) => return Ok(Some(resp.write_cap)),
             Err(ZulufsError::Busy(ref msg))
-                if msg.contains("write capability revocation") && busy_try < 39 =>
+                if (msg.contains("write capability revocation")
+                    || msg.contains("expired redirect candidate"))
+                    && busy_try < 39 =>
             {
                 let delay_ms = (15 + u64::from(busy_try) * 5).min(100);
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;

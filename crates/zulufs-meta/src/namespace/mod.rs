@@ -166,6 +166,8 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     saga_alloc_lock: tokio::sync::Mutex<()>,
     /// Strictly monotonic Raft-backed shard-local saga sequence + watermark tracker (`ADR-0016`).
     saga_tracker: Mutex<SagaTracker>,
+    /// Short lease duration (`DEFAULT_REDIRECT_CANDIDATE_LEASE_MS`) for `b"CR/"` redirect candidates.
+    redirect_candidate_lease_ms: std::sync::atomic::AtomicU64,
     /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
     /// counts or `NsGetShardLoad` storms when a directory cannot currently split.
     split_backoff: Mutex<HashMap<InodeId, SplitBackoffEntry>>,
@@ -430,6 +432,9 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 known_outbox_targets: BTreeSet::new(),
                 pushed_watermarks: HashMap::new(),
             }),
+            redirect_candidate_lease_ms: std::sync::atomic::AtomicU64::new(
+                DEFAULT_REDIRECT_CANDIDATE_LEASE_MS,
+            ),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
@@ -1744,6 +1749,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::GetDirOwnerModeReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirOwnerModeResp> {
+        self.ensure_local_resource_shard("get_dir_owner_mode", req.dir_ino.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
         if let Some(dom) = self
             .fsm
@@ -4403,14 +4409,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         while idx < targets.len() {
             let tinfo = targets[idx].clone();
             let ep = EndpointAddr::from(tinfo.endpoint.as_str());
-            let sealed = zulufs_common::seal_authenticated_payload(
-                zulufs_common::ControlAuthRole::StoragePeer,
-                &peer_key.0,
-                RpcOpCode::StorageRevokeWriteCap as u16,
-                now_wall_ms(),
-                &inner,
-            );
-            let hdr = WireFrameHeader::new(
+            let mut hdr = WireFrameHeader::new(
                 RpcOpCode::StorageRevokeWriteCap as u16,
                 zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
                 0,
@@ -4419,6 +4418,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 0,
                 0,
             );
+            let sealed = zulufs_common::seal_authenticated_payload(
+                zulufs_common::ControlAuthRole::StoragePeer,
+                &peer_key.0,
+                RpcOpCode::StorageRevokeWriteCap as u16,
+                hdr.auth_context(),
+                now_wall_ms(),
+                &inner,
+            );
+            hdr.payload_len = sealed.len() as u32;
             let res = tokio::time::timeout(
                 Duration::from_secs(3),
                 self.transport.call_rpc(&ep, hdr, Bytes::from(sealed)),
@@ -4697,6 +4705,66 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         Ok(resp)
     }
 
+    fn ensure_local_resource_shard(
+        &self,
+        op: &str,
+        expected: zulufs_common::HomeShardId,
+    ) -> zulufs_common::Result<()> {
+        let local = self.fsm.config().home_shard;
+        if expected != local {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op} expected home shard {expected:?}, but local shard is {local:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn redirect_candidate_lease_ms(&self) -> u64 {
+        self.redirect_candidate_lease_ms
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_redirect_candidate_lease_ms_for_test(&self, lease_ms: u64) {
+        self.redirect_candidate_lease_ms
+            .store(lease_ms.max(1), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Expires abandoned `b"CR/"` redirect candidates whose lease has elapsed, pushes best-effort
+    /// storage write-cap revocations, and leaves durable `DeleteChunkOnChain` tasks for GC.
+    pub async fn sweep_expired_pending_redirects(&self) -> zulufs_common::Result<usize> {
+        if !self.is_leader() {
+            return Ok(0);
+        }
+        let now_ms = now_wall_ms();
+        let rows = self
+            .kv
+            .scan_prefix(self.cfs.state_cf, PREFIX_PENDING_CHUNK_REDIRECT)
+            .await?;
+        let mut has_expired = false;
+        for (k, v) in rows {
+            if k.len() == 15
+                && let Ok(pending) = zulufs_common::decode_compact::<PendingChunkRedirect>(&v)
+                && pending.expires_at_ms <= now_ms
+            {
+                has_expired = true;
+                break;
+            }
+        }
+        if !has_expired {
+            return Ok(0);
+        }
+        let raw = self
+            .propose_internal(NamespaceCmd::ExpirePendingChunkRedirects { now_ms })
+            .await?;
+        let bumped: Vec<(InodeId, u64)> = zulufs_common::decode_compact(&raw)?;
+        for &(ino, new_gen) in &bumped {
+            let _ = self
+                .push_storage_write_cap_revoke(Some((ino, new_gen)), None, false)
+                .await;
+        }
+        Ok(bumped.len())
+    }
+
     pub async fn authorize_chunk_redirect(
         &self,
         req: zulufs_common::AuthorizeChunkRedirectReq,
@@ -4768,6 +4836,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             .propose_quota_aware(NamespaceCmd::AuthorizeChunkRedirect {
                 req: req.clone(),
                 default_chain,
+                lease_ms: self.redirect_candidate_lease_ms().max(1),
             })
             .await?;
         type AuthorizeRedirectOutcome = (
@@ -4778,6 +4847,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             u64,
             Option<u64>,
             Option<(zulufs_common::ChainId, u32, u64)>,
+            u64,
+            bool,
         );
         let (
             paid_byte_limit,
@@ -4787,6 +4858,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             shard_cap_epoch,
             bumped_cap_gen,
             superseded,
+            candidate_expires_at_ms,
+            aborted_expired,
         ): AuthorizeRedirectOutcome = zulufs_common::decode_compact(&raw)?;
         if let Some(new_gen) = bumped_cap_gen {
             self.push_storage_write_cap_revoke(Some((req.chunk_id.inode_id, new_gen)), None, true)
@@ -4834,9 +4907,13 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     .await;
             }
         }
+        if aborted_expired {
+            return Err(ZulufsError::Busy(
+                "expired redirect candidate aborted; retry".into(),
+            ));
+        }
         let cap_key =
             graveyard_gc::ZeroizingSecret(zulufs_common::derive_write_cap_key(&self.node_secret));
-        let now_ms = zulufs_common::current_wall_ms();
         let write_cap = match paid_byte_limit {
             Some(lim) => zulufs_common::WriteCapToken::sign_with_flags(
                 &cap_key.0,
@@ -4848,7 +4925,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 shard_cap_epoch,
                 zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
                 lim,
-                now_ms.saturating_add(zulufs_common::DEFAULT_FINITE_WRITE_CAP_TTL_MS),
+                candidate_expires_at_ms,
             ),
             None => zulufs_common::WriteCapToken::sign_with_flags(
                 &cap_key.0,
@@ -4861,7 +4938,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 zulufs_common::WRITE_CAP_FLAG_UNLIMITED
                     | zulufs_common::WRITE_CAP_FLAG_REDIRECT_HYDRATE,
                 alloc_limit,
-                now_ms.saturating_add(zulufs_common::DEFAULT_UNLIMITED_WRITE_CAP_TTL_MS),
+                candidate_expires_at_ms,
             ),
         };
         Ok(zulufs_common::AuthorizeChunkRedirectResp {
@@ -4948,10 +5025,21 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         req: RecordChunkStripeOverrideReq,
     ) -> zulufs_common::Result<()> {
         Box::pin(async move {
-            match self
-                .propose_quota_aware(NamespaceCmd::RecordChunkStripeOverride(req.clone()))
-                .await
-            {
+            let has_storage_chains = if self.placement.is_leader() {
+                let ct = self.placement.fsm().snapshot_chain_table().0;
+                !ct.chains.is_empty() || !ct.targets.is_empty()
+            } else {
+                match fetch_chain_table(&self.placement, &self.transport, None, false).await {
+                    Ok(ct) => !ct.chains.is_empty() || !ct.targets.is_empty(),
+                    Err(_) => !self.placement.placement_rpc_candidates().is_empty(),
+                }
+            };
+            let cmd = if has_storage_chains {
+                NamespaceCmd::RecordAuthorizedChunkStripeOverride(req.clone())
+            } else {
+                NamespaceCmd::RecordChunkStripeOverride(req.clone())
+            };
+            match self.propose_quota_aware(cmd).await {
                 Ok(_) => {
                     if let Some(old_chain) = req.old_chain_id
                         && old_chain != req.new_chain_id
@@ -5006,13 +5094,16 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     }
                     Ok(())
                 }
-                Err(
-                    e @ ZulufsError::ChunkRedirectedRefreshMeta {
-                        new_chain_id: Some(actual_chain),
-                        ..
-                    },
-                ) => {
-                    if actual_chain != req.new_chain_id
+                Err(e @ ZulufsError::ChunkRedirectedRefreshMeta { new_chain_id, .. }) => {
+                    let cr_key = encode_pending_chunk_redirect_key(req.chunk_id);
+                    if let Ok(Some(cr_raw)) = self.kv.get(self.cfs.state_cf, &cr_key).await
+                        && let Ok(pending) =
+                            zulufs_common::decode_compact::<PendingChunkRedirect>(&cr_raw)
+                        && now_wall_ms() >= pending.expires_at_ms
+                    {
+                        let _ = self.sweep_expired_pending_redirects().await;
+                    }
+                    if new_chain_id != Some(req.new_chain_id)
                         && Some(req.new_chain_id) != req.old_chain_id
                         && let Some(obs_seq) = req.observed_truncate_seq
                         && let Ok(Some(attr)) = self
@@ -5030,7 +5121,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                 rec.current_chain != req.new_chain_id
                                     && !rec.historical_chains.contains(&req.new_chain_id)
                             }),
-                            _ => false,
+                            Ok(None) => true,
+                            Err(_) => false,
                         };
                         if stripe_safe
                             && matches!(
@@ -5526,6 +5618,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: VerifyWriterHandleReq,
     ) -> zulufs_common::Result<VerifyWriterHandleResp> {
+        self.ensure_local_resource_shard("verify_writer_handle", req.inode_id.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
         fsm_leases::ensure_session_not_evicted(self.kv.as_ref(), self.cfs, req.session_id).await?;
         let attr = self
@@ -5963,35 +6056,38 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                 }
             }
             for ep in candidates {
-                let (frame_flags, frame_payload, req_nonce_opt) = if use_cluster_auth {
+                let mut hdr = WireFrameHeader::new(
+                    op as u16,
+                    if use_cluster_auth {
+                        flags | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE
+                    } else {
+                        flags
+                    },
+                    transport.tcp().next_request_id(),
+                    ChainEpoch(0),
+                    ChunkVersion::ZERO,
+                    0,
+                    0,
+                )
+                .with_target_shard(target_shard);
+                let hdr_ctx = hdr.auth_context();
+                let (frame_payload, req_nonce_opt) = if use_cluster_auth {
                     let req_nonce = zulufs_common::random_auth_nonce();
                     let req_ts_ms = zulufs_common::current_wall_ms();
                     let sealed = Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
                         zulufs_common::ControlAuthRole::ClusterNode,
                         node_secret,
                         op as u16,
+                        hdr_ctx,
                         req_ts_ms,
                         req_nonce,
                         &payload,
                     ));
-                    (
-                        flags | zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE,
-                        sealed,
-                        Some(req_nonce),
-                    )
+                    (sealed, Some(req_nonce))
                 } else {
-                    (flags, payload.clone(), None)
+                    (payload.clone(), None)
                 };
-                let hdr = WireFrameHeader::new(
-                    op as u16,
-                    frame_flags,
-                    transport.tcp().next_request_id(),
-                    ChainEpoch(0),
-                    ChunkVersion::ZERO,
-                    frame_payload.len() as u32,
-                    0,
-                )
-                .with_target_shard(target_shard);
+                hdr.payload_len = frame_payload.len() as u32;
                 match transport.call_rpc(&ep, hdr, frame_payload).await {
                     Ok(bytes) => {
                         return if let Some(req_nonce) = req_nonce_opt {
@@ -6001,6 +6097,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                                     node_secret,
                                     zulufs_common::ControlAuthRole::ClusterNode,
                                     op as u16,
+                                    hdr_ctx,
                                     &req_nonce,
                                 )?;
                             zulufs_common::decode_compact_or_empty_unit(inner)
@@ -6182,6 +6279,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::PreShardDirReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirMetaResp> {
+        self.ensure_local_resource_shard("pre_shard_dir", req.dir_ino.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
         let self_shard = self.fsm.config().home_shard;
         let planned = dir_partition::build_and_validate_pre_shard_partitions(&req.shard_ids, 1)?;
@@ -7051,6 +7149,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::ApplyOutboxOpReq,
     ) -> zulufs_common::Result<()> {
+        self.ensure_local_resource_shard("apply_outbox_op", req.item.target_shard)?;
         let is_qroot_op = matches!(
             req.item.op,
             zulufs_common::CrossShardOutboxOp::SetPartitionQuotaRoot { .. }
@@ -7109,6 +7208,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::SetDirQuotaReq,
     ) -> zulufs_common::Result<zulufs_common::DirQuota> {
+        self.ensure_local_resource_shard("set_dir_quota", req.dir_ino.home_shard())?;
         let coord_lock = self.quota_coord_lock_for(req.dir_ino);
         let _coord_guard = coord_lock.lock().await;
         let dir_ino = req.dir_ino;
@@ -7183,6 +7283,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::GetDirQuotaReq,
     ) -> zulufs_common::Result<zulufs_common::GetDirQuotaResp> {
+        self.ensure_local_resource_shard("get_dir_quota", req.dir_ino.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
         let Some(mut quota) =
             m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, req.dir_ino).await?
@@ -7321,7 +7422,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             NamespaceCmd::ReserveChunks(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReserveChunksV2(r) => inodes.push(r.inode_id),
             NamespaceCmd::AuthorizeChunkRedirect { req: r, .. } => inodes.push(r.chunk_id.inode_id),
-            NamespaceCmd::RecordChunkStripeOverride(r) => inodes.push(r.chunk_id.inode_id),
+            NamespaceCmd::RecordChunkStripeOverride(r)
+            | NamespaceCmd::RecordAuthorizedChunkStripeOverride(r) => {
+                inodes.push(r.chunk_id.inode_id);
+            }
             NamespaceCmd::CommitWriteBarrier(r) => inodes.push(r.inode_id),
             NamespaceCmd::ReportSessionState { reported_sizes, .. } => {
                 for rep in reported_sizes {
@@ -7777,6 +7881,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::AcquireQuotaGrantReq,
     ) -> zulufs_common::Result<zulufs_common::AcquireQuotaGrantResp> {
+        self.ensure_local_resource_shard("acquire_quota_grant", req.quota_root_ino.home_shard())?;
         let coord_lock = self.quota_coord_lock_for(req.quota_root_ino);
         let mut _coord_guard = coord_lock.lock().await;
         let _ = self.ensure_linearizable_leader().await?;
@@ -8571,6 +8676,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::GetInodeQuotaUsageReq,
     ) -> zulufs_common::Result<zulufs_common::GetInodeQuotaUsageResp> {
+        self.ensure_local_resource_shard("get_inode_quota_usage", req.inode_id.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
         let attr = self
             .fsm
@@ -11845,6 +11951,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
         &self,
         req: zulufs_common::DirRenameLockReq,
     ) -> zulufs_common::Result<()> {
+        self.ensure_local_resource_shard("dir_rename_lock", req.dir_ino.home_shard())?;
         let _ = self
             .propose_internal(NamespaceCmd::DirRenameLock(req))
             .await?;

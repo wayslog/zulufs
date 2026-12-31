@@ -1542,6 +1542,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     pub(crate) fn seal_storage_peer_bytes_with_key(
         key: Option<&ZeroizingKey>,
         op_code: u16,
+        header_ctx: zulufs_common::RpcAuthHeaderContext,
         inner: &[u8],
     ) -> Bytes {
         if let Some(peer_key) = key {
@@ -1549,6 +1550,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 ControlAuthRole::StoragePeer,
                 peer_key.as_bytes(),
                 op_code,
+                header_ctx,
                 current_wall_ms(),
                 inner,
             ))
@@ -1568,6 +1570,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 ControlAuthRole::StoragePeer,
                 peer_key.as_bytes(),
                 hdr.op_code,
+                hdr.auth_context(),
                 current_wall_ms(),
                 &inner,
             );
@@ -1618,6 +1621,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
                 &payload,
                 ctx.header.op_code,
+                ctx.header.auth_context(),
                 now_wall,
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
@@ -1651,6 +1655,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
                 &payload,
                 ctx.header.op_code,
+                ctx.header.auth_context(),
                 now_wall,
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
@@ -2746,6 +2751,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                     &scrub_key,
                     ctx.header.op_code,
+                    ctx.header.auth_context(),
                     &req_nonce,
                     self.config.target_id,
                     &raw,
@@ -2779,6 +2785,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             zulufs_common::open_authenticated_payload_with_meta(
                 payload,
                 ctx.header.op_code,
+                ctx.header.auth_context(),
                 current_wall_ms(),
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| {
@@ -2821,6 +2828,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             zulufs_common::open_authenticated_payload_with_meta(
                 &payload,
                 ctx.header.op_code,
+                ctx.header.auth_context(),
                 current_wall_ms(),
                 DEFAULT_AUTH_MAX_SKEW_MS,
                 |role, _| match role {
@@ -2974,6 +2982,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
         Ok(Bytes::from(zulufs_common::seal_authenticated_response(
             &fence_key,
             ctx.header.op_code,
+            ctx.header.auth_context(),
             &req_nonce,
             self.config.target_id,
             &raw,
@@ -4593,12 +4602,16 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
         let mut tried_in_round: Vec<EndpointAddr> = Vec::with_capacity(candidates.len());
         for ep in candidates.clone() {
             tried_in_round.push(ep.clone());
+            let hdr =
+                WireFrameHeader::new(op as u16, flags, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
+            let hdr_ctx = hdr.auth_context();
             let payload = match auth {
                 Some((role, _tid, ref key)) => {
                     Bytes::from(zulufs_common::seal_authenticated_payload_with_nonce(
                         role,
                         key,
                         op as u16,
+                        hdr_ctx,
                         current_wall_ms(),
                         req_nonce,
                         &inner_payload,
@@ -4606,14 +4619,12 @@ async fn call_meta_leader_shared<Req: serde::Serialize, Resp: serde::de::Deseria
                 }
                 None => Bytes::copy_from_slice(&inner_payload),
             };
-            let hdr =
-                WireFrameHeader::new(op as u16, flags, 0, ChainEpoch(0), ChunkVersion::ZERO, 0, 0);
             match meta_client.call_rpc(&ep, hdr, payload).await {
                 Ok(bytes) => {
                     let resp: Resp = match auth {
                         Some((ControlAuthRole::TargetNode, self_tid, ref key)) => {
                             let verified = zulufs_common::open_authenticated_response(
-                                &bytes, key, op as u16, &req_nonce, self_tid,
+                                &bytes, key, op as u16, hdr_ctx, &req_nonce, self_tid,
                             )?;
                             zulufs_common::decode_compact(verified)?
                         }
@@ -5355,6 +5366,7 @@ mod tests {
                     Bytes::from(zulufs_common::seal_authenticated_response(
                         key,
                         ctx.header.op_code,
+                        ctx.header.auth_context(),
                         &req_nonce,
                         tid,
                         &raw,
@@ -7364,6 +7376,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7386,6 +7399,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7409,6 +7423,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7430,6 +7445,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7483,6 +7499,7 @@ mod tests {
                                     Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                         &key,
                                         ctx.header.op_code,
+                                        ctx.header.auth_context(),
                                         &wrong_nonce,
                                         req.target_id,
                                         &raw,
@@ -7491,6 +7508,7 @@ mod tests {
                                 _ => Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                     &key,
                                     ctx.header.op_code,
+                                    ctx.header.auth_context(),
                                     &req_nonce,
                                     req.target_id,
                                     &raw,
@@ -7823,6 +7841,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7841,6 +7860,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7864,6 +7884,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7885,6 +7906,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -7910,6 +7932,7 @@ mod tests {
                             Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                                 &key,
                                 ctx.header.op_code,
+                                ctx.header.auth_context(),
                                 &req_nonce,
                                 req.target_id,
                                 &raw,
@@ -8172,13 +8195,6 @@ mod tests {
             retention_until_ms: current_wall_ms().saturating_add(120_000),
         };
         let inner = zulufs_common::encode_compact(&rev_req).unwrap();
-        let sealed = zulufs_common::seal_authenticated_payload(
-            ControlAuthRole::StoragePeer,
-            &peer_key,
-            RpcOpCode::StorageRevokeWriteCap as u16,
-            current_wall_ms(),
-            &inner,
-        );
         let hdr = WireFrameHeader::new(
             RpcOpCode::StorageRevokeWriteCap as u16,
             WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -8187,6 +8203,14 @@ mod tests {
             ChunkVersion::ZERO,
             0,
             0,
+        );
+        let sealed = zulufs_common::seal_authenticated_payload(
+            ControlAuthRole::StoragePeer,
+            &peer_key,
+            RpcOpCode::StorageRevokeWriteCap as u16,
+            hdr.auth_context(),
+            current_wall_ms(),
+            &inner,
         );
         let _: Bytes = transport
             .call_rpc(srv1.endpoint(), hdr, Bytes::from(sealed))
@@ -8318,13 +8342,6 @@ mod tests {
                     retention_until_ms: current_wall_ms().saturating_add(120_000 + i * 1_000),
                 };
                 let inner = zulufs_common::encode_compact(&req).unwrap();
-                let sealed = zulufs_common::seal_authenticated_payload(
-                    ControlAuthRole::StoragePeer,
-                    &peer_key,
-                    RpcOpCode::StorageRevokeWriteCap as u16,
-                    current_wall_ms(),
-                    &inner,
-                );
                 let hdr = WireFrameHeader::new(
                     RpcOpCode::StorageRevokeWriteCap as u16,
                     WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -8333,6 +8350,14 @@ mod tests {
                     ChunkVersion::ZERO,
                     0,
                     0,
+                );
+                let sealed = zulufs_common::seal_authenticated_payload(
+                    ControlAuthRole::StoragePeer,
+                    &peer_key,
+                    RpcOpCode::StorageRevokeWriteCap as u16,
+                    hdr.auth_context(),
+                    current_wall_ms(),
+                    &inner,
                 );
                 tr.call_rpc(&ep, hdr, Bytes::from(sealed)).await.unwrap();
             });
@@ -8478,13 +8503,6 @@ mod tests {
         ];
 
         for (idx, (op, inner)) in ops.into_iter().enumerate() {
-            let sealed = Bytes::from(zulufs_common::seal_authenticated_payload(
-                ControlAuthRole::StoragePeer,
-                &peer_key,
-                op as u16,
-                current_wall_ms(),
-                &inner,
-            ));
             let hdr = WireFrameHeader::new(
                 op as u16,
                 WIRE_FLAG_HAS_AUTH_ENVELOPE,
@@ -8495,6 +8513,14 @@ mod tests {
                 0,
             )
             .with_chain_scope(cid, ChainEpoch(1), false);
+            let sealed = Bytes::from(zulufs_common::seal_authenticated_payload(
+                ControlAuthRole::StoragePeer,
+                &peer_key,
+                op as u16,
+                hdr.auth_context(),
+                current_wall_ms(),
+                &inner,
+            ));
             let first_res = tcp
                 .call_rpc_frame(srv.endpoint(), hdr, sealed.clone(), Duration::from_secs(5))
                 .await;

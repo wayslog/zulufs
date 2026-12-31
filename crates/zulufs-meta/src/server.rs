@@ -821,6 +821,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                         zulufs_common::open_authenticated_payload_with_meta(
                             &payload,
                             ctx.header.op_code,
+                            ctx.header.auth_context(),
                             now_ms,
                             DEFAULT_AUTH_MAX_SKEW_MS,
                             |_, _| Ok(key),
@@ -856,6 +857,7 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         let (role, ts_ms, nonce, inner) = zulufs_common::open_authenticated_payload_with_meta(
             &payload,
             ctx.header.op_code,
+            ctx.header.auth_context(),
             now_ms,
             DEFAULT_AUTH_MAX_SKEW_MS,
             |role, inner_bytes| {
@@ -1234,6 +1236,21 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         })
     }
 
+    fn verify_resource_home_shard(
+        op: RpcOpCode,
+        target_shard: Option<HomeShardId>,
+        expected_shard: HomeShardId,
+    ) -> Result<HomeShardId> {
+        if let Some(sh) = target_shard
+            && sh != expected_shard
+        {
+            return Err(ZulufsError::InvalidArgument(format!(
+                "{op:?} target_shard {sh:?} does not match resource home shard {expected_shard:?}"
+            )));
+        }
+        Ok(expected_shard)
+    }
+
     async fn dispatch(
         &self,
         op: RpcOpCode,
@@ -1600,8 +1617,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             }
             RpcOpCode::NsDirRenameLock => {
                 let req: zulufs_common::DirRenameLockReq = zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
-                self.ns_for_shard(sh)?.dir_rename_lock(req).await?;
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                self.ns_for_shard(Some(sh))?.dir_rename_lock(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsConfirmPartitionSplit => {
@@ -1625,8 +1643,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsGetInodeQuotaUsage => {
                 let req: zulufs_common::GetInodeQuotaUsageReq =
                     zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.inode_id.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.get_inode_quota_usage(req).await?)
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.inode_id.home_shard())?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(Some(sh))?
+                        .get_inode_quota_usage(req)
+                        .await?,
+                )
             }
             RpcOpCode::NsLookup => {
                 let req: zulufs_common::LookupReq = zulufs_common::decode_compact(&payload)?;
@@ -1710,9 +1734,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsGetWriteCapEpoch => {
                 let req: zulufs_common::GetWriteCapEpochReq =
                     zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.shard_id));
+                let sh = Self::verify_resource_home_shard(op, target_shard, req.shard_id)?;
                 let epoch = self
-                    .ns_for_shard(sh)?
+                    .ns_for_shard(Some(sh))?
                     .linearizable_shard_write_cap_epoch()
                     .await?;
                 encode_ok(&zulufs_common::GetWriteCapEpochResp {
@@ -1795,8 +1819,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             }
             RpcOpCode::NsPreShardDir => {
                 let req: zulufs_common::PreShardDirReq = zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.pre_shard_dir(req).await?)
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                encode_ok(&self.ns_for_shard(Some(sh))?.pre_shard_dir(req).await?)
             }
             RpcOpCode::NsSplitDirSubrange => {
                 let req: zulufs_common::SplitDirSubrangeReq =
@@ -1832,10 +1857,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 )
             }
             RpcOpCode::NsApplyOutboxOp => {
-                let req = zulufs_common::decode_compact(&payload)?;
-                self.ns_for_shard(target_shard)?
-                    .apply_outbox_op(req)
-                    .await?;
+                let req: zulufs_common::ApplyOutboxOpReq = zulufs_common::decode_compact(&payload)?;
+                let sh = Self::verify_resource_home_shard(op, target_shard, req.item.target_shard)?;
+                self.ns_for_shard(Some(sh))?.apply_outbox_op(req).await?;
                 Ok(Bytes::new())
             }
             RpcOpCode::NsFreezeEmptyPartition => {
@@ -1856,13 +1880,15 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             }
             RpcOpCode::NsSetDirQuota => {
                 let req: zulufs_common::SetDirQuotaReq = zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.set_dir_quota(req).await?)
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                encode_ok(&self.ns_for_shard(Some(sh))?.set_dir_quota(req).await?)
             }
             RpcOpCode::NsGetDirQuota => {
                 let req: zulufs_common::GetDirQuotaReq = zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.get_dir_quota(req).await?)
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                encode_ok(&self.ns_for_shard(Some(sh))?.get_dir_quota(req).await?)
             }
             RpcOpCode::NsListTrash => {
                 encode_ok(&self.ns_for_shard(target_shard)?.list_trash().await?)
@@ -1890,8 +1916,14 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsVerifyWriterHandle => {
                 let req: zulufs_common::VerifyWriterHandleReq =
                     zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.inode_id.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.verify_writer_handle(req).await?)
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.inode_id.home_shard())?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(Some(sh))?
+                        .verify_writer_handle(req)
+                        .await?,
+                )
             }
             RpcOpCode::NsUnlinkChecked => {
                 let req: zulufs_common::CheckedUnlinkReq = zulufs_common::decode_compact(&payload)?;
@@ -1929,8 +1961,9 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsGetDirOwnerMode => {
                 let req: zulufs_common::GetDirOwnerModeReq =
                     zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.dir_ino.home_shard()));
-                let resp = self.ns_for_shard(sh)?.get_dir_owner_mode(req).await?;
+                let sh =
+                    Self::verify_resource_home_shard(op, target_shard, req.dir_ino.home_shard())?;
+                let resp = self.ns_for_shard(Some(sh))?.get_dir_owner_mode(req).await?;
                 Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
             }
             RpcOpCode::NsGetShardLoad => {
@@ -1949,8 +1982,17 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
             RpcOpCode::NsAcquireQuotaGrant => {
                 let req: zulufs_common::AcquireQuotaGrantReq =
                     zulufs_common::decode_compact(&payload)?;
-                let sh = target_shard.or(Some(req.quota_root_ino.home_shard()));
-                encode_ok(&self.ns_for_shard(sh)?.acquire_quota_grant(req).await?)
+                let sh = Self::verify_resource_home_shard(
+                    op,
+                    target_shard,
+                    req.quota_root_ino.home_shard(),
+                )?;
+                encode_ok(
+                    &self
+                        .ns_for_shard(Some(sh))?
+                        .acquire_quota_grant(req)
+                        .await?,
+                )
             }
             RpcOpCode::NsRecallQuotaGrant => {
                 let req = zulufs_common::decode_compact(&payload)?;
@@ -2028,10 +2070,12 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
             if let Some(g) = guard {
                 g.finish_ok(bytes.clone());
             }
+            let hdr_ctx = ctx.header.auth_context();
             if let Some((key, tid, req_nonce)) = verified.target_resp_seal {
                 Ok(Bytes::from(zulufs_common::seal_authenticated_response(
                     &key,
                     ctx.header.op_code,
+                    hdr_ctx,
                     &req_nonce,
                     tid,
                     &bytes,
@@ -2041,6 +2085,7 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
                     zulufs_common::seal_authenticated_peer_response(
                         &key,
                         ctx.header.op_code,
+                        hdr_ctx,
                         &req_nonce,
                         peer_id,
                         &bytes,
@@ -2051,6 +2096,7 @@ impl<K: KvEngine + DirIndexStore> RpcHandler for MetaRpcHandler<K> {
                     &key,
                     role,
                     ctx.header.op_code,
+                    hdr_ctx,
                     &req_nonce,
                     node_id,
                     &bytes,
