@@ -208,6 +208,27 @@ impl ChunkAllocMap {
         }
     }
 
+    /// Marks `chunk_index` as allocated while promoting `Dense -> Sparse` so large jumps never
+    /// materialize millions of phantom dense chunks.
+    pub fn mark_allocated_sparse(&mut self, chunk_index: u32) {
+        match self {
+            Self::Dense { chunk_count } => {
+                if chunk_index < *chunk_count {
+                    return;
+                }
+                let mut bm = RoaringBitmap::new();
+                if *chunk_count > 0 {
+                    bm.insert_range(0..*chunk_count);
+                }
+                bm.insert(chunk_index);
+                *self = Self::Sparse(bm);
+            }
+            Self::Sparse(bm) => {
+                bm.insert(chunk_index);
+            }
+        }
+    }
+
     /// Encodes into a deterministic binary representation.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();

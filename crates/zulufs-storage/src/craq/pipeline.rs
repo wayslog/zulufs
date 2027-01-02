@@ -12,8 +12,9 @@ use zulufs_common::{
     CraqForwardTruncateResp, CraqForwardWriteReq, CraqForwardWriteResp, CraqHydrateRedirectReq,
     CraqHydrateRedirectResp, DetachTailLearnerReq, DetachTailLearnerResp, Result, RmaWindowDesc,
     RpcOpCode, SUBBLOCK_SIZE_BYTES, StorageDeleteChunkReq, StorageDeleteChunkResp,
-    StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq, StorageWriteChunkResp,
-    TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums, ZulufsError,
+    StoragePeerSender, StorageTruncateChunkReq, StorageTruncateChunkResp, StorageWriteChunkReq,
+    StorageWriteChunkResp, TINY_KV_MAX_BYTES, TargetId, WireFrameHeader, WireWriteChecksums,
+    ZulufsError,
 };
 use zulufs_io::{BufClass, FixedBufSlice, HopChannel};
 use zulufs_kv::KvEngine;
@@ -27,6 +28,41 @@ use crate::worker::{DurableWriteReq, StorageTarget, WriteChecksums};
 
 /// Synchronous `4b. TailSyncing` forward circuit-breaker timeout (`ADR-0012`).
 pub const TAIL_LEARNER_CB_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Validates that an authenticated CRAQ peer RPC sender is strictly the immediate upstream
+/// chain member (or `Tail` when `my_tid` is the `4b. TailSyncing` learner).
+fn authorize_upstream_craq_sender(
+    sender: Option<StoragePeerSender>,
+    members: &[TargetId],
+    tail_learner: Option<TargetId>,
+    my_tid: TargetId,
+    op_name: &str,
+) -> Result<()> {
+    let Some(s) = sender else {
+        return Ok(());
+    };
+    if tail_learner == Some(my_tid) {
+        let ok = members
+            .last()
+            .copied()
+            .is_some_and(|tail_tid| s == StoragePeerSender::Target(tail_tid));
+        if !ok {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op_name} to 4b learner rejected unauthorized sender {s:?}"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(pos) = members.iter().position(|&t| t == my_tid) {
+        let ok = pos > 0 && s == StoragePeerSender::Target(members[pos - 1]);
+        if !ok {
+            return Err(ZulufsError::PermissionDenied(format!(
+                "{op_name} rejected unauthorized sender {s:?} (expected immediate upstream)"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Converts local [`WriteChecksums`] to wire [`WireWriteChecksums`].
 pub fn local_to_wire_checksums(cs: &WriteChecksums) -> WireWriteChecksums {
@@ -325,7 +361,52 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
     requested_len: u32,
     min_valid_truncate_seq: u32,
 ) -> Result<(CraqFetchChunkRawResp, crate::worker::PinnedReadResp)> {
+    fetch_chunk_raw_pinned_from_peer_bounded(
+        transport,
+        pool,
+        hop,
+        peer_ep,
+        chain_id,
+        chain_epoch,
+        chunk_id,
+        start_offset,
+        requested_len,
+        min_valid_truncate_seq,
+        CHUNK_SIZE_BYTES,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_chunk_raw_pinned_from_peer_bounded(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    start_offset: u32,
+    requested_len: u32,
+    min_valid_truncate_seq: u32,
+    max_bytes: usize,
+    quota_exceeded_on_cap: bool,
+) -> Result<(CraqFetchChunkRawResp, crate::worker::PinnedReadResp)> {
+    Box::pin(async move {
     use crate::worker::{PinnedReadResp, PinnedReadSegment};
+
+    const MAX_FETCH_STEPS: usize = (CHUNK_SIZE_BYTES / SUBBLOCK_SIZE_BYTES) + 32;
+    let hard_cap = max_bytes.min(CHUNK_SIZE_BYTES);
+    let cap_err = |detail: String| {
+        if quota_exceeded_on_cap {
+            ZulufsError::QuotaExceeded(detail)
+        } else {
+            ZulufsError::PermissionDenied(format!(
+                "write capability reserved watermark exceeded during hydrate: {detail}"
+            ))
+        }
+    };
 
     'snapshot_loop: for _snapshot_try in 0..4 {
         let mut out = Vec::new();
@@ -334,8 +415,15 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
         let mut first_ver: Option<(ChunkVersion, u32)> = None;
         let mut is_first_step = true;
         let mut last_meta;
+        let mut steps = 0usize;
 
         loop {
+            steps += 1;
+            if steps > MAX_FETCH_STEPS {
+                return Err(ZulufsError::InvalidArgument(
+                    "CraqFetchChunkRaw exceeded maximum step count".into(),
+                ));
+            }
             let step = remaining.min(SUBBLOCK_SIZE_BYTES as u32);
             let hdr = WireFrameHeader::new(
                 RpcOpCode::CraqFetchChunkRaw as u16,
@@ -373,8 +461,14 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
                 };
                 let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
                 let raw = transport.call_rpc(peer_ep, hdr, payload).await?;
-                let resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
-                let bytes = resp.inline_data.clone().unwrap_or_default();
+                let mut resp: CraqFetchChunkRawResp = zulufs_common::decode_compact(&raw)?;
+                let bytes = resp.inline_data.take().unwrap_or_default();
+                if bytes.len() > step as usize {
+                    return Err(ZulufsError::Codec(format!(
+                        "CraqFetchChunkRaw inline_data {} exceeds requested step {step}",
+                        bytes.len()
+                    )));
+                }
                 (resp, StepData::Inline(bytes))
             } else {
                 let dst_buf = pool.alloc(hop, BufClass::for_len(step as usize)?)?;
@@ -425,12 +519,49 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
             }
 
             let step_slice = step_data.as_slice();
+            if step_slice.len() != resp.bytes_read as usize {
+                return Err(ZulufsError::Codec(format!(
+                    "CraqFetchChunkRaw payload len {} != bytes_read {}",
+                    step_slice.len(),
+                    resp.bytes_read
+                )));
+            }
+            let logical_len = resp.logical_byte_len;
+            if logical_len as usize > CHUNK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "CraqFetchChunkRaw logical_byte_len {logical_len} exceeds 64 MiB chunk boundary"
+                )));
+            }
+            if logical_len as usize > hard_cap {
+                return Err(cap_err(format!(
+                    "CraqFetchChunkRaw logical_byte_len {logical_len} exceeds cap {hard_cap} for {chunk_id:?}"
+                )));
+            }
+            let step_end = (cur_off as usize)
+                .checked_add(step_slice.len())
+                .ok_or_else(|| {
+                    ZulufsError::InvalidArgument("CraqFetchChunkRaw offset overflow".into())
+                })?;
+            if step_end > CHUNK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(format!(
+                    "CraqFetchChunkRaw step end {step_end} exceeds 64 MiB chunk boundary"
+                )));
+            }
+            if step_end > hard_cap {
+                return Err(cap_err(format!(
+                    "CraqFetchChunkRaw step end {step_end} exceeds cap {hard_cap} for {chunk_id:?}"
+                )));
+            }
+            if out.len().saturating_add(step_slice.len()) > hard_cap {
+                return Err(cap_err(format!(
+                    "CraqFetchChunkRaw buffered length exceeds cap {hard_cap} for {chunk_id:?}"
+                )));
+            }
             if !step_slice.is_empty() {
                 let local_cs = wire_to_local_checksums(&resp.checksums, cur_off, step_slice)?;
                 local_cs.verify(cur_off, step_slice)?;
             }
 
-            let logical_len = resp.logical_byte_len;
             let bytes_read = resp.bytes_read;
             let next_off = cur_off.saturating_add(bytes_read);
             let done_after_step = bytes_read == 0
@@ -511,6 +642,8 @@ pub(crate) async fn fetch_chunk_raw_pinned_from_peer(
         "concurrent chunk mutation prevented consistent multi-step CraqFetchChunkRaw snapshot"
             .into(),
     ))
+    })
+    .await
 }
 
 /// Fetches raw chunk bytes from a peer (`CraqFetchChunkRaw = 0x050E`), delegating to the
@@ -528,7 +661,7 @@ pub async fn fetch_chunk_raw_from_peer(
     requested_len: u32,
     min_valid_truncate_seq: u32,
 ) -> Result<(CraqFetchChunkRawResp, Bytes)> {
-    let (meta, pinned) = fetch_chunk_raw_pinned_from_peer(
+    fetch_chunk_raw_from_peer_bounded(
         transport,
         pool,
         hop,
@@ -539,6 +672,42 @@ pub async fn fetch_chunk_raw_from_peer(
         start_offset,
         requested_len,
         min_valid_truncate_seq,
+        CHUNK_SIZE_BYTES,
+        false,
+    )
+    .await
+}
+
+/// Bounded variant of [`fetch_chunk_raw_from_peer`] rejecting oversized `logical_byte_len` or
+/// buffered lengths before allocation/appending.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_chunk_raw_from_peer_bounded(
+    transport: &Arc<DualModeTransport>,
+    pool: &zulufs_io::AlignedBufferPool,
+    hop: HopChannel,
+    peer_ep: &EndpointAddr,
+    chain_id: ChainId,
+    chain_epoch: ChainEpoch,
+    chunk_id: ChunkId,
+    start_offset: u32,
+    requested_len: u32,
+    min_valid_truncate_seq: u32,
+    max_bytes: usize,
+    quota_exceeded_on_cap: bool,
+) -> Result<(CraqFetchChunkRawResp, Bytes)> {
+    let (meta, pinned) = fetch_chunk_raw_pinned_from_peer_bounded(
+        transport,
+        pool,
+        hop,
+        peer_ep,
+        chain_id,
+        chain_epoch,
+        chunk_id,
+        start_offset,
+        requested_len,
+        min_valid_truncate_seq,
+        max_bytes,
+        quota_exceeded_on_cap,
     )
     .await?;
     Ok((meta, pinned.to_bytes()))
@@ -846,15 +1015,17 @@ impl<K: KvEngine> StorageRpcServer<K> {
         //      never stamps a version or persists a `Dirty` shadow.
         //    - If cancelled (or local KV commit fails) after stamping, reconcile the abandoned
         //      version and reseed `head_coord` before allowing subsequent writes.
-        let (cancel_next_ep, cancel_tail_ep) =
+        let (cancel_next_peer, cancel_tail_ep) =
             match self.chain_members_and_learner(chain_id, chain_epoch) {
                 Ok((members, _)) => {
-                    let next_ep = members.get(1).and_then(|&t| self.target_endpoint(t).ok());
+                    let next_peer = members
+                        .get(1)
+                        .and_then(|&t| self.target_endpoint(t).ok().map(|ep| (t, ep)));
                     let tail_ep = members
                         .last()
                         .filter(|&&t| t != self.target_id())
                         .and_then(|&t| self.target_endpoint(t).ok());
-                    (next_ep, tail_ep)
+                    (next_peer, tail_ep)
                 }
                 Err(_) => (None, None),
             };
@@ -900,7 +1071,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             target: Arc::clone(self.target()),
             head_coord: Arc::clone(self.head_coord()),
             peer_client: Arc::clone(self.peer_client()),
-            next_ep: cancel_next_ep.clone(),
+            peer_signer: self.storage_peer_auth_snapshot().1,
+            next_peer: cancel_next_peer.clone(),
             tail_ep: cancel_tail_ep.clone(),
             chain_id,
             chain_epoch,
@@ -922,8 +1094,9 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     HeadStampGateState::Pending | HeadStampGateState::Cancelled => None,
                 };
                 if let Some(abandoned_ver) = stamped_ver {
-                    if let Some(ref next_ep) = cancel_next_ep {
+                    if let Some((next_tid, ref next_ep)) = cancel_next_peer {
                         self.rollback_whole_chain_from_head(
+                            next_tid,
                             next_ep,
                             chain_id,
                             chain_epoch,
@@ -956,9 +1129,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 self.validate_head_write(chain_id, chain_epoch)?;
                 let next_ep = self.target_endpoint(next_tid)?;
                 let wire_cs = local_to_wire_checksums(&checksums);
+                let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
                 let fwd_hdr = WireFrameHeader::new(
                     RpcOpCode::CraqForwardWrite as u16,
-                    0,
+                    auth_flag,
                     0,
                     chain_epoch,
                     assigned_version,
@@ -967,63 +1141,72 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 )
                 .with_chain_scope(chain_id, chain_epoch, false);
                 let resp_bytes = match send_craq_pinned_rpc(
-                    self.peer_client(),
-                    self.target().pool(),
-                    HopChannel::ClientHop1,
-                    &next_ep,
-                    fwd_hdr,
-                    &data,
-                    |inline_data, rma_window| {
-                        let fwd_req = CraqForwardWriteReq {
-                            chain_id,
-                            chain_epoch,
-                            chunk_id,
-                            assigned_version,
-                            prev_chunk_version,
-                            offset,
-                            len: data.len() as u32,
-                            subblock_mask: sb_mask,
-                            truncate_seq,
-                            min_valid_truncate_seq,
-                            checksums: wire_cs.clone(),
-                            is_tiny_v1,
-                            commit_immediately,
-                            inline_data,
-                            rma_window,
-                        };
-                        zulufs_common::encode_compact_bytes(&fwd_req)
-                    },
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    Err(
-                        e @ ZulufsError::NoSpaceSoftWatermark { .. }
-                        | e @ ZulufsError::NoSpaceHard { .. }
-                        | e @ ZulufsError::StaleTruncateSeq { .. }
-                        | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
-                        | e @ ZulufsError::InvalidArgument(_),
-                    ) => {
-                        self.rollback_whole_chain_from_head(
-                            &next_ep,
-                            chain_id,
-                            chain_epoch,
-                            chunk_id,
-                            min_valid_truncate_seq,
-                            lock_guard.take(),
-                            assigned_version,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                };
+                self.peer_client(),
+                self.target().pool(),
+                HopChannel::ClientHop1,
+                &next_ep,
+                fwd_hdr,
+                &data,
+                |inline_data, rma_window| {
+                    let fwd_req = CraqForwardWriteReq {
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        assigned_version,
+                        prev_chunk_version,
+                        offset,
+                        len: data.len() as u32,
+                        subblock_mask: sb_mask,
+                        truncate_seq,
+                        min_valid_truncate_seq,
+                        checksums: wire_cs.clone(),
+                        is_tiny_v1,
+                        commit_immediately,
+                        inline_data,
+                        rma_window,
+                    };
+                    let inner = zulufs_common::encode_compact_bytes(&fwd_req)?;
+                    Ok(crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        next_tid,
+                        RpcOpCode::CraqForwardWrite as u16,
+                        fwd_hdr.auth_context(),
+                        &inner,
+                    ))
+                },
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(
+                    e @ ZulufsError::NoSpaceSoftWatermark { .. }
+                    | e @ ZulufsError::NoSpaceHard { .. }
+                    | e @ ZulufsError::StaleTruncateSeq { .. }
+                    | e @ ZulufsError::ChunkRedirectedRefreshMeta { .. }
+                    | e @ ZulufsError::InvalidArgument(_),
+                ) => {
+                    self.rollback_whole_chain_from_head(
+                        next_tid,
+                        &next_ep,
+                        chain_id,
+                        chain_epoch,
+                        chunk_id,
+                        min_valid_truncate_seq,
+                        lock_guard.take(),
+                        assigned_version,
+                    )
+                    .await;
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
                 let fwd_resp: CraqForwardWriteResp = zulufs_common::decode_compact(&resp_bytes)?;
 
                 if commit_immediately && !fwd_resp.committed {
                     // Downstream Tail timed out or was rolled back by a sibling failure: drive
                     // authoritative Tail-ceiling rollback across Tail -> Mid -> Head (`B-P0-1`)!
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         chain_id,
                         chain_epoch,
@@ -1147,10 +1330,14 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardWriteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(sender, &members, tail_learner, my_tid, "CraqForwardWrite")?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let recv_hop = if tail_learner == Some(my_tid) {
             HopChannel::AdminBg
         } else if members.last() == Some(&my_tid) {
@@ -1635,9 +1822,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
         let next_tid = members[pos + 1];
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let next_ep = self.target_endpoint(next_tid)?;
+        let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
         let fwd_hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
-            0,
+            auth_flag,
             0,
             req.chain_epoch,
             req.assigned_version,
@@ -1656,7 +1844,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 let mut next_req = req.clone();
                 next_req.inline_data = inline_data;
                 next_req.rma_window = rma_window;
-                zulufs_common::encode_compact_bytes(&next_req)
+                let inner = zulufs_common::encode_compact_bytes(&next_req)?;
+                Ok(
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        next_tid,
+                        RpcOpCode::CraqForwardWrite as u16,
+                        fwd_hdr.auth_context(),
+                        &inner,
+                    ),
+                )
             },
         )
         .await
@@ -1741,9 +1938,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return;
         };
         let wire_cs = local_to_wire_checksums(checksums);
+        let (auth_flag, peer_signer_snap) = self.storage_peer_auth_snapshot();
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardWrite as u16,
-            0,
+            auth_flag,
             0,
             chain_epoch,
             assigned_version,
@@ -1776,7 +1974,16 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     inline_data,
                     rma_window,
                 };
-                zulufs_common::encode_compact_bytes(&fwd)
+                let inner = zulufs_common::encode_compact_bytes(&fwd)?;
+                Ok(
+                    crate::rpc_server::StorageRpcServer::<K>::seal_storage_peer_bytes_with_seed(
+                        peer_signer_snap.as_ref(),
+                        learner_tid,
+                        RpcOpCode::CraqForwardWrite as u16,
+                        hdr.auth_context(),
+                        &inner,
+                    ),
+                )
             },
         );
         match tokio::time::timeout(TAIL_LEARNER_CB_TIMEOUT, fut).await {
@@ -1832,7 +2039,8 @@ struct HeadLocalWriteCancelGuard<K: KvEngine> {
     target: Arc<StorageTarget<K>>,
     head_coord: Arc<ChunkHeadCoordinator>,
     peer_client: Arc<DualModeTransport>,
-    next_ep: Option<EndpointAddr>,
+    peer_signer: Option<(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_peer: Option<(TargetId, EndpointAddr)>,
     tail_ep: Option<EndpointAddr>,
     chain_id: ChainId,
     chain_epoch: ChainEpoch,
@@ -1869,7 +2077,8 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
         let target = Arc::clone(&self.target);
         let head_coord = Arc::clone(&self.head_coord);
         let peer_client = Arc::clone(&self.peer_client);
-        let next_ep = self.next_ep.take();
+        let peer_signer = self.peer_signer.take();
+        let next_peer = self.next_peer.take();
         let tail_ep = self.tail_ep.take();
         let chain_id = self.chain_id;
         let chain_epoch = self.chain_epoch;
@@ -1877,11 +2086,13 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
         let min_valid_truncate_seq = self.min_valid_truncate_seq;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Some(ref next_ep) = next_ep {
+                if let Some((next_tid, ref next_ep)) = next_peer {
                     reconcile_head_with_downstream(
                         &target,
                         &head_coord,
                         &peer_client,
+                        peer_signer.as_ref(),
+                        next_tid,
                         next_ep,
                         tail_ep.as_ref(),
                         chain_id,
@@ -1909,8 +2120,11 @@ impl<K: KvEngine> Drop for HeadLocalWriteCancelGuard<K> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_chain_rollback_uncommitted_with_client(
     peer_client: &Arc<DualModeTransport>,
+    peer_signer: Option<&(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_tid: TargetId,
     next_ep: &EndpointAddr,
     chain_id: ChainId,
     chain_epoch: ChainEpoch,
@@ -1925,7 +2139,7 @@ async fn send_chain_rollback_uncommitted_with_client(
         clean_subblock_mask: 0,
         rollback_uncommitted_above: true,
     };
-    let hdr = WireFrameHeader::new(
+    let mut hdr = WireFrameHeader::new(
         RpcOpCode::CraqCommitClean as u16,
         0,
         0,
@@ -1935,7 +2149,21 @@ async fn send_chain_rollback_uncommitted_with_client(
         0,
     )
     .with_chain_scope(chain_id, chain_epoch, false);
-    let payload = Bytes::from(zulufs_common::encode_compact(&req)?);
+    let inner = zulufs_common::encode_compact(&req)?;
+    let payload = if let Some((sender_tid, seed)) = peer_signer {
+        hdr.flags |= zulufs_common::WIRE_FLAG_HAS_AUTH_ENVELOPE;
+        Bytes::from(zulufs_common::seal_storage_peer_payload(
+            StoragePeerSender::Target(*sender_tid),
+            seed.as_bytes(),
+            next_tid,
+            hdr.op_code,
+            hdr.auth_context(),
+            zulufs_common::current_wall_ms(),
+            &inner,
+        ))
+    } else {
+        Bytes::from(inner)
+    };
     let raw = peer_client.call_rpc(next_ep, hdr, payload).await?;
     let resp: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
     Ok(resp.committed_version)
@@ -1977,6 +2205,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
     target: &StorageTarget<K>,
     head_coord: &ChunkHeadCoordinator,
     peer_client: &Arc<DualModeTransport>,
+    peer_signer: Option<&(TargetId, crate::rpc_server::ZeroizingKey)>,
+    next_tid: TargetId,
     next_ep: &EndpointAddr,
     tail_ep: Option<&EndpointAddr>,
     chain_id: ChainId,
@@ -1995,6 +2225,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
             );
             let _ = send_chain_rollback_uncommitted_with_client(
                 peer_client,
+                peer_signer,
+                next_tid,
                 next_ep,
                 chain_id,
                 chain_epoch,
@@ -2012,6 +2244,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
             );
             let _ = send_chain_rollback_uncommitted_with_client(
                 peer_client,
+                peer_signer,
+                next_tid,
                 next_ep,
                 chain_id,
                 chain_epoch,
@@ -2030,6 +2264,8 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
     };
     match send_chain_rollback_uncommitted_with_client(
         peer_client,
+        peer_signer,
+        next_tid,
         next_ep,
         chain_id,
         chain_epoch,
@@ -2138,16 +2374,21 @@ async fn reconcile_head_with_downstream<K: KvEngine>(
 }
 
 impl<K: KvEngine> StorageRpcServer<K> {
+    #[allow(clippy::too_many_arguments)]
     async fn send_chain_rollback_uncommitted(
         &self,
+        next_tid: TargetId,
         next_ep: &EndpointAddr,
         chain_id: ChainId,
         chain_epoch: ChainEpoch,
         chunk_id: ChunkId,
         committed_ceiling: ChunkVersion,
     ) -> Result<ChunkVersion> {
+        let peer_signer = self.storage_peer_auth_snapshot().1;
         send_chain_rollback_uncommitted_with_client(
             self.peer_client(),
+            peer_signer.as_ref(),
+            next_tid,
             next_ep,
             chain_id,
             chain_epoch,
@@ -2189,6 +2430,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
     #[allow(clippy::too_many_arguments)]
     async fn rollback_whole_chain_from_head(
         &self,
+        next_tid: TargetId,
         next_ep: &EndpointAddr,
         chain_id: ChainId,
         chain_epoch: ChainEpoch,
@@ -2207,10 +2449,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .filter(|&tid| tid != self.target_id())
             })
             .and_then(|tail_tid| self.target_endpoint(tail_tid).ok());
+        let peer_signer = self.storage_peer_auth_snapshot().1;
         reconcile_head_with_downstream(
             self.target(),
             self.head_coord(),
             self.peer_client(),
+            peer_signer.as_ref(),
+            next_tid,
             next_ep,
             tail_ep.as_ref(),
             chain_id,
@@ -2227,7 +2472,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
     /// Handles explicit `CraqCommitClean` (`0x0509`), including `Tail`-authoritative whole-chain
     /// uncommitted-shadow rollback (`req.rollback_uncommitted_above == true`, `B-P0-1`) forwarded
     /// `Mid -> Tail` with commit-then-rollback reconciliation on the return path!
-    pub(crate) async fn handle_craq_commit_clean(&self, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn handle_craq_commit_clean(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqCommitCleanReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, tail_learner) =
@@ -2238,11 +2489,21 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 actual: req.chain_epoch,
             },
         )?;
+        if let Some(s) = sender {
+            let ok = pos > 0 && s == StoragePeerSender::Target(members[pos - 1]);
+            if !ok {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "CraqCommitClean rejected unauthorized sender {s:?} (expected immediate upstream)"
+                )));
+            }
+        }
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let committed_version = if req.rollback_uncommitted_above {
             if let Some(&next_tid) = members.get(pos + 1) {
                 let next_ep = self.target_endpoint(next_tid)?;
                 let tail_committed = self
                     .send_chain_rollback_uncommitted(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -2357,7 +2618,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 0,
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
-            let raw = self.peer_client().call_rpc(&next_ep, hdr, payload).await?;
+            let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
+            let raw = self
+                .peer_client()
+                .call_rpc(&next_ep, hdr, sealed_payload)
+                .await?;
             let downstream: CraqCommitCleanResp = zulufs_common::decode_compact(&raw)?;
             let target_ver = if downstream.committed_version != ChunkVersion::ZERO {
                 downstream.committed_version
@@ -2456,6 +2721,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 && let Ok(next_ep) = self.target_endpoint(next_tid)
             {
                 self.rollback_whole_chain_from_head(
+                    next_tid,
                     &next_ep,
                     req.chain_id,
                     req.chain_epoch,
@@ -2577,13 +2843,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 0,
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
+            let inner = Bytes::from(zulufs_common::encode_compact(&fwd)?);
+            let (hdr, fwd_payload) = self.seal_storage_peer_frame(next_tid, hdr, inner);
             let raw = match self
                 .peer_client()
-                .call_rpc(
-                    &next_ep,
-                    hdr,
-                    Bytes::from(zulufs_common::encode_compact(&fwd)?),
-                )
+                .call_rpc(&next_ep, hdr, fwd_payload)
                 .await
             {
                 Ok(b) => b,
@@ -2596,6 +2860,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     | e @ ZulufsError::ChunkNotFound(_),
                 ) => {
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -2720,11 +2985,25 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
-    pub(crate) async fn handle_craq_forward_truncate(&self, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn handle_craq_forward_truncate(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardTruncateReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(
+            sender,
+            &members,
+            tail_learner,
+            my_tid,
+            "CraqForwardTruncate",
+        )?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
@@ -2923,7 +3202,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
-        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let next_tid = members[pos + 1];
+        let next_ep = self.target_endpoint(next_tid)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardTruncate as u16,
             0,
@@ -2934,7 +3214,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let raw = match self.peer_client().call_rpc(&next_ep, hdr, payload).await {
+        let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
+        let raw = match self
+            .peer_client()
+            .call_rpc(&next_ep, hdr, sealed_payload)
+            .await
+        {
             Ok(b) => b,
             Err(
                 e @ ZulufsError::NoSpaceSoftWatermark { .. }
@@ -2999,11 +3284,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        let (hdr, sealed_payload) =
+            self.seal_storage_peer_frame(learner_tid, hdr, Bytes::from(payload));
         if !matches!(
             tokio::time::timeout(
                 TAIL_LEARNER_CB_TIMEOUT,
                 self.peer_client()
-                    .call_rpc(&learner_ep, hdr, Bytes::from(payload)),
+                    .call_rpc(&learner_ep, hdr, sealed_payload),
             )
             .await,
             Ok(Ok(_))
@@ -3065,6 +3352,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 && let Ok(next_ep) = self.target_endpoint(next_tid)
             {
                 self.rollback_whole_chain_from_head(
+                    next_tid,
                     &next_ep,
                     req.chain_id,
                     req.chain_epoch,
@@ -3173,13 +3461,11 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 0,
             )
             .with_chain_scope(req.chain_id, req.chain_epoch, false);
+            let inner = Bytes::from(zulufs_common::encode_compact(&fwd)?);
+            let (hdr, fwd_payload) = self.seal_storage_peer_frame(next_tid, hdr, inner);
             let raw = match self
                 .peer_client()
-                .call_rpc(
-                    &next_ep,
-                    hdr,
-                    Bytes::from(zulufs_common::encode_compact(&fwd)?),
-                )
+                .call_rpc(&next_ep, hdr, fwd_payload)
                 .await
             {
                 Ok(b) => b,
@@ -3192,6 +3478,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     | e @ ZulufsError::ChunkNotFound(_),
                 ) => {
                     self.rollback_whole_chain_from_head(
+                        next_tid,
                         &next_ep,
                         req.chain_id,
                         req.chain_epoch,
@@ -3324,11 +3611,25 @@ impl<K: KvEngine> StorageRpcServer<K> {
         }
     }
 
-    pub(crate) async fn handle_craq_forward_delete(&self, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn handle_craq_forward_delete(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqForwardDeleteReq = zulufs_common::decode_compact(&payload)?;
         let (members, tail_learner) =
             self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
         let my_tid = self.target_id();
+        authorize_upstream_craq_sender(
+            sender,
+            &members,
+            tail_learner,
+            my_tid,
+            "CraqForwardDelete",
+        )?;
+        self.commit_peer_auth_nonce(pending_nonce)?;
 
         if tail_learner == Some(my_tid) {
             self.validate_member_or_learner(req.chain_id, req.chain_epoch)?;
@@ -3450,7 +3751,8 @@ impl<K: KvEngine> StorageRpcServer<K> {
             return Ok(Bytes::from(zulufs_common::encode_compact(&resp)?));
         }
 
-        let next_ep = self.target_endpoint(members[pos + 1])?;
+        let next_tid = members[pos + 1];
+        let next_ep = self.target_endpoint(next_tid)?;
         let hdr = WireFrameHeader::new(
             RpcOpCode::CraqForwardDelete as u16,
             0,
@@ -3461,7 +3763,12 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
-        let raw = match self.peer_client().call_rpc(&next_ep, hdr, payload).await {
+        let (hdr, sealed_payload) = self.seal_storage_peer_frame(next_tid, hdr, payload);
+        let raw = match self
+            .peer_client()
+            .call_rpc(&next_ep, hdr, sealed_payload)
+            .await
+        {
             Ok(b) => b,
             Err(
                 e @ ZulufsError::NoSpaceSoftWatermark { .. }
@@ -3526,11 +3833,13 @@ impl<K: KvEngine> StorageRpcServer<K> {
             0,
         )
         .with_chain_scope(req.chain_id, req.chain_epoch, false);
+        let (hdr, sealed_payload) =
+            self.seal_storage_peer_frame(learner_tid, hdr, Bytes::from(payload));
         if !matches!(
             tokio::time::timeout(
                 TAIL_LEARNER_CB_TIMEOUT,
                 self.peer_client()
-                    .call_rpc(&learner_ep, hdr, Bytes::from(payload)),
+                    .call_rpc(&learner_ep, hdr, sealed_payload),
             )
             .await,
             Ok(Ok(_))
@@ -3555,156 +3864,122 @@ impl<K: KvEngine> StorageRpcServer<K> {
         ctx: &RpcContext,
         payload: Bytes,
     ) -> Result<Bytes> {
-        let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&payload)?;
-        self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
-
-        // Fetch and verify patch bytes directly into a pinned pool buffer (`P1-3`) BEFORE acquiring
-        // the chunk lock.
-        let patch_pinned = receive_craq_payload_pinned(
-            ctx,
-            self.target().pool(),
-            HopChannel::ClientHop1,
-            req.patch_len,
-            &req.inline_data,
-            req.rma_window,
-        )
-        .await?;
-        let patch_bytes = patch_pinned.as_slice();
-        let patch_cs = wire_to_local_checksums(&req.checksums, req.patch_offset, patch_bytes)?;
-        patch_cs.verify(req.patch_offset, patch_bytes)?;
-
-        // B-P1-1: Ensure `new_chain` completed its Epoch splice unconditionally (including
-        // single-member degraded chains) BEFORE checking destination CAS!
-        ensure_chain_spliced(self, req.new_chain_id, req.new_chain_epoch).await?;
-
-        // Serialize hydration per `(new_chain_id, chunk_id)` on `u32::MAX` across the FULL
-        // replication (`R3 P0-3`, `P0-5`).
-        let _lock = self
-            .head_coord()
-            .lock_subblocks(req.new_chain_id, req.chunk_id, u32::MAX)
-            .await;
-
-        // R3 P0-3 / B-P1-1: If destination chunk ALREADY exists locally with valid `truncate_seq`
-        // and non-zero `committed_version`:
-        // - If a self-pointing in-progress hydration marker (`rhnt == new_chain_id`) is present,
-        //   the previous multi-hop `CraqHydrateRedirect` crashed/failed mid-way -> clean up the
-        //   torn partial chunk while holding `_lock` and proceed cleanly with fresh hydration!
-        // - Otherwise a prior hydration finished cleanly -> refuse with `ChunkRedirectedRefreshMeta`!
-        let in_progress_self_hint = self
-            .target()
-            .meta_store()
-            .get_redirect_hint(&**self.target().kv(), req.new_chain_id, req.chunk_id)
-            .await?
-            == Some(req.new_chain_id);
-        if let Some(existing) = self
-            .target()
-            .meta_store()
-            .get_chunk_meta(&**self.target().kv(), req.new_chain_id, req.chunk_id)
-            .await?
-            && existing.truncate_seq >= req.min_valid_truncate_seq
-            && existing.committed_version != ChunkVersion::ZERO
-        {
-            if in_progress_self_hint {
-                let del_req = StorageDeleteChunkReq {
-                    chain_id: req.new_chain_id,
-                    chain_epoch: req.new_chain_epoch,
-                    chunk_id: req.chunk_id,
-                    cutoff_truncate_seq: None,
-                };
-                self.replicate_delete_as_head_inner(&del_req, true).await?;
-                self.target()
-                    .meta_store()
-                    .delete_redirect_hint_direct(
-                        &**self.target().kv(),
-                        req.new_chain_id,
-                        req.chunk_id,
-                        self.target().config().sync_wal,
-                    )
-                    .await?;
-            } else {
-                return Err(ZulufsError::ChunkRedirectedRefreshMeta {
-                    chunk_id: req.chunk_id,
-                    new_chain_id: Some(req.new_chain_id),
-                });
+        Box::pin(async move {
+            let (cap, inner) = self.peel_write_cap(ctx, payload)?;
+            let req: CraqHydrateRedirectReq = zulufs_common::decode_compact(&inner)?;
+            let patch_end_u32 = req
+                .patch_offset
+                .checked_add(req.patch_len)
+                .ok_or_else(|| ZulufsError::InvalidArgument("hydrate patch overflow".into()))?;
+            if patch_end_u32 as usize > CHUNK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(
+                    "hydrate patch exceeds 64 MiB chunk boundary".into(),
+                ));
             }
-        }
-
-        // Pull existing committed bytes from `old_head_endpoint` (`ChunkNotFound` => empty chunk).
-        let old_ep = EndpointAddr::from(req.old_head_endpoint.as_str());
-        let old_bytes = match fetch_chunk_raw_from_peer(
-            self.peer_client(),
-            self.target().pool(),
-            HopChannel::AdminBg,
-            &old_ep,
-            req.old_chain_id,
-            req.old_chain_epoch,
-            req.chunk_id,
-            0,
-            u32::MAX,
-            req.min_valid_truncate_seq,
-        )
-        .await
-        {
-            Ok((_meta, bytes)) => bytes.to_vec(),
-            Err(ZulufsError::ChunkNotFound(_)) => Vec::new(),
-            Err(e) => return Err(e),
-        };
-
-        let patch_end = (req.patch_offset as usize)
-            .checked_add(patch_bytes.len())
-            .ok_or_else(|| ZulufsError::InvalidArgument("hydrate patch overflow".into()))?;
-        if patch_end > CHUNK_SIZE_BYTES {
-            return Err(ZulufsError::InvalidArgument(
-                "hydrate patch exceeds 64 MiB chunk boundary".into(),
-            ));
-        }
-
-        let final_len = old_bytes.len().max(patch_end);
-        let mut merged = vec![0u8; final_len];
-        merged[..old_bytes.len()].copy_from_slice(&old_bytes);
-        merged[req.patch_offset as usize..patch_end].copy_from_slice(patch_bytes);
-
-        let merged_bytes = Bytes::from(merged);
-        let full_cs = WriteChecksums::compute(0, &merged_bytes);
-        let needs_multihop_marker = merged_bytes.len() > SUBBLOCK_SIZE_BYTES;
-        if needs_multihop_marker {
-            self.target()
-                .meta_store()
-                .put_redirect_hint_direct(
-                    &**self.target().kv(),
-                    req.new_chain_id,
-                    req.chunk_id,
-                    req.new_chain_id,
-                    self.target().config().sync_wal,
-                )
-                .await?;
-        }
-        let synth_req = StorageWriteChunkReq {
-            chain_id: req.new_chain_id,
-            chain_epoch: req.new_chain_epoch,
-            chunk_id: req.chunk_id,
-            offset: 0,
-            len: merged_bytes.len() as u32,
-            truncate_seq: req.truncate_seq,
-            min_valid_truncate_seq: req.min_valid_truncate_seq,
-            commit_immediately: true,
-            stream_id: 0,
-            stream_base_offset: None,
-            checksums: local_to_wire_checksums(&full_cs),
-            inline_data: None,
-            rma_window: None,
-        };
-        let wresp = match self
-            .replicate_write_as_head_inner(
-                &synth_req,
-                PinnedWriteBuf::Bytes(merged_bytes),
-                full_cs,
+            let _revoke_gate_guard = self.write_cap_revoke_gate.read().await;
+            self.enforce_write_cap(
+                cap.as_ref(),
+                req.new_chain_id,
+                req.chunk_id,
                 true,
+                req.truncate_seq,
+                patch_end_u32,
+            )?;
+            self.validate_head_write(req.new_chain_id, req.new_chain_epoch)?;
+            if req.old_chain_id == req.new_chain_id {
+                return Err(ZulufsError::InvalidArgument(
+                    "hydrate redirect old_chain_id must differ from new_chain_id".into(),
+                ));
+            }
+            let old_endpoint_allowed = |ct: &zulufs_common::ChainTable| -> bool {
+                ct.chains.get(&req.old_chain_id).is_some_and(|entry| {
+                    entry.members.iter().any(|tid| {
+                        ct.targets.get(tid).is_some_and(|info| {
+                            info.state != zulufs_common::TargetState::EvictedRebuilding
+                                && info.endpoint == req.old_head_endpoint
+                        })
+                    })
+                })
+            };
+            if !old_endpoint_allowed(&self.chain_table_snapshot()) {
+                if self.has_meta_endpoints() {
+                    let _ = self.refresh_chain_table().await;
+                }
+                if !old_endpoint_allowed(&self.chain_table_snapshot()) {
+                    return Err(ZulufsError::PermissionDenied(format!(
+                        "hydrate redirect old_head_endpoint {:?} is not an active member of {:?}",
+                        req.old_head_endpoint, req.old_chain_id
+                    )));
+                }
+            }
+            let chunk_start = u64::from(req.chunk_id.chunk_index)
+                .checked_mul(CHUNK_SIZE_BYTES as u64)
+                .ok_or_else(|| {
+                    ZulufsError::InvalidArgument("chunk_index * CHUNK_SIZE_BYTES overflow".into())
+                })?;
+            let max_old_bytes = match cap.as_ref() {
+                Some(c) => c
+                    .paid_byte_limit
+                    .saturating_sub(chunk_start)
+                    .min(CHUNK_SIZE_BYTES as u64) as usize,
+                None => CHUNK_SIZE_BYTES,
+            };
+            let is_finite_cap = cap.as_ref().is_some_and(|c| !c.is_unlimited());
+
+            // Fetch and verify patch bytes directly into a pinned pool buffer (`P1-3`) BEFORE acquiring
+            // the chunk lock.
+            let patch_pinned = receive_craq_payload_pinned(
+                ctx,
+                self.target().pool(),
+                HopChannel::ClientHop1,
+                req.patch_len,
+                &req.inline_data,
+                req.rma_window,
             )
-            .await
-        {
-            Ok(r) => {
-                if needs_multihop_marker {
+            .await?;
+            let patch_bytes = patch_pinned.as_slice();
+            let patch_cs = wire_to_local_checksums(&req.checksums, req.patch_offset, patch_bytes)?;
+            patch_cs.verify(req.patch_offset, patch_bytes)?;
+
+            // B-P1-1: Ensure `new_chain` completed its Epoch splice unconditionally (including
+            // single-member degraded chains) BEFORE checking destination CAS!
+            ensure_chain_spliced(self, req.new_chain_id, req.new_chain_epoch).await?;
+
+            // Serialize hydration per `(new_chain_id, chunk_id)` on `u32::MAX` across the FULL
+            // replication (`R3 P0-3`, `P0-5`).
+            let _lock = self
+                .head_coord()
+                .lock_subblocks(req.new_chain_id, req.chunk_id, u32::MAX)
+                .await;
+
+            // R3 P0-3 / B-P1-1: If destination chunk ALREADY exists locally with valid `truncate_seq`
+            // and non-zero `committed_version`:
+            // - If a self-pointing in-progress hydration marker (`rhnt == new_chain_id`) is present,
+            //   the previous multi-hop `CraqHydrateRedirect` crashed/failed mid-way -> clean up the
+            //   torn partial chunk while holding `_lock` and proceed cleanly with fresh hydration!
+            // - Otherwise a prior hydration finished cleanly -> refuse with `ChunkRedirectedRefreshMeta`!
+            let in_progress_self_hint = self
+                .target()
+                .meta_store()
+                .get_redirect_hint(&**self.target().kv(), req.new_chain_id, req.chunk_id)
+                .await?
+                == Some(req.new_chain_id);
+            if let Some(existing) = self
+                .target()
+                .meta_store()
+                .get_chunk_meta(&**self.target().kv(), req.new_chain_id, req.chunk_id)
+                .await?
+                && existing.truncate_seq >= req.min_valid_truncate_seq
+                && existing.committed_version != ChunkVersion::ZERO
+            {
+                if in_progress_self_hint {
+                    let del_req = StorageDeleteChunkReq {
+                        chain_id: req.new_chain_id,
+                        chain_epoch: req.new_chain_epoch,
+                        chunk_id: req.chunk_id,
+                        cutoff_truncate_seq: None,
+                    };
+                    self.replicate_delete_as_head_inner(&del_req, true).await?;
                     self.target()
                         .meta_store()
                         .delete_redirect_hint_direct(
@@ -3714,48 +3989,153 @@ impl<K: KvEngine> StorageRpcServer<K> {
                             self.target().config().sync_wal,
                         )
                         .await?;
+                } else {
+                    return Err(ZulufsError::ChunkRedirectedRefreshMeta {
+                        chunk_id: req.chunk_id,
+                        new_chain_id: Some(req.new_chain_id),
+                    });
                 }
-                r
             }
-            Err(err) => {
-                // B-P0-1 / B-P1-1: Multi-hop hydration failed mid-way: while STILL holding
-                // `u32::MAX` lock on `(new_chain_id, chunk_id)`, clean up any partially committed
-                // hops; if cleanup fails (e.g. crash/transport drop), keep `rhnt == new_chain_id`
-                // on disk so the next retry cleanly deletes the torn partial chunk!
-                let del_req = StorageDeleteChunkReq {
-                    chain_id: req.new_chain_id,
-                    chain_epoch: req.new_chain_epoch,
-                    chunk_id: req.chunk_id,
-                    cutoff_truncate_seq: None,
-                };
-                if self
-                    .replicate_delete_as_head_inner(&del_req, true)
-                    .await
-                    .is_ok()
-                    && needs_multihop_marker
-                {
-                    let _ = self
-                        .target()
-                        .meta_store()
-                        .delete_redirect_hint_direct(
-                            &**self.target().kv(),
-                            req.new_chain_id,
-                            req.chunk_id,
-                            self.target().config().sync_wal,
-                        )
-                        .await;
+
+            // Pull existing committed bytes from `old_head_endpoint` (`ChunkNotFound` => empty chunk).
+            let old_ep = EndpointAddr::from(req.old_head_endpoint.as_str());
+            let old_bytes = match fetch_chunk_raw_from_peer_bounded(
+                self.peer_client(),
+                self.target().pool(),
+                HopChannel::AdminBg,
+                &old_ep,
+                req.old_chain_id,
+                req.old_chain_epoch,
+                req.chunk_id,
+                0,
+                u32::MAX,
+                req.min_valid_truncate_seq,
+                max_old_bytes,
+                is_finite_cap,
+            )
+            .await
+            {
+                Ok((_meta, bytes)) => bytes.to_vec(),
+                Err(ZulufsError::ChunkNotFound(_)) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+
+            let patch_end = (req.patch_offset as usize)
+                .checked_add(patch_bytes.len())
+                .ok_or_else(|| ZulufsError::InvalidArgument("hydrate patch overflow".into()))?;
+            if patch_end > CHUNK_SIZE_BYTES {
+                return Err(ZulufsError::InvalidArgument(
+                    "hydrate patch exceeds 64 MiB chunk boundary".into(),
+                ));
+            }
+
+            let final_len = old_bytes.len().max(patch_end);
+            self.enforce_write_cap(
+                cap.as_ref(),
+                req.new_chain_id,
+                req.chunk_id,
+                true,
+                req.truncate_seq,
+                final_len as u32,
+            )?;
+            let mut merged = vec![0u8; final_len];
+            merged[..old_bytes.len()].copy_from_slice(&old_bytes);
+            merged[req.patch_offset as usize..patch_end].copy_from_slice(patch_bytes);
+
+            let merged_bytes = Bytes::from(merged);
+            let full_cs = WriteChecksums::compute(0, &merged_bytes);
+            let needs_multihop_marker = merged_bytes.len() > SUBBLOCK_SIZE_BYTES;
+            if needs_multihop_marker {
+                self.target()
+                    .meta_store()
+                    .put_redirect_hint_direct(
+                        &**self.target().kv(),
+                        req.new_chain_id,
+                        req.chunk_id,
+                        req.new_chain_id,
+                        self.target().config().sync_wal,
+                    )
+                    .await?;
+            }
+            let synth_req = StorageWriteChunkReq {
+                chain_id: req.new_chain_id,
+                chain_epoch: req.new_chain_epoch,
+                chunk_id: req.chunk_id,
+                offset: 0,
+                len: merged_bytes.len() as u32,
+                truncate_seq: req.truncate_seq,
+                min_valid_truncate_seq: req.min_valid_truncate_seq,
+                commit_immediately: true,
+                stream_id: 0,
+                stream_base_offset: None,
+                checksums: local_to_wire_checksums(&full_cs),
+                inline_data: None,
+                rma_window: None,
+            };
+            let wresp = match self
+                .replicate_write_as_head_inner(
+                    &synth_req,
+                    PinnedWriteBuf::Bytes(merged_bytes),
+                    full_cs,
+                    true,
+                )
+                .await
+            {
+                Ok(r) => {
+                    if needs_multihop_marker {
+                        self.target()
+                            .meta_store()
+                            .delete_redirect_hint_direct(
+                                &**self.target().kv(),
+                                req.new_chain_id,
+                                req.chunk_id,
+                                self.target().config().sync_wal,
+                            )
+                            .await?;
+                    }
+                    r
                 }
-                return Err(err);
-            }
-        };
-        let resp = CraqHydrateRedirectResp {
-            chunk_id: wresp.chunk_id,
-            version: wresp.version,
-            tier: wresp.tier,
-            logical_byte_len: wresp.logical_byte_len,
-            committed: wresp.committed,
-        };
-        Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+                Err(err) => {
+                    // B-P0-1 / B-P1-1: Multi-hop hydration failed mid-way: while STILL holding
+                    // `u32::MAX` lock on `(new_chain_id, chunk_id)`, clean up any partially committed
+                    // hops; if cleanup fails (e.g. crash/transport drop), keep `rhnt == new_chain_id`
+                    // on disk so the next retry cleanly deletes the torn partial chunk!
+                    let del_req = StorageDeleteChunkReq {
+                        chain_id: req.new_chain_id,
+                        chain_epoch: req.new_chain_epoch,
+                        chunk_id: req.chunk_id,
+                        cutoff_truncate_seq: None,
+                    };
+                    if self
+                        .replicate_delete_as_head_inner(&del_req, true)
+                        .await
+                        .is_ok()
+                        && needs_multihop_marker
+                    {
+                        let _ = self
+                            .target()
+                            .meta_store()
+                            .delete_redirect_hint_direct(
+                                &**self.target().kv(),
+                                req.new_chain_id,
+                                req.chunk_id,
+                                self.target().config().sync_wal,
+                            )
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+            let resp = CraqHydrateRedirectResp {
+                chunk_id: wresp.chunk_id,
+                version: wresp.version,
+                tier: wresp.tier,
+                logical_byte_len: wresp.logical_byte_len,
+                committed: wresp.committed,
+            };
+            Ok(Bytes::from(zulufs_common::encode_compact(&resp)?))
+        })
+        .await
     }
 }
 

@@ -43,6 +43,8 @@ pub enum RpcOpCode {
     PlacementGetClusterStatus = 0x0224,
     PlacementEnrollTarget = 0x0225,
     PlacementVerifyRetirementFence = 0x0226,
+    PlacementGetWriteCapKey = 0x0227,
+    PlacementGetPeerAuthKey = 0x0228,
 
     // --- NamespaceGroup (`gid = s + 1`, `0x03xx`) ---
     NsMkdir = 0x0301,
@@ -94,6 +96,26 @@ pub enum RpcOpCode {
     NsSealAndAtomicRenameChecked = 0x0334,
     NsSyncDirOwnerMode = 0x0335,
     NsGetDirOwnerMode = 0x0336,
+    NsGetShardLoad = 0x0337,
+    NsPruneOutboxDedup = 0x0338,
+    NsAcquireQuotaGrant = 0x0339,
+    NsRecallQuotaGrant = 0x033A,
+    NsGetQuotaGrantStatus = 0x033B,
+    NsListQuotaTrash = 0x033C,
+    NsCloseFilePendingTrim = 0x033D,
+    NsDirRenameLock = 0x033E,
+    NsConfirmPartitionSplit = 0x033F,
+    NsProbeRenameSrcState = 0x0340,
+    NsSessionHeartbeatV2 = 0x0341,
+    NsGetInodeQuotaUsage = 0x0342,
+    NsReserveChunksV2 = 0x0343,
+    NsGetWriteCapEpoch = 0x0344,
+    NsAuthorizeChunkRedirect = 0x0345,
+    NsGetDirMetaV2 = 0x0346,
+    NsSplitDirSubrangeV2 = 0x0347,
+    NsPreShardDirV2 = 0x0348,
+    NsListTrashV2 = 0x0349,
+    NsRestoreTrashV2 = 0x034A,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -124,6 +146,7 @@ pub enum RpcOpCode {
     StorageListChunks = 0x0524,
     StorageTriggerScrub = 0x0530,
     StorageFenceChainRead = 0x0531,
+    StorageRevokeWriteCap = 0x0532,
 
     // --- RDMA QP Handshake (`0x06xx`) ---
     RdmaExchangeQp = 0x0601,
@@ -158,6 +181,8 @@ impl RpcOpCode {
             0x0224 => Some(Self::PlacementGetClusterStatus),
             0x0225 => Some(Self::PlacementEnrollTarget),
             0x0226 => Some(Self::PlacementVerifyRetirementFence),
+            0x0227 => Some(Self::PlacementGetWriteCapKey),
+            0x0228 => Some(Self::PlacementGetPeerAuthKey),
             0x0301 => Some(Self::NsMkdir),
             0x0302 => Some(Self::NsCreate),
             0x0303 => Some(Self::NsOpenFile),
@@ -207,6 +232,26 @@ impl RpcOpCode {
             0x0334 => Some(Self::NsSealAndAtomicRenameChecked),
             0x0335 => Some(Self::NsSyncDirOwnerMode),
             0x0336 => Some(Self::NsGetDirOwnerMode),
+            0x0337 => Some(Self::NsGetShardLoad),
+            0x0338 => Some(Self::NsPruneOutboxDedup),
+            0x0339 => Some(Self::NsAcquireQuotaGrant),
+            0x033A => Some(Self::NsRecallQuotaGrant),
+            0x033B => Some(Self::NsGetQuotaGrantStatus),
+            0x033C => Some(Self::NsListQuotaTrash),
+            0x033D => Some(Self::NsCloseFilePendingTrim),
+            0x033E => Some(Self::NsDirRenameLock),
+            0x033F => Some(Self::NsConfirmPartitionSplit),
+            0x0340 => Some(Self::NsProbeRenameSrcState),
+            0x0341 => Some(Self::NsSessionHeartbeatV2),
+            0x0342 => Some(Self::NsGetInodeQuotaUsage),
+            0x0343 => Some(Self::NsReserveChunksV2),
+            0x0344 => Some(Self::NsGetWriteCapEpoch),
+            0x0345 => Some(Self::NsAuthorizeChunkRedirect),
+            0x0346 => Some(Self::NsGetDirMetaV2),
+            0x0347 => Some(Self::NsSplitDirSubrangeV2),
+            0x0348 => Some(Self::NsPreShardDirV2),
+            0x0349 => Some(Self::NsListTrashV2),
+            0x034A => Some(Self::NsRestoreTrashV2),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -233,6 +278,7 @@ impl RpcOpCode {
             0x0524 => Some(Self::StorageListChunks),
             0x0530 => Some(Self::StorageTriggerScrub),
             0x0531 => Some(Self::StorageFenceChainRead),
+            0x0532 => Some(Self::StorageRevokeWriteCap),
             0x0601 => Some(Self::RdmaExchangeQp),
             0x0602 => Some(Self::RdmaVerifyPeer),
             _ => None,
@@ -562,6 +608,60 @@ pub struct DirMeta {
     pub deleting: bool,
     /// Deterministic Raft timestamp (`ms`) after which a crashed split/rmdir freeze auto-expires.
     pub freeze_lease_expires_ms: u64,
+    /// In-flight multi-page `InstallPartitionEntries` subrange `(start_hash, end_hash)` on `dest_shard`
+    /// held non-readable/non-writable/non-splittable until `ConfirmPartitionSplit`,
+    /// `UpdateDirPartitionTable`, or `AbortPartitionSplit` commits.
+    pub installing_subrange: Option<(u16, u16)>,
+    /// Deterministic Raft timestamp (`ms`) bounding disjoint staging supersession for an abandoned
+    /// `staging_partition` / `installing_subrange` (never un-fences reads/writes on timeout).
+    pub installing_expires_ms: u64,
+    /// Uncommitted multi-page destination partition header staged before `final_batch == true` so
+    /// aborted multi-page transfers never mutate active `partitions` routing prematurely.
+    pub staging_partition: Option<DirectoryPartitionRange>,
+}
+
+/// Wire-compatible V1 [`DirMeta`] layout preserved for legacy `NsGetDirMeta` (`0x0320`) and
+/// `NsSplitDirSubrange` (`0x0322`) responses during rolling upgrades (`ADR-0014`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirMetaV1 {
+    pub parent_ino: InodeId,
+    pub local_dentry_count: u64,
+    pub partitions: Vec<DirectoryPartitionRange>,
+    pub quota_root_ino: Option<InodeId>,
+    pub frozen_subrange: Option<(u16, u16)>,
+    pub deleting: bool,
+    pub freeze_lease_expires_ms: u64,
+}
+
+impl From<&DirMeta> for DirMetaV1 {
+    fn from(dm: &DirMeta) -> Self {
+        Self {
+            parent_ino: dm.parent_ino,
+            local_dentry_count: dm.local_dentry_count,
+            partitions: dm.partitions.clone(),
+            quota_root_ino: dm.quota_root_ino,
+            frozen_subrange: dm.frozen_subrange,
+            deleting: dm.deleting,
+            freeze_lease_expires_ms: dm.freeze_lease_expires_ms,
+        }
+    }
+}
+
+impl From<DirMetaV1> for DirMeta {
+    fn from(v1: DirMetaV1) -> Self {
+        Self {
+            parent_ino: v1.parent_ino,
+            local_dentry_count: v1.local_dentry_count,
+            partitions: v1.partitions,
+            quota_root_ino: v1.quota_root_ino,
+            frozen_subrange: v1.frozen_subrange,
+            deleting: v1.deleting,
+            freeze_lease_expires_ms: v1.freeze_lease_expires_ms,
+            installing_subrange: None,
+            installing_expires_ms: 0,
+            staging_partition: None,
+        }
+    }
 }
 
 impl DirMeta {
@@ -575,6 +675,9 @@ impl DirMeta {
             frozen_subrange: None,
             deleting: false,
             freeze_lease_expires_ms: 0,
+            installing_subrange: None,
+            installing_expires_ms: 0,
+            staging_partition: None,
         }
     }
 
@@ -582,6 +685,16 @@ impl DirMeta {
     pub fn max_partition_epoch(&self) -> u64 {
         self.partitions
             .iter()
+            .map(|p| p.partition_epoch)
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Returns the highest active partition epoch owned by `shard` (defaults to `1`).
+    pub fn shard_max_partition_epoch(&self, shard: HomeShardId) -> u64 {
+        self.partitions
+            .iter()
+            .filter(|p| p.owner_shard == shard)
             .map(|p| p.partition_epoch)
             .max()
             .unwrap_or(1)
@@ -1032,6 +1145,54 @@ pub struct ReserveChunksResp {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReserveChunksV2Req {
+    pub inode_id: InodeId,
+    pub target_chunk_idx: u32,
+    pub sparse: bool,
+    pub min_write_end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReserveChunksV2Resp {
+    pub alloc_map: ChunkAllocMap,
+    pub truncate_seq: u32,
+    pub size: u64,
+    pub pending_zero_offset: Option<u64>,
+    pub paid_byte_limit: Option<u64>,
+    pub write_cap: Option<crate::auth::WriteCapToken>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetWriteCapEpochReq {
+    pub shard_id: HomeShardId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetWriteCapEpochResp {
+    pub shard_cap_epoch: u64,
+    /// Unexpired per-inode `(inode_id, min_cap_gen, retention_until_ms)` revocation floors so
+    /// fresh/replacement storage targets rehydrate active lifecycle revocations on bootstrap.
+    #[serde(default)]
+    pub inode_min_cap_gens: Vec<(InodeId, u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizeChunkRedirectReq {
+    pub chunk_id: ChunkId,
+    pub old_chain_id: ChainId,
+    pub new_chain_id: ChainId,
+    pub observed_truncate_seq: u32,
+    pub min_write_end: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizeChunkRedirectResp {
+    pub write_cap: crate::auth::WriteCapToken,
+    pub paid_byte_limit: Option<u64>,
+    pub truncate_seq: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordChunkStripeOverrideReq {
     pub chunk_id: ChunkId,
     pub old_chain_id: Option<ChainId>,
@@ -1146,6 +1307,18 @@ pub struct SessionHeartbeatReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHeartbeatResp {
     pub heartbeat_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FencedInodeNotice {
+    pub inode_id: InodeId,
+    pub truncate_seq: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHeartbeatV2Resp {
+    pub heartbeat_seq: u64,
+    pub fenced_inodes: Vec<FencedInodeNotice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1784,9 +1957,16 @@ pub struct GetDirMetaReq {
     pub dir_ino: InodeId,
 }
 
+/// Legacy V1 wire-compatible response for `NsGetDirMeta` (`0x0320`) matching `origin/main` (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetDirMetaV1Resp {
+    pub dir_meta: DirMetaV1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetDirMetaResp {
     pub dir_meta: DirMeta,
+    pub parent_gen: u64,
 }
 
 /// Explicitly pre-shards an empty directory across `shard_ids` (`K = 2^k`) (`0x0321`).
@@ -1801,6 +1981,13 @@ pub struct PreShardDirReq {
 pub struct SplitDirSubrangeReq {
     pub dir_ino: InodeId,
     pub dest_shard: HomeShardId,
+}
+
+/// Legacy V1 wire-compatible response for `NsSplitDirSubrange` (`0x0322`) matching `origin/main` (`ADR-0014`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitDirSubrangeV1Resp {
+    pub dir_meta: DirMetaV1,
+    pub migrated_entries: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1827,6 +2014,12 @@ pub struct InstallPartitionEntriesReq {
     pub partition: DirectoryPartitionRange,
     pub quota_root_ino: Option<InodeId>,
     pub entries: Vec<DirEntry>,
+    /// When `true`, appends a streamed page of entries to an already-installed `partition.partition_epoch`
+    /// without re-clearing entries written by earlier streamed pages (`ADR-0008`, `ADR-0013`).
+    pub append_batch: bool,
+    /// `true` on the final streamed page of `InstallPartitionEntries` so `dest_shard` atomically
+    /// exposes the partition for reads, writes, and cascading auto-splits only once 100% of pages arrive.
+    pub final_batch: bool,
 }
 
 /// Step 3 of Freeze-Ship-Switch: atomically shrinks source range, deletes migrated rows, and
@@ -1837,6 +2030,9 @@ pub struct CommitPartitionSplitReq {
     pub new_local_partition: DirectoryPartitionRange,
     pub shipped_partition: DirectoryPartitionRange,
     pub migrated_names: Vec<String>,
+    /// When `true`, deletes all local dentries in `shipped_partition.start_hash..=shipped_partition.end_hash`
+    /// directly inside `apply()` without shipping `32,768+` filenames in the Raft payload.
+    pub delete_by_shipped_range: bool,
 }
 
 /// Durable cross-shard async outbox operation (`ADR-0013`, persisted under `b"U/"` in `g{gid}_state`).
@@ -1852,6 +2048,11 @@ pub enum CrossShardOutboxOp {
     UpdateDirParent {
         dir_ino: InodeId,
         new_parent: InodeId,
+        expected_old_parent: Option<InodeId>,
+        src_parent: Option<InodeId>,
+        observed_parent_gen: Option<u64>,
+        lock_intent_id: Option<u64>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     UpdateDirPartitionTable {
         dir_ino: InodeId,
@@ -1872,6 +2073,41 @@ pub enum CrossShardOutboxOp {
         dir_ino: InodeId,
         quota_root_ino: Option<InodeId>,
     },
+    /// Rolls back uncommitted/aborted `InstallPartitionEntries` state on `dest_shard` if a
+    /// `SplitIntentRecord` expires on `source_shard` before `CommitPartitionSplit` commits.
+    AbortPartitionSplit {
+        dir_ino: InodeId,
+        start_hash: u16,
+        end_hash: u16,
+        shipped_epoch: u64,
+        restore_owner_shard: HomeShardId,
+    },
+    /// Conditionally rolls back an aborted cross-shard `link`'s `IncrementNlink(inc_op_id)` on
+    /// `inode_id.home_shard()`: decrements `nlink` iff `b"V/{inc_op_id}" == [1u8]`, otherwise
+    /// pre-tombstones `b"V/{inc_op_id}" = [2u8]` so a late `IncrementNlink` can never apply.
+    RollbackIncrementNlink {
+        inode_id: InodeId,
+        inc_op_id: u64,
+        quota_root_ino: Option<InodeId>,
+    },
+    /// Confirms that `CommitPartitionSplit` committed on the source shard so `dest_shard` may
+    /// safely lift `installing_subrange` and serve reads/writes on `partition` (`ADR-0013`).
+    ConfirmPartitionSplit {
+        dir_ino: InodeId,
+        partition: DirectoryPartitionRange,
+    },
+    /// Durably installs and immediately confirms an empty pre-sharded partition on `target_shard`
+    /// (`apply_pre_shard_dir` already committed the final partition table on `dir_ino.home_shard()`),
+    /// replicating `(dir_uid, dir_mode, dir_owner_version)` in the same atomic batch (`ADR-0013`).
+    InstallPreShardedPartition {
+        dir_ino: InodeId,
+        parent_ino: InodeId,
+        partition: DirectoryPartitionRange,
+        quota_root_ino: Option<InodeId>,
+        dir_uid: u32,
+        dir_mode: u32,
+        dir_owner_version: u64,
+    },
 }
 
 /// Persisted cross-shard outbox item (`b"U/{op_id_be8}"`) delivered with at-least-once idempotency.
@@ -1882,10 +2118,19 @@ pub struct CrossShardOutboxItem {
     pub op: CrossShardOutboxOp,
 }
 
+/// Monotonic sender-acknowledged sequence watermarks for pruning `Cross-Shard Outbox` dedup keys (`b"V/"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxAckWatermark {
+    pub sender_shard: HomeShardId,
+    pub acked_outbox_seq: u64,
+    pub acked_saga_seq: u64,
+}
+
 /// Executes an idempotent [`CrossShardOutboxItem`] on `target_shard` (deduped via `b"V/{op_id}"`) (`0x0326`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyOutboxOpReq {
     pub item: CrossShardOutboxItem,
+    pub sender_acked_watermark: Option<OutboxAckWatermark>,
 }
 
 /// Short-lease empty-partition freeze for split-directory `rmdir` (`0x0327`).
@@ -1893,6 +2138,7 @@ pub struct ApplyOutboxOpReq {
 pub struct FreezeEmptyPartitionReq {
     pub dir_ino: InodeId,
     pub lease_ms: u64,
+    pub expected_partitions: Vec<DirectoryPartitionRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1904,6 +2150,9 @@ pub struct FreezeEmptyPartitionResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnfreezePartitionReq {
     pub dir_ino: InodeId,
+    /// Optional fencing token (`FreezeEmptyPartitionResp::frozen_until_ms`): when `Some(exp)`,
+    /// clears `deleting` only if `dm.freeze_lease_expires_ms == exp`.
+    pub expected_frozen_until_ms: Option<u64>,
 }
 
 /// Directory quota record stored under `b"K/{quota_root_ino}"` on `quota_root_ino.home_shard()`.
@@ -1935,7 +2184,8 @@ pub struct GetDirQuotaResp {
     pub quota: Option<DirQuota>,
 }
 
-/// Delayed trash entry stored under `b"H/{op_id_be8}"` when `--trash-hours > 0`.
+/// Delayed trash entry stored under `b"H/{op_id_be8}"` (and indexed by expiration under
+/// `b"HE/{expires_at_ms_be8}{op_id_be8}"`) when `--trash-hours > 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashRecord {
     pub op_id: u64,
@@ -1945,9 +2195,76 @@ pub struct TrashRecord {
     pub original_name: String,
     pub trash_name: String,
     pub expires_at_ms: u64,
+    pub quota_root_ino: Option<InodeId>,
+    pub quota_bytes: u64,
 }
 
-/// Lists active delayed-trash entries on a shard (`0x032B`).
+/// Legacy V1 wire representation of [`TrashRecord`] matching `origin/main` (`NsListTrash` `0x032B`
+/// and `NsRestoreTrash` `0x032C`) so rolling upgrades never hit positional postcard EOF/trailing-bytes errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashRecordV1 {
+    pub op_id: u64,
+    pub inode_id: InodeId,
+    pub file_type: FileType,
+    pub original_parent: InodeId,
+    pub original_name: String,
+    pub trash_name: String,
+    pub expires_at_ms: u64,
+}
+
+impl From<TrashRecord> for TrashRecordV1 {
+    fn from(r: TrashRecord) -> Self {
+        Self {
+            op_id: r.op_id,
+            inode_id: r.inode_id,
+            file_type: r.file_type,
+            original_parent: r.original_parent,
+            original_name: r.original_name,
+            trash_name: r.trash_name,
+            expires_at_ms: r.expires_at_ms,
+        }
+    }
+}
+
+impl From<TrashRecordV1> for TrashRecord {
+    fn from(r: TrashRecordV1) -> Self {
+        Self {
+            op_id: r.op_id,
+            inode_id: r.inode_id,
+            file_type: r.file_type,
+            original_parent: r.original_parent,
+            original_name: r.original_name,
+            trash_name: r.trash_name,
+            expires_at_ms: r.expires_at_ms,
+            quota_root_ino: None,
+            quota_bytes: 0,
+        }
+    }
+}
+
+/// Legacy V1 wire response for `NsListTrash` (`0x032B`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTrashV1Resp {
+    pub items: Vec<TrashRecordV1>,
+}
+
+impl From<ListTrashResp> for ListTrashV1Resp {
+    fn from(r: ListTrashResp) -> Self {
+        Self {
+            items: r.items.into_iter().map(TrashRecordV1::from).collect(),
+        }
+    }
+}
+
+impl From<ListTrashV1Resp> for ListTrashResp {
+    fn from(r: ListTrashV1Resp) -> Self {
+        Self {
+            items: r.items.into_iter().map(TrashRecord::from).collect(),
+        }
+    }
+}
+
+/// Lists active delayed-trash entries on a shard (`0x032B` V1 / `0x0349` V2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListTrashReq {}
 
@@ -1956,7 +2273,7 @@ pub struct ListTrashResp {
     pub items: Vec<TrashRecord>,
 }
 
-/// Restores a trashed entry back to its original parent/name (`0x032C`).
+/// Restores a trashed entry back to its original parent/name (`0x032C` V1 / `0x034A` V2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreTrashReq {
     pub op_id: u64,
@@ -1983,6 +2300,16 @@ pub struct ListInodesResp {
     pub graveyard_inodes: Vec<InodeId>,
 }
 
+/// Verified `FreezeEmptyPartition` lease metadata passed into `CrossShardRenameAction::InstallDst`
+/// when overwriting an existing empty directory across shards/partitions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwrittenDirFreeze {
+    pub ov_ino: InodeId,
+    pub partition_shards: Vec<HomeShardId>,
+    pub expected_partitions: Vec<DirectoryPartitionRange>,
+    pub freeze_expires_at_ms: u64,
+}
+
 /// Cross-shard rename helper RPC (`0x032F`): installs/removes a single dentry idempotently by `intent_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CrossShardRenameAction {
@@ -1991,17 +2318,21 @@ pub enum CrossShardRenameAction {
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+        overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     RemoveSrc {
         intent_id: u64,
         src_parent: InodeId,
         src_name: String,
         expected_inode: InodeId,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     InsertLink {
         dst_parent: InodeId,
         dst_name: String,
         entry: DirEntry,
+        intent_id: u64,
     },
     /// Appended at end to preserve positional compact codec compatibility for existing variants.
     InstallDstChecked {
@@ -2011,6 +2342,8 @@ pub enum CrossShardRenameAction {
         entry: DirEntry,
         caller_uid: u32,
         expected_dst: ExpectedDentry,
+        overwritten_dir_freeze: Option<OverwrittenDirFreeze>,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     RemoveSrcChecked {
         intent_id: u64,
@@ -2018,6 +2351,7 @@ pub enum CrossShardRenameAction {
         src_name: String,
         expected_inode: InodeId,
         caller_uid: u32,
+        dir_lock_expires_at_ms: Option<u64>,
     },
     AuthorizeSrcChecked {
         intent_id: u64,
@@ -2025,6 +2359,75 @@ pub enum CrossShardRenameAction {
         src_name: String,
         expected_inode: InodeId,
         caller_uid: u32,
+    },
+    /// Idempotently restores a trashed dentry onto the partition shard currently owning `name`
+    /// after `parent` split post-unlink (`ADR-0008`, `ADR-0016`).
+    RestoreTrashDentry {
+        trash_shard: HomeShardId,
+        op_id: u64,
+        intent_id: u64,
+        parent: InodeId,
+        name: String,
+        entry: DirEntry,
+    },
+    /// Fences an expired/aborted cross-shard `InsertLink(intent_id)`: returns `overwritten: Some(_)`
+    /// if `b"NL/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NL/{intent_id}" = [2u8]`.
+    AbortLink {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        expected_inode: InodeId,
+    },
+    /// Fences an expired/aborted cross-shard `InstallDst(intent_id)`: returns `overwritten: Some(_)`
+    /// if `b"NI/{intent_id}" == [1u8]` (already committed — even if `dst_name` was subsequently
+    /// unlinked, overwritten, or migrated), otherwise writes `b"NI/{intent_id}" = [2u8]`.
+    AbortRenameInstall {
+        intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        expected_inode: InodeId,
+    },
+    /// Fences an expired/aborted cross-shard `RestoreTrashDentry`: returns `overwritten: Some(_)`
+    /// if `b"HR/{trash_shard}{eff_id}" == [1u8]` (already committed — even if `name` was
+    /// subsequently renamed, unlinked, or migrated), otherwise writes `b"HR/{trash_shard}{eff_id}" = [2u8]`.
+    AbortTrashRestore {
+        trash_shard: HomeShardId,
+        op_id: u64,
+        intent_id: u64,
+        parent: InodeId,
+        name: String,
+        expected_inode: InodeId,
+        expected_file_type: FileType,
+    },
+    /// Best-effort cleanup of a `RenameSrcAuthRecord` (`b"NA/{intent_id}"`) on the source
+    /// partition shard when a checked cross-shard rename aborts or no-ops before `RemoveSrc`.
+    ClearSrcAuth { intent_id: u64 },
+    /// Fences an aborted cross-shard `RemoveSrc(intent_id)`: returns `overwritten: Some(_)` if
+    /// `b"NR/{intent_id}" == [1u8]` (already committed), otherwise writes `b"NR/{intent_id}" = [2u8]`
+    /// and clears `b"NA/{intent_id}"` so a stalled coordinator can never delete the source later.
+    AbortRenameSrc {
+        intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+    },
+    /// Lock-fenced directory re-attachment during post-`RemoveSrc` cycle compensation.
+    ReattachDirLink {
+        intent_id: u64,
+        lock_intent_id: u64,
+        dst_parent: InodeId,
+        dst_name: String,
+        entry: DirEntry,
+        dir_lock_expires_at_ms: u64,
+    },
+    /// Lock-fenced destination removal during post-`RemoveSrc` cycle compensation.
+    RevertDirDst {
+        intent_id: u64,
+        lock_intent_id: u64,
+        src_parent: InodeId,
+        src_name: String,
+        expected_inode: InodeId,
+        dir_lock_expires_at_ms: u64,
     },
 }
 
@@ -2036,6 +2439,25 @@ pub struct CrossShardRenameCommitReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossShardRenameCommitResp {
     pub overwritten: Option<DirEntry>,
+}
+
+/// Read-only probe for `b"NR/{intent_id}"` on a candidate source partition shard (`0x0340`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProbeRenameSrcStateReq {
+    pub intent_id: u64,
+}
+
+/// Durable state of `b"NR/{intent_id}"` on a candidate source partition shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenameSrcDedupState {
+    Absent,
+    Removed,
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProbeRenameSrcStateResp {
+    pub state: RenameSrcDedupState,
 }
 
 /// Scans durable chunks stored on a `StorageTarget` for online `zulufs fsck` (`0x0524`).
@@ -2054,6 +2476,205 @@ pub struct StorageChunkRecord {
 pub struct StorageListChunksResp {
     pub target_id: TargetId,
     pub chunks: Vec<StorageChunkRecord>,
+}
+
+/// Queries shard dentry load for automatic `Directory Partition` split placement (`0x0337`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetShardLoadReq {
+    pub dir_ino: Option<InodeId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetShardLoadResp {
+    pub shard_id: HomeShardId,
+    pub total_dentries: u64,
+    pub dir_local_dentries: u64,
+    pub dir_partition_count: u32,
+}
+
+/// Prunes acknowledged `Cross-Shard Outbox` dedup keys (`b"V/"`) up to `watermark` (`0x0338`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PruneOutboxDedupReq {
+    pub watermark: OutboxAckWatermark,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneOutboxDedupResp {
+    pub pruned_count: u64,
+}
+
+/// Requests an adaptive `Quota Grant` batch from `quota_root_ino.home_shard()` (`0x0339`, `ADR-0016`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireQuotaGrantReq {
+    pub grant_id: u64,
+    pub requester_shard: HomeShardId,
+    pub quota_root_ino: InodeId,
+    pub min_bytes: u64,
+    pub min_inodes: u64,
+    pub preferred_bytes: u64,
+    pub confirmed_grant_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireQuotaGrantResp {
+    pub grant_id: u64,
+    pub quota_root_ino: InodeId,
+    pub quota_epoch: u64,
+    pub has_quota: bool,
+    pub max_bytes_unlimited: bool,
+    pub max_inodes_unlimited: bool,
+    pub granted_bytes: u64,
+    pub granted_inodes: u64,
+}
+
+/// Unconfirmed grant descriptor reconciled during [`RecallQuotaGrantReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedGrantSpec {
+    pub grant_id: u64,
+    pub granted_bytes: u64,
+    pub granted_inodes: u64,
+}
+
+/// Unacknowledged recalled `Quota Grant` delta retained on a remote shard until confirmed by
+/// `quota_root_ino.home_shard()` (`ADR-0016`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRecalledDelta {
+    pub recall_id: u64,
+    pub recalled_bytes: u64,
+    pub recalled_inodes: u64,
+    pub net_unlimited_bytes: i64,
+    pub net_unlimited_inodes: i64,
+    pub refunded_grant_ids: Vec<u64>,
+    pub recall_seq: u64,
+}
+
+/// Recalls idle `Quota Grant` allowance from a remote `Namespace Group` when root headroom `< 10%`
+/// or exhausted (`0x033A`, `ADR-0016`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallQuotaGrantReq {
+    pub recall_id: u64,
+    pub quota_root_ino: InodeId,
+    pub expected_quota_epoch: u64,
+    pub keep_max_bytes: u64,
+    pub keep_max_inodes: u64,
+    pub has_quota: bool,
+    pub max_bytes_unlimited: bool,
+    pub max_inodes_unlimited: bool,
+    pub unconfirmed_grants: Vec<UnconfirmedGrantSpec>,
+    pub acked_recall_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallQuotaGrantResp {
+    pub recalled_bytes: u64,
+    pub recalled_inodes: u64,
+    pub net_unlimited_bytes: i64,
+    pub net_unlimited_inodes: i64,
+    pub pending_recalls: Vec<PendingRecalledDelta>,
+    pub flushed_outbox_items: u64,
+    pub response_seq: u64,
+}
+
+/// Queries a remote shard's local `Quota Grant` status for exact multi-shard `get_dir_quota` (`0x033B`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetQuotaGrantStatusReq {
+    pub quota_root_ino: InodeId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetQuotaGrantStatusResp {
+    pub initialized: bool,
+    pub quota_epoch: u64,
+    pub avail_bytes: u64,
+    pub avail_inodes: u64,
+    pub net_used_bytes: i64,
+    pub net_used_inodes: i64,
+    pub pending_recalls: Vec<PendingRecalledDelta>,
+}
+
+/// Maximum `Trash Entry` summaries returned per `NsListQuotaTrash` page (`<= 2,048`,
+/// `< 100 KiB` compact wire payload — well below `4 MiB` `MAX_CONTROL_FRAME_BYTES`).
+pub const MAX_QUOTA_TRASH_PAGE_LIMIT: usize = 2048;
+
+/// Summary of a `Trash Entry` belonging to a specific `quota_root_ino` for FIFO quota-pressure eviction (`0x033C`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaTrashSummary {
+    pub trash_shard: HomeShardId,
+    pub op_id: u64,
+    pub inode_id: InodeId,
+    pub file_type: FileType,
+    pub expires_at_ms: u64,
+    pub quota_bytes: u64,
+    /// Pre-verified `attr.nlink.max(1)` populated when `inode_id.home_shard() == trash_shard`
+    /// (after confirming `attr.quota_root_ino == Some(req.quota_root_ino)`), eliminating redundant
+    /// `NsGetattr` RPCs during FIFO quota-pressure eviction.
+    pub verified_nlink: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ListQuotaTrashReq {
+    pub quota_root_ino: InodeId,
+    pub limit: usize,
+    /// Optional exclusive `(expires_at_ms, op_id)` cursor for bounded incremental pagination
+    /// over `TrashIndexState::by_quota_root`.
+    pub after: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListQuotaTrashResp {
+    pub items: Vec<QuotaTrashSummary>,
+}
+
+/// Internal `ClusterNode` RPC request (`0x0342`) querying an inode's authoritative quota
+/// root, link count, committed size, and `b"KB/{ino}"` chunk reservation bytes for Trash
+/// eviction planning (`ADR-0015`, `ADR-0016`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GetInodeQuotaUsageReq {
+    pub inode_id: InodeId,
+}
+
+/// Response to [`GetInodeQuotaUsageReq`] (`0x0342`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetInodeQuotaUsageResp {
+    pub file_type: FileType,
+    pub quota_root_ino: Option<InodeId>,
+    pub nlink: u32,
+    pub size: u64,
+    pub quota_reserved_bytes: u64,
+}
+
+impl GetInodeQuotaUsageResp {
+    #[inline]
+    pub fn total_quota_bytes(&self) -> u64 {
+        if self.file_type == FileType::Regular {
+            self.size.saturating_add(self.quota_reserved_bytes)
+        } else {
+            0
+        }
+    }
+}
+
+/// Short-lease cross-shard directory rename/cycle-check intent lock operation (`0x033E`, `ADR-0013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirRenameLockAction {
+    Acquire { lease_ms: u64 },
+    Release,
+    Renew { lease_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirRenameLockReq {
+    pub dir_ino: InodeId,
+    pub intent_id: u64,
+    pub action: DirRenameLockAction,
+}
+
+/// Natively idempotent confirmation lifting `installing_subrange` once `partition` is durably
+/// committed on its source shard (`0x033F`, `ADR-0013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmPartitionSplitReq {
+    pub dir_ino: InodeId,
+    pub partition: DirectoryPartitionRange,
 }
 
 /// Live `4a` catch-up byte progress reported by a learner `Storage Target` (`0x0220`).
@@ -2284,4 +2905,58 @@ pub struct VerifyRetirementFenceResp {
     pub authorized: bool,
     pub fenced_up_to_epoch: ChainEpoch,
     pub revoke_target_lease: bool,
+}
+
+/// Target-authenticated request to retrieve the masked write-capability verification key (`0x0227`).
+/// `target_id` MUST remain the first field so `decode_compact_prefix::<TargetId>` works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWriteCapKeyReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub mask_nonce: [u8; 16],
+}
+
+/// XOR-masked write-capability verification key returned by `PlacementGetWriteCapKey` (`0x0227`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWriteCapKeyResp {
+    pub masked_write_cap_key: [u8; 32],
+}
+
+/// Target-authenticated request to retrieve the masked storage-peer authentication key and
+/// current per-shard write-capability revocation epochs (`0x0228`).
+/// `target_id` MUST remain the first field so `decode_compact_prefix::<TargetId>` works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPeerAuthKeyReq {
+    pub target_id: TargetId,
+    pub boot_instance_id: u64,
+    pub mask_nonce: [u8; 16],
+}
+
+/// XOR-masked Meta verifying key, shard revocation epoch snapshot, and per-target Ed25519
+/// verifying keys (`0x0228`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPeerAuthKeyResp {
+    pub masked_storage_peer_key: [u8; 32],
+    pub shard_cap_epochs: Vec<(HomeShardId, u64)>,
+    #[serde(default)]
+    pub peer_verifying_keys: Vec<(TargetId, [u8; 32])>,
+    /// Unexpired per-inode `(inode_id, min_cap_gen, retention_until_ms)` revocation floors so
+    /// fresh/replacement storage targets rehydrate lifecycle revocations on bootstrap.
+    #[serde(default)]
+    pub inode_min_cap_gens: Vec<(InodeId, u64, u64)>,
+}
+
+/// Meta-to-storage `StoragePeer`-authenticated write-capability revocation push (`0x0532`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRevokeWriteCapReq {
+    pub shard_id: HomeShardId,
+    pub inode_min_cap_gen: Option<(InodeId, u64)>,
+    pub min_shard_cap_epoch: Option<u64>,
+    pub retention_until_ms: u64,
+}
+
+/// Acknowledgement returned by `StorageRevokeWriteCap` (`0x0532`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRevokeWriteCapResp {
+    pub applied: bool,
 }

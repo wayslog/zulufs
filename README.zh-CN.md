@@ -103,7 +103,7 @@ flowchart TD
 | 二进制名称 | 用途 |
 | :--- | :--- |
 | `zulufs` | 集群运维管理（`fsck` / `quota` / `trash`）与微基准/4D 验收压测（`bench`）CLI |
-| `zulufs-meta` | Co-located Multi-Raft 元数据节点守护进程（`PlacementGroup` + `NamespaceGroup`） |
+| `zulufs-meta` | Co-located 或多节点组独立分片 Multi-Raft 元数据节点守护进程（`PlacementGroup` + `1..N` `NamespaceGroup` 分片） |
 | `zulufs-storage` | 单盘 NVMe `Storage Target` 初始化（`init`）、巡检（`inspect`）与存储 RPC 守护进程（`serve`） |
 | `zulufs-mount` | 共置 POSIX FUSE + `/dev/shm` USRBIO 挂载守护进程（支持 `--embedded-test-cluster` 单机体验） |
 | `zulufs-fd-holder` | 独立 `/dev/fuse` 描述符托管伴生进程，保障 `< 50 ms` `SIGHUP` 无损热升级 |
@@ -231,15 +231,42 @@ zulufs-meta \
 
 ```bash
 # 节点 2 / 节点 3
-zulufs-meta --data-dir /var/lib/zulufs/meta2 --node-id 2 --listen 10.0.0.2:9001
-zulufs-meta --data-dir /var/lib/zulufs/meta3 --node-id 3 --listen 10.0.0.3:9001
+zulufs-meta --data-dir /var/lib/zulufs/meta2 --node-id 2 --listen 10.0.0.2:9001 --shards 0 --trash-hours 24
+zulufs-meta --data-dir /var/lib/zulufs/meta3 --node-id 3 --listen 10.0.0.3:9001 --shards 0 --trash-hours 24
 
 # 节点 1（初始化集群成员并引导根 `/` 目录）
 zulufs-meta \
   --data-dir /var/lib/zulufs/meta1 \
   --node-id 1 \
   --listen 10.0.0.1:9001 \
+  --shards 0 \
+  --trash-hours 24 \
   --peers 1=10.0.0.1:9001,2=10.0.0.2:9001,3=10.0.0.3:9001 \
+  --bootstrap
+```
+
+多节点组独立承载不同 `Namespace Group` 分片（例如节点组 B 独立承载 `Shard 1`，并通过 `--placement-peers` 自动向 `Placement Group` 注册分片路由，单分区满 `65,536` 项自动后台向最轻负载分片对半分裂）：
+
+```bash
+# 独立分片组（Shard 1）节点 5 / 节点 6
+zulufs-meta --data-dir /var/lib/zulufs/meta5 --node-id 5 --listen 10.0.0.5:9001 \
+  --shards 1 --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001
+zulufs-meta --data-dir /var/lib/zulufs/meta6 --node-id 6 --listen 10.0.0.6:9001 \
+  --shards 1 --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001
+
+# 独立分片组（Shard 1）节点 4（引导该 Namespace Group 并注册至 Placement Group）
+zulufs-meta \
+  --data-dir /var/lib/zulufs/meta4 \
+  --node-id 4 \
+  --listen 10.0.0.4:9001 \
+  --shards 1 \
+  --trash-hours 24 \
+  --peers 4=10.0.0.4:9001,5=10.0.0.5:9001,6=10.0.0.6:9001 \
+  --placement-peers 10.0.0.1:9001,10.0.0.2:9001,10.0.0.3:9001 \
   --bootstrap
 ```
 

@@ -17,4 +17,5 @@ When a quota-governed directory tree spans multiple `Namespace Group`s (via `Dir
 ## Consequences
 
 - `99.9%` of file creates and writes inside split quota trees commit locally in `1` Raft round-trip against the shard's cached `Quota Grant`, while grants automatically step down and recall idle allowances once remaining root headroom drops below `10%` so hard quotas never overshoot or strand capacity prematurely.
+- `SetDirQuota` and concurrent `Directory Partition` splits atomically persist `SetPartitionQuotaRoot` propagation items inside the same Raft `Cross-Shard Outbox` batch while `QuotaRootLedger` tracks per-shard synced `quota_epoch` watermarks for synchronous and background compensatory grant recalls across `bounded <-> unlimited` transitions.
 - `Trash Entry` records are indexed by expiration timestamp order rather than full-prefix Raft scans, and `Cross-Shard Outbox` deduplication markers (`op_id` watermarks) prune monotonically once acknowledged by the sender shard so `g{gid}_state` never accumulates unbounded historical tombstones.

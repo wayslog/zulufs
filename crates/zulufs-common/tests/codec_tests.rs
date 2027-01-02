@@ -533,6 +533,9 @@ fn compact_codec_hot_path_rpcs_and_512_crc32c_footprint() {
         frozen_subrange: None,
         deleting: false,
         freeze_lease_expires_ms: 0,
+        installing_subrange: None,
+        installing_expires_ms: 0,
+        staging_partition: None,
     };
     let dm_compact = encode_compact(&dm).unwrap();
     let dm_json = serde_json::to_vec(&dm).unwrap();

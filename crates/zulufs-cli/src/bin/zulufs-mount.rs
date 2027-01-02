@@ -187,21 +187,25 @@ impl EmbeddedCluster {
 }
 
 fn write_ready_file_atomic(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp_os);
-    if let Err(err) = std::fs::write(&tmp, b"READY\n") {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+    use std::io::Write;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".zulufs-ready.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(b"READY\n")?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

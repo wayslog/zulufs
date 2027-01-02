@@ -17,7 +17,7 @@ use zulufs_cli::{
     format_import_storm_table, format_pivot_rebuild_table, format_scrub_report_table,
     init_cli_tracing, load_secret_token_from_file_or_env, run_acceptance_4d_bench,
     run_cluster_status_with_auth, run_codec_micro_bench, run_engine_micro_bench,
-    run_import_storm_bench, run_online_fsck, run_target_drain_status_with_auth,
+    run_import_storm_bench, run_online_fsck_with_auth, run_target_drain_status_with_auth,
     run_target_drain_with_auth, run_target_enroll_with_auth, run_target_pivot_rebuild_with_auth,
     run_target_scrub_with_auth, run_target_undrain_with_auth,
 };
@@ -231,6 +231,9 @@ struct FsckArgs {
     /// Double-verify and reclaim orphan storage chunks.
     #[arg(long)]
     repair: bool,
+    /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+    #[arg(long)]
+    admin_token_file: Option<PathBuf>,
     /// Emit structured JSON instead of a human-readable table.
     #[arg(long)]
     json: bool,
@@ -248,6 +251,9 @@ enum QuotaCommand {
         max_bytes: u64,
         #[arg(long, default_value_t = 0)]
         max_inodes: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
     /// Query current quota usage and limits on a directory inode.
     Get {
@@ -255,6 +261,9 @@ enum QuotaCommand {
         meta: Vec<String>,
         #[arg(long)]
         dir_ino: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
 }
 
@@ -266,6 +275,9 @@ enum TrashCommand {
         meta: Vec<String>,
         #[arg(long, default_value_t = 0)]
         shard: u16,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
     /// Restore a trashed item back to its original parent directory.
     Restore {
@@ -275,6 +287,9 @@ enum TrashCommand {
         shard: u16,
         #[arg(long)]
         op_id: u64,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
     /// Purge a specific trash item (`--op-id`) or all expired trash items on a shard.
     Purge {
@@ -284,6 +299,9 @@ enum TrashCommand {
         shard: u16,
         #[arg(long)]
         op_id: Option<u64>,
+        /// Path to operator admin token file (or set `ZULUFS_ADMIN_AUTH_TOKEN`).
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
     },
 }
 
@@ -725,8 +743,16 @@ async fn main() -> ExitCode {
                 .iter()
                 .map(|s| EndpointAddr::from(s.as_str()))
                 .collect();
+            let res = match AdminRpcAuth::resolve_for_cli(
+                args.admin_token_file.as_deref(),
+                None,
+                false,
+            ) {
+                Ok(auth) => run_online_fsck_with_auth(eps, args.repair, auth).await,
+                Err(e) => Err(e),
+            };
             emit_cli_report(
-                run_online_fsck(eps, args.repair).await,
+                res,
                 args.json,
                 format_fsck_table,
                 |r| r.healthy,
@@ -740,7 +766,16 @@ async fn main() -> ExitCode {
                 dir_ino,
                 max_bytes,
                 max_inodes,
+                admin_token_file,
             } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: set quota auth failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -750,7 +785,13 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 let res = client
-                    .set_dir_quota(InodeId::from_raw(dir_ino), max_bytes, max_inodes)
+                    .set_dir_quota_with_auth(
+                        InodeId::from_raw(dir_ino),
+                        max_bytes,
+                        max_inodes,
+                        auth.role,
+                        &auth.secret,
+                    )
                     .await;
                 client.shutdown();
                 match res {
@@ -764,7 +805,19 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            QuotaCommand::Get { meta, dir_ino } => {
+            QuotaCommand::Get {
+                meta,
+                dir_ino,
+                admin_token_file,
+            } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -773,7 +826,9 @@ async fn main() -> ExitCode {
                     eprintln!("error: failed to connect to MetaServer");
                     return ExitCode::FAILURE;
                 };
-                let res = client.get_dir_quota(InodeId::from_raw(dir_ino)).await;
+                let res = client
+                    .get_dir_quota_with_auth(InodeId::from_raw(dir_ino), auth.role, &auth.secret)
+                    .await;
                 client.shutdown();
                 match res {
                     Ok(q) => {
@@ -788,7 +843,19 @@ async fn main() -> ExitCode {
             }
         },
         TopCommand::Trash { action } => match action {
-            TrashCommand::List { meta, shard } => {
+            TrashCommand::List {
+                meta,
+                shard,
+                admin_token_file,
+            } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: list trash auth failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -797,7 +864,9 @@ async fn main() -> ExitCode {
                     eprintln!("error: failed to connect to MetaServer");
                     return ExitCode::FAILURE;
                 };
-                let res = client.list_trash(HomeShardId(shard)).await;
+                let res = client
+                    .list_trash_with_auth(HomeShardId(shard), auth.role, &auth.secret)
+                    .await;
                 client.shutdown();
                 match res {
                     Ok(r) => {
@@ -810,7 +879,20 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            TrashCommand::Restore { meta, shard, op_id } => {
+            TrashCommand::Restore {
+                meta,
+                shard,
+                op_id,
+                admin_token_file,
+            } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: restore trash auth failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -819,7 +901,9 @@ async fn main() -> ExitCode {
                     eprintln!("error: failed to connect to MetaServer");
                     return ExitCode::FAILURE;
                 };
-                let res = client.restore_trash(HomeShardId(shard), op_id).await;
+                let res = client
+                    .restore_trash_with_auth(HomeShardId(shard), op_id, auth.role, &auth.secret)
+                    .await;
                 client.shutdown();
                 match res {
                     Ok(ino) => {
@@ -832,7 +916,20 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            TrashCommand::Purge { meta, shard, op_id } => {
+            TrashCommand::Purge {
+                meta,
+                shard,
+                op_id,
+                admin_token_file,
+            } => {
+                let auth =
+                    match AdminRpcAuth::resolve_for_cli(admin_token_file.as_deref(), None, false) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!("error: purge trash auth failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 let eps = meta
                     .iter()
                     .map(|s| EndpointAddr::from(s.as_str()))
@@ -841,7 +938,9 @@ async fn main() -> ExitCode {
                     eprintln!("error: failed to connect to MetaServer");
                     return ExitCode::FAILURE;
                 };
-                let res = client.purge_trash(HomeShardId(shard), op_id).await;
+                let res = client
+                    .purge_trash_with_auth(HomeShardId(shard), op_id, auth.role, &auth.secret)
+                    .await;
                 client.shutdown();
                 match res {
                     Ok(n) => {

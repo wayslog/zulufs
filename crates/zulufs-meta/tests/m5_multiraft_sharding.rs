@@ -525,6 +525,8 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
                 },
                 caller_uid: 2000,
                 expected_dst: ExpectedDentry::Absent,
+                overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -546,6 +548,8 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
                 },
                 caller_uid: 2000,
                 expected_dst: ExpectedDentry::Inode(victim_s1.inode_id),
+                overwritten_dir_freeze: None,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await
@@ -562,6 +566,7 @@ async fn m5_dynamic_half_split_freeze_live_left_and_cross_shard_ops() {
                 src_name: xs_dst_right.clone(),
                 expected_inode: victim_s1.inode_id,
                 caller_uid: 2000,
+                dir_lock_expires_at_ms: None,
             },
         })
         .await

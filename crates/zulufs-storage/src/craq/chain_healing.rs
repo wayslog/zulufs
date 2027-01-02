@@ -84,13 +84,11 @@ pub async fn ensure_chain_spliced<K: KvEngine>(
         0,
     )
     .with_chain_scope(chain_id, chain_epoch, false);
+    let inner = Bytes::from(zulufs_common::encode_compact(&req)?);
+    let (hdr, payload) = server.seal_storage_peer_frame(tail_tid, hdr, inner);
     let raw = server
         .peer_client()
-        .call_rpc(
-            &tail_ep,
-            hdr,
-            Bytes::from(zulufs_common::encode_compact(&req)?),
-        )
+        .call_rpc(&tail_ep, hdr, payload)
         .await?;
     let resp: CraqSplicePendingDirtyResp = zulufs_common::decode_compact(&raw)?;
 
@@ -311,7 +309,13 @@ pub async fn splice_local_tail_pdirty<K: KvEngine>(
 
 impl<K: KvEngine> StorageRpcServer<K> {
     /// Handles `CraqSplicePendingDirty` (`0x050B`) on `Tail`.
-    pub(crate) async fn handle_craq_splice_pending_dirty(&self, payload: Bytes) -> Result<Bytes> {
+    pub(crate) async fn handle_craq_splice_pending_dirty(
+        &self,
+        ctx: &RpcContext,
+        payload: Bytes,
+    ) -> Result<Bytes> {
+        let (sender, pending_nonce, payload) =
+            self.peel_storage_peer_auth_unrecorded(ctx, payload).await?;
         let req: CraqSplicePendingDirtyReq = zulufs_common::decode_compact(&payload)?;
         self.validate_replica_admin(req.chain_id, req.chain_epoch)?;
         let (members, _) = self.chain_members_and_learner(req.chain_id, req.chain_epoch)?;
@@ -321,6 +325,20 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 actual: req.chain_epoch,
             });
         }
+        if let Some(s) = sender {
+            let ok = matches!(
+                s,
+                zulufs_common::StoragePeerSender::Target(tid)
+                    if members[..members.len().saturating_sub(1)].contains(&tid)
+            );
+            if !ok {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "CraqSplicePendingDirty rejected unauthorized sender {s:?} for {:?}",
+                    req.chain_id
+                )));
+            }
+        }
+        self.commit_peer_auth_nonce(pending_nonce)?;
         let lock = self.splice_gate().chain_lock(req.chain_id);
         let _g = lock.lock().await;
         // B-P0-5: Run destructive `splice_local_tail_pdirty` + `tail_queue().clear_chain` ONLY

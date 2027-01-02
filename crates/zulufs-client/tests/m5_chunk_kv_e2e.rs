@@ -2384,3 +2384,169 @@ async fn chunk_kv_staging_per_peer_isolation_min_window_and_batch_get_limit() {
     srv.shutdown();
     meta.shutdown().await;
 }
+
+/// Regression test verifying that replaying the final window (`commit_final = Some(true)`) of a
+/// multi-window `ChunkKvPut` with the same `(peer_instance_id, request_id)` returns the cached
+/// `ChunkKvPutResp` via `RpcDedupCache` instead of failing with `missing prior stream state`.
+#[tokio::test]
+async fn chunk_kv_put_multi_window_final_replay_returns_cached_resp() {
+    use zulufs_common::{
+        ChainEpoch, ChunkKvPutReq, ChunkKvPutResp, ChunkVersion, RpcOpCode, SUBBLOCK_SIZE_BYTES,
+        WireFrameHeader, ephemeral_block_xxh3_64,
+    };
+    use zulufs_io::{BufClass, HopChannel};
+    use zulufs_transport::RmaBufferOwner;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let meta_kv = Arc::new(MemoryEngine::new());
+    let mcfg = MetaServerConfig {
+        placement: PlacementConfig {
+            replication_factor: 1,
+            target_grace_ms: 60_000,
+            ..PlacementConfig::default()
+        },
+        ..Default::default()
+    };
+    let meta = MetaServer::start(mcfg, meta_kv).await.expect("meta start");
+    let mut members = BTreeMap::new();
+    members.insert(1, meta.endpoint().clone());
+    meta.initialize_cluster(members).await.expect("bootstrap");
+    for _ in 0..80 {
+        if meta.placement().is_leader() && meta.namespace().is_leader() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let sdir = tmp.path().join("dedup_put");
+    std::fs::create_dir_all(&sdir).expect("mkdir");
+    let mut scfg = StorageTargetConfig::miniaturized_for_test(&sdir);
+    scfg.target_id = TargetId(1);
+    scfg.direct_io = false;
+    let target = Arc::new(
+        StorageTarget::open_with_kv(
+            scfg,
+            Arc::new(MemoryEngine::new()),
+            IoDriver::with_default_portable().expect("driver"),
+        )
+        .await
+        .expect("open target"),
+    );
+    let srv = StorageRpcServer::start_with_dram_ring(
+        StorageRpcServerConfig {
+            target_id: TargetId(1),
+            host_id: HostId(1),
+            bind_addr: "127.0.0.1:0".to_owned(),
+            meta_endpoints: vec![meta.endpoint().clone()],
+            boot_instance_id: 1,
+            heartbeat_interval: Duration::from_millis(200),
+        },
+        target,
+        Tier0DramRingConfig::miniaturized_for_test(16 * 1024 * 1024),
+    )
+    .await
+    .expect("start server");
+
+    let pool = Arc::new(
+        zulufs_io::AlignedBufferPool::new(zulufs_io::BufferPoolConfig {
+            super_region_bytes: 16 * 1024 * 1024,
+            super_region_count: 1,
+            num_cores: 1,
+            quotas: None,
+        })
+        .expect("pool"),
+    );
+    let transport = zulufs_transport::DualModeTransport::auto_with_pool(
+        zulufs_transport::TcpTransport::new(),
+        &pool,
+        zulufs_transport::RdmaMrRole::Client,
+        None,
+        zulufs_transport::DualModeConfig::default(),
+    );
+    let client = ZulufsClient::connect_with_transport_and_pool(
+        ZulufsClientConfig::new(vec![meta.endpoint().clone()]),
+        Arc::clone(&transport),
+        Arc::clone(&pool),
+    )
+    .await
+    .expect("connect");
+    let _ = client
+        .router()
+        .refresh_chain_table()
+        .await
+        .expect("refresh");
+
+    let key = ChunkKvKey::new(KvNamespaceId(96), ModelLayoutSalt(0xDEDE), 0x1234);
+    let total = 2 * SUBBLOCK_SIZE_BYTES;
+    let data = vec![0x5Au8; total];
+    let whole_digest = ephemeral_block_xxh3_64(&data);
+    let stream_id = 4242u64;
+    let transport = &transport;
+
+    let send_window = |off: usize, is_final: bool, req_id: u64| {
+        let transport = Arc::clone(transport);
+        let pool = Arc::clone(&pool);
+        let ep = srv.endpoint().clone();
+        let slice = data[off..off + SUBBLOCK_SIZE_BYTES].to_vec();
+        async move {
+            let mut wbuf = pool
+                .alloc(
+                    HopChannel::ClientHop1,
+                    BufClass::for_len(slice.len()).unwrap(),
+                )
+                .unwrap();
+            wbuf[..slice.len()].copy_from_slice(&slice);
+            let frozen = wbuf.freeze_len(slice.len()).unwrap();
+            let hdr = WireFrameHeader::new(
+                RpcOpCode::ChunkKvPut as u16,
+                0,
+                req_id,
+                ChainEpoch(0),
+                ChunkVersion::ZERO,
+                0,
+                0,
+            );
+            let (resp_bytes, _) = transport
+                .call_rpc_with_rma(
+                    &ep,
+                    hdr,
+                    RmaBufferOwner::ReadOnly(frozen),
+                    slice.len() as u32,
+                    |desc| {
+                        let req = ChunkKvPutReq {
+                            key,
+                            byte_len: slice.len() as u32,
+                            inline_data: None,
+                            rma_window: Some(desc),
+                            stream_offset: off as u32,
+                            total_byte_len: Some(total as u32),
+                            commit_final: Some(is_final),
+                            stream_id: Some(stream_id),
+                            expected_xxh3_64: is_final.then_some(whole_digest),
+                            ttl_ms: None,
+                        };
+                        zulufs_common::encode_compact_bytes(&req)
+                    },
+                )
+                .await
+                .expect("ChunkKvPut window rpc");
+            zulufs_common::decode_compact::<ChunkKvPutResp>(&resp_bytes).expect("decode resp")
+        }
+    };
+
+    let _w0 = send_window(0, false, 7001).await;
+    let final_resp = send_window(SUBBLOCK_SIZE_BYTES, true, 7002).await;
+    assert_eq!(final_resp.byte_len as usize, total);
+    assert_eq!(final_resp.xxh3_64_digest, whole_digest);
+
+    // Replay the exact committed final window with the same `request_id = 7002`:
+    // MUST return the cached `ChunkKvPutResp`, NOT `missing prior stream state`.
+    let replay_resp = send_window(SUBBLOCK_SIZE_BYTES, true, 7002).await;
+    assert_eq!(replay_resp.byte_len, final_resp.byte_len);
+    assert_eq!(replay_resp.xxh3_64_digest, final_resp.xxh3_64_digest);
+    assert_eq!(replay_resp.stored_in_dram, final_resp.stored_in_dram);
+
+    client.shutdown();
+    srv.shutdown();
+    meta.shutdown().await;
+}

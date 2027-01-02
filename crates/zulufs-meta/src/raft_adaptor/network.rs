@@ -91,23 +91,26 @@ impl TransportRaftNetwork {
         let inner = zulufs_common::encode_compact(&wire)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         let req_nonce = zulufs_common::random_auth_nonce();
-        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
-            ControlAuthRole::ClusterNode,
-            &self.node_secret,
-            op_code as u16,
-            current_wall_ms(),
-            req_nonce,
-            &inner,
-        );
-        let hdr = WireFrameHeader::new(
+        let mut hdr = WireFrameHeader::new(
             op_code as u16,
             WIRE_FLAG_HAS_AUTH_ENVELOPE,
             0,
             ChainEpoch(0),
             ChunkVersion::ZERO,
-            sealed.len() as u32,
+            0,
             0,
         );
+        let hdr_ctx = hdr.auth_context();
+        let sealed = zulufs_common::seal_authenticated_payload_with_nonce(
+            ControlAuthRole::ClusterNode,
+            &self.node_secret,
+            op_code as u16,
+            hdr_ctx,
+            current_wall_ms(),
+            req_nonce,
+            &inner,
+        );
+        hdr.payload_len = sealed.len() as u32;
         let resp_bytes = self
             .transport
             .call_rpc(&self.target_addr, hdr, Bytes::from(sealed))
@@ -117,6 +120,7 @@ impl TransportRaftNetwork {
             &resp_bytes,
             &self.node_secret,
             op_code as u16,
+            hdr_ctx,
             &req_nonce,
             self.target_id,
         )

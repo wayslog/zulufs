@@ -22,7 +22,7 @@ pub mod session_agent;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zulufs_common::{
     CHUNK_SIZE_BYTES, CheckUnsupportedOpReq, CheckedRenameReq, CheckedRmdirReq,
@@ -33,10 +33,9 @@ use zulufs_common::{
     ListTrashReq, ListTrashResp, LookupDentryResp, LookupReq, MAX_POSIX_PATH_COMPONENTS, MkdirReq,
     OpenFileReq, OpenFileResp, PlacementGetShardMapResp, PlacementRegisterShardReq, PreShardDirReq,
     PurgeTrashReq, PurgeTrashResp, ReaddirReq, ReaddirResp, ReadlinkReq, ReadlinkResp, RenameReq,
-    ReserveChunksReq, ReserveChunksResp, RestoreTrashReq, Result, RmdirReq, RpcOpCode,
-    SealAndAtomicRenameReq, SetDirQuotaReq, SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp,
-    SymlinkReq, TINY_KV_MAX_BYTES, TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode,
-    ZulufsError, validate_posix_path,
+    RestoreTrashReq, Result, RmdirReq, RpcOpCode, SealAndAtomicRenameReq, SetDirQuotaReq,
+    SetattrReq, SplitDirSubrangeReq, SplitDirSubrangeResp, SymlinkReq, TINY_KV_MAX_BYTES,
+    TruncateReq, UnlinkReq, UnsupportedOpKind, WriteBufferMode, ZulufsError, validate_posix_path,
 };
 use zulufs_io::{AlignedBufferPool, BufferPoolConfig};
 use zulufs_transport::{
@@ -501,13 +500,8 @@ impl ZulufsClient {
         max_in_flight_subblocks: usize,
         origin: MutationOrigin,
     ) -> Result<CheckpointWriter> {
-        let direct_hint = Some(
-            expected_size
-                .unwrap_or(CHUNK_SIZE_BYTES as u64)
-                .max(TINY_KV_MAX_BYTES as u64 + 1),
-        );
         let (fh, attr) = self
-            .create_as(tmp_parent, tmp_name, mode, 0, 0, direct_hint, origin)
+            .create_as(tmp_parent, tmp_name, mode, 0, 0, expected_size, origin)
             .await?;
         self.session.with_inode_state_mut(fh.inode_id, |st| {
             st.write_mode = WriteBufferMode::DirectUnbuffered;
@@ -562,8 +556,13 @@ impl ZulufsClient {
             uid,
             gid,
         };
-        let mut resp_opt: Option<InodeAttrResp> = None;
-        for attempt in 0..3u8 {
+        let mut resp_opt: Option<(HomeShardId, InodeAttrResp)> = None;
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -575,21 +574,26 @@ impl ZulufsClient {
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("mkdir exceeded dir partition epoch retries".into())
         })?;
-        self.router
-            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.router.observe_shard_dir_partition_epoch(
+            parent,
+            used_shard,
+            resp.parent_dir_partition_epoch,
+        );
         self.coherence
             .on_entry_created(origin, parent, name, resp.attr.inode_id, true)
             .await;
@@ -641,35 +645,43 @@ impl ZulufsClient {
             expected_size,
             alloc_view_id,
         };
-        let mut resp_opt: Option<OpenFileResp> = None;
-        for attempt in 0..3u8 {
+        let mut resp_opt: Option<(HomeShardId, OpenFileResp)> = None;
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
                 .await
                 .unwrap_or_else(|_| parent.home_shard());
             self.session.ensure_shard_lease(shard).await?;
+            self.session.check_pending_close_backpressure(shard).await?;
             match self
                 .router
                 .call_meta_shard(shard, RpcOpCode::NsCreate, true, &req)
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("create exceeded dir partition epoch retries".into())
         })?;
         self.router
-            .observe_dir_partition_epoch(parent, resp.dir_partition_epoch);
+            .observe_shard_dir_partition_epoch(parent, used_shard, resp.dir_partition_epoch);
         let ino = resp.attr.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
@@ -688,6 +700,12 @@ impl ZulufsClient {
             open_handles: 1,
             writer_handles: 1,
         });
+        let init_limit = resp.attr.quota_root_ino.map(|_| {
+            u64::from(resp.attr.alloc_map.reserved_upper_bound())
+                .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                .max(resp.attr.size)
+        });
+        self.session.set_paid_byte_limit(ino, init_limit);
         drop(_io_guard);
         self.coherence
             .on_entry_created(origin, parent, name, ino, false)
@@ -738,6 +756,7 @@ impl ZulufsClient {
         let handle_id = self.session.alloc_handle_id();
         let shard = inode_id.home_shard();
         self.session.ensure_shard_lease(shard).await?;
+        self.session.check_pending_close_backpressure(shard).await?;
         let resp: OpenFileResp = self
             .router
             .call_meta_shard(
@@ -767,8 +786,13 @@ impl ZulufsClient {
         } else {
             resp.write_mode
         };
+        let mut prev_writers = 0u32;
+        let mut seq_changed_for_limit = false;
+        let mut prev_had_no_qroot = false;
         let updated = self.session.with_inode_state_mut(inode_id, |st| {
             let had_handles = st.open_handles > 0;
+            prev_writers = st.writer_handles;
+            prev_had_no_qroot = st.attr.quota_root_ino.is_none();
             st.open_handles = st.open_handles.saturating_add(1);
             if write {
                 st.writer_handles = st.writer_handles.saturating_add(1);
@@ -781,6 +805,7 @@ impl ZulufsClient {
                 st.write_mode = resp_mode;
             }
             let seq_changed = resp.attr.truncate_seq != st.attr.truncate_seq;
+            seq_changed_for_limit = seq_changed;
             if trunc || seq_changed {
                 st.buffered_small = None;
                 st.attr = resp.attr.clone();
@@ -804,6 +829,33 @@ impl ZulufsClient {
                 open_handles: 1,
                 writer_handles: u32::from(write),
             });
+        }
+        if write {
+            if resp.attr.quota_root_ino.is_some() {
+                if trunc {
+                    let lim = u64::from(resp.attr.alloc_map.reserved_upper_bound())
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                        .max(resp.attr.size);
+                    self.session.set_paid_byte_limit(inode_id, Some(lim));
+                } else if prev_writers == 0
+                    || seq_changed_for_limit
+                    || updated.is_none()
+                    || prev_had_no_qroot
+                {
+                    self.session
+                        .set_paid_byte_limit(inode_id, Some(resp.attr.size));
+                }
+            } else {
+                self.session.set_paid_byte_limit(inode_id, None);
+            }
+            if trunc {
+                self.session.clear_reopened_growth_unverified(inode_id);
+            } else if prev_writers == 0
+                && expected_size.is_none_or(|sz| sz <= resp.attr.size)
+                && resp.attr.alloc_map.reserved_upper_bound() > 0
+            {
+                self.session.mark_reopened_growth_unverified(inode_id);
+            }
         }
         drop(_io_guard);
         if trunc {
@@ -834,16 +886,120 @@ impl ZulufsClient {
         handle: &FileHandle,
         origin: MutationOrigin,
     ) -> Result<()> {
+        let clamp_remaining_reader_state = || async {
+            if handle.writable && self.session.get_inode_state(handle.inode_id).is_some() {
+                let io_lock = self.session.inode_io_lock(handle.inode_id);
+                let _io_guard = io_lock.lock().await;
+                if self.session.local_writer_count(handle.inode_id) != 0 {
+                    return;
+                }
+                if !self.session.is_paused()
+                    && let Ok(ga) = self
+                        .router
+                        .call_meta_shard::<_, GetattrResp>(
+                            handle.inode_id.home_shard(),
+                            RpcOpCode::NsGetattr,
+                            false,
+                            &GetattrReq {
+                                inode_id: handle.inode_id,
+                            },
+                        )
+                        .await
+                {
+                    self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        if st.writer_handles != 0 {
+                            return;
+                        }
+                        st.attr = ga.attr.clone();
+                        st.truncate_fence = ga.truncate_fence;
+                        st.persisted_size = ga.attr.size;
+                        st.dirty_size_reported = true;
+                        st.buffered_small = None;
+                    });
+                } else {
+                    self.session.with_inode_state_mut(handle.inode_id, |st| {
+                        if st.writer_handles != 0 {
+                            return;
+                        }
+                        st.persisted_size = 0;
+                        st.attr.size = 0;
+                        st.dirty_size_reported = true;
+                        st.buffered_small = None;
+                    });
+                }
+            }
+        };
+
         let (final_size, obs_seq) = if handle.writable {
-            let (sz, seq) = file_io::flush_local_small_buffer(
+            match file_io::flush_local_small_buffer(
                 &self.router,
                 &self.session,
                 &self.pool,
                 handle.inode_id,
                 false,
             )
-            .await?;
-            (Some(sz), seq)
+            .await
+            {
+                Ok((sz, seq)) => (Some(sz), seq),
+                Err(flush_err) => {
+                    let seq = self
+                        .session
+                        .get_inode_state(handle.inode_id)
+                        .map_or(0, |s| s.attr.truncate_seq);
+                    if !self.session.is_paused() {
+                        let close_req = CloseFileReq {
+                            inode_id: handle.inode_id,
+                            session_id: self.session.session_id(),
+                            handle_id: handle.handle_id,
+                            write: true,
+                            final_size: None,
+                            observed_truncate_seq: seq,
+                        };
+                        let (close_res, used_pending_trim) = {
+                            let res = self
+                                .router
+                                .call_meta_shard::<_, ()>(
+                                    handle.inode_id.home_shard(),
+                                    RpcOpCode::NsCloseFilePendingTrim,
+                                    true,
+                                    &close_req,
+                                )
+                                .await;
+                            if res
+                                .as_ref()
+                                .is_err_and(SessionAgent::is_unsupported_meta_opcode_error)
+                            {
+                                let fb = self
+                                    .router
+                                    .call_meta_shard::<_, ()>(
+                                        handle.inode_id.home_shard(),
+                                        RpcOpCode::NsCloseFile,
+                                        true,
+                                        &close_req,
+                                    )
+                                    .await;
+                                (fb, false)
+                            } else {
+                                (res, true)
+                            }
+                        };
+                        if let Err(ref close_err) = close_res
+                            && !SessionAgent::is_terminal_close_error(close_err)
+                        {
+                            self.session
+                                .enqueue_pending_close_async(close_req, used_pending_trim)
+                                .await;
+                        }
+                    }
+                    self.coherence
+                        .on_data_mutated(origin, handle.inode_id)
+                        .await;
+                    self.session
+                        .release_inode_handle(handle.inode_id, handle.writable);
+                    clamp_remaining_reader_state().await;
+                    return Err(flush_err);
+                }
+            }
         } else {
             let seq = self
                 .session
@@ -851,22 +1007,75 @@ impl ZulufsClient {
                 .map_or(0, |s| s.attr.truncate_seq);
             (None, seq)
         };
-        let _: () = self
+        let close_req = CloseFileReq {
+            inode_id: handle.inode_id,
+            session_id: self.session.session_id(),
+            handle_id: handle.handle_id,
+            write: handle.writable,
+            final_size,
+            observed_truncate_seq: obs_seq,
+        };
+        let close_res: Result<()> = self
             .router
             .call_meta_shard(
                 handle.inode_id.home_shard(),
                 RpcOpCode::NsCloseFile,
                 true,
-                &CloseFileReq {
-                    inode_id: handle.inode_id,
-                    session_id: self.session.session_id(),
-                    handle_id: handle.handle_id,
-                    write: handle.writable,
-                    final_size,
-                    observed_truncate_seq: obs_seq,
-                },
+                &close_req,
             )
-            .await?;
+            .await;
+        if !self.session.is_paused() {
+            match close_res {
+                Err(ZulufsError::QuotaExceeded(_))
+                    if handle.writable && close_req.final_size.is_some() =>
+                {
+                    let pending_trim_req = CloseFileReq {
+                        final_size: None,
+                        ..close_req.clone()
+                    };
+                    let (fb_res, used_pending_trim) = {
+                        let r = self
+                            .router
+                            .call_meta_shard::<_, ()>(
+                                handle.inode_id.home_shard(),
+                                RpcOpCode::NsCloseFilePendingTrim,
+                                true,
+                                &pending_trim_req,
+                            )
+                            .await;
+                        if r.as_ref()
+                            .is_err_and(SessionAgent::is_unsupported_meta_opcode_error)
+                        {
+                            let r2 = self
+                                .router
+                                .call_meta_shard::<_, ()>(
+                                    handle.inode_id.home_shard(),
+                                    RpcOpCode::NsCloseFile,
+                                    true,
+                                    &pending_trim_req,
+                                )
+                                .await;
+                            (r2, false)
+                        } else {
+                            (r, true)
+                        }
+                    };
+                    if let Err(ref fb_err) = fb_res
+                        && !SessionAgent::is_terminal_close_error(fb_err)
+                    {
+                        self.session
+                            .enqueue_pending_close_async(pending_trim_req, used_pending_trim)
+                            .await;
+                    }
+                }
+                Err(ref err) if !SessionAgent::is_terminal_close_error(err) => {
+                    self.session
+                        .enqueue_pending_close_async(close_req, false)
+                        .await;
+                }
+                _ => {}
+            }
+        }
         // Bump `CoherenceBus` BEFORE dropping `writer_handles` to `0` (`R5 P2-1`).
         if handle.writable {
             self.coherence
@@ -875,7 +1084,15 @@ impl ZulufsClient {
         }
         self.session
             .release_inode_handle(handle.inode_id, handle.writable);
-        Ok(())
+        match close_res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Single-shot POSIX `close(2)`: release local handle refcount and clamp any
+                // remaining open sibling reader handle's cached EOF to committed `Getattr`.
+                clamp_remaining_reader_state().await;
+                Err(err)
+            }
+        }
     }
 
     /// Partition-generation-validated `lookup` utilizing `NegativeDentryCache` + per-`(parent, name)`
@@ -883,6 +1100,12 @@ impl ZulufsClient {
     /// with `mutation_seq` anti-TOCTOU protection (`P1-5`).
     pub async fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeAttr> {
         loop {
+            if self
+                .router
+                .needs_dir_meta_for_negative_candidate(parent, name)
+            {
+                let _ = self.router.get_or_fetch_dir_meta(parent, false).await;
+            }
             if self.router.check_negative_dentry(parent, name) {
                 return Err(ZulufsError::EntryNotFound(name.to_owned()));
             }
@@ -909,10 +1132,15 @@ impl ZulufsClient {
                         parent,
                         name: name.to_owned(),
                     };
-                    let mut rpc_res: Result<LookupDentryResp> = Err(ZulufsError::Busy(
-                        "lookup exceeded dir partition epoch retries".into(),
-                    ));
-                    for attempt in 0..3u8 {
+                    let mut rpc_res: Result<(HomeShardId, LookupDentryResp)> = Err(
+                        ZulufsError::Busy("lookup exceeded dir partition epoch retries".into()),
+                    );
+                    let split_deadline = Instant::now() + Duration::from_secs(20);
+                    for attempt in 0..512u16 {
+                        if attempt > 0 {
+                            let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
                         let shard = self
                             .router
                             .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -924,10 +1152,12 @@ impl ZulufsClient {
                             .await
                         {
                             Ok(r) => {
-                                rpc_res = Ok(r);
+                                rpc_res = Ok((shard, r));
                                 break;
                             }
-                            Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                            Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                                if attempt < 63 || Instant::now() < split_deadline =>
+                            {
                                 self.router.invalidate_dir_meta(parent);
                                 continue;
                             }
@@ -938,10 +1168,11 @@ impl ZulufsClient {
                         }
                     }
                     match rpc_res {
-                        Ok(resp) => {
+                        Ok((used_shard, resp)) => {
                             if let Some(attr) = resp.attr {
-                                self.router.observe_dir_partition_epoch(
+                                self.router.observe_shard_dir_partition_epoch(
                                     parent,
+                                    used_shard,
                                     resp.parent_dir_partition_epoch,
                                 );
                                 if attr.file_type == FileType::Directory {
@@ -952,6 +1183,7 @@ impl ZulufsClient {
                             }
                             self.router.record_negative_dentry_if_unchanged(
                                 parent,
+                                used_shard,
                                 name,
                                 resp.parent_dir_partition_epoch,
                                 pre_seq,
@@ -980,9 +1212,12 @@ impl ZulufsClient {
                 &GetattrReq { inode_id },
             )
             .await?;
-        if resp.attr.file_type == FileType::Directory && resp.dir_partition_epoch > 0 {
-            self.router
-                .observe_dir_partition_epoch(inode_id, resp.dir_partition_epoch);
+        if resp.attr.file_type == FileType::Directory
+            && self
+                .router
+                .needs_dir_meta_refresh(inode_id, resp.dir_partition_epoch)
+        {
+            let _ = self.router.get_or_fetch_dir_meta(inode_id, true).await;
         }
         Ok(resp)
     }
@@ -1015,16 +1250,34 @@ impl ZulufsClient {
             .router
             .call_meta_shard(ino.home_shard(), RpcOpCode::NsSetattr, true, &req)
             .await?;
+        if has_size {
+            self.session.clear_quota_fenced(ino);
+        }
+        let mut ga_opt = None;
         if has_size && let Ok(ga) = self.getattr(ino).await {
             let io_lock = self.session.inode_io_lock(ino);
             let _io_guard = io_lock.lock().await;
             self.session.with_inode_state_mut(ino, |st| {
                 st.persisted_size = ga.attr.size;
-                st.attr = ga.attr;
-                st.truncate_fence = ga.truncate_fence;
+                st.attr = ga.attr.clone();
+                st.truncate_fence = ga.truncate_fence.clone();
                 st.buffered_small = None;
                 st.dirty_size_reported = true;
             });
+            ga_opt = Some(ga);
+        }
+        if has_size {
+            let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+            self.session
+                .set_paid_byte_limit(ino, tail_attr.quota_root_ino.map(|_| tail_attr.size));
+            if u64::from(tail_attr.alloc_map.reserved_upper_bound())
+                .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                > tail_attr.size
+            {
+                self.session.mark_reopened_growth_unverified(ino);
+            } else {
+                self.session.clear_reopened_growth_unverified(ino);
+            }
         }
         self.coherence.on_data_mutated(origin, ino).await;
         Ok(attr)
@@ -1042,11 +1295,37 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.unlink_with_retry_budget(
+            parent,
+            name,
+            removed_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn unlink_with_retry_budget(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = UnlinkReq {
             parent,
             name: name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1057,13 +1336,23 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(shard, RpcOpCode::NsUnlink, true, &req)
                 .await
             {
-                Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "unlink exceeded dir partition epoch retries".into(),
+            ));
         }
         self.coherence
             .on_entry_removed(origin, parent, name, removed_inode, false)
@@ -1126,11 +1415,37 @@ impl ZulufsClient {
         removed_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.rmdir_with_retry_budget(
+            parent,
+            name,
+            removed_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    async fn rmdir_with_retry_budget(
+        &self,
+        parent: InodeId,
+        name: &str,
+        removed_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = RmdirReq {
             parent,
             name: name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1141,13 +1456,23 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(shard, RpcOpCode::NsRmdir, true, &req)
                 .await
             {
-                Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "rmdir exceeded dir partition epoch retries".into(),
+            ));
         }
         if let Some(ino) = removed_inode {
             self.router.invalidate_dir_meta(ino);
@@ -1233,16 +1558,30 @@ impl ZulufsClient {
                 &TruncateReq { inode_id, new_size },
             )
             .await?;
+        self.session.clear_quota_fenced(inode_id);
+        let mut ga_opt = None;
         if let Ok(ga) = self.getattr(inode_id).await {
             let io_lock = self.session.inode_io_lock(inode_id);
             let _io_guard = io_lock.lock().await;
             self.session.with_inode_state_mut(inode_id, |st| {
                 st.persisted_size = ga.attr.size;
-                st.attr = ga.attr;
-                st.truncate_fence = ga.truncate_fence;
+                st.attr = ga.attr.clone();
+                st.truncate_fence = ga.truncate_fence.clone();
                 st.buffered_small = None;
                 st.dirty_size_reported = true;
             });
+            ga_opt = Some(ga);
+        }
+        let tail_attr = ga_opt.as_ref().map_or(&attr, |ga| &ga.attr);
+        self.session
+            .set_paid_byte_limit(inode_id, tail_attr.quota_root_ino.map(|_| tail_attr.size));
+        if u64::from(tail_attr.alloc_map.reserved_upper_bound())
+            .saturating_mul(CHUNK_SIZE_BYTES as u64)
+            > tail_attr.size
+        {
+            self.session.mark_reopened_growth_unverified(inode_id);
+        } else {
+            self.session.clear_reopened_growth_unverified(inode_id);
         }
         self.coherence.on_data_mutated(origin, inode_id).await;
         Ok(attr)
@@ -1264,7 +1603,16 @@ impl ZulufsClient {
         cursor: Option<u64>,
         limit: usize,
     ) -> Result<ReaddirResp> {
-        for attempt in 0..2u8 {
+        let max_attempts: u16 = if partition_epoch.is_some() { 2 } else { 512 };
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..max_attempts {
+            let can_retry_split = partition_epoch.is_none()
+                && (attempt < 63
+                    || (attempt + 1 < max_attempts && Instant::now() < split_deadline));
+            if attempt > 0 && partition_epoch.is_none() {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dm = self
                 .router
                 .get_or_fetch_dir_meta(parent, attempt > 0)
@@ -1292,20 +1640,18 @@ impl ZulufsClient {
                 {
                     Ok(resp) => {
                         let cached_ep = part.map_or(0, |p| p.partition_epoch);
-                        if partition_epoch.is_none()
-                            && attempt == 0
-                            && resp.partition_epoch > cached_ep
-                        {
+                        if can_retry_split && resp.partition_epoch > cached_ep {
                             self.router.invalidate_dir_meta(parent);
                             continue;
                         }
-                        self.router
-                            .observe_dir_partition_epoch(parent, resp.partition_epoch);
+                        self.router.observe_shard_dir_partition_epoch(
+                            parent,
+                            shard,
+                            resp.partition_epoch,
+                        );
                         return Ok(resp);
                     }
-                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
-                        if partition_epoch.is_none() && attempt == 0 =>
-                    {
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. }) if can_retry_split => {
                         self.router.invalidate_dir_meta(parent);
                         continue;
                     }
@@ -1361,23 +1707,23 @@ impl ZulufsClient {
                     .await
                 {
                     Ok(r) => r,
-                    Err(ZulufsError::StaleDirPartitionEpoch { .. })
-                        if partition_epoch.is_none() && attempt == 0 =>
-                    {
+                    Err(ZulufsError::StaleDirPartitionEpoch { .. }) if can_retry_split => {
                         self.router.invalidate_dir_meta(parent);
                         needs_retry = true;
                         break;
                     }
                     Err(err) => return Err(err),
                 };
-                if partition_epoch.is_none()
-                    && attempt == 0
-                    && resp.partition_epoch > part.partition_epoch
-                {
+                if can_retry_split && resp.partition_epoch > part.partition_epoch {
                     self.router.invalidate_dir_meta(parent);
                     needs_retry = true;
                     break;
                 }
+                self.router.observe_shard_dir_partition_epoch(
+                    parent,
+                    part.owner_shard,
+                    resp.partition_epoch,
+                );
                 max_epoch = max_epoch.max(resp.partition_epoch);
                 if counted_shards.insert(part.owner_shard) {
                     total_count = total_count.saturating_add(resp.local_dentry_count);
@@ -1396,7 +1742,6 @@ impl ZulufsClient {
             if needs_retry {
                 continue;
             }
-            self.router.observe_dir_partition_epoch(parent, max_epoch);
             return Ok(ReaddirResp {
                 partition_epoch: max_epoch,
                 entries: merged_entries,
@@ -1437,13 +1782,44 @@ impl ZulufsClient {
         moved_inode: Option<InodeId>,
         origin: MutationOrigin,
     ) -> Result<()> {
+        self.rename_with_retry_budget(
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+            moved_inode,
+            origin,
+            512,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rename_with_retry_budget(
+        &self,
+        src_parent: InodeId,
+        src_name: &str,
+        dst_parent: InodeId,
+        dst_name: &str,
+        moved_inode: Option<InodeId>,
+        origin: MutationOrigin,
+        max_attempts: u16,
+        split_timeout: Duration,
+    ) -> Result<()> {
         let req = RenameReq {
             src_parent,
             src_name: src_name.to_owned(),
             dst_parent,
             dst_name: dst_name.to_owned(),
         };
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + split_timeout;
+        let mut completed = false;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dst_shard = self
                 .router
                 .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
@@ -1454,14 +1830,24 @@ impl ZulufsClient {
                 .call_meta_shard::<_, ()>(dst_shard, RpcOpCode::NsRename, true, &req)
                 .await
             {
-                Ok(()) => break,
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Ok(()) => {
+                    completed = true;
+                    break;
+                }
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(src_parent);
                     self.router.invalidate_dir_meta(dst_parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !completed {
+            return Err(ZulufsError::Busy(
+                "rename exceeded dir partition epoch retries".into(),
+            ));
         }
         self.coherence
             .on_entry_renamed(
@@ -1560,8 +1946,13 @@ impl ZulufsClient {
             uid,
             gid,
         };
-        let mut resp_opt: Option<InodeAttrResp> = None;
-        for attempt in 0..3u8 {
+        let mut resp_opt: Option<(HomeShardId, InodeAttrResp)> = None;
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(parent, name, attempt > 0)
@@ -1573,21 +1964,26 @@ impl ZulufsClient {
                 .await
             {
                 Ok(r) => {
-                    resp_opt = Some(r);
+                    resp_opt = Some((shard, r));
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(parent);
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         }
-        let resp = resp_opt.ok_or_else(|| {
+        let (used_shard, resp) = resp_opt.ok_or_else(|| {
             ZulufsError::Busy("symlink exceeded dir partition epoch retries".into())
         })?;
-        self.router
-            .observe_dir_partition_epoch(parent, resp.parent_dir_partition_epoch);
+        self.router.observe_shard_dir_partition_epoch(
+            parent,
+            used_shard,
+            resp.parent_dir_partition_epoch,
+        );
         self.coherence
             .on_entry_created(origin, parent, name, resp.attr.inode_id, false)
             .await;
@@ -1630,7 +2026,12 @@ impl ZulufsClient {
             new_name: new_name.to_owned(),
         };
         let mut attr_opt: Option<InodeAttr> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let shard = self
                 .router
                 .resolve_dir_partition_shard(new_parent, new_name, attempt > 0)
@@ -1645,7 +2046,9 @@ impl ZulufsClient {
                     attr_opt = Some(a);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(new_parent);
                     continue;
                 }
@@ -1721,9 +2124,9 @@ impl ZulufsClient {
             false,
         )
         .await?;
-        let attr: InodeAttr = self
+        let attr: InodeAttr = match self
             .router
-            .call_meta_shard(
+            .call_meta_shard::<_, InodeAttr>(
                 handle.inode_id.home_shard(),
                 RpcOpCode::NsCommitWriteBarrier,
                 true,
@@ -1734,11 +2137,32 @@ impl ZulufsClient {
                     observed_truncate_seq: obs_seq,
                 },
             )
-            .await?;
-        self.session.with_inode_state_mut(handle.inode_id, |st| {
-            st.attr.size = st.attr.size.max(attr.size);
-            st.dirty_size_reported = true;
-        });
+            .await
+        {
+            Ok(a) => {
+                if a.truncate_seq == obs_seq
+                    && u64::from(a.alloc_map.reserved_upper_bound())
+                        .saturating_mul(CHUNK_SIZE_BYTES as u64)
+                        <= a.size
+                    && self
+                        .session
+                        .get_inode_state(handle.inode_id)
+                        .is_none_or(|st| {
+                            st.attr.truncate_seq == obs_seq && a.size >= st.persisted_size
+                        })
+                {
+                    self.session.clear_quota_fenced(handle.inode_id);
+                }
+                a
+            }
+            Err(e @ ZulufsError::QuotaExceeded(_)) => {
+                self.session.mark_quota_fenced(handle.inode_id);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        self.session
+            .ack_committed_write_barrier(handle.inode_id, &attr, obs_seq);
         self.coherence
             .on_data_mutated(origin, handle.inode_id)
             .await;
@@ -1798,7 +2222,12 @@ impl ZulufsClient {
             observed_truncate_seq: obs_seq,
         };
         let mut res_opt: Option<InodeAttr> = None;
-        for attempt in 0..3u8 {
+        let split_deadline = Instant::now() + Duration::from_secs(20);
+        for attempt in 0..512u16 {
+            if attempt > 0 {
+                let backoff_ms = u64::from(attempt).saturating_mul(5).min(40);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             let dst_shard = self
                 .router
                 .resolve_dir_partition_shard(dst_parent, dst_name, attempt > 0)
@@ -1813,7 +2242,9 @@ impl ZulufsClient {
                     res_opt = Some(a);
                     break;
                 }
-                Err(ZulufsError::StaleDirPartitionEpoch { .. }) if attempt < 2 => {
+                Err(ZulufsError::StaleDirPartitionEpoch { .. })
+                    if attempt < 63 || Instant::now() < split_deadline =>
+                {
                     self.router.invalidate_dir_meta(tmp_parent);
                     self.router.invalidate_dir_meta(dst_parent);
                     continue;
@@ -2187,6 +2618,12 @@ impl ZulufsClient {
                 session_id: self.session.session_id(),
             });
         }
+        if self.session.is_quota_fenced(handle.inode_id) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                handle.inode_id
+            )));
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -2194,12 +2631,20 @@ impl ZulufsClient {
         let ino = handle.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
+        if self.session.is_quota_fenced(ino) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                ino
+            )));
+        }
 
         let state = match self.session.get_inode_state(ino) {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
             _ => {
                 let ga = self.getattr(ino).await?;
+                let mut prev_had_no_qroot = false;
                 if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
+                    prev_had_no_qroot = prev.attr.quota_root_ino.is_none();
                     let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
                     if seq_changed {
                         prev.buffered_small = None;
@@ -2212,8 +2657,12 @@ impl ZulufsClient {
                     prev.truncate_fence = ga.truncate_fence.clone();
                     prev.clone()
                 }) {
+                    if prev_had_no_qroot && ga.attr.quota_root_ino.is_some() {
+                        self.session.set_paid_byte_limit(ino, Some(ga.attr.size));
+                    }
                     updated
                 } else {
+                    let init_limit = ga.attr.quota_root_ino.map(|_| ga.attr.size);
                     let st = LocalInodeState {
                         persisted_size: ga.attr.size,
                         attr: ga.attr,
@@ -2225,6 +2674,7 @@ impl ZulufsClient {
                         writer_handles: 1,
                     };
                     self.session.upsert_inode_state(st.clone());
+                    self.session.set_paid_byte_limit(ino, init_limit);
                     st
                 }
             }
@@ -2258,6 +2708,7 @@ impl ZulufsClient {
                     WriteBufferMode::ExclusiveBuffered { holder_session }
                         if holder_session == self.session.session_id()
                 ) && end <= TINY_KV_MAX_BYTES as u64
+                    && !self.session.is_reopened_growth_unverified(ino)
                     && st.persisted_size == 0
                     && st.attr.size <= TINY_KV_MAX_BYTES as u64
                     && (st.buffered_small.is_some() || st.attr.size == 0);
@@ -2298,51 +2749,159 @@ impl ZulufsClient {
             .ok_or_else(|| ZulufsError::EntryNotFound(format!("{ino:?}")))?;
 
         let mut written = 0usize;
+        let mut trunc_retries = 0u8;
+        let mut last_reserved: Option<(u32, Option<u64>)> = None;
+        let record_partial_written =
+            |written_so_far: usize,
+             cur_state: &LocalInodeState,
+             last_reserved: Option<(u32, Option<u64>)>| {
+                if written_so_far > 0 {
+                    let partial_end = offset + written_so_far as u64;
+                    self.session.with_inode_state_mut(ino, |st| {
+                        let seq_changed = cur_state.attr.truncate_seq != st.attr.truncate_seq;
+                        if seq_changed {
+                            st.buffered_small = None;
+                            st.persisted_size = cur_state.attr.size;
+                            st.attr.size = cur_state.attr.size;
+                            st.dirty_size_reported = true;
+                        }
+                        st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                        st.attr.has_stripe_overrides = cur_state.attr.has_stripe_overrides;
+                        st.attr.truncate_seq = cur_state.attr.truncate_seq;
+                        st.attr.pending_zero_offset = cur_state.attr.pending_zero_offset;
+                        st.truncate_fence = cur_state.truncate_fence.clone();
+                        if partial_end > st.persisted_size {
+                            st.persisted_size = partial_end;
+                            st.dirty_size_reported = false;
+                        }
+                        if partial_end > st.attr.size {
+                            st.attr.size = partial_end;
+                        }
+                    });
+                    if let Some((tseq, lim)) = last_reserved
+                        && cur_state.attr.truncate_seq == tseq
+                    {
+                        self.session.set_paid_byte_limit(ino, lim);
+                    }
+                }
+            };
         while written < data.len() {
+            if self.session.is_quota_fenced(ino) {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                    ino
+                )));
+            }
             let file_off = offset + written as u64;
             let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
             let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
             let step = (data.len() - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
             let slice = &data[written..written + step];
 
-            if !cur_state.attr.alloc_map.is_allocated(chunk_idx) {
-                let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let res: ReserveChunksResp = self
-                    .router
-                    .call_meta_shard(
-                        ino.home_shard(),
-                        RpcOpCode::NsReserveChunks,
-                        true,
-                        &ReserveChunksReq {
-                            inode_id: ino,
-                            target_chunk_idx: chunk_idx,
-                            sparse,
-                        },
+            let step_end = file_off.saturating_add(step as u64);
+            let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
+                && self
+                    .session
+                    .valid_write_cap_for(
+                        zulufs_common::ChunkId::new(ino, chunk_idx),
+                        None,
+                        cur_state.attr.truncate_seq,
+                        step_end,
                     )
-                    .await?;
+                    .is_none();
+            let needs_reserve = !is_alloc
+                || self.session.exceeds_paid_byte_limit(ino, step_end)
+                || (step_end > cur_state.attr.size
+                    && self.session.is_reopened_growth_unverified(ino))
+                || needs_cap;
+            if needs_reserve {
+                let sparse =
+                    !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
+                let res = match file_io::reserve_chunks_v2_or_v1(
+                    &self.router,
+                    &self.session,
+                    ino,
+                    chunk_idx,
+                    sparse,
+                    step_end,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_partial_written(written, &cur_state, last_reserved);
+                        return Err(e);
+                    }
+                };
+                if !res.alloc_map.is_allocated(chunk_idx) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::Codec(format!(
+                        "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
+                        ino
+                    )));
+                }
+                if res.paid_byte_limit.is_some_and(|lim| step_end > lim) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "directory quota paid_byte_limit {:?} is below write end {step_end} for {ino:?}",
+                        res.paid_byte_limit
+                    )));
+                }
                 cur_state.attr.alloc_map = res.alloc_map;
+                self.session.set_paid_byte_limit(ino, res.paid_byte_limit);
+                self.session.clear_reopened_growth_unverified(ino);
+                last_reserved = Some((res.truncate_seq, res.paid_byte_limit));
                 if res.truncate_seq != cur_state.attr.truncate_seq {
-                    let ga = self.getattr(ino).await?;
+                    let ga = match self.getattr(ino).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
+                    };
                     cur_state.attr = ga.attr;
                     cur_state.truncate_fence = ga.truncate_fence;
                     if cur_state.truncate_fence.pending_zero_offset.is_some() {
-                        let _: () = self
+                        if let Err(e) = self
                             .router
-                            .call_meta_shard(
+                            .call_meta_shard::<_, ()>(
                                 ino.home_shard(),
                                 RpcOpCode::NsDrainPendingZero,
                                 true,
                                 &DrainPendingZeroReq { inode_id: ino },
                             )
-                            .await?;
+                            .await
+                        {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
                         cur_state.truncate_fence.pending_zero_offset = None;
                         cur_state.attr.pending_zero_offset = None;
+                    }
+                    if cur_state.attr.truncate_seq != res.truncate_seq {
+                        self.session.set_paid_byte_limit(
+                            ino,
+                            cur_state.attr.quota_root_ino.map(|_| cur_state.attr.size),
+                        );
+                        last_reserved = None;
+                        trunc_retries += 1;
+                        if trunc_retries >= 4 {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(ZulufsError::StaleTruncateSeq {
+                                expected_min: cur_state.attr.truncate_seq,
+                                actual: res.truncate_seq,
+                            });
+                        }
+                        continue;
                     }
                 }
             }
 
-            let _ = file_io::write_chunk_with_enospc_fallback(
+            if let Err(e) = file_io::write_chunk_with_enospc_fallback(
                 &self.router,
+                &self.session,
                 &self.pool,
                 &mut cur_state.attr,
                 &mut cur_state.truncate_fence,
@@ -2350,7 +2909,11 @@ impl ZulufsClient {
                 chunk_off,
                 slice,
             )
-            .await?;
+            .await
+            {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(e);
+            }
 
             written += step;
         }
@@ -2376,6 +2939,11 @@ impl ZulufsClient {
                 st.attr.size = end;
             }
         });
+        if let Some((tseq, lim)) = last_reserved
+            && cur_state.attr.truncate_seq == tseq
+        {
+            self.session.set_paid_byte_limit(ino, lim);
+        }
         drop(_io_guard);
         self.coherence.on_data_mutated(origin, ino).await;
 
@@ -2404,6 +2972,12 @@ impl ZulufsClient {
                 session_id: self.session.session_id(),
             });
         }
+        if self.session.is_quota_fenced(handle.inode_id) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                handle.inode_id
+            )));
+        }
         if data.is_empty() {
             return Ok(0);
         }
@@ -2423,12 +2997,20 @@ impl ZulufsClient {
         let ino = handle.inode_id;
         let io_lock = self.session.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
+        if self.session.is_quota_fenced(ino) {
+            return Err(ZulufsError::QuotaExceeded(format!(
+                "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                ino
+            )));
+        }
 
         let state = match self.session.get_inode_state(ino) {
             Some(s) if !matches!(s.write_mode, WriteBufferMode::DirectUnbuffered) => s,
             _ => {
                 let ga = self.getattr(ino).await?;
+                let mut prev_had_no_qroot = false;
                 if let Some(updated) = self.session.with_inode_state_mut(ino, |prev| {
+                    prev_had_no_qroot = prev.attr.quota_root_ino.is_none();
                     let seq_changed = prev.attr.truncate_seq != ga.attr.truncate_seq;
                     if seq_changed {
                         prev.buffered_small = None;
@@ -2441,8 +3023,12 @@ impl ZulufsClient {
                     prev.truncate_fence = ga.truncate_fence.clone();
                     prev.clone()
                 }) {
+                    if prev_had_no_qroot && ga.attr.quota_root_ino.is_some() {
+                        self.session.set_paid_byte_limit(ino, Some(ga.attr.size));
+                    }
                     updated
                 } else {
+                    let init_limit = ga.attr.quota_root_ino.map(|_| ga.attr.size);
                     let st = LocalInodeState {
                         persisted_size: ga.attr.size,
                         attr: ga.attr,
@@ -2454,6 +3040,7 @@ impl ZulufsClient {
                         writer_handles: 1,
                     };
                     self.session.upsert_inode_state(st.clone());
+                    self.session.set_paid_byte_limit(ino, init_limit);
                     st
                 }
             }
@@ -2490,51 +3077,165 @@ impl ZulufsClient {
             .ok_or_else(|| ZulufsError::EntryNotFound(format!("{ino:?}")))?;
 
         let mut written = 0usize;
+        let mut trunc_retries = 0u8;
+        let mut last_reserved: Option<(u32, Option<u64>)> = None;
+        let record_partial_written =
+            |written_so_far: usize,
+             cur_state: &LocalInodeState,
+             last_reserved: Option<(u32, Option<u64>)>| {
+                if written_so_far > 0 {
+                    let partial_end = offset + written_so_far as u64;
+                    self.session.with_inode_state_mut(ino, |st| {
+                        let seq_changed = cur_state.attr.truncate_seq != st.attr.truncate_seq;
+                        if seq_changed {
+                            st.buffered_small = None;
+                            st.persisted_size = cur_state.attr.size;
+                            st.attr.size = cur_state.attr.size;
+                            st.dirty_size_reported = true;
+                        }
+                        st.attr.alloc_map = cur_state.attr.alloc_map.clone();
+                        st.attr.has_stripe_overrides = cur_state.attr.has_stripe_overrides;
+                        st.attr.truncate_seq = cur_state.attr.truncate_seq;
+                        st.attr.pending_zero_offset = cur_state.attr.pending_zero_offset;
+                        st.truncate_fence = cur_state.truncate_fence.clone();
+                        if partial_end > st.persisted_size {
+                            st.persisted_size = partial_end;
+                            st.dirty_size_reported = false;
+                        }
+                        if partial_end > st.attr.size {
+                            st.attr.size = partial_end;
+                        }
+                    });
+                    if let Some((tseq, lim)) = last_reserved
+                        && cur_state.attr.truncate_seq == tseq
+                    {
+                        self.session.set_paid_byte_limit(ino, lim);
+                    }
+                }
+            };
         while written < total_len {
+            if self.session.is_quota_fenced(ino) {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(ZulufsError::QuotaExceeded(format!(
+                    "inode {:?} is fenced after exceeding directory quota; close or truncate before further writes",
+                    ino
+                )));
+            }
             let file_off = offset + written as u64;
             let chunk_idx = (file_off / CHUNK_SIZE_BYTES as u64) as u32;
             let chunk_off = (file_off % CHUNK_SIZE_BYTES as u64) as u32;
             let step = (total_len - written).min(CHUNK_SIZE_BYTES - chunk_off as usize);
-            let sub = data.subslice(written, step)?;
+            let sub = match data.subslice(written, step) {
+                Ok(s) => s,
+                Err(e) => {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(e);
+                }
+            };
 
-            if !cur_state.attr.alloc_map.is_allocated(chunk_idx) {
-                let sparse = chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
-                let res: ReserveChunksResp = self
-                    .router
-                    .call_meta_shard(
-                        ino.home_shard(),
-                        RpcOpCode::NsReserveChunks,
-                        true,
-                        &ReserveChunksReq {
-                            inode_id: ino,
-                            target_chunk_idx: chunk_idx,
-                            sparse,
-                        },
+            let step_end = file_off.saturating_add(step as u64);
+            let is_alloc = cur_state.attr.alloc_map.is_allocated(chunk_idx);
+            let needs_cap = !self.session.is_legacy_no_write_cap_shard(ino.home_shard())
+                && self
+                    .session
+                    .valid_write_cap_for(
+                        zulufs_common::ChunkId::new(ino, chunk_idx),
+                        None,
+                        cur_state.attr.truncate_seq,
+                        step_end,
                     )
-                    .await?;
+                    .is_none();
+            let needs_reserve = !is_alloc
+                || self.session.exceeds_paid_byte_limit(ino, step_end)
+                || (step_end > cur_state.attr.size
+                    && self.session.is_reopened_growth_unverified(ino))
+                || needs_cap;
+            if needs_reserve {
+                let sparse =
+                    !is_alloc && chunk_idx > cur_state.attr.alloc_map.reserved_upper_bound();
+                let res = match file_io::reserve_chunks_v2_or_v1(
+                    &self.router,
+                    &self.session,
+                    ino,
+                    chunk_idx,
+                    sparse,
+                    step_end,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        record_partial_written(written, &cur_state, last_reserved);
+                        return Err(e);
+                    }
+                };
+                if !res.alloc_map.is_allocated(chunk_idx) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::Codec(format!(
+                        "NsReserveChunksV2 response omitted requested chunk {chunk_idx} for {:?}",
+                        ino
+                    )));
+                }
+                if res.paid_byte_limit.is_some_and(|lim| step_end > lim) {
+                    record_partial_written(written, &cur_state, last_reserved);
+                    return Err(ZulufsError::QuotaExceeded(format!(
+                        "directory quota paid_byte_limit {:?} is below write end {step_end} for {ino:?}",
+                        res.paid_byte_limit
+                    )));
+                }
                 cur_state.attr.alloc_map = res.alloc_map;
+                self.session.set_paid_byte_limit(ino, res.paid_byte_limit);
+                self.session.clear_reopened_growth_unverified(ino);
+                last_reserved = Some((res.truncate_seq, res.paid_byte_limit));
                 if res.truncate_seq != cur_state.attr.truncate_seq {
-                    let ga = self.getattr(ino).await?;
+                    let ga = match self.getattr(ino).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
+                    };
                     cur_state.attr = ga.attr;
                     cur_state.truncate_fence = ga.truncate_fence;
                     if cur_state.truncate_fence.pending_zero_offset.is_some() {
-                        let _: () = self
+                        if let Err(e) = self
                             .router
-                            .call_meta_shard(
+                            .call_meta_shard::<_, ()>(
                                 ino.home_shard(),
                                 RpcOpCode::NsDrainPendingZero,
                                 true,
                                 &DrainPendingZeroReq { inode_id: ino },
                             )
-                            .await?;
+                            .await
+                        {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(e);
+                        }
                         cur_state.truncate_fence.pending_zero_offset = None;
                         cur_state.attr.pending_zero_offset = None;
+                    }
+                    if cur_state.attr.truncate_seq != res.truncate_seq {
+                        self.session.set_paid_byte_limit(
+                            ino,
+                            cur_state.attr.quota_root_ino.map(|_| cur_state.attr.size),
+                        );
+                        last_reserved = None;
+                        trunc_retries += 1;
+                        if trunc_retries >= 4 {
+                            record_partial_written(written, &cur_state, last_reserved);
+                            return Err(ZulufsError::StaleTruncateSeq {
+                                expected_min: cur_state.attr.truncate_seq,
+                                actual: res.truncate_seq,
+                            });
+                        }
+                        continue;
                     }
                 }
             }
 
-            let _ = file_io::write_chunk_dma_with_enospc_fallback(
+            if let Err(e) = file_io::write_chunk_dma_with_enospc_fallback(
                 &self.router,
+                &self.session,
                 &self.pool,
                 &mut cur_state.attr,
                 &mut cur_state.truncate_fence,
@@ -2542,7 +3243,11 @@ impl ZulufsClient {
                 chunk_off,
                 sub,
             )
-            .await?;
+            .await
+            {
+                record_partial_written(written, &cur_state, last_reserved);
+                return Err(e);
+            }
 
             written += step;
         }
@@ -2568,6 +3273,11 @@ impl ZulufsClient {
                 st.attr.size = end;
             }
         });
+        if let Some((tseq, lim)) = last_reserved
+            && cur_state.attr.truncate_seq == tseq
+        {
+            self.session.set_paid_byte_limit(ino, lim);
+        }
         drop(_io_guard);
         self.coherence.on_data_mutated(origin, ino).await;
 
@@ -3286,22 +3996,144 @@ impl ZulufsClient {
         self.router.get_or_fetch_dir_meta(dir_ino, true).await
     }
 
+    pub async fn pre_shard_dir_with_auth(
+        &self,
+        dir_ino: InodeId,
+        shard_ids: Vec<HomeShardId>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<DirMeta> {
+        let req = PreShardDirReq { dir_ino, shard_ids };
+        let dir_meta = match self
+            .router
+            .call_meta_shard_authenticated::<_, zulufs_common::GetDirMetaResp>(
+                dir_ino.home_shard(),
+                RpcOpCode::NsPreShardDirV2,
+                true,
+                role,
+                secret,
+                &req,
+            )
+            .await
+        {
+            Ok(resp) => resp.dir_meta,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsPreShardDir,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                v1.dir_meta.into()
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::GetDirMetaV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsPreShardDir,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                v1.dir_meta.into()
+            }
+            Err(other) => return Err(other),
+        };
+        self.router.invalidate_dir_meta(dir_ino);
+        Ok(dir_meta)
+    }
+
     pub async fn pre_shard_dir(
         &self,
         dir_ino: InodeId,
         shard_ids: Vec<HomeShardId>,
     ) -> Result<DirMeta> {
-        let resp: zulufs_common::GetDirMetaResp = self
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.pre_shard_dir_with_auth(
+            dir_ino,
+            shard_ids,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn split_dir_subrange_with_auth(
+        &self,
+        dir_ino: InodeId,
+        dest_shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<SplitDirSubrangeResp> {
+        let req = SplitDirSubrangeReq {
+            dir_ino,
+            dest_shard,
+        };
+        let resp: SplitDirSubrangeResp = match self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated::<_, SplitDirSubrangeResp>(
                 dir_ino.home_shard(),
-                RpcOpCode::NsPreShardDir,
+                RpcOpCode::NsSplitDirSubrangeV2,
                 true,
-                &PreShardDirReq { dir_ino, shard_ids },
+                role,
+                secret,
+                &req,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::SplitDirSubrangeV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsSplitDirSubrange,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                SplitDirSubrangeResp {
+                    dir_meta: v1.dir_meta.into(),
+                    migrated_entries: v1.migrated_entries,
+                }
+            }
+            Err(ZulufsError::InvalidArgument(ref msg))
+                if msg.contains("unknown op_code")
+                    || msg.contains("unsupported MetaServer RPC op_code") =>
+            {
+                let v1: zulufs_common::SplitDirSubrangeV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        dir_ino.home_shard(),
+                        RpcOpCode::NsSplitDirSubrange,
+                        true,
+                        role,
+                        secret,
+                        &req,
+                    )
+                    .await?;
+                SplitDirSubrangeResp {
+                    dir_meta: v1.dir_meta.into(),
+                    migrated_entries: v1.migrated_entries,
+                }
+            }
+            Err(other) => return Err(other),
+        };
         self.router.invalidate_dir_meta(dir_ino);
-        Ok(resp.dir_meta)
+        Ok(resp)
     }
 
     pub async fn split_dir_subrange(
@@ -3309,33 +4141,31 @@ impl ZulufsClient {
         dir_ino: InodeId,
         dest_shard: HomeShardId,
     ) -> Result<SplitDirSubrangeResp> {
-        let resp: SplitDirSubrangeResp = self
-            .router
-            .call_meta_shard(
-                dir_ino.home_shard(),
-                RpcOpCode::NsSplitDirSubrange,
-                true,
-                &SplitDirSubrangeReq {
-                    dir_ino,
-                    dest_shard,
-                },
-            )
-            .await?;
-        self.router.invalidate_dir_meta(dir_ino);
-        Ok(resp)
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.split_dir_subrange_with_auth(
+            dir_ino,
+            dest_shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
-    pub async fn set_dir_quota(
+    pub async fn set_dir_quota_with_auth(
         &self,
         dir_ino: InodeId,
         max_bytes: u64,
         max_inodes: u64,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
     ) -> Result<DirQuota> {
         self.router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsSetDirQuota,
                 true,
+                role,
+                secret,
                 &SetDirQuotaReq {
                     dir_ino,
                     max_bytes,
@@ -3345,35 +4175,165 @@ impl ZulufsClient {
             .await
     }
 
-    pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
+    pub async fn set_dir_quota(
+        &self,
+        dir_ino: InodeId,
+        max_bytes: u64,
+        max_inodes: u64,
+    ) -> Result<DirQuota> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.set_dir_quota_with_auth(
+            dir_ino,
+            max_bytes,
+            max_inodes,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn get_dir_quota_with_auth(
+        &self,
+        dir_ino: InodeId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<Option<DirQuota>> {
         let resp: GetDirQuotaResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 dir_ino.home_shard(),
                 RpcOpCode::NsGetDirQuota,
                 false,
+                role,
+                secret,
                 &GetDirQuotaReq { dir_ino },
             )
             .await?;
         Ok(resp.quota)
     }
 
-    pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
-        self.router
-            .call_meta_shard(shard, RpcOpCode::NsListTrash, false, &ListTrashReq {})
-            .await
+    pub async fn get_dir_quota(&self, dir_ino: InodeId) -> Result<Option<DirQuota>> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.get_dir_quota_with_auth(
+            dir_ino,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
     }
 
-    pub async fn restore_trash(&self, shard: HomeShardId, op_id: u64) -> Result<InodeId> {
-        let rec: zulufs_common::TrashRecord = self
+    pub async fn list_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<ListTrashResp> {
+        match self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 shard,
-                RpcOpCode::NsRestoreTrash,
+                RpcOpCode::NsListTrashV2,
+                false,
+                role,
+                secret,
+                &ListTrashReq {},
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::ListTrashV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsListTrash,
+                        false,
+                        role,
+                        secret,
+                        &ListTrashReq {},
+                    )
+                    .await?;
+                Ok(v1.into())
+            }
+            Err(ZulufsError::InvalidArgument(msg)) if msg.contains("unknown op_code") => {
+                let v1: zulufs_common::ListTrashV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsListTrash,
+                        false,
+                        role,
+                        secret,
+                        &ListTrashReq {},
+                    )
+                    .await?;
+                Ok(v1.into())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.list_trash_with_auth(
+            shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn restore_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        op_id: u64,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<InodeId> {
+        let rec: zulufs_common::TrashRecord = match self
+            .router
+            .call_meta_shard_authenticated(
+                shard,
+                RpcOpCode::NsRestoreTrashV2,
                 true,
+                role,
+                secret,
                 &RestoreTrashReq { op_id },
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::TrashRecordV1 = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsRestoreTrash,
+                        true,
+                        role,
+                        secret,
+                        &RestoreTrashReq { op_id },
+                    )
+                    .await?;
+                v1.into()
+            }
+            Err(ZulufsError::InvalidArgument(msg)) if msg.contains("unknown op_code") => {
+                let v1: zulufs_common::TrashRecordV1 = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsRestoreTrash,
+                        true,
+                        role,
+                        secret,
+                        &RestoreTrashReq { op_id },
+                    )
+                    .await?;
+                v1.into()
+            }
+            Err(e) => return Err(e),
+        };
+        self.router.invalidate_dir_meta(rec.original_parent);
         self.coherence
             .on_entry_created(
                 MutationOrigin::Usrbio,
@@ -3386,22 +4346,305 @@ impl ZulufsClient {
         Ok(rec.inode_id)
     }
 
-    pub async fn purge_trash(&self, shard: HomeShardId, op_id: Option<u64>) -> Result<u64> {
+    pub async fn restore_trash(&self, shard: HomeShardId, op_id: u64) -> Result<InodeId> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.restore_trash_with_auth(
+            shard,
+            op_id,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn purge_trash_with_auth(
+        &self,
+        shard: HomeShardId,
+        op_id: Option<u64>,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<u64> {
         let resp: PurgeTrashResp = self
             .router
-            .call_meta_shard(
+            .call_meta_shard_authenticated(
                 shard,
                 RpcOpCode::NsPurgeTrash,
                 true,
+                role,
+                secret,
                 &PurgeTrashReq { op_id },
             )
             .await?;
         Ok(resp.purged)
     }
 
-    pub async fn list_inodes(&self, shard: HomeShardId) -> Result<ListInodesResp> {
+    pub async fn purge_trash(&self, shard: HomeShardId, op_id: Option<u64>) -> Result<u64> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.purge_trash_with_auth(
+            shard,
+            op_id,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+
+    pub async fn list_inodes_with_auth(
+        &self,
+        shard: HomeShardId,
+        role: zulufs_common::ControlAuthRole,
+        secret: &[u8; 32],
+    ) -> Result<ListInodesResp> {
         self.router
-            .call_meta_shard(shard, RpcOpCode::NsListInodes, false, &ListInodesReq {})
+            .call_meta_shard_authenticated(
+                shard,
+                RpcOpCode::NsListInodes,
+                false,
+                role,
+                secret,
+                &ListInodesReq {},
+            )
             .await
+    }
+
+    pub async fn list_inodes(&self, shard: HomeShardId) -> Result<ListInodesResp> {
+        let secret = zulufs_common::default_admin_auth_secret();
+        self.list_inodes_with_auth(
+            shard,
+            zulufs_common::ControlAuthRole::OperatorAdmin,
+            &secret,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod split_retry_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::future::Future;
+    use std::pin::Pin;
+    use zulufs_common::{
+        ChainTable, DirMeta, DirectoryPartitionRange, GetChainTableResp, GetDirMetaResp,
+        PlacementGetShardMapResp, SessionHeartbeatResp, SessionHeartbeatV2Resp,
+    };
+    use zulufs_transport::{RpcContext, RpcHandler, TcpTransport};
+
+    struct AlwaysStaleSplitMockMeta {
+        ep_str: parking_lot::RwLock<String>,
+    }
+
+    impl RpcHandler for AlwaysStaleSplitMockMeta {
+        fn handle_rpc(
+            &self,
+            ctx: RpcContext,
+            _payload: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+            let ep = self.ep_str.read().clone();
+            Box::pin(async move {
+                match RpcOpCode::from_u16(ctx.header.op_code) {
+                    Some(RpcOpCode::PlacementGetChainTable) => {
+                        zulufs_common::encode_compact_bytes(&GetChainTableResp {
+                            chain_table: ChainTable::default(),
+                            active_alloc_view_id: 0,
+                        })
+                    }
+                    Some(RpcOpCode::PlacementGetShardMap) => {
+                        let mut shard_routes = BTreeMap::new();
+                        shard_routes.insert(HomeShardId(0), vec![ep]);
+                        zulufs_common::encode_compact_bytes(&PlacementGetShardMapResp {
+                            shard_routes,
+                        })
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeat) => {
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatResp {
+                            heartbeat_seq: 1,
+                        })
+                    }
+                    Some(RpcOpCode::NsSessionHeartbeatV2) => {
+                        zulufs_common::encode_compact_bytes(&SessionHeartbeatV2Resp {
+                            heartbeat_seq: 1,
+                            fenced_inodes: Vec::new(),
+                        })
+                    }
+                    Some(RpcOpCode::NsGetDirMeta) => {
+                        let dm = DirMeta::single_partition(
+                            InodeId::ROOT,
+                            DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&zulufs_common::GetDirMetaV1Resp {
+                            dir_meta: zulufs_common::DirMetaV1::from(&dm),
+                        })
+                    }
+                    Some(RpcOpCode::NsGetDirMetaV2) => {
+                        let dm = DirMeta::single_partition(
+                            InodeId::ROOT,
+                            DirectoryPartitionRange::new(0, u16::MAX, HomeShardId(0), 1).unwrap(),
+                        );
+                        zulufs_common::encode_compact_bytes(&GetDirMetaResp {
+                            dir_meta: dm,
+                            parent_gen: 0,
+                        })
+                    }
+                    Some(RpcOpCode::NsCreate) => {
+                        let attr = InodeAttr {
+                            inode_id: InodeId::new(HomeShardId(0), 42).unwrap(),
+                            file_type: FileType::Regular,
+                            mode: 0o644,
+                            uid: 0,
+                            gid: 0,
+                            nlink: 1,
+                            size: 0,
+                            atime_ns: 0,
+                            mtime_ns: 0,
+                            ctime_ns: 0,
+                            durability: zulufs_common::DurabilityPolicy::DurableCraq3,
+                            data_generation: 2,
+                            truncate_seq: 0,
+                            pending_zero_offset: None,
+                            stripe_seed: zulufs_common::StripeSeed::default(),
+                            has_stripe_overrides: false,
+                            symlink_target: None,
+                            quota_root_ino: None,
+                            alloc_map: zulufs_common::ChunkAllocMap::default(),
+                        };
+                        zulufs_common::encode_compact_bytes(&OpenFileResp {
+                            attr,
+                            alloc_map: zulufs_common::ChunkAllocMap::default(),
+                            truncate_fence: InodeTruncateFence::default(),
+                            write_mode: WriteBufferMode::DirectUnbuffered,
+                            writer_count: 1,
+                            dir_partition_epoch: 1,
+                        })
+                    }
+                    Some(RpcOpCode::NsCloseFile) | Some(RpcOpCode::NsCloseFilePendingTrim) => {
+                        Ok(Bytes::new())
+                    }
+                    Some(RpcOpCode::NsUnlink) => {
+                        let req: UnlinkReq = zulufs_common::decode_compact(&_payload)?;
+                        if req.name == "fail_perm.tmp" {
+                            Err(ZulufsError::PermissionDenied("unlink denied".into()))
+                        } else {
+                            Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: 2,
+                                actual: 1,
+                            })
+                        }
+                    }
+                    Some(RpcOpCode::NsUnlinkChecked) => {
+                        let req: CheckedUnlinkReq = zulufs_common::decode_compact(&_payload)?;
+                        if req.req.name == "fail_perm.tmp" {
+                            Err(ZulufsError::PermissionDenied("unlink denied".into()))
+                        } else {
+                            Err(ZulufsError::StaleDirPartitionEpoch {
+                                expected: 2,
+                                actual: 1,
+                            })
+                        }
+                    }
+                    Some(RpcOpCode::NsRmdir | RpcOpCode::NsRename) => {
+                        Err(ZulufsError::StaleDirPartitionEpoch {
+                            expected: 2,
+                            actual: 1,
+                        })
+                    }
+                    other => Err(ZulufsError::InvalidArgument(format!(
+                        "unexpected mock op: {other:?}"
+                    ))),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unlink_rmdir_and_rename_return_busy_instead_of_false_ok_on_exhausted_split_retries() {
+        let tcp = TcpTransport::new();
+        let handler = Arc::new(AlwaysStaleSplitMockMeta {
+            ep_str: parking_lot::RwLock::new(String::new()),
+        });
+        let ep = tcp
+            .bind_and_serve("127.0.0.1:0", Arc::clone(&handler) as _, None)
+            .await
+            .expect("bind mock meta");
+        *handler.ep_str.write() = ep.as_str().to_owned();
+
+        let client = ZulufsClient::connect(ZulufsClientConfig::new(vec![ep]))
+            .await
+            .expect("connect client");
+
+        // Exhaust `max_attempts = 4` well before `split_timeout = 20s`:
+        // MUST return `Err(ZulufsError::Busy(_))` instead of silently succeeding with `Ok(())`!
+        let unlink_err = client
+            .unlink_with_retry_budget(
+                InodeId::ROOT,
+                "ghost.bin",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted unlink split retries must not return Ok(())");
+        assert!(
+            matches!(unlink_err, ZulufsError::Busy(_)),
+            "expected Busy, got {unlink_err:?}"
+        );
+
+        let rmdir_err = client
+            .rmdir_with_retry_budget(
+                InodeId::ROOT,
+                "ghost_dir",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted rmdir split retries must not return Ok(())");
+        assert!(
+            matches!(rmdir_err, ZulufsError::Busy(_)),
+            "expected Busy, got {rmdir_err:?}"
+        );
+
+        let rename_err = client
+            .rename_with_retry_budget(
+                InodeId::ROOT,
+                "src.bin",
+                InodeId::ROOT,
+                "dst.bin",
+                None,
+                MutationOrigin::Usrbio,
+                4,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect_err("exhausted rename split retries must not return Ok(())");
+        assert!(
+            matches!(rename_err, ZulufsError::Busy(_)),
+            "expected Busy, got {rename_err:?}"
+        );
+
+        // `CheckpointWriter::abort` MUST release its local writer handle AND surface `.tmp`
+        // `NsUnlink` errors without emitting a false `CoherenceBus` removal!
+        let cw = client
+            .create_checkpoint_writer(InodeId::ROOT, "fail_perm.tmp", 0o644, Some(4096), 2)
+            .await
+            .expect("create mock ckpt writer");
+        let tmp_ino = cw.inode_id();
+        let pre_epoch = client.coherence().current_epoch();
+        let abort_err = cw
+            .abort()
+            .await
+            .expect_err("failed .tmp unlink on abort must surface error");
+        assert!(matches!(abort_err, ZulufsError::PermissionDenied(_)));
+        assert_eq!(client.session().local_writer_count(tmp_ino), 0);
+        assert_eq!(
+            client.coherence().current_epoch(),
+            pre_epoch,
+            "failed .tmp unlink must not emit false CoherenceBus entry-removed invalidation"
+        );
+
+        client.shutdown();
+        tcp.shutdown();
     }
 }
