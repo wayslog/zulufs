@@ -34408,9 +34408,8 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
         DirQuota, GetDirQuotaReq, HomeShardId, InodeId, ListInodesReq, ListInodesResp,
         ListTrashReq, ListTrashResp, MkdirReq, PosixErrorKind, PreShardDirReq, PurgeTrashReq,
         PurgeTrashResp, RenameReq, ReserveChunksReq, RestoreTrashReq, RpcOpCode, SetDirQuotaReq,
-        TrashRecord, UnlinkReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader,
-        ZulufsError, current_wall_ms, open_authenticated_admin_response,
-        seal_authenticated_payload_with_nonce,
+        UnlinkReq, WIRE_FLAG_HAS_AUTH_ENVELOPE, WIRE_FLAG_MUTATING, WireFrameHeader, ZulufsError,
+        current_wall_ms, open_authenticated_admin_response, seal_authenticated_payload_with_nonce,
     };
     use zulufs_meta::MetaAuthConfig;
     use zulufs_meta::namespace::types::encode_ino_key3;
@@ -34762,8 +34761,21 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
     )
     .await;
     req_id += 1;
-    let lt_resp: ListTrashResp = zulufs_common::decode_compact(&raw_lt).unwrap();
-    assert_eq!(lt_resp.items.len(), 2);
+    let lt_v1_resp: zulufs_common::ListTrashV1Resp =
+        zulufs_common::decode_compact(&raw_lt).unwrap();
+    assert_eq!(lt_v1_resp.items.len(), 2);
+
+    let (raw_lt_v2, _, _) = call_admin(
+        RpcOpCode::NsListTrashV2,
+        false,
+        &cases[1].2,
+        [0x56; 16],
+        req_id,
+    )
+    .await;
+    req_id += 1;
+    let lt_v2_resp: ListTrashResp = zulufs_common::decode_compact(&raw_lt_v2).unwrap();
+    assert_eq!(lt_v2_resp.items.len(), 2);
 
     let (raw_li, _, _) = call_admin(
         RpcOpCode::NsListInodes,
@@ -34797,7 +34809,7 @@ async fn cycle26_security_admin_rpc_auth_and_cross_quota_rename_full_tail_charge
         req_id,
     )
     .await;
-    let rt_resp: TrashRecord = zulufs_common::decode_compact(&raw_rt).unwrap();
+    let rt_resp: zulufs_common::TrashRecordV1 = zulufs_common::decode_compact(&raw_rt).unwrap();
     assert_eq!(rt_resp.inode_id, f2.inode_id);
 
     srv_a.shutdown().await;

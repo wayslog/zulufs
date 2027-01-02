@@ -505,7 +505,9 @@ pub(crate) const fn is_operator_admin_ns_rpc(op: RpcOpCode) -> bool {
             | RpcOpCode::NsSplitDirSubrangeV2
             | RpcOpCode::NsSetDirQuota
             | RpcOpCode::NsListTrash
+            | RpcOpCode::NsListTrashV2
             | RpcOpCode::NsRestoreTrash
+            | RpcOpCode::NsRestoreTrashV2
             | RpcOpCode::NsPurgeTrash
             | RpcOpCode::NsListInodes
     )
@@ -1947,9 +1949,18 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                 encode_ok(&self.ns_for_shard(Some(sh))?.get_dir_quota(req).await?)
             }
             RpcOpCode::NsListTrash => {
+                let resp = self.ns_for_shard(target_shard)?.list_trash().await?;
+                encode_ok(&zulufs_common::ListTrashV1Resp::from(resp))
+            }
+            RpcOpCode::NsListTrashV2 => {
                 encode_ok(&self.ns_for_shard(target_shard)?.list_trash().await?)
             }
             RpcOpCode::NsRestoreTrash => {
+                let req = zulufs_common::decode_compact(&payload)?;
+                let resp = self.ns_for_shard(target_shard)?.restore_trash(req).await?;
+                encode_ok(&zulufs_common::TrashRecordV1::from(resp))
+            }
+            RpcOpCode::NsRestoreTrashV2 => {
                 let req = zulufs_common::decode_compact(&payload)?;
                 encode_ok(&self.ns_for_shard(target_shard)?.restore_trash(req).await?)
             }

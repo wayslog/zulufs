@@ -4211,16 +4211,49 @@ impl ZulufsClient {
         role: zulufs_common::ControlAuthRole,
         secret: &[u8; 32],
     ) -> Result<ListTrashResp> {
-        self.router
+        match self
+            .router
             .call_meta_shard_authenticated(
                 shard,
-                RpcOpCode::NsListTrash,
+                RpcOpCode::NsListTrashV2,
                 false,
                 role,
                 secret,
                 &ListTrashReq {},
             )
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::ListTrashV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsListTrash,
+                        false,
+                        role,
+                        secret,
+                        &ListTrashReq {},
+                    )
+                    .await?;
+                Ok(v1.into())
+            }
+            Err(ZulufsError::InvalidArgument(msg)) if msg.contains("unknown op_code") => {
+                let v1: zulufs_common::ListTrashV1Resp = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsListTrash,
+                        false,
+                        role,
+                        secret,
+                        &ListTrashReq {},
+                    )
+                    .await?;
+                Ok(v1.into())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn list_trash(&self, shard: HomeShardId) -> Result<ListTrashResp> {
@@ -4240,17 +4273,49 @@ impl ZulufsClient {
         role: zulufs_common::ControlAuthRole,
         secret: &[u8; 32],
     ) -> Result<InodeId> {
-        let rec: zulufs_common::TrashRecord = self
+        let rec: zulufs_common::TrashRecord = match self
             .router
             .call_meta_shard_authenticated(
                 shard,
-                RpcOpCode::NsRestoreTrash,
+                RpcOpCode::NsRestoreTrashV2,
                 true,
                 role,
                 secret,
                 &RestoreTrashReq { op_id },
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ZulufsError::UnsupportedOperation(_)) => {
+                let v1: zulufs_common::TrashRecordV1 = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsRestoreTrash,
+                        true,
+                        role,
+                        secret,
+                        &RestoreTrashReq { op_id },
+                    )
+                    .await?;
+                v1.into()
+            }
+            Err(ZulufsError::InvalidArgument(msg)) if msg.contains("unknown op_code") => {
+                let v1: zulufs_common::TrashRecordV1 = self
+                    .router
+                    .call_meta_shard_authenticated(
+                        shard,
+                        RpcOpCode::NsRestoreTrash,
+                        true,
+                        role,
+                        secret,
+                        &RestoreTrashReq { op_id },
+                    )
+                    .await?;
+                v1.into()
+            }
+            Err(e) => return Err(e),
+        };
         self.router.invalidate_dir_meta(rec.original_parent);
         self.coherence
             .on_entry_created(

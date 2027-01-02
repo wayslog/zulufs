@@ -114,6 +114,8 @@ pub enum RpcOpCode {
     NsGetDirMetaV2 = 0x0346,
     NsSplitDirSubrangeV2 = 0x0347,
     NsPreShardDirV2 = 0x0348,
+    NsListTrashV2 = 0x0349,
+    NsRestoreTrashV2 = 0x034A,
 
     // --- Client Session Callbacks (`0x04xx`) ---
     ClientFlushWriteBuffer = 0x0401,
@@ -248,6 +250,8 @@ impl RpcOpCode {
             0x0346 => Some(Self::NsGetDirMetaV2),
             0x0347 => Some(Self::NsSplitDirSubrangeV2),
             0x0348 => Some(Self::NsPreShardDirV2),
+            0x0349 => Some(Self::NsListTrashV2),
+            0x034A => Some(Self::NsRestoreTrashV2),
             0x0401 => Some(Self::ClientFlushWriteBuffer),
             0x0402 => Some(Self::ClientRevokeWriteBuffer),
             0x0501 => Some(Self::StorageWriteChunk),
@@ -2195,7 +2199,72 @@ pub struct TrashRecord {
     pub quota_bytes: u64,
 }
 
-/// Lists active delayed-trash entries on a shard (`0x032B`).
+/// Legacy V1 wire representation of [`TrashRecord`] matching `origin/main` (`NsListTrash` `0x032B`
+/// and `NsRestoreTrash` `0x032C`) so rolling upgrades never hit positional postcard EOF/trailing-bytes errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashRecordV1 {
+    pub op_id: u64,
+    pub inode_id: InodeId,
+    pub file_type: FileType,
+    pub original_parent: InodeId,
+    pub original_name: String,
+    pub trash_name: String,
+    pub expires_at_ms: u64,
+}
+
+impl From<TrashRecord> for TrashRecordV1 {
+    fn from(r: TrashRecord) -> Self {
+        Self {
+            op_id: r.op_id,
+            inode_id: r.inode_id,
+            file_type: r.file_type,
+            original_parent: r.original_parent,
+            original_name: r.original_name,
+            trash_name: r.trash_name,
+            expires_at_ms: r.expires_at_ms,
+        }
+    }
+}
+
+impl From<TrashRecordV1> for TrashRecord {
+    fn from(r: TrashRecordV1) -> Self {
+        Self {
+            op_id: r.op_id,
+            inode_id: r.inode_id,
+            file_type: r.file_type,
+            original_parent: r.original_parent,
+            original_name: r.original_name,
+            trash_name: r.trash_name,
+            expires_at_ms: r.expires_at_ms,
+            quota_root_ino: None,
+            quota_bytes: 0,
+        }
+    }
+}
+
+/// Legacy V1 wire response for `NsListTrash` (`0x032B`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTrashV1Resp {
+    pub items: Vec<TrashRecordV1>,
+}
+
+impl From<ListTrashResp> for ListTrashV1Resp {
+    fn from(r: ListTrashResp) -> Self {
+        Self {
+            items: r.items.into_iter().map(TrashRecordV1::from).collect(),
+        }
+    }
+}
+
+impl From<ListTrashV1Resp> for ListTrashResp {
+    fn from(r: ListTrashV1Resp) -> Self {
+        Self {
+            items: r.items.into_iter().map(TrashRecord::from).collect(),
+        }
+    }
+}
+
+/// Lists active delayed-trash entries on a shard (`0x032B` V1 / `0x0349` V2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListTrashReq {}
 
@@ -2204,7 +2273,7 @@ pub struct ListTrashResp {
     pub items: Vec<TrashRecord>,
 }
 
-/// Restores a trashed entry back to its original parent/name (`0x032C`).
+/// Restores a trashed entry back to its original parent/name (`0x032C` V1 / `0x034A` V2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreTrashReq {
     pub op_id: u64,
