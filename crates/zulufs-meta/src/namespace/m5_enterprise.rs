@@ -3763,7 +3763,11 @@ pub(crate) async fn apply_purge_trash<K: KvEngine + DirIndexStore>(
             }
         }
     } else {
+        const MAX_BULK_PURGE_TRASH_PER_BATCH: usize = 256;
         for (exp_ms, op_id) in fsm.expired_trash_op_ids(ts_ms) {
+            if to_purge.len() >= MAX_BULK_PURGE_TRASH_PER_BATCH {
+                break;
+            }
             if kv
                 .get(cfs.state_cf, &encode_u64_key3(b"HI/", op_id))
                 .await?

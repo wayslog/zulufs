@@ -1181,6 +1181,11 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
                             format!("{op:?} does not accept {role:?} auth envelopes"),
                         )),
                     },
+                    _ if (op as u16 & 0xFF00) == 0x0300
+                        && role == ControlAuthRole::ClusterNode =>
+                    {
+                        Ok(self.auth.node_secret)
+                    }
                     _ => Err(ZulufsError::PermissionDenied(format!(
                         "{op:?} does not accept control-plane auth envelopes"
                     ))),
@@ -1205,18 +1210,20 @@ impl<K: KvEngine + DirIndexStore> MetaRpcHandler<K> {
         let exp_wall = ts_ms
             .saturating_add(DEFAULT_AUTH_MAX_SKEW_MS)
             .saturating_add(crate::placement::autonomy::AUTH_NONCE_CLOCK_MARGIN_MS);
+        let is_authenticated_ns = is_cluster_ns
+            || is_admin_ns
+            || ((op as u16 & 0xFF00) == 0x0300 && role == ControlAuthRole::ClusterNode);
         if is_admin_ns
             && let Ok(ns) = self.ns_for_shard(ctx.header.target_shard())
             && !ns.is_leader()
         {
             return Err(ns.not_leader_err());
         }
-        if is_cluster_ns || is_admin_ns {
+        if is_authenticated_ns {
             let mut nonces = self.ns_cluster_nonces.lock();
             nonces.check_and_insert(op, nonce, exp_wall, now_ms, std::time::Instant::now())?;
         }
-        let auth_nonce =
-            (!is_raft && !is_cluster_ns && !is_admin_ns).then_some((scope, nonce, exp_wall));
+        let auth_nonce = (!is_raft && !is_authenticated_ns).then_some((scope, nonce, exp_wall));
         let peer_resp_seal = is_raft.then_some((self.auth.node_secret, self.node_id, nonce));
         let target_resp_seal = resolved_target_seal.map(|(k, tid)| (k, tid, nonce));
         let admin_resp_seal = (!is_raft && target_resp_seal.is_none()).then_some((

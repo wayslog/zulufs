@@ -6782,8 +6782,10 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             })?
             .clone();
         let payload = Bytes::from(zulufs_common::encode_compact(req)?);
-        let use_cluster_auth = crate::server::is_cluster_node_ns_rpc(op)
-            || crate::server::is_operator_admin_ns_rpc(op);
+        // Authenticate and response-seal EVERY Meta-to-Meta RPC (including NsCommitWriteBarrier,
+        // NsCloseFile, NsGetAttr, NsGetDirMeta/V2, etc.) so on-path attackers cannot tamper with
+        // internal cross-shard control-plane traffic.
+        let use_cluster_auth = true;
         let flags = if mutating {
             zulufs_common::WIRE_FLAG_MUTATING
         } else {
@@ -12674,78 +12676,88 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> zulufs_common::Result<zulufs_common::PurgeTrashResp> {
         let targeted_single = req.op_id.is_some();
         let self_shard = self.fsm.config().home_shard;
-        let mut forced_inos: std::collections::BTreeSet<InodeId> =
-            std::collections::BTreeSet::new();
-        let mut raw_opt: Option<Vec<u8>> = None;
-        for _attempt in 0..64u8 {
-            let mut cand_set = forced_inos.clone();
-            let op_ids: Vec<u64> = if let Some(op_id) = req.op_id {
-                vec![op_id]
-            } else {
-                self.fsm
-                    .expired_trash_op_ids(now_wall_ms().saturating_add(5_000))
-                    .into_iter()
-                    .map(|(_, op_id)| op_id)
-                    .take(256)
-                    .collect()
-            };
-            for op_id in op_ids {
-                if let Ok(Some(raw_rec)) = self
-                    .kv
-                    .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
-                    .await
-                    && let Ok(rec) = schema::decode_persisted_trash_record(&raw_rec)
-                    && rec.inode_id.home_shard() == self_shard
-                    && rec.file_type == FileType::Regular
-                    && let Ok(Some(attr)) = self
-                        .fsm
-                        .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+        let max_batches = if targeted_single { 1usize } else { 64usize };
+        let mut total_purged = 0u64;
+        for _batch_idx in 0..max_batches {
+            let mut forced_inos: std::collections::BTreeSet<InodeId> =
+                std::collections::BTreeSet::new();
+            let mut raw_opt: Option<Vec<u8>> = None;
+            for _attempt in 0..64u8 {
+                let mut cand_set = forced_inos.clone();
+                let op_ids: Vec<u64> = if let Some(op_id) = req.op_id {
+                    vec![op_id]
+                } else {
+                    self.fsm
+                        .expired_trash_op_ids(now_wall_ms().saturating_add(5_000))
+                        .into_iter()
+                        .map(|(_, op_id)| op_id)
+                        .take(256)
+                        .collect()
+                };
+                for op_id in op_ids {
+                    if let Ok(Some(raw_rec)) = self
+                        .kv
+                        .get(self.cfs.state_cf, &encode_u64_key(b"H/", op_id))
                         .await
-                    && attr.nlink <= 1
-                    && attr.quota_root_ino.is_some()
-                {
-                    cand_set.insert(rec.inode_id);
-                }
-            }
-            let cands: Vec<InodeId> = cand_set.into_iter().collect();
-            let _stripe_guards = self.lock_write_cap_freeze_stripes(&cands).await;
-            let frozen = self.freeze_and_revoke_inodes(&cands, 30_000).await?;
-            match self
-                .propose_internal(NamespaceCmd::PurgeTrash(req.clone()))
-                .await
-            {
-                Ok(raw) => {
-                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
-                    raw_opt = Some(raw);
-                    break;
-                }
-                Err(ZulufsError::StaleHandle(ref msg))
-                    if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
-                {
-                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
-                    if let Some(raw_id) = msg
-                        .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
-                        .and_then(|s| s.parse::<u64>().ok())
+                        && let Ok(rec) = schema::decode_persisted_trash_record(&raw_rec)
+                        && rec.inode_id.home_shard() == self_shard
+                        && rec.file_type == FileType::Regular
+                        && let Ok(Some(attr)) = self
+                            .fsm
+                            .load_inode(self.kv.as_ref(), self.cfs, rec.inode_id)
+                            .await
+                        && attr.nlink <= 1
+                        && attr.quota_root_ino.is_some()
                     {
-                        forced_inos.insert(InodeId::from_raw(raw_id));
+                        cand_set.insert(rec.inode_id);
                     }
                 }
-                Err(e) => {
-                    self.unfreeze_inodes_if_still_frozen(&frozen).await;
-                    return Err(e);
+                let cands: Vec<InodeId> = cand_set.into_iter().collect();
+                let _stripe_guards = self.lock_write_cap_freeze_stripes(&cands).await;
+                let frozen = self.freeze_and_revoke_inodes(&cands, 30_000).await?;
+                match self
+                    .propose_internal(NamespaceCmd::PurgeTrash(req.clone()))
+                    .await
+                {
+                    Ok(raw) => {
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                        raw_opt = Some(raw);
+                        break;
+                    }
+                    Err(ZulufsError::StaleHandle(ref msg))
+                        if msg.starts_with("WRITE_CAP_REVOKE_REQUIRED:") =>
+                    {
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                        if let Some(raw_id) = msg
+                            .strip_prefix("WRITE_CAP_REVOKE_REQUIRED:")
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            forced_inos.insert(InodeId::from_raw(raw_id));
+                        }
+                    }
+                    Err(e) => {
+                        self.unfreeze_inodes_if_still_frozen(&frozen).await;
+                        return Err(e);
+                    }
                 }
             }
+            let raw = raw_opt.ok_or_else(|| {
+                ZulufsError::Busy("purge_trash write-capability revocation contended; retry".into())
+            })?;
+            let batch_resp: zulufs_common::PurgeTrashResp = zulufs_common::decode_compact(&raw)?;
+            total_purged = total_purged.saturating_add(batch_resp.purged);
+            if targeted_single || batch_resp.purged < 256 {
+                break;
+            }
         }
-        let raw = raw_opt.ok_or_else(|| {
-            ZulufsError::Busy("purge_trash write-capability revocation contended; retry".into())
-        })?;
-        let resp: zulufs_common::PurgeTrashResp = zulufs_common::decode_compact(&raw)?;
-        if resp.purged > 0 {
+        if total_purged > 0 {
             let _ = self.run_outbox_delivery_pass().await;
         } else if targeted_single {
             self.flush_pending_outbox_best_effort().await;
         }
-        Ok(resp)
+        Ok(zulufs_common::PurgeTrashResp {
+            purged: total_purged,
+        })
     }
 
     pub async fn prune_outbox_dedup(

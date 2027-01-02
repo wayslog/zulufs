@@ -602,6 +602,10 @@ pub struct StorageRpcServer<K: KvEngine> {
     require_peer_auth: AtomicBool,
     /// Persisted per-inode `WriteCapToken` revocation floors (`ino -> (min_cap_gen, retention_until_ms)`).
     revoked_inode_caps: RwLock<HashMap<InodeId, (u64, u64)>>,
+    /// Shared/exclusive drain gate: write RPCs hold a shared read guard from `enforce_write_cap`
+    /// through replication completion, while `StorageRevokeWriteCap` acquires an exclusive write
+    /// guard after persisting the revocation floor and before ACKing.
+    pub(crate) write_cap_revoke_gate: tokio::sync::RwLock<()>,
     /// Persisted per-shard `WriteCapToken` revocation epochs (`shard -> min_shard_cap_epoch`).
     min_shard_cap_epochs: RwLock<HashMap<HomeShardId, u64>>,
     /// Serializes durable `wci/` and `wcs/` floor updates between `StorageRevokeWriteCap` and
@@ -898,6 +902,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
             last_peer_key_refresh: Mutex::new(None),
             require_peer_auth: AtomicBool::new(!config.meta_endpoints.is_empty()),
             revoked_inode_caps: RwLock::new(persisted_inode_caps),
+            write_cap_revoke_gate: tokio::sync::RwLock::new(()),
             min_shard_cap_epochs: RwLock::new(persisted_shard_epochs),
             write_cap_revoke_lock: tokio::sync::Mutex::new(()),
             peer_auth_epochs_synced: AtomicBool::new(false),
@@ -2193,6 +2198,10 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     .or_insert(epoch);
             }
         }
+        // Drain all in-flight writes that passed `enforce_write_cap` before the updated
+        // revocation floor became visible, guaranteeing zero late writes after revocation ACK.
+        let _drain_guard = self.write_cap_revoke_gate.write().await;
+        drop(_drain_guard);
         Ok(Bytes::from(zulufs_common::encode_compact(
             &StorageRevokeWriteCapResp { applied: true },
         )?))
@@ -3826,6 +3835,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 "StorageStreamSubblock exceeds 64 MiB chunk boundary".into(),
             ));
         }
+        let _revoke_gate_guard = self.write_cap_revoke_gate.read().await;
         self.enforce_write_cap(
             cap.as_ref(),
             req.chain_id,
@@ -4094,6 +4104,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                 req.offset, end_in_chunk
             )));
         }
+        let _revoke_gate_guard = self.write_cap_revoke_gate.read().await;
         self.enforce_write_cap(
             cap.as_ref(),
             req.chain_id,

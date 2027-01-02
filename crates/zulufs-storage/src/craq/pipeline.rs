@@ -3876,6 +3876,7 @@ impl<K: KvEngine> StorageRpcServer<K> {
                     "hydrate patch exceeds 64 MiB chunk boundary".into(),
                 ));
             }
+            let _revoke_gate_guard = self.write_cap_revoke_gate.read().await;
             self.enforce_write_cap(
                 cap.as_ref(),
                 req.new_chain_id,
