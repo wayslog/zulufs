@@ -171,6 +171,8 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     saga_tracker: Mutex<SagaTracker>,
     /// Short lease duration (`DEFAULT_REDIRECT_CANDIDATE_LEASE_MS`) for `b"CR/"` redirect candidates.
     redirect_candidate_lease_ms: std::sync::atomic::AtomicU64,
+    /// Per-chunk rate-limit window bounding redirect candidate supersessions and storage revoke fan-out.
+    redirect_supersede_windows: parking_lot::Mutex<HashMap<ChunkId, (Instant, u8)>>,
     /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
     /// counts or `NsGetShardLoad` storms when a directory cannot currently split.
     split_backoff: Mutex<HashMap<InodeId, SplitBackoffEntry>>,
@@ -441,6 +443,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             redirect_candidate_lease_ms: std::sync::atomic::AtomicU64::new(
                 DEFAULT_REDIRECT_CANDIDATE_LEASE_MS,
             ),
+            redirect_supersede_windows: parking_lot::Mutex::new(HashMap::new()),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
@@ -5468,11 +5471,45 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             req.chunk_id,
         )
         .await?;
+        let lease_ms = self.redirect_candidate_lease_ms().max(1);
+        let is_candidate_switch = if let Ok(Some(raw_cr)) = self
+            .kv
+            .get(
+                self.cfs.state_cf,
+                &encode_pending_chunk_redirect_key(req.chunk_id),
+            )
+            .await
+            && let Ok(pending) = zulufs_common::decode_compact::<PendingChunkRedirect>(&raw_cr)
+        {
+            pending.expires_at_ms > now_wall_ms() && pending.candidate_chain != req.new_chain_id
+        } else {
+            false
+        };
+        if is_candidate_switch {
+            const MAX_REDIRECT_SUPERSEDES_PER_WINDOW: u8 = 2;
+            let window = Duration::from_millis(lease_ms.max(1_000));
+            let now_inst = Instant::now();
+            let mut wins = self.redirect_supersede_windows.lock();
+            if wins.len() >= 4096 {
+                wins.retain(|_, (started, _)| now_inst.duration_since(*started) < window);
+            }
+            let entry = wins.entry(req.chunk_id).or_insert((now_inst, 0));
+            if now_inst.duration_since(entry.0) >= window {
+                *entry = (now_inst, 1);
+            } else if entry.1 >= MAX_REDIRECT_SUPERSEDES_PER_WINDOW {
+                return Err(ZulufsError::Busy(format!(
+                    "redirect candidate supersession rate-limited for {:?}; retry after lease window",
+                    req.chunk_id
+                )));
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
         let raw = self
             .propose_quota_aware(NamespaceCmd::AuthorizeChunkRedirect {
                 req: req.clone(),
                 default_chain,
-                lease_ms: self.redirect_candidate_lease_ms().max(1),
+                lease_ms,
             })
             .await?;
         type AuthorizeRedirectOutcome = (

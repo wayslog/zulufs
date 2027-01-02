@@ -8628,3 +8628,129 @@ async fn cycle39_open_orphan_keeps_quota_charged_until_final_close_or_expiry() {
 
     cluster.shutdown().await;
 }
+
+/// Cycle 40 security regression (`PRRT_kwDOWc4Yj87LS3JP`):
+/// Verifies that `authorize_chunk_redirect`:
+/// 1. Requires an active open writer handle (`PermissionDenied` when closed),
+/// 2. Preserves the existing candidate lease deadline across candidate switches (cannot extend),
+/// 3. Rate-limits repeated candidate supersessions (`alt1 <-> alt2`) with `Busy` to bound
+///    `StorageRevokeWriteCap` fan-out and `DeleteChunkOnChain` task accumulation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycle40_redirect_supersession_requires_writer_handle_preserves_deadline_and_rate_limits() {
+    use zulufs_common::{AllocView, AuthorizeChunkRedirectReq, ReserveChunksV2Req};
+
+    let cluster =
+        EdquotE2eCluster::start_with_options_and_sweep(5_000, 0, Duration::from_secs(3600)).await;
+    let s0 = cluster.meta.namespace_shard(HomeShardId(0)).unwrap();
+    let client = ZulufsClient::connect(ZulufsClientConfig::new(cluster.meta_addrs.clone()))
+        .await
+        .unwrap();
+
+    let (fh, attr) = client
+        .create(InodeId::ROOT, "c40_redir.bin", 0o644, None)
+        .await
+        .unwrap();
+    let _ = s0
+        .reserve_chunks_v2(ReserveChunksV2Req {
+            inode_id: attr.inode_id,
+            target_chunk_idx: 0,
+            sparse: false,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+
+    let view: AllocView = cluster
+        .meta
+        .placement()
+        .fsm()
+        .get_alloc_view(attr.stripe_seed.alloc_view_id)
+        .unwrap();
+    let chunk0 = ChunkId::new(attr.inode_id, 0);
+    let def_chain = attr.stripe_seed.resolve_chain(0, &view);
+    let (ct, _) = cluster.meta.placement().fsm().snapshot_chain_table();
+    let alts: Vec<_> = ct
+        .chains
+        .keys()
+        .copied()
+        .filter(|&c| c != def_chain)
+        .collect();
+    assert!(
+        alts.len() >= 2,
+        "need at least 2 alternate chains for supersession test"
+    );
+    let (alt1, alt2) = (alts[0], alts[1]);
+
+    // Initial redirect authorization to alt1 succeeds.
+    let r1 = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt1,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    // Switch #1 (alt1 -> alt2) succeeds and does NOT extend candidate_expires_at_ms.
+    let r2 = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt2,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    assert!(
+        r2.write_cap.expires_at_ms <= r1.write_cap.expires_at_ms,
+        "candidate switch must not extend redirect lease deadline"
+    );
+    // Switch #2 (alt2 -> alt1) succeeds (within limit of 2).
+    let _r3 = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt1,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap();
+    // Switch #3 (alt1 -> alt2) within the same lease window must be rate-limited with Busy.
+    let rl_err = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt2,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rl_err, ZulufsError::Busy(ref m) if m.contains("rate-limited")),
+        "3rd candidate switch in window must fail Busy rate-limited, got {rl_err:?}"
+    );
+
+    // Closing the writer handle causes authorize_chunk_redirect to fail with PermissionDenied.
+    client.close(&fh).await.unwrap();
+    let closed_err = s0
+        .authorize_chunk_redirect(AuthorizeChunkRedirectReq {
+            chunk_id: chunk0,
+            old_chain_id: def_chain,
+            new_chain_id: alt1,
+            observed_truncate_seq: 0,
+            min_write_end: Some(4096),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(closed_err, ZulufsError::PermissionDenied(_)),
+        "authorize_chunk_redirect without active writer handle must fail PermissionDenied, got {closed_err:?}"
+    );
+
+    client.shutdown();
+    cluster.shutdown().await;
+}

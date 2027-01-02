@@ -2841,6 +2841,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 });
             }
             let open_st = fsm.load_open_state(kv, cfs, inode_id).await?;
+            if open_st.total_writer_handles() == 0 {
+                return Err(ZulufsError::PermissionDenied(format!(
+                    "authorize_chunk_redirect requires an active writer handle on {inode_id:?}"
+                )));
+            }
             if open_st.crashed_writer_pending_trim {
                 return Err(ZulufsError::QuotaExceeded(format!(
                     "inode {:?} is fenced after exceeding directory quota; close or truncate before redirect",
@@ -2944,6 +2949,11 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                 // Preserve existing deadline so repeated calls cannot extend a candidate lease.
                 prev.expires_at_ms
             } else {
+                const MAX_OUTSTANDING_REDIRECT_DELETE_TASKS_PER_CHUNK: usize = 2;
+                let preserved_deadline = prev_cr
+                    .as_ref()
+                    .filter(|p| p.expires_at_ms > ts_ms)
+                    .map(|p| p.expires_at_ms);
                 if let Some(prev) = prev_cr
                     && prev.candidate_chain != req.new_chain_id
                     && prev.candidate_chain != actual_current_chain
@@ -2952,26 +2962,56 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         .as_ref()
                         .is_none_or(|r| !r.historical_chains.contains(&prev.candidate_chain))
                 {
+                    let cutoff = prev.truncate_seq.saturating_add(1);
+                    let mut outstanding_for_chunk = 0usize;
+                    let mut existing_task_id: Option<u64> = None;
+                    for (_qk, qv) in kv.scan_prefix(cfs.state_cf, b"Q/").await? {
+                        if let Ok(DeferredReclaimTask::DeleteChunkOnChain {
+                            task_id,
+                            chain_id,
+                            chunk_id,
+                            cutoff_truncate_seq,
+                        }) = zulufs_common::decode_compact::<DeferredReclaimTask>(&qv)
+                            && chunk_id == req.chunk_id
+                        {
+                            outstanding_for_chunk = outstanding_for_chunk.saturating_add(1);
+                            if chain_id == prev.candidate_chain && cutoff_truncate_seq >= cutoff {
+                                existing_task_id = Some(task_id);
+                            }
+                        }
+                    }
+                    if existing_task_id.is_none()
+                        && outstanding_for_chunk >= MAX_OUTSTANDING_REDIRECT_DELETE_TASKS_PER_CHUNK
+                    {
+                        return Err(ZulufsError::Busy(format!(
+                            "too many pending redirect cleanup tasks for {:?}; retry",
+                            req.chunk_id
+                        )));
+                    }
                     cap_gen = bump_inode_write_cap_gen(kv, cfs, batch, inode_id).await?;
                     bumped_cap_gen = Some(cap_gen);
-                    let mut counters = fsm.load_counters(kv, cfs).await?;
-                    let tid = counters.next_reclaim_task_id;
-                    counters.next_reclaim_task_id = tid.saturating_add(1);
-                    let cutoff = prev.truncate_seq.saturating_add(1);
-                    stage_deferred_task(
-                        cfs,
-                        batch,
-                        &DeferredReclaimTask::DeleteChunkOnChain {
-                            task_id: tid,
-                            chain_id: prev.candidate_chain,
-                            chunk_id: req.chunk_id,
-                            cutoff_truncate_seq: cutoff,
-                        },
-                    )?;
-                    fsm.stage_counters(cfs, batch, &counters)?;
+                    let tid = if let Some(tid) = existing_task_id {
+                        tid
+                    } else {
+                        let mut counters = fsm.load_counters(kv, cfs).await?;
+                        let tid = counters.next_reclaim_task_id;
+                        counters.next_reclaim_task_id = tid.saturating_add(1);
+                        stage_deferred_task(
+                            cfs,
+                            batch,
+                            &DeferredReclaimTask::DeleteChunkOnChain {
+                                task_id: tid,
+                                chain_id: prev.candidate_chain,
+                                chunk_id: req.chunk_id,
+                                cutoff_truncate_seq: cutoff,
+                            },
+                        )?;
+                        fsm.stage_counters(cfs, batch, &counters)?;
+                        tid
+                    };
                     superseded = Some((prev.candidate_chain, cutoff, tid));
                 }
-                ts_ms.saturating_add(lease_ms.max(1))
+                preserved_deadline.unwrap_or_else(|| ts_ms.saturating_add(lease_ms.max(1)))
             };
             let next_cr = PendingChunkRedirect {
                 old_chain: actual_current_chain,
