@@ -6397,6 +6397,9 @@ async fn cycle33_write_cap_blocks_cross_chain_replay_and_reclaims_abandoned_redi
             .is_none(),
         "switching redirect candidate must delete superseded alt1"
     );
+    // Deterministically run graveyard_gc while PendingChunkRedirect(alt2) is active to prove
+    // deferred DeleteChunkOnChain(alt1) does not revoke rcap2.
+    let _ = s0.run_graveyard_pass().await.unwrap();
     tr.call_rpc(
         &alt2_ep,
         mk_hdr(

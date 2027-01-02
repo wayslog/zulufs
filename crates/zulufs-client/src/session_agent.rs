@@ -105,6 +105,9 @@ pub struct SessionAgent {
     /// Failed close RPCs retained unconditionally for background reconciliation so server handles
     /// and unlinked `OrphanInode`s never stay pinned after transient outages (`PR #29 Codex P2`).
     pending_closes: Mutex<BTreeMap<PendingCloseKey, PendingClose>>,
+    /// Per-shard rotating reconciliation cursor so a persistently blocked lowest-key handle
+    /// cannot starve independent queued closes on the same shard.
+    pending_close_cursors: Mutex<HashMap<HomeShardId, (InodeId, u64)>>,
     /// High-water mark at which new opens apply backpressure and reconciliation accelerates.
     pending_close_high_water: usize,
     /// Shards with an active background pending-close reconciler task (at most 1 per shard).
@@ -171,6 +174,7 @@ impl SessionAgent {
             }),
             inodes: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
             pending_close_high_water: DEFAULT_PENDING_CLOSE_HIGH_WATER,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
@@ -246,6 +250,7 @@ impl SessionAgent {
             }),
             inodes: Mutex::new(inodes),
             pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
             pending_close_high_water: DEFAULT_PENDING_CLOSE_HIGH_WATER,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
@@ -541,28 +546,57 @@ impl SessionAgent {
             return 0;
         }
         let batch: Vec<(PendingCloseKey, PendingClose)> = {
+            let cursor = self.pending_close_cursors.lock().get(&shard).copied();
             let q = self.pending_closes.lock();
             let batch_limit = if q.len() >= self.pending_close_high_water {
                 MAX_PENDING_CLOSES_SATURATED_BATCH
             } else {
                 MAX_PENDING_CLOSES_PER_HEARTBEAT
             };
-            q.range(
-                (shard, InodeId::from_raw(0), 0)..=(shard, InodeId::from_raw(u64::MAX), u64::MAX),
-            )
-            .take(batch_limit)
-            .map(|(&k, v)| (k, v.clone()))
-            .collect()
+            let min_key = (shard, InodeId::from_raw(0), 0);
+            let max_key = (shard, InodeId::from_raw(u64::MAX), u64::MAX);
+            let mut out = Vec::with_capacity(batch_limit.min(q.len()));
+            if let Some((c_ino, c_handle)) = cursor {
+                let pivot = (shard, c_ino, c_handle);
+                for (&k, v) in q
+                    .range((
+                        std::ops::Bound::Excluded(pivot),
+                        std::ops::Bound::Included(max_key),
+                    ))
+                    .take(batch_limit)
+                {
+                    out.push((k, v.clone()));
+                }
+                if out.len() < batch_limit {
+                    let rem = batch_limit - out.len();
+                    for (&k, v) in q
+                        .range((
+                            std::ops::Bound::Included(min_key),
+                            std::ops::Bound::Included(pivot),
+                        ))
+                        .take(rem)
+                    {
+                        out.push((k, v.clone()));
+                    }
+                }
+            } else {
+                for (&k, v) in q.range(min_key..=max_key).take(batch_limit) {
+                    out.push((k, v.clone()));
+                }
+            }
+            out
         };
         let started = Instant::now();
         let mut reconciled = 0usize;
-        for (key, pc) in batch {
+        let mut last_attempted: Option<(InodeId, u64)> = None;
+        for (attempted, (key, pc)) in batch.into_iter().enumerate() {
             if self.paused.load(Ordering::Acquire)
                 || *self.shutdown_tx.borrow()
-                || (reconciled > 0 && started.elapsed() >= PENDING_CLOSE_RECONCILE_BUDGET)
+                || (attempted > 0 && started.elapsed() >= PENDING_CLOSE_RECONCILE_BUDGET)
             {
                 break;
             }
+            last_attempted = Some((key.1, key.2));
             let rpc_fut = async {
                 if pc.pending_trim {
                     let r = self
@@ -596,7 +630,7 @@ impl SessionAgent {
             let (res, used_pending_trim): (Result<()>, bool) =
                 match tokio::time::timeout(PENDING_CLOSE_RPC_TIMEOUT, rpc_fut).await {
                     Ok(pair) => pair,
-                    Err(_) => break,
+                    Err(_) => continue,
                 };
             let matches_entry = |item: &PendingClose| {
                 item.req.inode_id == pc.req.inode_id
@@ -652,7 +686,7 @@ impl SessionAgent {
                                 item.pending_trim = fb_used_pending_trim;
                                 item.req.final_size = None;
                             }
-                            break;
+                            continue;
                         }
                         Err(_) => {
                             let mut q = self.pending_closes.lock();
@@ -662,7 +696,7 @@ impl SessionAgent {
                                 item.pending_trim = true;
                                 item.req.final_size = None;
                             }
-                            break;
+                            continue;
                         }
                     }
                 }
@@ -676,7 +710,7 @@ impl SessionAgent {
                             item.pending_trim = false;
                         }
                     }
-                    break;
+                    continue;
                 }
             };
             if should_remove {
@@ -686,6 +720,20 @@ impl SessionAgent {
                     reconciled += 1;
                 }
             }
+        }
+        let shard_empty = self
+            .pending_closes
+            .lock()
+            .range(
+                (shard, InodeId::from_raw(0), 0)..=(shard, InodeId::from_raw(u64::MAX), u64::MAX),
+            )
+            .next()
+            .is_none();
+        let mut cursors = self.pending_close_cursors.lock();
+        if shard_empty {
+            cursors.remove(&shard);
+        } else if let Some(pos) = last_attempted {
+            cursors.insert(shard, pos);
         }
         reconciled
     }
@@ -1370,6 +1418,7 @@ mod tests {
             }),
             inodes: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
             pending_close_high_water: 64,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
@@ -1484,6 +1533,7 @@ mod tests {
             }),
             inodes: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
             pending_close_high_water: 64,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
@@ -1640,6 +1690,7 @@ mod tests {
             }),
             inodes: Mutex::new(HashMap::new()),
             pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
             pending_close_high_water: 4,
             reconciling_shards: Mutex::new(HashSet::new()),
             shard_reconcile_locks: Mutex::new(HashMap::new()),
@@ -1737,6 +1788,150 @@ mod tests {
             .await;
         assert_eq!(removed2, 1);
         assert_eq!(agent.pending_close_count(), 0);
+
+        srv_tcp.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cycle38_pending_close_reconciliation_advances_past_blocked_handle() {
+        use std::sync::atomic::AtomicBool;
+        use zulufs_common::ZulufsError;
+        use zulufs_transport::{DualModeConfig, DualModeTransport};
+
+        struct SelectiveFailCloseHandler {
+            blocked_handle: u64,
+            stall_blocked: Arc<AtomicBool>,
+        }
+        impl RpcHandler for SelectiveFailCloseHandler {
+            fn handle_rpc(
+                &self,
+                ctx: RpcContext,
+                payload: Bytes,
+            ) -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send + '_>> {
+                let blocked_handle = self.blocked_handle;
+                let stall_blocked = Arc::clone(&self.stall_blocked);
+                Box::pin(async move {
+                    if ctx.header.op_code != RpcOpCode::NsCloseFile as u16 {
+                        return Err(ZulufsError::UnsupportedOperation("unexpected op".into()));
+                    }
+                    let req: CloseFileReq = zulufs_common::decode_compact(&payload)?;
+                    if req.handle_id == blocked_handle {
+                        if stall_blocked.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        return Err(ZulufsError::Busy("target unavailable".into()));
+                    }
+                    zulufs_common::encode_compact_bytes(&())
+                })
+            }
+        }
+
+        let stall_blocked = Arc::new(AtomicBool::new(false));
+        let srv_tcp = TcpTransport::new();
+        let ep = srv_tcp
+            .bind_and_serve(
+                "127.0.0.1:0",
+                Arc::new(SelectiveFailCloseHandler {
+                    blocked_handle: 1,
+                    stall_blocked: Arc::clone(&stall_blocked),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let transport = DualModeTransport::tcp_only(TcpTransport::new(), DualModeConfig::default());
+        let router = RouterCache::new(transport, vec![ep.clone()]);
+
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let agent = Arc::new(SessionAgent {
+            session_id: 3801,
+            callback_tcp: TcpTransport::new(),
+            callback_endpoint: Mutex::new(EndpointAddr::from("127.0.0.1:0")),
+            router,
+            lease: Mutex::new(LeaseClock {
+                origin: Instant::now(),
+                shard_anchors: HashMap::new(),
+            }),
+            inodes: Mutex::new(HashMap::new()),
+            pending_closes: Mutex::new(BTreeMap::new()),
+            pending_close_cursors: Mutex::new(HashMap::new()),
+            pending_close_high_water: 64,
+            reconciling_shards: Mutex::new(HashSet::new()),
+            shard_reconcile_locks: Mutex::new(HashMap::new()),
+            pending_revocations: Mutex::new(HashSet::new()),
+            quota_fences: Mutex::new(QuotaFenceState::default()),
+            inode_io_locks: Mutex::new(HashMap::new()),
+            flush_cb: Mutex::new(None),
+            heartbeat_seq: AtomicU64::new(1),
+            next_handle_id: AtomicU64::new(1),
+            callback_registered_shards: Mutex::new(HashSet::new()),
+            active_shards: Mutex::new(HashSet::from([HomeShardId(0)])),
+            paused: AtomicBool::new(false),
+            shutdown_tx,
+            bg_heartbeat_lock: tokio::sync::Mutex::new(()),
+        });
+
+        let ino1 = InodeId::new(HomeShardId(0), 10).unwrap();
+        let ino2 = InodeId::new(HomeShardId(0), 11).unwrap();
+        let ino3 = InodeId::new(HomeShardId(0), 12).unwrap();
+
+        // Case 1: Lowest-key handle fails transiently -> later handles still reconcile in the same pass.
+        for (ino, hid, write) in [(ino1, 1, true), (ino2, 2, false), (ino3, 3, false)] {
+            agent.enqueue_pending_close(
+                CloseFileReq {
+                    inode_id: ino,
+                    session_id: 3801,
+                    handle_id: hid,
+                    write,
+                    final_size: None,
+                    observed_truncate_seq: 0,
+                },
+                false,
+            );
+        }
+        let reconciled = agent
+            .reconcile_pending_closes_for_shard(HomeShardId(0))
+            .await;
+        assert_eq!(reconciled, 2);
+        assert_eq!(agent.pending_close_count(), 1);
+        assert!(
+            agent
+                .pending_closes
+                .lock()
+                .contains_key(&(HomeShardId(0), ino1, 1))
+        );
+
+        // Case 2: Lowest-key handle stalls past PENDING_CLOSE_RPC_TIMEOUT -> cursor advances past it
+        // so the next bounded pass reconciles handle 4 instead of repeatedly timing out on handle 1.
+        agent.pending_close_cursors.lock().clear();
+        stall_blocked.store(true, Ordering::Release);
+        agent.enqueue_pending_close(
+            CloseFileReq {
+                inode_id: ino2,
+                session_id: 3801,
+                handle_id: 4,
+                write: false,
+                final_size: None,
+                observed_truncate_seq: 0,
+            },
+            false,
+        );
+        let pass1 = agent
+            .reconcile_pending_closes_for_shard(HomeShardId(0))
+            .await;
+        assert_eq!(pass1, 0);
+        let pass2 = agent
+            .reconcile_pending_closes_for_shard(HomeShardId(0))
+            .await;
+        assert_eq!(pass2, 1);
+        assert_eq!(agent.pending_close_count(), 1);
+        assert!(
+            agent
+                .pending_closes
+                .lock()
+                .contains_key(&(HomeShardId(0), ino1, 1))
+        );
 
         srv_tcp.shutdown();
     }

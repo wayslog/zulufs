@@ -1102,6 +1102,7 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                     .fsm()
                     .load_inode(kv.as_ref(), cfs, chunk_id.inode_id)
                     .await?;
+                let mut has_active_other_redirect = false;
                 if let Some(attr) = attr_opt
                     && attr.truncate_seq < cutoff_truncate_seq
                 {
@@ -1126,19 +1127,21 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                         .await?
                     {
                         let pending: PendingChunkRedirect = zulufs_common::decode_compact(&raw)?;
-                        if pending.candidate_chain == chain_id
-                            && pending.truncate_seq == attr.truncate_seq
+                        if pending.truncate_seq == attr.truncate_seq
                             && pending.truncate_seq < cutoff_truncate_seq
                             && pending.expires_at_ms > zulufs_common::current_wall_ms()
                         {
-                            let _ = ns
-                                .propose_internal(NamespaceCmd::CompleteDeferredTask {
-                                    task_id,
-                                    prune_cutoff: None,
-                                })
-                                .await?;
-                            completed += 1;
-                            continue;
+                            if pending.candidate_chain == chain_id {
+                                let _ = ns
+                                    .propose_internal(NamespaceCmd::CompleteDeferredTask {
+                                        task_id,
+                                        prune_cutoff: None,
+                                    })
+                                    .await?;
+                                completed += 1;
+                                continue;
+                            }
+                            has_active_other_redirect = true;
                         }
                     }
                     match resolve_default_hrw_chain(
@@ -1165,23 +1168,44 @@ pub async fn run_reclaim_pass<K: KvEngine + DirIndexStore>(
                 }
                 let (_stripe_idx, _stripe_guards) =
                     ns.lock_write_cap_freeze_stripes(&[chunk_id.inode_id]).await;
-                let freeze_until_ms = current_wall_ms().saturating_add(30_000);
-                let raw_gen = ns
-                    .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
-                        inode_id: chunk_id.inode_id,
-                        freeze_until_ms,
-                    })
-                    .await?;
-                let new_cap_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
-                let revoke_res = ns
-                    .push_storage_write_cap_revoke(
-                        Some((chunk_id.inode_id, new_cap_gen)),
+                let cur_cap_gen = super::m5_enterprise::load_inode_write_cap_gen(
+                    kv.as_ref(),
+                    cfs,
+                    chunk_id.inode_id,
+                )
+                .await
+                .unwrap_or(0);
+                let revoke_res = if has_active_other_redirect && cur_cap_gen > 0 {
+                    // An active `PendingChunkRedirect` on another chain already strictly bumped
+                    // `cap_gen` above any superseded redirect's token; push fail-closed revoke at
+                    // `cur_cap_gen` so superseded tokens are fenced without revoking the live
+                    // redirect's own token.
+                    ns.push_storage_write_cap_revoke(
+                        Some((chunk_id.inode_id, cur_cap_gen)),
                         None,
                         true,
                     )
-                    .await;
-                ns.unfreeze_if_still_frozen(Some((chunk_id.inode_id, freeze_until_ms)))
-                    .await;
+                    .await
+                } else {
+                    let freeze_until_ms = current_wall_ms().saturating_add(30_000);
+                    let raw_gen = ns
+                        .propose_internal(NamespaceCmd::FreezeInodeWriteCap {
+                            inode_id: chunk_id.inode_id,
+                            freeze_until_ms,
+                        })
+                        .await?;
+                    let new_cap_gen: u64 = zulufs_common::decode_compact(&raw_gen)?;
+                    let res = ns
+                        .push_storage_write_cap_revoke(
+                            Some((chunk_id.inode_id, new_cap_gen)),
+                            None,
+                            true,
+                        )
+                        .await;
+                    ns.unfreeze_if_still_frozen(Some((chunk_id.inode_id, freeze_until_ms)))
+                        .await;
+                    res
+                };
                 drop(_stripe_guards);
                 if revoke_res.is_err() {
                     continue;
