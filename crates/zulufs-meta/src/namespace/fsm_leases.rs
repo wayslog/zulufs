@@ -2940,6 +2940,25 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                     true,
                 ));
             }
+            let mut pending_deletes_for_chunk: Vec<(u64, ChainId, u32)> = Vec::new();
+            for (_qk, qv) in kv.scan_prefix(cfs.state_cf, b"Q/").await? {
+                if let Ok(DeferredReclaimTask::DeleteChunkOnChain {
+                    task_id,
+                    chain_id,
+                    chunk_id,
+                    cutoff_truncate_seq,
+                }) = zulufs_common::decode_compact::<DeferredReclaimTask>(&qv)
+                    && chunk_id == req.chunk_id
+                {
+                    if chain_id == req.new_chain_id {
+                        return Err(ZulufsError::Busy(format!(
+                            "candidate chain {:?} has pending deletion task {task_id} for {:?}; retry or select another chain",
+                            req.new_chain_id, req.chunk_id
+                        )));
+                    }
+                    pending_deletes_for_chunk.push((task_id, chain_id, cutoff_truncate_seq));
+                }
+            }
             let candidate_expires_at_ms = if let Some(ref prev) = prev_cr
                 && prev.candidate_chain == req.new_chain_id
                 && prev.old_chain == actual_current_chain
@@ -2963,23 +2982,13 @@ pub(crate) async fn apply_lease_or_data_cmd<K: KvEngine + DirIndexStore>(
                         .is_none_or(|r| !r.historical_chains.contains(&prev.candidate_chain))
                 {
                     let cutoff = prev.truncate_seq.saturating_add(1);
-                    let mut outstanding_for_chunk = 0usize;
-                    let mut existing_task_id: Option<u64> = None;
-                    for (_qk, qv) in kv.scan_prefix(cfs.state_cf, b"Q/").await? {
-                        if let Ok(DeferredReclaimTask::DeleteChunkOnChain {
-                            task_id,
-                            chain_id,
-                            chunk_id,
-                            cutoff_truncate_seq,
-                        }) = zulufs_common::decode_compact::<DeferredReclaimTask>(&qv)
-                            && chunk_id == req.chunk_id
-                        {
-                            outstanding_for_chunk = outstanding_for_chunk.saturating_add(1);
-                            if chain_id == prev.candidate_chain && cutoff_truncate_seq >= cutoff {
-                                existing_task_id = Some(task_id);
-                            }
-                        }
-                    }
+                    let outstanding_for_chunk = pending_deletes_for_chunk.len();
+                    let existing_task_id = pending_deletes_for_chunk
+                        .iter()
+                        .find(|(_, cid, c_cutoff)| {
+                            *cid == prev.candidate_chain && *c_cutoff >= cutoff
+                        })
+                        .map(|(tid, _, _)| *tid);
                     if existing_task_id.is_none()
                         && outstanding_for_chunk >= MAX_OUTSTANDING_REDIRECT_DELETE_TASKS_PER_CHUNK
                     {

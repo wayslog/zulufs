@@ -179,8 +179,11 @@ pub struct NamespaceService<K: KvEngine + DirIndexStore> {
     /// `(raft_current_term, fsm_reload_gen)` at which durable `b"CG/"` revocation floors were last
     /// hydrated into `recent_inode_revocations`, preventing repeated full-prefix scans per RPC.
     revocation_cache_hydrated_key: parking_lot::Mutex<Option<(u64, u64)>>,
-    /// Bounds concurrent cross-shard fan-out inside unauthenticated `NsGetDirQuota` queries.
+    /// Bounds concurrent cross-shard fan-out inside `NsGetDirQuota` queries.
     quota_query_fanout_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-quota-root rotation cursor for initial remote trash fan-out so slow lower-numbered
+    /// shards hitting the initial fan-out deadline never permanently starve healthy later shards.
+    quota_trash_fanout_cursors: Mutex<HashMap<InodeId, usize>>,
     /// Per-directory auto-split scan/probe backoff preventing `O(N^2)` multi-partition dentry
     /// counts or `NsGetShardLoad` storms when a directory cannot currently split.
     split_backoff: Mutex<HashMap<InodeId, SplitBackoffEntry>>,
@@ -455,6 +458,7 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
             recent_inode_revocations: parking_lot::Mutex::new(HashMap::new()),
             revocation_cache_hydrated_key: parking_lot::Mutex::new(None),
             quota_query_fanout_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+            quota_trash_fanout_cursors: Mutex::new(HashMap::new()),
             split_backoff: Mutex::new(HashMap::new()),
             in_flight_trash_restores: Mutex::new(HashSet::new()),
             quota_trash_scan_item_budget: AtomicUsize::new(DEFAULT_MAX_QUOTA_TRASH_SCAN_ITEMS),
@@ -8088,6 +8092,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
     ) -> zulufs_common::Result<zulufs_common::GetDirQuotaResp> {
         self.ensure_local_resource_shard("get_dir_quota", req.dir_ino.home_shard())?;
         let _ = self.ensure_linearizable_leader().await?;
+        let coord_lock = self.quota_coord_lock_for(req.dir_ino);
+        let _coord_guard = coord_lock.lock().await;
         let Some(mut quota) =
             m5_enterprise::load_dir_quota(self.kv.as_ref(), self.cfs, req.dir_ino).await?
         else {
@@ -11431,6 +11437,19 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         }
                     }
                 }
+                let mut initial_fanout_offset = 0usize;
+                if !initial_fill_done && !remote_refill_indices.is_empty() {
+                    initial_fanout_offset = self
+                        .quota_trash_fanout_cursors
+                        .lock()
+                        .get(&qroot)
+                        .copied()
+                        .unwrap_or(0)
+                        % remote_refill_indices.len();
+                    if initial_fanout_offset > 0 {
+                        remote_refill_indices.rotate_left(initial_fanout_offset);
+                    }
+                }
                 if !budget_hit && !remote_refill_indices.is_empty() {
                     let refill_deadline = scan_start
                         + if initial_fill_done {
@@ -11618,6 +11637,15 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                     }
                     if next_remote < remote_refill_indices.len() {
                         if !initial_fill_done && stopped_by_deadline && !stopped_by_pages {
+                            let next_cursor = (initial_fanout_offset + next_remote.max(1))
+                                % remote_refill_indices.len();
+                            {
+                                let mut cursors = self.quota_trash_fanout_cursors.lock();
+                                if cursors.len() >= 4096 {
+                                    cursors.clear();
+                                }
+                                cursors.insert(qroot, next_cursor);
+                            }
                             for &idx in &remote_refill_indices[next_remote..] {
                                 streams[idx].exhausted = true;
                                 streams[idx].failed = true;
@@ -11625,6 +11653,8 @@ impl<K: KvEngine + DirIndexStore> NamespaceService<K> {
                         } else {
                             budget_hit = true;
                         }
+                    } else if !initial_fill_done && initial_fanout_offset > 0 {
+                        self.quota_trash_fanout_cursors.lock().remove(&qroot);
                     }
                 }
                 if budget_hit {
